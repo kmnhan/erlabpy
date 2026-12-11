@@ -18,6 +18,23 @@ These cases now run through the Manager before further operation ports.
   Import the workflow twice with a pending method change. Each copy must display
   the old calculation and use its own inputs and new method on Refresh.
 
+The next port also requires these six checks through the Manager.
+
+1. Save an in-memory float32 reduction. Reopen it, run Refresh and execute
+   Copy Full Code. Preserve the input's array backend and chunk boundaries.
+2. Accept a filter, change the reduction settings, then interpolate and reopen.
+   Compare the displayed values, the recorded revision and executed Python.
+3. Duplicate a file-backed calculation. Its copied code must reproduce the
+   saved data and reject a replaced file. A copied subtree follows its own
+   windows and keeps references to inputs outside the subtree.
+4. Delete or revert Transpose, edit two interpolation results together, and
+   rebind the offset in a submitted Shift. Check the displayed dimensions,
+   live operands and Auto after editing.
+5. Refresh interpolation through a stale source-linked child. Resolve its
+   prerequisites before publishing the new result.
+6. Open two files and save before the first calculation. After reopening,
+   interpolate with a hidden target and execute the version-checked file loads.
+
 ## Framework fixes before further operation ports
 
 - Replay an archived revision from its recorded application. Refresh uses its current
