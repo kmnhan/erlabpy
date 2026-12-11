@@ -1160,6 +1160,7 @@ def test_itool_dataset_metadata_fields_roundtrip(qtbot, tmp_path: pathlib.Path) 
         "itool_window_state",
         "erlab_version",
         "itool_provenance_spec",
+        "itool_filter_chunks",
     }
     assert ds.attrs["itool_title"] == "saved scan"
     assert ds.attrs["itool_name"] == "scan"
@@ -1181,6 +1182,8 @@ def test_itool_dataset_metadata_fields_roundtrip(qtbot, tmp_path: pathlib.Path) 
         "controls_visible",
         "plotitem_states",
         "filter_operation",
+        "filter_input_dims",
+        "filter_execution",
     }
     assert set(saved_state["color"]) == {
         "cmap",
@@ -1331,6 +1334,7 @@ def test_itool_dataset_metadata_fields_roundtrip(qtbot, tmp_path: pathlib.Path) 
     assert kwargs == {"engine": "h5netcdf"}
     assert selection == FileDataSelection(kind="dataarray")
     assert restored_area.reloadable
+    assert restored_area._recorded_filter == area._recorded_filter
     assert restored_area.state["filter_operation"] == operation.model_dump(mode="json")
     _assert_guideline_state(
         restored_area.main_image,
@@ -1364,6 +1368,7 @@ def test_itool_state_schema_guard() -> None:
         "axis_inversions",
         "filter_operation",
         "filter_input_dims",
+        "filter_execution",
         "cursor_colors",
         "controls_visible",
         "file_path",
