@@ -474,10 +474,11 @@ class _ManagedOperations:
                 binding.role if isinstance(binding, Follow) else "displayed"
             )
             node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
+            label = "" if node is None else node.display_text.strip()
             inputs.append(
                 ScriptInput(
                     name=name,
-                    label=name if node is None else node.display_text,
+                    label=label or name,
                     node_uid=uid if node is not None else None,
                     node_snapshot_token=node.snapshot_token_for_role(role)
                     if node is not None

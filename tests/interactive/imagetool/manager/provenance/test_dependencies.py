@@ -7327,7 +7327,6 @@ def test_cancelled_live_replay_keeps_only_reusable_node_checkpoint(
 
 
 def test_edit_managed_shift_uses_new_offset_window(qtbot, manager_context, monkeypatch):
-    from erlab._provenance._operations import ShiftFromInputOperation
     from erlab.analysis.transform import shift
     from erlab.interactive.imagetool.dialogs import ShiftDialog
 
@@ -7346,17 +7345,18 @@ def test_edit_managed_shift_uses_new_offset_window(qtbot, manager_context, monke
             manager._node_for_target(manager.add_imagetool(window(data), show=False))
             for data in (signal, offsets, -offsets)
         ]
-        uid = manager._operations.submit(
-            ShiftFromInputOperation(along="eV", negate=False),
-            {
-                "data": Follow(source.uid, "source"),
-                "shift": Follow(initial.uid, "source"),
-            },
-            placement="detach",
-            make_window=window,
-            output_name="shifted",
+        dialog = ShiftDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.shift_source_combo.setCurrentIndex(
+            dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
         )
-        result = manager._node_for_target(uid)
+        dialog.shift_tool_selector.set_current_uid(initial.uid)
+        dialog.negate_check.setChecked(False)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        result = manager._node_for_target(3)
+        uid = result.uid
         manager._set_metadata_node(result)
         graph = manager._operations.graph
         graph.set_auto(uid, enabled=True)

@@ -5423,13 +5423,13 @@ class ShiftDialog(DataTransformDialog):
 
     def _current_manager_context(
         self,
-    ) -> tuple[ImageToolManager, int | str, typing.Any]:
+    ) -> tuple[ImageToolManager, _ManagedWindowNode]:
         manager, target = self._manager_target()
         if manager is None or target is None:
             raise RuntimeError(
                 "An existing ImageTool shift requires a manager-backed ImageTool."
             )
-        return manager, target, manager._node_for_target(target)
+        return manager, manager._node_for_target(target)
 
     def _candidate_data(
         self,
@@ -5509,7 +5509,7 @@ class ShiftDialog(DataTransformDialog):
         if selected_uid is None:
             return False
         try:
-            manager, _target, current_node = self._current_manager_context()
+            manager, current_node = self._current_manager_context()
         except RuntimeError:
             return False
         return not manager._dependency_tracker.transitively_depends_on(
@@ -5546,16 +5546,13 @@ class ShiftDialog(DataTransformDialog):
     ) -> str:
         if not self.uses_manager_shift:
             return super()._copy_code_for_operations(operations, input_name)
-        operation = self.source_transform_operation()
-        shift_arg = "|-shift|" if operation.negate else "|shift|"
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.shift,
-            ["|data|", shift_arg],
-            operation.code_kwargs,
-            module="era.transform",
-            assign="shifted",
-            remove_defaults=False,
+        return self._bound_shift_operation().replay_code(
+            "data", output_name="shifted", bound_inputs={"shift": "shift"}
         )
+
+    def _bound_shift_operation(self) -> ShiftFromInputOperation:
+        settings = self.source_transform_operation()
+        return ShiftFromInputOperation(negate=settings.negate, **settings.kwargs)
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -5566,8 +5563,20 @@ class ShiftDialog(DataTransformDialog):
         ):
             super().accept()
             return
+
+        def make_window(data: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
+            tool = typing.cast(
+                "erlab.interactive.imagetool.ImageTool | None",
+                erlab.interactive.itool(
+                    manager=False, auto_compute=False, **self._itool_kwargs(data)
+                ),
+            )
+            if tool is None:
+                raise RuntimeError("Could not create the shifted ImageTool.")
+            return tool
+
         try:
-            manager, target, current_node = self._current_manager_context()
+            manager, current_node = self._current_manager_context()
             selected_uid = self.shift_tool_selector.current_uid
             if selected_uid is None:
                 QtWidgets.QMessageBox.warning(
@@ -5577,7 +5586,7 @@ class ShiftDialog(DataTransformDialog):
                 )
                 return
             data = current_node.data_for_role("source", owner_node=current_node)
-            shift_data = self._candidate_data(manager, selected_uid, data)
+            self._candidate_data(manager, selected_uid, data)
             if self.launch_mode == "replace" and not self._replacement_is_safe():
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -5586,65 +5595,18 @@ class ShiftDialog(DataTransformDialog):
                     "top-level result.",
                 )
                 return
-            settings = self.source_transform_operation()
-            operation = ShiftFromInputOperation(
-                negate=settings.negate, **settings.kwargs
+
+            manager._operations.submit(
+                self._bound_shift_operation(),
+                {
+                    "data": Follow(current_node.uid, "source"),
+                    "shift": Follow(selected_uid, "source"),
+                },
+                placement=self.launch_mode,
+                destination=None if self.launch_mode == "detach" else current_node.uid,
+                make_window=make_window,
+                output_name="shifted",
             )
-            processed = operation.apply_with_inputs(data, {"shift": shift_data}).rename(
-                data.name
-            )
-            provenance_spec = manager._multi_input_operation_provenance(
-                (target, selected_uid),
-                operation=operation,
-                active_name="shifted",
-                start_label="Shift ImageTool data",
-                detached_input_uid=(
-                    current_node.uid if self.launch_mode == "replace" else None
-                ),
-                data_role="source",
-                input_names=("data", "shift"),
-                primary_input="data",
-                input_bindings={"shift": "shift"},
-            )
-            if self.launch_mode == "replace":
-                current_node.replace_with_detached_data(
-                    processed,
-                    provenance_spec,
-                    propagate_descendants=True,
-                    preserve_filter=False,
-                    replay_source_data=data,
-                )
-                manager.tree_view.refresh(current_node.uid)
-                manager._sigDataReplaced.emit()
-            else:
-                tool = typing.cast(
-                    "erlab.interactive.imagetool.ImageTool | None",
-                    erlab.interactive.itool(
-                        manager=False,
-                        **self._itool_kwargs(processed),
-                    ),
-                )
-                if tool is None:
-                    erlab.interactive.utils.MessageDialog.critical(
-                        self,
-                        "Error",
-                        "Could not create the shifted ImageTool.",
-                    )
-                    return
-                if self.launch_mode == "nest":
-                    manager.add_imagetool_child(
-                        tool,
-                        target,
-                        activate=True,
-                        provenance_spec=provenance_spec,
-                        source_state="fresh",
-                    )
-                else:
-                    manager.add_imagetool(
-                        tool,
-                        activate=True,
-                        provenance_spec=provenance_spec,
-                    )
         except (KeyError, TypeError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot Shift", str(exc))
             return

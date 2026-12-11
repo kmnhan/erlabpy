@@ -10275,10 +10275,14 @@ def test_manager_interpolation_dialog_cancels_and_reports_creation_failure(
 
 def test_manager_shift_dialog_child_and_manual_reload(
     qtbot,
+    monkeypatch,
+    tmp_path,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
     data = xr.DataArray(
         np.arange(15.0).reshape(3, 5),
         dims=("x", "eV"),
@@ -10316,7 +10320,9 @@ def test_manager_shift_dialog_child_and_manual_reload(
         code = dialog.make_code()
         namespace = _exec_generated_code(code, {"data": data, "shift": shift})
         xr.testing.assert_identical(namespace["shifted"], expected)
-        dialog.accept()
+        with xr.set_options(keep_attrs=False):
+            dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
 
         qtbot.wait_until(
             lambda: len(source_node._childtool_indices) == 1,
@@ -10324,6 +10330,9 @@ def test_manager_shift_dialog_child_and_manual_reload(
         )
         child_uid = source_node._childtool_indices[0]
         child_node = manager._child_node(child_uid)
+        graph = manager._operations.graph
+        assert graph.has_recipe(child_uid)
+        assert graph.entry(child_uid).parent_id == source_node.uid
         spec = child_node.provenance_spec
         assert spec is not None
         assert spec.kind == "script"
@@ -10361,21 +10370,21 @@ def test_manager_shift_dialog_child_and_manual_reload(
         xr.testing.assert_identical(fetch(child_uid), expected)
 
         assert child_node.reload_source_data()
-        xr.testing.assert_identical(
-            fetch(child_uid),
-            erlab.analysis.transform.shift(data, -updated_shift, along="eV"),
-        )
+        reloaded = erlab.analysis.transform.shift(data, -updated_shift, along="eV")
+        xr.testing.assert_identical(fetch(child_uid), reloaded)
         assert manager.dependency_status_for_uid(child_uid) == "current"
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-        for workspace_node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", workspace_node)
-            )
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        saved_revision = graph.source_revision(child_uid)
+        workspace = tmp_path / "shift.itws"
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
 
+        graph = manager._operations.graph
+        assert graph.has_recipe(child_uid)
+        assert graph.source_revision(child_uid) == saved_revision
+        assert graph.entry(child_uid).parent_id == source_node.uid
         restored = manager._child_node(child_uid)
         restored_spec = restored.provenance_spec
         assert restored_spec is not None
@@ -10393,9 +10402,24 @@ def test_manager_shift_dialog_child_and_manual_reload(
             shift_node.uid,
         ]
         assert manager.dependency_status_for_uid(child_uid) == "current"
+        xr.testing.assert_identical(fetch(child_uid), reloaded)
+
+        names = {
+            graph.source_revision(source_node.uid): "scan",
+            graph.source_revision(shift_node.uid): "edge",
+        }
+        arguments = {}
+        console = ToolsNamespace(manager)
+
+        def name_checkpoint(revision, _reserved):
+            name = names[revision]
+            arguments[name] = console.checkpoint(revision)
+            return name
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+        copied = copy_full_code_for_uid(monkeypatch, manager, child_uid)
         xr.testing.assert_identical(
-            fetch(child_uid),
-            erlab.analysis.transform.shift(data, -updated_shift, along="eV"),
+            _exec_generated_code(copied, arguments)["shifted"], reloaded
         )
 
 
@@ -10610,6 +10634,10 @@ def test_manager_shift_dialog_selects_nested_unnamed_source(
 
         result_uid = source_node._childtool_indices[-1]
         assert result_uid != shift_uid
+        assert manager._operations.graph.followed_entries(result_uid) == {
+            source_node.uid,
+            shift_uid,
+        }
         xr.testing.assert_identical(
             manager._node_for_target(result_uid).data_for_role("source"),
             erlab.analysis.transform.shift(data, -shift, along="eV"),

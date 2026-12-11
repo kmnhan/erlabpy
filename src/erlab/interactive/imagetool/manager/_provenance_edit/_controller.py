@@ -3234,18 +3234,7 @@ class _ProvenanceEditController:
                 raise RuntimeError(
                     "The selected shift ImageTool would create a dependency cycle"
                 )
-            scalar_operation = dialog.source_transform_operation()
-            replacement = ShiftFromInputOperation(
-                negate=scalar_operation.negate,
-                along=scalar_operation.along,
-                shift_coords=scalar_operation.shift_coords,
-                keep_dim_order=scalar_operation.keep_dim_order,
-                assume_sorted=scalar_operation.assume_sorted,
-                order=scalar_operation.order,
-                mode=scalar_operation.mode,
-                cval=scalar_operation.cval,
-                prefilter=scalar_operation.prefilter,
-            )
+            replacement = dialog._bound_shift_operation()
         finally:
             if dialog is not None:
                 dialog.close()

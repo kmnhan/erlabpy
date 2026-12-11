@@ -1059,7 +1059,7 @@ def shift(
     )
     if keep_dim_order:
         out = out.transpose(*original_dims)
-    return out
+    return out.rename(darr.name)
 
 
 def symmetrize(
