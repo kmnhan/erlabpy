@@ -1,0 +1,427 @@
+"""Durable calculation records and refresh bindings for an ImageTool document."""
+
+from __future__ import annotations
+
+import functools
+import typing
+import uuid
+from graphlib import TopologicalSorter
+
+import pydantic
+
+from erlab._provenance._checkpoint import FileVersion  # noqa: TC001 - Pydantic field
+from erlab._provenance._graph import DisplayFilter, ProvenanceGraph, _StoredRevision
+from erlab._provenance._model import (
+    FileReplayCall,
+    ProvenanceHashable,
+    ScriptInputDataRole,
+    ToolProvenanceOperation,
+    parse_tool_provenance_operation,
+)
+from erlab._provenance._records import (
+    Application,
+    Binding,
+    DataRevision,
+    EarlierStep,
+    FileLoad,
+    FileSource,
+    Follow,
+    ImageToolEntry,
+    PendingRecipe,
+    Pin,
+    Recipe,
+    check_id,
+)
+from erlab._provenance._settings import ExecutionSettings
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Mapping
+
+    import xarray as xr
+
+
+class _Record(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+
+def _valid_id(value: str) -> str:
+    check_id(value)
+    return value
+
+
+_Id = typing.Annotated[str, pydantic.AfterValidator(_valid_id)]
+_Operation = typing.Annotated[
+    pydantic.SerializeAsAny[ToolProvenanceOperation],
+    pydantic.BeforeValidator(parse_tool_provenance_operation),
+]
+_Bound = (
+    tuple[typing.Literal["follow"], _Id, ScriptInputDataRole]
+    | tuple[typing.Literal["pin"], _Id]
+    | tuple[typing.Literal["earlier"], _Id, pydantic.NonNegativeInt | None]
+)
+
+
+class _Call(_Record):
+    operation: _Operation
+    options: dict[str, bool | str]
+
+
+class _Load(_Record):
+    source: FileSource
+    call: FileReplayCall
+
+
+class _Recipe(_Record):
+    calculation: pydantic.NonNegativeInt
+    inputs: tuple[tuple[str, _Bound], ...]
+
+
+class _Filter(_Record):
+    operation: _Operation
+    dims: tuple[ProvenanceHashable, ...]
+
+
+class _Revision(_Record):
+    producer_id: _Id
+    calculation: pydantic.NonNegativeInt | None
+    operands: tuple[tuple[str, _Id], ...]
+    recipe: pydantic.NonNegativeInt | None
+    backing: FileVersion | None = None
+    view: _Filter | None = None
+
+
+class _Entry(_Record):
+    source: _Id
+    displayed: _Id
+    recipe: pydantic.NonNegativeInt | None
+    auto: bool
+    stale: bool
+    parent: _Id | None
+    order: int
+
+
+class GraphDocument(_Record):
+    version: typing.Literal[1] = 1
+    calculations: list[_Call | _Load]
+    recipes: list[_Recipe]
+    revisions: dict[_Id, _Revision]
+    entries: dict[_Id, _Entry]
+    closed: dict[_Id, dict[ScriptInputDataRole, _Id]]
+
+    def file_calls(self) -> Iterator[FileReplayCall]:
+        for calculation in self.calculations:
+            if isinstance(calculation, _Load):
+                yield calculation.call
+
+    def operations(self) -> Iterator[tuple[str, ToolProvenanceOperation]]:
+        """Visit each operation that can run from this document."""
+        for index, calculation in enumerate(self.calculations):
+            if isinstance(calculation, _Call):
+                yield f"calculations/{index}", calculation.operation
+        for key, revision in self.revisions.items():
+            if revision.view is not None:
+                yield f"revisions/{key}/filter", revision.view.operation
+
+    @classmethod
+    def capture(cls, graph: ProvenanceGraph) -> typing.Self:
+        """Describe the graph without opening or copying a scientific array."""
+        calculations: list[_Call | _Load] = []
+        calls: dict[tuple[int, ExecutionSettings | FileSource], int] = {}
+        recipes: list[_Recipe] = []
+        recipe_ids: dict[int, int] = {}
+
+        def calculation(step: Application | Recipe | FileLoad) -> int:
+            key: tuple[int, ExecutionSettings | FileSource]
+            if isinstance(step, FileLoad):
+                key = (id(step._captured), step.source)
+                if key not in calls:
+                    calls[key] = len(calculations)
+                    calculations.append(_Load(source=step.source, call=step._captured))
+            else:
+                applied = step._captured if isinstance(step, Recipe) else step
+                key = (id(applied.operation), applied.execution)
+                if key not in calls:
+                    calls[key] = len(calculations)
+                    calculations.append(
+                        _Call(
+                            operation=applied.operation,
+                            options=applied.execution.as_dict(),
+                        )
+                    )
+            return calls[key]
+
+        def binding(value: Binding) -> _Bound:
+            if isinstance(value, Follow):
+                return ("follow", value.entry_id, value.role)
+            if isinstance(value, Pin):
+                return ("pin", value.revision_id)
+            pending = None if value.pending is None else recipe(value.pending.recipe)
+            return ("earlier", value.revision_id, pending)
+
+        def recipe(step: Recipe | FileLoad | None) -> int | None:
+            if step is None:
+                return None
+            key = id(step._captured)
+            if key not in recipe_ids:
+                inputs = (
+                    tuple((name, binding(b)) for name, b in step._captured.inputs)
+                    if isinstance(step, Recipe)
+                    else ()
+                )
+                recipe_ids[key] = len(recipes)
+                recipes.append(_Recipe(calculation=calculation(step), inputs=inputs))
+            return recipe_ids[key]
+
+        revisions = {}
+        for key in sorted(graph.revision_ids):
+            stored = graph._revisions[key]
+            producer = stored.record.producer
+            view = stored.display_filter
+            revisions[key] = _Revision(
+                producer_id=stored.producer_id,
+                calculation=None if producer is None else calculation(producer),
+                operands=producer.inputs if isinstance(producer, Application) else (),
+                recipe=recipe(stored.recipe),
+                backing=stored.record.backing,
+                view=None
+                if view is None
+                else _Filter(operation=view.operation, dims=view.input_dims),
+            )
+        return cls(
+            calculations=calculations,
+            recipes=recipes,
+            revisions=revisions,
+            entries={
+                uid: _Entry(
+                    source=row.source_revision_id,
+                    displayed=row.revision_id,
+                    recipe=recipe(row.recipe),
+                    auto=row.auto,
+                    stale=graph.is_stale(uid),
+                    parent=row.parent_id,
+                    order=row.order,
+                )
+                for uid, row in graph._entries.items()
+            },
+            closed={
+                uid: {role: ref.record.revision_id for role, ref in roles.items()}
+                for uid, roles in graph._closed.items()
+            },
+        )
+
+    def restore(
+        self,
+        graph: ProvenanceGraph,
+        *,
+        open_entries: Mapping[str, str],
+        entry_ids: Mapping[str, str],
+        revision_ids: Mapping[str, str],
+        checkpoint_ids: frozenset[str],
+        checkpoint: Callable[[str], xr.DataArray],
+    ) -> None:
+        """Validate and attach entries without reading data or running a step."""
+        graph._write_generation()
+        staged = ProvenanceGraph()
+        uid_map = {
+            key: (open_entries.get(key) or entry_ids.get(key) or uuid.uuid4().hex)
+            for key in (*self.entries, *self.closed)
+        }
+        if len(set(uid_map.values())) != len(uid_map) or any(
+            uid in graph._entries or uid in graph._closed for uid in uid_map.values()
+        ):
+            raise ValueError("Conflicting workspace graph entry IDs")
+
+        def revision(key: str) -> str:
+            return revision_ids.get(key, key)
+
+        calculations: list[FileLoad | _Call] = []
+        for saved in self.calculations:
+            if isinstance(saved, _Load):
+                existing = graph._files.get(saved.source.path)
+                source = existing or saved.source
+                staged._files[source.path] = source
+                calculations.append(FileLoad(source, saved.call))
+            else:
+                calculations.append(saved)
+        recipes: list[Recipe | FileLoad] = []
+
+        def binding(value: _Bound) -> Binding:
+            if value[0] == "pin":
+                return Pin(revision(value[1]))
+            if value[0] == "follow":
+                uid = value[1]
+                if uid not in uid_map:
+                    # A historical recipe can mention a window with no live followers.
+                    uid_map[uid] = entry_ids.get(uid) or uuid.uuid4().hex
+                return Follow(uid_map[uid], value[2])
+            pending = value[2]
+            return EarlierStep(
+                revision(value[1]),
+                None if pending is None else PendingRecipe(recipes[pending]),
+            )
+
+        captured_calls: dict[int, Recipe] = {}
+        for saved_recipe in self.recipes:
+            index = saved_recipe.calculation
+            step = calculations[index]
+            if isinstance(step, FileLoad):
+                if saved_recipe.inputs:
+                    raise ValueError("A workspace file recipe has extra operands")
+                recipes.append(step)
+            else:
+                inputs = tuple(
+                    (slot, binding(value)) for slot, value in saved_recipe.inputs
+                )
+                if index in captured_calls:
+                    recipe = captured_calls[index]._with_inputs(inputs)
+                else:
+                    recipe = Recipe(
+                        step.operation,
+                        inputs,
+                        execution=ExecutionSettings.from_options(step.options),
+                    )
+                    captured_calls[index] = recipe
+                recipes.append(recipe)
+
+        records: dict[str, _StoredRevision] = {}
+        dependencies: dict[str, set[str]] = {}
+        for old, saved_revision in self.revisions.items():
+            key = revision(old)
+            index = saved_revision.calculation
+            call = None if index is None else calculations[index]
+            producer: Application | FileLoad | None
+            if isinstance(call, _Call):
+                captured = captured_calls.get(index) if index is not None else None
+                producer = Application(
+                    call.operation
+                    if captured is None
+                    else captured._captured.operation,
+                    tuple(
+                        (slot, revision(value))
+                        for slot, value in saved_revision.operands
+                    ),
+                    ExecutionSettings.from_options(call.options),
+                )
+            else:
+                producer = call
+                if saved_revision.operands:
+                    raise ValueError("A workspace checkpoint has extra operands")
+            backing = saved_revision.backing
+            if (
+                isinstance(producer, FileLoad)
+                and backing is not None
+                and backing.path != producer.source.path
+            ):
+                raise ValueError("Workspace file version refers to a different path")
+            checkpointed = not isinstance(producer, Application)
+            stored_recipe = (
+                None
+                if saved_revision.recipe is None
+                else recipes[saved_revision.recipe]
+            )
+            view = saved_revision.view
+            records[key] = _StoredRevision(
+                DataRevision(key, producer, checkpointed, backing),
+                revision(saved_revision.producer_id),
+                stored_recipe,
+                functools.partial(checkpoint, key) if checkpointed else None,
+                (),
+                None if view is None else DisplayFilter(view.operation, view.dims),
+            )
+            parents = {revision(v) for _, v in saved_revision.operands}
+            if stored_recipe is not None:
+                parents.update(graph._recipe_revisions(stored_recipe))
+            dependencies[key] = parents
+        for key in TopologicalSorter(dependencies).static_order():
+            records[key].parents = tuple(records[p] for p in dependencies[key])
+        staged._revisions.update(records)
+
+        required = {
+            key for key, record in records.items() if record.record.checkpointed
+        }
+        for old in self.entries.keys() & open_entries.keys():
+            required.update(
+                revision(key)
+                for key in (self.entries[old].source, self.entries[old].displayed)
+            )
+        if missing := required - checkpoint_ids:
+            raise ValueError(
+                f"Workspace is missing graph checkpoints: {sorted(missing)}"
+            )
+        for old, roles in self.closed.items():
+            if set(roles) != {"source", "displayed"}:
+                raise ValueError("Missing workspace data role for a closed window")
+            staged._closed[uid_map[old]] = {
+                role: records[revision(key)] for role, key in roles.items()
+            }
+        next_order = (
+            max((entry.order for entry in graph._entries.values()), default=-1) + 1
+        )
+        for old, saved_entry in sorted(
+            self.entries.items(), key=lambda item: item[1].order
+        ):
+            uid = uid_map[old]
+            source, shown = (
+                revision(saved_entry.source),
+                revision(saved_entry.displayed),
+            )
+            if old not in open_entries:
+                staged._closed[uid] = {
+                    "source": records[source],
+                    "displayed": records[shown],
+                }
+                continue
+            future_recipe = (
+                None if saved_entry.recipe is None else recipes[saved_entry.recipe]
+            )
+            entry = ImageToolEntry(
+                uid,
+                shown,
+                future_recipe,
+                saved_entry.auto,
+                open_entries.get(saved_entry.parent)
+                if saved_entry.parent is not None
+                else None,
+                next_order + saved_entry.order,
+                source,
+            )
+            staged._bind_entry(
+                entry,
+                functools.partial(checkpoint, source),
+                functools.partial(checkpoint, shown),
+            )
+            if saved_entry.stale:
+                staged._stale.add(uid)
+        for uid, entry in staged._entries.items():
+            key = entry.revision_id
+            while key != entry.source_revision_id:
+                display = records[key]
+                producer = display.record.producer
+                if (
+                    not isinstance(producer, Application)
+                    or len(producer.inputs) != 1
+                    or not isinstance(display.recipe, Recipe)
+                ):
+                    raise ValueError("Invalid workspace display filter revisions")
+                key = producer.inputs[0][1]
+            if entry.recipe is not None:
+                staged._index_sources(
+                    uid, None, staged._check_recipe(uid, entry.recipe)
+                )
+        # The host owns any skipped windows. Keep a closed input only while
+        # one of the imported entries still follows it.
+        graph._files.update(staged._files)
+        graph._revisions.update(staged._revisions)
+        graph._displayed.update(staged._displayed)
+        graph._entries.update(staged._entries)
+        graph._entry_roots.update(staged._entry_roots)
+        graph._closed.update(
+            {
+                uid: roles
+                for uid, roles in staged._closed.items()
+                if uid in staged._followers
+            }
+        )
+        graph._followers.update(staged._followers)
+        graph._stale.update(staged._stale)
+        graph._generation += 1

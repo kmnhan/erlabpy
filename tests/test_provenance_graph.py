@@ -210,6 +210,50 @@ def test_ordered_slots_and_applied_code_with_repeated_input(graph) -> None:
     xr.testing.assert_identical(graph.data(result), expected)
 
 
+def test_document_preserves_ordered_slots_and_reads_checkpoints_on_demand(graph):
+    import json
+
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import ConcatOperation
+
+    data = xr.DataArray([1, 2], dims="x")
+    graph.add_source("A", data)
+    graph.add_source("B", data + 10)
+    concat = ConcatOperation(dim="scan", input_count=13)
+    slots = {
+        slot: Follow("A" if i % 2 else "B", "source")
+        for i, slot in enumerate(concat.input_slots())
+    }
+    key = graph.derive("C", Recipe.bind(concat, Follow("A"), **slots))
+    graph.remove_entry("B")
+    document = GraphDocument.capture(graph)
+    # A JSON object writer may sort other_10 before other_2.
+    encoded = json.dumps(document.model_dump(mode="json"), sort_keys=True)
+    restored = ProvenanceGraph()
+    reads = []
+
+    def read_checkpoint(key):
+        reads.append(key)
+        return graph.data(key)
+
+    GraphDocument.model_validate_json(encoded).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={"B": "B"},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=read_checkpoint,
+    )
+    assert GraphDocument.capture(restored).model_dump() == document.model_dump()
+    assert restored.plan_update("C", command="refresh") == graph.plan_update(
+        "C", command="refresh"
+    )
+    assert not reads
+    refreshed = restored.refresh("C")
+    xr.testing.assert_identical(restored.data(refreshed), graph.data(key))
+    assert len(reads) == 2
+
+
 def test_cycle_checks_apply_to_followed_entries_only(graph) -> None:
     from erlab._provenance import Pin
 

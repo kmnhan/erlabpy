@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import typing
 from collections.abc import Mapping
+from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 
 from erlab._provenance._model import parse_tool_provenance_spec
@@ -13,6 +14,7 @@ from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool.manager._revisions import (
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
+    _RevisionCheckpoint,
     _RevisionCheckpointSource,
     _script_input_revision_ids,
     _spec_revision_ids,
@@ -51,6 +53,22 @@ def retained_revision_ids(
     return frozenset(ids)
 
 
+def workspace_records(manager: ImageToolManager) -> tuple[_ProvenanceRevision, ...]:
+    """Include each checkpoint needed by either a native or a legacy reader."""
+    graph = manager._operations.graph
+    existing = {
+        record.revision_id: record
+        for record in manager._provenance_revisions.reachable(
+            retained_revision_ids(manager) | graph.revision_ids
+        )
+    }
+    for key in sorted(graph.checkpoint_ids):
+        record = existing.get(key, _ProvenanceRevision(key, None))
+        if record.checkpoint is None:
+            existing[key] = replace(record, checkpoint=_RevisionCheckpoint())
+    return tuple(existing.values())
+
+
 def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any]:
     spec = record.provenance_spec
     entry: dict[str, typing.Any] = {
@@ -68,7 +86,10 @@ def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any
 
 
 def revision_object_writes(
-    store: _ProvenanceRevisionStore, records: Iterable[_ProvenanceRevision]
+    store: _ProvenanceRevisionStore,
+    records: Iterable[_ProvenanceRevision],
+    *,
+    native_data: Callable[[str], xr.DataArray] | None = None,
 ) -> tuple[_WorkspaceObjectWrite, ...]:
     writes = []
     for record in records:
@@ -84,7 +105,11 @@ def revision_object_writes(
                 )
             )
             continue
-        data = store._checkpoint_data_for_save(record.revision_id)
+        data = (
+            native_data(record.revision_id)
+            if native_data is not None and not store.has_data(record.revision_id)
+            else store._checkpoint_data_for_save(record.revision_id)
+        )
         dataset = data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
         dataset.attrs["revision_data_name"] = json.dumps(
             _serialization.encode_attr_value(data.name)

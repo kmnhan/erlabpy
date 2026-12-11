@@ -26,6 +26,7 @@ import erlab.interactive.imagetool.manager._workspace._format as workspace_forma
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._files import _serialize_loader_kwargs
 from erlab.interactive import _persistence_constants, _qt_state
 from erlab.interactive._code_trust import document_trust_has_trusted_lineage
@@ -890,10 +891,11 @@ class _WorkspaceSaver:
         )
         manifest["provenance_revisions"] = [
             workspace_revisions.revision_manifest_entry(record)
-            for record in self._manager._provenance_revisions.reachable(
-                workspace_revisions.retained_revision_ids(self._manager)
-            )
+            for record in workspace_revisions.workspace_records(self._manager)
         ]
+        if self._manager._operations.graph.entry_ids:
+            document = GraphDocument.capture(self._manager._operations.graph)
+            manifest["operation_graph"] = document.model_dump(mode="json")
         return manifest
 
     def _workspace_metadata_snapshot(self) -> dict[str, typing.Any]:
@@ -1868,9 +1870,8 @@ class _WorkspaceSaver:
         manifest["nodes"] = final_entries
         for item in workspace_revisions.revision_object_writes(
             self._manager._provenance_revisions,
-            self._manager._provenance_revisions.reachable(
-                workspace_revisions.retained_revision_ids(self._manager)
-            ),
+            workspace_revisions.workspace_records(self._manager),
+            native_data=self._manager._operations.graph.data,
         ):
             object_writes[item.object_id] = item
         node_object_ids = {

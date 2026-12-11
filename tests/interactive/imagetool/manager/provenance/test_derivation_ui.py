@@ -3897,6 +3897,122 @@ def test_copy_full_code_rechecks_file_after_checkpoint_prompt(
     clipboard.assert_not_called()
 
 
+def test_workspace_replays_recorded_settings_and_file_versions(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+    from tests.interactive.imagetool.manager.helpers import _exec_generated_code
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("x", "y"),
+        coords={"x": np.arange(4.0), "y": np.arange(3.0)},
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    grid = xr.zeros_like(scan).assign_coords(x=[0.0, 0.5, 2.5, 3.0]).rename("grid")
+    with manager_context() as manager:
+        for array in (scan, grid):
+            path = tmp_path / f"{array.name}.h5"
+            array.to_netcdf(path, engine="h5netcdf")
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(handler.sigFinished):
+                handler.start()
+        source, target = (manager._node_for_target(index) for index in (0, 1))
+        with xr.set_options(keep_attrs=True):
+            source.slicer_area.apply_filter_operation(
+                NormalizeOperation(dims=("x",), mode="min")
+            )
+            _managed_interpolation_dialog(qtbot, source, target).accept()
+            (uid,) = source._childtool_indices
+            expected = (scan - scan.min("x")).interp_like(grid)
+        assert expected.attrs == {"units": "counts"}
+        workspace = tmp_path / "interpolation.itws"
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        result = manager._child_node(uid)
+        xr.testing.assert_identical(result.data_for_role("source"), expected)
+        manager._set_metadata_node(result)
+        clipboard = Mock()
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", clipboard)
+        with xr.set_options(keep_attrs=False):
+            manager._metadata_copy_full_action.trigger()
+            clipboard.assert_called_once()
+            (code,) = clipboard.call_args.args
+            xr.testing.assert_identical(
+                _exec_generated_code(code, {})["interpolated"], expected
+            )
+
+        replacement = tmp_path / "replacement.h5"
+        (2 * scan + 100).to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(tmp_path / "scan.h5")
+        with pytest.raises(OSError, match=r"scan\.h5.*changed"):
+            _exec_generated_code(code, {})
+        warning = Mock()
+        monkeypatch.setattr(QtWidgets.QMessageBox, "warning", warning)
+        manager._metadata_copy_full_action.trigger()
+        warning.assert_called_once()
+        clipboard.assert_called_once()
+        xr.testing.assert_identical(result.data_for_role("source"), expected)
+
+
+def test_imported_interpolation_refreshes_only_its_own_inputs(
+    qtbot, interpolation_tools, tmp_path
+):
+    from erlab._provenance import Follow, Recipe
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    manager, source, target = interpolation_tools
+    grid = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (original_uid,) = source._childtool_indices
+    raw = source.slicer_area.displayed_data.copy(deep=True)
+    expected = raw.interp_like(grid)
+    graph = manager._operations.graph
+    graph.set_recipe(
+        original_uid,
+        Recipe.bind(
+            InterpolationFromInputOperation(method="nearest"),
+            Follow(source.uid),
+            target=Follow(target.uid),
+        ),
+    )
+    workspace = tmp_path / "workflow.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(workspace)
+    for _ in range(2):
+        assert controller.loading._load_workspace_file(
+            workspace, replace=False, associate=False, mark_dirty=True, select=False
+        )
+
+    for source_index, change in ((2, 10), (4, 20)):
+        imported = manager._node_for_target(source_index)
+        imported_grid = manager._node_for_target(source_index + 1)
+        (uid,) = imported._childtool_indices
+        assert graph.followed_entries(uid) == {imported.uid, imported_grid.uid}
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(
+            manager._child_node(uid).data_for_role("source"), expected
+        )
+        changed = (raw + change).rename(raw.name)
+        manager.get_imagetool(source_index).slicer_area.replace_source_data(changed)
+        assert graph.is_stale(uid)
+        graph.refresh(uid)
+        xr.testing.assert_identical(
+            manager._child_node(uid).data_for_role("source"),
+            changed.interp_like(grid, method="nearest"),
+        )
+    assert graph.is_stale(original_uid)
+    xr.testing.assert_identical(
+        manager._child_node(original_uid).data_for_role("source"), expected
+    )
+
+
 @pytest.mark.parametrize("placement", ["nest", "detach"])
 def test_failed_interpolation_publication_removes_only_uncommitted_window(
     qtbot, interpolation_tools, monkeypatch, accept_dialog, placement

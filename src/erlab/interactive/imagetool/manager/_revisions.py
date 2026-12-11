@@ -357,6 +357,7 @@ class _ProvenanceRevisionStore:
         *,
         roots: Iterable[str],
         source_owner_uids: Mapping[str, str] | None = None,
+        fork_revisions: Iterable[str] = (),
     ) -> Iterator[Mapping[str, str]]:
         """Publish normalized revisions and their dependents under new identities."""
         records = {
@@ -376,6 +377,7 @@ class _ProvenanceRevisionStore:
             for revision_id, spec in normalized.items()
             if spec != records[revision_id].provenance_spec
         }
+        changed.update(records.keys() & set(fork_revisions))
         dependents: dict[str, set[str]] = {}
         for revision_id, record in records.items():
             dependencies = set(_spec_revision_ids(normalized[revision_id]))

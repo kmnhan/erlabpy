@@ -267,6 +267,45 @@ def test_workspace_code_trust_manifest_uses_metadata_and_not_workspace_id() -> N
     assert first.canonical_bytes() != changed_code.canonical_bytes()
 
 
+def test_native_recipe_restores_without_granting_fit_expression_approval():
+    from erlab._provenance import Follow, ProvenanceGraph, Recipe
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import RenameOperation
+
+    source = xr.DataArray([1.0, 3.0, 5.0], dims="x", coords={"x": [0, 1, 2]})
+    queued = []
+    graph = ProvenanceGraph(schedule_auto=queued.append)
+    graph.add_source("scan", source)
+    key = graph.derive(
+        "result", Recipe.bind(RenameOperation(name="result"), Follow("scan")), auto=True
+    )
+    graph.set_recipe("result", Recipe.bind(_model_fit_operation(), Follow("scan")))
+    saved = GraphDocument.capture(graph).model_dump(mode="json")
+    manifest = workspace_code_trust_manifest({"operation_graph": saved})
+    assert any(
+        entry.feature == "erlab.provenance.model-fit-parameter-expression"
+        for entry in manifest.entries
+    )
+
+    restored_queue = []
+    restored = ProvenanceGraph(schedule_auto=restored_queue.append)
+    GraphDocument.model_validate(saved).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    assert not restored_queue
+    assert restored.is_stale("result")
+    assert restored.entry("result").auto
+    with pytest.raises(PermissionError):
+        restored.refresh("result")
+    assert restored.current_revision("result") == key
+    xr.testing.assert_identical(restored.data(key), source.rename("result"))
+
+
 def test_workspace_trust_adapter_rejects_invalid_metadata() -> None:
     assert not workspace_trust.workspace_path_is_trusted("workspace.txt")
     assert workspace_trust._decoded_json_mapping("{") is None

@@ -8,6 +8,7 @@ import threading
 import typing
 import uuid
 import weakref
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -38,7 +39,7 @@ from erlab._provenance._records import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
+    from collections.abc import Hashable, Iterable, Iterator, Sequence
 
     from erlab._provenance._model import (
         FileReplayCall,
@@ -66,6 +67,9 @@ class DisplayFilter:
         )
 
 
+_Payload: typing.TypeAlias = xr.DataArray | Callable[[], xr.DataArray]
+
+
 @dataclass(eq=False, slots=True, weakref_slot=True)
 class _StoredRevision:
     """A record staged in dependency order and sealed at publication."""
@@ -74,7 +78,7 @@ class _StoredRevision:
     # Re-evaluations of one producing step keep its original identity.
     producer_id: str
     recipe: Recipe | FileLoad | None
-    checkpoint: xr.DataArray | None
+    checkpoint: _Payload | None
     # Keep exact inputs and earlier steps for as long as this revision is reachable.
     parents: tuple[_StoredRevision, ...]
     display_filter: DisplayFilter | None = None
@@ -85,12 +89,16 @@ class _VisibleRevision:
     """Keep the recorded revision and its current array together while on screen."""
 
     stored: _StoredRevision
-    data: xr.DataArray
+    payload: _Payload
+
+    @property
+    def data(self) -> xr.DataArray:
+        return self.payload() if callable(self.payload) else self.payload
 
 
 _Mode: typing.TypeAlias = typing.Literal["displayed", "refresh", "reload"]
 _Action: typing.TypeAlias = (
-    Application | Recipe | FileLoad | Binding | tuple[str, xr.DataArray]
+    Application | Recipe | FileLoad | Binding | tuple[str, _Payload]
 )
 
 
@@ -358,6 +366,13 @@ class ProvenanceGraph:
     @property
     def revision_ids(self) -> frozenset[str]:
         return frozenset(self._revisions)
+
+    @property
+    def checkpoint_ids(self) -> frozenset[str]:
+        """Return payloads the workspace must store for sources and open windows."""
+        return frozenset(self._displayed) | {
+            key for key, stored in self._revisions.items() if stored.record.checkpointed
+        }
 
     def __contains__(self, entry_id: str) -> bool:
         return entry_id in self._entries
@@ -745,7 +760,7 @@ class ProvenanceGraph:
             candidates.add(entry_id)
         self._queue_auto(candidates)
 
-    def _hold_visible(self, key: str, data: xr.DataArray) -> _VisibleRevision:
+    def _hold_visible(self, key: str, data: _Payload) -> _VisibleRevision:
         visible = self._displayed.get(key)
         if visible is None:
             visible = _VisibleRevision(self._revisions[key], data)
@@ -755,8 +770,8 @@ class ProvenanceGraph:
     def _bind_entry(
         self,
         entry: ImageToolEntry,
-        source_data: xr.DataArray,
-        displayed_data: xr.DataArray,
+        source_data: _Payload,
+        displayed_data: _Payload,
     ) -> None:
         """Hold each window's values until the last window that displays them closes."""
         source = self._hold_visible(entry.source_revision_id, source_data)
@@ -1467,7 +1482,7 @@ class ProvenanceGraph:
 
         stored = self._revisions[binding.revision_id]
         visible = self._displayed.get(binding.revision_id)
-        data = visible.data if visible is not None else stored.checkpoint
+        data = visible.payload if visible is not None else stored.checkpoint
         if data is not None:
             return binding.revision_id, data
         producer = stored.record.producer
@@ -1578,7 +1593,11 @@ class ProvenanceGraph:
                 self._check_current(plan)
                 generation = self._generation
             if isinstance(step, tuple):
-                result.values[binding] = step
+                key, payload = step
+                result.values[binding] = (
+                    key,
+                    payload() if callable(payload) else payload,
+                )
             elif isinstance(step, Binding):
                 if (
                     isinstance(binding, Follow)

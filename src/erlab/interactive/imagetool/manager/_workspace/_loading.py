@@ -2036,6 +2036,33 @@ class _WorkspaceLoader:
                 loaded_count += 1
         return loaded_count
 
+    def _restore_workspace_dependencies(
+        self,
+        manifest: Mapping[str, typing.Any] | None,
+        targets: Mapping[str, int | str],
+    ) -> None:
+        operations = self._manager._operations
+        lineage = self._manager._lineage_controller
+        payload = None if manifest is None else manifest.get("operation_graph")
+        if payload is None:
+            lineage._rebase_loaded_workspace_dependency_refs(targets)
+            return
+        from erlab._provenance._document import GraphDocument
+
+        document = GraphDocument.model_validate(payload)
+        collisions = document.revisions.keys() & operations.graph.revision_ids
+        uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
+            targets, fork_revisions=collisions
+        )
+        # Some virtual graph revisions have no legacy metadata to rebase.
+        ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}
+        ids.update(revision_map)
+        nodes = {
+            uid: self._manager._node_for_target(target)
+            for uid, target in targets.items()
+        }
+        operations.restore_document(document, nodes, uid_map, ids)
+
     def _from_h5py_workspace_file(
         self,
         fname: str | os.PathLike[str],
@@ -2318,9 +2345,7 @@ class _WorkspaceLoader:
             if loaded_count == 0 and self._skipped_workspace_nodes:
                 self._raise_no_workspace_windows_loaded()
             with profiler.stage("link/layout restore"):
-                self._manager._lineage_controller._rebase_loaded_workspace_dependency_refs(
-                    loaded_targets_by_uid
-                )
+                self._restore_workspace_dependencies(manifest, loaded_targets_by_uid)
                 self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
             if replace:
                 with profiler.stage("link/layout restore"):
@@ -2550,8 +2575,8 @@ class _WorkspaceLoader:
                 if loaded_count == 0 and self._skipped_workspace_nodes:
                     self._raise_no_workspace_windows_loaded()
                 with profiler.stage("link/layout restore"):
-                    self._manager._lineage_controller._rebase_loaded_workspace_dependency_refs(
-                        loaded_targets_by_uid
+                    self._restore_workspace_dependencies(
+                        manifest, loaded_targets_by_uid
                     )
                     self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
                 if replace:

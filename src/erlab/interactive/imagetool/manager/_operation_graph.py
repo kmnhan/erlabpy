@@ -44,6 +44,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._document import GraphDocument
     from erlab._provenance._files import _LoadFunc
     from erlab._provenance._model import (
         ScriptInputDataRole,
@@ -139,6 +140,35 @@ class _ManagedOperations:
             self.graph.remove_entry(uid)
         self._tokens.clear()
         self.revisions.discard_unreachable(())
+
+    def restore_document(
+        self,
+        document: GraphDocument,
+        nodes: Mapping[str, _ManagedWindowNode],
+        entry_ids: Mapping[str, str],
+        revision_ids: Mapping[str, str],
+    ) -> None:
+        open_entries = {old: node.uid for old, node in nodes.items()}
+        for call in document.file_calls():
+            _file_loader(call)
+        document.restore(
+            self.graph,
+            open_entries=open_entries,
+            entry_ids=entry_ids,
+            revision_ids=revision_ids,
+            checkpoint_ids=frozenset(
+                key
+                for key in self.revisions.revision_ids
+                if self.revisions.has_data(key)
+            ),
+            checkpoint=self.revisions._captured_data,
+        )
+        for old in document.entries.keys() & nodes.keys():
+            node = nodes[old]
+            uid = node.uid
+            node.bind_graph_source(self.graph.source_revision(uid))
+            node.bind_displayed_revision(self.graph.current_revision(uid))
+            self._tokens[uid] = node.snapshot_token
 
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None

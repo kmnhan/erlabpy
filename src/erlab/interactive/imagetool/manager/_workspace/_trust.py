@@ -11,6 +11,7 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import ToolProvenanceSpec, parse_tool_provenance_spec
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
@@ -22,7 +23,10 @@ from erlab.interactive._code_trust import (
 from erlab.interactive._code_trust._core import CodeTrustReason
 from erlab.interactive._code_trust._payloads import store_code_payload_entries
 from erlab.interactive._saved_tools import resolve_saved_tool_class
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
+from erlab.interactive.imagetool._provenance._trust import (
+    provenance_code_trust_entries,
+    provenance_operation_code_trust_entries,
+)
 
 if typing.TYPE_CHECKING:
     import os
@@ -214,6 +218,16 @@ def locate_replay_code_entries(
     )
 
 
+def _native_operation_trust_entries(document: GraphDocument):
+    return tuple(
+        entry
+        for location, operation in document.operations()
+        for entry in provenance_operation_code_trust_entries(
+            operation, location_prefix=f"operation-graph/{location}"
+        )
+    )
+
+
 def workspace_code_trust_manifest(
     workspace_manifest: Mapping[str, typing.Any],
     *,
@@ -256,6 +270,10 @@ def workspace_code_trust_manifest(
                     spec, location_prefix=f"revisions/{entry['revision_id']}/provenance"
                 )
             )
+    if (payload := workspace_manifest.get("operation_graph")) is not None:
+        entries.extend(
+            _native_operation_trust_entries(GraphDocument.model_validate(payload))
+        )
     return create_manifest(*_MANIFEST_ID, entries)
 
 
@@ -309,6 +327,12 @@ def current_workspace_code_trust_manifest(
                     location_prefix=f"revisions/{record.revision_id}/provenance",
                 )
             )
+    if manager._operations.graph.entry_ids:
+        entries.extend(
+            _native_operation_trust_entries(
+                GraphDocument.capture(manager._operations.graph)
+            )
+        )
     return create_manifest(*_MANIFEST_ID, entries)
 
 

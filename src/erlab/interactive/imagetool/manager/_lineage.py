@@ -67,7 +67,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     import xarray as xr
 
@@ -1460,8 +1460,11 @@ class _LineageController:
         return not execute or self._reload_script_derived_target(target)
 
     def _rebase_loaded_workspace_dependency_refs(
-        self, loaded_targets_by_uid: Mapping[str, int | str]
-    ) -> None:
+        self,
+        loaded_targets_by_uid: Mapping[str, int | str],
+        *,
+        fork_revisions: Collection[str] = (),
+    ) -> tuple[dict[str, str], Mapping[str, str]]:
         uid_map: dict[str, str] = {}
         pending: list[ScriptInput] = []
         for saved_uid, target in loaded_targets_by_uid.items():
@@ -1481,10 +1484,12 @@ class _LineageController:
                 # A closed source belongs to this document, even when another
                 # document has an open tool with the same saved UID.
                 uid_map.setdefault(item.node_uid, uuid.uuid4().hex)
-        if not uid_map:
-            return
-
-        self._rebase_node_dependency_refs(loaded_targets_by_uid.values(), uid_map)
+        if not uid_map and not fork_revisions:
+            return {}, {}
+        revision_ids = self._rebase_node_dependency_refs(
+            loaded_targets_by_uid.values(), uid_map, fork_revisions=fork_revisions
+        )
+        return uid_map, revision_ids
 
     @staticmethod
     def _rebase_tool_data_reference_node_uids(
@@ -1504,13 +1509,15 @@ class _LineageController:
         self,
         targets: Iterable[int | str],
         uid_map: Mapping[str, str],
-    ) -> None:
+        *,
+        fork_revisions: Collection[str] = (),
+    ) -> Mapping[str, str]:
         """Rebase all framework and tool-owned references for selected nodes."""
-        if not uid_map:
-            return
+        if not uid_map and not fork_revisions:
+            return {}
 
         nodes = []
-        compact_roots: set[str] = set()
+        compact_roots: set[str] = set(fork_revisions)
         for target in targets:
             try:
                 node = self._manager._node_for_target(target)
@@ -1536,7 +1543,7 @@ class _LineageController:
 
         if not compact_roots:
             self._rebase_owned_node_uids(nodes, uid_map)
-            return
+            return {}
 
         store = self._manager._provenance_revisions
         applied = []
@@ -1544,6 +1551,7 @@ class _LineageController:
             lambda spec: rebase_script_input_node_uids(spec, uid_map),
             roots=compact_roots,
             source_owner_uids=uid_map,
+            fork_revisions=fork_revisions,
         ) as revision_ids:
             try:
                 for node in nodes:
@@ -1560,6 +1568,7 @@ class _LineageController:
                 for node, snapshot in reversed(applied):
                     node.restore_provenance_owners(snapshot)
                 raise
+        return revision_ids
 
     def _rebase_owned_node_uids(
         self,

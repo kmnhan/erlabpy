@@ -29,7 +29,7 @@ import erlab.interactive.imagetool.manager._workspace._state as workspace_state
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.viewer as imagetool_viewer
-from erlab._provenance import Follow
+from erlab._provenance import Follow, ProvenanceGraph
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -1427,6 +1427,7 @@ def test_workspace_save_snapshot_selects_and_preserves_extension_objects(
         state.saved_manifest = source_store.current_generation().manifest
         state.saved_extension_object_ids = frozenset({carried_entry.object_id})
         manager = types.SimpleNamespace(
+            _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
             _provenance_revisions=_ProvenanceRevisionStore(),
             _workspace_state=state,
             _tool_graph=types.SimpleNamespace(nodes={}),
