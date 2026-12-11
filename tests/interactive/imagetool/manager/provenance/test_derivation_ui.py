@@ -4859,3 +4859,132 @@ def test_shared_history_edit_keeps_each_live_interpolation(
             manager._node_for_target(uid).slicer_area.displayed_data,
             updated.interp(coords, method="nearest"),
         )
+
+
+@pytest.mark.parametrize("action", ["delete", "revert", "delete_selection"])
+def test_filter_history_removes_only_the_display_calculation(
+    qtbot, interpolation_tools, monkeypatch, action
+):
+    manager, source, grid = interpolation_tools
+    graph = manager._operations.graph
+    editor = manager._provenance_edit_controller
+    old_source = source.slicer_area.displayed_data.copy()
+    target = grid.slicer_area.displayed_data.copy()
+    operation = NormalizeOperation(dims=("x",), mode="min")
+    rows = []
+    saved = {}
+    for index in range(2, 4 if action == "delete_selection" else 3):
+        _managed_interpolation_dialog(qtbot, source, grid, placement="detach").accept()
+        node = manager._node_for_target(index)
+        uid = node.uid
+        graph.set_auto(uid, enabled=True)
+        raw = graph.source_revision(uid)
+        token = node.source_snapshot_token
+        node.slicer_area.apply_filter_operation(operation)
+        shown = graph.current_revision(uid)
+        assert shown != raw
+        saved[uid] = (raw, token)
+        selected = raw if action == "revert" else shown
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == selected
+        )
+        rows.append((uid, row))
+
+    monkeypatch.setattr(editor, "_confirm_revert", lambda: True)
+    monkeypatch.setattr(editor, "_confirm_delete_multiple", lambda: True)
+    select_tools(manager, list(range(2, 2 + len(rows))))
+    manager._update_info()
+    if action == "revert":
+        assert editor.can_revert_rows(rows)[0]
+        editor.revert_rows(rows)
+    else:
+        assert editor.can_delete_rows(rows)[0]
+        editor.delete_rows(rows)
+
+    for uid, _ in rows:
+        node = manager._node_for_target(uid)
+        raw, token = saved[uid]
+        assert graph.current_revision(uid) == graph.source_revision(uid) == raw
+        assert node.source_snapshot_token == token
+        assert graph.entry(uid).auto
+        assert graph.followed_entries(uid) == {source.uid, grid.uid}
+        assert not node.slicer_area.has_active_filter
+        xr.testing.assert_identical(
+            node.slicer_area.displayed_data, old_source.interp_like(target)
+        )
+    new_source = (old_source + 10).rename(old_source.name)
+    source.slicer_area.replace_source_data(new_source)
+    for uid, _ in rows:
+        qtbot.wait_until(lambda uid=uid: not graph.is_stale(uid))
+        xr.testing.assert_identical(
+            manager._node_for_target(uid).slicer_area.displayed_data,
+            new_source.interp_like(target),
+        )
+
+
+@pytest.mark.parametrize(("placement", "filtered"), [("nest", True), ("detach", False)])
+def test_paste_preserves_live_interpolation(
+    qtbot, interpolation_tools, monkeypatch, placement, filtered
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.helpers import _exec_generated_code
+
+    manager, source, grid = interpolation_tools
+    original = source.slicer_area.displayed_data.copy()
+    target = grid.slicer_area.displayed_data.copy()
+    _managed_interpolation_dialog(qtbot, source, grid, placement=placement).accept()
+    if placement == "nest":
+        (uid,) = source._childtool_indices
+        select_child_tool(manager, uid)
+    else:
+        uid = manager._node_for_target(2).uid
+        select_tools(manager, [2])
+    node = manager._node_for_target(uid)
+    graph = manager._operations.graph
+    operation = NormalizeOperation(dims=("x",), mode="min")
+    if filtered:
+        node.slicer_area.apply_filter_operation(operation)
+    manager._update_info()
+
+    new_source = (original * 3 + 5).rename(original.name)
+    source.slicer_area.replace_source_data(new_source)
+    assert graph.is_stale(uid)
+    shown = node.slicer_area.displayed_data.copy()
+    steps = (
+        AssignAttrsOperation(attrs={"units": "counts"}),
+        AssignAttrsOperation(attrs={"sample": "A"}),
+    )
+    _set_provenance_steps_clipboard(steps)
+    manager._metadata_paste_steps_action.trigger()
+    expected = shown.assign_attrs(units="counts", sample="A")
+    xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+    assert graph.is_stale(uid)
+    assert graph.followed_entries(uid) == {source.uid, grid.uid}
+
+    console = ToolsNamespace(manager)
+    namespace = {}
+    copied = []
+
+    def name_checkpoint(key, _reserved):
+        name = f"input_{len(namespace)}"
+        namespace[name] = console.checkpoint(key)
+        return name
+
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    manager._metadata_copy_full_action.trigger()
+    xr.testing.assert_identical(
+        _exec_generated_code(copied.pop(), namespace)["interpolated"], expected
+    )
+
+    manager.refresh_revision_button.click()
+    updated = new_source.interp_like(target)
+    if filtered:
+        updated = operation.apply(updated)
+    xr.testing.assert_identical(
+        node.slicer_area.displayed_data,
+        updated.assign_attrs(units="counts", sample="A"),
+    )
+    assert not graph.is_stale(uid)

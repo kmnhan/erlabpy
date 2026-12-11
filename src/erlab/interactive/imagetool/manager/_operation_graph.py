@@ -536,7 +536,8 @@ class _ManagedOperations:
             self.graph.on_release(key, self.revisions.release_graph_result)
         for update in updates:
             uid = update.entry_id
-            self.manager._lineage_controller._propagate_source_change_from_uid(uid)
+            if update.source_changed:
+                self.manager._lineage_controller._propagate_source_change_from_uid(uid)
             self.manager._schedule_selected_details_refresh(changed_uid=uid)
 
     def _remove_uncommitted_window(self, uid: str) -> None:
@@ -601,7 +602,9 @@ class _ManagedOperations:
                     source_owner_uid=uid,
                     graph_owned=True,
                 )
-            if isinstance(update.revision.producer, FileLoad):
+            if not update.source_changed and node is not None:
+                spec = node.provenance_spec
+            elif isinstance(update.revision.producer, FileLoad):
                 if node is None:
                     raise RuntimeError("The file window is no longer available.")
                 spec = self._install_file(node, update, update.revision.producer)
@@ -648,32 +651,42 @@ class _ManagedOperations:
                 self.revisions.adopt_result(
                     update.revision.revision_id, update.data, spec, uid
                 )
-            node.restore_current_revision_id(update.revision.revision_id)
-            if update.display is not None:
-                displayed = update.display
-                view = displayed.filter
-                area = node.slicer_area
-                with (
-                    node._suspend_descendant_propagation(),
-                    node._suspend_snapshot_updates(),
-                ):
-                    area._apply_filter_result(
-                        displayed.data,
-                        view.apply,
-                        view=view,
-                        accept=True,
-                    )
-                node._advance_displayed_snapshot_token(defer_refresh=True)
-                self.revisions.adopt_result(
-                    displayed.revision.revision_id,
-                    displayed.data,
-                    typing.cast(
-                        "ToolProvenanceSpec", area.displayed_provenance_spec(spec)
-                    ),
-                    uid,
-                )
-                node.bind_displayed_revision(displayed.revision.revision_id)
+            if update.source_changed:
+                node.restore_current_revision_id(update.revision.revision_id)
+            if update.display is not None or not update.source_changed:
+                self._install_display(node, update, spec)
             self._tokens[uid] = node.snapshot_token
+
+    def _install_display(
+        self,
+        node: _ManagedWindowNode,
+        update: EvaluatedEntry,
+        spec: ToolProvenanceSpec | None,
+    ) -> None:
+        area = node.slicer_area
+        displayed = update.display
+        with (
+            node._suspend_descendant_propagation(),
+            node._suspend_snapshot_updates(),
+        ):
+            if displayed is None:
+                area.apply_filter_operation(None)
+            else:
+                area._apply_filter_result(
+                    displayed.data,
+                    displayed.filter.apply,
+                    view=displayed.filter,
+                    accept=True,
+                )
+        node._advance_displayed_snapshot_token(defer_refresh=True)
+        if displayed is None:
+            key = update.revision.revision_id
+        else:
+            key = displayed.revision.revision_id
+            self.revisions.adopt_result(
+                key, displayed.data, area.displayed_provenance_spec(spec), node.uid
+            )
+        node.bind_displayed_revision(key)
 
     def reload_problem(self, uid: str) -> str | None:
         for load in self.graph.plan_update(uid, command="reload").file_loads:

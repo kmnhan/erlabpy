@@ -2485,7 +2485,11 @@ class _ManagedWindowNode(QtCore.QObject):
 
         source_spec = self.source_spec
         graph = self.manager._operations.graph
-        history = graph.editable_history(self.uid) if graph.has_recipe(self.uid) else {}
+        history = (
+            graph.editable_history(self.uid)
+            if graph.has_recorded_derivation(self.uid)
+            else {}
+        )
         display_revision = graph.current_revision(self.uid) if history else None
         source_label_resolver = functools.partial(
             script_input_source_label,

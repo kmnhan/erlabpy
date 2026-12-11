@@ -62,6 +62,7 @@ from erlab.interactive.imagetool._provenance._graph import (
 )
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_code_trust_entries,
+    provenance_operation_requires_code_trust,
     script_replay_source_input_names,
 )
 from erlab.interactive.imagetool.manager._extensions._dialogs import (
@@ -939,6 +940,14 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         operations: tuple[ToolProvenanceOperation, ...],
     ) -> None:
+        graph = self._manager._operations.graph
+        if graph.has_recipe(node.uid) and all(
+            not isinstance(operation, ExtensionRoutineOperation)
+            and not provenance_operation_requires_code_trust(operation)
+            for operation in operations
+        ):
+            graph.append_operations(node.uid, operations, input_role="displayed")
+            return
         if node.parent_uid is not None and node.displayed_source_spec is not None:
             candidate = node.displayed_source_spec.append_replacement_operations(
                 *operations
@@ -1114,6 +1123,8 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         if self._source_child_parent_row(node, row):
             return False, "Delete the parent ImageTool row directly."
+        if row.application_id is not None:
+            return True, ""
         spec = self._display_spec_for_row(node, row, passive=passive)
         if spec is None:
             return False, "This row does not have replayable provenance."
@@ -1320,6 +1331,11 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         if not row.on_primary_chain:
             return False, "Open or edit this input to change its history."
+        if row.application_id is not None and (
+            row.application_id
+            == self._manager._operations.graph.display_filter_revision(node.uid)
+        ):
+            return False, "Already at this provenance step."
         recorded = self._recorded_revision_for_row(node, row)
         if recorded is not None:
             current = self._root_display_spec_for_row(node, row, passive=True)

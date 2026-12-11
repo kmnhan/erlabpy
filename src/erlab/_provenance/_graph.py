@@ -334,6 +334,7 @@ class EvaluatedEntry:
     data: xr.DataArray
     display: EvaluatedDisplay | None = None
     earlier: tuple[tuple[DataRevision, Recipe], ...] = ()
+    source_changed: bool = True
 
 
 @dataclass(frozen=True)
@@ -344,7 +345,12 @@ class _EntryResult:
     displayed: tuple[str, xr.DataArray]
 
     def for_host(
-        self, entry_id: str, revisions: dict[str, _StoredRevision], published: set[str]
+        self,
+        entry_id: str,
+        revisions: dict[str, _StoredRevision],
+        published: set[str],
+        *,
+        source_changed: bool,
     ) -> EvaluatedEntry:
         source_id, source_data = self.source
         shown_id, shown_data = self.displayed
@@ -391,6 +397,7 @@ class _EntryResult:
                 ),
             ),
             earlier,
+            source_changed=source_changed,
         )
 
 
@@ -1076,6 +1083,59 @@ class ProvenanceGraph:
             )
         return self._run(entry_id, recipe, is_cancelled=is_cancelled)
 
+    def append_operations(
+        self,
+        entry_id: str,
+        operations: Sequence[ToolProvenanceOperation],
+        *,
+        input_role: ScriptInputDataRole,
+    ) -> None:
+        """Apply unary operations to a recorded value and keep its live inputs."""
+        generation = self._write_generation()
+        entry = self._entries[entry_id]
+        binding = self._previous_input(entry, input_role)
+        plan = self._plan(Pin(binding.revision_id))
+        plan.observed[entry_id] = entry, self.is_stale(entry_id)
+        result = self._evaluate(plan)
+        _, data = result.values[plan.root]
+        stored = self._revisions[binding.revision_id]
+        execution = ExecutionSettings.capture()
+        for operation in operations:
+            key = uuid.uuid4().hex
+            stored = self._record_unary(
+                stored, key, operation, binding, execution=execution
+            )
+            application = typing.cast("Application", stored.record.producer)
+            data = protected_data(application.apply({binding.revision_id: data}))
+            result.revisions[key] = stored
+            binding = EarlierStep(key)
+        if not result.revisions:
+            return
+        raw = stored.record.revision_id, data
+        result.entries[entry_id] = _EntryResult(raw, raw)
+        if input_role == "source":
+            self._restore_history_display(
+                result, entry_id, self._revisions[entry.revision_id].display_filter
+            )
+
+        def check_current() -> None:
+            if self._generation != generation:
+                self._check_current(plan)
+
+        check_current()
+        # The unary chain preserves the same live edges as its initial input.
+        self._publish(
+            result,
+            recipes={entry_id: entry.recipe},
+            historical={entry_id} if plan.observed[entry_id][1] else set(),
+            check_current=check_current,
+        )
+
+    def display_filter_revision(self, entry_id: str) -> str | None:
+        """Find the accepted filter among the calculations for the displayed view."""
+        steps = self._display_steps(self._entries[entry_id])
+        return steps[len(steps) // 2][0] if steps else None
+
     def _editable_steps(self, entry_id: str) -> Iterator[_OwnedApplication]:
         """Walk this entry's recorded applications in dependency order."""
         entry = self._entries[entry_id]
@@ -1122,10 +1182,13 @@ class ProvenanceGraph:
             )
             for step in self._editable_steps(entry_id)
         }
+        filter_revision = self.display_filter_revision(entry_id)
         for revision, _ in self._display_steps(self._entries[entry_id]):
             view = typing.cast("Application", self._revisions[revision].record.producer)
             history[revision] = HistoryStep(
-                type(view.operation), view.inputs[0][1], editable=False
+                type(view.operation),
+                view.inputs[0][1],
+                editable=revision == filter_revision,
             )
         return history
 
@@ -1266,9 +1329,10 @@ class ProvenanceGraph:
         )
         return plan, result, stale
 
-    def _restore_history_display(self, uid: str, result: _Evaluation) -> None:
+    def _restore_history_display(
+        self, result: _Evaluation, uid: str, view: DisplayFilter | None
+    ) -> None:
         """Apply the accepted filter in the dimension order it originally used."""
-        view = self._revisions[self.current_revision(uid)].display_filter
         if view is None:
             return
         raw = result.entries[uid].source
@@ -1326,11 +1390,26 @@ class ProvenanceGraph:
             uid = change.entry_id
             if uid in recipes:
                 raise ValueError("Select one history step per ImageTool.")
-            edits = self._history_edits(change)
-            source = EarlierStep(self.source_revision(uid))
+            entry = self._entries[uid]
+            view = self._revisions[entry.revision_id].display_filter
+            if change.revision_id == self.display_filter_revision(uid):
+                if change.action == "revert":
+                    raise ValueError("Already at this provenance step.")
+                edits = _RetainedCalculation(entry.source_revision_id, entry.recipe)
+                if change.action == "delete":
+                    view = None
+                elif view is not None and change.operation is not None:
+                    view = replace(view, operation=change.operation)
+                else:
+                    raise ValueError("Editing a display filter requires an operation")
+            else:
+                edits = self._history_edits(change)
+            source = EarlierStep(entry.source_revision_id)
             if isinstance(edits, _RetainedCalculation):
                 plan, evaluated, stale = self._retain_history(uid, edits)
                 recipe = edits.recipe
+                if edits.revision_id == entry.source_revision_id:
+                    stale |= self.is_stale(uid)
             else:
                 recipe = edits[source].next
                 plan = self._plan(
@@ -1338,7 +1417,8 @@ class ProvenanceGraph:
                 )
                 evaluated = self._evaluate(plan)
                 stale = self._restore_edit_bindings(uid, evaluated, edits)
-            self._restore_history_display(uid, evaluated)
+            if change.action != "revert":
+                self._restore_history_display(evaluated, uid, view)
             if stale:
                 historical.add(uid)
             result.revisions.update(evaluated.revisions)
@@ -1797,6 +1877,15 @@ class ProvenanceGraph:
         parent_id: str | None = None,
     ) -> None:
         sources = {uid: self._sources(recipe) for uid, recipe in recipes.items()}
+        source_changes = set()
+        display_changes = set()
+        for target, value in result.entries.items():
+            old = self._entries.get(target)
+            if old is None or old.source_revision_id != value.source[0]:
+                source_changes.add(target)
+            elif old.revision_id != value.displayed[0]:
+                display_changes.add(target)
+
         if self._install is not None:
             published = {
                 key
@@ -1804,7 +1893,12 @@ class ProvenanceGraph:
                 for key in (value.source[0], value.displayed[0])
             }
             updates = tuple(
-                value.for_host(target, result.revisions, published)
+                value.for_host(
+                    target,
+                    result.revisions,
+                    published,
+                    source_changed=target in source_changes,
+                )
                 for target, value in result.entries.items()
             )
             installation = self._install(updates)
@@ -1848,13 +1942,18 @@ class ProvenanceGraph:
                 self._bind_entry(entry, source_data, data)
                 self._auto_errors.pop(target, None)
 
-            candidates = self._invalidate(set(result.entries))
+            candidates = self._invalidate(source_changes)
+            candidates.update(self._invalidate(display_changes, display_only=True))
             self._stale.difference_update(result.entries)
             for uid, recipe in recipes.items():
-                if recipe is not None and (
-                    uid in historical
-                    or sources[uid].keys() & (self._stale | recipes.keys())
-                    or self._earlier_input_changed(self._entries[uid].recipe or recipe)
+                if uid in historical or (
+                    recipe is not None
+                    and (
+                        sources[uid].keys() & (self._stale | recipes.keys())
+                        or self._earlier_input_changed(
+                            self._entries[uid].recipe or recipe
+                        )
+                    )
                 ):
                     self._stale.add(uid)
                     candidates.add(uid)
