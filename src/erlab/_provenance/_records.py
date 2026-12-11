@@ -130,23 +130,39 @@ class Recipe:
         *,
         execution: ExecutionSettings | None = None,
     ) -> None:
+        self._set_snapshot(
+            copy.deepcopy(operation),
+            copy.deepcopy(inputs),
+            execution or ExecutionSettings.capture(),
+        )
+
+    def _set_snapshot(
+        self,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[tuple[str, Binding], ...],
+        execution: ExecutionSettings,
+    ) -> None:
         from erlab._provenance._calls import WorkerCallOperation
 
-        settings = execution or ExecutionSettings.capture()
-        if isinstance(operation, WorkerCallOperation):
-            settings = operation.effective_settings(settings)
         _check_slots(operation, tuple(slot for slot, _ in inputs))
+        if isinstance(operation, WorkerCallOperation):
+            execution = operation.effective_settings(execution)
         object.__setattr__(
-            self,
-            "_settings",
-            _Settings(
-                _RecipeData(
-                    settings,
-                    copy.deepcopy(operation),
-                    copy.deepcopy(inputs),
-                )
-            ),
+            self, "_settings", _Settings(_RecipeData(execution, operation, inputs))
         )
+
+    @classmethod
+    def _from_snapshot(
+        cls,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[tuple[str, Binding], ...],
+        *,
+        execution: ExecutionSettings,
+    ) -> Recipe:
+        """Bind an operation and operands already owned by the graph."""
+        result = cls.__new__(cls)
+        result._set_snapshot(operation, inputs, execution)
+        return result
 
     @property
     def _captured(self) -> _RecipeData:
@@ -168,16 +184,9 @@ class Recipe:
         return bindings
 
     def _with_inputs(self, inputs: tuple[tuple[str, Binding], ...]) -> Recipe:
-        # Both callers use graph-owned operations and bindings.
-        operation = self._captured.operation
-        _check_slots(operation, tuple(slot for slot, _ in inputs))
-        result = copy.copy(self)
-        object.__setattr__(
-            result,
-            "_settings",
-            _Settings(_RecipeData(self._captured.execution, operation, inputs)),
+        return self._from_snapshot(
+            self._captured.operation, inputs, execution=self._captured.execution
         )
-        return result
 
     @classmethod
     def bind(

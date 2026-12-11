@@ -1170,8 +1170,8 @@ class ProvenanceGraph:
                     ),
                     execution=applied.execution,
                 )
-                pending = Recipe(
-                    operation,
+                pending = Recipe._from_snapshot(
+                    recorded._captured.operation,
                     tuple(
                         (slot, changed[slot] if slot in changed else previous[slot])
                         for slot in slots
@@ -1201,12 +1201,11 @@ class ProvenanceGraph:
                         next_inputs[slot] = EarlierStep(
                             key.revision_id, PendingRecipe(edits[key].next)
                         )
-                # Preserve the identity of each captured pending recipe.
-                recorded = Recipe(
+                recorded = Recipe._from_snapshot(
                     applied.operation,
-                    tuple((slot, Pin(key)) for slot, key in applied.inputs),
+                    tuple(recorded_inputs.items()),
                     execution=applied.execution,
-                )._with_inputs(tuple(recorded_inputs.items()))
+                )
                 pending = future._with_inputs(tuple(next_inputs.items()))
                 edits[step.key] = _EditedApplication(recorded, pending)
         if source in removed:

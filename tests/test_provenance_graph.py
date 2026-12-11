@@ -3021,3 +3021,29 @@ def test_deleting_the_only_operation_restores_its_input_checkpoint(graph):
     assert graph.entry("result").recipe is None
     assert graph.source_revision("signal") == original
     xr.testing.assert_identical(graph.data(original), xr.DataArray(3))
+
+
+@pytest.mark.parametrize("child_first", [False, True])
+def test_shared_history_edit_leaves_child_stale_until_it_uses_new_parent(
+    graph, child_first
+):
+    from erlab._provenance import HistoryChange
+
+    graph.add_source("scan", xr.DataArray(2))
+    old_parent = graph.derive("parent", Recipe.bind(Scale(3), Follow("scan")))
+    old_child = graph.derive("child", Recipe.bind(Scale(5), Follow("parent")))
+    changes = [
+        HistoryChange("parent", old_parent, "edit", Scale(4)),
+        HistoryChange("child", old_child, "edit", Scale(7)),
+    ]
+    graph.change_history(changes[::-1] if child_first else changes)
+    parent = graph.source_revision("parent")
+    child = graph.source_revision("child")
+    assert graph.revision(child).producer.inputs == (("data", old_parent),)
+    xr.testing.assert_identical(graph.data(child), xr.DataArray(42))
+    assert not graph.is_stale("parent")
+    assert graph.is_stale("child")
+    refreshed = graph.refresh("child")
+    assert graph.revision(refreshed).producer.inputs == (("data", parent),)
+    xr.testing.assert_identical(graph.data(refreshed), xr.DataArray(56))
+    assert not graph.is_stale("child")
