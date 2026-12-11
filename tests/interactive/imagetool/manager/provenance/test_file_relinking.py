@@ -9,6 +9,7 @@ from qtpy import QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
+from erlab._provenance import Follow
 from erlab._provenance._model import (
     DerivationEntry,
     FileLoadSource,
@@ -3553,7 +3554,7 @@ def test_manager_file_reload_restores_the_recorded_source_and_refreshes_its_view
         operations = manager._operations
         output = operations.submit(
             RenameOperation(name="spectrum"),
-            {"data": source.uid},
+            {"data": Follow(source.uid, "displayed")},
             placement="detach",
             make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="renamed",

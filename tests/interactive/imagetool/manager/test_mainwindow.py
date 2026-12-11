@@ -29,6 +29,7 @@ import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._window_layout as window_layout
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.utils
+from erlab._provenance import Follow
 from erlab._provenance import _model as provenance_model
 from erlab._provenance._code import _FIT_DATASET_MARKER
 from erlab._provenance._files import _LoadSourceDetails
@@ -11946,8 +11947,9 @@ def test_manager_graph_replace_and_refresh_arithmetic(
         graph = ops.graph
         result = ops.submit(
             ScaleByTwo(),
-            {"data": second.uid},
+            {"data": Follow(second.uid, "displayed")},
             placement="nest",
+            destination=second.uid,
             make_window=window,
             output_name="twice",
         )
@@ -11956,8 +11958,12 @@ def test_manager_graph_replace_and_refresh_arithmetic(
         xr.testing.assert_identical(graph.data(c0), values(2.0, 4.0))
         ops.submit(
             AddArrays(),
-            {"data": second.uid, "other": first.uid},
+            {
+                "data": Follow(second.uid, "displayed"),
+                "other": Follow(first.uid, "displayed"),
+            },
             placement="replace",
+            destination=second.uid,
             make_window=window,
             output_name="total",
         )
@@ -12072,7 +12078,10 @@ def test_manager_failed_graph_install_restores_prerequisites(
         def interpolate(source_uid):
             return ops.submit(
                 InterpolationFromInputOperation(),
-                {"data": source_uid, "target": grid_node.uid},
+                {
+                    "data": Follow(source_uid, "displayed"),
+                    "target": Follow(grid_node.uid, "displayed"),
+                },
                 placement="detach",
                 make_window=window,
                 output_name="interpolated",
@@ -12522,7 +12531,10 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
         ops = manager._operations
         result = ops.submit(
             InterpolationFromInputOperation(),
-            {"data": data.uid, "target": target.uid},
+            {
+                "data": Follow(data.uid, "displayed"),
+                "target": Follow(target.uid, "displayed"),
+            },
             placement="detach",
             make_window=window,
             output_name="interpolated",
@@ -12570,7 +12582,10 @@ def test_closed_follower_releases_inputs_as_each_window_changes(manager_context)
         ops = manager._operations
         result = ops.submit(
             InterpolationFromInputOperation(),
-            {"data": source.uid, "target": target.uid},
+            {
+                "data": Follow(source.uid, "displayed"),
+                "target": Follow(target.uid, "displayed"),
+            },
             placement="detach",
             make_window=window,
             output_name="interpolated",

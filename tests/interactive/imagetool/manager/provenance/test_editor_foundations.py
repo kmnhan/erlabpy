@@ -20,6 +20,7 @@ import erlab.interactive.imagetool.manager._extensions._dialogs as extension_dia
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
+from erlab._provenance import ProvenanceGraph
 from erlab._provenance._files import (
     _deserialize_loader_kwargs,
     _serialize_loader_kwargs,
@@ -1431,6 +1432,7 @@ def test_manager_source_bound_derivation_rows_are_metadata_only(
         source_display_spec=source_spec,
     )
     child.manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
         _parent_node=lambda _node: parent,
         _provenance_revisions=_ProvenanceRevisionStore(),
         _lineage_controller=types.SimpleNamespace(
