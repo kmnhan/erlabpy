@@ -1,6 +1,7 @@
 import collections
 import contextlib
 import functools
+import gc
 import io
 import json
 import os
@@ -20,7 +21,7 @@ import pytest
 import scipy.interpolate
 import xarray as xr
 import xarray_lmfit
-from qtpy import QtCore, QtWidgets
+from qtpy import PYSIDE6, QtCore, QtWidgets
 
 import erlab
 import erlab.interactive._fit2d as fit2d_module
@@ -41,6 +42,21 @@ from erlab.interactive.imagetool._provenance._operations import (
     ScriptCodeOperation,
 )
 from tests._qt_helpers import signal_receiver_count
+
+
+@pytest.fixture
+def _collect_qt_cycles_before_refit() -> None:
+    if not PYSIDE6:
+        return
+
+    # Release Qt cycles left by earlier tests before a fit worker can collect them.
+    app = QtWidgets.QApplication.instance()
+    deferred_delete = QtCore.QEvent.Type.DeferredDelete.value
+    if app is not None:
+        app.sendPostedEvents(None, deferred_delete)
+    gc.collect()
+    if app is not None:
+        app.sendPostedEvents(None, deferred_delete)
 
 
 def _exec_generated_code(code: str, **namespace_items: object) -> dict[str, object]:
@@ -4086,6 +4102,7 @@ def test_fit2d_restore_results_without_parameter_arrays(qtbot) -> None:
     assert restored._param_plot_names() == list(result.modelfit_results.item().params)
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 @pytest.mark.parametrize("operation", ["fit", "fit-20", "fit-up", "fit-down"])
 def test_fit2d_refit_after_peak_shape_change(qtbot, monkeypatch, operation) -> None:
     model = erlab.analysis.fit.models.MultiPeakModel(
@@ -4231,6 +4248,7 @@ def test_fit2d_refit_after_peak_shape_change(qtbot, monkeypatch, operation) -> N
     assert len(closed) == 1
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 @pytest.mark.parametrize("failure", ["serialize", "sync"])
 @pytest.mark.parametrize("operation", ["fit-20", "fit-up", "fit-down"])
 def test_fit2d_completion_failure_allows_refit(

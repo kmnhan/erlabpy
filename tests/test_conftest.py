@@ -119,9 +119,64 @@ def test_is_deleted_qt_wrapper_error_matches_deleted_wrapper_message() -> None:
     assert not _CONFTEST._is_deleted_qt_wrapper_error(RuntimeError("different error"))
 
 
-def test_collection_marker_hook_runs_before_xdist_loadgroup() -> None:
-    hook_options = _CONFTEST.pytest_collection_modifyitems.pytest_impl
-    assert hook_options["tryfirst"]
+def test_loadgroup_keeps_hdf5_cache_tests_on_one_worker(tmp_path) -> None:
+    (tmp_path / "conftest.py").write_text(
+        textwrap.dedent(
+            f"""\
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, {str(_CONFTEST.REPO_ROOT)!r})
+            from tests import conftest
+
+            conftest.REPO_ROOT = Path(__file__).parent
+            pytest_collection_modifyitems = conftest.pytest_collection_modifyitems
+            """
+        ),
+        encoding="utf-8",
+    )
+    plugins = tmp_path / "tests" / "io" / "plugins"
+    plugins.mkdir(parents=True)
+    for name in ("test_erpes", "test_maestro"):
+        (plugins / f"{name}.py").write_text(
+            textwrap.dedent(
+                """\
+                from pathlib import Path
+
+                def test_load(worker_id):
+                    Path(__file__).with_suffix(".worker").write_text(
+                        worker_id, encoding="utf-8"
+                    )
+                """
+            ),
+            encoding="utf-8",
+        )
+
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-n",
+            "2",
+            "--dist=loadgroup",
+            "-m",
+            "not gui",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    workers = {
+        (plugins / f"{name}.worker").read_text(encoding="utf-8")
+        for name in ("test_erpes", "test_maestro")
+    }
+    assert workers in ({"gw0"}, {"gw1"}), result.stdout
 
 
 def test_qtbot_teardown_drops_deleted_widget_wrappers(monkeypatch) -> None:
