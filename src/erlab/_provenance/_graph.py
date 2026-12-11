@@ -69,7 +69,9 @@ class _VisibleRevision:
 
 
 _Mode: typing.TypeAlias = typing.Literal["displayed", "refresh", "reload"]
-_Action: typing.TypeAlias = Recipe | FileLoad | Binding | tuple[str, xr.DataArray]
+_Action: typing.TypeAlias = (
+    Application | Recipe | FileLoad | Binding | tuple[str, xr.DataArray]
+)
 
 
 class _SupersededEvaluation(RuntimeError):
@@ -391,6 +393,14 @@ class ProvenanceGraph:
             raise KeyError(entry_id)
         return entry_id in self._stale
 
+    def _bound_revision(self, binding: Follow | Pin) -> str:
+        """Resolve the current operand, including the last display of a closed entry."""
+        if isinstance(binding, Pin):
+            return binding.revision_id
+        if (entry := self._entries.get(binding.entry_id)) is not None:
+            return entry.revision_id
+        return self._closed[binding.entry_id].record.revision_id
+
     def next_inputs(
         self, entry_id: str
     ) -> tuple[tuple[str, str | Follow | EarlierStep], ...]:
@@ -402,25 +412,12 @@ class ProvenanceGraph:
             return recipe.inputs
         inputs: list[tuple[str, str | Follow | EarlierStep]] = []
         for slot, binding in recipe._captured.inputs:
-            if isinstance(binding, Follow):
-                if binding.entry_id in self._closed:
-                    inputs.append(
-                        (slot, self._closed[binding.entry_id].record.revision_id)
-                    )
-                    continue
-                source = self._entries[binding.entry_id]
-                inputs.append(
-                    (
-                        slot,
-                        binding
-                        if binding.entry_id in self._stale
-                        else source.revision_id,
-                    )
-                )
-            elif isinstance(binding, Pin):
-                inputs.append((slot, binding.revision_id))
-            else:
+            if isinstance(binding, EarlierStep):
                 inputs.append((slot, copy.deepcopy(binding)))
+            elif isinstance(binding, Follow) and binding.entry_id in self._stale:
+                inputs.append((slot, binding))
+            else:
+                inputs.append((slot, self._bound_revision(binding)))
         return tuple(inputs)
 
     def data(self, revision_id: str) -> xr.DataArray:
@@ -805,13 +802,16 @@ class ProvenanceGraph:
         self._write_generation()
         entry = self._entries[entry_id]
         self._index_sources(entry_id, entry.recipe, set())
-        if self._followers.get(entry_id):
+        followers = self._followers.get(entry_id, set())
+        blocked_followers = followers if entry_id in self._stale else ()
+        if followers:
             self._closed[entry_id] = self._revisions[entry.revision_id]
         del self._entries[entry_id], self._entry_roots[entry_id]
         self._stale.discard(entry_id)
         self._auto_pending.pop(entry_id, None)
         self._auto_errors.pop(entry_id, None)
         self._generation += 1
+        self._queue_auto(blocked_followers)
 
     def file_source(self, path: str) -> FileSource:
         self._write_generation()
@@ -1056,18 +1056,10 @@ class ProvenanceGraph:
             for (_, source), (_, used) in zip(
                 stored.recipe._captured.inputs, applied.inputs, strict=True
             ):
-                if (
-                    isinstance(source, Follow)
-                    and (
-                        self._entries[source.entry_id].revision_id
-                        if source.entry_id in self._entries
-                        else self._closed[source.entry_id].record.revision_id
-                    )
-                    != used
-                ):
-                    return True
                 if isinstance(source, EarlierStep):
                     pending.append((source, used))
+                elif self._bound_revision(source) != used:
+                    return True
         return False
 
     def _descendants(self, entry_ids: Iterable[str]) -> set[str]:
@@ -1279,10 +1271,9 @@ class ProvenanceGraph:
                 parents[key] = self._revisions[key]
             captured.recipe = recipe
             captured.parents = tuple(parents.values())
-            historical = any(
-                isinstance(binding, Follow)
-                and binding.entry_id in self._entries
-                and self._entries[binding.entry_id].revision_id != used
+            historical = recipe._captured.execution != applied.execution or any(
+                not isinstance(binding, EarlierStep)
+                and self._bound_revision(binding) != used
                 for (_, binding), (_, used) in zip(
                     recipe.inputs, applied.inputs, strict=True
                 )
@@ -1353,15 +1344,17 @@ class ProvenanceGraph:
 
     def _plan_input(self, binding: Binding, *, mode: _Mode) -> _Action:
         if isinstance(binding, Follow):
-            if binding.entry_id in self._closed:
-                return Pin(self._closed[binding.entry_id].record.revision_id)
-            entry = self._entries[binding.entry_id]
-            if entry.recipe is not None and (
-                mode == "reload"
-                or (mode == "refresh" and binding.entry_id in self._stale)
+            entry = self._entries.get(binding.entry_id)
+            if (
+                entry is not None
+                and entry.recipe is not None
+                and (
+                    mode == "reload"
+                    or (mode == "refresh" and binding.entry_id in self._stale)
+                )
             ):
                 return entry.recipe
-            return Pin(entry.revision_id)
+            return Pin(self._bound_revision(binding))
         if isinstance(binding, EarlierStep):
             if mode != "displayed":
                 return self._earlier_recipe(binding)
@@ -1375,10 +1368,7 @@ class ProvenanceGraph:
         producer = stored.record.producer
         if not isinstance(producer, Application):
             raise TypeError(f"Revision {binding.revision_id!r} needs a checkpoint")
-        recipe = typing.cast("Recipe", stored.recipe)
-        return recipe._with_inputs(
-            tuple((slot, Pin(node)) for slot, node in producer.inputs),
-        )
+        return producer
 
     def _plan(
         self,
@@ -1451,6 +1441,8 @@ class ProvenanceGraph:
                 inputs = (step,)
             elif isinstance(step, Recipe):
                 inputs = tuple(source for _, source in step._captured.inputs)
+            elif isinstance(step, Application):
+                inputs = tuple(Pin(node) for _, node in step.inputs)
             dependencies[binding] = inputs
             pending.extend(inputs)
 
@@ -1480,6 +1472,10 @@ class ProvenanceGraph:
                 result.values[binding] = step
             elif isinstance(step, Binding):
                 result.values[binding] = result.values[step]
+            elif isinstance(step, Application):
+                revision_id = typing.cast("Pin", binding).revision_id
+                values = {node: result.values[Pin(node)][1] for _, node in step.inputs}
+                result.values[binding] = revision_id, step.apply(values)
             else:
                 try:
                     self._evaluate_step(
@@ -1539,16 +1535,8 @@ class ProvenanceGraph:
                 step._captured.operation, inputs, step._captured.execution
             )
             values = dict(result.values[source] for _, source in step._captured.inputs)
-            data = producer.apply(values)
-            if not isinstance(data, xr.DataArray):
-                raise TypeError("An operation must produce a DataArray")
-            if not isinstance(binding, Pin):
-                # A callback may return its own mutable buffers. Capture the result
-                # before handing it to a viewer or evaluating another step.
-                data = protected_data(data)
-        if isinstance(binding, Pin):
-            result.values[binding] = (binding.revision_id, data)
-            return
+            # Capture mutable results before the next step or the viewer uses them.
+            data = protected_data(producer.apply(values))
         revision_id = uuid.uuid4().hex
         result.values[binding] = (revision_id, data)
         parent_ids = self._recipe_revisions(step)

@@ -7,13 +7,13 @@ import keyword
 import typing
 from dataclasses import dataclass, field
 
+import xarray as xr
+
 from erlab._provenance._checkpoint import editable_data
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
-
-    import xarray as xr
 
     from erlab._provenance._checkpoint import FileVersion
     from erlab._provenance._model import FileReplayCall, ToolProvenanceOperation
@@ -208,24 +208,30 @@ class Application:
     def apply(self, values: Mapping[str, xr.DataArray]) -> xr.DataArray:
         from erlab._provenance._calls import CallOperation, MetadataSetterOperation
 
+        (_, primary), *others = self.inputs
         with self.local_execution.scope():
             if isinstance(self.operation, CallOperation):
                 operands = {slot: values[node] for slot, node in self.inputs}
-                return self.operation.evaluate(operands)
-            (_, primary), *others = self.inputs
-            if isinstance(self.operation, MetadataSetterOperation):
-                return self.operation.apply(values[primary])
-            # Legacy operations and callbacks can write into any operand.
-            # Repeated uses of the same revision share one isolated copy.
-            isolated = {
-                node: editable_data(values[node])
-                for node in dict.fromkeys(node for _, node in self.inputs)
-            }
-            if others:
-                return self.operation.apply_with_inputs(
-                    isolated[primary], {slot: isolated[node] for slot, node in others}
-                )
-            return self.operation.apply(isolated[primary])
+                result = self.operation.evaluate(operands)
+            elif isinstance(self.operation, MetadataSetterOperation):
+                result = self.operation.apply(values[primary])
+            else:
+                # Legacy callbacks can write into any operand. Repeated uses of the
+                # same revision share one isolated copy.
+                isolated = {
+                    node: editable_data(values[node])
+                    for node in dict.fromkeys(node for _, node in self.inputs)
+                }
+                if others:
+                    result = self.operation.apply_with_inputs(
+                        isolated[primary],
+                        {slot: isolated[node] for slot, node in others},
+                    )
+                else:
+                    result = self.operation.apply(isolated[primary])
+        if not isinstance(result, xr.DataArray):
+            raise TypeError("An operation must produce a DataArray")
+        return result
 
     def code(self, names: Mapping[str, str], *, output_name: str) -> str:
         """Emit the applied step using names for its exact input revisions."""

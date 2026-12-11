@@ -767,6 +767,29 @@ def test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites():
     assert not graph.is_stale("E")
 
 
+def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs():
+    callbacks = []
+    graph = ProvenanceGraph(schedule_auto=callbacks.append)
+    graph.add_source("A", xr.DataArray(1))
+    graph.add_source("D", xr.DataArray(10))
+    b = graph.derive("B", Recipe.bind(Scale(2), Follow("A")))
+    c = graph.derive("C", Recipe.bind(Add(), Follow("B"), other=Follow("D")), auto=True)
+    graph.replace("A", Recipe.bind(Scale(2), Follow("A")))
+    d = graph.replace("D", Recipe.bind(Scale(2), Follow("D")))
+    callbacks.pop()()
+    assert graph.current_revision("C") == c
+    assert graph.auto_blockers("C") == {"B"}
+    assert not callbacks
+
+    graph.remove_entry("B")
+    assert not graph.auto_blockers("C")
+    callbacks.pop()()
+    updated = graph.current_revision("C")
+    assert graph.revision(updated).producer.inputs == (("data", b), ("other", d))
+    xr.testing.assert_identical(graph.data(updated), xr.DataArray(22))
+    assert not graph.is_stale("C")
+
+
 def test_auto_failure_is_isolated_and_retried_on_next_change(graph):
     class FailOnTwo(Scale):
         def apply(self, data):
@@ -2155,6 +2178,28 @@ def test_recorded_code_preserves_each_steps_settings():
         xr.testing.assert_identical(graph.data(edited), expected)
         refreshed = graph.refresh("B")
         xr.testing.assert_identical(graph.data(refreshed), expected)
+
+        # A later recipe uses the new settings. The edited history still uses
+        # the settings that produced the selected result, even after Refresh.
+        operation = NormalizeOperation(dims=("x",), mode="min")
+        graph.set_recipe("B", Recipe.bind(operation, Follow("A")))
+        edited = graph.edit_application("B", refreshed, operation)
+        with graph.retain(edited):
+            assert graph.is_stale("B")
+            expected = source.copy(data=[0.0, 2.0])
+            xr.testing.assert_identical(graph.data(edited), expected)
+            current = graph.data(graph.refresh("B"))
+            assert not current.attrs
+            assert graph.is_virtual(edited)
+            xr.testing.assert_identical(graph.data(edited), expected)
+            code = full_code(
+                graph,
+                edited,
+                output_name="result",
+                source_names={original: "input_data"},
+            )
+            exec(code, scope)  # noqa: S102
+            xr.testing.assert_identical(scope["result"], expected)
         assert xr.get_options()["keep_attrs"] is False
 
 
@@ -2263,6 +2308,21 @@ def test_closed_producer_retains_last_displayed_revision_for_each_slot(graph, co
             query("sum")
     with pytest.raises(KeyError, match=updated):
         graph.is_virtual(updated)
+
+
+def test_historical_edit_keeps_the_closed_inputs_last_revision_for_refresh(graph):
+    original = graph.add_source("A", xr.DataArray(1))
+    b = graph.derive("B", Recipe.bind(Scale(2), Follow("A")))
+    last = graph.replace("A", Recipe.bind(Scale(10), Follow("A")))
+    graph.remove_entry("A")
+
+    edited = graph.edit_application("B", b, Scale(3))
+    assert graph.revision(edited).producer.inputs == (("data", original),)
+    assert graph.next_inputs("B") == (("data", last),)
+    assert graph.is_stale("B")
+    xr.testing.assert_identical(graph.data(edited), xr.DataArray(3))
+    xr.testing.assert_identical(graph.data(graph.refresh("B")), xr.DataArray(30))
+    assert not graph.is_stale("B")
 
 
 def test_checkpoint_notifications_and_editor_errors_preserve_current_data(graph):
