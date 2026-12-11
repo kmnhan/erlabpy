@@ -19,6 +19,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance import Follow
 from erlab._provenance._code import _provenance_value_code
 from erlab._provenance._model import (
     ToolProvenanceOperation,
@@ -3648,13 +3649,15 @@ class InterpolationDialog(DataTransformDialog):
 
         manager._operations.submit(
             operation,
-            {"data": current_node.uid, "target": uid},
+            {
+                "data": Follow(current_node.uid, "displayed"),
+                "target": Follow(uid, "displayed"),
+            },
             placement=self.launch_mode,
+            destination=None if self.launch_mode == "detach" else current_node.uid,
             make_window=make_window,
             output_name="interpolated",
         )
-        if self.launch_mode == "replace":
-            manager._sigDataReplaced.emit()
 
     @QtCore.Slot()
     def accept(self) -> None:

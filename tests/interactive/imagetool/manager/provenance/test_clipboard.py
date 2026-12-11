@@ -15,7 +15,7 @@ import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab._provenance import ProvenanceGraph
+from erlab._provenance import Follow, ProvenanceGraph
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -2027,7 +2027,10 @@ def test_copied_interpolation_uses_file_backed_target_history_in_another_manager
         for dimensions in (("x",), None):
             uid = manager._operations.submit(
                 InterpolationFromInputOperation(dimensions=dimensions),
-                {"data": source.uid, "target": target.uid},
+                {
+                    "data": Follow(source.uid, "displayed"),
+                    "target": Follow(target.uid, "displayed"),
+                },
                 placement="detach",
                 make_window=lambda data: itool(data, manager=False, execute=False),
                 output_name="interpolated",

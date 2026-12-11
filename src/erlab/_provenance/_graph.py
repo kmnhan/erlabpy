@@ -209,6 +209,8 @@ class _Plan:
                 continue
             if isinstance(step, Recipe | FileLoad | Follow | EarlierStep):
                 if isinstance(binding, Follow):
+                    if binding.role == "source":
+                        continue  # The displayed request publishes both roles.
                     entries.append(binding.entry_id)
                 else:
                     earlier.append(copy.deepcopy(binding))
@@ -330,7 +332,7 @@ class ProvenanceGraph:
             weakref.WeakValueDictionary()
         )
         self._entries: dict[str, ImageToolEntry] = {}
-        self._closed: dict[str, _StoredRevision] = {}
+        self._closed: dict[str, dict[ScriptInputDataRole, _StoredRevision]] = {}
         self._revisions: weakref.WeakValueDictionary[str, _StoredRevision] = (
             weakref.WeakValueDictionary()
         )
@@ -340,7 +342,7 @@ class ProvenanceGraph:
         self._displayed: weakref.WeakValueDictionary[str, _VisibleRevision] = (
             weakref.WeakValueDictionary()
         )
-        self._followers: dict[str, set[str]] = {}
+        self._followers: dict[str, dict[str, set[ScriptInputDataRole]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
         self._schedule_auto = schedule_auto
@@ -370,7 +372,7 @@ class ProvenanceGraph:
         return self._entries[entry_id].source_revision_id
 
     def followed_entries(self, entry_id: str) -> set[str]:
-        return self._sources(self._entries[entry_id].recipe)
+        return set(self._sources(self._entries[entry_id].recipe))
 
     def has_followers(self, entry_id: str) -> bool:
         return bool(self._followers.get(entry_id))
@@ -419,12 +421,16 @@ class ProvenanceGraph:
         return entry_id in self._stale
 
     def _bound_revision(self, binding: Follow | Pin) -> str:
-        """Resolve the current operand, including the last display of a closed entry."""
+        """Resolve the selected role, including its last revision in a closed entry."""
         if isinstance(binding, Pin):
             return binding.revision_id
         if (entry := self._entries.get(binding.entry_id)) is not None:
-            return entry.revision_id
-        return self._closed[binding.entry_id].record.revision_id
+            return (
+                entry.source_revision_id
+                if binding.role == "source"
+                else entry.revision_id
+            )
+        return self._closed[binding.entry_id][binding.role].record.revision_id
 
     def next_inputs(
         self, entry_id: str
@@ -676,7 +682,7 @@ class ProvenanceGraph:
         | None = None,
         auto: bool = False,
         ancestors: Sequence[_StoredRevision] = (),
-        sources: set[str] | None = None,
+        sources: dict[str, set[ScriptInputDataRole]] | None = None,
         stale: bool = False,
     ) -> None:
         source_id = stored.record.revision_id
@@ -866,18 +872,21 @@ class ProvenanceGraph:
             replace(entry, revision_id=key), self._displayed[base_id].data, values
         )
         self._generation += 1
-        self._queue_auto(self._invalidate({entry_id}))
+        self._queue_auto(self._invalidate({entry_id}, display_only=True))
         return key
 
     def remove_entry(self, entry_id: str) -> None:
-        """Close a window. Followers retain its last displayed revision."""
+        """Close a window and keep its last revisions for live input bindings."""
         self._write_generation()
         entry = self._entries[entry_id]
-        self._index_sources(entry_id, entry.recipe, set())
-        followers = self._followers.get(entry_id, set())
+        self._index_sources(entry_id, entry.recipe, {})
+        followers = self._followers.get(entry_id, {})
         blocked_followers = followers if entry_id in self._stale else ()
         if followers:
-            self._closed[entry_id] = self._revisions[entry.revision_id]
+            self._closed[entry_id] = {
+                "source": self._revisions[entry.source_revision_id],
+                "displayed": self._revisions[entry.revision_id],
+            }
         del self._entries[entry_id], self._entry_roots[entry_id]
         self._stale.discard(entry_id)
         self._auto_pending.pop(entry_id, None)
@@ -923,14 +932,18 @@ class ProvenanceGraph:
         current = self._entries[entry_id]
         recipe = copy.deepcopy(recipe)
         if isinstance(recipe, Recipe):
-            # Reading the target consumes its displayed value. On the next refresh,
-            # replay its previous producer, or pin an irreplaceable source.
-            prior = self._previous_input(current, "displayed")
+            # Capture each use of the target before replacing it. Other windows
+            # stay live regardless of their position in the argument list.
+            previous: dict[Binding, Binding] = {
+                binding: self._previous_input(current, binding.role)
+                for binding in dict.fromkeys(b for _, b in recipe._captured.inputs)
+                if isinstance(binding, Follow) and binding.entry_id == entry_id
+            }
             recipe = recipe._with_inputs(
                 tuple(
-                    (slot, prior if binding == Follow(entry_id) else binding)
+                    (slot, previous.get(binding, binding))
                     for slot, binding in recipe._captured.inputs
-                ),
+                )
             )
         return self._run(entry_id, recipe, is_cancelled=is_cancelled)
 
@@ -1045,10 +1058,12 @@ class ProvenanceGraph:
             choose_destination=choose_destination,
         )
 
-    def _sources(self, recipe: Recipe | FileLoad | None) -> set[str]:
+    def _sources(
+        self, recipe: Recipe | FileLoad | None
+    ) -> dict[str, set[ScriptInputDataRole]]:
         """Find entries followed directly or through an earlier producing step."""
         pending = [recipe]
-        sources: set[str] = set()
+        sources: dict[str, set[ScriptInputDataRole]] = {}
         visited: set[EarlierStep] = set()
         while pending:
             step = pending.pop()
@@ -1063,7 +1078,7 @@ class ProvenanceGraph:
                             and binding.entry_id not in self._closed
                         ):
                             raise KeyError(binding.entry_id)
-                        sources.add(binding.entry_id)
+                        sources.setdefault(binding.entry_id, set()).add(binding.role)
                     elif isinstance(binding, Pin):
                         if binding.revision_id not in self._revisions:
                             raise KeyError(binding.revision_id)
@@ -1146,12 +1161,15 @@ class ProvenanceGraph:
                     pending.append(child)
         return descendants
 
-    def _invalidate(self, changed: set[str]) -> set[str]:
+    def _invalidate(self, changed: set[str], *, display_only: bool = False) -> set[str]:
         """Mark followers stale and collect Auto candidates along the affected paths."""
         pending = list(changed)
         candidates: set[str] = set()
         while pending:
-            for child in self._followers.get(pending.pop(), ()):
+            source = pending.pop()
+            for child, roles in self._followers.get(source, {}).items():
+                if display_only and source in changed and "displayed" not in roles:
+                    continue
                 if child in changed:
                     continue
                 if self._entries[child].auto:
@@ -1170,7 +1188,7 @@ class ProvenanceGraph:
 
     def auto_blockers(self, entry_id: str) -> frozenset[str]:
         """Return stale sources that Auto must wait for before refreshing this entry."""
-        return frozenset(self._sources(self._entries[entry_id].recipe) & self._stale)
+        return frozenset(self.followed_entries(entry_id) & self._stale)
 
     def _queue_auto(self, candidates: Iterable[str]) -> None:
         for entry_id in candidates:
@@ -1235,28 +1253,35 @@ class ProvenanceGraph:
             self._auto_scheduled = False
         self._queue_auto(next_pass)
 
-    def _check_recipe(self, entry_id: str, recipe: object) -> set[str]:
+    def _check_recipe(
+        self, entry_id: str, recipe: object
+    ) -> dict[str, set[ScriptInputDataRole]]:
         if not isinstance(recipe, Recipe | FileLoad):
             raise TypeError("Expected an operation recipe or a file load")
         sources = self._sources(recipe)
         if sources and (
-            entry_id in sources or not sources.isdisjoint(self._descendants([entry_id]))
+            entry_id in sources
+            or not sources.keys().isdisjoint(self._descendants([entry_id]))
         ):
             raise ValueError("Refresh bindings would create a cycle")
         return sources
 
     def _index_sources(
-        self, entry_id: str, old: Recipe | FileLoad | None, sources: set[str]
+        self,
+        entry_id: str,
+        old: Recipe | FileLoad | None,
+        sources: dict[str, set[ScriptInputDataRole]],
     ) -> None:
         previous = self._sources(old)
-        for source in previous - sources:
+        for source in previous.keys() - sources.keys():
             followers = self._followers[source]
-            followers.remove(entry_id)
+            del followers[entry_id]
             if not followers:
                 del self._followers[source]
                 self._closed.pop(source, None)
-        for source in sources - previous:
-            self._followers.setdefault(source, set()).add(entry_id)
+        for source, roles in sources.items():
+            if roles != previous.get(source):
+                self._followers.setdefault(source, {})[entry_id] = roles
 
     def _check_current(self, plan: _Plan) -> None:
         for target, (observed, stale) in plan.observed.items():
@@ -1403,7 +1428,7 @@ class ProvenanceGraph:
                 and recipe is not None
                 and (
                     historical
-                    or sources & self._stale
+                    or sources.keys() & self._stale
                     or self._earlier_input_changed(recipe)
                 )
             ):
@@ -1425,6 +1450,9 @@ class ProvenanceGraph:
                     or (mode == "refresh" and binding.entry_id in self._stale)
                 )
             ):
+                # Refresh the window once, even if other slots use its display.
+                if binding.role == "source":
+                    return Follow(binding.entry_id)
                 return entry.recipe
             return Pin(self._bound_revision(binding))
         if isinstance(binding, EarlierStep):
@@ -1547,7 +1575,14 @@ class ProvenanceGraph:
             if isinstance(step, tuple):
                 result.values[binding] = step
             elif isinstance(step, Binding):
-                result.values[binding] = result.values[step]
+                if (
+                    isinstance(binding, Follow)
+                    and binding.role == "source"
+                    and isinstance(step, Follow)
+                ):
+                    result.values[binding] = result.entries[step.entry_id].source
+                else:
+                    result.values[binding] = result.values[step]
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
                 values = {node: result.values[Pin(node)][1] for _, node in step.inputs}
@@ -1566,7 +1601,11 @@ class ProvenanceGraph:
                         else None
                     )
                     raise MissingFileSource(step.source, displayed, exc) from exc
-            if isinstance(binding, Follow) and not isinstance(step, Pin):
+            if (
+                isinstance(binding, Follow)
+                and binding.role == "displayed"
+                and not isinstance(step, Pin)
+            ):
                 # A live entry publishes both roles even when a producer was shared.
                 shown = result.values[binding]
                 raw = shown

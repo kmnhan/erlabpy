@@ -29,6 +29,7 @@ import erlab.interactive.imagetool.manager._workspace._state as workspace_state
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.viewer as imagetool_viewer
+from erlab._provenance import Follow
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -447,7 +448,10 @@ def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
             uids.append(
                 manager._operations.submit(
                     operation,
-                    {"data": uids[-2], "target": uids[-1]},
+                    {
+                        "data": Follow(uids[-2], "displayed"),
+                        "target": Follow(uids[-1], "displayed"),
+                    },
                     placement="detach",
                     make_window=lambda data: itool(data, manager=False, execute=False),
                     output_name="interpolated",

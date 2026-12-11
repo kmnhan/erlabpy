@@ -16,7 +16,11 @@ if typing.TYPE_CHECKING:
     from collections.abc import Mapping
 
     from erlab._provenance._checkpoint import FileVersion
-    from erlab._provenance._model import FileReplayCall, ToolProvenanceOperation
+    from erlab._provenance._model import (
+        FileReplayCall,
+        ScriptInputDataRole,
+        ToolProvenanceOperation,
+    )
 
 
 def check_id(identifier: object) -> None:
@@ -32,9 +36,14 @@ def check_id(identifier: object) -> None:
 
 @dataclass(frozen=True)
 class Follow:
-    """Use the revision displayed by this entry."""
+    """Follow the source or displayed revision of an ImageTool entry."""
 
     entry_id: str
+    role: ScriptInputDataRole = "displayed"
+
+    def __post_init__(self) -> None:
+        if self.role not in ("source", "displayed"):
+            raise ValueError(f"Unknown ImageTool input role {self.role!r}")
 
 
 @dataclass(frozen=True)

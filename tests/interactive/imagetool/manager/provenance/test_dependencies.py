@@ -19,6 +19,7 @@ import erlab.interactive.imagetool.manager._dependency as manager_dependency
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
+from erlab._provenance import Follow
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -6744,7 +6745,10 @@ def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
             return manager._node_for_target(
                 manager._operations.submit(
                     InterpolationFromInputOperation(),
-                    {"data": primary.uid, "target": grid.uid},
+                    {
+                        "data": Follow(primary.uid, "displayed"),
+                        "target": Follow(grid.uid, "displayed"),
+                    },
                     placement="detach",
                     make_window=window,
                     output_name="interpolated",
@@ -6765,6 +6769,77 @@ def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
         }
         assert previous.uid in tracker.dependent_uids(source.uid)
         assert tracker.would_create_script_input_cycle(source.uid, inputs)
+
+
+@pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
+def test_managed_submission_uses_shift_source_roles_and_explicit_destination(
+    qtbot, manager_context, placement
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.analysis.transform import shift
+    from erlab.interactive.imagetool.dialogs import ShiftDialog
+
+    signal = xr.DataArray(
+        10.0 + np.arange(15.0).reshape(3, 5),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.linspace(-0.2, 0.2, 5)},
+    )
+    offsets = xr.DataArray([0.0, 0.1, -0.1], dims="x", coords={"x": np.arange(3)})
+
+    def window(array):
+        return itool(array, manager=False, execute=False)
+
+    with manager_context() as manager:
+        source, offset = [
+            manager._node_for_target(manager.add_imagetool(window(array), show=False))
+            for array in (signal, offsets)
+        ]
+        source.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("eV",), mode="min")
+        )
+        offset.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        dialog = ShiftDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.shift_source_combo.setCurrentIndex(
+            dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+        )
+        dialog.shift_tool_selector.set_current_uid(offset.uid)
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        reference = manager._child_node(source._childtool_indices[-1])
+        expected = shift(signal, -offsets, along="eV")
+        xr.testing.assert_identical(reference.slicer_area.displayed_data, expected)
+
+        # Replace or nest at the second operand, preserving argument order.
+        operands = {
+            "data": Follow(source.uid, "source"),
+            "shift": Follow(offset.uid, "source"),
+        }
+        graph = manager._operations.graph
+        uid = manager._operations.submit(
+            reference.provenance_spec.steps[0].operation,
+            operands,
+            placement=placement,
+            destination=None if placement == "detach" else offset.uid,
+            make_window=window,
+            output_name="shifted",
+        )
+        output = manager._node_for_target(uid)
+        xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
+        assert (uid == offset.uid) == (placement == "replace")
+        assert graph.entry(uid).parent_id == (
+            offset.uid if placement == "nest" else None
+        )
+        assert graph.revision(graph.current_revision(uid)).producer.inputs[0] == (
+            "data",
+            graph.source_revision(source.uid),
+        )
+        # Clearing a display-only filter leaves the raw input unchanged.
+        source.slicer_area.apply_filter_operation(None)
+        assert not graph.is_stale(uid)
+        xr.testing.assert_identical(graph.data(graph.refresh(uid)), expected)
 
 
 @pytest.mark.parametrize("is_imagetool", [False, True])

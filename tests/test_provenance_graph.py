@@ -2733,6 +2733,49 @@ def test_filtered_entry_keeps_source_recipe_and_historical_display(graph):
         assert graph.is_stale("C")
 
 
+def test_input_roles_track_only_changes_to_the_selected_data(graph):
+    graph.add_source("input", xr.DataArray(2))
+    graph.derive("filtered", Recipe.bind(Scale(3), Follow("input")))
+    raw = Follow("filtered", "source")
+    shown = Follow("filtered", "displayed")
+    graph.derive("raw_copy", Recipe.bind(Scale(1), raw))
+    graph.derive("sum", Recipe.bind(Add(), raw, other=shown))
+
+    graph.set_display_operation("filtered", Scale(4))
+    assert not graph.is_stale("raw_copy")
+    assert graph.is_stale("sum")
+    assert graph.data(graph.refresh("sum")).item() == 30
+
+    graph.replace("input", Recipe.bind(Scale(5), Follow("input")))
+    assert graph.is_stale("raw_copy")
+    result = graph.refresh("sum")
+    expected_inputs = (
+        ("data", graph.source_revision("filtered")),
+        ("other", graph.current_revision("filtered")),
+    )
+    assert graph.revision(result).producer.inputs == expected_inputs
+    assert graph.data(result).item() == 150
+    graph.remove_entry("filtered")
+    assert graph.next_inputs("sum") == expected_inputs
+    assert graph.data(graph.reload("raw_copy")).item() == 30
+    assert graph.data(graph.refresh("sum")).item() == 150
+
+
+def test_replace_uses_the_role_of_each_reference_to_the_destination(graph):
+    graph.add_source("input", xr.DataArray(2))
+    graph.derive("result", Recipe.bind(Scale(3), Follow("input")))
+    graph.set_display_operation("result", Scale(4))
+    replaced = graph.replace(
+        "result",
+        Recipe.bind(
+            Add(), Follow("result", "source"), other=Follow("result", "displayed")
+        ),
+    )
+    assert graph.data(replaced).item() == 30
+    graph.replace("input", Recipe.bind(Scale(5), Follow("input")))
+    assert graph.data(graph.refresh("result")).item() == 150
+
+
 def test_replace_filtered_entry_consumes_display_and_refreshes_its_source(graph):
     source = xr.DataArray([1.0, 2.0], dims="x")
     graph.add_source("A", source)

@@ -341,34 +341,41 @@ class _ManagedOperations:
     def submit(
         self,
         operation: ToolProvenanceOperation,
-        inputs: Mapping[str, str],
+        inputs: Mapping[str, Follow],
         *,
         placement: typing.Literal["nest", "detach", "replace"],
+        destination: str | None = None,
         make_window: Callable[[xr.DataArray], ImageTool],
         output_name: str,
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
-        primary = inputs["data"]
-        for uid in dict.fromkeys(inputs.values()):
-            self.observe(self.manager._node_for_target(uid))
-        bound = Recipe(
-            operation,
-            tuple(
-                (slot, Follow(inputs[slot]))
-                for slot in ("data", *operation.input_slots())
-            ),
+        bound = Recipe.bind(operation, **inputs)
+        uids = {binding.entry_id for binding in inputs.values()}
+        if placement == "detach":
+            if destination is not None:
+                raise ValueError("A top-level result has no destination window.")
+        elif destination is None:
+            raise ValueError("A child or replacement needs a destination window.")
+        else:
+            uids.add(destination)
+        uid = (
+            typing.cast("str", destination)
+            if placement == "replace"
+            else self.manager._next_node_uid()
         )
-        uid = primary if placement == "replace" else self.manager._next_node_uid()
-        parent = primary if placement == "nest" else None
-        self._placements[uid] = _Placement(parent, make_window, output_name)
+        parent = destination if placement == "nest" else None
         try:
+            for target in uids:
+                self.observe(self.manager._node_for_target(target))
+            self._placements[uid] = _Placement(parent, make_window, output_name)
             if placement == "replace":
                 self.graph.replace(uid, bound)
+                self.manager._sigDataReplaced.emit()
             else:
                 self.graph.derive(uid, bound, parent_id=parent)
         finally:
-            del self._placements[uid]
-            self._release_unused_inputs(set(inputs.values()))
+            self._placements.pop(uid, None)
+            self._release_unused_inputs(uids)
         return uid
 
     def _legacy_projection(
@@ -397,7 +404,9 @@ class _ManagedOperations:
                     follow_source=node is not None,
                     revision_id=revision,
                     resolved_revision_id=revision,
-                    data_role="displayed",
+                    data_role=binding.role
+                    if isinstance(binding, Follow)
+                    else "displayed",
                     provenance_from_revision=self.revisions.has_provenance(revision),
                 )
             )
