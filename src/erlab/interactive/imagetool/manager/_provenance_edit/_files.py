@@ -49,6 +49,7 @@ class _FileLoadBatchPeer:
     script_input_path: tuple[int, ...] = ()
     display_label: str | None = None
     preserve_loader: bool = False
+    revision_id: str | None = None
 
     @property
     def target_id(self) -> str:
@@ -487,6 +488,9 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
         return self._provenance_spec_for(
             path=self.file_path(),
             selection=self._selection,
+            cast_float64=(
+                self._replay_call is not None and self._replay_call.cast_float64
+            ),
             active_name=active_name,
             replay_steps=replay_steps,
         )
@@ -504,6 +508,7 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
         return self._provenance_spec_for(
             path=self._peer_path(peer),
             selection=replay_call.selection,
+            cast_float64=replay_call.cast_float64,
             active_name=_file_load_edit_active_name(peer.spec),
             replay_steps=() if peer.spec.kind == "script" else peer.spec.steps,
         )
@@ -513,6 +518,7 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
         *,
         path: pathlib.Path,
         selection: FileDataSelection,
+        cast_float64: bool,
         active_name: str,
         replay_steps: tuple[ReplayStep, ...],
     ) -> ToolProvenanceSpec:
@@ -525,8 +531,7 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
                 (func, kwargs, selection),
             )
         spec = _load_provenance_from_file_details(
-            path,
-            (func, kwargs, selection),
+            path, (func, kwargs, selection), cast_float64=cast_float64
         )
         if spec is None:
             raise RuntimeError("Selected loader cannot be replayed")

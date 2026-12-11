@@ -16,7 +16,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab._provenance import Application, Follow, HistoryChange
+from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -68,6 +68,7 @@ from erlab.interactive.imagetool._provenance._trust import (
 from erlab.interactive.imagetool.manager._extensions._dialogs import (
     _ExtensionParameterDialog,
 )
+from erlab.interactive.imagetool.manager._operation_graph import _describe_file_load
 from erlab.interactive.imagetool.manager._provenance_edit._editors import (
     _NATIVE_TERMINAL_CURRENT_DATA_EDITORS,
     _ConcatOperationEditDialog,
@@ -103,6 +104,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance import DataRevision
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive._code_trust._core import CodeTrustEntry
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -2323,20 +2325,39 @@ class _ProvenanceEditController:
         spec = self._root_display_spec_for_row(node, row, passive=passive)
         if spec is None or not row.script_input_path:
             return spec
+        operations = self._manager._operations
+        if (
+            row.application_id is not None
+            and row.replay_ref is not None
+            and row.replay_ref.kind == "file_load"
+            and operations.graph.has_recorded_derivation(node.uid)
+        ):
+            return self._script_input_path_spec(
+                spec,
+                row.script_input_path,
+                input_history=functools.partial(
+                    operations.input_history,
+                    history=operations.graph.editable_history(node.uid),
+                ),
+            )
         return self._script_input_path_spec(spec, row.script_input_path)
 
     def _script_input_path_spec(
         self,
         spec: ToolProvenanceSpec,
         path: tuple[int, ...],
+        *,
+        input_history: (
+            Callable[[ScriptInput], ToolProvenanceSpec | None] | None
+        ) = None,
     ) -> ToolProvenanceSpec | None:
+        if input_history is None:
+            input_history = self._manager._provenance_revisions.input_history
         current = spec
         for index in path:
             if index < 0 or index >= len(current.replay_inputs):
                 return None
-            nested = self._manager._provenance_revisions.input_history(
-                current.replay_inputs[index]
-            )
+            nested = input_history(current.replay_inputs[index])
             if nested is None:
                 return None
             current = nested
@@ -2410,12 +2431,39 @@ class _ProvenanceEditController:
             replacement,
         )
 
+    @staticmethod
+    def _recorded_file_load_target(
+        node: _ImageToolWrapper | _ManagedWindowNode, revision: DataRevision
+    ) -> _FileLoadBatchPeer:
+        file = revision.producer
+        if not isinstance(file, FileLoad):
+            raise TypeError("The recorded revision is not a file load")
+        path = pathlib.Path(file.source.path)
+        _, spec = _describe_file_load(path, file.call)
+        load_source = spec.file_load_source
+        if load_source is None:
+            raise RuntimeError("The recorded file load is not available")
+        return _FileLoadBatchPeer(
+            node=node,
+            scope="display",
+            spec=spec,
+            original_path=path,
+            loader_summary=_loader_summary(load_source),
+            revision_id=revision.revision_id,
+        )
+
     def _file_load_targets(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         scope: typing.Literal["display", "source"],
         spec: ToolProvenanceSpec | None,
     ) -> tuple[_FileLoadBatchPeer, ...]:
+        graph = self._manager._operations.graph
+        if graph.has_recipe(node.uid):
+            return tuple(
+                self._recorded_file_load_target(node, revision)
+                for revision in graph.owned_file_loads(node.uid)
+            )
         targets: list[_FileLoadBatchPeer] = []
         self._append_file_load_targets(
             targets,
@@ -2475,9 +2523,13 @@ class _ProvenanceEditController:
         path: pathlib.Path,
     ) -> _FileLoadBatchPeer | None:
         target_path = _normalized_path(path)
-        for target in self._file_load_targets(node, scope, spec):
-            if _normalized_path(target.original_path) == target_path:
-                return target
+        matches = [
+            target
+            for target in self._file_load_targets(node, scope, spec)
+            if _normalized_path(target.original_path) == target_path
+        ]
+        if matches and (matches[0].revision_id is None or len(matches) == 1):
+            return matches[0]
         return None
 
     def _missing_file_load_repair_peers(
@@ -2513,6 +2565,49 @@ class _ProvenanceEditController:
             raise RuntimeError("Matching file load has no root provenance")
         return root
 
+    def _native_file_load_source_edit_target(
+        self,
+        node: _ImageToolWrapper | _ManagedWindowNode,
+        path: pathlib.Path,
+    ) -> tuple[_FileLoadBatchPeer | None, str]:
+        graph = self._manager._operations.graph
+        used = {
+            revision.revision_id
+            for revision in graph.recorded_lineage(graph.current_revision(node.uid))
+        }
+        target_path = _normalized_path(path)
+        pending = [node.uid]
+        visited = set()
+        matched: tuple[_ImageToolWrapper | _ManagedWindowNode, DataRevision] | None = (
+            None
+        )
+        while pending:
+            uid = pending.pop()
+            if uid in visited or uid not in graph:
+                continue
+            visited.add(uid)
+            pending.extend(graph.followed_entries(uid))
+            owner = self._manager._tool_graph.nodes.get(uid)
+            if owner is None or not self._node_editable(owner):
+                continue
+            for revision in graph.owned_file_loads(uid):
+                file = revision.producer
+                if (
+                    not isinstance(file, FileLoad)
+                    or revision.revision_id not in used
+                    or _normalized_path(pathlib.Path(file.source.path)) != target_path
+                ):
+                    continue
+                if matched is not None:
+                    return None, "Select an individual file load in History."
+                matched = owner, revision
+        if matched is None:
+            return None, "This source was not recorded as an editable file-load step."
+        return (
+            self._recorded_file_load_target(*matched),
+            "Select the current source file and update the recorded file-load step.",
+        )
+
     def _file_load_source_edit_target(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
@@ -2523,6 +2618,11 @@ class _ProvenanceEditController:
         _FileLoadBatchPeer | None,
         str,
     ]:
+        if self._manager._operations.graph.has_recipe(node.uid):
+            target, reason = self._native_file_load_source_edit_target(node, path)
+            if target is not None:
+                return target.node, target.scope, target, reason
+            return None, None, None, reason
         source_bound = node.parent_uid is not None and node.source_spec is not None
         candidates: tuple[
             tuple[
@@ -2547,7 +2647,7 @@ class _ProvenanceEditController:
                 return None, None, None, "This file load step cannot be replayed."
             return (
                 node,
-                scope,
+                target.scope,
                 target,
                 "Select the current source file and update the recorded "
                 "file-load step.",
@@ -2607,6 +2707,7 @@ class _ProvenanceEditController:
                 target.spec,
                 where="validating the edited file-load provenance",
                 row=row,
+                file_revision=target.revision_id,
                 batch_peers=self._file_load_batch_peers(
                     edit_node, target.spec, row=row
                 ),
@@ -2633,7 +2734,15 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         row: _ProvenanceDisplayRow,
     ) -> None:
-        spec = self._display_spec_for_row(node, row)
+        file_revision = row.application_id
+        if file_revision is None:
+            spec = self._display_spec_for_row(node, row)
+        else:
+            graph = self._manager._operations.graph
+            file = graph.revision(file_revision).producer
+            if not isinstance(file, FileLoad):
+                raise RuntimeError("Selected row is not a recorded file load step")
+            _, spec = _describe_file_load(pathlib.Path(file.source.path), file.call)
         if (
             spec is None
             or spec.kind not in {"file", "script"}
@@ -2646,11 +2755,25 @@ class _ProvenanceEditController:
             spec,
             where="validating the edited file-load provenance",
             row=row,
+            file_revision=file_revision,
             batch_peers=(
                 self._file_load_batch_peers(node, spec, row=row)
-                if row.script_input_path
+                if file_revision is None and row.script_input_path
                 else self._file_load_batch_peers(node, spec)
             ),
+        )
+
+    def _file_load_change(
+        self,
+        node: _ImageToolWrapper | _ManagedWindowNode,
+        revision_id: str,
+        candidate: ToolProvenanceSpec,
+    ) -> HistoryChange | None:
+        source = candidate.file_load_source
+        if source is None or source.replay_call is None:
+            raise RuntimeError("Selected loader cannot be replayed")
+        return self._manager._operations.graph.file_load_change(
+            node.uid, revision_id, source.path, source.replay_call
         )
 
     def _edit_file_load_spec(
@@ -2661,6 +2784,7 @@ class _ProvenanceEditController:
         *,
         where: str,
         row: _ProvenanceDisplayRow | None = None,
+        file_revision: str | None = None,
         batch_peers: Sequence[_FileLoadBatchPeer] = (),
         batch_apply_default: bool = False,
         checked_batch_peer_ids: frozenset[str] | None = None,
@@ -2668,6 +2792,14 @@ class _ProvenanceEditController:
     ) -> None:
         if spec.kind not in {"file", "script"} or spec.file_load_source is None:
             raise RuntimeError("Selected provenance does not have a file load step")
+        graph = self._manager._operations.graph
+        native_displays = {
+            peer.node.uid: graph.current_revision(peer.node.uid)
+            for peer in batch_peers
+            if peer.revision_id is not None
+        }
+        if file_revision is not None:
+            native_displays[node.uid] = graph.current_revision(node.uid)
         dialog = _FileLoadEditDialog(
             spec.file_load_source,
             self._manager,
@@ -2688,7 +2820,14 @@ class _ProvenanceEditController:
                 )
                 if spec.kind == "script":
                     candidate = _replace_file_load_fields(spec, candidate)
-                if row is None:
+                native_changes: list[HistoryChange] = []
+                if file_revision is not None:
+                    if (
+                        change := self._file_load_change(node, file_revision, candidate)
+                    ) is not None:
+                        native_changes.append(change)
+                    edit_candidate = None
+                elif row is None:
                     edit_candidate = candidate
                 elif root_spec is None:
                     edit_candidate = self._root_candidate_for_row(node, row, candidate)
@@ -2699,6 +2838,7 @@ class _ProvenanceEditController:
                         candidate,
                     )
 
+                focused_change_count = len(native_changes)
                 peer_edits = [
                     (peer, dialog.peer_provenance_spec(peer))
                     for peer in dialog.selected_batch_peers()
@@ -2710,7 +2850,18 @@ class _ProvenanceEditController:
                     ]
                 ] = []
                 for peer, peer_candidate in peer_edits:
-                    if peer.node.uid == node.uid and peer.scope == scope:
+                    if peer.revision_id is not None:
+                        if (
+                            change := self._file_load_change(
+                                peer.node, peer.revision_id, peer_candidate
+                            )
+                        ) is not None:
+                            native_changes.append(change)
+                    elif (
+                        edit_candidate is not None
+                        and peer.node.uid == node.uid
+                        and peer.scope == scope
+                    ):
                         edit_candidate = self._replace_file_load_target_spec(
                             edit_candidate,
                             peer,
@@ -2720,9 +2871,15 @@ class _ProvenanceEditController:
                         deferred_peer_edits.append((peer, peer_candidate))
 
                 try:
-                    validated_edits = [
-                        self._validated_edit(node, scope, edit_candidate, where=where),
-                    ]
+                    validated_edits = (
+                        []
+                        if edit_candidate is None
+                        else [
+                            self._validated_edit(
+                                node, scope, edit_candidate, where=where
+                            )
+                        ]
+                    )
                 except Exception as exc:
                     spreadsheet_error = _spreadsheet_metadata_error_from_exception(exc)
                     if spreadsheet_error is None:
@@ -2743,6 +2900,7 @@ class _ProvenanceEditController:
                         continue
                     return
 
+                focused_edit_count = len(validated_edits)
                 failures: list[tuple[_FileLoadBatchPeer, Exception]] = []
                 for peer, peer_candidate in deferred_peer_edits:
                     try:
@@ -2767,13 +2925,34 @@ class _ProvenanceEditController:
                     except Exception as exc:
                         failures.append((peer, exc))
                 if failures and not self._confirm_apply_valid_batch(
-                    valid_peer_count=len(validated_edits) - 1,
+                    valid_peer_count=len(validated_edits)
+                    - focused_edit_count
+                    + len(native_changes)
+                    - focused_change_count,
                     failures=failures,
                 ):
                     return
+                if not native_changes and not validated_edits:
+                    return
                 publication.require_current_for_publication()
-                for edit in validated_edits:
-                    self._apply_validated_edit(edit)
+                if native_changes:
+                    if graph is not self._manager._operations.graph or any(
+                        change.entry_id not in graph
+                        or graph.current_revision(change.entry_id)
+                        != native_displays[change.entry_id]
+                        for change in native_changes
+                    ):
+                        raise RuntimeError(
+                            "An ImageTool changed while the file load editor was open. "
+                            "Reopen the editor to apply your change."
+                        )
+                    graph.change_history(
+                        native_changes,
+                        install_peers=self._install_history_peers(validated_edits),
+                    )
+                else:
+                    for edit in validated_edits:
+                        self._apply_validated_edit(edit)
                 publication.publish()
             return
 
@@ -3960,31 +4139,24 @@ class _ProvenanceEditController:
                 )
             ):
                 continue
-            peer_spec = peer_node.displayed_provenance_spec
-            if peer_spec is None or peer_spec.kind not in {"file", "script"}:
-                continue
-            peer_load_source = peer_spec.file_load_source
-            peer_replay_call = (
-                None if peer_load_source is None else peer_load_source.replay_call
-            )
-            if peer_load_source is None or peer_replay_call is None:
-                continue
-            if (
-                _normalized_path(pathlib.Path(peer_load_source.path).parent)
-                != source_folder
+            compatible = []
+            for target in self._file_load_targets(
+                peer_node, "display", peer_node.displayed_provenance_spec
             ):
-                continue
-            if not _same_replay_loader(replay_call, peer_replay_call):
-                continue
-            peers.append(
-                _FileLoadBatchPeer(
-                    node=peer_node,
-                    scope="display",
-                    spec=peer_spec,
-                    original_path=pathlib.Path(peer_load_source.path).expanduser(),
-                    loader_summary=_loader_summary(peer_load_source),
+                if target.revision_id is None and target.script_input_path:
+                    continue
+                target_source = target.spec.file_load_source
+                target_call = (
+                    None if target_source is None else target_source.replay_call
                 )
-            )
+                if (
+                    target_call is not None
+                    and _normalized_path(target.original_path.parent) == source_folder
+                    and _same_replay_loader(replay_call, target_call)
+                ):
+                    compatible.append(target)
+            if len(compatible) == 1:
+                peers.append(compatible[0])
         return tuple(peers)
 
     def _replay_candidate_result(
@@ -4481,6 +4653,7 @@ class _ProvenanceEditController:
                         "source file"
                     ),
                     row=repair_row,
+                    file_revision=target.revision_id,
                     batch_peers=tuple(batch_peer_by_id.values()),
                     batch_apply_default=bool(checked_batch_peer_ids),
                     checked_batch_peer_ids=checked_batch_peer_ids,

@@ -4239,7 +4239,14 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 children: tuple[_ProvenanceDisplayRow, ...] = ()
                 children_factory = None
                 if _lazy_script_inputs and not primary:
-                    if script_input.has_recorded_producer:
+                    raw_revision = script_input.revision_id
+                    owned_file = (
+                        raw_revision is not None
+                        and _editable_history is not None
+                        and (step := _editable_history.get(raw_revision)) is not None
+                        and step.operation_type is None
+                    )
+                    if script_input.has_recorded_producer or owned_file:
                         children_factory = load_children
                 else:
                     children = load_children()

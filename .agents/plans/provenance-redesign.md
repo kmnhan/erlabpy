@@ -37,8 +37,9 @@ The next port also requires these six checks through the Manager.
 
 ### Update commands
 
-The graph resolves inputs and stages revisions before the Manager publishes an
-update. The menu and dependency badge use the same Reload path.
+For graph-owned results, the graph resolves inputs and stages revisions before
+the Manager publishes an update. The menu and dependency badge use the same
+Reload path.
 
 | Command | Input and publication rule |
 | --- | --- |
@@ -48,6 +49,9 @@ update. The menu and dependency badge use the same Reload path.
 | Reload and Open as New | Publish a separate result. Its advanced inputs stay with that calculation, and existing windows keep their revisions and bindings. |
 | Cancel | Discard the staged revisions and window updates. |
 
+The transaction covers graph-managed updates. A legacy prerequisite can still
+publish through its Manager handler.
+
 Verify Shift with a replaced scan file and a changed offset. Refresh and Auto
 must use the loaded scan. Reload must advance it, and later Refresh and workspace
 reopen must retain that version. With Auto on, open a reloaded interpolation as a
@@ -55,6 +59,10 @@ new window and confirm that neither the original result nor its live grid change
 Edit an earlier Shift after its live offset changes coordinates. Keep the recorded
 offset when only the parameters change. Reload a transposed file and verify its
 File Load row, Revert, and executable Copy Full Code after workspace reopen.
+Submit unchanged file-load settings after the disk file changes and verify that
+the result stays at its recorded revision. Changing loader settings on the same
+path requires the recorded file version. Choosing a different file rebinds the
+origin and replays the recorded operations in the same graph.
 
 ### Shared calculation lifecycle
 

@@ -53,6 +53,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
+    from erlab._provenance._records import HistoryStep
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -321,6 +322,25 @@ class _ManagedOperations:
             return None
         record = self.revisions.get(self.graph.current_revision(uid))
         return record.provenance_spec if record is not None else None
+
+    def input_history(
+        self, item: ScriptInput, *, history: Mapping[str, HistoryStep]
+    ) -> ToolProvenanceSpec | None:
+        """Resolve an owned file load even if the workspace lacks its projection."""
+        key = item.revision_id
+        if (
+            key is not None
+            and (step := history.get(key)) is not None
+            and step.operation_type is None
+            and self.graph.has_revision(key)
+        ):
+            producer = self.graph.revision(key).producer
+            if isinstance(producer, FileLoad):
+                _, spec = _describe_file_load(
+                    pathlib.Path(producer.source.path), producer.call
+                )
+                return item.resolved_provenance_spec(lambda _: spec.to_replay_spec())
+        return self.revisions.input_history(item)
 
     def output_name(self, uid: str) -> str:
         """Get the recorded producer name, including when a display filter is active."""

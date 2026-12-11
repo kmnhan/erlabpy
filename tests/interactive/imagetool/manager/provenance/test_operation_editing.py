@@ -13,6 +13,7 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
+from erlab._provenance import Application, FileLoad
 from erlab._provenance._model import (
     DerivationEntry,
     OperationGroupMarker,
@@ -68,6 +69,7 @@ from erlab.interactive.imagetool import _kspace_conversion, itool
 from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.dialogs import SelectionDialog
 from erlab.interactive.imagetool.manager import fetch, replace_data
+from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 from erlab.interactive.imagetool.manager._metadata_editor import (
     MetadataCellEdit,
     MetadataField,
@@ -78,6 +80,9 @@ from erlab.interactive.imagetool.manager._provenance_edit import (
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _editors as provenance_editors,
 )
+from erlab.interactive.imagetool.manager._provenance_edit._files import (
+    _FileLoadEditDialog,
+)
 from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 from erlab.interactive.kspace import KspaceTool
 from tests.interactive.imagetool.manager.helpers import (
@@ -86,6 +91,7 @@ from tests.interactive.imagetool.manager.helpers import (
     set_transform_launch_mode,
 )
 from tests.interactive.imagetool.manager.provenance._common import (
+    _add_file_replay_tool,
     _authorize_local_edit,
     _fake_edit_controller,
     _fake_edit_node,
@@ -993,6 +999,299 @@ def test_native_shift_reload_routes_keep_graph_recipe(
             data, -(offsets if cancelled else updated_offsets), along="eV"
         ),
     )
+
+
+@pytest.mark.parametrize("route", ["history", "file_details"])
+@pytest.mark.parametrize(
+    "action", ["unchanged", "change_path", "change_settings", "republished"]
+)
+def test_native_file_load_dialog_edits_its_recorded_revision(
+    qtbot, manager_context, monkeypatch, tmp_path, route, action
+) -> None:
+    scan = xr.DataArray(
+        np.arange(12, dtype=np.int16).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(3), "y": np.arange(4)},
+        name="scan",
+    )
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        reader = _MultiFileHandler(
+            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(reader.sigFinished, timeout=10000):
+            reader.start()
+        node = manager._node_for_target(0)
+        node.slicer_area.transpose_act.trigger()
+        graph = manager._operations.graph
+
+        interim = tmp_path / "interim.nc"
+        (scan + 100).to_netcdf(interim, engine="h5netcdf")
+        interim.replace(path)
+        select_tools(manager, [0])
+        manager.reload_selected()
+
+        original = graph.source_revision(node.uid)
+        original_load = graph.owned_file_load(node.uid)
+        assert original_load is not None
+        assert isinstance(original_load.producer, FileLoad)
+        assert original_load.producer.call.cast_float64
+        xr.testing.assert_identical(
+            node.current_source_data(), (scan + 100).T.astype(np.float64)
+        )
+
+        interim = tmp_path / "replacement.nc"
+        (scan + 200).to_netcdf(interim, engine="h5netcdf")
+        interim.replace(path)
+        new_path = tmp_path / "other.nc"
+        (scan + 300).to_netcdf(new_path, engine="h5netcdf")
+
+        controller = manager._provenance_edit_controller
+        manager._set_metadata_node(node)
+        failures: list[Exception] = []
+        monkeypatch.setattr(
+            controller, "_show_failed", lambda _title, exc: failures.append(exc)
+        )
+        monkeypatch.setattr(
+            QtWidgets.QMessageBox, "warning", lambda *args: pytest.fail(str(args[1:]))
+        )
+
+        republished = None
+
+        def edit(dialog: _FileLoadEditDialog) -> int:
+            nonlocal republished
+            if action in {"change_path", "republished"}:
+                dialog.path_edit.setText(str(new_path))
+                if action == "republished":
+                    node.slicer_area.transpose_act.trigger()
+                    republished = graph.source_revision(node.uid)
+                    assert graph.owned_file_load(node.uid) == original_load
+            elif action == "change_settings":
+                dialog.kwargs_edit.setText("engine='h5netcdf', mask_and_scale=False")
+            dialog.accept()
+            assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+            return dialog.result()
+
+        monkeypatch.setattr(_FileLoadEditDialog, "exec", edit)
+        if route == "history":
+            row = next(
+                row
+                for row in node.derivation_display_rows
+                if row.application_id == original_load.revision_id
+            )
+            assert controller.can_edit_row(row)[0]
+            controller.edit_row(row)
+        else:
+            assert controller.can_edit_file_load_source(node, path)[0]
+            controller.edit_file_load_source(node, path)
+
+        assert graph.has_recipe(node.uid)
+        applied = graph.revision(graph.source_revision(node.uid)).producer
+        assert isinstance(applied, Application)
+        assert isinstance(applied.operation, TransposeOperation)
+        load = graph.owned_file_load(node.uid)
+        assert load is not None
+        assert isinstance(load.producer, FileLoad)
+        assert load.producer.call.cast_float64
+        if action == "change_path":
+            assert not failures
+            assert graph.source_revision(node.uid) != original
+            assert pathlib.Path(load.producer.source.path) == new_path
+            xr.testing.assert_identical(
+                node.current_source_data(), (scan + 300).T.astype(np.float64)
+            )
+        elif action == "republished":
+            assert republished is not None
+            assert republished != original
+            assert graph.source_revision(node.uid) == republished
+            assert load == original_load
+            xr.testing.assert_identical(
+                node.current_source_data(), (scan + 100).astype(np.float64)
+            )
+            (failure,) = failures
+            assert isinstance(failure, RuntimeError)
+        else:
+            assert graph.source_revision(node.uid) == original
+            assert load == original_load
+            xr.testing.assert_identical(
+                node.current_source_data(), (scan + 100).T.astype(np.float64)
+            )
+            if action == "unchanged":
+                assert not failures
+            else:
+                (failure,) = failures
+                assert isinstance(failure, OSError)
+
+
+@pytest.mark.parametrize("route", ["live_details", "branch_details", "branch_history"])
+def test_file_details_edits_only_the_interpolation_file_load_owner(
+    qtbot, manager_context, monkeypatch, tmp_path, route
+) -> None:
+    grid_data = xr.DataArray(
+        np.zeros((2, 4)),
+        dims=("x", "y"),
+        coords={"x": [0.5, 1.5], "y": np.arange(4.0)},
+        name="grid",
+    )
+    fork_grid = grid_data.reindex(x=[0.25, 0.75, 1.25], fill_value=0.0)
+    new_grid = grid_data.reindex(x=[0.2, 1.2], fill_value=0.0)
+    path = tmp_path / "grid.nc"
+    new_path = tmp_path / "new-grid.nc"
+    grid_data.to_netcdf(path, engine="h5netcdf")
+    new_grid.to_netcdf(new_path, engine="h5netcdf")
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"x": [0.0, 1.0, 2.0], "y": grid_data.y},
+        name="scan",
+    )
+
+    with manager_context() as manager:
+        reader = _MultiFileHandler(
+            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        grid = manager._node_for_target(0)
+        source = manager._node_for_target(
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        )
+        dialog = imagetool_dialogs.InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(grid.uid)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        original = manager._node_for_target(2)
+        graph = manager._operations.graph
+        original_grid = graph.source_revision(grid.uid)
+        original_result = graph.source_revision(original.uid)
+        owner = grid
+        selected = original
+
+        if route != "live_details":
+            updated_path = tmp_path / "fork-grid.nc"
+            fork_grid.to_netcdf(updated_path, engine="h5netcdf")
+            updated_path.replace(path)
+            monkeypatch.setattr(
+                manager._lineage_controller,
+                "_prompt_incompatible_reload_commit",
+                lambda _details: "new",
+            )
+            select_tools(manager, [original.index])
+            manager.reload_selected()
+            selected = owner = manager._node_for_target(3)
+
+        controller = manager._provenance_edit_controller
+        manager._set_metadata_node(selected)
+        monkeypatch.setattr(
+            controller,
+            "_show_failed",
+            lambda title, exc: pytest.fail(f"{title}: {exc}"),
+        )
+
+        def edit(dialog: _FileLoadEditDialog) -> int:
+            dialog.path_edit.setText(str(new_path))
+            dialog.accept()
+            assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+            return dialog.result()
+
+        monkeypatch.setattr(_FileLoadEditDialog, "exec", edit)
+        (owned_load,) = graph.owned_file_loads(owner.uid)
+        if route == "branch_history":
+            rows = manager._details_panel._flatten_derivation_rows(
+                selected.derivation_display_rows
+            )
+            row = next(
+                row for row in rows if row.application_id == owned_load.revision_id
+            )
+            assert controller.can_edit_row(row)[0]
+            controller.edit_row(row)
+        else:
+            assert controller.can_edit_file_load_source(selected, path)[0]
+            controller.edit_file_load_source(selected, path)
+
+        (new_load,) = graph.owned_file_loads(owner.uid)
+        assert isinstance(new_load.producer, FileLoad)
+        assert pathlib.Path(new_load.producer.source.path) == new_path
+        assert graph.source_revision(original.uid) == original_result
+        xr.testing.assert_identical(
+            original.current_source_data(), scan.interp_like(grid_data)
+        )
+        if route == "live_details":
+            assert graph.is_stale(original.uid)
+            xr.testing.assert_identical(grid.current_source_data(), new_grid)
+        else:
+            assert graph.source_revision(grid.uid) == original_grid
+            xr.testing.assert_identical(
+                selected.current_source_data(), scan.interp_like(new_grid)
+            )
+
+
+def test_native_file_history_edit_batches_native_and_legacy_peers(
+    qtbot, manager_context, monkeypatch, tmp_path
+) -> None:
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    paths = [tmp_path / f"{name}.nc" for name in ("focused", "native", "legacy")]
+    new_dir = tmp_path / "replacement"
+    new_dir.mkdir()
+    for i, path in enumerate(paths):
+        (scan + i).to_netcdf(path, engine="h5netcdf")
+        (scan + i + 100).to_netcdf(new_dir / path.name, engine="h5netcdf")
+
+    with manager_context() as manager:
+        reader = _MultiFileHandler(
+            manager, paths[:2], xr.load_dataarray, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        _add_file_replay_tool(manager, scan + 2, _manager_replay_file_spec(paths[2]))
+        focused, native, legacy = [manager._node_for_target(i) for i in range(3)]
+        for node in (focused, native):
+            node.slicer_area.transpose_act.trigger()
+        graph = manager._operations.graph
+        assert graph.has_recipe(focused.uid)
+        assert graph.has_recipe(native.uid)
+        assert not graph.has_recipe(legacy.uid)
+        file = graph.owned_file_load(focused.uid)
+        assert file is not None
+        row = next(
+            row
+            for row in focused.derivation_display_rows
+            if row.application_id == file.revision_id
+        )
+        controller = manager._provenance_edit_controller
+        manager._set_metadata_node(focused)
+        monkeypatch.setattr(
+            controller,
+            "_show_failed",
+            lambda title, exc: pytest.fail(f"{title}: {exc}"),
+        )
+
+        def edit(dialog: _FileLoadEditDialog) -> int:
+            dialog.path_edit.setText(str(new_dir / paths[0].name))
+            dialog.batch_apply_check.setChecked(True)
+            assert {peer.node.uid for peer in dialog.selected_batch_peers()} == {
+                native.uid,
+                legacy.uid,
+            }
+            dialog.accept()
+            assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+            return dialog.result()
+
+        monkeypatch.setattr(_FileLoadEditDialog, "exec", edit)
+        controller.edit_row(row)
+
+        for i, node in enumerate((focused, native)):
+            load = graph.owned_file_load(node.uid)
+            assert load is not None
+            assert isinstance(load.producer, FileLoad)
+            assert pathlib.Path(load.producer.source.path) == new_dir / paths[i].name
+            xr.testing.assert_identical(node.current_source_data(), (scan + i + 100).T)
+        assert not graph.has_recipe(legacy.uid)
+        xr.testing.assert_identical(legacy.current_source_data(), scan + 102)
 
 
 @pytest.mark.parametrize("source_kind", ["live", "script", "file", "bound"])

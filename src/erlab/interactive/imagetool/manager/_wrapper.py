@@ -2484,13 +2484,19 @@ class _ManagedWindowNode(QtCore.QObject):
             return self._derivation_display_rows_cache[1]
 
         source_spec = self.source_spec
-        graph = self.manager._operations.graph
+        operations = self.manager._operations
+        graph = operations.graph
         history = (
             graph.editable_history(self.uid)
             if graph.has_recorded_derivation(self.uid)
             else {}
         )
         display_revision = graph.current_revision(self.uid) if history else None
+        input_history = (
+            functools.partial(operations.input_history, history=history)
+            if history
+            else self.manager._provenance_revisions.input_history
+        )
         source_label_resolver = functools.partial(
             script_input_source_label,
             self.manager,
@@ -2518,7 +2524,7 @@ class _ManagedWindowNode(QtCore.QObject):
                         _editable_history=history,
                         scope="source",
                         _lazy_script_inputs=True,
-                        _input_history=self.manager._provenance_revisions.input_history,
+                        _input_history=input_history,
                         source_label_resolver=source_label_resolver,
                     )
                 )
@@ -2531,7 +2537,7 @@ class _ManagedWindowNode(QtCore.QObject):
                     _result_revision=display_revision,
                     _editable_history=history,
                     _lazy_script_inputs=True,
-                    _input_history=self.manager._provenance_revisions.input_history,
+                    _input_history=input_history,
                     source_label_resolver=source_label_resolver,
                 )
             )

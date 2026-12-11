@@ -3963,6 +3963,19 @@ def test_reload_destination_controls_live_file_publication(
         xr.testing.assert_identical(
             fork.current_source_data(), scan.interp_like(updated)
         )
+        select_tools(manager, [fork.index])
+        manager._update_info()
+        with monkeypatch.context() as patch:
+            copied = []
+            patch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+            patch.setattr(manager._details_panel, "_checkpoint_name", lambda *_: "scan")
+            manager._metadata_copy_full_action.trigger()
+        (code,) = copied
+        xr.testing.assert_identical(
+            _exec_generated_code(code, {"scan": scan})["interpolated"],
+            scan.interp_like(updated),
+        )
+
         third_grid = updated.assign_coords(x=[0.4, 0.9, 1.4])
         third = tmp_path / "third.h5"
         third_grid.to_netcdf(third, engine="h5netcdf")

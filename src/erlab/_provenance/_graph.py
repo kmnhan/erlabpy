@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import struct
 import threading
 import typing
@@ -223,6 +224,7 @@ class _Plan:
     observed: dict[str, tuple[ImageToolEntry | None, bool]]
     producer_ids: dict[Binding, str]
     display_sources: dict[str, EarlierStep]
+    recorded_files: dict[Binding, FileVersion]
 
     def stale_checkpoints(self) -> tuple[str, ...]:
         return tuple(
@@ -324,11 +326,11 @@ class _OwnedApplication:
 
 
 @dataclass(frozen=True)
-class _EditedApplication:
+class _EditedCalculation:
     """Replay recorded inputs now and keep the live bindings for the next Refresh."""
 
-    recorded: Recipe
-    next: Recipe
+    recorded: Recipe | FileLoad
+    next: Recipe | FileLoad
 
 
 @dataclass(frozen=True)
@@ -348,6 +350,7 @@ class HistoryChange:
     action: typing.Literal["edit", "delete", "revert"]
     operation: ToolProvenanceOperation | None = None
     changed_inputs: dict[str, Follow] = field(default_factory=dict)
+    file_load: FileLoad | None = None
 
 
 @dataclass(frozen=True)
@@ -1241,16 +1244,47 @@ class ProvenanceGraph:
             return _RetainedCalculation(revision_id, recipe)
         return None
 
+    def owned_file_load(self, entry_id: str) -> DataRevision | None:
+        """Return the recorded file load on an entry's owned history."""
+        if entry_id not in self._entries:
+            return None
+        file = self._primary_file_history(entry_id)
+        return None if file is None else self.revision(file.revision_id)
+
+    def _owned_file_load_ids(
+        self, entry_id: str, steps: Iterable[_OwnedApplication]
+    ) -> tuple[str, ...]:
+        ids = dict.fromkeys([self.source_revision(entry_id)])
+        for step in steps:
+            ids.update(dict.fromkeys(key.revision_id for key in step.earlier.values()))
+        return tuple(
+            key
+            for key in ids
+            if isinstance(self._revisions[key].record.producer, FileLoad)
+        )
+
+    def owned_file_loads(self, entry_id: str) -> tuple[DataRevision, ...]:
+        """Return the recorded file loads owned by an entry across all its inputs."""
+        if entry_id not in self._entries:
+            return ()
+        return tuple(
+            self.revision(key)
+            for key in self._owned_file_load_ids(
+                entry_id, self._editable_steps(entry_id)
+            )
+        )
+
     def editable_history(self, entry_id: str) -> dict[str, HistoryStep]:
         """Locate the recorded calculations behind this entry's history rows."""
+        steps = tuple(self._editable_steps(entry_id))
         history = {
             step.key.revision_id: HistoryStep(
                 type(step.applied.operation), step.applied.inputs[0][1], editable=True
             )
-            for step in self._editable_steps(entry_id)
+            for step in steps
         }
-        if (file := self._primary_file_history(entry_id)) is not None:
-            history[file.revision_id] = HistoryStep(None, None, editable=False)
+        for key in self._owned_file_load_ids(entry_id, steps):
+            history[key] = HistoryStep(None, None, editable=False)
         filter_revision = self.display_filter_revision(entry_id)
         for revision, _ in self._display_steps(self._entries[entry_id]):
             view = typing.cast("Application", self._revisions[revision].record.producer)
@@ -1279,18 +1313,56 @@ class ProvenanceGraph:
         )
         return self.current_revision(entry_id)
 
+    def file_load_change(
+        self, entry_id: str, revision_id: str, path: str, call: FileReplayCall
+    ) -> HistoryChange | None:
+        """Prepare an edit to the file load owned by this result."""
+        if revision_id not in self._owned_file_load_ids(
+            entry_id, self._editable_steps(entry_id)
+        ):
+            raise ValueError("The recorded file load changed. Reopen the editor.")
+        recorded = self._revisions[revision_id].record.producer
+        if not isinstance(recorded, FileLoad):
+            raise TypeError("The recorded step is not a file load.")
+        if not path:
+            raise ValueError("A file source needs a path")
+        path = os.path.abspath(path)
+        same_path = path == os.path.abspath(recorded.source.path)
+        if same_path and _setting_key(call) == _setting_key(recorded._captured):
+            return None
+        source = recorded.source if same_path else self.file_source(path)
+        return HistoryChange(
+            entry_id, revision_id, "edit", file_load=FileLoad(source, call)
+        )
+
     def _history_edits(
         self, change: HistoryChange
-    ) -> dict[EarlierStep, _EditedApplication] | _RetainedCalculation:
+    ) -> dict[EarlierStep, _EditedCalculation] | _RetainedCalculation:
         """Map each affected application to its recorded and future inputs."""
         if change.action == "revert":
             file = self._primary_file_history(change.entry_id)
             if file is not None and file.revision_id == change.revision_id:
                 return file
-        edits: dict[EarlierStep, _EditedApplication] = {}
+        edits: dict[EarlierStep, _EditedCalculation] = {}
         removed: dict[EarlierStep, tuple[Pin, Binding]] = {}
         source = EarlierStep(self.source_revision(change.entry_id))
+        edited_file = None
+        if change.file_load is not None:
+            record = self._revisions.get(change.revision_id)
+            if (
+                change.action != "edit"
+                or record is None
+                or not isinstance(record.record.producer, FileLoad)
+            ):
+                raise ValueError("The recorded file load changed. Reopen the editor.")
+            edited_file = _EditedCalculation(change.file_load, change.file_load)
+            if source.revision_id == change.revision_id:
+                return {source: edited_file}
         for step in self._editable_steps(change.entry_id):
+            if edited_file is not None:
+                for key in step.earlier.values():
+                    if key.revision_id == change.revision_id:
+                        edits.setdefault(key, edited_file)
             future, applied = step.future, step.applied
             used = dict(applied.inputs)
             previous = dict(future._captured.inputs)
@@ -1322,7 +1394,7 @@ class ProvenanceGraph:
                     ),
                     execution=future._captured.execution,
                 )
-                edits[step.key] = _EditedApplication(recorded, pending)
+                edits[step.key] = _EditedCalculation(recorded, pending)
                 continue
 
             # Recalculate every slot that consumed the selected earlier step.
@@ -1351,7 +1423,7 @@ class ProvenanceGraph:
                     execution=applied.execution,
                 )
                 pending = future._with_inputs(tuple(next_inputs.items()))
-                edits[step.key] = _EditedApplication(recorded, pending)
+                edits[step.key] = _EditedCalculation(recorded, pending)
         if source in removed:
             # Deleting the last step restores the preceding calculation.
             pin, binding = removed[source]
@@ -2142,7 +2214,7 @@ class ProvenanceGraph:
         self,
         entry_id: str,
         result: _Evaluation,
-        edits: dict[EarlierStep, _EditedApplication],
+        edits: dict[EarlierStep, _EditedCalculation],
     ) -> bool:
         """Bind each rebuilt step to the inputs it should use on the next Refresh."""
         historical = False
@@ -2154,6 +2226,10 @@ class ProvenanceGraph:
                 else result.values[edited][0]
             )
             stored = result.revisions[key]
+            rebuilt.add(key)
+            if isinstance(edit.next, FileLoad):
+                stored.recipe = edit.next
+                continue
             applied = typing.cast("Application", stored.record.producer)
             used = dict(applied.inputs)
             inputs = tuple(
@@ -2170,7 +2246,6 @@ class ProvenanceGraph:
                 for parent in parents
             )
             historical |= self._pending_application_changed(stored.recipe, applied)
-            rebuilt.add(key)
         return historical
 
     def _plan_input(
@@ -2214,7 +2289,7 @@ class ProvenanceGraph:
         *,
         recipe: Recipe | FileLoad | None = None,
         mode: _Mode = "displayed",
-        edits: dict[EarlierStep, _EditedApplication] | None = None,
+        edits: dict[EarlierStep, _EditedCalculation] | None = None,
         reloaded_uids: Collection[str] = (),
     ) -> _Plan:
         plan: dict[Binding, _Action] = {}
@@ -2229,6 +2304,7 @@ class ProvenanceGraph:
                 (node, self._revisions[node]) for node in self._recipe_revisions(recipe)
             )
         display_sources: dict[str, EarlierStep] = {}
+        recorded_files: dict[Binding, FileVersion] = {}
         requested: dict[Binding, Recipe | FileLoad] = (
             {root: recipe} if recipe is not None else {}
         )
@@ -2259,6 +2335,21 @@ class ProvenanceGraph:
                     else self._bound_revision(binding)
                 )
                 step = Pin(revision)
+            if edits and isinstance(step, FileLoad):
+                revision_id = (
+                    self.source_revision(binding.entry_id)
+                    if isinstance(binding, Follow)
+                    else binding.revision_id
+                )
+                record = self._revisions[revision_id].record
+                if isinstance(record.producer, FileLoad) and os.path.abspath(
+                    step.source.path
+                ) == os.path.abspath(record.producer.source.path):
+                    if record.backing is None:
+                        raise ValueError(
+                            "Reload the source to record its version before editing."
+                        )
+                    recorded_files[binding] = record.backing
             if (
                 isinstance(binding, Follow)
                 and mode != "displayed"
@@ -2310,6 +2401,7 @@ class ProvenanceGraph:
             observed,
             producer_ids,
             display_sources,
+            recorded_files,
         )
 
     def _evaluate(
@@ -2344,7 +2436,12 @@ class ProvenanceGraph:
             else:
                 try:
                     self._evaluate_step(
-                        result, binding, step, plan.producer_ids.get(binding), plan.mode
+                        result,
+                        binding,
+                        step,
+                        plan.producer_ids.get(binding),
+                        plan.mode,
+                        recorded_file=plan.recorded_files.get(binding),
                     )
                 except FileNotFoundError as exc:
                     if not isinstance(step, FileLoad):
@@ -2392,18 +2489,25 @@ class ProvenanceGraph:
         step: Recipe | FileLoad,
         producer_id: str | None,
         mode: _Mode,
+        *,
+        recorded_file: FileVersion | None = None,
     ) -> None:
         producer: Application | FileLoad
         backing = None
         if isinstance(step, FileLoad):
             if self._read_file is None:
                 raise ValueError(f"No file reader for {step.source.path!r}")
+            if recorded_file is not None:
+                recorded_file.verify()
             loaded = self._read_file(step.source, copy.deepcopy(step._captured))
-            if isinstance(loaded, tuple):
-                array, backing = loaded
-                data = checkpoint_data(array, backing=backing)
-            else:
-                data = checkpoint_data(loaded)
+            array, backing = loaded if isinstance(loaded, tuple) else (loaded, None)
+            if recorded_file is not None:
+                if backing is not None and backing != recorded_file:
+                    raise OSError(
+                        f"Recorded input {recorded_file.path!r} changed during edit."
+                    )
+                backing = recorded_file
+            data = checkpoint_data(array, backing=backing)
             producer = step
         else:
             inputs = tuple(

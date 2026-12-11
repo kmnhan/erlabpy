@@ -12767,6 +12767,8 @@ def test_closed_follower_releases_inputs_as_each_window_changes(manager_context)
 def test_graph_interpolation_incompatible_reload_choices(
     qtbot, manager_context, accept_dialog, monkeypatch, filtered
 ) -> None:
+    from unittest.mock import Mock
+
     from erlab._provenance._operations import NormalizeOperation
 
     source_data = xr.DataArray(
@@ -12804,17 +12806,11 @@ def test_graph_interpolation_incompatible_reload_choices(
         target.slicer_area.replace_source_data(changed)
         rebuilt = source_data.interp_like(changed)
 
-        evaluations = []
-        evaluate = graph._evaluate_step
-
-        def count(result, binding, step, producer_id):
-            evaluations.append(binding)
-            return evaluate(result, binding, step, producer_id)
-
-        monkeypatch.setattr(graph, "_evaluate_step", count)
+        evaluate = Mock(wraps=graph._evaluate_step)
+        monkeypatch.setattr(graph, "_evaluate_step", evaluate)
 
         def reload_with(label):
-            evaluations.clear()
+            evaluate.reset_mock()
 
             def choose(message):
                 assert "different coordinates" in message.text()
@@ -12824,7 +12820,7 @@ def test_graph_interpolation_incompatible_reload_choices(
                 ).click()
 
             accept_dialog(output.slicer_area.reload, accept_call=choose)
-            assert len(evaluations) == (2 if filtered else 1)
+            assert evaluate.call_count == (2 if filtered else 1)
 
         before = set(graph.entry_ids)
         reload_with("Cancel")

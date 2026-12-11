@@ -1252,6 +1252,151 @@ def test_array_indexer_sharing_depends_on_the_captured_snapshot(
     xr.testing.assert_identical(graph.data(c), xr.DataArray(expected, dims="x"))
 
 
+@pytest.mark.parametrize("transformed", [False, True])
+def test_edit_file_load_uses_recorded_version_and_keeps_live_inputs(
+    tmp_path, transformed
+):
+    from erlab._provenance import FileLoad, FileVersion
+    from erlab._provenance._model import FileDataSelection, FileReplayCall
+
+    path = tmp_path / "input.nc"
+    original = xr.Dataset({"first": ("x", [1, 2]), "second": ("x", [10, 20])})
+    original.to_netcdf(path, engine="h5netcdf")
+    reads = []
+
+    def read(source, call):
+        version = FileVersion.capture(source.path)
+        reads.append((version, call.selection.value))
+        return xr.load_dataset(source.path, **call.kwargs)[
+            call.selection.value
+        ], version
+
+    def call(name):
+        return FileReplayCall(
+            kind="callable",
+            target="xarray.load_dataset",
+            kwargs={"engine": "h5netcdf"},
+            selection=FileDataSelection(kind="dataset_variable", value=name),
+        )
+
+    graph = ProvenanceGraph(read_file=read)
+    initial_file = graph.derive(
+        "scan", FileLoad(graph.file_source(str(path)), call("first"))
+    )
+    original_version = graph.revision(initial_file).backing
+    initial_offset = None
+    recorded_offset = xr.DataArray([2, 2], dims="x")
+    changed_offset = xr.DataArray([5, 5], dims="x")
+    if transformed:
+        initial_offset = graph.add_source("offset", recorded_offset)
+        graph.replace(
+            "scan", Recipe.bind(Add(), Follow("scan"), other=Follow("offset"))
+        )
+        graph.replace("scan", Recipe.bind(Scale(2), Follow("scan")))
+        graph.adopt_checkpoint("offset", "changed", changed_offset)
+
+    assert (
+        graph.file_load_change("scan", initial_file, str(path), call("first")) is None
+    )
+    change = graph.file_load_change("scan", initial_file, str(path), call("second"))
+    assert change is not None
+    graph.change_history((change,))
+    file = graph.owned_file_load("scan")
+    assert file is not None
+    assert file.revision_id != initial_file
+    assert file.backing == original_version
+    assert reads == [(original_version, "first"), (original_version, "second")]
+    expected = original["second"]
+    if transformed:
+        assert graph.is_stale("scan")
+        assert graph.followed_entries("scan") == {"offset"}
+        assert any(
+            initial_offset in dict(record.producer.inputs).values()
+            for record in graph.recorded_lineage(graph.source_revision("scan"))
+            if record.producer is not None
+        )
+        expected = 2 * (expected + recorded_offset)
+    xr.testing.assert_identical(graph.data(graph.source_revision("scan")), expected)
+
+    # Atomic replacement keeps the previous file contents out of the new edit.
+    replacement = tmp_path / "replacement.nc"
+    (100 * original).to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
+    current = graph.source_revision("scan")
+    before = graph.revision_ids
+    change = graph.file_load_change("scan", file.revision_id, str(path), call("first"))
+    assert change is not None
+    with pytest.raises(OSError, match="has changed"):
+        graph.change_history((change,))
+    assert graph.source_revision("scan") == current
+    assert graph.revision_ids == before
+    assert len(reads) == 2
+    if transformed:
+        refreshed = graph.refresh("scan")
+        xr.testing.assert_identical(
+            graph.data(refreshed), 2 * (original["second"] + changed_offset)
+        )
+        assert len(reads) == 2
+
+    # A different path is an explicit new file binding.
+    new_path = tmp_path / "different.nc"
+    (10 * original).to_netcdf(new_path, engine="h5netcdf")
+    change = graph.file_load_change(
+        "scan", file.revision_id, str(new_path), call("first")
+    )
+    assert change is not None
+    graph.change_history((change,))
+    rebound = graph.owned_file_load("scan")
+    assert rebound is not None
+    assert rebound.backing == FileVersion.capture(new_path)
+    expected = 10 * original["first"]
+    if transformed:
+        expected = 2 * (expected + changed_offset)
+    xr.testing.assert_identical(graph.data(graph.source_revision("scan")), expected)
+
+
+def test_edit_file_load_in_an_owned_auxiliary_input(file_graph):
+    graph, path, load, reads = file_graph
+    grid = graph.derive("grid", load)
+    graph.add_source("scan", xr.DataArray([5, 6]))
+    original = graph.derive(
+        "original", Recipe.bind(Add(), Follow("scan"), other=Follow("grid"))
+    )
+    assert graph.owned_file_loads("original") == ()
+    with pytest.raises(ValueError, match="Reopen the editor"):
+        graph.file_load_change("original", grid, str(path), load.call)
+
+    new_values = xr.DataArray([10, 20])
+    new_values.to_netcdf(path, engine="h5netcdf")
+    graph.reload("original", choose_destination=lambda _array: "fork")
+    (auxiliary,) = graph.owned_file_loads("fork")
+    assert graph.owned_file_load("fork") is None
+    assert auxiliary.revision_id in graph.editable_history("fork")
+    assert auxiliary.revision_id != grid
+
+    graph.adopt_checkpoint("scan", "changed", xr.DataArray([7, 8]))
+    different = path.with_name("different.nc")
+    xr.DataArray([100, 200]).to_netcdf(different, engine="h5netcdf")
+    change = graph.file_load_change(
+        "fork", auxiliary.revision_id, str(different), load.call
+    )
+    assert change is not None
+    graph.change_history((change,))
+    (edited_file,) = graph.owned_file_loads("fork")
+    assert edited_file.revision_id != auxiliary.revision_id
+    assert graph.followed_entries("fork") == {"scan"}
+    assert graph.source_revision("original") == original
+    assert graph.source_revision("grid") == grid
+    assert graph.is_stale("fork")
+    xr.testing.assert_identical(
+        graph.data(graph.source_revision("fork")), xr.DataArray([105, 206])
+    )
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("fork")), xr.DataArray([107, 208])
+    )
+    assert reads == [str(path), str(path), str(different)]
+
+
 def test_mixed_bindings_keep_current_and_pinned_values_out_of_reload_cache(file_graph):
     from erlab._provenance import EarlierStep, Pin
 
