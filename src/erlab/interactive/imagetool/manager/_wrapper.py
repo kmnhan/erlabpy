@@ -3386,6 +3386,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self._notify_change(_ManagedNodeChange.ROW | _ManagedNodeChange.INFO)
 
     def _update_from_parent_source(self) -> bool:
+        if not self.materialize_pending_workspace_payload():
+            return False
         if self.tool_window is not None:
             return self.manager._lineage_controller._refresh_tool_inputs(
                 self.uid,

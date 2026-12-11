@@ -3775,8 +3775,9 @@ def _managed_interpolation_dialog(qtbot, source, target, placement="nest"):
     return dialog
 
 
+@pytest.mark.parametrize("reopen", [False, True])
 def test_refresh_interpolation_from_a_stale_source_linked_child(
-    qtbot, interpolation_tools, monkeypatch
+    qtbot, interpolation_tools, monkeypatch, tmp_path, reopen
 ):
     manager, source, grid = interpolation_tools
     original = source.slicer_area.displayed_data
@@ -3791,6 +3792,18 @@ def test_refresh_interpolation_from_a_stale_source_linked_child(
     child = manager._child_node(child_uid)
     _managed_interpolation_dialog(qtbot, child, grid).accept()
     result = manager._child_node(child._childtool_indices[-1])
+    if reopen:
+        child.hide()
+        path = tmp_path / "linked.itws"
+        manager._workspace_controller.saving._save_workspace_document(path)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        manager.get_imagetool(0)
+        source = manager._node_for_target(0)
+        child = manager._child_node(child_uid)
+        result = manager._child_node(child._childtool_indices[-1])
+        assert child.imagetool is None
     graph = manager._operations.graph
     before = graph.current_revision(result.uid)
     result._set_source_auto_update(True)

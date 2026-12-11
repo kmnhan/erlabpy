@@ -77,6 +77,7 @@ from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
+from erlab.interactive.imagetool.manager._workspace._state import _ManagerWorkspaceState
 from erlab.interactive.imagetool.manager._wrapper import (
     _ImageToolWrapper,
     _ManagedWindowNode,
@@ -7572,6 +7573,7 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     class _FakeManager(QtWidgets.QWidget):
         def __init__(self) -> None:
             super().__init__()
+            self._workspace_state = _ManagerWorkspaceState()
             self._operations = _ManagedOperations(self)
             self.tree_view = _FakeTreeView()
             self.updated: list[str] = []
@@ -7866,6 +7868,7 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
     class _FakeManager(QtWidgets.QWidget):
         def __init__(self, parent_tool: _OutputTool) -> None:
             super().__init__()
+            self._workspace_state = _ManagerWorkspaceState()
             self._operations = _ManagedOperations(self)
             self.tree_view = _FakeTreeView()
             self.updated: list[str] = []
