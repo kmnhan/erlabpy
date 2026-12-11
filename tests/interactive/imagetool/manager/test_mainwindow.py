@@ -136,6 +136,7 @@ logger = logging.getLogger(__name__)
 
 def test_register_linked_nodes_invalidates_workspace_link_color_cache() -> None:
     registered: list[tuple[str, object]] = []
+    observed = []
     noted_uids: list[str] = []
     queued_changes: list[tuple[str, _ManagedNodeChange]] = []
     graph = types.SimpleNamespace(
@@ -145,6 +146,7 @@ def test_register_linked_nodes_invalidates_workspace_link_color_cache() -> None:
     )
     manager = types.SimpleNamespace(
         _tool_graph=graph,
+        _operations=types.SimpleNamespace(observe_file=observed.append),
         _dependency_tracker=types.SimpleNamespace(note_uid=noted_uids.append),
         _queue_managed_node_change=lambda uid, change: queued_changes.append(
             (uid, change)
@@ -175,6 +177,7 @@ def test_register_linked_nodes_invalidates_workspace_link_color_cache() -> None:
         assert manager._workspace_link_color_cache_dirty
 
     assert registered == [(kind, nodes[kind]) for kind in nodes]
+    assert observed == [nodes["root"], nodes["child"]]
     assert noted_uids == list(nodes)
     assert queued_changes == [
         (uid, _ManagedNodeChange.DEPENDENCY_INDEX) for uid in nodes
