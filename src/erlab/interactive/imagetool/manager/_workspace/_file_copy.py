@@ -60,8 +60,8 @@ def _copy_native(
     if sys.platform == "linux":
         import fcntl
 
-        # Python 3.11 does not expose FICLONE. Its regular copy still uses
-        # shutil's kernel-assisted copy where available.
+        # FICLONE depends on the Linux headers used to build Python.
+        # shutil can still use a kernel-assisted copy where available.
         request = getattr(fcntl, "FICLONE", None)
         if request is None:
             return False
