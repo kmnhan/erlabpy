@@ -1,5 +1,19 @@
 # ImageTool provenance redesign
 
+## Current goal for Manager operations
+
+Before porting another action, verify the following behaviors through the Manager.
+
+- Each named input selects a window and its source or displayed data. Placement
+  selects the parent or replacement window independently of operand order. Compare
+  a submitted Shift with the existing dialog while a display filter is active.
+- A history row identifies the recorded calculation to edit. Edit interpolation
+  after Transpose, then change an upstream input. The new method, Transpose, live
+  inputs and Auto setting must all survive.
+- A workspace preserves the recorded inputs, file versions and execution settings.
+  Reopen a result, run Copy Full Code with different settings, and check it against
+  the saved data. Replacing the source file must invalidate that copied code.
+
 ## Framework fixes before further operation ports
 
 - Replay an archived revision from its recorded application. Refresh uses its current
