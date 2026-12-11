@@ -3836,6 +3836,44 @@ def test_refresh_interpolation_from_a_stale_source_linked_child(
     )
 
 
+def test_aggregate_replace_keeps_live_interpolation(qtbot, manager_context):
+    from erlab.interactive.imagetool.dialogs import AggregateDialog
+
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
+    grid = scan.assign_coords(x=[0.0, 0.8, 2.0]).rename("grid")
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source, target = (manager._node_for_target(i) for i in (0, 1))
+        _managed_interpolation_dialog(qtbot, source, target).accept()
+        (uid,) = source._childtool_indices
+        result = manager._node_for_target(uid)
+        graph = manager._operations.graph
+        graph.set_auto(uid, enabled=True)
+
+        dialog = AggregateDialog(result.slicer_area)
+        qtbot.addWidget(dialog)
+        _set_aggregate(dialog, dims=("x",), func="mean")
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("replace")
+        )
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        xr.testing.assert_identical(
+            result.data_for_role("displayed"), scan.interp_like(grid).qsel.mean("x")
+        )
+        assert graph.followed_entries(uid) == {source.uid, target.uid}
+        assert graph.entry(uid).auto
+
+        revision = graph.current_revision(uid)
+        updated = (scan + 100).rename(scan.name)
+        source.slicer_area.replace_source_data(updated)
+        qtbot.wait_until(lambda: graph.current_revision(uid) != revision)
+        xr.testing.assert_identical(
+            result.data_for_role("displayed"), updated.interp_like(grid).qsel.mean("x")
+        )
+
+
 def test_next_inputs_identifies_stale_prerequisites_and_replaced_steps(
     qtbot, interpolation_tools
 ):

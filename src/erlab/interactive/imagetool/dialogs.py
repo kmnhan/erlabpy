@@ -989,16 +989,39 @@ class DataTransformDialog(_DataManipulationDialog):
             super().accept()
             return
 
-        input_name = self.data.name
-
         try:
             input_data = self.data
             self.preflight_data(input_data)
-            processed = self.process_data(input_data)
-            processed = processed.rename(input_name)
-
             manager, target = self._manager_target()
-            source_spec = self.source_spec()
+            source_spec = None
+            if (
+                manager is not None
+                and target is not None
+                and self.launch_mode == "replace"
+            ):
+                node = manager._node_for_target(target)
+                graph = manager._operations.graph
+                if graph.has_recipe(node.uid):
+                    source_spec = self.source_spec_for_data(input_data)
+                    operations = source_spec.operations
+                    if (
+                        source_spec.kind == "public_data"
+                        and operations
+                        and all(
+                            op.live_applicable and not op.input_slots()
+                            for op in operations
+                        )
+                    ):
+                        graph.append_operations(
+                            node.uid, operations, input_role="displayed"
+                        )
+                        self.slicer_area.sigDataEdited.emit()
+                        super().accept()
+                        return
+
+            processed = self.process_data(input_data).rename(input_data.name)
+            if source_spec is None:
+                source_spec = self.source_spec()
             parent_provenance = self.slicer_area.displayed_provenance_spec()
             if manager is not None and target is not None:
                 with contextlib.suppress(Exception):
