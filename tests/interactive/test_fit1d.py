@@ -46,8 +46,6 @@ from erlab.interactive._fit_code_trust import (
 from erlab.interactive.imagetool._provenance._model import ScriptInput
 from tests._qt_helpers import signal_receiver_count
 
-pytestmark = pytest.mark.usefixtures("_collect_qt_cycles_before_fit_test")
-
 
 def _make_1d_data() -> xr.DataArray:
     x = np.linspace(-1.0, 1.0, 11)
