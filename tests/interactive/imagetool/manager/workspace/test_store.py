@@ -4770,3 +4770,34 @@ def test_workspace_store_conflict_keeps_lazy_data_for_save_as(
         path if replace_open_file else replacement
     ) as replacement_store:
         assert replacement_store.current_generation().manifest == _manifest("external")
+
+
+@pytest.mark.parametrize("chunked", [True, False])
+def test_checkpoint_restores_each_variables_calculation_chunks(tmp_path, chunked):
+    registry = _ProvenanceRevisionStore()
+    data = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
+    if chunked:
+        data = data.chunk({"x": (1, 3), "y": (2, 1, 3)})
+    data = data.assign_coords(
+        offset=xr.DataArray(np.arange(4.0), dims="x").chunk({"x": (3, 1)}),
+        sample=("y", np.arange(6)),
+    )
+    key = "calculated"
+    registry.adopt_result(key, data, full_data(), "window")
+    (write,) = workspace_revisions.revision_object_writes(
+        registry, registry.reachable((key,))
+    )
+    path = tmp_path / "layout.h5"
+    ds = write.dataset
+    ds.to_netcdf(path, group="current", engine="h5netcdf")
+    restored = workspace_revisions._read_revision_checkpoint(str(path), "current")
+    assert restored.chunks == data.chunks
+    assert restored.offset.chunks == data.offset.chunks
+    assert restored.sample.chunks is None
+    xr.testing.assert_identical(restored, data)
+    del ds.attrs["revision_chunks"]
+    legacy_path = tmp_path / "legacy.h5"
+    ds.to_netcdf(legacy_path, group="legacy", engine="h5netcdf")
+    legacy = workspace_revisions._read_revision_checkpoint(str(legacy_path), "legacy")
+    assert legacy.chunks is not None
+    xr.testing.assert_identical(legacy, data)

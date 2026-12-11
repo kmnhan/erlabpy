@@ -8681,3 +8681,66 @@ def test_workspace_source_ownership_follows_promoted_lazy_window(
         manager.remove_imagetool(target)
         lock = workspace_storage._acquire_workspace_document_lock(source)
         lock.unlock()
+
+
+def test_memory_checkpoint_replays_float32_mean_after_reopen(
+    manager_context, monkeypatch, tmp_path
+):
+    from erlab._provenance._operations import AverageOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace import _revisions
+
+    line = np.ones(17, dtype=np.float32)
+    line[:2] = [1e8, -1e8]
+    scan = xr.DataArray(np.tile(line, (3, 3, 1)), dims=("x", "y", "z"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0).uid
+        with xr.set_options(use_numbagg=True):
+            uid = manager._operations.submit(
+                AverageOperation(dims=("z",)),
+                {"data": Follow(source, "displayed")},
+                placement="detach",
+                make_window=lambda data: itool(data, manager=False, execute=False),
+                output_name="averaged",
+            )
+            expected = manager._node_for_target(uid).data_for_role("source")
+            path = tmp_path / "mean.itws"
+            controller = manager._workspace_controller
+            controller.saving._save_workspace_document(path)
+        checkpoint_reader = _revisions._read_revision_checkpoint
+        reads = []
+
+        def read(path, group):
+            reads.append(group)
+            return checkpoint_reader(path, group)
+
+        monkeypatch.setattr(_revisions, "_read_revision_checkpoint", read)
+        with xr.set_options(use_numbagg=False):
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            assert not reads
+            graph = manager._operations.graph
+            restored_input = ToolsNamespace(manager).checkpoint(
+                graph.source_revision(source)
+            )
+            assert restored_input.chunks is None
+            assert len(reads) == 1
+            manager._set_metadata_node(manager._node_for_target(uid))
+            copied = []
+            monkeypatch.setattr(
+                manager._details_panel, "_checkpoint_name", lambda *_: "scan"
+            )
+            monkeypatch.setattr(
+                erlab.interactive.utils, "copy_to_clipboard", copied.append
+            )
+            manager._copy_full_derivation_code()
+            actual = _exec_generated_code(copied[0], {"scan": restored_input})[
+                "averaged"
+            ]
+            xr.testing.assert_identical(actual, expected)
+            graph.refresh(uid)
+            xr.testing.assert_identical(
+                manager._node_for_target(uid).data_for_role("source"), expected
+            )

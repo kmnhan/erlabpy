@@ -114,6 +114,13 @@ def revision_object_writes(
         dataset.attrs["revision_data_name"] = json.dumps(
             _serialization.encode_attr_value(data.name)
         )
+        # HDF5 storage chunks need not match the array used by the calculation.
+        dataset.attrs["revision_chunks"] = json.dumps(
+            [
+                (_serialization.encode_attr_key(name), variable.chunks)
+                for name, variable in dataset.variables.items()
+            ]
+        )
         dataset.attrs["revision_coordinate_names"] = json.dumps(
             [_serialization.encode_attr_key(name) for name in data.coords]
         )
@@ -129,6 +136,15 @@ def revision_object_writes(
 def _read_revision_checkpoint(path: str, group: str) -> xr.DataArray:
     dataset = workspace_arrays.open_workspace_dataset(path, group, chunks={})
     dataset = workspace_format._restore_workspace_dataset_attrs(dataset)
+    if "revision_chunks" in dataset.attrs:
+        for encoded_name, chunks in json.loads(dataset.attrs["revision_chunks"]):
+            name = _serialization.decode_attr_key(encoded_name)
+            variable = dataset.variables[name]
+            if chunks is None:
+                variable.load()
+            else:
+                layout = dict(zip(variable.dims, map(tuple, chunks), strict=True))
+                dataset[name] = variable.chunk(layout)
     data = dataset[_persistence_constants.ITOOL_DATA_NAME]
     coordinate_names = {
         _serialization.decode_attr_key(name)
