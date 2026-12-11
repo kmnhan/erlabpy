@@ -5033,6 +5033,7 @@ def test_paste_preserves_live_interpolation(
 def test_graph_updates_through_legacy_aggregate(
     qtbot, manager_context, tmp_path, reload_file, reopen
 ):
+    from erlab._provenance._operations import InterpolationFromInputOperation
     from erlab.interactive.imagetool.dialogs import AggregateDialog
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
@@ -5046,6 +5047,9 @@ def test_graph_updates_through_legacy_aggregate(
         },
         name="scan",
     )
+    grid_data = raw.rename("grid")
+    if not reload_file:
+        grid_data = grid_data.assign_coords(y=[0.25, 1.25, 2.25, 3.0])
     with manager_context() as manager:
         if reload_file:
             path = tmp_path / "scan.h5"
@@ -5058,7 +5062,7 @@ def test_graph_updates_through_legacy_aggregate(
         else:
             manager.add_imagetool(itool(raw, manager=False, execute=False), show=False)
         manager.add_imagetool(
-            itool(raw.rename("grid"), manager=False, execute=False), show=False
+            itool(grid_data, manager=False, execute=False), show=False
         )
         source = manager._node_for_target(0)
         grid = manager._node_for_target(1)
@@ -5103,6 +5107,7 @@ def test_graph_updates_through_legacy_aggregate(
             manager.get_imagetool(downstream_uid)
 
         changed = (raw + 100).rename(raw.name)
+        graph = manager._operations.graph
         if reload_file:
             replacement = tmp_path / "replacement.h5"
             changed.to_netcdf(replacement, engine="h5netcdf")
@@ -5111,9 +5116,24 @@ def test_graph_updates_through_legacy_aggregate(
             replacement.replace(path)
             downstream.slicer_area.reload_act.trigger()
         else:
+            aggregate._set_source_auto_update(True)
+            downstream._set_source_auto_update(True)
+            previous_aggregate = graph.current_revision(aggregate_uid)
+            previous_downstream = graph.current_revision(downstream_uid)
             source.slicer_area.replace_source_data(changed)
             qtbot.wait_until(lambda: downstream.source_state == "stale")
             assert upstream.source_state == aggregate.source_state == "stale"
+
+            graph.edit_application(
+                upstream_uid,
+                graph.source_revision(upstream_uid),
+                InterpolationFromInputOperation(method="nearest"),
+            )
+            assert upstream.source_state == aggregate.source_state == "stale"
+            assert graph.current_revision(aggregate_uid) == previous_aggregate
+            assert graph.current_revision(downstream_uid) == previous_downstream
+            assert graph.auto_blockers(downstream_uid) == {aggregate_uid}
+
             manager._set_metadata_node(downstream)
             manager.refresh_revision_button.click()
 
@@ -5124,17 +5144,18 @@ def test_graph_updates_through_legacy_aggregate(
             == "fresh"
         )
         xr.testing.assert_identical(
-            downstream.slicer_area.displayed_data, changed.qsel.mean("x")
+            downstream.slicer_area.displayed_data,
+            changed.interp_like(grid_data, method="nearest").qsel.mean("x"),
         )
         downstream._set_source_auto_update(True)
         aggregate._set_source_auto_update(True)
         upstream._set_source_auto_update(True)
         latest = (changed + 1).rename(raw.name)
-        graph = manager._operations.graph
         previous = graph.current_revision(downstream_uid)
         source.slicer_area.replace_source_data(latest)
         qtbot.wait_until(lambda: graph.current_revision(downstream_uid) != previous)
         assert downstream.source_state == "fresh"
         xr.testing.assert_identical(
-            downstream.slicer_area.displayed_data, latest.qsel.mean("x")
+            downstream.slicer_area.displayed_data,
+            latest.interp_like(grid_data, method="nearest").qsel.mean("x"),
         )

@@ -2064,6 +2064,10 @@ class _LineageController:
     def _propagate_source_change_from_uid(
         self, uid: str, parent_data: xr.DataArray | None = None
     ) -> None:
+        graph = self._manager._operations.graph
+        if graph.has_recipe(uid) and graph.is_stale(uid):
+            self._propagate_source_state_from_uid(uid, "stale")
+            return
         if parent_data is None:
             try:
                 parent_data = self._manager._node_for_target(uid).current_source_data()
