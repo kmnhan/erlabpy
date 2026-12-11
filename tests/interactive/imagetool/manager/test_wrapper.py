@@ -190,8 +190,9 @@ def test_wrapper_provenance_owner_remap_rolls_back_atomically(
         assert len(applied) == 2
         assert applied[-1] == before
 
-        monkeypatch.setattr(node, "_manager", lambda: None)
-        node.commit_provenance_owner_remap()
+        with monkeypatch.context() as detached:
+            detached.setattr(node, "_manager", lambda: None)
+            node.commit_provenance_owner_remap()
 
 
 def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
