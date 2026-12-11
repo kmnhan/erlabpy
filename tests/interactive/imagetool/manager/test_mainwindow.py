@@ -10423,6 +10423,125 @@ def test_manager_shift_dialog_child_and_manual_reload(
         )
 
 
+@pytest.mark.parametrize("auto", [False, True], ids=["refresh", "auto"])
+@pytest.mark.parametrize("transpose", [False, True], ids=["raw", "transposed"])
+def test_manager_shift_advances_file_only_on_reload(
+    qtbot, manager_context, monkeypatch, tmp_path, auto, transpose
+) -> None:
+    from erlab._provenance import FileLoad
+    from tests.interactive.imagetool.manager.helpers import set_transform_launch_mode
+
+    original = xr.DataArray(
+        10.0 + np.arange(18.0).reshape(3, 6),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    path = tmp_path / "scan.h5"
+    original.to_netcdf(path, engine="h5netcdf")
+    offsets = xr.zeros_like(original.isel(eV=0, drop=True)).rename("edge")
+
+    with manager_context() as manager:
+        handler = manager_io._MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        source = manager._node_for_target(0)
+        offset_window = itool(offsets, manager=False, execute=False)
+        offset_index = manager.add_imagetool(offset_window, show=False)
+        edge = manager._node_for_target(offset_index)
+        graph = manager._operations.graph
+
+        def file_revision() -> str:
+            lineage = graph.recorded_lineage(graph.source_revision(source.uid))
+            (revision,) = (
+                revision.revision_id
+                for revision in lineage
+                if isinstance(revision.producer, FileLoad)
+            )
+            return revision
+
+        def replace_file(data: xr.DataArray) -> None:
+            replacement = tmp_path / "replacement.h5"
+            data.to_netcdf(replacement, engine="h5netcdf")
+            replacement.replace(path)
+
+        def check_values(scan: xr.DataArray, shift: xr.DataArray) -> None:
+            if transpose:
+                scan = scan.transpose()
+            expected = erlab.analysis.transform.shift(scan, shift, along="eV")
+            xr.testing.assert_identical(source.current_source_data(), expected)
+
+        original_revision = file_revision()
+        if transpose:
+            source.slicer_area.transpose_act.trigger()
+        dialog = imagetool_dialogs.ShiftDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.shift_source_combo.setCurrentIndex(
+            dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+        )
+        dialog.shift_tool_selector.set_current_uid(edge.uid)
+        dialog.negate_check.setChecked(False)
+        set_transform_launch_mode(dialog, "replace")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        check_values(original, offsets)
+
+        def unexpected_dialog(_parent, title, message, *args, **kwargs):
+            pytest.fail(f"{title}: {message}")
+
+        monkeypatch.setattr(
+            erlab.interactive.utils.MessageDialog, "critical", unexpected_dialog
+        )
+        select_tools(manager, [0])
+        manager._update_info()
+        if auto:
+            manager.update_auto_check.click()
+            assert graph.entry(source.uid).auto
+
+        def update_offset(shift: xr.DataArray) -> None:
+            edge.slicer_area.replace_source_data(shift)
+            assert graph.is_stale(source.uid)
+            if auto:
+                qtbot.wait_until(lambda: not graph.is_stale(source.uid))
+            else:
+                manager.refresh_revision_button.click()
+                assert not graph.is_stale(source.uid)
+
+        updated = original * 10
+        replace_file(updated)
+        changed = offsets + 1
+        update_offset(changed)
+        assert file_revision() == original_revision
+        check_values(original, changed)
+
+        manager.reload_selected()
+        loaded_revision = file_revision()
+        assert loaded_revision != original_revision
+        check_values(updated, changed)
+
+        workspace = tmp_path / "shift.itws"
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        replace_file(original * 100)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        source = manager._node_for_target(source.uid)
+        edge = manager._node_for_target(edge.uid)
+        assert graph.entry(source.uid).auto == auto
+        assert file_revision() == loaded_revision
+        check_values(updated, changed)
+
+        select_tools(manager, [0])
+        manager._update_info()
+        changed = offsets - 1
+        update_offset(changed)
+        assert file_revision() == loaded_revision
+        check_values(updated, changed)
+
+
 def test_manager_shift_dialog_filters_and_revalidates_candidates(
     qtbot,
     monkeypatch,

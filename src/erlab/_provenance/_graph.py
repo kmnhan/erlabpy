@@ -41,7 +41,14 @@ from erlab._provenance._records import (
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
+    from collections.abc import (
+        Collection,
+        Hashable,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
     from erlab._provenance._model import (
         FileReplayCall,
@@ -210,6 +217,7 @@ class MissingFileSource(FileNotFoundError):
 @dataclass
 class _Plan:
     root: Binding
+    mode: _Mode
     steps: tuple[tuple[Binding, _Action], ...]
     sources: dict[str, _StoredRevision]
     observed: dict[str, tuple[ImageToolEntry | None, bool]]
@@ -252,6 +260,8 @@ class _Plan:
                     entries[binding.entry_id] = None
                 else:
                     current.append((binding.entry_id, step.revision_id))
+            elif isinstance(binding, EarlierStep) and isinstance(step, Pin):
+                pins[step.revision_id] = None
         return UpdatePlan(
             entries=tuple(entries),
             earlier_steps=tuple(earlier),
@@ -278,6 +288,31 @@ class _Evaluation:
     revisions: dict[str, _StoredRevision] = field(default_factory=dict)
     entries: dict[str, _EntryResult] = field(default_factory=dict)
     retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
+
+    def fork(self, entry_id: str, destination: str) -> Recipe | FileLoad | None:
+        """Retain evaluated prerequisites within the new branch."""
+        output = self.entries[entry_id]
+        self.entries = {destination: output}
+        for stored in self.revisions.values():
+            # New origins must not share a future evaluation with the original branch.
+            stored.producer_id = stored.record.revision_id
+            recipe = stored.recipe
+            producer = stored.record.producer
+            if isinstance(recipe, Recipe) and isinstance(producer, Application):
+                inputs = tuple(
+                    (
+                        slot,
+                        EarlierStep(used)
+                        if isinstance(binding, Follow) and used in self.revisions
+                        else binding,
+                    )
+                    for (slot, binding), (_, used) in zip(
+                        recipe._captured.inputs, producer.inputs, strict=True
+                    )
+                )
+                if inputs != recipe._captured.inputs:
+                    stored.recipe = recipe._with_inputs(inputs)
+        return self.revisions[output.source[0]].recipe
 
 
 @dataclass(frozen=True)
@@ -333,7 +368,7 @@ class EvaluatedEntry:
     recipe: Recipe | FileLoad | None
     data: xr.DataArray
     display: EvaluatedDisplay | None = None
-    earlier: tuple[tuple[DataRevision, Recipe], ...] = ()
+    earlier: tuple[tuple[DataRevision, Recipe | FileLoad], ...] = ()
     source_changed: bool = True
 
 
@@ -377,10 +412,10 @@ class _EntryResult:
         earlier = tuple(
             (
                 copy.deepcopy(revisions[key].record),
-                copy.deepcopy(typing.cast("Recipe", revisions[key].recipe)),
+                copy.deepcopy(recipe),
             )
             for key in order.static_order()
-            if key != source_id and isinstance(revisions[key].recipe, Recipe)
+            if key != source_id and (recipe := revisions[key].recipe) is not None
         )
         return EvaluatedEntry(
             entry_id,
@@ -1582,7 +1617,10 @@ class ProvenanceGraph:
         )
 
     def _sources(
-        self, recipe: Recipe | FileLoad | None
+        self,
+        recipe: Recipe | FileLoad | None,
+        *,
+        staged: Mapping[str, _StoredRevision] | None = None,
     ) -> dict[str, set[ScriptInputDataRole]]:
         """Find entries followed directly or through an earlier producing step."""
         pending = [recipe]
@@ -1603,11 +1641,14 @@ class ProvenanceGraph:
                             raise KeyError(binding.entry_id)
                         sources.setdefault(binding.entry_id, set()).add(binding.role)
                     elif isinstance(binding, Pin):
-                        if binding.revision_id not in self._revisions:
-                            raise KeyError(binding.revision_id)
+                        key = binding.revision_id
+                        if key not in self._revisions and (
+                            staged is None or key not in staged
+                        ):
+                            raise KeyError(key)
                     elif isinstance(binding, EarlierStep):
                         if binding not in visited:
-                            pending.append(self._earlier_recipe(binding))
+                            pending.append(self._earlier_recipe(binding, staged=staged))
                             visited.add(binding)
                     else:
                         raise TypeError(f"Invalid refresh binding {binding!r}")
@@ -1633,8 +1674,15 @@ class ProvenanceGraph:
                         pending.append(binding.pending.recipe)
         return nodes
 
-    def _earlier_recipe(self, binding: EarlierStep) -> Recipe | FileLoad:
-        stored = self._revisions[binding.revision_id]
+    def _earlier_recipe(
+        self,
+        binding: EarlierStep,
+        *,
+        staged: Mapping[str, _StoredRevision] | None = None,
+    ) -> Recipe | FileLoad:
+        stored = None if staged is None else staged.get(binding.revision_id)
+        if stored is None:
+            stored = self._revisions[binding.revision_id]
         if binding.pending is not None:
             return binding.pending.recipe
         recipe = stored.recipe
@@ -1968,11 +2016,8 @@ class ProvenanceGraph:
             if destination != entry_id:
                 self._check_new_entry(destination, None)
                 forked = True
-                created = result.entries.pop(entry_id)
-                result.entries[destination] = created
+                recipe = result.fork(entry_id, destination)
                 entry_id = destination
-                for revision_id in {created.source[0], created.displayed[0]}:
-                    result.revisions[revision_id].producer_id = revision_id
 
         def check_current() -> None:
             _check_cancelled(is_cancelled)
@@ -2006,7 +2051,10 @@ class ProvenanceGraph:
         auto: bool = False,
         parent_id: str | None = None,
     ) -> None:
-        sources = {uid: self._sources(recipe) for uid, recipe in recipes.items()}
+        sources = {
+            uid: self._sources(recipe, staged=result.revisions)
+            for uid, recipe in recipes.items()
+        }
         source_changes = set()
         display_changes = set()
         for target, value in result.entries.items():
@@ -2133,8 +2181,10 @@ class ProvenanceGraph:
             if (
                 entry is not None
                 and entry.recipe is not None
+                and mode != "displayed"
+                and (mode == "reload" or isinstance(entry.recipe, Recipe))
                 and (
-                    (mode != "displayed" and binding.entry_id in self._stale)
+                    binding.entry_id in self._stale
                     or (mode == "reload" and binding.entry_id not in reloaded_uids)
                 )
             ):
@@ -2201,6 +2251,14 @@ class ProvenanceGraph:
                 if binding in requested
                 else self._plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
             )
+            if mode == "refresh" and isinstance(step, FileLoad):
+                # Refresh can evaluate derived steps at the file version already loaded.
+                revision = (
+                    binding.revision_id
+                    if isinstance(binding, EarlierStep)
+                    else self._bound_revision(binding)
+                )
+                step = Pin(revision)
             if (
                 isinstance(binding, Follow)
                 and mode != "displayed"
@@ -2246,6 +2304,7 @@ class ProvenanceGraph:
         order = TopologicalSorter(dependencies)
         return _Plan(
             root,
+            mode,
             tuple((key, plan[key]) for key in order.static_order()),
             sources,
             observed,
@@ -2285,7 +2344,7 @@ class ProvenanceGraph:
             else:
                 try:
                     self._evaluate_step(
-                        result, binding, step, plan.producer_ids.get(binding)
+                        result, binding, step, plan.producer_ids.get(binding), plan.mode
                     )
                 except FileNotFoundError as exc:
                     if not isinstance(step, FileLoad):
@@ -2332,6 +2391,7 @@ class ProvenanceGraph:
         binding: Binding,
         step: Recipe | FileLoad,
         producer_id: str | None,
+        mode: _Mode,
     ) -> None:
         producer: Application | FileLoad
         backing = None
@@ -2356,6 +2416,22 @@ class ProvenanceGraph:
             values = dict(result.values[source] for _, source in step._captured.inputs)
             # Capture mutable results before the next step or the viewer uses them.
             data = protected_data(producer.apply(values))
+            if mode == "reload":
+                # The next Refresh must use the file versions this Reload accepted.
+                rebound = tuple(
+                    (
+                        slot,
+                        EarlierStep(used)
+                        if isinstance(source, EarlierStep)
+                        and source.revision_id != used
+                        else source,
+                    )
+                    for (slot, source), (_, used) in zip(
+                        step._captured.inputs, inputs, strict=True
+                    )
+                )
+                if rebound != step._captured.inputs:
+                    step = step._with_inputs(rebound)
         revision_id = uuid.uuid4().hex
         result.values[binding] = (revision_id, data)
         parent_ids = self._recipe_revisions(step)

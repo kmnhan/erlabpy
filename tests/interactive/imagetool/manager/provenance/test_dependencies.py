@@ -3865,6 +3865,120 @@ def test_managed_input_reload_uses_detached_child_file_source(
         assert consumer.update_calls == 1
 
 
+@pytest.mark.parametrize("choice", ["new", "replace", "cancel"])
+def test_reload_destination_controls_live_file_publication(
+    qtbot, monkeypatch, tmp_path, manager_context, choice
+):
+    initial = xr.DataArray(
+        np.zeros((2, 4)),
+        dims=("x", "y"),
+        coords={"x": [0.5, 1.5], "y": np.arange(4.0)},
+        name="grid",
+    )
+    updated = initial.reindex(x=[0.25, 0.75, 1.25], fill_value=0.0)
+    path = tmp_path / "grid.h5"
+    initial.to_netcdf(path, engine="h5netcdf")
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=initial.dims,
+        coords={"x": [0.0, 1.0, 2.0], "y": initial.y},
+        name="scan",
+    )
+
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        grid = manager._node_for_target(0)
+        source = manager._node_for_target(
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        )
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(grid.uid)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        original = manager._node_for_target(2)
+        graph = manager._operations.graph
+        graph.set_auto(original.uid, enabled=True)
+        saved_grid = graph.source_revision(grid.uid)
+        saved_result = graph.source_revision(original.uid)
+
+        replacement = tmp_path / "replacement.h5"
+        updated.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        prompts = []
+
+        def pick_destination(details):
+            prompts.append(details)
+            return choice
+
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            pick_destination,
+        )
+        select_tools(manager, [original.index])
+        manager.reload_selected()
+        qtbot.wait(30)
+        assert len(prompts) == 1
+        assert manager.ntools == (4 if choice == "new" else 3)
+        if choice == "replace":
+            assert graph.source_revision(grid.uid) != saved_grid
+            assert graph.source_revision(original.uid) != saved_result
+            xr.testing.assert_identical(
+                original.current_source_data(), scan.interp_like(updated)
+            )
+            return
+
+        assert graph.source_revision(grid.uid) == saved_grid
+        assert graph.source_revision(original.uid) == saved_result
+        assert graph.entry(original.uid).auto
+        xr.testing.assert_identical(
+            original.current_source_data(), scan.interp_like(initial)
+        )
+        if choice == "cancel":
+            return
+
+        fork = manager._node_for_target(3)
+        uid = fork.uid
+        assert graph.followed_entries(uid) == {source.uid}
+        assert graph.followed_entries(original.uid) == {source.uid, grid.uid}
+        xr.testing.assert_identical(
+            fork.current_source_data(), scan.interp_like(updated)
+        )
+
+        workspace = tmp_path / "fork.itws"
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        fork = manager._node_for_target(uid)
+        assert graph.followed_entries(uid) == {source.uid}
+        xr.testing.assert_identical(
+            fork.current_source_data(), scan.interp_like(updated)
+        )
+        third_grid = updated.assign_coords(x=[0.4, 0.9, 1.4])
+        third = tmp_path / "third.h5"
+        third_grid.to_netcdf(third, engine="h5netcdf")
+        third.replace(path)
+        changed_scan = (scan + 100).rename(scan.name)
+        manager._node_for_target(source.uid).slicer_area.replace_source_data(
+            changed_scan
+        )
+        select_tools(manager, [fork.index])
+        manager._update_info()
+        manager.refresh_revision_button.click()
+        xr.testing.assert_identical(
+            fork.current_source_data(), changed_scan.interp_like(updated)
+        )
+
+
 @pytest.mark.parametrize(
     ("choice", "selection"),
     [

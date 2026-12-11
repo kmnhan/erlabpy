@@ -66,6 +66,18 @@ def _file_loader(call: FileReplayCall) -> _LoadFunc:
     return loader, _deserialize_loader_kwargs(call.kwargs), call.selection
 
 
+def _describe_file_load(
+    path: pathlib.Path, call: FileReplayCall
+) -> tuple[_LoadFunc, ToolProvenanceSpec]:
+    loader = _file_loader(call)
+    spec = _load_provenance_from_file_details(
+        path, loader, cast_float64=call.cast_float64
+    )
+    if spec is None:
+        raise ValueError(f"Cannot describe the recorded load from {path!s}")
+    return loader, spec
+
+
 def _read_file(
     source: FileSource, call: FileReplayCall
 ) -> xr.DataArray | tuple[xr.DataArray, FileVersion]:
@@ -462,6 +474,11 @@ class _ManagedOperations:
     ) -> ToolProvenanceSpec:
         """Describe the evaluated edges for existing workspace and clipboard readers."""
         producer = revision.producer
+        if isinstance(producer, FileLoad):
+            _, spec = _describe_file_load(
+                pathlib.Path(producer.source.path), producer.call
+            )
+            return spec
         if not isinstance(producer, Application) or not isinstance(bindings, Recipe):
             raise TypeError("The Manager expected an evaluated operation")
         by_slot = dict(bindings.inputs)
@@ -567,12 +584,7 @@ class _ManagedOperations:
     ) -> ToolProvenanceSpec:
         call = load.call
         path = pathlib.Path(load.source.path)
-        loader = _file_loader(call)
-        spec = _load_provenance_from_file_details(
-            path, loader, cast_float64=call.cast_float64
-        )
-        if spec is None:
-            raise ValueError(f"Cannot describe the recorded load from {path!s}")
+        loader, spec = _describe_file_load(path, call)
         with node._suspend_descendant_propagation(), node._suspend_snapshot_updates():
             node.slicer_area._replace_recorded_source(
                 protected_data(update.data),

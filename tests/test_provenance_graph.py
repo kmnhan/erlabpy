@@ -132,7 +132,7 @@ def test_failed_refresh_keeps_displayed_data_and_prerequisites(graph) -> None:
     xr.testing.assert_identical(graph.data(c1), xr.DataArray([80, 160], dims="x"))
 
 
-def test_shared_file_input_is_read_once_per_refresh(tmp_path) -> None:
+def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
     from erlab._provenance import FileLoad
     from erlab._provenance._model import FileDataSelection, FileReplayCall
 
@@ -158,7 +158,7 @@ def test_shared_file_input_is_read_once_per_refresh(tmp_path) -> None:
         ),
     )
     f0 = graph.derive("F", first)
-    graph.derive("L", Recipe.bind(Scale(factor=2), Follow("F")))
+    graph.derive("L", Recipe.bind(Scale(factor=2), Follow("F", "source")))
     graph.derive("R", Recipe.bind(Scale(factor=3), Follow("F")))
     graph.derive("C", Recipe.bind(Add(), Follow("L"), other=Follow("R")))
     assert graph.revision(f0).producer.inputs == (("file", source.source_id),)
@@ -175,7 +175,17 @@ def test_shared_file_input_is_read_once_per_refresh(tmp_path) -> None:
     graph.set_recipe("F", second)
     assert graph.is_stale("C")
     assert graph.next_inputs("C") == (("data", Follow("L")), ("other", Follow("R")))
-    c1 = graph.refresh("C")
+    assert not graph.plan_update("C", command="refresh").file_loads
+    assert graph.refresh("F") == f0
+    c = graph.refresh("C")
+    assert graph.is_stale("F")
+    assert graph.entry("F").revision_id == f0
+    assert reads == [(str(path), "first")]
+    xr.testing.assert_identical(
+        graph.data(c), xr.DataArray([5, 10], dims="x", name="first")
+    )
+
+    c1 = graph.reload("C")
     f1 = graph.entry("F").revision_id
     assert f0 != f1
     assert reads == [(str(path), "first"), (str(path), "second")]
@@ -512,7 +522,7 @@ def test_retained_history_and_stale_results_own_file_checkpoints() -> None:
     c0 = graph.derive("C", Recipe.bind(Scale(2), Follow("F")))
     with graph.retain(c0):
         for _ in range(4):
-            graph.refresh("F")
+            graph.reload("F")
             assert graph.is_stale("C")
             graph.refresh("C")
         xr.testing.assert_identical(graph.data(c0), xr.DataArray(0))
@@ -1251,16 +1261,16 @@ def test_mixed_bindings_keep_current_and_pinned_values_out_of_reload_cache(file_
     graph.derive("with pin", Recipe.bind(Add(), Follow("mixed"), other=Pin(f)))
     xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
 
-    # Refresh reuses the displayed F and runs just the earlier step.
     plan = graph.plan_update("mixed", command="refresh")
     assert plan.current_inputs == (("F", f),)
     assert plan.entries == ("mixed",)
+    assert plan.pinned_inputs == (f,)
+    assert not plan.file_loads
     mixed = graph.refresh("mixed")
-    (_, current), (_, earlier) = graph.revision(mixed).producer.inputs
-    assert current == f
-    assert earlier != current
+    assert graph.revision(mixed).producer.inputs == (("data", f), ("other", f))
     assert graph.entry("F").revision_id == f
-    xr.testing.assert_identical(graph.data(mixed), xr.DataArray([11, 22]))
+    assert reads == [str(path)]
+    xr.testing.assert_identical(graph.data(mixed), xr.DataArray([2, 4]))
 
     result = graph.reload("with pin")
     new_f = graph.entry("F").revision_id
@@ -1271,7 +1281,16 @@ def test_mixed_bindings_keep_current_and_pinned_values_out_of_reload_cache(file_
         ("other", new_f),
     )
     xr.testing.assert_identical(graph.data(result), xr.DataArray([21, 42]))
-    assert reads == [str(path)] * 3
+    assert reads == [str(path)] * 2
+
+    xr.DataArray([100, 200]).to_netcdf(path, engine="h5netcdf")
+    mixed = graph.refresh("mixed")
+    assert graph.revision(mixed).producer.inputs == (
+        ("data", new_f),
+        ("other", new_f),
+    )
+    xr.testing.assert_identical(graph.data(mixed), xr.DataArray([20, 40]))
+    assert reads == [str(path)] * 2
 
 
 def test_independent_producers_with_identical_file_settings_remain_distinct(file_graph):
@@ -3111,3 +3130,71 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
     revision = graph.reload("consumer")
     xr.testing.assert_identical(graph.data(revision), xr.DataArray([40, 80]))
     assert reads == [str(path), str(path)]
+
+
+@pytest.mark.parametrize("destination", [None, "original", "fork"])
+def test_reload_publishes_only_the_chosen_branch(file_graph, destination):
+    from concurrent.futures import CancelledError
+
+    graph, path, load, reads = file_graph
+    file = graph.derive("file", load)
+    doubled = graph.derive("doubled", Recipe.bind(Scale(2), Follow("file")))
+    graph.add_source("bias", xr.DataArray([1, 1]))
+    original = graph.derive(
+        "original",
+        Recipe.bind(Add(), Follow("doubled"), other=Follow("bias")),
+        auto=True,
+    )
+    original_bindings = graph.entry("original").recipe.inputs
+    xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
+    published = set()
+
+    def choose(data):
+        xr.testing.assert_identical(data, xr.DataArray([21, 41]))
+        assert graph.source_revision("file") == file
+        assert graph.source_revision("doubled") == doubled
+        assert graph.source_revision("original") == original
+        return destination
+
+    if destination is None:
+        before = graph.revision_ids
+        with pytest.raises(CancelledError):
+            graph.reload("original", choose_destination=choose, reloaded_uids=published)
+        assert graph.revision_ids == before
+        assert not published
+        return
+
+    result = graph.reload(
+        "original", choose_destination=choose, reloaded_uids=published
+    )
+    xr.testing.assert_identical(graph.data(result), xr.DataArray([21, 41]))
+    assert len(reads) == 2
+    if destination == "original":
+        assert published == {"file", "doubled", "original"}
+        assert graph.source_revision("file") != file
+        assert graph.source_revision("doubled") != doubled
+        return
+
+    assert published == {"fork"}
+    assert graph.source_revision("file") == file
+    assert graph.source_revision("doubled") == doubled
+    assert graph.source_revision("original") == original
+    assert graph.entry("original").recipe.inputs == original_bindings
+    assert graph.entry("original").auto
+    assert graph.followed_entries("fork") == {"bias"}
+    assert not graph.is_stale("fork")
+
+    xr.DataArray([100, 200]).to_netcdf(path, engine="h5netcdf")
+    graph.adopt_checkpoint("bias", "new-bias", xr.DataArray([3, 3]))
+    refreshed = graph.refresh("fork")
+    xr.testing.assert_identical(graph.data(refreshed), xr.DataArray([23, 43]))
+    xr.testing.assert_identical(
+        graph.data(graph.source_revision("original")), xr.DataArray([5, 7])
+    )
+    assert len(reads) == 2
+
+    reloaded = graph.reload("fork")
+    xr.testing.assert_identical(graph.data(reloaded), xr.DataArray([203, 403]))
+    assert graph.source_revision("file") == file
+    assert graph.source_revision("doubled") == doubled
+    assert len(reads) == 3
