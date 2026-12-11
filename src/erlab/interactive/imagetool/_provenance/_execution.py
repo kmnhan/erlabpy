@@ -460,6 +460,7 @@ def _script_replay_validation(
     *,
     external_input_names: set[str] | None = None,
     live_input_resolver: LiveInputResolver | None = None,
+    input_provenance_resolver: InputProvenanceResolver | None = None,
 ) -> _ScriptReplayValidation:
     try:
         spec = parse_tool_provenance_spec(value)
@@ -469,7 +470,7 @@ def _script_replay_validation(
             spec,
             external_input_names,
             _memoized_live_input_resolver(live_input_resolver),
-            _memoized_input_provenance_resolver(),
+            _memoized_input_provenance_resolver(input_provenance_resolver),
         )
     except (ReplayGraphError, TypeError, ValueError):
         return _ScriptReplayValidation()
@@ -622,11 +623,13 @@ def _execute_rebuilt_graph(
     authorize: ExecutionAuthorizer | None,
     capture: Callable[[xr.DataArray, ScriptInput], ScriptInput] | None,
     collect_resolved: bool,
+    input_provenance_resolver: InputProvenanceResolver | None,
 ) -> tuple[xr.DataArray, ToolProvenanceSpec, dict[int, xr.DataArray]]:
     boundaries = {
         id(boundary.original): boundary for boundary in graph.input_boundaries
     }
     refreshed: dict[int, ScriptInput] = {}
+    source_producers: dict[int, ToolProvenanceSpec | None] = {}
     resolved_data: dict[int, xr.DataArray] = {}
     events: dict[str, list[tuple[typing.Any, ToolProvenanceSpec | None]]] = {}
     for boundary in graph.input_boundaries:
@@ -689,6 +692,12 @@ def _execute_rebuilt_graph(
                             else producer.model_dump(mode="json")
                         }
                     )
+                if boundary.sources and capture is not None:
+                    source_producers[identity] = (
+                        item.parsed_provenance_spec()
+                        if input_provenance_resolver is None
+                        else input_provenance_resolver(item)
+                    )
                 if boundary.value_role == "resolved":
                     if boundary.capture_resolved and capture is not None:
                         selected = item.model_copy(
@@ -722,7 +731,7 @@ def _execute_rebuilt_graph(
                 selected = item
                 if capture is not None:
                     producer = compose_full_provenance(
-                        item.parsed_provenance_spec(), source
+                        source_producers[identity], source
                     )
                     selected = item.model_copy(
                         update={
@@ -761,6 +770,7 @@ def rebuild_script_provenance(
     spec: typing.Any,
     *,
     live_input_resolver: LiveInputResolver | None = None,
+    input_provenance_resolver: InputProvenanceResolver | None = None,
     cache: dict[str, xr.DataArray] | None = None,
     extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
     | None = None,
@@ -776,6 +786,7 @@ def rebuild_script_provenance(
         parsed,
         live_input_resolver=live_input_resolver,
         trusted_user_code=True,
+        input_provenance_resolver=input_provenance_resolver,
         structured_file_replay=True,
     )
     _validate_replay_graph_file_sources(graph)
@@ -788,6 +799,7 @@ def rebuild_script_provenance(
         authorize=authorize,
         capture=_capture_input_revision,
         collect_resolved=False,
+        input_provenance_resolver=input_provenance_resolver,
     )
     return data, rebuilt
 
@@ -796,6 +808,7 @@ def rebuild_script_inputs(
     script_inputs: Sequence[ScriptInput],
     *,
     live_input_resolver: LiveInputResolver | None = None,
+    input_provenance_resolver: InputProvenanceResolver | None = None,
     cache: dict[str, xr.DataArray] | None = None,
     allow_recorded: bool = True,
     extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
@@ -827,6 +840,7 @@ def rebuild_script_inputs(
         spec,
         live_input_resolver=resolve_live,
         trusted_user_code=True,
+        input_provenance_resolver=input_provenance_resolver,
         structured_file_replay=True,
     )
     _validate_replay_graph_file_sources(graph)
@@ -839,6 +853,7 @@ def rebuild_script_inputs(
         authorize=authorize,
         capture=_capture_input_revision,
         collect_resolved=True,
+        input_provenance_resolver=input_provenance_resolver,
     )
     return (
         {item.name: resolved[id(item)] for item in script_inputs},

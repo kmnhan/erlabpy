@@ -446,6 +446,67 @@ class _ProvenanceRevisionStore:
             deep=True,
         )
 
+    def has_provenance(self, revision_id: str) -> bool:
+        record = self._records.get(revision_id)
+        return record is not None and record.provenance_spec is not None
+
+    def input_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        """Read the recorded producer from this store or a portable input."""
+        key = item.producer_revision_id
+        if key is None:
+            return item.parsed_provenance_spec()
+        record = self.get(key)
+        if record is None or record.provenance_spec is None:
+            return None
+        return record.provenance_spec.to_replay_spec()
+
+    def resolve_input(self, item: ScriptInput) -> ScriptInput:
+        """Look up one reference for a reader of legacy input specifications."""
+        if not item.provenance_from_revision:
+            return item
+        spec = self.input_producer(item)
+        return item.model_copy(
+            update={
+                "provenance_spec": None
+                if spec is None
+                else spec.model_dump(mode="json"),
+                "provenance_from_revision": False,
+            }
+        )
+
+    def input_history(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        return item.resolved_provenance_spec(self.input_producer)
+
+    def portable_spec(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+        """Include referenced producers for a consumer outside this revision store."""
+
+        def expand(
+            current: ToolProvenanceSpec, path: frozenset[str]
+        ) -> ToolProvenanceSpec:
+            inputs = []
+            for item in current.replay_inputs:
+                revision = item.producer_revision_id
+                if revision is not None and revision in path:
+                    raise ValueError("Cycle in recorded input provenance")
+                producer = self.input_producer(item)
+                if producer is not None:
+                    producer = expand(
+                        producer, path if revision is None else path | {revision}
+                    )
+                inputs.append(
+                    item.model_copy(
+                        update={
+                            "provenance_from_revision": False,
+                            "provenance_spec": None
+                            if producer is None
+                            else producer.model_dump(mode="json"),
+                        }
+                    )
+                )
+            return current.with_replay_inputs(inputs) if inputs else current
+
+        return expand(spec, frozenset())
+
     def has_data(self, revision_id: str) -> bool:
         record = self._records.get(revision_id)
         return record is not None and record.checkpoint is not None

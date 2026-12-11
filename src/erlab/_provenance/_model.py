@@ -2644,9 +2644,10 @@ class ScriptInput(pydantic.BaseModel):
     recorded revision. ``data_role`` selects its durable source or displayed view, and
     ``source_spec`` stores an optional immutable transform applied to raw live manager
     data or to a display-only external placeholder. ``provenance_spec`` stores the
-    raw producer fallback. ``fallback_role`` identifies older complete resolved
-    fallbacks explicitly. ``revision_id`` identifies the raw checkpoint, and
-    ``resolved_revision_id`` identifies the value after the source transform.
+    raw producer fallback. Manager inputs can instead read it from the raw revision
+    when ``provenance_from_revision`` is set. ``fallback_role`` identifies older
+    complete resolved fallbacks explicitly. ``revision_id`` selects the raw
+    checkpoint. ``resolved_revision_id`` selects the value after the source transform.
     When omitted, ``label`` defaults to ``name``.
     """
 
@@ -2679,6 +2680,9 @@ class ScriptInput(pydantic.BaseModel):
         exclude_if=lambda value: value is None,
     )
     provenance_spec: dict[str, typing.Any] | None = None
+    provenance_from_revision: bool = pydantic.Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
     model_config = pydantic.ConfigDict(
         frozen=True,
@@ -2776,6 +2780,18 @@ class ScriptInput(pydantic.BaseModel):
         """Parse the relative transform applied to the live input value."""
         return require_live_source_spec(parse_tool_provenance_spec(self.source_spec))
 
+    @property
+    def producer_revision_id(self) -> str | None:
+        """Return the producer to look up when this input has no inline history."""
+        if self.provenance_from_revision and self.provenance_spec is None:
+            return self.revision_id
+        return None
+
+    @property
+    def has_recorded_producer(self) -> bool:
+        """Return whether this input carries a producer or links to one."""
+        return self.provenance_spec is not None or self.producer_revision_id is not None
+
     def parsed_provenance_spec(self) -> ToolProvenanceSpec | None:
         """Parse the current serialized snapshot.
 
@@ -2785,9 +2801,17 @@ class ScriptInput(pydantic.BaseModel):
         """
         return parse_tool_provenance_spec(self.provenance_spec)
 
-    def resolved_provenance_spec(self) -> ToolProvenanceSpec | None:
+    def resolved_provenance_spec(
+        self,
+        input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+        | None = None,
+    ) -> ToolProvenanceSpec | None:
         item = _normalize_legacy_script_input(self)
-        producer = item.parsed_provenance_spec()
+        producer = (
+            input_provenance_resolver(item)
+            if input_provenance_resolver is not None
+            else item.parsed_provenance_spec()
+        )
         source = item.parsed_source_spec()
         if item.fallback_role == "resolved" or source is None:
             return producer
@@ -4022,6 +4046,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         self,
         *,
         parent_data: xr.DataArray | None = None,
+        input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+        | None = None,
     ) -> tuple[ReplayGraph, str] | None:
         """Compile the graph used for concise public replay code.
 
@@ -4045,7 +4071,11 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                     update={"source_operations": display_operations}
                 )
                 source = source.to_replay_spec()
-            graph = compile_replay_graph(source, display=True)
+            graph = compile_replay_graph(
+                source,
+                display=True,
+                input_provenance_resolver=input_provenance_resolver,
+            )
             output_name = typing.cast("str", source.active_name)
         except ReplayGraphError:
             return None
@@ -4081,6 +4111,9 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         parent_data: xr.DataArray | None = None,
         scope: typing.Literal["display", "source"] = "display",
         source_label_resolver: Callable[[ScriptInput], str] | None = None,
+        _input_history: Callable[
+            [ScriptInput], ToolProvenanceSpec | None
+        ] = ScriptInput.resolved_provenance_spec,
         _lazy_script_inputs: bool = False,
         _script_input_path: tuple[int, ...] = (),
         _on_primary_chain: bool = True,
@@ -4096,6 +4129,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 parent_data=parent_data,
                 scope=scope,
                 source_label_resolver=source_label_resolver,
+                _input_history=_input_history,
                 _lazy_script_inputs=_lazy_script_inputs,
                 _script_input_path=_script_input_path,
                 _on_primary_chain=_on_primary_chain,
@@ -4134,12 +4168,13 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 )
 
                 def load_children() -> tuple[_ProvenanceDisplayRow, ...]:
-                    nested = script_input.resolved_provenance_spec()
+                    nested = _input_history(script_input)
                     if nested is None:
                         return ()
                     nested_rows = nested.display_rows(
                         scope=scope,
                         source_label_resolver=source_label_resolver,
+                        _input_history=_input_history,
                         _lazy_script_inputs=_lazy_script_inputs,
                         _script_input_path=child_path,
                         _on_primary_chain=on_primary_chain,
@@ -4161,7 +4196,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 children: tuple[_ProvenanceDisplayRow, ...] = ()
                 children_factory = None
                 if _lazy_script_inputs and not primary:
-                    if script_input.provenance_spec is not None:
+                    if script_input.has_recorded_producer:
                         children_factory = load_children
                 else:
                     children = load_children()

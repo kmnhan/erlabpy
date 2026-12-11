@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import typing
 from collections.abc import Mapping
+from graphlib import CycleError, TopologicalSorter
 
 from erlab._provenance._model import parse_tool_provenance_spec
 from erlab.interactive import _persistence_constants
@@ -140,6 +141,35 @@ def bind_saved_revision_sources(
             )
 
 
+def _validate_producer_references(
+    staged: _ProvenanceRevisionStore, existing: _ProvenanceRevisionStore
+) -> None:
+    """Check new producer edges, including those completed by this import."""
+    graph: TopologicalSorter[str] = TopologicalSorter()
+    pending = list(staged.revision_ids)
+    visited: set[str] = set()
+    while pending:
+        revision = pending.pop()
+        if revision in visited:
+            continue
+        visited.add(revision)
+        record = staged.get(revision) or existing.get(revision)
+        if record is None or record.provenance_spec is None:
+            continue
+        inputs = list(record.provenance_spec.replay_inputs)
+        while inputs:
+            item = inputs.pop()
+            if (parent := item.producer_revision_id) is not None:
+                graph.add(revision, parent)
+                pending.append(parent)
+            elif (inline := item.parsed_provenance_spec()) is not None:
+                inputs.extend(inline.replay_inputs)
+    try:
+        graph.prepare()
+    except CycleError as exc:
+        raise ValueError("Cycle in workspace provenance revision producers") from exc
+
+
 def restore_revision_store(
     store: _ProvenanceRevisionStore,
     manifest: Mapping[str, typing.Any],
@@ -218,6 +248,7 @@ def restore_revision_store(
             source=source,
             primary_checkpoint_required=primary_checkpoint_required,
         )
+    _validate_producer_references(staged, store)
     store.merge(staged)
     for revision_id, checkpoint_source in checkpoint_upgrades.items():
         store.bind_checkpoint_source(revision_id, checkpoint_source, restore=True)

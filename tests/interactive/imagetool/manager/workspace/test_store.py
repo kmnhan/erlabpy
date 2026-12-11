@@ -1221,6 +1221,51 @@ def test_revision_restore_rejects_malformed_metadata_without_reading_data(
     assert registry.revision_ids == frozenset()
 
 
+def test_restore_checks_compact_producer_cycles_before_publishing():
+    def recipe(*inputs):
+        return script(
+            start_label="Compute result", active_name="result", script_inputs=inputs
+        )
+
+    def reference(name, revision):
+        return ScriptInput(
+            name=name, revision_id=revision, provenance_from_revision=True
+        )
+
+    def import_recipe(revision, spec):
+        entry = {
+            "revision_id": revision,
+            "provenance_spec": spec.model_dump(mode="json"),
+        }
+        workspace_revisions.restore_revision_store(
+            store, {"provenance_revisions": [entry]}, "incoming.itws"
+        )
+
+    # An unavailable producer is allowed until a later import supplies its recipe.
+    store = _ProvenanceRevisionStore()
+    import_recipe("A", recipe(reference("missing", "B")))
+    # A revision ID can also identify input data whose history is already inline
+    # or absent. Neither use establishes a producer edge back to this revision.
+    import_recipe(
+        "saved",
+        recipe(
+            ScriptInput(name="checkpoint", revision_id="saved"),
+            ScriptInput(
+                name="inline",
+                revision_id="saved",
+                provenance_from_revision=True,
+                provenance_spec=full_data(),
+            ),
+        ),
+    )
+    nested = ScriptInput(
+        name="inline", provenance_spec=recipe(reference("source", "A"))
+    )
+    with pytest.raises(ValueError, match="Cycle"):
+        import_recipe("B", recipe(nested))
+    assert store.revision_ids == {"A", "saved"}
+
+
 def test_recipe_only_revision_roundtrip_preserves_unavailable_inputs() -> None:
     registry = _ProvenanceRevisionStore()
     recipe = script(

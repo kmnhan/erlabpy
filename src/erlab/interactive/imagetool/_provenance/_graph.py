@@ -84,9 +84,24 @@ def _memoized_by_identity(resolver: Callable[[_T], _R]) -> Callable[[_T], _R]:
     return resolve
 
 
-def _memoized_input_provenance_resolver() -> InputProvenanceResolver:
-    """Parse each exact input fallback once for one replay decision."""
-    return _memoized_by_identity(ScriptInput.parsed_provenance_spec)
+def _memoized_input_provenance_resolver(
+    resolver: InputProvenanceResolver | None = None,
+) -> InputProvenanceResolver:
+    """Resolve each shared producer once within a replay decision."""
+    if resolver is None:
+        return _memoized_by_identity(ScriptInput.parsed_provenance_spec)
+    inline = _memoized_by_identity(resolver)
+    revisions: dict[str, ToolProvenanceSpec | None] = {}
+
+    def resolve(item: ScriptInput) -> ToolProvenanceSpec | None:
+        revision = item.producer_revision_id
+        if revision is None:
+            return inline(item)
+        if revision not in revisions:
+            revisions[revision] = resolver(item)
+        return revisions[revision]
+
+    return resolve
 
 
 class SelectedProvenanceScope(typing.NamedTuple):
@@ -144,6 +159,7 @@ class ReplayGraph:
     __slots__ = (
         "_cacheable_keys",
         "_external_names",
+        "_input_producers",
         "_reserved_names",
         "aliases",
         "display",
@@ -166,6 +182,7 @@ class ReplayGraph:
         self._cacheable_keys: dict[str, str] = {}
         self._external_names: set[str] = set()
         self._reserved_names = set(reserved_names or ())
+        self._input_producers: dict[str, str | None] = {}
         self.aliases: list[tuple[str, str]] = []
         self.display = bool(display)
         self.trusted_user_code = bool(trusted_user_code)
@@ -299,8 +316,13 @@ def _reserved_names_from_spec(
         return set()
     names: set[str] = set()
     pending = [(spec, frozenset(external_input_names))]
+    visited: set[tuple[int, frozenset[str]]] = set()
     while pending:
         current, external = pending.pop()
+        key = (id(current), external)
+        if key in visited:
+            continue
+        visited.add(key)
         if current.active_name is not None:
             names.add(current.active_name)
         for script_input in reversed(current.replay_inputs):
@@ -1040,18 +1062,29 @@ def _compile_script_input(
                     f"{_script_input_reference_text(script_input)} does not contain "
                     "reloadable script or file provenance"
                 )
-            raw_key = _compile_spec(
-                graph,
-                input_spec,
-                display=display,
-                trusted_user_code=trusted_user_code,
-                structured_file_replay=structured_file_replay,
-                external_inputs=None,
-                live_input_resolver=live_input_resolver,
-                allow_unresolved_inputs=allow_unresolved_inputs,
-                input_provenance_resolver=input_provenance_resolver,
-                code_analyzer=code_analyzer,
-            )
+            revision = script_input.producer_revision_id
+            if revision is not None and revision in graph._input_producers:
+                existing = graph._input_producers[revision]
+                if existing is None:
+                    raise ReplayGraphError("Cycle in recorded input provenance")
+                raw_key = existing
+            else:
+                if revision is not None:
+                    graph._input_producers[revision] = None
+                raw_key = _compile_spec(
+                    graph,
+                    input_spec,
+                    display=display,
+                    trusted_user_code=trusted_user_code,
+                    structured_file_replay=structured_file_replay,
+                    external_inputs=None,
+                    live_input_resolver=live_input_resolver,
+                    allow_unresolved_inputs=allow_unresolved_inputs,
+                    input_provenance_resolver=input_provenance_resolver,
+                    code_analyzer=code_analyzer,
+                )
+                if revision is not None:
+                    graph._input_producers[revision] = raw_key
             value_role = refreshed.fallback_role
             capture_raw = value_role == "raw"
             capture_resolved = value_role == "resolved"
@@ -1653,6 +1686,7 @@ def compile_replay_graph(
     external_inputs: Mapping[str, xr.DataArray] | None = None,
     live_input_resolver: LiveInputResolver | None = None,
     allow_unresolved_inputs: bool = False,
+    input_provenance_resolver: InputProvenanceResolver | None = None,
 ) -> ReplayGraph:
     """Compile provenance for code output or structured runtime execution.
 
@@ -1662,7 +1696,9 @@ def compile_replay_graph(
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None:
         raise ReplayGraphError("Expected provenance spec")
-    resolve_input_provenance = _memoized_input_provenance_resolver()
+    resolve_input_provenance = _memoized_input_provenance_resolver(
+        input_provenance_resolver
+    )
     resolve_live = (
         None
         if live_input_resolver is None
@@ -4029,10 +4065,14 @@ def selected_steps_spec(
 
 def selected_provenance_code(
     scopes: Sequence[SelectedProvenanceScope],
+    *,
+    input_provenance_resolver: InputProvenanceResolver | None = None,
 ) -> str:
     """Emit notebook scopes in order with each public binding visible immediately."""
     code_analyzer = _CodeAnalyzer()
-    resolve_input_provenance = _memoized_input_provenance_resolver()
+    resolve_input_provenance = _memoized_input_provenance_resolver(
+        input_provenance_resolver
+    )
     notebook_specs = tuple(_selected_notebook_spec(scope.spec) for scope in scopes)
     reserved_names: set[str] = set()
     for scope, spec in zip(scopes, notebook_specs, strict=True):
@@ -4344,8 +4384,15 @@ def selected_steps_code(
     )
 
 
-def script_inputs_code(script_inputs: Sequence[typing.Any], *, display: bool) -> str:
-    resolve_input_provenance = _memoized_input_provenance_resolver()
+def script_inputs_code(
+    script_inputs: Sequence[typing.Any],
+    *,
+    display: bool,
+    input_provenance_resolver: InputProvenanceResolver | None = None,
+) -> str:
+    resolve_input_provenance = _memoized_input_provenance_resolver(
+        input_provenance_resolver
+    )
     reserved_names: set[str] = set()
     for script_input in script_inputs:
         reserved_names.add(script_input.name)
