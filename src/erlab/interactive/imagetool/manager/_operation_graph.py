@@ -186,6 +186,11 @@ class _ManagedOperations:
             if origin is not None and origin.call is not None:
                 self.observe(node)
 
+    def promote(self, node: _ManagedWindowNode) -> None:
+        self.graph.promote(node.uid)
+        self._bind_graph_entry(node)
+        self.graph.set_checkpoint_stale(node.uid, stale=node.source_state != "fresh")
+
     def duplicate_branch(self, entry_ids: Mapping[str, str]) -> None:
         """Keep the exact calculation while rebinding inputs inside the copy."""
         branch = EntryBranch(self.graph, entry_ids)
@@ -556,11 +561,11 @@ class _ManagedOperations:
         if spec is None:
             raise ValueError(f"Cannot describe the recorded load from {path!s}")
         with node._suspend_descendant_propagation(), node._suspend_snapshot_updates():
-            node.slicer_area.replace_source_data(
+            node.slicer_area._replace_recorded_source(
                 protected_data(update.data),
                 file_path=path,
                 load_func=loader,
-                _file_backing=update.revision.backing,
+                file_backing=update.revision.backing,
             )
             origin = node.slicer_area._file_input
             if origin is not None:

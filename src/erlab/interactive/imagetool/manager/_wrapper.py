@@ -2937,8 +2937,7 @@ class _ManagedWindowNode(QtCore.QObject):
             if restored_revision_id is None:
                 self.slicer_area.replace_source_data(data)
             else:
-                # The recorded result includes its scientific dimension order.
-                self.slicer_area.replace_source_data(data, _keep_layout=False)
+                self.slicer_area._replace_recorded_source(data)
             if view is not None:
                 self.slicer_area._apply_filter_result(
                     typing.cast("xr.DataArray", filtered),

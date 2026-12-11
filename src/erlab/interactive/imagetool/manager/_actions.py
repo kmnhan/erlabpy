@@ -292,11 +292,14 @@ class _ActionsController:
         msg_box = QtWidgets.QMessageBox(self._manager)
         msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         msg_box.setText("Promote selected ImageTool to a top-level window?")
-        msg_box.setInformativeText(
-            "This will detach the ImageTool from its parent. Live update linkage and "
-            "automatic updates from the parent will be removed, but existing "
-            "provenance and derivation metadata will be retained as detached history."
-        )
+        if self._manager._operations.graph.has_recipe(uid):
+            msg_box.setInformativeText(
+                "The ImageTool will keep its inputs and automatic update setting."
+            )
+        else:
+            msg_box.setInformativeText(
+                "The ImageTool will stop following its parent and keep its history."
+            )
         msg_box.setStandardButtons(
             QtWidgets.QMessageBox.StandardButton.Yes
             | QtWidgets.QMessageBox.StandardButton.Cancel
@@ -348,17 +351,12 @@ class _ActionsController:
         snapshot_token = node.snapshot_token
         source_snapshot_token = node.source_snapshot_token
         current_revision_id = node.current_revision_id
-        workspace_sources = {
-            path: access.retain() for path, access in node._workspace_sources.items()
-        }
+        workspace_sources = node._workspace_sources
         note = node.note
 
-        self._manager.tree_view.childtool_removed(uid)
-        # The promoted wrapper keeps the same UID. Do not expose the short gap
-        # between unregistering the child and registering the root to dependents.
-        self._manager._unregister_node(uid, refresh_dependents=False)
-
         with self._manager._workspace_load_context():
+            self._manager.tree_view.childtool_removed(uid)
+            self._manager._unregister_node_view(uid)
             new_index = self._manager.add_imagetool(
                 promoted_window,
                 show=False,
@@ -372,7 +370,12 @@ class _ActionsController:
             )
         wrapper = self._manager._tool_graph.root_wrappers[new_index]
         wrapper._workspace_sources = workspace_sources
-        wrapper.restore_current_revision_id(current_revision_id)
+        node._workspace_sources = {}
+        operations = self._manager._operations
+        if uid in operations.graph:
+            operations.promote(wrapper)
+        else:
+            wrapper.restore_current_revision_id(current_revision_id)
         wrapper._recent_geometry = recent_geometry
         self._manager._tool_graph.replace_child_references(
             wrapper.uid, childtool_indices, childtools

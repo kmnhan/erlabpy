@@ -3958,7 +3958,9 @@ def test_copy_full_code_rechecks_file_after_checkpoint_prompt(
     clipboard.assert_not_called()
 
 
-@pytest.mark.parametrize("workflow", ["interpolate", "reopen_inputs", "duplicate"])
+@pytest.mark.parametrize(
+    "workflow", ["interpolate", "reopen_inputs", "duplicate", "promote"]
+)
 def test_workspace_replays_recorded_settings_and_file_versions(
     qtbot, manager_context, monkeypatch, tmp_path, workflow
 ):
@@ -3998,9 +4000,25 @@ def test_workspace_replays_recorded_settings_and_file_versions(
             _managed_interpolation_dialog(qtbot, source, target).accept()
             (uid,) = source._childtool_indices
             expected = (scan - scan.min("x")).interp_like(grid)
-        if workflow == "duplicate":
+        if workflow in {"duplicate", "promote"}:
             uid = manager._node_for_target(manager.duplicate_imagetool(uid)).uid
-            assert manager._operations.graph.has_recorded_derivation(uid)
+            graph = manager._operations.graph
+            assert graph.has_recorded_derivation(uid)
+            if workflow == "promote":
+                revision = graph.current_revision(uid)
+                graph.set_auto(uid, enabled=True)
+                select_child_tool(manager, uid)
+                monkeypatch.setattr(
+                    QtWidgets.QMessageBox,
+                    "exec",
+                    lambda _: QtWidgets.QMessageBox.StandardButton.Yes,
+                )
+                manager.promote_action.trigger()
+                assert manager._node_for_target(uid).parent_uid is None
+                assert graph.current_revision(uid) == revision
+                assert graph.entry(uid).parent_id is None
+                assert graph.entry(uid).auto
+                assert graph.followed_entries(uid) == {source.uid, target.uid}
         assert expected.attrs == {"units": "counts"}
         if workflow == "reopen_inputs":
             assert target.imagetool is None
@@ -4008,8 +4026,13 @@ def test_workspace_replays_recorded_settings_and_file_versions(
         assert manager._workspace_controller.loading._load_workspace_file(
             workspace, replace=True, associate=True, mark_dirty=False, select=False
         )
-        result = manager._child_node(uid)
+        result = manager._node_for_target(uid)
         xr.testing.assert_identical(result.data_for_role("source"), expected)
+        if workflow == "promote":
+            graph = manager._operations.graph
+            assert result.parent_uid is None
+            assert graph.entry(uid).auto
+            assert graph.followed_entries(uid) == {source.uid, target.uid}
         manager._set_metadata_node(result)
         clipboard = Mock()
         monkeypatch.setattr(
@@ -4037,6 +4060,50 @@ def test_workspace_replays_recorded_settings_and_file_versions(
         warning.assert_called_once()
         clipboard.assert_called_once()
         xr.testing.assert_identical(result.data_for_role("source"), expected)
+
+
+def test_remove_transpose_restores_the_file_revision(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("x", "y"),
+        coords={"x": np.arange(4.0), "y": np.arange(3.0)},
+        name="scan",
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        loader = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(loader.sigFinished):
+            loader.start()
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        original = graph.source_revision(node.uid)
+        node.slicer_area.transpose_act.trigger()
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan.transpose())
+
+        manager._set_metadata_node(node)
+        selected = graph.source_revision(node.uid)
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == selected
+        )
+        editor = manager._provenance_edit_controller
+        monkeypatch.setattr(
+            editor, "_show_failed", lambda title, exc: pytest.fail(f"{title}: {exc}")
+        )
+        assert editor.can_delete_row(row)[0]
+        editor.delete_row(row)
+
+        assert graph.source_revision(node.uid) == original
+        xr.testing.assert_identical(graph.data(original), scan)
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan)
 
 
 @pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])

@@ -2934,6 +2934,24 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if emit_edited:
             self.sigDataEdited.emit()
 
+    def _replace_recorded_source(
+        self,
+        data: xr.DataArray,
+        *,
+        file_path: pathlib.Path | None = None,
+        load_func: _LoadFunc | None = None,
+        file_backing: FileVersion | None = None,
+    ) -> None:
+        """Install a recorded array with its calculation layout intact."""
+        self.replace_source_data(
+            data,
+            file_path=file_path,
+            load_func=load_func,
+            auto_compute=False,
+            _file_backing=file_backing,
+            _keep_layout=False,
+        )
+
     def _update_if_delayed(self) -> None:
         if self._update_delayed:
             self._update_delayed = False

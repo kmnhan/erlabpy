@@ -996,6 +996,14 @@ class ProvenanceGraph:
         self._queue_auto(self._invalidate({entry_id}, display_only=True))
         return key
 
+    def promote(self, entry_id: str) -> None:
+        """Move a window to the top level while retaining its calculation."""
+        self._write_generation()
+        entry = self._entries[entry_id]
+        if entry.parent_id is not None:
+            self._entries[entry_id] = replace(entry, parent_id=None)
+            self._generation += 1
+
     def remove_entry(self, entry_id: str) -> None:
         """Close a window and keep its last revisions for live input bindings."""
         self._write_generation()

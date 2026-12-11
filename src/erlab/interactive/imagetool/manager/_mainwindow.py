@@ -1442,25 +1442,28 @@ class ImageToolManager(_ImageToolManagerBase):
         if self._workspace_state.closing_document:
             raise RuntimeError("ImageTool manager is closing")
 
-    def _unregister_node(
-        self,
-        uid: str,
-        *,
-        refresh_dependents: bool = True,
-    ) -> None:
+    def _unregister_node_view(
+        self, uid: str
+    ) -> _ImageToolWrapper | _ManagedWindowNode | None:
+        """Unregister the wrapper. The caller handles the calculation lifetime."""
         node = self._tool_graph.unregister_node(uid)
+        if node is not None:
+            if node.workspace_link_key is not None:
+                self._invalidate_workspace_link_color_cache()
+            self._cancel_managed_node_change(uid)
+            self._dependency_tracker.clear_uid(uid)
+        return node
+
+    def _unregister_node(self, uid: str) -> None:
+        node = self._unregister_node_view(uid)
         if node is None:
             return
-        if node.workspace_link_key is not None:
-            self._invalidate_workspace_link_color_cache()
         self._operations.removed(uid)
-        self._cancel_managed_node_change(uid)
-        self._dependency_tracker.clear_uid(uid)
-        if refresh_dependents and not self._workspace_state.closing_document:
+        if not self._workspace_state.closing_document:
             self._refresh_dependency_dependents(uid)
             self._figure_workflows._refresh_figure_source_controls()
         node._workspace_sources.clear()
-        if refresh_dependents and self._workspace_state.loading_depth == 0:
+        if self._workspace_state.loading_depth == 0:
             self._workspace_controller._discard_unreachable_provenance_revisions()
 
     def _iter_descendant_uids(self, uid: str) -> list[str]:
