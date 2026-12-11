@@ -1343,8 +1343,8 @@ class _WorkspaceDatasetSharing:
     def _blocks(values: np.ndarray) -> Iterator[bytes]:
         for block in np.nditer(
             values,
-            flags=["external_loop", "buffered", "zerosize_ok"],
-            op_flags=[["readonly"]],
+            flags=("external_loop", "buffered", "zerosize_ok"),
+            op_flags=(("readonly",),),
             order="C",
             buffersize=max(1, (1 << 20) // max(1, values.dtype.itemsize)),
         ):
