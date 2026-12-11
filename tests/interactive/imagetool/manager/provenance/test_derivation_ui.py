@@ -3945,9 +3945,9 @@ def test_copy_full_code_rechecks_file_after_checkpoint_prompt(
     clipboard.assert_not_called()
 
 
-@pytest.mark.parametrize("reopen_inputs", [False, True])
+@pytest.mark.parametrize("workflow", ["interpolate", "reopen_inputs", "duplicate"])
 def test_workspace_replays_recorded_settings_and_file_versions(
-    qtbot, manager_context, monkeypatch, tmp_path, reopen_inputs
+    qtbot, manager_context, monkeypatch, tmp_path, workflow
 ):
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
     from tests.interactive.imagetool.manager.helpers import _exec_generated_code
@@ -3970,7 +3970,7 @@ def test_workspace_replays_recorded_settings_and_file_versions(
             with qtbot.waitSignal(handler.sigFinished):
                 handler.start()
         workspace = tmp_path / "interpolation.itws"
-        if reopen_inputs:
+        if workflow == "reopen_inputs":
             manager._node_for_target(1).hide()
             manager._workspace_controller.saving._save_workspace_document(workspace)
             assert manager._workspace_controller.loading._load_workspace_file(
@@ -3985,8 +3985,11 @@ def test_workspace_replays_recorded_settings_and_file_versions(
             _managed_interpolation_dialog(qtbot, source, target).accept()
             (uid,) = source._childtool_indices
             expected = (scan - scan.min("x")).interp_like(grid)
+        if workflow == "duplicate":
+            uid = manager._node_for_target(manager.duplicate_imagetool(uid)).uid
+            assert manager._operations.graph.has_recorded_derivation(uid)
         assert expected.attrs == {"units": "counts"}
-        if reopen_inputs:
+        if workflow == "reopen_inputs":
             assert target.imagetool is None
         manager._workspace_controller.saving._save_workspace_document(workspace)
         assert manager._workspace_controller.loading._load_workspace_file(
@@ -4021,6 +4024,50 @@ def test_workspace_replays_recorded_settings_and_file_versions(
         warning.assert_called_once()
         clipboard.assert_called_once()
         xr.testing.assert_identical(result.data_for_role("source"), expected)
+
+
+def test_duplicate_interpolation_branch_keeps_its_inputs(qtbot, interpolation_tools):
+    from erlab._provenance import Follow, Recipe
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    manager, source, target = interpolation_tools
+    raw = source.slicer_area.displayed_data.copy(deep=True)
+    grid = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (uid,) = source._childtool_indices
+    graph = manager._operations.graph
+    graph.set_recipe(
+        uid,
+        Recipe.bind(
+            InterpolationFromInputOperation(method="nearest"),
+            Follow(source.uid),
+            target=Follow(target.uid),
+        ),
+    )
+    manager._node_for_target(uid).slicer_area.transpose_act.trigger()
+    duplicate = manager._node_for_target(manager.duplicate_imagetool(source.index))
+    (copied_uid,) = duplicate._childtool_indices
+    result = manager._node_for_target(copied_uid)
+    assert graph.followed_entries(copied_uid) == {duplicate.uid, target.uid}
+    assert graph.is_stale(copied_uid)
+    xr.testing.assert_identical(
+        result.data_for_role("displayed"), raw.interp_like(grid).transpose()
+    )
+
+    updated = (raw + 10).rename(raw.name)
+    duplicate.slicer_area.replace_source_data(updated)
+    graph.set_auto(copied_uid, enabled=True)
+    qtbot.waitUntil(lambda: not graph.is_stale(copied_uid))
+    xr.testing.assert_identical(
+        result.data_for_role("displayed"),
+        updated.interp_like(grid, method="nearest").transpose(),
+    )
+    assert graph.is_stale(uid)
+    xr.testing.assert_identical(
+        manager._node_for_target(uid).data_for_role("displayed"),
+        raw.interp_like(grid).transpose(),
+    )
 
 
 def test_imported_interpolation_refreshes_only_its_own_inputs(

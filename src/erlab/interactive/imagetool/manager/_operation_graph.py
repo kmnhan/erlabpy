@@ -22,6 +22,7 @@ from erlab._provenance import (
     Recipe,
 )
 from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
     _SUPPORTED_CALLABLE_LOADERS,
     _capture_loader_file,
@@ -168,11 +169,13 @@ class _ManagedOperations:
             checkpoint=self.revisions._captured_data,
         )
         for old in document.entries.keys() & nodes.keys():
-            node = nodes[old]
-            uid = node.uid
-            node.bind_graph_source(self.graph.source_revision(uid))
-            node.bind_displayed_revision(self.graph.current_revision(uid))
-            self._tokens[uid] = node.snapshot_token
+            self._bind_graph_entry(nodes[old])
+
+    def _bind_graph_entry(self, node: _ManagedWindowNode) -> None:
+        uid = node.uid
+        node.bind_graph_source(self.graph.source_revision(uid))
+        node.bind_displayed_revision(self.graph.current_revision(uid))
+        self._tokens[uid] = node.snapshot_token
 
     def observe_file(self, node: _ManagedWindowNode) -> None:
         """Record a verified file when it enters the Manager."""
@@ -182,6 +185,18 @@ class _ManagedOperations:
             origin = node.slicer_area._file_input
             if origin is not None and origin.call is not None:
                 self.observe(node)
+
+    def duplicate_branch(self, entry_ids: Mapping[str, str]) -> None:
+        """Keep the exact calculation while rebinding inputs inside the copy."""
+        branch = EntryBranch(self.graph, entry_ids)
+        revision_ids = self.manager._lineage_controller._rebase_node_dependency_refs(
+            entry_ids.values(), entry_ids, fork_revisions=branch.rebound_revisions
+        )
+        branch.attach(revision_ids)
+        for entry in branch.entries:
+            self._bind_graph_entry(
+                self.manager._node_for_target(entry_ids[entry.entry_id])
+            )
 
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None

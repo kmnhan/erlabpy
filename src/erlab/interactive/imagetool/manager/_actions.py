@@ -1092,10 +1092,7 @@ class _ActionsController:
                         target,
                         uid_map=uid_map,
                     )
-                    self._manager._lineage_controller._rebase_node_dependency_refs(
-                        uid_map.values(),
-                        uid_map,
-                    )
+                    self._manager._operations.duplicate_branch(uid_map)
                 self._finish_duplicated_subtree(duplicated)
             except Exception:
                 try:

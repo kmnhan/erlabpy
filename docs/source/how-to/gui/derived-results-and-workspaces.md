@@ -56,7 +56,13 @@ target grid used for the displayed result. You can edit the interpolation method
 after a later step such as Transpose. The Manager repeats that step and keeps the
 input windows and Auto setting for the next update.
 To edit a calculation owned by a live input window, select that window in the
-Manager and edit its history there.
+Manager and edit its history there. If a source-linked input is stale, refreshing
+the interpolation updates that input first.
+
+Use {guilabel}`Duplicate` to try a change on a copy. Duplicating a scan and its
+child interpolation makes the copy follow the copied scan. It still follows
+the original target grid if that grid is outside the copied branch. Both
+interpolations retain the calculation that produced their displayed data.
 
 After reopening a saved interpolation, use {guilabel}`Copy Full Code` to reproduce
 its recorded values and calculation settings. If a recorded input file has changed,
