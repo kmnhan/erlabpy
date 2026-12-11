@@ -702,7 +702,9 @@ class _ManagedOperations:
             return
 
         def make_window(data: xr.DataArray) -> ImageTool:
-            tool = erlab.interactive.itool(data, manager=False, execute=False)
+            tool = erlab.interactive.itool(
+                data, manager=False, execute=False, auto_compute=False
+            )
             if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
                 raise TypeError("Expected an ImageTool for the reloaded data.")
             return tool

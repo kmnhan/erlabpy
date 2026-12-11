@@ -3492,8 +3492,9 @@ def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hi
             xr.testing.assert_identical(area.displayed_data, expected)
 
 
+@pytest.mark.parametrize("workflow", ["input", "result", "duplicate"])
 def test_dask_filter_replays_after_workspace_reopen(
-    qtbot, manager_context, monkeypatch, tmp_path
+    manager_context, monkeypatch, tmp_path, workflow
 ):
     from erlab._provenance._operations import NormalizeOperation
 
@@ -3507,6 +3508,9 @@ def test_dask_filter_replays_after_workspace_reopen(
     )
     grid = xr.zeros_like(scan).rename("grid")
     scan = scan.chunk({"x": 3, "y": 17})
+    monkeypatch.setenv("ERLAB_INTERACTIVE_OPTIONS_PATH", str(tmp_path / "options.ini"))
+    erlab.interactive.options["io/dask/compute_threshold"] = 256
+    operation = NormalizeOperation(dims=("y",), mode="area")
     with manager_context() as manager, xr.set_options(use_numbagg=True):
         for array in (scan, grid):
             manager.add_imagetool(
@@ -3514,9 +3518,8 @@ def test_dask_filter_replays_after_workspace_reopen(
                 show=False,
             )
         source, target = (manager._node_for_target(i) for i in (0, 1))
-        source.slicer_area.apply_filter_operation(
-            NormalizeOperation(dims=("y",), mode="area")
-        )
+        if workflow != "result":
+            source.slicer_area.apply_filter_operation(operation)
         with contextlib.closing(
             imagetool_dialogs.InterpolationDialog(source.slicer_area)
         ) as dialog:
@@ -3528,7 +3531,24 @@ def test_dask_filter_replays_after_workspace_reopen(
             dialog.accept()
             assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
         (uid,) = source._childtool_indices
-        expected = manager._child_node(uid).data_for_role("source").compute()
+        result = manager._child_node(uid)
+        graph = manager._operations.graph
+        recorded = graph.data(graph.source_revision(uid))
+        if workflow == "result":
+            visible_source = result.data_for_role("source")
+            assert recorded.chunks is not None
+            assert visible_source.chunks == recorded.chunks
+            assert visible_source.dtype == recorded.dtype
+            result.slicer_area.apply_filter_operation(operation)
+        elif workflow == "duplicate":
+            duplicate = manager._node_for_target(manager.duplicate_imagetool(0))
+            recorded = graph.data(graph.current_revision(duplicate.uid))
+            visible = duplicate.data_for_role("displayed")
+            assert visible.chunks == recorded.chunks == scan.chunks
+            xr.testing.assert_identical(visible.compute(), recorded.compute())
+            (uid,) = duplicate._childtool_indices
+            result = manager._child_node(uid)
+        expected = result.data_for_role("displayed").compute()
         path = tmp_path / "normalize.itws"
         workspace = manager._workspace_controller
         workspace.saving._save_workspace_document(path)

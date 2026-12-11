@@ -3643,7 +3643,9 @@ class InterpolationDialog(DataTransformDialog):
             )
 
         def make_window(data: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
-            tool = erlab.interactive.itool(manager=False, **self._itool_kwargs(data))
+            tool = erlab.interactive.itool(
+                manager=False, auto_compute=False, **self._itool_kwargs(data)
+            )
             if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
                 raise TypeError("Expected an interpolated ImageTool.")
             return tool

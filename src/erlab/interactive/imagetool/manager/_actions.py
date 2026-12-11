@@ -1125,7 +1125,7 @@ class _ActionsController:
             if node.is_imagetool:
                 persistence = node.persistence_view()
                 duplicated_window = self._manager.get_imagetool(target).duplicate(
-                    _in_manager=True
+                    _in_manager=True, auto_compute=False
                 )
                 if isinstance(node, _ImageToolWrapper):
                     new_target = self._manager.add_imagetool(
