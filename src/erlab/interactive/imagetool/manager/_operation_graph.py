@@ -153,7 +153,7 @@ class _ManagedOperations:
         store = self.revisions
         shown = store._captured_data(revision)
         area = node.slicer_area if node.imagetool is not None else None
-        operation = None if area is None else area._recorded_filter
+        operation = node.recorded_display_filter
         display = None
         source_key, source_data = revision, shown
         if operation is not None:

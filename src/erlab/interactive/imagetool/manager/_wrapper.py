@@ -61,6 +61,7 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
+    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import ToolProvenanceOperation
     from erlab.interactive.imagetool._provenance._graph import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -2190,6 +2191,15 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> None:
         self._legacy_source_history_id, self._revision_ids_by_role = previous
 
+    @property
+    def recorded_display_filter(self) -> DisplayFilter | ToolProvenanceOperation | None:
+        if self.imagetool is not None:
+            return self.slicer_area._recorded_filter
+        if self.pending_workspace_memory_payload is not None:
+            pending = self.manager._workspace_controller.loading.pending
+            return pending.recorded_display_filter(self)
+        return None
+
     def revision_id_for_role(
         self,
         data_role: ScriptInputDataRole,
@@ -2208,7 +2218,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if (
             data_role == "displayed"
             and token == self.source_snapshot_token
-            and (self.imagetool is None or not self.slicer_area.has_active_filter)
+            and self.recorded_display_filter is None
         ):
             source = self._revision_ids_by_role.get("source")
             if source is not None and source[0] == token:

@@ -693,7 +693,11 @@ class ProvenanceGraph:
             if key == source_id:
                 raise ValueError("An accepted filter needs its own revision ID")
             staged = self._record_display(
-                stored, EarlierStep(source_id), key, operation, owned.dims
+                stored,
+                Pin(source_id) if stored.recipe is None else EarlierStep(source_id),
+                key,
+                operation,
+                owned.dims,
             )
             ancestors = (*ancestors, *staged[:-1])
             shown = staged[-1]
@@ -786,9 +790,10 @@ class ProvenanceGraph:
         source = self._previous_step(entry.source_revision_id, entry.recipe)
         if role == "displayed":
             for key, view in self._display_steps(entry):
-                source = self._previous_step(
-                    key, view._with_inputs((("data", source),))
-                )
+                inputs = (("data", source),)
+                if view._captured.inputs != inputs:
+                    view = view._with_inputs(inputs)
+                source = self._previous_step(key, view)
         return source
 
     def _display_steps(self, entry: ImageToolEntry) -> list[tuple[str, Recipe]]:

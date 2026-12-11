@@ -2220,6 +2220,42 @@ def test_manager_workspace_load_keeps_hidden_memory_payload_pending(
         assert dask_rect is None
 
 
+def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
+    tmp_path, manager_context
+):
+    values = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"x": [0, 1, 2], "y": [0, 1, 2, 3]},
+        name="scan",
+    )
+    with manager_context() as manager:
+        tool = itool(values, manager=False, execute=False)
+        manager.add_imagetool(tool, show=False)
+        tool.slicer_area.apply_filter_operation(BoxcarFilterOperation(size={"y": 3}))
+        tool.hide()
+        expected_display = tool.slicer_area.displayed_data
+        assert not expected_display.identical(values)
+        path = tmp_path / "filtered.itws"
+        manager._workspace_controller.saving._save_workspace_document(path)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._node_for_target(0)
+        assert node.imagetool is None
+        assert node.uid not in manager._operations.graph
+        source_id = node.revision_id_for_role("source")
+        manager._operations.observe(node)
+        graph = manager._operations.graph
+        assert node.imagetool is None
+        assert graph.source_revision(node.uid) == source_id
+        assert graph.current_revision(node.uid) != source_id
+        xr.testing.assert_identical(graph.data(source_id), values)
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(node.uid)), expected_display
+        )
+
+
 def test_pending_workspace_data_roles_match_materialized_filtered_nonuniform_data(
     qtbot, tmp_path
 ) -> None:

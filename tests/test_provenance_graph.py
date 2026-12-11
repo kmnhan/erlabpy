@@ -2772,6 +2772,7 @@ def test_replace_uses_the_role_of_each_reference_to_the_destination(graph):
         ),
     )
     assert graph.data(replaced).item() == 30
+    assert not graph.is_stale("result")
     graph.replace("input", Recipe.bind(Scale(5), Follow("input")))
     assert graph.data(graph.refresh("result")).item() == 150
 

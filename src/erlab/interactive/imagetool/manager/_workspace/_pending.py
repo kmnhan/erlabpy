@@ -23,6 +23,7 @@ import erlab.interactive.imagetool.manager._workspace._arrays as workspace_array
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
+from erlab._provenance._graph import DisplayFilter
 from erlab._provenance._model import (
     ScriptInputDataRole,
     mark_promoted_1d_source,
@@ -52,6 +53,7 @@ if typing.TYPE_CHECKING:
     import h5py
     import xarray as xr
 
+    from erlab._provenance._model import ToolProvenanceOperation
     from erlab.interactive.imagetool.manager._workspace._controller import (
         _WorkspaceController,
     )
@@ -274,12 +276,26 @@ class _PendingWorkspacePayloads:
 
         return inspect
 
+    def recorded_display_filter(
+        self, node: _ManagedWindowNode
+    ) -> DisplayFilter | ToolProvenanceOperation | None:
+        """Read the accepted filter without opening its ImageTool."""
+        attrs = node.pending_workspace_payload_attrs
+        if attrs is None:
+            opened = self._loader._workspace_imagetool_reference_dataset(
+                node, owner_node=node
+            )
+            attrs = workspace_format._restore_workspace_serialized_attrs(opened.attrs)
+        return self._parse_saved_filter(
+            *self._saved_display_filter(attrs.get("itool_state"))
+        )
+
     @staticmethod
-    def _apply_pending_workspace_filter(
-        data: xr.DataArray, filter_payload: object, input_dims: object = None
-    ) -> xr.DataArray:
+    def _parse_saved_filter(
+        filter_payload: object, input_dims: object
+    ) -> DisplayFilter | ToolProvenanceOperation | None:
         if filter_payload is None:
-            return data
+            return None
         if not isinstance(filter_payload, dict):
             raise TypeError("Invalid pending filter operation")
         operation = parse_tool_provenance_operation(filter_payload)
@@ -288,12 +304,26 @@ class _PendingWorkspacePayloads:
                 "Operations that can execute stored Python cannot be used as display "
                 "filters"
             )
-        source_shape = tuple(data.sizes[dim] for dim in data.dims)
-        filter_source = data
         if input_dims is not None and (
             dims := TransposeOperation.model_validate({"dims": input_dims}).dims
         ):
-            filter_source = data.transpose(*dims)
+            return DisplayFilter(operation, dims)
+        return operation
+
+    @classmethod
+    def _apply_pending_workspace_filter(
+        cls, data: xr.DataArray, filter_payload: object, input_dims: object = None
+    ) -> xr.DataArray:
+        filter_ = cls._parse_saved_filter(filter_payload, input_dims)
+        if filter_ is None:
+            return data
+        source_shape = tuple(data.sizes[dim] for dim in data.dims)
+        if isinstance(filter_, DisplayFilter):
+            filter_source = data.transpose(*filter_.input_dims)
+            operation = filter_.operation
+        else:
+            filter_source = data
+            operation = filter_
         filtered = operation.apply(filter_source)
         if filtered.ndim != data.ndim or set(filtered.dims) != set(data.dims):
             raise ValueError("Pending filter changed data dimensions")
