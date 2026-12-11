@@ -35,6 +35,27 @@ The next port also requires these six checks through the Manager.
 6. Open two files and save before the first calculation. After reopening,
    interpolate with a hidden target and execute the version-checked file loads.
 
+### Shared calculation lifecycle
+
+A graph-owned result keeps its history through the Manager's normal commands.
+Moving a window changes its placement. Editing a calculation publishes its data
+and recorded dimensions together. Refresh and Reload resolve both graph and
+source-linked inputs before they use the result.
+
+- Filter an in-memory Dask scan, interpolate, save and reopen. Execute Copy Full
+  Code with the saved checkpoints and compare the array to the original display.
+- Refresh through Interpolate, Aggregate and Interpolate after changing the
+  original scan. Reload through an Aggregate child after replacing its source
+  file. Repeat with hidden windows after reopening.
+- Duplicate a file-backed interpolation and promote it. Verify its live bindings
+  and Auto, then replace the file and run the copied code.
+- Delete an accepted display filter, revert to a calculation before the filter,
+  and paste a metadata step. The remaining calculations must keep their live
+  inputs and reproduce the displayed data.
+- Delete Transpose from a file-backed scan. The viewer and recorded revision must
+  restore the same dimensions. Repeat the Shift input and placement checks
+  before moving its production action.
+
 ## Framework fixes before further operation ports
 
 - Replay an archived revision from its recorded application. Refresh uses its current
