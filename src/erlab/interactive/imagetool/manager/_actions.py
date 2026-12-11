@@ -298,7 +298,10 @@ class _ActionsController:
             )
         else:
             msg_box.setInformativeText(
-                "The ImageTool will stop following its parent and keep its history."
+                "This will detach the ImageTool from its parent. Live update linkage "
+                "and automatic updates from the parent will be removed, but existing "
+                "provenance and derivation metadata will be retained as detached "
+                "history."
             )
         msg_box.setStandardButtons(
             QtWidgets.QMessageBox.StandardButton.Yes
