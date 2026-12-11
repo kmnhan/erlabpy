@@ -402,6 +402,21 @@ def _drain_deferred_qt_deletes_after_test() -> Iterator[None]:
             )
 
 
+@pytest.fixture
+def _collect_qt_cycles_before_fit_test() -> None:
+    if API_NAME != "PySide6":
+        return
+
+    # Release Qt cycles left by earlier tests before a fit worker can collect them.
+    app = QtWidgets.QApplication.instance()
+    deferred_delete = QtCore.QEvent.Type.DeferredDelete.value
+    if app is not None:
+        app.sendPostedEvents(None, deferred_delete)
+    gc.collect()
+    if app is not None:
+        app.sendPostedEvents(None, deferred_delete)
+
+
 @pytest.fixture(scope="session")
 def cluster():
     with LocalCluster(

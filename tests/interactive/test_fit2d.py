@@ -42,6 +42,8 @@ from erlab.interactive.imagetool._provenance._operations import (
 )
 from tests._qt_helpers import signal_receiver_count
 
+pytestmark = pytest.mark.usefixtures("_collect_qt_cycles_before_fit_test")
+
 
 def _exec_generated_code(code: str, **namespace_items: object) -> dict[str, object]:
     namespace = dict(namespace_items)
