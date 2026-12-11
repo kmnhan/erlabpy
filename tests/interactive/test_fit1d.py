@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import xarray_lmfit
-from qtpy import QtCore, QtGui, QtWidgets
+from qtpy import PYSIDE6, QtCore, QtGui, QtWidgets
 
 import erlab
 from erlab.analysis.fit import _serialization as fit_serialization
@@ -4801,6 +4801,7 @@ def test_fit1d_start_worker_start_exception_resets_buttons(qtbot, monkeypatch) -
 
     monkeypatch.setattr(fit1d, "_FitWorker", _FailingWorker)
 
+    gc_was_enabled = gc.isenabled()
     assert not win._start_fit_worker(
         win._fit_data(),
         win._params,
@@ -4815,6 +4816,7 @@ def test_fit1d_start_worker_start_exception_resets_buttons(qtbot, monkeypatch) -
     assert worker.released
     assert worker not in win._fit_worker_callbacks
     assert not fit1d._fit_worker_registry().workers
+    assert gc.isenabled() == gc_was_enabled
     assert win._fit_thread is None
     assert win._fit_start_time is None
     assert not win._fit_running_multi
@@ -5864,6 +5866,56 @@ def test_running_fit_worker_registry_tracks_concurrent_workers(
             fit1d._release_running_fit_worker(worker)
 
 
+@pytest.mark.parametrize("gc_mode", ["enabled", "disabled", "zero threshold"])
+def test_fit_worker_registry_collects_garbage_on_gui_thread(
+    qtbot, monkeypatch, gc_mode
+) -> None:
+    registry = fit1d._fit_worker_registry()
+    owners = [QtWidgets.QWidget(), QtWidgets.QWidget()]
+    for owner in owners:
+        qtbot.addWidget(owner)
+    workers = [object(), object()]
+    collection_threads = []
+    monkeypatch.setattr(gc, "get_count", lambda: (11, 0, 0))
+    monkeypatch.setattr(
+        gc, "get_threshold", lambda: (0 if gc_mode == "zero threshold" else 10, 10, 10)
+    )
+    monkeypatch.setattr(
+        gc,
+        "collect",
+        lambda _generation=2: collection_threads.append(QtCore.QThread.currentThread()),
+    )
+    gc_was_enabled = gc.isenabled()
+    initially_enabled = gc_mode != "disabled"
+    (gc.enable if initially_enabled else gc.disable)()
+    use_gui_collection = PYSIDE6 and gc_mode == "enabled"
+
+    try:
+        for worker, owner in zip(workers, owners, strict=True):
+            registry.register(worker, owner)  # type: ignore[arg-type]
+        assert gc.isenabled() == (initially_enabled and not use_gui_collection)
+
+        registry.detach(workers[0])  # type: ignore[arg-type]
+        registry.remove(workers[1])  # type: ignore[arg-type]
+        if use_gui_collection:
+            qtbot.waitUntil(lambda: bool(collection_threads), timeout=2000)
+            assert all(thread == registry.thread() for thread in collection_threads)
+        else:
+            qtbot.wait(150)
+            assert not collection_threads
+        assert gc.isenabled() == (initially_enabled and not use_gui_collection)
+
+        registry.remove(workers[0])  # type: ignore[arg-type]
+        assert gc.isenabled() == initially_enabled
+        collections = len(collection_threads)
+        qtbot.wait(150)
+        assert len(collection_threads) == collections
+    finally:
+        for worker in workers:
+            registry.remove(worker)  # type: ignore[arg-type]
+        (gc.enable if gc_was_enabled else gc.disable)()
+
+
 def test_fit_worker_registry_transfers_exact_owner(qtbot) -> None:
     registry = fit1d._fit_worker_registry()
     worker = object()
@@ -5942,23 +5994,28 @@ def test_fit_worker_is_registered_before_python_thread_start(
 ) -> None:
     win = erlab.interactive.ftool(_make_1d_data(), execute=False)
     qtbot.addWidget(win)
-    start_state: list[QtWidgets.QWidget | None] = []
+    start_state: list[tuple[QtWidgets.QWidget | None, bool]] = []
+    gc_was_enabled = gc.isenabled()
+    use_gui_collection = PYSIDE6 and gc_was_enabled and bool(gc.get_threshold()[0])
     monkeypatch.setattr(win, "_show_error", lambda *_args, **_kwargs: None)
 
     def _start(thread) -> None:
-        start_state.append(fit1d._fit_worker_registry().workers.get(thread))
+        start_state.append(
+            (fit1d._fit_worker_registry().workers.get(thread), gc.isenabled())
+        )
 
     monkeypatch.setattr(threading.Thread, "start", _start)
     try:
         assert win._run_fit()
         thread = win._fit_thread
         assert thread is not None
-        assert start_state == [win]
+        assert start_state == [(win, gc_was_enabled and not use_gui_collection)]
         assert fit1d._fit_worker_registry().workers == {thread: win}
 
         win._fit_cancel_requested = True
         win._finalize_fit_thread(thread)
         assert not fit1d._fit_worker_registry().workers
+        assert gc.isenabled() == gc_was_enabled
     finally:
         if win._fit_thread is not None:
             fit1d._release_running_fit_worker(win._fit_thread)

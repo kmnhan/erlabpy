@@ -6,6 +6,7 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import gc
 import hashlib
 import json
 import logging
@@ -22,7 +23,7 @@ import numpy as np
 import pydantic
 import pyqtgraph as pg
 import xarray as xr
-from qtpy import QtCore, QtGui, QtWidgets
+from qtpy import PYSIDE6, QtCore, QtGui, QtWidgets
 
 import erlab.analysis.fit._serialization as fit_serialization
 import erlab.interactive.utils
@@ -1166,11 +1167,19 @@ class _FitWorkerRegistry(QtCore.QObject):
         super().__init__(app)
         self._workers: dict[_FitWorker, QtWidgets.QWidget | None] = {}
         self._owner_destroy_callbacks: dict[_FitWorker, Callable[..., None]] = {}
+        self._gc_on_gui = False
+        self._gc_timer = QtCore.QTimer(self)
+        self._gc_timer.setInterval(100)
+        self._gc_timer.setSingleShot(True)
+        self._gc_timer.timeout.connect(self._collect_garbage)
         self.sigWorkerFinished.connect(
             self._worker_finished,
             QtCore.Qt.ConnectionType.QueuedConnection,
         )
         app.aboutToQuit.connect(self.shutdown)
+        if PYSIDE6:
+            # An embedded QApplication can be destroyed without running its loop.
+            app.destroyed.connect(self._restore_gc)
 
     @property
     def workers(self) -> dict[_FitWorker, QtWidgets.QWidget | None]:
@@ -1181,6 +1190,13 @@ class _FitWorkerRegistry(QtCore.QObject):
         previous_owner = self._workers.get(thread)
         if previous_owner is owner and thread in self._owner_destroy_callbacks:
             return
+        if PYSIDE6 and not self._workers and gc.isenabled() and gc.get_threshold()[0]:
+            # PySide can destroy Qt objects during collection on the fit worker.
+            # A destructor can hold a Qt lock while it waits for the GIL, which
+            # the GUI thread can already hold while waiting for that same lock.
+            gc.disable()
+            self._gc_on_gui = True
+            self._gc_timer.start()
         if thread in self._workers:
             self._disconnect_owner(thread, previous_owner)
         self._workers[thread] = owner
@@ -1197,7 +1213,36 @@ class _FitWorkerRegistry(QtCore.QObject):
 
     def remove(self, thread: _FitWorker) -> None:
         owner = self._workers.pop(thread, None)
-        self._disconnect_owner(thread, owner)
+        try:
+            self._disconnect_owner(thread, owner)
+        finally:
+            if not self._workers:
+                self._restore_gc()
+
+    @QtCore.Slot()
+    def _restore_gc(self) -> None:
+        if self._gc_on_gui:
+            self._gc_on_gui = False
+            self._gc_timer.stop()
+            gc.enable()
+
+    @QtCore.Slot()
+    def _collect_garbage(self) -> None:
+        try:
+            young, middle, old = gc.get_count()
+            young_limit, middle_limit, old_limit = gc.get_threshold()
+            if young_limit and young > young_limit:
+                # Use the configured thresholds as a cadence on the GUI thread.
+                if old > old_limit:
+                    gc.collect(2)
+                elif middle > middle_limit:
+                    gc.collect(1)
+                else:
+                    gc.collect(0)
+        finally:
+            if self._gc_on_gui:
+                # Rearm after collection in case a finalizer enters a Qt event loop.
+                self._gc_timer.start()
 
     def _disconnect_owner(
         self, thread: _FitWorker, owner: QtWidgets.QWidget | None
