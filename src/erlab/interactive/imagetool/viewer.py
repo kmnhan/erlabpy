@@ -60,7 +60,11 @@ from erlab._provenance._model import (
     parse_tool_provenance_operation,
     require_live_source_spec,
 )
-from erlab._provenance._operations import TransposeOperation
+from erlab._provenance._operations import (
+    ChunkOperation,
+    ComputeOperation,
+    TransposeOperation,
+)
 from erlab._provenance._settings import ExecutionSettings
 from erlab.extensions._api import _registered_script_capability_status
 from erlab.interactive import _shortcut_sequences
@@ -3954,11 +3958,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         """
         if self.data_loadable:
             try:
-                state = copy.deepcopy(self.state)
                 with erlab.interactive.utils.wait_dialog(self, "Computing…"):
-                    self.set_data(self._data.load())
-                    self.state = state
-                self.sigDataBackingChanged.emit()
+                    self._change_calculation_layout(ComputeOperation())
             except Exception:
                 erlab.interactive.utils.MessageDialog.critical(
                     self, "Error", "An error occurred while loading data into memory."
@@ -3984,9 +3985,25 @@ class ImageSlicerArea(QtWidgets.QWidget):
         chunks
             Chunk size to set. Passed to :meth:`xarray.DataArray.chunk`.
         """
-        state = copy.deepcopy(self.state)
         with erlab.interactive.utils.wait_dialog(self, "Setting Chunks…"):
-            self.set_data(self._data.chunk(chunks), auto_compute=False)
+            self._change_calculation_layout(ChunkOperation.capture(chunks))
+
+    def _change_calculation_layout(
+        self, operation: ComputeOperation | ChunkOperation
+    ) -> None:
+        manager = self._manager_instance if self._in_manager else None
+        node = None if manager is None else manager.node_from_slicer_area(self)
+        graph = None if manager is None else manager._operations.graph
+        if graph is not None and node is not None and graph.has_recipe(node.uid):
+            graph.append_operations(node.uid, (operation,), input_role="source")
+        else:
+            state = copy.deepcopy(self.state)
+            data = (
+                self._data.load()
+                if isinstance(operation, ComputeOperation)
+                else self._data.chunk(operation.chunks)
+            )
+            self.set_data(data, auto_compute=False)
             self.state = state
         self.sigDataBackingChanged.emit()
 

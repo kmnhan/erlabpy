@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import typing
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Mapping, Sequence
 
 import pydantic
 import xarray as xr
 
 import erlab
 from erlab._provenance._calls import ArrayMethodOperation, AssignmentOperation, SetItem
-from erlab._provenance._code import _format_selection_expr
+from erlab._provenance._code import _format_selection_expr, _provenance_value_code
 from erlab._provenance._model import (
     _SORT_COORD_ORDER_DERIVATION_LABEL,
     ConsoleCall,
@@ -396,6 +396,74 @@ class SelectCoordOperation(ToolProvenanceOperation):
     ) -> str:
         coord_name_code = erlab.utils._code._parse_single_arg(self.coord_name)
         return f"{input_name}.coords[{coord_name_code}]"
+
+
+class ComputeOperation(ArrayMethodOperation):
+    op: typing.Literal["compute"] = "compute"
+    method: typing.ClassVar[str] = "compute"
+
+    def arguments(self) -> tuple[()]:
+        return ()
+
+    def derivation_label(self) -> str:
+        return "Load into memory"
+
+
+class ChunkOperation(ToolProvenanceOperation):
+    op: typing.Literal["chunk"] = "chunk"
+    chunks: typing.Literal["auto"] | ProvenanceMapping
+    auto_options: dict[str, str | float] = pydantic.Field(default_factory=dict)
+
+    @classmethod
+    def capture(cls, chunks: typing.Literal["auto"] | ProvenanceMapping) -> typing.Self:
+        if chunks != "auto" and "auto" not in chunks.values():
+            return cls(chunks=chunks)
+        import dask
+
+        return cls(
+            chunks=chunks,
+            auto_options={
+                name: dask.config.get(name)
+                for name in ("array.chunk-size", "array.chunk-size-tolerance")
+            },
+        )
+
+    def apply(self, data: xr.DataArray) -> xr.DataArray:
+        if not self.auto_options:
+            return data.chunk(self.chunks)
+        import dask
+
+        with dask.config.set(self.auto_options):
+            return data.chunk(self.chunks)
+
+    def derivation_label(self) -> str:
+        return f"Set chunks ({_provenance_value_code(self.chunks)})"
+
+    def expression_code(
+        self, input_name: str, *, source_name: str | None = None
+    ) -> str:
+        if self.auto_options:
+            raise NotImplementedError
+        return f"{input_name}.chunk({_provenance_value_code(self.chunks)})"
+
+    def _statement_replay_code(
+        self,
+        input_name: str,
+        *,
+        output_name: str,
+        source_name: str | None = None,
+        reserved_names: Collection[str] = (),
+    ) -> str:
+        alias = "dask"
+        while alias in {*reserved_names, input_name, output_name}:
+            alias += "_"
+        imported = "import dask" if alias == "dask" else f"import dask as {alias}"
+        chunks = _provenance_value_code(self.chunks)
+        return (
+            f"{imported}\n"
+            f"with {alias}.config.set({self.auto_options!r}):\n"
+            f"    {output_name} = {input_name}.chunk({chunks})"
+        )
 
 
 class TransposeOperation(ArrayMethodOperation):

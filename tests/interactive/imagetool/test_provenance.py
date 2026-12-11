@@ -120,7 +120,9 @@ from erlab._provenance._operations import (
     AssignScalarCoordOperation,
     AverageOperation,
     BoxcarFilterOperation,
+    ChunkOperation,
     CoarsenOperation,
+    ComputeOperation,
     ConcatOperation,
     CorrectWithEdgeOperation,
     DenoiseOperation,
@@ -547,6 +549,8 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
     vertices = np.array([[0.0, 10.0], [1.0, 11.0], [2.0, 12.0]])
     return (
         SetItemOperation(key="temperature", value=4.0),
+        ChunkOperation(chunks={"x": 2}),
+        ComputeOperation(),
         QSelOperation(kwargs={"x": 1.0}),
         IselOperation(kwargs={"x": slice(0, 2)}),
         SelOperation(kwargs={"y": slice(10.0, 12.0)}),

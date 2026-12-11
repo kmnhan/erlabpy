@@ -6,7 +6,9 @@ assign_coords,Coordinate helper that preserves coordinate metadata and order whe
 assign_scalar_coord,Coordinate helper that preserves coordinate order when assigning a scalar
 average,DataArray.qsel.mean
 boxcar_filter,erlab.analysis.image.boxcar_filter
+chunk,DataArray.chunk with the recorded sizes and Dask settings
 coarsen,Reduction helper that applies the selected public reducer to DataArray.coarsen with the recorded options
+compute,DataArray.compute
 concat,xarray.concat with an ordered list of input references including repetitions
 correct_with_edge,erlab.analysis.gold.correct_with_edge with an authorized decoded fit model
 denoise,erlab.analysis.image.ml.denoise

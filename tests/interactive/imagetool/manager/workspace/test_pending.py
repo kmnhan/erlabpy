@@ -3492,10 +3492,14 @@ def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hi
             xr.testing.assert_identical(area.displayed_data, expected)
 
 
-@pytest.mark.parametrize("workflow", ["input", "result", "duplicate"])
+@pytest.mark.parametrize(
+    "workflow", ["input", "result", "duplicate", "compute", "chunks", "auto_chunks"]
+)
 def test_dask_filter_replays_after_workspace_reopen(
     manager_context, monkeypatch, tmp_path, workflow
 ):
+    import dask
+
     from erlab._provenance._operations import NormalizeOperation
 
     line = np.ones(17, dtype=np.float32)
@@ -3518,7 +3522,7 @@ def test_dask_filter_replays_after_workspace_reopen(
                 show=False,
             )
         source, target = (manager._node_for_target(i) for i in (0, 1))
-        if workflow != "result":
+        if workflow in {"input", "duplicate"}:
             source.slicer_area.apply_filter_operation(operation)
         with contextlib.closing(
             imagetool_dialogs.InterpolationDialog(source.slicer_area)
@@ -3534,12 +3538,42 @@ def test_dask_filter_replays_after_workspace_reopen(
         result = manager._child_node(uid)
         graph = manager._operations.graph
         recorded = graph.data(graph.source_revision(uid))
-        if workflow == "result":
+        if workflow not in {"input", "duplicate"}:
             visible_source = result.data_for_role("source")
             assert recorded.chunks is not None
             assert visible_source.chunks == recorded.chunks
             assert visible_source.dtype == recorded.dtype
             result.slicer_area.apply_filter_operation(operation)
+            result_layout = recorded.chunks
+            with xr.set_options(use_numbagg=False):
+                if workflow == "compute":
+                    result.slicer_area.compute_act.trigger()
+                    result_layout = None
+                elif workflow == "chunks":
+
+                    def set_chunks(dialog):
+                        dialog.result_chunks = {"y": (8, 9)}
+                        return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+                    monkeypatch.setattr(
+                        erlab.interactive.utils.ChunkEditDialog, "exec", set_chunks
+                    )
+                    result.slicer_area.chunk_act.trigger()
+                    result_layout = ((3,), (8, 9))
+                elif workflow == "auto_chunks":
+                    with dask.config.set({"array.chunk-size": "32 B"}):
+                        result_layout = recorded.chunk("auto").chunks
+                        result.slicer_area.chunk_auto_act.trigger()
+            if workflow != "result":
+                assert graph.followed_entries(uid) == {source.uid, target.uid}
+                assert result.data_for_role("source").chunks == result_layout
+                assert graph.data(graph.source_revision(uid)).chunks == result_layout
+                assert (
+                    result.slicer_area._recorded_filter.execution.as_dict()[
+                        "use_numbagg"
+                    ]
+                    is True
+                )
         elif workflow == "duplicate":
             duplicate = manager._node_for_target(manager.duplicate_imagetool(0))
             recorded = graph.data(graph.current_revision(duplicate.uid))
@@ -3573,3 +3607,18 @@ def test_dask_filter_replays_after_workspace_reopen(
         assert namespace["grid"].chunks is None
         replayed = _exec_generated_code(copied.pop(), namespace)["interpolated"]
         xr.testing.assert_identical(replayed.compute(), expected)
+
+        if workflow in {"compute", "chunks", "auto_chunks"}:
+            target = manager.get_imagetool(1)
+            target.slicer_area.replace_source_data(
+                grid.assign_coords(y=np.linspace(0.25, 15.75, 17))
+            )
+            manager._operations.graph.refresh(uid)
+            result = manager._child_node(uid)
+            refreshed = result.data_for_role("displayed").compute()
+            assert not refreshed.identical(expected)
+            assert result.data_for_role("source").chunks == result_layout
+            manager._set_metadata_node(result)
+            manager._metadata_copy_full_action.trigger()
+            replayed = _exec_generated_code(copied.pop(), namespace)["interpolated"]
+            xr.testing.assert_identical(replayed.compute(), refreshed)

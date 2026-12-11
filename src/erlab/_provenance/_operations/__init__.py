@@ -54,6 +54,8 @@ from erlab._provenance._operations._kspace import (
     SliceAlongPathOperation,
 )
 from erlab._provenance._operations._selection import (
+    ChunkOperation,
+    ComputeOperation,
     ImageToolSelectionSourceBinding,
     IselOperation,
     QSelOperation,
@@ -76,7 +78,9 @@ __all__ = (
     "AssignScalarCoordOperation",
     "AverageOperation",
     "BoxcarFilterOperation",
+    "ChunkOperation",
     "CoarsenOperation",
+    "ComputeOperation",
     "ConcatOperation",
     "CorrectWithEdgeOperation",
     "DenoiseOperation",
