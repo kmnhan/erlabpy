@@ -400,9 +400,9 @@ def test_chain_and_diamond_visit_only_affected_entries(graph, monkeypatch) -> No
     calls.clear()
     plan_input = graph._plan_input
 
-    def visit(binding, *, mode):
+    def visit(binding, *, mode, reloaded_uids):
         visits.append(binding)
-        return plan_input(binding, mode=mode)
+        return plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
 
     monkeypatch.setattr(graph, "_plan_input", visit)
     followers_read = []
@@ -2231,9 +2231,9 @@ def test_unrelated_workspace_rows_do_not_add_refresh_work(graph, size, monkeypat
     visits = []
     plan_input = graph._plan_input
 
-    def visit(binding, *, mode):
+    def visit(binding, *, mode, reloaded_uids):
         visits.append(binding)
-        return plan_input(binding, mode=mode)
+        return plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
 
     monkeypatch.setattr(graph, "_plan_input", visit)
     revision = graph.refresh("child")
@@ -3078,3 +3078,36 @@ def test_shared_history_edit_leaves_child_stale_until_it_uses_new_parent(
     assert graph.revision(refreshed).producer.inputs == (("data", parent),)
     xr.testing.assert_identical(graph.data(refreshed), xr.DataArray(56))
     assert not graph.is_stale("child")
+
+
+def test_live_recipe_rejects_cycle_through_a_host_checkpoint():
+    graph = ProvenanceGraph(
+        checkpoint_sources=lambda uid: ("native",) if uid == "legacy" else ()
+    )
+    graph.add_source("input", xr.DataArray(3))
+    graph.derive("native", Recipe.bind(Scale(factor=2), Follow("input")))
+    graph.add_source("legacy", xr.DataArray(6))
+    with pytest.raises(ValueError, match="cycle"):
+        graph.replace("native", Recipe.bind(Scale(factor=2), Follow("legacy")))
+    assert graph.live_sources("native") == ("input",)
+
+
+def test_reload_reads_shared_file_once_across_a_host_checkpoint(
+    file_graph, monkeypatch
+):
+    graph, path, load, reads = file_graph
+    graph.derive("file", load)
+    graph.add_source("legacy", xr.DataArray([3, 6]))
+    graph.derive("consumer", Recipe.bind(Add(), Follow("legacy"), other=Follow("file")))
+
+    def reload_checkpoint(uid, reloaded):
+        assert uid == "legacy"
+        revision = graph.reload("file", reloaded_uids=reloaded)
+        graph.adopt_checkpoint("legacy", "updated-legacy", 3 * graph.data(revision))
+        return True
+
+    monkeypatch.setattr(graph, "_reload_checkpoint", reload_checkpoint)
+    xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
+    revision = graph.reload("consumer")
+    xr.testing.assert_identical(graph.data(revision), xr.DataArray([40, 80]))
+    assert reads == [str(path), str(path)]

@@ -41,7 +41,7 @@ from erlab._provenance._records import (
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Hashable, Iterable, Iterator, Sequence
+    from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
 
     from erlab._provenance._model import (
         FileReplayCall,
@@ -410,6 +410,11 @@ class ProvenanceGraph:
     requests and explicit history retention keep their revisions reachable. Other
     revisions and their payloads can be released.
 
+    For a live input owned by the host, `checkpoint_sources` exposes its upstream
+    entries. `refresh_checkpoint` updates a stale host input. `reload_checkpoint`
+    also visits a current host input and returns None if it has no reloadable
+    origin. The host publishes any new value under the existing entry ID.
+
     Auto drains eligible work on the owner thread. A host can supply
     ``schedule_auto`` to defer the drain (for example, to the next event loop turn)
     and coalesce several changes. Automatic failures are available via ``auto_error``.
@@ -425,6 +430,9 @@ class ProvenanceGraph:
         | None = None,
         schedule_auto: Callable[[Callable[[], None]], None] | None = None,
         refresh_checkpoint: Callable[[str], bool] | None = None,
+        reload_checkpoint: Callable[[str, set[str]], bool | None] | None = None,
+        checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
+        source_became_stale: Callable[[str], None] | None = None,
         install: Callable[[tuple[EvaluatedEntry, ...]], AbstractContextManager[None]]
         | None = None,
     ) -> None:
@@ -449,6 +457,10 @@ class ProvenanceGraph:
         self._stale: set[str] = set()
         self._generation = 0
         self._refresh_checkpoint = refresh_checkpoint
+        self._reload_checkpoint = reload_checkpoint
+        self._checkpoint_sources = checkpoint_sources
+        self._source_became_stale = source_became_stale
+        self._preparing_checkpoints: set[str] = set()
         self._schedule_auto = schedule_auto
         self._auto_pending: dict[str, None] = {}
         self._auto_scheduled = False
@@ -1363,10 +1375,14 @@ class ProvenanceGraph:
         visited = set()
         while pending:
             uid = pending.pop()
-            if uid in visited or uid not in self._entries:
+            if uid in visited:
                 continue
             visited.add(uid)
-            parents = self._sources(recipes.get(uid, self._entries[uid].recipe))
+            parents = (
+                self._sources(recipes[uid])
+                if uid in recipes
+                else self._live_sources(uid)
+            )
             order.add(uid, *parents)
             pending.extend(parents)
         try:
@@ -1487,9 +1503,12 @@ class ProvenanceGraph:
             self._displayed[current.revision_id].data,
         )
         self._auto_errors.pop(entry_id, None)
+        was_stale = entry_id in self._stale
         self._stale.add(entry_id)
         candidates = self._invalidate({entry_id})
         self._generation += 1
+        if not was_stale and self._source_became_stale is not None:
+            self._source_became_stale(entry_id)
         self._queue_auto([entry_id, *candidates])
 
     def plan_update(
@@ -1520,6 +1539,7 @@ class ProvenanceGraph:
         *,
         is_cancelled: Callable[[], bool] | None = None,
         choose_destination: Callable[[xr.DataArray], str | None] | None = None,
+        reloaded_uids: set[str] | None = None,
     ) -> str:
         """Reload once and let the host choose a window for the evaluated result.
 
@@ -1532,6 +1552,7 @@ class ProvenanceGraph:
             mode="reload",
             is_cancelled=is_cancelled,
             choose_destination=choose_destination,
+            reloaded_uids=reloaded_uids,
         )
 
     def _sources(
@@ -1641,6 +1662,7 @@ class ProvenanceGraph:
         """Mark followers stale and collect Auto candidates along the affected paths."""
         pending = list(changed)
         candidates: set[str] = set()
+        newly_stale: list[str] = []
         while pending:
             source = pending.pop()
             for child, roles in self._followers.get(source, {}).items():
@@ -1653,7 +1675,11 @@ class ProvenanceGraph:
                 # The descendants of an already stale entry are already stale.
                 if child not in self._stale:
                     self._stale.add(child)
+                    newly_stale.append(child)
                     pending.append(child)
+        if self._source_became_stale is not None:
+            for uid in newly_stale:
+                self._source_became_stale(uid)
         return candidates
 
     def auto_error(self, entry_id: str) -> str | None:
@@ -1729,17 +1755,45 @@ class ProvenanceGraph:
             self._auto_scheduled = False
         self._queue_auto(next_pass)
 
+    def live_sources(self, entry_id: str) -> tuple[str, ...]:
+        """List current input entries, including dependencies owned by the host."""
+        return tuple(self._live_sources(entry_id))
+
+    def _live_sources(self, entry_id: str) -> Iterable[str]:
+        entry = self._entries.get(entry_id)
+        if entry is not None and entry.recipe is not None:
+            return self._sources(entry.recipe)
+        return (
+            ()
+            if self._checkpoint_sources is None
+            else self._checkpoint_sources(entry_id)
+        )
+
     def _check_recipe(
         self, entry_id: str, recipe: object
     ) -> dict[str, set[ScriptInputDataRole]]:
         if not isinstance(recipe, Recipe | FileLoad):
             raise TypeError("Expected an operation recipe or a file load")
         sources = self._sources(recipe)
-        if sources and (
-            entry_id in sources
-            or not sources.keys().isdisjoint(self._descendants([entry_id]))
-        ):
-            raise ValueError("Refresh bindings would create a cycle")
+        if not sources:
+            return sources
+        if self._checkpoint_sources is None:
+            if entry_id in sources or not sources.keys().isdisjoint(
+                self._descendants([entry_id])
+            ):
+                raise ValueError("Refresh bindings would create a cycle")
+            return sources
+        if entry_id not in self._entries:
+            return sources
+        pending = list(sources)
+        seen: set[str] = set()
+        while pending:
+            source = pending.pop()
+            if source == entry_id:
+                raise ValueError("Refresh bindings would create a cycle")
+            if source not in seen:
+                seen.add(source)
+                pending.extend(self._live_sources(source))
         return sources
 
     def _index_sources(
@@ -1772,6 +1826,53 @@ class ProvenanceGraph:
             raise RuntimeError("Only the graph's owner thread can publish changes")
         return self._generation
 
+    def _update_checkpoints(
+        self,
+        plan: _Plan,
+        mode: typing.Literal["reload", "refresh"],
+        reloaded_uids: set[str],
+        is_cancelled: Callable[[], bool] | None,
+    ) -> bool:
+        updated = False
+        for uid, (entry, _) in plan.observed.items():
+            if entry is None or entry.recipe is not None:
+                continue
+            reload = (
+                mode == "reload"
+                and self._reload_checkpoint is not None
+                and uid not in reloaded_uids
+            )
+            if not reload and uid not in self._stale:
+                continue
+            _check_cancelled(is_cancelled)
+            if uid in self._preparing_checkpoints:
+                raise ValueError("Refresh bindings would create a cycle")
+            self._preparing_checkpoints.add(uid)
+            try:
+                reloaded = (
+                    self._reload_checkpoint(uid, reloaded_uids)
+                    if reload and self._reload_checkpoint is not None
+                    else None
+                )
+                if reloaded is False:
+                    raise CancelledError(
+                        f"Could not reload the source of entry {uid!r}"
+                    )
+                if reloaded:
+                    reloaded_uids.add(uid)
+                    updated = True
+                elif uid in self._stale:
+                    if self._refresh_checkpoint is None:
+                        raise ValueError(f"Refresh the source of entry {uid!r} first")
+                    if not self._refresh_checkpoint(uid):
+                        raise CancelledError(
+                            f"Could not refresh the source of entry {uid!r}"
+                        )
+                    updated = True
+            finally:
+                self._preparing_checkpoints.remove(uid)
+        return updated
+
     def _run(
         self,
         entry_id: str,
@@ -1782,6 +1883,7 @@ class ProvenanceGraph:
         parent_id: str | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         choose_destination: Callable[[xr.DataArray], str | None] | None = None,
+        reloaded_uids: set[str] | None = None,
     ) -> str:
         generation = self._write_generation()
         if recipe is None and mode != "displayed" and entry_id not in self._stale:
@@ -1790,28 +1892,28 @@ class ProvenanceGraph:
         if mode == "displayed":
             self._check_recipe(entry_id, recipe)
         root = Follow(entry_id)
-        plan = self._plan(root, recipe=recipe, mode=mode)
-        if mode != "displayed" and (checkpoints := plan.stale_checkpoints()):
-            target = self._entries[entry_id]
-            for uid in checkpoints:
-                _check_cancelled(is_cancelled)
-                if uid not in self._stale:
-                    continue
-                if self._refresh_checkpoint is None:
-                    raise ValueError(f"Refresh the source of entry {uid!r} first")
-                if not self._refresh_checkpoint(uid):
-                    raise CancelledError(
-                        f"Could not refresh the source of entry {uid!r}"
-                    )
+        already_reloaded = set() if reloaded_uids is None else reloaded_uids
+        plan = self._plan(
+            root, recipe=recipe, mode=mode, reloaded_uids=already_reloaded
+        )
+        if mode != "displayed" and self._update_checkpoints(
+            plan, mode, already_reloaded, is_cancelled
+        ):
             _check_cancelled(is_cancelled)
-            if recipe is None and entry_id not in self._stale:
+            if (
+                recipe is None
+                and entry_id not in self._stale
+                and entry_id in self._entries
+            ):
                 return self.current_revision(entry_id)
-            if self._entries.get(entry_id) is not target:
+            if self._entries.get(entry_id) is not plan.observed[entry_id][0]:
                 raise _SupersededEvaluation(
                     "The target changed while refreshing its inputs"
                 )
             generation = self._generation
-            plan = self._plan(root, recipe=recipe, mode=mode)
+            plan = self._plan(
+                root, recipe=recipe, mode=mode, reloaded_uids=already_reloaded
+            )
             if plan.stale_checkpoints():
                 raise _SupersededEvaluation("A checkpoint input still needs a refresh")
         try:
@@ -1863,6 +1965,8 @@ class ProvenanceGraph:
             auto=auto,
             parent_id=parent_id,
         )
+        if mode == "reload":
+            already_reloaded.update(result.entries)
         return self.current_revision(entry_id)
 
     def _publish(
@@ -1995,15 +2099,17 @@ class ProvenanceGraph:
             rebuilt.add(key)
         return historical
 
-    def _plan_input(self, binding: Binding, *, mode: _Mode) -> _Action:
+    def _plan_input(
+        self, binding: Binding, *, mode: _Mode, reloaded_uids: Collection[str]
+    ) -> _Action:
         if isinstance(binding, Follow):
             entry = self._entries.get(binding.entry_id)
             if (
                 entry is not None
                 and entry.recipe is not None
                 and (
-                    mode == "reload"
-                    or (mode == "refresh" and binding.entry_id in self._stale)
+                    (mode != "displayed" and binding.entry_id in self._stale)
+                    or (mode == "reload" and binding.entry_id not in reloaded_uids)
                 )
             ):
                 # Refresh the window once, even if other slots use its display.
@@ -2033,6 +2139,7 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad | None = None,
         mode: _Mode = "displayed",
         edits: dict[EarlierStep, _EditedApplication] | None = None,
+        reloaded_uids: Collection[str] = (),
     ) -> _Plan:
         plan: dict[Binding, _Action] = {}
         producers: dict[str, list[Follow | EarlierStep]] = {}
@@ -2066,7 +2173,7 @@ class ProvenanceGraph:
             step = (
                 requested[binding]
                 if binding in requested
-                else self._plan_input(binding, mode=mode)
+                else self._plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
             )
             if (
                 isinstance(binding, Follow)

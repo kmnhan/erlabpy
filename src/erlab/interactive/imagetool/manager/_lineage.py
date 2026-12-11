@@ -1775,7 +1775,12 @@ class _LineageController:
         if node.uid in reloaded_uids:
             reloaded = True
         elif self._manager._operations.graph.has_recipe(node.uid):
-            reloaded = self._manager._operations.update(node.uid, reload=True)
+            reloaded = self._manager._operations.update(
+                node.uid, reload=True, reloaded_uids=reloaded_uids
+            )
+            if target_uids and node.uid not in reloaded_uids:
+                # Opening the new result in another window did not update this input.
+                return False
         elif node.tool_script_inputs:
             reloaded = self._refresh_tool_inputs(
                 node.uid,
@@ -1818,6 +1823,53 @@ class _LineageController:
             return
         self._manager._child_node(uid).show_source_update_dialog(parent=self._manager)
 
+    def _checkpoint_sources(self, uid: str) -> tuple[str, ...]:
+        """Return explicit live inputs for a Manager calculation outside the graph."""
+        node = self._manager._tool_graph.nodes.get(uid)
+        if node is None:
+            return ()
+        if (
+            node.is_imagetool
+            and node.has_source_binding
+            and node.parent_uid is not None
+        ):
+            return (node.parent_uid,)
+        return tuple(
+            dict.fromkeys(ref.node_uid for ref in self._dependency_refs_for_uid(uid))
+        )
+
+    def _reload_checkpoint(self, uid: str, reloaded_uids: set[str]) -> bool | None:
+        """Reload a followed compatibility input through its declared source."""
+        nodes = self._manager._tool_graph.nodes
+        native = self._manager._operations.graph
+        node = nodes.get(uid)
+        if node is None:
+            return None
+        boundary = node
+        while (
+            boundary.is_imagetool
+            and boundary.has_source_binding
+            and not native.has_recipe(boundary.uid)
+        ):
+            if boundary.parent_uid is None:
+                break
+            boundary = nodes[boundary.parent_uid]
+
+        spec = boundary.provenance_spec
+        if not (
+            native.has_recipe(boundary.uid)
+            or boundary.tool_script_inputs
+            or self._node_can_reload_script_inputs(boundary)
+            or (spec is not None and has_file_load_source(spec))
+        ):
+            return None
+
+        return self._reload_target_with_continuations(
+            boundary.uid,
+            () if uid == boundary.uid else (uid,),
+            reloaded_uids=reloaded_uids,
+        )
+
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
         if self._manager._operations.graph.has_recipe(uid):
             return self._manager._operations.update(uid)
@@ -1839,11 +1891,18 @@ class _LineageController:
             return False
 
         refresh_chain = [node]
-        while True:
+        graph = self._manager._operations.graph
+        while node.has_source_binding and node.parent_uid is not None:
             try:
                 parent = self._manager._parent_node(node)
             except KeyError:
                 return False
+            if graph.has_recipe(parent.uid):
+                if graph.is_stale(parent.uid) and not self._manager._operations.update(
+                    parent.uid
+                ):
+                    return False
+                break
             if isinstance(parent, _ImageToolWrapper):
                 break
             refresh_chain.append(parent)

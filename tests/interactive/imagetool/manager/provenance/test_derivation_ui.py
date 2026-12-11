@@ -5026,3 +5026,115 @@ def test_paste_preserves_live_interpolation(
         updated.assign_attrs(units="counts", sample="A"),
     )
     assert not graph.is_stale(uid)
+
+
+@pytest.mark.parametrize("reload_file", [False, True], ids=["refresh", "reload"])
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
+def test_graph_updates_through_legacy_aggregate(
+    qtbot, manager_context, tmp_path, reload_file, reopen
+):
+    from erlab.interactive.imagetool.dialogs import AggregateDialog
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    dims = ("x", "y", "z")
+    raw = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5),
+        dims=dims,
+        coords={
+            dim: np.arange(n, dtype=float)
+            for dim, n in zip(dims, (3, 4, 5), strict=True)
+        },
+        name="scan",
+    )
+    with manager_context() as manager:
+        if reload_file:
+            path = tmp_path / "scan.h5"
+            raw.to_netcdf(path, engine="h5netcdf")
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(handler.sigFinished):
+                handler.start()
+        else:
+            manager.add_imagetool(itool(raw, manager=False, execute=False), show=False)
+        manager.add_imagetool(
+            itool(raw.rename("grid"), manager=False, execute=False), show=False
+        )
+        source = manager._node_for_target(0)
+        grid = manager._node_for_target(1)
+        if reload_file:
+            upstream = source
+        else:
+            _managed_interpolation_dialog(
+                qtbot, source, grid, placement="detach"
+            ).accept()
+            upstream = manager._node_for_target(2)
+        dialog = AggregateDialog(upstream.slicer_area)
+        qtbot.addWidget(dialog)
+        _set_aggregate(dialog, dims=("x",), func="mean")
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("nest")
+        )
+        dialog.accept()
+        (aggregate_uid,) = upstream._childtool_indices
+        aggregate = manager._child_node(aggregate_uid)
+        assert aggregate.has_source_binding
+        aggregate._set_source_auto_update(False)
+        _managed_interpolation_dialog(
+            qtbot, aggregate, grid, placement="detach"
+        ).accept()
+        downstream = manager._node_for_target(manager.ntools - 1)
+        upstream_uid, downstream_uid = upstream.uid, downstream.uid
+
+        if reopen:
+            aggregate.hide()
+            workspace = tmp_path / "aggregate.itws"
+            controller = manager._workspace_controller
+            controller.saving._save_workspace_document(workspace)
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            source, upstream, aggregate, downstream = (
+                manager._node_for_target(uid)
+                for uid in (source.uid, upstream_uid, aggregate_uid, downstream_uid)
+            )
+            assert aggregate.imagetool is None
+            manager.get_imagetool(source.uid)
+            manager.get_imagetool(downstream_uid)
+
+        changed = (raw + 100).rename(raw.name)
+        if reload_file:
+            replacement = tmp_path / "replacement.h5"
+            changed.to_netcdf(replacement, engine="h5netcdf")
+            path.unlink()
+            assert manager._operations.reload_problem(downstream_uid) is not None
+            replacement.replace(path)
+            downstream.slicer_area.reload_act.trigger()
+        else:
+            source.slicer_area.replace_source_data(changed)
+            qtbot.wait_until(lambda: downstream.source_state == "stale")
+            assert upstream.source_state == aggregate.source_state == "stale"
+            manager._set_metadata_node(downstream)
+            manager.refresh_revision_button.click()
+
+        assert (
+            upstream.source_state
+            == aggregate.source_state
+            == downstream.source_state
+            == "fresh"
+        )
+        xr.testing.assert_identical(
+            downstream.slicer_area.displayed_data, changed.qsel.mean("x")
+        )
+        downstream._set_source_auto_update(True)
+        aggregate._set_source_auto_update(True)
+        upstream._set_source_auto_update(True)
+        latest = (changed + 1).rename(raw.name)
+        graph = manager._operations.graph
+        previous = graph.current_revision(downstream_uid)
+        source.slicer_area.replace_source_data(latest)
+        qtbot.wait_until(lambda: graph.current_revision(downstream_uid) != previous)
+        assert downstream.source_state == "fresh"
+        xr.testing.assert_identical(
+            downstream.slicer_area.displayed_data, latest.qsel.mean("x")
+        )

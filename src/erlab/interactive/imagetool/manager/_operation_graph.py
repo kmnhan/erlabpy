@@ -107,6 +107,17 @@ class _ManagedOperations:
             refresh_checkpoint=lambda uid: (
                 self.manager._lineage_controller._refresh_source_chain_to_uid(uid)
             ),
+            reload_checkpoint=lambda uid, reloaded: (
+                self.manager._lineage_controller._reload_checkpoint(uid, reloaded)
+            ),
+            checkpoint_sources=lambda uid: (
+                self.manager._lineage_controller._checkpoint_sources(uid)
+            ),
+            source_became_stale=lambda uid: (
+                self.manager._lineage_controller._propagate_source_state_from_uid(
+                    uid, "stale"
+                )
+            ),
         )
         self._tokens: dict[str, str] = {}
         self._placements: dict[str, _Placement] = {}
@@ -689,16 +700,32 @@ class _ManagedOperations:
         node.bind_displayed_revision(key)
 
     def reload_problem(self, uid: str) -> str | None:
-        for load in self.graph.plan_update(uid, command="reload").file_loads:
-            if not pathlib.Path(load.source.path).is_file():
-                return f"Restore the missing file {load.source.path!r}, then reload."
+        graph = self.graph
+        pending = [uid]
+        visited = set()
+        while pending:
+            target = pending.pop()
+            if target in visited:
+                continue
+            visited.add(target)
+            if not graph.has_recipe(target):
+                pending.extend(graph.live_sources(target))
+                continue
+            plan = graph.plan_update(target, command="reload")
+            for load in plan.file_loads:
+                if not pathlib.Path(load.source.path).is_file():
+                    return (
+                        f"Restore the missing file {load.source.path!r}, then reload."
+                    )
+            pending.extend(key for key in plan.entries if not graph.has_recipe(key))
+            pending.extend(key for key, _ in plan.current_inputs)
         return None
 
-    def _reload(self, uid: str) -> None:
+    def _reload(self, uid: str, reloaded_uids: set[str] | None) -> None:
         node = self.manager._node_for_target(uid)
         graph = self.graph
         if isinstance(graph.revision(graph.source_revision(uid)).producer, FileLoad):
-            graph.reload(uid)
+            graph.reload(uid, reloaded_uids=reloaded_uids)
             return
 
         def make_window(data: xr.DataArray) -> ImageTool:
@@ -732,9 +759,13 @@ class _ManagedOperations:
                     case _:
                         return None
 
-            graph.reload(uid, choose_destination=choose_destination)
+            graph.reload(
+                uid, choose_destination=choose_destination, reloaded_uids=reloaded_uids
+            )
 
-    def update(self, uid: str, *, reload: bool = False) -> bool:
+    def update(
+        self, uid: str, *, reload: bool = False, reloaded_uids: set[str] | None = None
+    ) -> bool:
         try:
             if reload:
                 problem = self.reload_problem(uid)
@@ -743,7 +774,7 @@ class _ManagedOperations:
                         self.manager, problem
                     )
                     return False
-                self._reload(uid)
+                self._reload(uid, reloaded_uids)
             else:
                 self.graph.refresh(uid)
         except CancelledError:
