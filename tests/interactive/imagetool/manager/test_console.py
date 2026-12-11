@@ -4744,7 +4744,7 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             patch.setattr(
                 manager._lineage_controller,
                 "_reload_script_derived_target",
-                reload_targets.append,
+                lambda target, **_kwargs: reload_targets.append(target),
             )
             FakeMessageBox.clicked_index = 0
             manager._lineage_controller._show_dependency_reload_dialog(0)

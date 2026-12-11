@@ -188,7 +188,7 @@ class _LineageController:
             return None
         tooltip = _DEPENDENCY_STATUS_TOOLTIPS[status]
         node = self._manager._tool_graph.nodes.get(uid)
-        if node is not None and self._node_can_reload_script_inputs(node):
+        if node is not None and self._dependency_reload_problem(node) is None:
             tooltip += " Click for Reload Data options."
         if status == "missing" and self._missing_dependencies_have_recorded_file(uid):
             tooltip += " Recorded source files found for at least one missing input."
@@ -208,6 +208,16 @@ class _LineageController:
             or None
         )
 
+    def _dependency_reload_problem(
+        self, node: _ImageToolWrapper | _ManagedWindowNode
+    ) -> str | None:
+        operations = self._manager._operations
+        if operations.graph.has_recipe(node.uid):
+            return operations.reload_problem(node.uid)
+        if not self._node_can_reload_script_inputs(node):
+            return "The recorded provenance is not complete enough to replay."
+        return None
+
     def _show_dependency_reload_dialog(self, target: int | str) -> None:
         node = self._manager._node_for_target(target)
         status = self._manager.dependency_status_for_uid(node.uid)
@@ -220,12 +230,10 @@ class _LineageController:
         if details:
             msg_box.setDetailedText(details)
 
-        if not self._node_can_reload_script_inputs(node):
+        if (problem := self._dependency_reload_problem(node)) is not None:
             msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
             msg_box.setText("This result cannot be reloaded from its recorded inputs.")
-            msg_box.setInformativeText(
-                "The recorded provenance is not complete enough to replay."
-            )
+            msg_box.setInformativeText(problem)
             msg_box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Close)
             msg_box.exec()
             return
@@ -241,13 +249,11 @@ class _LineageController:
         reload_button = msg_box.addButton(
             "Reload Data", QtWidgets.QMessageBox.ButtonRole.AcceptRole
         )
-        cancel_button = msg_box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        msg_box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
         msg_box.setDefaultButton(typing.cast("QtWidgets.QPushButton", reload_button))
         msg_box.exec()
         if msg_box.clickedButton() is reload_button:
-            self._reload_script_derived_target(target)
-        elif msg_box.clickedButton() is cancel_button:
-            return
+            self._reload_target_with_continuations(target, ())
 
     def _file_load_source_unavailable_reason(
         self,

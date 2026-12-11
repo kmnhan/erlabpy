@@ -7481,6 +7481,9 @@ def test_edit_managed_shift_uses_new_offset_window(qtbot, manager_context, monke
         )
 
         def select_offset(dialog):
+            dialog.shift_source_combo.setCurrentIndex(
+                dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+            )
             dialog.shift_tool_selector.set_current_uid(alternate.uid)
             return int(QtWidgets.QDialog.DialogCode.Accepted)
 

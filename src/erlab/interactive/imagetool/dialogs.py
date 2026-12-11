@@ -5226,6 +5226,7 @@ class ShiftDialog(DataTransformDialog):
 
     _SOURCE_SCALAR = "scalar"
     _SOURCE_MANAGER = "manager"
+    _SOURCE_RECORDED = "recorded"
     _CONSTANT_MODES = frozenset(("constant", "grid-constant"))
     _BOUNDARY_MODES = SHIFT_MODES
 
@@ -5373,6 +5374,17 @@ class ShiftDialog(DataTransformDialog):
             == self._SOURCE_MANAGER
         )
 
+    @property
+    def uses_recorded_shift(self) -> bool:
+        return self.shift_source_combo.currentData() == self._SOURCE_RECORDED
+
+    def use_recorded_shift(self) -> None:
+        if self.shift_source_combo.findData(self._SOURCE_RECORDED) < 0:
+            self.shift_source_combo.addItem(
+                "Recorded offset", userData=self._SOURCE_RECORDED
+            )
+        _set_combo_data(self.shift_source_combo, self._SOURCE_RECORDED)
+
     def source_transform_operation(self) -> ShiftOperation:
         return ShiftOperation(
             shift=float(self.shift_value_spin.value()),
@@ -5416,7 +5428,9 @@ class ShiftDialog(DataTransformDialog):
     @QtCore.Slot(int)
     def _sync_shift_controls(self, *_args: object) -> None:
         manager_shift = self.uses_manager_shift
-        self.shift_value_spin.setEnabled(not manager_shift)
+        self.shift_value_spin.setEnabled(
+            not (manager_shift or self.uses_recorded_shift)
+        )
         self.shift_tool_selector.setEnabled(manager_shift)
         self.cval_spin.setEnabled(self.boundary_mode in self._CONSTANT_MODES)
         self._sync_replacement_availability()
@@ -5544,7 +5558,7 @@ class ShiftDialog(DataTransformDialog):
         operations: Sequence[ToolProvenanceOperation],
         input_name: str,
     ) -> str:
-        if not self.uses_manager_shift:
+        if not (self.uses_manager_shift or self.uses_recorded_shift):
             return super()._copy_code_for_operations(operations, input_name)
         return self._bound_shift_operation().replay_code(
             "data", output_name="shifted", bound_inputs={"shift": "shift"}

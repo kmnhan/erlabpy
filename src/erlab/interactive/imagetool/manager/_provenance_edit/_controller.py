@@ -1231,7 +1231,7 @@ class _ProvenanceEditController:
         if operation is None:
             return False, "This operation is not available."
         bound_shift = isinstance(operation, ShiftFromInputOperation)
-        if bound_shift:
+        if bound_shift and row.application_id is None:
             if spec.kind != "script" or row.edit_ref.operation_index is None:
                 return False, "This bound shift step is not editable."
             if "shift" not in spec.steps[row.edit_ref.operation_index].input_bindings:
@@ -3187,31 +3187,31 @@ class _ProvenanceEditController:
     ) -> None:
         if ref.operation_index is None or node.imagetool is None:
             raise RuntimeError("The bound shift target is not available")
-        step = spec.steps[ref.operation_index]
-        shift_name = step.input_bindings.get("shift")
-        if shift_name is None:
-            raise RuntimeError("The bound shift step has no shift input")
-        current_input = next(
-            (item for item in spec.replay_inputs if item.name == shift_name), None
-        )
-        if current_input is None:
-            raise RuntimeError("The bound shift input is not available")
         graph = self._manager._operations.graph
         revision = row.application_id
-        prefix_data = (
-            graph.data(
-                dict(
-                    typing.cast("Application", graph.revision(revision).producer).inputs
-                )["data"]
+        if revision is None:
+            step = spec.steps[ref.operation_index]
+            shift_name = step.input_bindings.get("shift")
+            if shift_name is None:
+                raise RuntimeError("The bound shift step has no shift input")
+            current_input = next(
+                (item for item in spec.replay_inputs if item.name == shift_name), None
             )
-            if revision is not None
-            else self._replay_candidate_result(
+            if current_input is None:
+                raise RuntimeError("The bound shift input is not available")
+            prefix_data = self._replay_candidate_result(
                 node, row.scope, spec._prefix_before_ref(ref)
             ).data
-        )
+        else:
+            applied = graph.revision(revision).producer
+            if not isinstance(applied, Application):
+                raise RuntimeError("The recorded shift step is not available")
+            prefix_data = graph.data(dict(applied.inputs)["data"])
+
         temp_tool = erlab.interactive.imagetool.ImageTool(prefix_data)
         temp_tool.hide()
         dialog: dialogs.ShiftDialog | None = None
+        selected_uid: str | None = None
         try:
             dialog = dialogs.ShiftDialog(
                 temp_tool.slicer_area,
@@ -3219,21 +3219,26 @@ class _ProvenanceEditController:
                 dialog_parent=self._manager,
                 provenance_edit_manager_target=(self._manager, node.uid),
             )
-            self._restore_bound_shift_dialog(dialog, operation, current_input.node_uid)
+            self._restore_bound_shift_dialog(
+                dialog, operation, current_input.node_uid if revision is None else None
+            )
+            if revision is not None:
+                dialog.use_recorded_shift()
             if dialog.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
                 return
-            if not dialog.uses_manager_shift:
-                raise TypeError("A bound shift step requires an ImageTool input")
-            selected_uid = dialog.shift_tool_selector.current_uid
-            if selected_uid is None:
-                raise TypeError("Select a compatible shift ImageTool")
-            dialog._candidate_data(self._manager, selected_uid, prefix_data)
-            if self._manager._dependency_tracker.transitively_depends_on(
-                selected_uid, node.uid
-            ):
-                raise RuntimeError(
-                    "The selected shift ImageTool would create a dependency cycle"
-                )
+            if revision is None or not dialog.uses_recorded_shift:
+                if not dialog.uses_manager_shift:
+                    raise TypeError("A bound shift step requires an ImageTool input")
+                selected_uid = dialog.shift_tool_selector.current_uid
+                if selected_uid is None:
+                    raise TypeError("Select a compatible shift ImageTool")
+                dialog._candidate_data(self._manager, selected_uid, prefix_data)
+                if self._manager._dependency_tracker.transitively_depends_on(
+                    selected_uid, node.uid
+                ):
+                    raise RuntimeError(
+                        "The selected shift ImageTool would create a dependency cycle"
+                    )
             replacement = dialog._bound_shift_operation()
         finally:
             if dialog is not None:
@@ -3243,15 +3248,17 @@ class _ProvenanceEditController:
             temp_tool.deleteLater()
         if revision is not None:
             changed = {}
-            if selected_uid != current_input.node_uid:
+            if selected_uid is not None:
                 self._manager._operations.observe(
                     self._manager._node_for_target(selected_uid)
                 )
-                changed["shift"] = Follow(selected_uid, role=current_input.data_role)
+                changed["shift"] = Follow(selected_uid, role="source")
             graph.edit_application(
                 node.uid, revision, replacement, changed_inputs=changed
             )
             return
+        if selected_uid is None:
+            raise RuntimeError("The selected shift ImageTool is not available")
         inputs = tuple(
             self._manager._lineage_controller._script_input_for_node(
                 self._manager._tool_graph.nodes[selected_uid],

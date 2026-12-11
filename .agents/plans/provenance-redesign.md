@@ -35,6 +35,27 @@ The next port also requires these six checks through the Manager.
 6. Open two files and save before the first calculation. After reopening,
    interpolate with a hidden target and execute the version-checked file loads.
 
+### Update commands
+
+The graph resolves inputs and stages revisions before the Manager publishes an
+update. The menu and dependency badge use the same Reload path.
+
+| Command | Input and publication rule |
+| --- | --- |
+| History edit, Copy Full Code, workspace reopen | Use the recorded revisions. Rebind an input only when the edit requests it. |
+| Refresh and Auto | Use current window bindings and recompute stale derived inputs at the loaded file versions. |
+| Reload and Replace | Advance the requested file origins and commit the approved result and upstream updates together. |
+| Reload and Open as New | Publish a separate result. Its advanced inputs stay with that calculation, and existing windows keep their revisions and bindings. |
+| Cancel | Discard the staged revisions and window updates. |
+
+Verify Shift with a replaced scan file and a changed offset. Refresh and Auto
+must use the loaded scan. Reload must advance it, and later Refresh and workspace
+reopen must retain that version. With Auto on, open a reloaded interpolation as a
+new window and confirm that neither the original result nor its live grid changes.
+Edit an earlier Shift after its live offset changes coordinates. Keep the recorded
+offset when only the parameters change. Reload a transposed file and verify its
+File Load row, Revert, and executable Copy Full Code after workspace reopen.
+
 ### Shared calculation lifecycle
 
 A graph-owned result keeps its history through the Manager's normal commands.
@@ -56,8 +77,8 @@ source-linked inputs before they use the result.
   and paste a metadata step. Apply Aggregate with Replace Current. The remaining
   calculations must keep their live inputs and reproduce the displayed data.
 - Delete Transpose from a file-backed scan. The viewer and recorded revision must
-  restore the same dimensions. Repeat the Shift input and placement checks
-  before moving its production action.
+  restore the same dimensions. Verify input roles and result placement through
+  the production Shift dialog.
 
 ## Framework fixes before further operation ports
 

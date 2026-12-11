@@ -83,6 +83,7 @@ from erlab.interactive.kspace import KspaceTool
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     select_tools,
+    set_transform_launch_mode,
 )
 from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_local_edit,
@@ -840,6 +841,158 @@ def test_manager_edit_bound_shift_rebinds_without_script_code(
                 x=slice(0, 2)
             ),
         )
+
+
+@pytest.fixture
+def managed_bound_shift(qtbot, manager_context):
+    data = xr.DataArray(
+        np.arange(15.0).reshape(3, 5),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.linspace(-0.2, 0.2, 5)},
+        name="scan",
+    )
+    offsets = xr.DataArray(
+        [0.0, 0.1, -0.1], dims="x", coords={"x": np.arange(3)}, name="offsets"
+    )
+    with manager_context() as manager:
+        for values in (data, offsets):
+            manager.add_imagetool(
+                itool(values, manager=False, execute=False), show=False
+            )
+        source = manager._node_for_target(0)
+        offset = manager._node_for_target(1)
+        dialog = imagetool_dialogs.ShiftDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.shift_source_combo.setCurrentIndex(
+            dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+        )
+        dialog.shift_tool_selector.set_current_uid(offset.uid)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        yield manager, source, offset, manager._node_for_target(2), data, offsets
+
+
+@pytest.mark.parametrize("offset_change", ["recalibrated", "closed", "explicit_rebind"])
+def test_native_shift_edit_uses_recorded_offset(
+    managed_bound_shift, monkeypatch, offset_change
+) -> None:
+    manager, source, offset, result, data, offsets = managed_bound_shift
+    graph = manager._operations.graph
+    original_revision = graph.source_revision(result.uid)
+    original_application = graph.revision(original_revision).producer
+    original_shift = dict(original_application.inputs)["shift"]
+
+    updated_offsets = offsets + 0.05
+    if offset_change == "recalibrated":
+        updated_offsets = updated_offsets.assign_coords(x=offsets.x + 1)
+    offset.slicer_area.replace_source_data(updated_offsets)
+    updated_shift = graph.source_revision(offset.uid)
+    if offset_change == "closed":
+        manager.remove_imagetool(offset.index)
+    assert graph.is_stale(result.uid)
+    manager._set_metadata_node(result)
+    row = next(
+        row
+        for row in result.derivation_display_rows
+        if row.application_id == original_revision
+    )
+    assert manager._provenance_edit_controller.can_edit_row(row)[0]
+
+    def edit(dialog: imagetool_dialogs.ShiftDialog) -> int:
+        assert dialog.uses_recorded_shift
+        assert dialog.shift_tool_selector.current_uid is None
+        ok = dialog.buttonBox.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        assert ok is not None
+        assert ok.isEnabled()
+        if offset_change == "explicit_rebind":
+            dialog.shift_source_combo.setCurrentIndex(
+                dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+            )
+            assert not ok.isEnabled()
+            dialog.shift_tool_selector.set_current_uid(offset.uid)
+            assert ok.isEnabled()
+        dialog.negate_check.setChecked(False)
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(imagetool_dialogs.ShiftDialog, "exec", edit)
+    manager._provenance_edit_controller.edit_row(row)
+
+    edited_revision = graph.source_revision(result.uid)
+    assert edited_revision != original_revision
+    applied = graph.revision(edited_revision).producer
+    rebound = offset_change == "explicit_rebind"
+    assert dict(applied.inputs)["shift"] == (
+        updated_shift if rebound else original_shift
+    )
+    xr.testing.assert_identical(
+        result.current_source_data(),
+        erlab.analysis.transform.shift(
+            data, updated_offsets if rebound else offsets, along="eV"
+        ),
+    )
+    assert graph.is_stale(result.uid) != rebound
+    assert graph.followed_entries(result.uid) == {source.uid, offset.uid}
+    assert dict(graph.next_inputs(result.uid))["shift"] == updated_shift
+    if offset_change == "closed":
+        assert offset.uid not in graph
+        assert manager._operations.update(result.uid)
+        xr.testing.assert_identical(
+            result.current_source_data(),
+            erlab.analysis.transform.shift(data, updated_offsets, along="eV"),
+        )
+
+
+@pytest.mark.parametrize("route", ["window", "menu", "badge", "badge_cancel"])
+def test_native_shift_reload_routes_keep_graph_recipe(
+    qtbot, managed_bound_shift, monkeypatch, route
+) -> None:
+    manager, source, offset, result, data, offsets = managed_bound_shift
+    graph = manager._operations.graph
+    original_revision = graph.source_revision(result.uid)
+    updated_offsets = offsets + 0.05
+    offset.slicer_area.replace_source_data(updated_offsets)
+    qtbot.wait_until(lambda: manager.dependency_status_for_uid(result.uid) == "changed")
+    manager._set_metadata_node(result)
+    assert not manager.next_inputs_box.isHidden()
+
+    if route == "window":
+        assert result.reload_source_data()
+    elif route == "menu":
+        select_tools(manager, [result.index])
+        manager.reload_selected()
+    else:
+        real_exec = QtWidgets.QMessageBox.exec
+
+        def choose_reload(box):
+            role = (
+                QtWidgets.QMessageBox.ButtonRole.RejectRole
+                if route == "badge_cancel"
+                else QtWidgets.QMessageBox.ButtonRole.AcceptRole
+            )
+            button = next(
+                button for button in box.buttons() if box.buttonRole(button) == role
+            )
+            QtCore.QTimer.singleShot(0, button.click)
+            return real_exec(box)
+
+        monkeypatch.setattr(QtWidgets.QMessageBox, "exec", choose_reload)
+        manager._lineage_controller._show_dependency_reload_dialog(result.uid)
+
+    cancelled = route == "badge_cancel"
+    assert graph.has_recipe(result.uid)
+    assert graph.followed_entries(result.uid) == {source.uid, offset.uid}
+    assert graph.is_stale(result.uid) == cancelled
+    assert (graph.source_revision(result.uid) == original_revision) == cancelled
+    manager._set_metadata_node(result)
+    assert not manager.next_inputs_box.isHidden()
+    xr.testing.assert_identical(
+        result.current_source_data(),
+        erlab.analysis.transform.shift(
+            data, -(offsets if cancelled else updated_offsets), along="eV"
+        ),
+    )
 
 
 @pytest.mark.parametrize("source_kind", ["live", "script", "file", "bound"])
