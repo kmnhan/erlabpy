@@ -1,4 +1,4 @@
-"""Bind deferred extension tasks to their recorded xarray options."""
+"""Bind deferred extension tasks to their original worker context."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ if typing.TYPE_CHECKING:
     import dask.array as da
     import xarray as xr
 
-    from erlab._provenance._settings import ExecutionSettings
+    from erlab.extensions._subprocess import WorkerContext
 
 
 def _task_value(key, payload: bytes, dependencies, *values):
@@ -55,7 +55,7 @@ def _inspect_graph(group, name, inspect, args, payload=None):
 
 @dataclass(frozen=True)
 class _RoutineGraph:
-    settings: ExecutionSettings
+    context: WorkerContext
     prefix: str
     name: str
     payload: bytes
@@ -63,7 +63,7 @@ class _RoutineGraph:
     def inspect(self, function, *args):
         query = functools.partial(
             _run_isolated,
-            self.settings,
+            self.context,
             _inspect_graph,
             self.prefix,
             self.name,
@@ -157,7 +157,7 @@ class _RoutineTasks(Layer):
             scoped = tuple(self._scoped_key(parent) for parent in dependencies)
             evaluate = functools.partial(
                 _run_isolated,
-                self.graph.settings,
+                self.graph.context,
                 _task_value,
                 source,
                 payload,
@@ -220,7 +220,7 @@ class _RoutineTasks(Layer):
         return self._tasks(needed) if needed else (self, {})
 
 
-def bind_result(data: xr.DataArray, settings: ExecutionSettings) -> xr.DataArray:
+def bind_result(data: xr.DataArray, context: WorkerContext) -> xr.DataArray:
     prefix = f"routine-{uuid.uuid4().hex}"
     _begin_result(prefix)
     for variable in (data.variable, *data.coords.variables.values()):
@@ -233,7 +233,7 @@ def bind_result(data: xr.DataArray, settings: ExecutionSettings) -> xr.DataArray
             name = f"{prefix}-{array.name}"
             source = array.dask
             _cached_graphs[name] = source
-            recorded = _RoutineGraph(settings, prefix, name, cloudpickle.dumps(source))
+            recorded = _RoutineGraph(context, prefix, name, cloudpickle.dumps(source))
             if any(layer.annotations for layer in source.layers.values()):
                 # Dask applies annotations by layer. Preserve its boundaries so
                 # e.g. retries on an input do not extend to an unrelated task.

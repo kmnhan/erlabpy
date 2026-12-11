@@ -24,20 +24,23 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._settings import ExecutionSettings
 
 _T = typing.TypeVar("_T")
-_worker_settings: contextvars.ContextVar[ExecutionSettings | None] = (
-    contextvars.ContextVar("erlab_extension_settings", default=None)
+_worker_context: contextvars.ContextVar[WorkerContext] = contextvars.ContextVar(
+    "erlab_extension_worker_context"
 )
 
 
-def _run_with_settings(
-    settings: ExecutionSettings, function: Callable[..., _T], *args: typing.Any
+def _run_with_context(
+    context: WorkerContext, function: Callable[..., _T], *args: typing.Any
 ) -> _T:
-    token = _worker_settings.set(settings)
+    # Unpickling a request can import the modules that supply its operands.
+    os.chdir(context.directory)
+    sys.path[:] = context.search_path
+    token = _worker_context.set(context)
     try:
-        with settings.scope(), dask.config.set(scheduler="synchronous"):
+        with context.settings.scope(), dask.config.set(scheduler="synchronous"):
             return function(*args)
     finally:
-        _worker_settings.reset(token)
+        _worker_context.reset(token)
 
 
 class RoutineProcesses:
@@ -85,14 +88,13 @@ class RoutineProcesses:
 
     def run(
         self,
-        settings: ExecutionSettings,
+        context: WorkerContext,
         function: Callable[..., _T],
         *args: typing.Any,
     ) -> _T:
         # Bound queued IPC payloads. The private interpreter also works in
         # daemonic distributed workers and do not need a resource tracker.
         with self._admission:
-            context = WorkerContext(settings, tuple(sys.path), os.getcwd())
             if self._context != context:
                 self._retire()
                 self._context = context
@@ -117,13 +119,16 @@ if hasattr(os, "register_at_fork"):
 
 
 def _run_isolated(
-    settings: ExecutionSettings, function: Callable[..., _T], *args: typing.Any
+    context: WorkerContext, function: Callable[..., _T], *args: typing.Any
 ) -> _T:
-    # A nested extension or a chunk from an earlier result already owns this
-    # interpreter. Compute its dependencies here to avoid waiting on our own worker.
-    if _worker_settings.get() == settings:
-        return function(*args)
-    return routine_processes.run(settings, function, *args)
+    # A nested call can reuse this interpreter while its imports still belong to
+    # the same context. User code can change the directory or module search path.
+    if (
+        _worker_context.get(None) == context
+        and WorkerContext.capture(context.settings) == context
+    ):
+        return _run_with_context(context, function, *args)
+    return routine_processes.run(context, function, *args)
 
 
 def _copied_xindexes(data: xr.DataArray) -> dict[typing.Hashable, xr.Index]:
@@ -222,7 +227,6 @@ def _invoke(
     routine_id: str,
     parameters: Mapping[str, typing.Any],
     data: xr.DataArray,
-    settings: ExecutionSettings,
 ) -> xr.DataArray:
     try:
         loaded = _load_script_bytes(source, path, expected_source_hash=source_hash)
@@ -240,7 +244,7 @@ def _invoke(
         sys.modules.pop(loaded.erlab.module.__name__, None)
     from erlab.extensions._chunks import bind_result
 
-    return bind_result(result, settings)
+    return bind_result(result, _worker_context.get())
 
 
 def run_recorded_routine(
@@ -254,7 +258,7 @@ def run_recorded_routine(
     settings: ExecutionSettings,
 ) -> xr.DataArray:
     return _run_isolated(
-        settings,
+        WorkerContext.capture(settings),
         _invoke,
         source,
         path,
@@ -262,5 +266,4 @@ def run_recorded_routine(
         routine_id,
         parameters,
         data,
-        settings,
     )

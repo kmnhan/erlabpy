@@ -40,6 +40,10 @@ class WorkerContext:
     search_path: tuple[str, ...]
     directory: str
 
+    @classmethod
+    def capture(cls, settings: ExecutionSettings) -> WorkerContext:
+        return cls(settings, tuple(sys.path), os.getcwd())
+
 
 class WorkerStopped(ExtensionExecutionError):
     """The interpreter stopped before it returned a complete reply."""
@@ -95,7 +99,7 @@ def _request(requests: typing.BinaryIO, replies: typing.BinaryIO) -> bool:
 
 
 def serve_worker(port: int) -> None:
-    from erlab.extensions._routine import _run_with_settings
+    from erlab.extensions._routine import _run_with_context
 
     if sys.stdout is not None and sys.stderr is not None:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -107,12 +111,8 @@ def serve_worker(port: int) -> None:
     ):
         _authenticate(channel, key, parent=False)
         context = pickle.load(requests)
-        while True:
-            # A task or its operands can import scientific helpers while unpickling.
-            os.chdir(context.directory)
-            sys.path[:] = context.search_path
-            if not _run_with_settings(context.settings, _request, requests, replies):
-                return
+        while _run_with_context(context, _request, requests, replies):
+            pass
 
 
 class SubprocessWorker:
@@ -132,11 +132,13 @@ class SubprocessWorker:
         # this child connects. Nothing depends on a GUI executable having stdio.
         key = secrets.token_bytes(32)
         paths = os.pathsep.join(
-            os.path.abspath(path) for path in self._context.search_path
+            os.path.join(self._context.directory, path)
+            for path in self._context.search_path
         )
         with socket.create_server(("127.0.0.1", 0)) as listener:
             process = subprocess.Popen(
                 [*_worker_command(), str(listener.getsockname()[1])],
+                cwd=self._context.directory,
                 env={**os.environ, "PYTHONPATH": paths, _AUTH_ENV: key.hex()},
                 stdin=subprocess.DEVNULL,
             )

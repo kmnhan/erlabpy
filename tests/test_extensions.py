@@ -1367,12 +1367,9 @@ def _use_packaged_worker_entry(monkeypatch):
 
     # A source interpreter needs -m to enter the same module that is the
     # executable's entry point. Keep the actual frozen command and arguments.
-    monkeypatch.setattr(
-        _subprocess,
-        "sys",
-        types.SimpleNamespace(frozen=True, executable=sys.executable),
-    )
-    executable, *args = _subprocess._worker_command()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "frozen", True, raising=False)
+        executable, *args = _subprocess._worker_command()
     monkeypatch.setattr(
         _subprocess,
         "_worker_command",
@@ -1457,6 +1454,57 @@ def test_worker_installs_import_context_before_loading_operands(
             sys.modules.pop("operand_calibration", None)
 
 
+def test_deferred_routine_keeps_original_import_path_and_directory(
+    tmp_path, monkeypatch, recorded_worker_owner
+):
+    script = tmp_path / "routine.py"
+    script.write_text(
+        """import xarray as xr
+from erlab.extensions import routine
+from lab_gain import calibrate
+
+@routine()
+def apply_gain(data: xr.DataArray) -> xr.DataArray:
+    chunks = data.chunk({"x": 1})
+    return chunks.copy(data=chunks.data.map_blocks(calibrate, dtype=chunks.dtype))
+
+@routine()
+def read(data: xr.DataArray) -> xr.DataArray:
+    return data.compute()
+"""
+    )
+    signal = xr.DataArray([2, 3], dims="x", name="signal")
+
+    def submit(data, routine_id):
+        return run_routine(
+            data, script=script, routine_id=routine_id, execution_options={}
+        )
+
+    results = []
+    for directory, gain, offset in (("first", 2, 1), ("second", 7, 10)):
+        location = tmp_path / directory
+        location.mkdir()
+        helpers = location / "helpers"
+        helpers.mkdir()
+        (helpers / "lab_gain.py").write_text(
+            "from pathlib import Path\n"
+            "def calibrate(block):\n"
+            f"    return block * {gain} + int(Path('offset').read_text())\n"
+        )
+        (location / "offset").write_text(str(offset))
+        monkeypatch.chdir(location)
+        monkeypatch.syspath_prepend(str(helpers))
+        result = submit(signal, "apply_gain")
+        expected = signal * gain + offset
+        xr.testing.assert_identical(result.compute(), expected)
+        results.append((result, expected))
+
+    first, expected = results[0]
+    # A fresh interpreter and a nested request must both use the original helper.
+    xr.testing.assert_identical(first.compute(), expected)
+    xr.testing.assert_identical(submit(first, "read"), expected)
+
+
 def test_forked_process_starts_its_own_worker(recorded_worker_owner):
     import multiprocessing
     import os
@@ -1469,7 +1517,7 @@ def test_forked_process_starts_its_own_worker(recorded_worker_owner):
     from erlab._provenance._settings import ExecutionSettings
     from erlab.extensions import _routine
 
-    settings = ExecutionSettings.capture()
+    context = _routine.WorkerContext.capture(ExecutionSettings.capture())
 
     def wait_for_release(port):
         import os
@@ -1480,7 +1528,7 @@ def test_forked_process_starts_its_own_worker(recorded_worker_owner):
         return os.getpid()
 
     def run_child(result_pipe):
-        result_pipe.send(_routine.routine_processes.run(settings, os.getpid))
+        result_pipe.send(_routine.routine_processes.run(context, os.getpid))
         _routine.routine_processes._retire()
 
     fork = multiprocessing.get_context("fork")
@@ -1490,7 +1538,7 @@ def test_forked_process_starts_its_own_worker(recorded_worker_owner):
         listener.listen()
         parent = pool.submit(
             recorded_worker_owner.run,
-            settings,
+            context,
             wait_for_release,
             listener.getsockname()[1],
         )
@@ -1506,7 +1554,7 @@ def test_forked_process_starts_its_own_worker(recorded_worker_owner):
                 assert receive.recv() != parent_pid
                 child.join(10)
                 assert child.exitcode == 0
-                assert recorded_worker_owner.run(settings, os.getpid) == parent_pid
+                assert recorded_worker_owner.run(context, os.getpid) == parent_pid
             finally:
                 if child.is_alive():
                     child.terminate()
@@ -1677,16 +1725,16 @@ def test_worker_start_timeout_retires_child_and_allows_retry(tmp_path, monkeypat
         "time.sleep(60)",
         str(marker),
     ]
-    settings = ExecutionSettings.capture()
+    context = _subprocess.WorkerContext.capture(ExecutionSettings.capture())
     owner = _routine.RoutineProcesses()
     try:
         with monkeypatch.context() as patch:
             patch.setattr(_subprocess, "_STARTUP_SECONDS", 1)
             patch.setattr(_subprocess, "_worker_command", lambda: command)
             with pytest.raises(ExtensionExecutionError, match="startup timeout"):
-                owner.run(settings, os.getpid)
+                owner.run(context, os.getpid)
         assert not psutil.pid_exists(int(marker.read_text()))
-        assert owner.run(settings, os.getpid) != os.getpid()
+        assert owner.run(context, os.getpid) != os.getpid()
     finally:
         owner._retire()
 
@@ -1703,9 +1751,7 @@ def test_recorded_worker_expires_after_the_last_request(
     from erlab.extensions import _subprocess
 
     monkeypatch.setattr(_subprocess, "_IDLE_SECONDS", 0.5)
-    context = _subprocess.WorkerContext(
-        ExecutionSettings.capture(), tuple(sys.path), os.getcwd()
-    )
+    context = _subprocess.WorkerContext.capture(ExecutionSettings.capture())
     worker = _subprocess.SubprocessWorker(context)
     try:
         pid = worker.run(os.getpid)
