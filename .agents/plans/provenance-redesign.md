@@ -44,14 +44,17 @@ source-linked inputs before they use the result.
 
 - Filter an in-memory Dask scan, interpolate, save and reopen. Execute Copy Full
   Code with the saved checkpoints and compare the array to the original display.
+  Repeat after duplicating the window and after changing the layout with Load
+  into Memory or Set Chunks.
 - Refresh through Interpolate, Aggregate and Interpolate after changing the
   original scan. Reload through an Aggregate child after replacing its source
-  file. Repeat with hidden windows after reopening.
+  file. Repeat with hidden windows after reopening. A history edit to a stale
+  result must leave the downstream steps stale until their inputs are current.
 - Duplicate a file-backed interpolation and promote it. Verify its live bindings
   and Auto, then replace the file and run the copied code.
 - Delete an accepted display filter, revert to a calculation before the filter,
-  and paste a metadata step. The remaining calculations must keep their live
-  inputs and reproduce the displayed data.
+  and paste a metadata step. Apply Aggregate with Replace Current. The remaining
+  calculations must keep their live inputs and reproduce the displayed data.
 - Delete Transpose from a file-backed scan. The viewer and recorded revision must
   restore the same dimensions. Repeat the Shift input and placement checks
   before moving its production action.
