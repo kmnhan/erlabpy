@@ -44,6 +44,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._files import _LoadFunc
     from erlab._provenance._model import (
@@ -409,35 +410,35 @@ class _ManagedOperations:
         return uid
 
     def _legacy_projection(
-        self, update: EvaluatedEntry, output_name: str
+        self, revision: DataRevision, bindings: Recipe | FileLoad, output_name: str
     ) -> ToolProvenanceSpec:
         """Describe the evaluated edges for existing workspace and clipboard readers."""
-        producer = update.revision.producer
-        if not isinstance(producer, Application) or not isinstance(
-            update.recipe, Recipe
-        ):
+        producer = revision.producer
+        if not isinstance(producer, Application) or not isinstance(bindings, Recipe):
             raise TypeError("The Manager expected an evaluated operation")
-        bindings = dict(update.recipe.inputs)
+        by_slot = dict(bindings.inputs)
         inputs = []
-        for name, revision in producer.inputs:
-            binding = bindings[name]
+        for name, input_id in producer.inputs:
+            # A pending recipe can drop an input that this calculation used.
+            binding = by_slot.get(name)
             uid = binding.entry_id if isinstance(binding, Follow) else None
+            role: ScriptInputDataRole = (
+                binding.role if isinstance(binding, Follow) else "displayed"
+            )
             node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
             inputs.append(
                 ScriptInput(
                     name=name,
                     label=name if node is None else node.display_text,
                     node_uid=uid if node is not None else None,
-                    node_snapshot_token=node.snapshot_token
+                    node_snapshot_token=node.snapshot_token_for_role(role)
                     if node is not None
                     else None,
                     follow_source=node is not None,
-                    revision_id=revision,
-                    resolved_revision_id=revision,
-                    data_role=binding.role
-                    if isinstance(binding, Follow)
-                    else "displayed",
-                    provenance_from_revision=self.revisions.has_provenance(revision),
+                    revision_id=input_id,
+                    resolved_revision_id=input_id,
+                    data_role=role,
+                    provenance_from_revision=self.revisions.has_provenance(input_id),
                 )
             )
         return recipe(
@@ -454,19 +455,21 @@ class _ManagedOperations:
     @contextmanager
     def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[None]:
         """Restore every affected view if installation or the graph commit fails."""
+        published: set[str] = set()
         with ExitStack() as rollback:
+            # Restore the windows before discarding the revisions they may still use.
+            revisions = rollback.enter_context(ExitStack())
+
+            def track_revision(key: str) -> None:
+                published.add(key)
+                revisions.callback(self.revisions.discard_unpublished, key)
+
             for update in updates:
                 uid = update.entry_id
                 node = self.manager._tool_graph.nodes.get(uid)
-                rollback.callback(
-                    self.revisions.discard_unpublished,
-                    update.revision.revision_id,
-                )
+                track_revision(update.revision.revision_id)
                 if update.display is not None:
-                    rollback.callback(
-                        self.revisions.discard_unpublished,
-                        update.display.revision.revision_id,
-                    )
+                    track_revision(update.display.revision.revision_id)
                 if node is not None:
                     if node.imagetool is None:
                         self.manager.get_imagetool(uid)
@@ -478,7 +481,7 @@ class _ManagedOperations:
                     self._installing.add(update.entry_id)
                     notifications.callback(self._installing.discard, update.entry_id)
                 try:
-                    self._install_rows(updates)
+                    self._install_rows(updates, track_revision)
                     yield
                 except BaseException:
                     rollback.close()
@@ -491,16 +494,9 @@ class _ManagedOperations:
                             self._tokens[uid] = node.snapshot_token
                     raise
                 rollback.pop_all()
+        for key in published:
+            self.graph.on_release(key, self.revisions.release_graph_result)
         for update in updates:
-            self.graph.on_release(
-                update.revision.revision_id,
-                self.revisions.release_graph_result,
-            )
-            if update.display is not None:
-                self.graph.on_release(
-                    update.display.revision.revision_id,
-                    self.revisions.release_graph_result,
-                )
             uid = update.entry_id
             self.manager._lineage_controller._propagate_source_change_from_uid(uid)
             self.manager._schedule_selected_details_refresh(changed_uid=uid)
@@ -541,7 +537,9 @@ class _ManagedOperations:
         self.manager.tree_view.refresh(node.uid)
         return spec
 
-    def _install_rows(self, updates: tuple[EvaluatedEntry, ...]) -> None:
+    def _install_rows(
+        self, updates: tuple[EvaluatedEntry, ...], track_revision: Callable[[str], None]
+    ) -> None:
         for update in updates:
             uid = update.entry_id
             destination = self._placements.get(uid)
@@ -551,12 +549,26 @@ class _ManagedOperations:
                 if destination is not None
                 else self.output_name(uid)
             )
+            # An edited or refreshed step can have no window of its own. Its row
+            # needs the recorded inputs while the graph owns the calculated array.
+            for revision, bindings in update.earlier:
+                key = revision.revision_id
+                if key in self.revisions:
+                    continue
+                projection = self._legacy_projection(revision, bindings, name)
+                track_revision(key)
+                self.revisions.add(
+                    revision_id=key,
+                    spec=projection,
+                    source_owner_uid=uid,
+                    graph_owned=True,
+                )
             if isinstance(update.revision.producer, FileLoad):
                 if node is None:
                     raise RuntimeError("The file window is no longer available.")
                 spec = self._install_file(node, update, update.revision.producer)
             else:
-                spec = self._legacy_projection(update, name)
+                spec = self._legacy_projection(update.revision, update.recipe, name)
                 data = protected_data(update.data)
                 if node is None:
                     if destination is None:

@@ -2832,3 +2832,82 @@ def test_replace_filtered_entry_consumes_display_and_refreshes_its_source(graph)
     xr.testing.assert_identical(graph.data(replaced), source * 30)
     graph.replace("A", Recipe.bind(Scale(factor=10), Follow("A")))
     xr.testing.assert_identical(graph.data(graph.refresh("B")), source * 300)
+
+
+def test_edit_an_earlier_application_keeps_recorded_and_live_inputs(graph):
+    original = graph.add_source("input", xr.DataArray(2))
+    earlier = graph.derive("first", Recipe.bind(Scale(2), Follow("input")))
+    graph.derive("sibling", Recipe.bind(Scale(5), Follow("first")))
+    latest = graph.replace("first", Recipe.bind(Scale(3), Follow("first")))
+    graph.replace("input", Recipe.bind(Scale(10), Follow("input")))
+    assert graph.is_stale("first")
+    before = graph.revision_ids
+    with pytest.raises(ValueError, match="cycle"):
+        graph.edit_application(
+            "first", earlier, Scale(4), changed_inputs={"data": Follow("sibling")}
+        )
+    assert graph.revision_ids == before
+    assert graph.current_revision("first") == latest
+
+    with graph.retain(latest):
+        changed = graph.edit_application("first", earlier, Scale(4))
+        primary = graph.revision(changed).producer.inputs[0][1]
+        assert primary != earlier
+        assert graph.revision(primary).producer.inputs == (("data", original),)
+        assert graph.followed_entries("first") == {"input"}
+        assert graph.is_stale("first")
+        xr.testing.assert_identical(graph.data(changed), xr.DataArray(24))
+        xr.testing.assert_identical(graph.data(latest), xr.DataArray(12))
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision("sibling")), xr.DataArray(20)
+        )
+        xr.testing.assert_identical(
+            graph.data(graph.refresh("first")), xr.DataArray(240)
+        )
+        assert not graph.is_stale("first")
+
+
+def test_edit_replaced_secondary_operand_used_in_two_slots(graph):
+    @dataclass(frozen=True)
+    class Combine:
+        def input_slots(self):
+            return ("first", "second")
+
+        def apply_with_inputs(self, data, inputs, *, authorization=None):
+            return data + inputs["first"] * inputs["second"]
+
+    graph.add_source("signal", xr.DataArray(10))
+    graph.add_source("offset", xr.DataArray(2))
+    previous = graph.derive("result", Recipe.bind(Scale(3), Follow("offset")))
+    graph.replace(
+        "result",
+        Recipe.bind(
+            Combine(), Follow("signal"), first=Follow("result"), second=Follow("result")
+        ),
+    )
+    edited = graph.edit_application("result", previous, Scale(4))
+    operands = dict(graph.revision(edited).producer.inputs)
+    assert operands["first"] == operands["second"] != previous
+    xr.testing.assert_identical(graph.data(edited), xr.DataArray(74))
+    graph.replace("offset", Recipe.bind(Scale(2), Follow("offset")))
+    assert graph.is_stale("result")
+    xr.testing.assert_identical(graph.data(graph.refresh("result")), xr.DataArray(266))
+
+
+def test_edit_repeated_recorded_input_preserves_distinct_pending_recipes(graph):
+    from erlab._provenance import EarlierStep
+    from erlab._provenance._records import PendingRecipe
+
+    graph.add_source("a", xr.DataArray(1))
+    graph.add_source("b", xr.DataArray(3))
+    used = graph.derive("scaled", Recipe.bind(Scale(2), Follow("a")))
+    alternate = PendingRecipe(Recipe.bind(Scale(2), Follow("b")))
+    graph.derive(
+        "total",
+        Recipe.bind(Add(), EarlierStep(used), other=EarlierStep(used, alternate)),
+    )
+    edited = graph.edit_application("total", used, Scale(10))
+    xr.testing.assert_identical(graph.data(edited), xr.DataArray(20))
+    assert graph.followed_entries("total") == {"a", "b"}
+    assert graph.is_stale("total")
+    xr.testing.assert_identical(graph.data(graph.refresh("total")), xr.DataArray(40))

@@ -35,6 +35,15 @@ def check_id(identifier: object) -> None:
 
 
 @dataclass(frozen=True)
+class HistoryStep:
+    """Identity of an operation row while the Manager displays this result."""
+
+    operation_type: type[ToolProvenanceOperation]
+    primary_input: str
+    editable: bool
+
+
+@dataclass(frozen=True)
 class Follow:
     """Follow the source or displayed revision of an ImageTool entry."""
 

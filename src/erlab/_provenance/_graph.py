@@ -31,6 +31,7 @@ from erlab._provenance._records import (
     FileLoad,
     FileSource,
     Follow,
+    HistoryStep,
     ImageToolEntry,
     PendingRecipe,
     Pin,
@@ -258,6 +259,23 @@ class _Evaluation:
 
 
 @dataclass(frozen=True)
+class _OwnedApplication:
+    key: EarlierStep
+    applied: Application
+    future: Recipe
+    earlier: dict[str, EarlierStep]
+
+
+@dataclass(frozen=True)
+class _EditedApplication:
+    """Replay recorded inputs now and keep the live bindings for the next Refresh."""
+
+    recorded: Recipe
+    next: Recipe
+    operation_changed: bool = False
+
+
+@dataclass(frozen=True)
 class EvaluatedDisplay:
     """An accepted filter evaluated on the pending source revision."""
 
@@ -275,6 +293,7 @@ class EvaluatedEntry:
     recipe: Recipe | FileLoad
     data: xr.DataArray
     display: EvaluatedDisplay | None = None
+    earlier: tuple[tuple[DataRevision, Recipe], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -285,11 +304,38 @@ class _EntryResult:
     displayed: tuple[str, xr.DataArray]
 
     def for_host(
-        self, entry_id: str, revisions: dict[str, _StoredRevision]
+        self, entry_id: str, revisions: dict[str, _StoredRevision], published: set[str]
     ) -> EvaluatedEntry:
         source_id, source_data = self.source
         shown_id, shown_data = self.displayed
         source = revisions[source_id]
+        # Present virtual steps in dependency order. Each recorded calculation
+        # is projected once, including when several windows share its result.
+        order: TopologicalSorter[str] = TopologicalSorter()
+        pending = [source]
+        seen = {source_id}
+        while pending:
+            stored = pending.pop()
+            producer = stored.record.producer
+            if not isinstance(producer, Application):
+                continue
+            inputs = [
+                key
+                for _, key in producer.inputs
+                if key in revisions and key not in published
+            ]
+            order.add(stored.record.revision_id, *inputs)
+            pending.extend(revisions[key] for key in inputs if key not in seen)
+            seen.update(inputs)
+        published.update(seen)
+        earlier = tuple(
+            (
+                copy.deepcopy(revisions[key].record),
+                copy.deepcopy(typing.cast("Recipe", revisions[key].recipe)),
+            )
+            for key in order.static_order()
+            if key != source_id and isinstance(revisions[key].recipe, Recipe)
+        )
         return EvaluatedEntry(
             entry_id,
             copy.deepcopy(source.record),
@@ -304,6 +350,7 @@ class _EntryResult:
                     typing.cast("DisplayFilter", revisions[shown_id].display_filter)
                 ),
             ),
+            earlier,
         )
 
 
@@ -967,6 +1014,59 @@ class ProvenanceGraph:
             )
         return self._run(entry_id, recipe, is_cancelled=is_cancelled)
 
+    def _editable_steps(self, entry_id: str) -> Iterator[_OwnedApplication]:
+        """Walk this entry's recorded applications in dependency order."""
+        entry = self._entries[entry_id]
+        root = EarlierStep(entry.source_revision_id)
+        pending = [(root, entry.recipe)]
+        steps: dict[EarlierStep, _OwnedApplication] = {}
+        order: TopologicalSorter[EarlierStep] = TopologicalSorter()
+        snapshots: dict[tuple[str, int], EarlierStep] = {}
+        while pending:
+            key, future = pending.pop()
+            if key in steps or not isinstance(future, Recipe):
+                continue
+            applied = self._revisions[key.revision_id].record.producer
+            if not isinstance(applied, Application):
+                continue
+            used = dict(applied.inputs)
+            earlier = {}
+            for slot, binding in future._captured.inputs:
+                if slot not in used or not isinstance(binding, EarlierStep):
+                    continue
+                parent = self._earlier_recipe(binding)
+                revision = used[slot]
+                child = EarlierStep(revision)
+                if parent is not self._revisions[revision].recipe:
+                    # The same recorded operand can have two pending sets of
+                    # inputs. Only share this edit when the snapshots agree.
+                    child = snapshots.setdefault(
+                        (revision, id(parent._captured)),
+                        EarlierStep(revision, PendingRecipe(parent)),
+                    )
+                earlier[slot] = child
+                pending.append((child, parent))
+            steps[key] = _OwnedApplication(key, applied, future, earlier)
+            order.add(key, *earlier.values())
+        for key in order.static_order():
+            if key in steps:
+                yield steps[key]
+
+    def editable_history(self, entry_id: str) -> dict[str, HistoryStep]:
+        """Locate recorded operations represented by the history rows of this entry."""
+        history = {
+            step.key.revision_id: HistoryStep(
+                type(step.applied.operation), step.applied.inputs[0][1], editable=True
+            )
+            for step in self._editable_steps(entry_id)
+        }
+        for revision, _ in self._display_steps(self._entries[entry_id]):
+            view = typing.cast("Application", self._revisions[revision].record.producer)
+            history[revision] = HistoryStep(
+                type(view.operation), view.inputs[0][1], editable=False
+            )
+        return history
+
     def edit_application(
         self,
         entry_id: str,
@@ -975,36 +1075,75 @@ class ProvenanceGraph:
         *,
         changed_inputs: dict[str, Follow] | None = None,
     ) -> str:
-        """Edit the displayed calculation and keep the existing Refresh bindings."""
-        entry = self._entries[entry_id]
-        if entry.source_revision_id != revision_id:
+        """Edit a recorded application in this entry and replay its later steps."""
+        edits: dict[EarlierStep, _EditedApplication] = {}
+        for step in self._editable_steps(entry_id):
+            future, applied = step.future, step.applied
+            used = dict(applied.inputs)
+            previous = dict(future._captured.inputs)
+            if step.key.revision_id == revision_id:
+                changed = changed_inputs or {}
+                slots = ("data", *operation.input_slots())
+                recorded = Recipe(
+                    operation,
+                    tuple(
+                        (slot, changed[slot] if slot in changed else Pin(used[slot]))
+                        for slot in slots
+                    ),
+                    execution=applied.execution,
+                )
+                pending = Recipe(
+                    operation,
+                    tuple(
+                        (slot, changed[slot] if slot in changed else previous[slot])
+                        for slot in slots
+                    ),
+                    execution=future._captured.execution,
+                )
+                edits[step.key] = _EditedApplication(recorded, pending)
+                continue
+
+            # Recalculate every slot that consumed the selected earlier step.
+            # Other slots retain the exact operands used by this application.
+            earlier = {slot: key for slot, key in step.earlier.items() if key in edits}
+            if earlier:
+                captured = Recipe(
+                    applied.operation,
+                    tuple((slot, Pin(key)) for slot, key in applied.inputs),
+                    execution=applied.execution,
+                )
+                recorded = captured._with_inputs(
+                    tuple(
+                        (slot, earlier.get(slot, binding))
+                        for slot, binding in captured._captured.inputs
+                    )
+                )
+                pending = future._with_inputs(
+                    tuple(
+                        (
+                            slot,
+                            EarlierStep(
+                                earlier[slot].revision_id,
+                                PendingRecipe(edits[earlier[slot]].next),
+                            )
+                            if slot in earlier
+                            else binding,
+                        )
+                        for slot, binding in future._captured.inputs
+                    )
+                )
+                edits[step.key] = _EditedApplication(
+                    recorded,
+                    pending,
+                    _setting_key(future._captured.operation)
+                    != _setting_key(applied.operation),
+                )
+        source = EarlierStep(self.source_revision(entry_id))
+        if source not in edits:
+            if source.revision_id == revision_id:
+                raise TypeError("The entry has no editable operation.")
             raise ValueError("The displayed revision changed. Reopen the editor.")
-        producer = self._revisions[revision_id].record.producer
-        if not isinstance(entry.recipe, Recipe) or not isinstance(
-            producer, Application
-        ):
-            raise TypeError("The entry has no editable operation.")
-        changed = {} if changed_inputs is None else changed_inputs
-        previous = dict(entry.recipe.inputs)
-        used = dict(producer.inputs)
-        slots = ("data", *operation.input_slots())
-        pending = Recipe(
-            operation,
-            tuple(
-                (slot, changed[slot] if slot in changed else previous[slot])
-                for slot in slots
-            ),
-            execution=entry.recipe._captured.execution,
-        )
-        displayed = Recipe(
-            operation,
-            tuple(
-                (slot, changed[slot] if slot in changed else Pin(used[slot]))
-                for slot in slots
-            ),
-            execution=producer.execution,
-        )
-        return self._run(entry_id, pending, displayed=displayed)
+        return self._run(entry_id, edits[source].next, edits=edits)
 
     def set_auto(self, entry_id: str, *, enabled: bool) -> None:
         self._write_generation()
@@ -1322,7 +1461,7 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad | None,
         *,
         mode: _Mode = "displayed",
-        displayed: Recipe | None = None,
+        edits: dict[EarlierStep, _EditedApplication] | None = None,
         auto: bool = False,
         parent_id: str | None = None,
         is_cancelled: Callable[[], bool] | None = None,
@@ -1340,9 +1479,11 @@ class ProvenanceGraph:
         root = Follow(entry_id)
         plan = self._plan(
             root,
-            recipe=displayed if displayed is not None else recipe,
+            recipe=edits[EarlierStep(self.source_revision(entry_id))].recorded
+            if edits
+            else recipe,
             mode=mode,
-            keep_display=displayed is not None,
+            edits=edits,
         )
         try:
             result = self._evaluate(plan, is_cancelled=is_cancelled)
@@ -1376,28 +1517,17 @@ class ProvenanceGraph:
                 for revision_id in {created.source[0], created.displayed[0]}:
                     result.revisions[revision_id].producer_id = revision_id
 
-        historical = False
-        if displayed is not None and isinstance(recipe, Recipe):
-            revision_id = result.entries[entry_id].source[0]
-            captured = result.revisions[revision_id]
-            applied = typing.cast("Application", captured.record.producer)
-            parents = {
-                revision.record.revision_id: revision for revision in captured.parents
-            }
-            for key in self._recipe_revisions(recipe):
-                parents[key] = self._revisions[key]
-            captured.recipe = recipe
-            captured.parents = tuple(parents.values())
-            historical = recipe._captured.execution != applied.execution or any(
-                not isinstance(binding, EarlierStep)
-                and self._bound_revision(binding) != used
-                for (_, binding), (_, used) in zip(
-                    recipe.inputs, applied.inputs, strict=True
-                )
-            )
+        historical = (
+            self._restore_edit_bindings(entry_id, result, edits) if edits else False
+        )
         if self._install is not None:
+            published = {
+                key
+                for value in result.entries.values()
+                for key in (value.source[0], value.displayed[0])
+            }
             updates = tuple(
-                value.for_host(target, result.revisions)
+                value.for_host(target, result.revisions, published)
                 for target, value in result.entries.items()
             )
             installation = self._install(updates)
@@ -1449,7 +1579,9 @@ class ProvenanceGraph:
                 and (
                     historical
                     or sources.keys() & self._stale
-                    or self._earlier_input_changed(recipe)
+                    or self._earlier_input_changed(
+                        self._entries[entry_id].recipe or recipe
+                    )
                 )
             ):
                 # Derive and Replace consume the data on screen, including stale data.
@@ -1458,6 +1590,49 @@ class ProvenanceGraph:
             self._generation += 1
         self._queue_auto(candidates)
         return self._entries[entry_id].revision_id
+
+    def _restore_edit_bindings(
+        self,
+        entry_id: str,
+        result: _Evaluation,
+        edits: dict[EarlierStep, _EditedApplication],
+    ) -> bool:
+        """Bind each rebuilt step to the inputs it should use on the next Refresh."""
+        historical = False
+        rebuilt: set[str] = set()
+        for edited, edit in edits.items():
+            key = (
+                result.entries[entry_id].source[0]
+                if edited == EarlierStep(self.source_revision(entry_id))
+                else result.values[edited][0]
+            )
+            stored = result.revisions[key]
+            applied = typing.cast("Application", stored.record.producer)
+            used = dict(applied.inputs)
+            inputs = tuple(
+                (
+                    slot,
+                    EarlierStep(used[slot]) if used.get(slot) in rebuilt else binding,
+                )
+                for slot, binding in edit.next._captured.inputs
+            )
+            stored.recipe = edit.next._with_inputs(inputs)
+            parents = set(used.values()) | self._recipe_revisions(stored.recipe)
+            stored.parents = tuple(
+                result.revisions.get(parent) or self._revisions[parent]
+                for parent in parents
+            )
+            historical |= (
+                edit.next._captured.execution != applied.execution
+                or edit.operation_changed
+                or any(
+                    not isinstance(binding, EarlierStep)
+                    and self._bound_revision(binding) != used.get(slot)
+                    for slot, binding in inputs
+                )
+            )
+            rebuilt.add(key)
+        return historical
 
     def _plan_input(self, binding: Binding, *, mode: _Mode) -> _Action:
         if isinstance(binding, Follow):
@@ -1496,7 +1671,7 @@ class ProvenanceGraph:
         *,
         recipe: Recipe | FileLoad | None = None,
         mode: _Mode = "displayed",
-        keep_display: bool = False,
+        edits: dict[EarlierStep, _EditedApplication] | None = None,
     ) -> _Plan:
         plan: dict[Binding, _Action] = {}
         producers: dict[str, list[Follow | EarlierStep]] = {}
@@ -1513,6 +1688,8 @@ class ProvenanceGraph:
         requested: dict[Binding, Recipe | FileLoad] = (
             {root: recipe} if recipe is not None else {}
         )
+        if edits:
+            requested.update((key, edit.recorded) for key, edit in edits.items())
         pending = [root]
         while pending:
             binding = pending.pop()
@@ -1532,7 +1709,7 @@ class ProvenanceGraph:
             )
             if (
                 isinstance(binding, Follow)
-                and (mode != "displayed" or (keep_display and binding == root))
+                and (mode != "displayed" or (edits and binding == root))
                 and isinstance(step, Recipe | FileLoad)
                 and (entry := self._entries.get(binding.entry_id)) is not None
                 and (views := self._display_steps(entry))

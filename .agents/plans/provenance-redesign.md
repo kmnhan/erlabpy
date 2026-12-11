@@ -1,18 +1,22 @@
 # ImageTool provenance redesign
 
-## Current goal for Manager operations
+## Manager operation contract
 
-Before porting another action, verify the following behaviors through the Manager.
+These cases now run through the Manager before further operation ports.
 
 - Each named input selects a window and its source or displayed data. Placement
   selects the parent or replacement window independently of operand order. Compare
   a submitted Shift with the existing dialog while a display filter is active.
+  A hidden input must preserve both roles without opening its window. Replacing
+  a current result must preserve its current status.
 - A history row identifies the recorded calculation to edit. Edit interpolation
   after Transpose, then change an upstream input. The new method, Transpose, live
   inputs and Auto setting must all survive.
 - A workspace preserves the recorded inputs, file versions and execution settings.
   Reopen a result, run Copy Full Code with different settings, and check it against
   the saved data. Replacing the source file must invalidate that copied code.
+  Import the workflow twice with a pending method change. Each copy must display
+  the old calculation and use its own inputs and new method on Refresh.
 
 ## Framework fixes before further operation ports
 
@@ -798,7 +802,7 @@ same assertions to the other producer paths. [Foundation acceptance tests](../..
 | --- | --- |
 | Port the existing writers and readers | Convert operations by common call form and route producers through the shared submission path. Retire their independent source selection, precomputation, and emitters. Preserve file and watched ingress, display filters and transpose, rejected updates, batch rollback, metadata edits, and clipboard behavior. Grouped historical edits restore the complete group from any member and affect only the selected branch. |
 | Console and ToolWindows | A console window handle is live, a calculated result retains its inputs, and `.data` is an independent editable snapshot. Item assignment records an edit. Assigning a plain array starts a checkpoint. Assigning a recorded result retains provenance. Preserve direct `xr` and `era` calls, repeated operands, and `tools.apply`. Use the console matrix in the prototype plan, lines 233–289. A ToolWindow edits durable output recipes. In ktool, a changed conversion offset can make an output stale and restoring it can clear the cause. Display overlays leave it current. Exercise editor close and out-of-order fit completion. Figure Composer can reference ftool directly without adding a data edge. |
-| Native workspace | Save shared graph records once and restore the graph before the windows. Reopen a workspace while C is stale and verify both bindings, Auto, copied Python, and Refresh. Repeat a grouped edit and run the persistence and lifetime comparisons above. |
+| Workspace coverage for future ports | Native Manager operations now save and restore recorded applications and future input bindings. Extend the workspace round trip to grouped edits as those actions move to the graph, and repeat the persistence and lifetime comparisons above. |
 | Legacy migration | After the native format round-trips, import representative old workspaces. Recover evidenced file origins, operations, bindings, placement, and checkpoints. Preserve available descriptions where only a value survives. Verify trust and legacy fixtures before switching the default reader and writer. |
 
 Use one Qt binding locally and exercise binding-sensitive paths on both bindings

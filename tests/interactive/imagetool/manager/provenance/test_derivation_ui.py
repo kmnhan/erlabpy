@@ -4083,6 +4083,39 @@ def test_failed_refresh_preserves_the_display_until_target_is_usable(
     )
 
 
+def test_failed_history_edit_restores_the_display_and_releases_new_steps(
+    qtbot, interpolation_tools, monkeypatch
+):
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    manager, source, target = interpolation_tools
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (uid,) = source._childtool_indices
+    result = manager._child_node(uid)
+    graph = manager._operations.graph
+    selected = graph.source_revision(uid)
+    result.slicer_area.transpose_act.trigger()
+    shown = graph.current_revision(uid)
+    expected = result.slicer_area.displayed_data.copy(deep=True)
+    store = manager._provenance_revisions
+    previous = store.revision_ids
+
+    def reject_result(*args):
+        # The edited interpolation precedes the visible transposed result.
+        assert store.revision_ids - previous
+        raise OSError("Cannot store the result")
+
+    monkeypatch.setattr(store, "adopt_result", reject_result)
+    with pytest.raises(OSError, match="Cannot store the result"):
+        graph.edit_application(
+            uid, selected, InterpolationFromInputOperation(method="nearest")
+        )
+    assert store.revision_ids == previous
+    assert graph.current_revision(uid) == shown
+    assert graph.followed_entries(uid) == {source.uid, target.uid}
+    xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+
+
 def test_filtered_interpolation_refresh_clear_and_copy(
     qtbot, interpolation_tools, monkeypatch
 ):
@@ -4348,3 +4381,111 @@ def test_authored_edit_of_filtered_stale_interpolation(
         xr.testing.assert_identical(
             graph.data(previous_display), historical - historical.min("x")
         )
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
+def test_edit_recorded_interpolation_after_transpose(
+    qtbot, interpolation_tools, monkeypatch, tmp_path, reopen
+):
+    from erlab.interactive.imagetool.dialogs import InterpolationDialog
+
+    manager, source, target = interpolation_tools
+    raw = source.slicer_area.displayed_data.copy(deep=True)
+    grid = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (uid,) = source._childtool_indices
+    child = manager._child_node(uid)
+    graph = manager._operations.graph
+    graph.set_auto(uid, enabled=True)
+    child.slicer_area.transpose_act.trigger()
+    if reopen:
+        workspace = tmp_path / "edited.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source, target = (manager._node_for_target(index) for index in (0, 1))
+        child = manager._child_node(uid)
+        manager.get_imagetool(uid)
+        graph = manager._operations.graph
+    manager._set_metadata_node(child)
+    editor = manager._provenance_edit_controller
+    for method in ("nearest", "linear"):
+        previous = graph.source_revision(uid)
+        interpolation = graph.revision(previous).producer.inputs[0][1]
+        row = next(
+            row
+            for row in child.derivation_display_rows
+            if row.application_id == interpolation
+        )
+        assert editor.can_edit_row(row) == (True, "")
+
+        def accept_edit(dialog, method=method):
+            dialog.method_combo.setCurrentText(method)
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(InterpolationDialog, "exec", accept_edit)
+        editor.edit_row(row)
+        assert graph.source_revision(uid) != previous
+        assert graph.entry(uid).auto
+        assert graph.followed_entries(uid) == {source.uid, target.uid}
+        xr.testing.assert_identical(
+            child.slicer_area.displayed_data,
+            raw.interp_like(grid, method=method).transpose(),
+        )
+        raw = (3 * raw).rename(raw.name)
+        manager.get_imagetool(source.uid).slicer_area.replace_source_data(raw)
+        qtbot.wait_until(lambda: not graph.is_stale(uid))
+        xr.testing.assert_identical(
+            child.slicer_area.displayed_data,
+            raw.interp_like(grid, method=method).transpose(),
+        )
+
+
+def test_edit_submitted_operation_with_its_regular_dialog(
+    qtbot, accept_dialog, interpolation_tools
+):
+    from erlab._provenance import Follow
+
+    manager, source, _ = interpolation_tools
+    raw = source.slicer_area.displayed_data
+    uid = manager._operations.submit(
+        QSelAggregationOperation(dims=("x",), func="mean"),
+        {"data": Follow(source.uid, role="displayed")},
+        placement="detach",
+        make_window=lambda data: itool(data, manager=False, execute=False),
+        output_name="averaged",
+    )
+    result = manager._node_for_target(uid)
+    manager._set_metadata_node(result)
+    graph = manager._operations.graph
+    revision = graph.source_revision(uid)
+    row = next(
+        row for row in result.derivation_display_rows if row.application_id == revision
+    )
+    editor = manager._provenance_edit_controller
+    assert editor.can_edit_row(row) == (True, "")
+    consumer_uid = manager._operations.submit(
+        RenameOperation(name="copy"),
+        {"data": Follow(result.uid, role="displayed")},
+        placement="detach",
+        make_window=lambda data: itool(data, manager=False, execute=False),
+        output_name="minimum",
+    )
+    consumer = manager._node_for_target(consumer_uid)
+    inherited = next(
+        row
+        for row in consumer.derivation_display_rows
+        if row.edit_owner_uid == result.uid
+    )
+    assert not editor._can_edit_row(consumer, inherited)[0]
+    manager._set_metadata_node(result)
+    accept_dialog(
+        lambda: editor.edit_row(row),
+        pre_call=lambda dialog: _set_aggregate(dialog, dims=("y",), func="sum"),
+    )
+    assert graph.source_revision(uid) != revision
+    assert graph.followed_entries(uid) == {source.uid}
+    xr.testing.assert_identical(result.slicer_area.displayed_data, raw.qsel.sum("y"))

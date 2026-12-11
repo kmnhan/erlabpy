@@ -1165,6 +1165,15 @@ class _ProvenanceEditController:
         if self._source_child_parent_row(node, row):
             return False, "Edit the parent ImageTool row directly."
 
+        if row.edit_owner_uid is not None:
+            owner = self._manager._tool_graph.nodes.get(row.edit_owner_uid)
+            if owner is None:
+                return False, "The input ImageTool that owns this operation is closed."
+            return (
+                False,
+                f"Edit this operation in its input ImageTool, {owner.display_text}.",
+            )
+
         spec = self._display_spec_for_row(node, row, passive=passive)
         if spec is None:
             return False, "This row does not have replayable provenance."
@@ -1243,8 +1252,10 @@ class _ProvenanceEditController:
                     )
                 return True, ""
         active_filter_ref = self._active_filter_ref(node, spec)
-        if spec.kind == "script" and (
-            row.script_input_path or active_filter_ref != row.edit_ref
+        if (
+            row.application_id is None
+            and spec.kind == "script"
+            and (row.script_input_path or active_filter_ref != row.edit_ref)
         ):
             input_spec = spec._prefix_before_ref(row.edit_ref)
             if self._script_replay_unavailable_reason(node, input_spec) is not None:
@@ -2744,7 +2755,14 @@ class _ProvenanceEditController:
         spec = self._display_spec_for_row(node, row)
         if spec is None:
             raise RuntimeError("No provenance spec is available")
-        operation = spec._operation_for_ref(ref)
+        if row.application_id is not None:
+            graph = self._manager._operations.graph
+            application = typing.cast(
+                "Application", graph.revision(row.application_id).producer
+            )
+            operation = application.operation
+        else:
+            operation = spec._operation_for_ref(ref)
         if operation is None:
             raise RuntimeError("Selected operation is not available")
         if isinstance(
@@ -2798,6 +2816,15 @@ class _ProvenanceEditController:
             dialog_match,
         )
         if replacements is None:
+            return
+        if (
+            row.application_id is not None
+            and dialog_match.stop - dialog_match.start == 1
+            and len(replacements) == 1
+        ):
+            self._manager._operations.graph.edit_application(
+                node.uid, row.application_id, replacements[0]
+            )
             return
         candidate = spec._replace_operation_range_ref(
             ref,
@@ -2857,13 +2884,12 @@ class _ProvenanceEditController:
         ):
             raise RuntimeError("The interpolation step has no target input")
         graph = self._manager._operations.graph
-        revision = None
-        applied = None
-        if not row.script_input_path and graph.has_recipe(node.uid):
-            revision = graph.source_revision(node.uid)
-            producer = graph.revision(revision).producer
-            if isinstance(producer, Application) and producer.operation == operation:
-                applied = producer
+        revision = row.application_id
+        applied = (
+            typing.cast("Application", graph.revision(revision).producer)
+            if revision is not None
+            else None
+        )
         prefix_data = (
             graph.data(dict(applied.inputs)["data"])
             if applied is not None
@@ -3317,13 +3343,17 @@ class _ProvenanceEditController:
             "operation",
             operation_index=dialog_match.start,
         )
-        prefix_data = self._native_edit_seed_data_without_replay(
-            node,
-            spec,
-            ref,
-            dialog_match,
-            operations,
-        )
+        if row.application_id is not None and len(operations) == 1:
+            graph = self._manager._operations.graph
+            application = typing.cast(
+                "Application", graph.revision(row.application_id).producer
+            )
+            operations = (application.operation,)
+            prefix_data = graph.data(dict(application.inputs)["data"])
+        else:
+            prefix_data = self._native_edit_seed_data_without_replay(
+                node, spec, ref, dialog_match, operations
+            )
         if prefix_data is None:
             try:
                 prefix_data = self._replay_candidate_result(

@@ -111,6 +111,7 @@ from erlab.extensions._models import _script_name_key, _validate_source_hash
 if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from erlab._provenance._records import HistoryStep
     from erlab.interactive.imagetool._provenance._graph import ReplayGraph
 
 _SourceKind: typing.TypeAlias = typing.Literal["full_data", "public_data", "selection"]
@@ -166,6 +167,8 @@ class _ProvenanceDisplayRow:
     script_input_path: tuple[int, ...] = ()
     on_primary_chain: bool = True
     revision_id: str | None = None
+    application_id: str | None = None
+    edit_owner_uid: str | None = None
     _children_factory: Callable[[], tuple[_ProvenanceDisplayRow, ...]] | None = field(
         default=None, compare=False, repr=False
     )
@@ -4118,6 +4121,9 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         _script_input_path: tuple[int, ...] = (),
         _on_primary_chain: bool = True,
         _code_analyzer: _CodeAnalyzer | None = None,
+        _result_revision: str | None = None,
+        _edit_owner_uid: str | None = None,
+        _editable_history: dict[str, HistoryStep] | None = None,
     ) -> list[_ProvenanceDisplayRow]:
         """Return streamlined derivation rows for UI, editing, and copy-code output.
 
@@ -4134,7 +4140,24 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 _script_input_path=_script_input_path,
                 _on_primary_chain=_on_primary_chain,
                 _code_analyzer=_code_analyzer,
+                _result_revision=_result_revision,
+                _edit_owner_uid=_edit_owner_uid,
+                _editable_history=_editable_history,
             )
+        # Bind rows to their exact revisions before hiding display-only steps.
+        # A spec can include older operations recorded before the native graph.
+        operations = self.operations
+        applications = {}
+        current = _result_revision
+        if _editable_history and _edit_owner_uid is None:
+            for index in reversed(range(len(operations))):
+                if current is None or (step := _editable_history.get(current)) is None:
+                    break
+                if type(operations[index]) is not step.operation_type:
+                    break
+                if step.editable:
+                    applications[index] = current
+                current = step.primary_input
         code_analyzer = _code_analyzer or _CodeAnalyzer()
         start_ref = _ProvenanceStepRef(
             "file_load"
@@ -4179,6 +4202,15 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                         _script_input_path=child_path,
                         _on_primary_chain=on_primary_chain,
                         _code_analyzer=code_analyzer,
+                        _result_revision=revision_id,
+                        _edit_owner_uid=(
+                            script_input.node_uid
+                            if _editable_history
+                            and script_input.follow_source
+                            and script_input.node_uid is not None
+                            else _edit_owner_uid
+                        ),
+                        _editable_history=_editable_history,
                     )
                     if nested_rows and revision_id is not None:
                         final_index = next(
@@ -4222,7 +4254,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                     _children_factory=children_factory,
                 )
 
-            displayed_operations = self._streamlined_operation_refs(self.operations)
+            displayed_operations = self._streamlined_operation_refs(operations)
             if self.primary_input is not None:
                 primary_index = next(
                     index
@@ -4268,6 +4300,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 rows.append(
                     _ProvenanceDisplayRow(
                         operation.derivation_entry(),
+                        application_id=applications.get(operation_index),
+                        edit_owner_uid=_edit_owner_uid,
                         edit_ref=(
                             None
                             if (
@@ -4298,6 +4332,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         rows.extend(
             _ProvenanceDisplayRow(
                 operation.derivation_entry(),
+                application_id=applications.get(operation_index),
+                edit_owner_uid=_edit_owner_uid,
                 edit_ref=_ProvenanceStepRef(
                     "operation", operation_index=operation_index
                 ),
@@ -4309,7 +4345,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 on_primary_chain=_on_primary_chain,
             )
             for operation_index, operation in self._streamlined_operation_refs(
-                self.operations,
+                operations,
                 parent_data=parent_data,
             )
         )
