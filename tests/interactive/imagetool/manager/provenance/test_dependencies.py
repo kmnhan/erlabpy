@@ -3224,7 +3224,7 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
         source_node = manager._node_for_target(0)
         shift_node = manager._node_for_target(1)
         derived_node = manager._node_for_target(derived_index)
-        replacement_spec = manager._multi_input_script_provenance(
+        replacement_spec = manager._lineage_controller._multi_input_script_provenance(
             (derived_index, 1),
             operation_label="Add inputs",
             operation_code="result = data + shift",
@@ -3364,7 +3364,7 @@ def test_detached_replacement_rejects_indirect_input_cycle(
         assert manager._dependency_tracker.transitively_depends_on(
             dependent_node.uid, node.uid
         )
-        replacement_spec = manager._multi_input_script_provenance(
+        replacement_spec = manager._lineage_controller._multi_input_script_provenance(
             (0, dependent_index),
             operation_label="Add inputs",
             operation_code="result = data + other",

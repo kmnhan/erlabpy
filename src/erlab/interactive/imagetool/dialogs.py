@@ -5557,26 +5557,16 @@ class ShiftDialog(DataTransformDialog):
                     "top-level result.",
                 )
                 return
-            operation = self.source_transform_operation()
-            effective_shift = -shift_data if operation.negate else shift_data
-            processed = erlab.analysis.transform.shift(
-                data,
-                effective_shift,
-                **operation.kwargs,
-            ).rename(data.name)
+            settings = self.source_transform_operation()
+            operation = ShiftFromInputOperation(
+                negate=settings.negate, **settings.kwargs
+            )
+            processed = operation.apply_with_inputs(data, {"shift": shift_data}).rename(
+                data.name
+            )
             provenance_spec = manager._multi_input_operation_provenance(
                 (target, selected_uid),
-                operation=ShiftFromInputOperation(
-                    negate=operation.negate,
-                    along=operation.along,
-                    shift_coords=operation.shift_coords,
-                    keep_dim_order=operation.keep_dim_order,
-                    assume_sorted=operation.assume_sorted,
-                    order=operation.order,
-                    mode=operation.mode,
-                    cval=operation.cval,
-                    prefilter=operation.prefilter,
-                ),
+                operation=operation,
                 active_name="shifted",
                 start_label="Shift ImageTool data",
                 detached_input_uid=(

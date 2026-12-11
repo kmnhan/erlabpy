@@ -2727,31 +2727,6 @@ class ImageToolManager(_ImageToolManagerBase):
             data_role=data_role,
         )
 
-    def _multi_input_script_provenance(
-        self,
-        input_targets: Iterable[int | str],
-        *,
-        operation_label: str,
-        operation_code: str,
-        active_name: str = "derived",
-        start_label: str = "Run ImageTool manager action",
-        detached_input_uid: str | None = None,
-        data_role: ScriptInputDataRole = "displayed",
-        input_names: Sequence[str] | None = None,
-        uses_implicit_framework_imports: bool = False,
-    ) -> ToolProvenanceSpec:
-        return self._lineage_controller._multi_input_script_provenance(
-            input_targets,
-            operation_label=operation_label,
-            operation_code=operation_code,
-            active_name=active_name,
-            start_label=start_label,
-            detached_input_uid=detached_input_uid,
-            data_role=data_role,
-            input_names=input_names,
-            uses_implicit_framework_imports=uses_implicit_framework_imports,
-        )
-
     def _multi_input_operation_provenance(
         self,
         input_targets: Iterable[int | str],
@@ -2775,23 +2750,6 @@ class ImageToolManager(_ImageToolManagerBase):
             input_names=input_names,
             primary_input=primary_input,
             input_bindings=input_bindings,
-        )
-
-    def _show_multi_input_script_result(
-        self,
-        data: xr.DataArray,
-        input_targets: Iterable[int | str],
-        *,
-        operation_label: str,
-        operation_code: str,
-        data_role: ScriptInputDataRole = "displayed",
-    ) -> int | None:
-        return self._lineage_controller._show_multi_input_script_result(
-            data,
-            input_targets,
-            operation_label=operation_label,
-            operation_code=operation_code,
-            data_role=data_role,
         )
 
     def _resolve_live_script_input_for_reload(
