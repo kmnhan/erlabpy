@@ -510,8 +510,19 @@ def checkpoint_data(
         not coord.variable._in_memory for coord in data.coords.values()
     ):
         # A delayed task can close over a mutable buffer. Evaluate all variables
-        # together so data and coordinates that share a task only read it once.
-        data = data.compute()
+        # together, then keep their calculation layout using only owned values.
+        captured = protected_data(data.compute())
+
+        def with_chunks(source: xr.Variable, owned: xr.Variable) -> xr.Variable:
+            if source.chunks is None:
+                return owned
+            return owned.chunk(dict(zip(source.dims, source.chunks, strict=True)))
+
+        coords = {
+            key: with_chunks(coord, captured.coords.variables[key])
+            for key, coord in data.coords.variables.items()
+        }
+        return captured._replace(with_chunks(data.variable, captured.variable), coords)
     captured = protected_data(data)
     if backing is not None:
         backing.verify()

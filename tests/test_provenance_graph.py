@@ -1804,11 +1804,42 @@ def test_unversioned_source_and_public_reads_isolate_mutable_buffers(graph, tmp_
     editable.x.encoding["metadata"]["codes"].append(4)
 
     original = graph.data(revision)
+    assert original.chunks == incoming.chunks
     assert original.values[0] == {"items": [1]}
     assert original.x.attrs["calibration"]["labels"] == ["position"]
     assert original.x.encoding["metadata"]["codes"] == [3]
     assert original.attrs == {"labels": ["sample"]}
     np.testing.assert_array_equal(original.label.values, [12])
+
+
+def test_unversioned_checkpoint_preserves_independently_chunked_variables(graph):
+    import dask.array as da
+    from dask import delayed
+
+    values = np.arange(6)
+    reads = []
+
+    @delayed
+    def read():
+        reads.append(None)
+        return values
+
+    lazy = da.from_delayed(read(), shape=(6,), dtype=values.dtype)
+    source = xr.DataArray(
+        lazy.rechunk(((2, 3, 1),)),
+        dims="x",
+        coords={"x": np.arange(6), "label": ("x", lazy.rechunk(((1, 3, 2),)))},
+    )
+    revision = graph.add_source("scan", source)
+    values[:] = -1
+
+    saved = graph.data(revision)
+    assert saved.chunks == ((2, 3, 1),)
+    assert saved.label.chunks == ((1, 3, 2),)
+    assert saved.x.chunks is None
+    np.testing.assert_array_equal(saved.values, np.arange(6))
+    np.testing.assert_array_equal(saved.label.values, np.arange(6))
+    assert len(reads) == 1
 
 
 @pytest.mark.parametrize("chunked", [False, True])

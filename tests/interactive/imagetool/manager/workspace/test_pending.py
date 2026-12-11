@@ -3490,3 +3490,66 @@ def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hi
             xr.testing.assert_identical(graph.data(shown), expected)
             area = manager.get_imagetool(0).slicer_area
             xr.testing.assert_identical(area.displayed_data, expected)
+
+
+def test_dask_filter_replays_after_workspace_reopen(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    from erlab._provenance._operations import NormalizeOperation
+
+    line = np.ones(17, dtype=np.float32)
+    line[:2] = [1e8, -1e8]
+    scan = xr.DataArray(
+        np.tile(line, (3, 1)),
+        dims=("x", "y"),
+        coords={"x": np.arange(3.0), "y": np.arange(17.0)},
+        name="scan",
+    )
+    grid = xr.zeros_like(scan).rename("grid")
+    scan = scan.chunk({"x": 3, "y": 17})
+    with manager_context() as manager, xr.set_options(use_numbagg=True):
+        for array in (scan, grid):
+            manager.add_imagetool(
+                itool(array, manager=False, execute=False, auto_compute=False),
+                show=False,
+            )
+        source, target = (manager._node_for_target(i) for i in (0, 1))
+        source.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("y",), mode="area")
+        )
+        with contextlib.closing(
+            imagetool_dialogs.InterpolationDialog(source.slicer_area)
+        ) as dialog:
+            dialog.target_tabs.setCurrentIndex(1)
+            dialog.target_tool_selector.set_current_uid(target.uid)
+            dialog.launch_mode_combo.setCurrentIndex(
+                dialog.launch_mode_combo.findData("nest")
+            )
+            dialog.accept()
+            assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        (uid,) = source._childtool_indices
+        expected = manager._child_node(uid).data_for_role("source").compute()
+        path = tmp_path / "normalize.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+
+        manager._set_metadata_node(manager._child_node(uid))
+        tools = manager_console.ToolsNamespace(manager)
+        namespace = {}
+        copied = []
+
+        def name_checkpoint(key, _reserved):
+            data = tools.checkpoint(key)
+            namespace[data.name] = data
+            return data.name
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._metadata_copy_full_action.trigger()
+        assert namespace["scan"].chunks == scan.chunks
+        assert namespace["grid"].chunks is None
+        replayed = _exec_generated_code(copied.pop(), namespace)["interpolated"]
+        xr.testing.assert_identical(replayed.compute(), expected)
