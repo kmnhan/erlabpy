@@ -12,7 +12,7 @@ from collections.abc import Callable
 from concurrent.futures import CancelledError
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 
 import pydantic
 import xarray as xr
@@ -277,6 +277,7 @@ class _Evaluation:
     sources: dict[str, _StoredRevision] = field(default_factory=dict)
     revisions: dict[str, _StoredRevision] = field(default_factory=dict)
     entries: dict[str, _EntryResult] = field(default_factory=dict)
+    retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -293,7 +294,25 @@ class _EditedApplication:
 
     recorded: Recipe
     next: Recipe
-    operation_changed: bool = False
+
+
+@dataclass(frozen=True)
+class _RetainedCalculation:
+    """Restoring history can reveal an existing input without recalculating it."""
+
+    revision_id: str
+    recipe: Recipe | FileLoad | None
+
+
+@dataclass(frozen=True)
+class HistoryChange:
+    """A change to one recorded operation in a Manager entry."""
+
+    entry_id: str
+    revision_id: str
+    action: typing.Literal["edit", "delete", "revert"]
+    operation: ToolProvenanceOperation | None = None
+    changed_inputs: dict[str, Follow] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -311,7 +330,7 @@ class EvaluatedEntry:
 
     entry_id: str
     revision: DataRevision
-    recipe: Recipe | FileLoad
+    recipe: Recipe | FileLoad | None
     data: xr.DataArray
     display: EvaluatedDisplay | None = None
     earlier: tuple[tuple[DataRevision, Recipe], ...] = ()
@@ -360,7 +379,7 @@ class _EntryResult:
         return EvaluatedEntry(
             entry_id,
             copy.deepcopy(source.record),
-            copy.deepcopy(typing.cast("Recipe | FileLoad", source.recipe)),
+            copy.deepcopy(source.recipe),
             source_data,
             None
             if shown_id == source_id
@@ -918,6 +937,15 @@ class ProvenanceGraph:
         staged[-1].display_filter = copy.deepcopy(view)
         return staged
 
+    @staticmethod
+    def _apply_display_steps(
+        steps: Sequence[_StoredRevision], data: xr.DataArray
+    ) -> xr.DataArray:
+        for step in steps:
+            application = typing.cast("Application", step.record.producer)
+            data = application.apply({application.inputs[0][1]: data})
+        return protected_data(data)
+
     def set_display_operation(
         self,
         entry_id: str,
@@ -951,12 +979,11 @@ class ProvenanceGraph:
                 raw.dims,
             )
             shown = staged[-1]
-            if data is None:
-                data = raw
-                for step in staged:
-                    application = typing.cast("Application", step.record.producer)
-                    data = application.apply({application.inputs[0][1]: data})
-            values = protected_data(data)
+            values = (
+                self._apply_display_steps(staged, raw)
+                if data is None
+                else protected_data(data)
+            )
         if self._generation != generation and self._entries.get(entry_id) is not entry:
             raise _SupersededEvaluation("The filter source changed during evaluation")
         key = shown.record.revision_id
@@ -1103,13 +1130,37 @@ class ProvenanceGraph:
         changed_inputs: dict[str, Follow] | None = None,
     ) -> str:
         """Edit a recorded application in this entry and replay its later steps."""
+        self.change_history(
+            (
+                HistoryChange(
+                    entry_id, revision_id, "edit", operation, changed_inputs or {}
+                ),
+            )
+        )
+        return self.current_revision(entry_id)
+
+    def _history_edits(
+        self, change: HistoryChange
+    ) -> dict[EarlierStep, _EditedApplication] | _RetainedCalculation:
+        """Map each affected application to its recorded and future inputs."""
         edits: dict[EarlierStep, _EditedApplication] = {}
-        for step in self._editable_steps(entry_id):
+        removed: dict[EarlierStep, tuple[Pin, Binding]] = {}
+        source = EarlierStep(self.source_revision(change.entry_id))
+        for step in self._editable_steps(change.entry_id):
             future, applied = step.future, step.applied
             used = dict(applied.inputs)
             previous = dict(future._captured.inputs)
-            if step.key.revision_id == revision_id:
-                changed = changed_inputs or {}
+            if step.key.revision_id == change.revision_id:
+                if change.action == "delete":
+                    removed[step.key] = Pin(used["data"]), previous["data"]
+                    continue
+                if change.action == "revert":
+                    # Keep the selected operation and discard its successors.
+                    return _RetainedCalculation(step.key.revision_id, future)
+                operation = change.operation
+                if operation is None:
+                    raise ValueError("Editing a history step requires an operation")
+                changed = change.changed_inputs
                 slots = ("data", *operation.input_slots())
                 recorded = Recipe(
                     operation,
@@ -1132,45 +1183,178 @@ class ProvenanceGraph:
 
             # Recalculate every slot that consumed the selected earlier step.
             # Other slots retain the exact operands used by this application.
-            earlier = {slot: key for slot, key in step.earlier.items() if key in edits}
-            if earlier:
-                captured = Recipe(
+            affected = {
+                slot: key
+                for slot, key in step.earlier.items()
+                if key in edits or key in removed
+            }
+            if affected:
+                recorded_inputs: dict[str, Binding] = {
+                    slot: Pin(key) for slot, key in applied.inputs
+                }
+                next_inputs = dict(future._captured.inputs)
+                for slot, key in affected.items():
+                    if key in removed:
+                        recorded_inputs[slot], next_inputs[slot] = removed[key]
+                    else:
+                        recorded_inputs[slot] = key
+                        next_inputs[slot] = EarlierStep(
+                            key.revision_id, PendingRecipe(edits[key].next)
+                        )
+                # Preserve the identity of each captured pending recipe.
+                recorded = Recipe(
                     applied.operation,
                     tuple((slot, Pin(key)) for slot, key in applied.inputs),
                     execution=applied.execution,
-                )
-                recorded = captured._with_inputs(
-                    tuple(
-                        (slot, earlier.get(slot, binding))
-                        for slot, binding in captured._captured.inputs
-                    )
-                )
-                pending = future._with_inputs(
-                    tuple(
-                        (
-                            slot,
-                            EarlierStep(
-                                earlier[slot].revision_id,
-                                PendingRecipe(edits[earlier[slot]].next),
-                            )
-                            if slot in earlier
-                            else binding,
-                        )
-                        for slot, binding in future._captured.inputs
-                    )
-                )
-                edits[step.key] = _EditedApplication(
-                    recorded,
-                    pending,
-                    _setting_key(future._captured.operation)
-                    != _setting_key(applied.operation),
-                )
-        source = EarlierStep(self.source_revision(entry_id))
+                )._with_inputs(tuple(recorded_inputs.items()))
+                pending = future._with_inputs(tuple(next_inputs.items()))
+                edits[step.key] = _EditedApplication(recorded, pending)
+        if source in removed:
+            # Deleting the last step restores the preceding calculation.
+            pin, binding = removed[source]
+            return _RetainedCalculation(
+                pin.revision_id,
+                self._earlier_recipe(binding)
+                if isinstance(binding, EarlierStep)
+                else None,
+            )
         if source not in edits:
-            if source.revision_id == revision_id:
+            if source.revision_id == change.revision_id:
                 raise TypeError("The entry has no editable operation.")
             raise ValueError("The displayed revision changed. Reopen the editor.")
-        return self._run(entry_id, edits[source].next, edits=edits)
+        return edits
+
+    def _pending_application_changed(
+        self, recipe: Recipe, applied: Application
+    ) -> bool:
+        used = dict(applied.inputs)
+        future = recipe._captured
+        return (
+            future.execution != applied.execution
+            or _setting_key(future.operation) != _setting_key(applied.operation)
+            or any(
+                not isinstance(binding, EarlierStep)
+                and self._bound_revision(binding) != used.get(slot)
+                for slot, binding in future.inputs
+            )
+        )
+
+    def _retain_history(
+        self, uid: str, target: _RetainedCalculation
+    ) -> tuple[_Plan, _Evaluation, bool]:
+        """Restore the exact selected revision and its pending input bindings."""
+        stored = self._revisions[target.revision_id]
+        plan = self._plan(Pin(target.revision_id))
+        plan.observed[uid] = self._entries[uid], self.is_stale(uid)
+        result = self._evaluate(plan)
+        raw = result.values[plan.root]
+        result.revisions[raw[0]] = stored
+        result.entries[uid] = _EntryResult(raw, raw)
+        result.retained_recipes[uid] = target.recipe
+        producer = stored.record.producer
+        stale = (
+            isinstance(target.recipe, Recipe)
+            and isinstance(producer, Application)
+            and self._pending_application_changed(target.recipe, producer)
+        )
+        return plan, result, stale
+
+    def _restore_history_display(self, uid: str, result: _Evaluation) -> None:
+        """Apply the accepted filter in the dimension order it originally used."""
+        view = self._revisions[self.current_revision(uid)].display_filter
+        if view is None:
+            return
+        raw = result.entries[uid].source
+        stored = result.revisions[raw[0]]
+        binding = (
+            self._previous_step(raw[0], result.retained_recipes[uid])
+            if uid in result.retained_recipes
+            else EarlierStep(raw[0])
+        )
+        stages = self._record_display(
+            stored, binding, uuid.uuid4().hex, view, raw[1].dims
+        )
+        shown = stages[-1].record.revision_id, self._apply_display_steps(stages, raw[1])
+        result.revisions.update((stage.record.revision_id, stage) for stage in stages)
+        result.entries[uid] = _EntryResult(raw, shown)
+
+    def _check_history_recipes(
+        self, recipes: dict[str, Recipe | FileLoad | None]
+    ) -> None:
+        """Check the dependencies that will exist after the whole selection changes."""
+        if len(recipes) == 1:
+            uid, recipe = next(iter(recipes.items()))
+            if recipe is not None:
+                self._check_recipe(uid, recipe)
+            return
+        order: TopologicalSorter[str] = TopologicalSorter()
+        pending = list(recipes)
+        visited = set()
+        while pending:
+            uid = pending.pop()
+            if uid in visited or uid not in self._entries:
+                continue
+            visited.add(uid)
+            parents = self._sources(recipes.get(uid, self._entries[uid].recipe))
+            order.add(uid, *parents)
+            pending.extend(parents)
+        try:
+            order.prepare()
+        except CycleError as exc:
+            raise ValueError("Refresh bindings would create a cycle") from exc
+
+    def change_history(
+        self,
+        changes: Sequence[HistoryChange],
+        *,
+        install_peers: AbstractContextManager[None] | None = None,
+    ) -> None:
+        """Evaluate the whole selection, then install all of its results together."""
+        generation = self._write_generation()
+        result = _Evaluation()
+        plans = []
+        recipes: dict[str, Recipe | FileLoad | None] = {}
+        historical = set()
+        for change in changes:
+            uid = change.entry_id
+            if uid in recipes:
+                raise ValueError("Select one history step per ImageTool.")
+            edits = self._history_edits(change)
+            source = EarlierStep(self.source_revision(uid))
+            if isinstance(edits, _RetainedCalculation):
+                plan, evaluated, stale = self._retain_history(uid, edits)
+                recipe = edits.recipe
+            else:
+                recipe = edits[source].next
+                plan = self._plan(
+                    Follow(uid), recipe=edits[source].recorded, edits=edits
+                )
+                evaluated = self._evaluate(plan)
+                stale = self._restore_edit_bindings(uid, evaluated, edits)
+            self._restore_history_display(uid, evaluated)
+            if stale:
+                historical.add(uid)
+            result.revisions.update(evaluated.revisions)
+            result.entries.update(evaluated.entries)
+            result.retained_recipes.update(evaluated.retained_recipes)
+            recipes[uid] = recipe
+            plans.append(plan)
+
+        def check_current() -> None:
+            if self._generation != generation:
+                for plan in plans:
+                    self._check_current(plan)
+                self._check_history_recipes(recipes)
+
+        self._check_history_recipes(recipes)
+        check_current()
+        self._publish(
+            result,
+            recipes=recipes,
+            historical=historical,
+            check_current=check_current,
+            install_peers=install_peers,
+        )
 
     def set_checkpoint_stale(self, entry_id: str, *, stale: bool) -> None:
         """Update followers when a host-managed source needs a refresh."""
@@ -1507,7 +1691,6 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad | None,
         *,
         mode: _Mode = "displayed",
-        edits: dict[EarlierStep, _EditedApplication] | None = None,
         auto: bool = False,
         parent_id: str | None = None,
         is_cancelled: Callable[[], bool] | None = None,
@@ -1517,20 +1700,10 @@ class ProvenanceGraph:
         if recipe is None and mode != "displayed" and entry_id not in self._stale:
             _check_cancelled(is_cancelled)
             return self._entries[entry_id].revision_id
-        sources = (
+        if mode == "displayed":
             self._check_recipe(entry_id, recipe)
-            if mode == "displayed"
-            else self._sources(recipe)
-        )
         root = Follow(entry_id)
-        plan = self._plan(
-            root,
-            recipe=edits[EarlierStep(self.source_revision(entry_id))].recorded
-            if edits
-            else recipe,
-            mode=mode,
-            edits=edits,
-        )
+        plan = self._plan(root, recipe=recipe, mode=mode)
         if mode != "displayed" and (checkpoints := plan.stale_checkpoints()):
             target = self._entries[entry_id]
             for uid in checkpoints:
@@ -1586,9 +1759,37 @@ class ProvenanceGraph:
                 for revision_id in {created.source[0], created.displayed[0]}:
                     result.revisions[revision_id].producer_id = revision_id
 
-        historical = (
-            self._restore_edit_bindings(entry_id, result, edits) if edits else False
+        def check_current() -> None:
+            _check_cancelled(is_cancelled)
+            if self._generation != generation:
+                self._check_current(plan)
+                if mode == "displayed":
+                    self._check_recipe(entry_id, recipe)
+                if forked:
+                    self._check_new_entry(entry_id, None)
+
+        self._publish(
+            result,
+            recipes={entry_id: recipe} if mode == "displayed" or forked else {},
+            historical=set(),
+            check_current=check_current,
+            auto=auto,
+            parent_id=parent_id,
         )
+        return self.current_revision(entry_id)
+
+    def _publish(
+        self,
+        result: _Evaluation,
+        *,
+        recipes: dict[str, Recipe | FileLoad | None],
+        historical: set[str],
+        check_current: Callable[[], None],
+        install_peers: AbstractContextManager[None] | None = None,
+        auto: bool = False,
+        parent_id: str | None = None,
+    ) -> None:
+        sources = {uid: self._sources(recipe) for uid, recipe in recipes.items()}
         if self._install is not None:
             published = {
                 key
@@ -1602,22 +1803,20 @@ class ProvenanceGraph:
             installation = self._install(updates)
         else:
             installation = nullcontext()
-        with installation:
-            _check_cancelled(is_cancelled)
-            if self._generation != generation:
-                self._check_current(plan)
-                if mode == "displayed":
-                    self._check_recipe(entry_id, recipe)
-                if forked:
-                    self._check_new_entry(entry_id, None)
-
+        with (
+            installation,
+            install_peers if install_peers is not None else nullcontext(),
+        ):
+            check_current()
             # Install the values and edges after all operations succeed.
             self._revisions.update(result.revisions)
             for target, value in result.entries.items():
                 revision_id, data = value.displayed
                 source_id, source_data = value.source
                 old = self._entries.get(target)
-                effective = result.revisions[source_id].recipe
+                effective = result.retained_recipes.get(
+                    target, result.revisions[source_id].recipe
+                )
                 if old is None:
                     entry = ImageToolEntry(
                         target,
@@ -1635,30 +1834,25 @@ class ProvenanceGraph:
                         source_revision_id=source_id,
                         recipe=effective,
                     )
-                if target == entry_id and (mode == "displayed" or forked):
-                    self._index_sources(target, old.recipe if old else None, sources)
+                if target in sources:
+                    self._index_sources(
+                        target, old.recipe if old else None, sources[target]
+                    )
                 self._bind_entry(entry, source_data, data)
                 self._auto_errors.pop(target, None)
 
             candidates = self._invalidate(set(result.entries))
             self._stale.difference_update(result.entries)
-            if (
-                mode == "displayed"
-                and recipe is not None
-                and (
-                    historical
-                    or sources.keys() & self._stale
-                    or self._earlier_input_changed(
-                        self._entries[entry_id].recipe or recipe
-                    )
-                )
-            ):
-                # Derive and Replace consume the data on screen, including stale data.
-                self._stale.add(entry_id)
-                candidates.add(entry_id)
+            for uid, recipe in recipes.items():
+                if recipe is not None and (
+                    uid in historical
+                    or sources[uid].keys() & (self._stale | recipes.keys())
+                    or self._earlier_input_changed(self._entries[uid].recipe or recipe)
+                ):
+                    self._stale.add(uid)
+                    candidates.add(uid)
             self._generation += 1
         self._queue_auto(candidates)
-        return self._entries[entry_id].revision_id
 
     def _restore_edit_bindings(
         self,
@@ -1691,15 +1885,7 @@ class ProvenanceGraph:
                 result.revisions.get(parent) or self._revisions[parent]
                 for parent in parents
             )
-            historical |= (
-                edit.next._captured.execution != applied.execution
-                or edit.operation_changed
-                or any(
-                    not isinstance(binding, EarlierStep)
-                    and self._bound_revision(binding) != used.get(slot)
-                    for slot, binding in inputs
-                )
-            )
+            historical |= self._pending_application_changed(stored.recipe, applied)
             rebuilt.add(key)
         return historical
 
@@ -1778,7 +1964,7 @@ class ProvenanceGraph:
             )
             if (
                 isinstance(binding, Follow)
-                and (mode != "displayed" or (edits and binding == root))
+                and mode != "displayed"
                 and isinstance(step, Recipe | FileLoad)
                 and (entry := self._entries.get(binding.entry_id)) is not None
                 and (views := self._display_steps(entry))

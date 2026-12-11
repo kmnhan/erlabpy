@@ -2934,7 +2934,11 @@ class _ManagedWindowNode(QtCore.QObject):
                     accepted_filter_operation,
                 )
         with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
-            self.slicer_area.replace_source_data(data)
+            if restored_revision_id is None:
+                self.slicer_area.replace_source_data(data)
+            else:
+                # The recorded result includes its scientific dimension order.
+                self.slicer_area.replace_source_data(data, _keep_layout=False)
             if view is not None:
                 self.slicer_area._apply_filter_result(
                     typing.cast("xr.DataArray", filtered),

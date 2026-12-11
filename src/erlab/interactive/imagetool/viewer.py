@@ -2670,6 +2670,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         source_replaced: bool = False,
         _file_backing: FileVersion | None = None,
+        _keep_layout: bool = True,
     ) -> None:
         """Set the data to be displayed.
 
@@ -2827,7 +2828,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 if self._array_slicer._obj.ndim == _processed_ndim(self._data):
                     ndim_changed = False
                 cursors_reset = self._array_slicer.set_array(
-                    self._data, reset=True, copy_values=False
+                    self._data, reset=True, copy_values=False, keep_layout=_keep_layout
                 )
 
             else:
@@ -2911,6 +2912,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         emit_edited: bool = False,
         _file_backing: FileVersion | None = None,
+        _keep_layout: bool = True,
     ) -> None:
         """Replace the underlying source data and notify bound child tools.
 
@@ -2927,6 +2929,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             preparation_operations=preparation_operations,
             auto_compute=auto_compute,
             source_replaced=True,
+            _keep_layout=_keep_layout,
         )
         if emit_edited:
             self.sigDataEdited.emit()

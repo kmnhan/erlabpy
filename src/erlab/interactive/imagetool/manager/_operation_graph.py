@@ -439,7 +439,10 @@ class _ManagedOperations:
         return uid
 
     def _legacy_projection(
-        self, revision: DataRevision, bindings: Recipe | FileLoad, output_name: str
+        self,
+        revision: DataRevision,
+        bindings: Recipe | FileLoad | None,
+        output_name: str,
     ) -> ToolProvenanceSpec:
         """Describe the evaluated edges for existing workspace and clipboard readers."""
         producer = revision.producer
@@ -496,7 +499,8 @@ class _ManagedOperations:
             for update in updates:
                 uid = update.entry_id
                 node = self.manager._tool_graph.nodes.get(uid)
-                track_revision(update.revision.revision_id)
+                if update.revision.revision_id not in self.revisions:
+                    track_revision(update.revision.revision_id)
                 if update.display is not None:
                     track_revision(update.display.revision.revision_id)
                 if node is not None:
@@ -597,7 +601,13 @@ class _ManagedOperations:
                     raise RuntimeError("The file window is no longer available.")
                 spec = self._install_file(node, update, update.revision.producer)
             else:
-                spec = self._legacy_projection(update.revision, update.recipe, name)
+                existing = self.revisions.get(update.revision.revision_id)
+                if existing is not None:
+                    spec = existing.provenance_spec
+                elif update.revision.producer is None:
+                    spec = None
+                else:
+                    spec = self._legacy_projection(update.revision, update.recipe, name)
                 data = protected_data(update.data)
                 if node is None:
                     if destination is None:
@@ -629,9 +639,10 @@ class _ManagedOperations:
                         materialize=False,
                     )
                     self.manager.tree_view.refresh(uid)
-            self.revisions.adopt_result(
-                update.revision.revision_id, update.data, spec, uid
-            )
+            if update.revision.revision_id not in self.revisions:
+                self.revisions.adopt_result(
+                    update.revision.revision_id, update.data, spec, uid
+                )
             node.restore_current_revision_id(update.revision.revision_id)
             if update.display is not None:
                 displayed = update.display

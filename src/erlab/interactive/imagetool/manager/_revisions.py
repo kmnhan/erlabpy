@@ -276,7 +276,7 @@ class _ProvenanceRevisionStore:
         self,
         revision_id: str,
         protected: xr.DataArray,
-        spec: ToolProvenanceSpec,
+        spec: ToolProvenanceSpec | None,
         owner: str,
     ) -> None:
         """Share graph-owned data with legacy readers under the same revision ID."""

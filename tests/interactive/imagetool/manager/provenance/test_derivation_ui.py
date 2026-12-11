@@ -4639,3 +4639,156 @@ def test_edit_submitted_operation_with_its_regular_dialog(
     assert graph.source_revision(uid) != revision
     assert graph.followed_entries(uid) == {source.uid}
     xr.testing.assert_identical(result.slicer_area.displayed_data, raw.qsel.sum("y"))
+
+
+@pytest.mark.parametrize("action", ["delete", "revert"])
+def test_remove_transpose_preserves_the_interpolation(
+    qtbot, interpolation_tools, monkeypatch, action
+):
+    manager, source, grid = interpolation_tools
+    _managed_interpolation_dialog(qtbot, source, grid).accept()
+    child = manager._child_node(source._childtool_indices[-1])
+    uid = child.uid
+    graph = manager._operations.graph
+    interpolated = graph.source_revision(uid)
+    graph.set_auto(uid, enabled=True)
+    child.slicer_area.transpose_act.trigger()
+    transposed = graph.source_revision(uid)
+    manager._set_metadata_node(child)
+    selected = transposed if action == "delete" else interpolated
+    row = next(
+        row for row in child.derivation_display_rows if row.application_id == selected
+    )
+    editor = manager._provenance_edit_controller
+    if action == "delete":
+        assert editor.can_delete_row(row)[0]
+        editor.delete_row(row)
+    else:
+        monkeypatch.setattr(editor, "_confirm_revert", lambda: True)
+        assert editor.can_revert_row(row)[0]
+        editor.revert_row(row)
+
+    raw, target = source.slicer_area.displayed_data, grid.slicer_area.displayed_data
+    assert graph.source_revision(uid) == interpolated
+    assert graph.entry(uid).auto
+    assert graph.followed_entries(uid) == {source.uid, grid.uid}
+    xr.testing.assert_identical(
+        child.slicer_area.displayed_data, raw.interp_like(target)
+    )
+    updated = (3 * raw).rename(raw.name)
+    source.slicer_area.replace_source_data(updated)
+    qtbot.wait_until(lambda: not graph.is_stale(uid))
+    xr.testing.assert_identical(
+        child.slicer_area.displayed_data, updated.interp_like(target)
+    )
+
+
+@pytest.mark.parametrize("mode", ["native", "mixed", "rollback"])
+def test_shared_history_edit_keeps_each_live_interpolation(
+    qtbot, interpolation_tools, monkeypatch, mode
+):
+    from erlab.interactive.imagetool.dialogs import InterpolationDialog
+
+    manager, source, grid = interpolation_tools
+    editor = manager._provenance_edit_controller
+    graph = manager._operations.graph
+    coords = {"x": [0.25, 1.5]}
+
+    def choose_grid(dialog):
+        dialog.restore_transform_operation(InterpolationOperation(coords=coords))
+        return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(InterpolationDialog, "exec", choose_grid)
+
+    def current_row(result):
+        return next(
+            row
+            for row in result.derivation_display_rows
+            if row.application_id == graph.source_revision(result.uid)
+        )
+
+    targets = []
+    for index in (2, 3):
+        if index == 3 and mode == "mixed":
+            native = manager._node_for_target(2)
+            manager.add_imagetool(
+                itool(native.slicer_area.displayed_data, manager=False, execute=False),
+                provenance_spec=native.provenance_spec,
+            )
+            legacy = manager._node_for_target(3)
+            row = next(
+                row
+                for row in legacy.derivation_display_rows
+                if row.edit_ref is not None and row.edit_ref.kind == "operation"
+            )
+            assert row.application_id is None
+            targets.append((legacy.uid, row))
+            continue
+        _managed_interpolation_dialog(qtbot, source, grid, placement="detach").accept()
+        result = manager._node_for_target(index)
+        manager._set_metadata_node(result)
+        graph.set_auto(result.uid, enabled=True)
+        editor.edit_row(current_row(result))
+        targets.append((result.uid, current_row(result)))
+
+    select_tools(manager, [2, 3])
+    manager._update_info()
+    assert editor.can_edit_rows(targets)[0]
+
+    def choose_nearest(dialog):
+        dialog.method_combo.setCurrentText("nearest")
+        return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(InterpolationDialog, "exec", choose_nearest)
+    if mode == "rollback":
+        store = manager._provenance_revisions
+        old_graph = graph.revision_ids
+        saved = [
+            (
+                graph.source_revision(uid),
+                manager._node_for_target(uid).slicer_area.displayed_data.copy(),
+            )
+            for uid, _ in targets
+        ]
+        adopt = store.adopt_result
+
+        def fail_second(revision_id, data, spec, owner):
+            if owner == targets[1][0]:
+                raise OSError("Could not install the second result")
+            adopt(revision_id, data, spec, owner)
+
+        errors = []
+        monkeypatch.setattr(store, "adopt_result", fail_second)
+        monkeypatch.setattr(
+            editor, "_show_failed", lambda title, exc: errors.append(exc)
+        )
+        editor.edit_rows(targets)
+        assert len(errors) == 1
+        assert isinstance(errors[0], OSError)
+        assert graph.revision_ids == old_graph
+        for (uid, _), (revision, data) in zip(targets, saved, strict=True):
+            assert graph.source_revision(uid) == revision
+            assert graph.followed_entries(uid) == {source.uid}
+            assert graph.entry(uid).auto
+            xr.testing.assert_identical(
+                manager._node_for_target(uid).slicer_area.displayed_data, data
+            )
+        return
+
+    editor.edit_rows(targets)
+    if mode == "mixed":
+        legacy_uid, _ = targets.pop()
+        xr.testing.assert_identical(
+            manager._node_for_target(legacy_uid).slicer_area.displayed_data,
+            source.slicer_area.displayed_data.interp(coords, method="nearest"),
+        )
+    updated = (3 * source.slicer_area.displayed_data).rename("updated")
+    source.slicer_area.replace_source_data(updated)
+    for uid, _ in targets:
+        assert graph.followed_entries(uid) == {source.uid}
+        assert graph.entry(uid).auto
+        qtbot.wait_until(lambda uid=uid: not graph.is_stale(uid))
+        xr.testing.assert_identical(
+            manager._node_for_target(uid).slicer_area.displayed_data,
+            updated.interp(coords, method="nearest"),
+        )

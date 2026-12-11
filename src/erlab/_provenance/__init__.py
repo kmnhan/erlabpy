@@ -3,6 +3,7 @@
 from erlab._provenance._checkpoint import FileVersion
 from erlab._provenance._graph import (
     EvaluatedEntry,
+    HistoryChange,
     MissingFileSource,
     ProvenanceGraph,
     UpdatePlan,
@@ -28,6 +29,7 @@ __all__ = [
     "FileSource",
     "FileVersion",
     "Follow",
+    "HistoryChange",
     "ImageToolEntry",
     "MissingFileSource",
     "Pin",

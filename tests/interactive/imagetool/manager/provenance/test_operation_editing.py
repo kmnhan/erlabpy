@@ -1945,7 +1945,9 @@ def test_manager_multi_provenance_grouped_edit_revert_and_delete(
         *,
         where: str,
         sessions: typing.Any,
+        native_changes: typing.Any,
     ) -> None:
+        assert not native_changes
         captured.append((where, tuple(candidates)))
 
     replacement_group = kspace_group(4.0)

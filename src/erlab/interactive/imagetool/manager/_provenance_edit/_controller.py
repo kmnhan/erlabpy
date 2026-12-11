@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import pathlib
@@ -15,7 +16,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab._provenance import Application, Follow
+from erlab._provenance import Application, Follow, HistoryChange
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -1617,6 +1618,14 @@ class _ProvenanceEditController:
             self._metadata_node(),
         )
         row = typing.cast("_ProvenanceDisplayRow", row)
+        if row.application_id is not None:
+            try:
+                self._manager._operations.graph.change_history(
+                    (HistoryChange(node.uid, row.application_id, "revert"),)
+                )
+            except Exception as exc:
+                self._show_failed("Could Not Revert Provenance Step", exc)
+            return
         recorded = self._recorded_revision_for_row(node, row)
         if recorded is not None:
             try:
@@ -1686,6 +1695,14 @@ class _ProvenanceEditController:
             "_ProvenanceStepRef",
             row.replay_ref,
         )
+        if row.application_id is not None:
+            try:
+                self._manager._operations.graph.change_history(
+                    (HistoryChange(node.uid, row.application_id, "delete"),)
+                )
+            except Exception as exc:
+                self._show_failed("Could Not Delete Provenance Step", exc)
+            return
         spec = self._display_spec_for_row(node, row)
         if spec is None:
             self._show_failed(
@@ -1985,8 +2002,24 @@ class _ProvenanceEditController:
             if stale_reason:
                 self._show_unavailable(stale_reason)
                 return
+            native_changes = []
+            legacy = []
+            for session in sessions:
+                revision = session.row.application_id
+                if revision is None or (action == "edit" and len(replacements) != 1):
+                    # Older operation groups are replaced as a complete sequence.
+                    legacy.append(session)
+                else:
+                    native_changes.append(
+                        HistoryChange(
+                            session.node.uid,
+                            revision,
+                            action,
+                            replacements[0] if replacements else None,
+                        )
+                    )
             candidates = self._row_candidates(
-                sessions,
+                legacy,
                 action=action,
                 replacements=replacements,
             )
@@ -1998,6 +2031,7 @@ class _ProvenanceEditController:
                     else f"validating the provenance {action} target"
                 ),
                 sessions=sessions,
+                native_changes=native_changes,
             )
         except _TrustedProvenanceReplayCancelled:
             return
@@ -2010,6 +2044,7 @@ class _ProvenanceEditController:
         *,
         where: str,
         sessions: Sequence[_ProvenanceRowSession] = (),
+        native_changes: Sequence[HistoryChange] = (),
     ) -> None:
         with (
             self._manager._extensions.execution.capture_replay_sources()
@@ -2093,11 +2128,29 @@ class _ProvenanceEditController:
                     raise _TrustedProvenanceReplayCancelled
                 publication.require_current_for_publication()
                 with self._manager._workspace_ui_refresh_context():
-                    for edit in edits:
-                        self._apply_validated_edit(edit)
+                    if native_changes:
+                        self._manager._operations.graph.change_history(
+                            native_changes,
+                            install_peers=self._install_history_peers(edits),
+                        )
+                    else:
+                        for edit in edits:
+                            self._apply_validated_edit(edit)
                     publication.publish()
         if sessions:
             self._manager._sigDataReplaced.emit()
+
+    @contextlib.contextmanager
+    def _install_history_peers(
+        self, edits: Sequence[_ValidatedProvenanceEdit]
+    ) -> typing.Iterator[None]:
+        """Roll back older workspace rows if a shared history edit fails."""
+        with contextlib.ExitStack() as rollback:
+            for edit in edits:
+                rollback.callback(edit.node._undo_data_installation())
+                self._apply_validated_edit(edit)
+            yield
+            rollback.pop_all()
 
     def _approved_recorded_revision_entries(
         self, candidates: Sequence[_ProvenanceCandidate]
@@ -3121,11 +3174,19 @@ class _ProvenanceEditController:
         )
         if current_input is None:
             raise RuntimeError("The bound shift input is not available")
-        prefix_data = self._replay_candidate_result(
-            node,
-            row.scope,
-            spec._prefix_before_ref(ref),
-        ).data
+        graph = self._manager._operations.graph
+        revision = row.application_id
+        prefix_data = (
+            graph.data(
+                dict(
+                    typing.cast("Application", graph.revision(revision).producer).inputs
+                )["data"]
+            )
+            if revision is not None
+            else self._replay_candidate_result(
+                node, row.scope, spec._prefix_before_ref(ref)
+            ).data
+        )
         temp_tool = erlab.interactive.imagetool.ImageTool(prefix_data)
         temp_tool.hide()
         dialog: dialogs.ShiftDialog | None = None
@@ -3169,6 +3230,17 @@ class _ProvenanceEditController:
                 dialog.deleteLater()
             temp_tool.close()
             temp_tool.deleteLater()
+        if revision is not None:
+            changed = {}
+            if selected_uid != current_input.node_uid:
+                self._manager._operations.observe(
+                    self._manager._node_for_target(selected_uid)
+                )
+                changed["shift"] = Follow(selected_uid, role=current_input.data_role)
+            graph.edit_application(
+                node.uid, revision, replacement, changed_inputs=changed
+            )
+            return
         inputs = tuple(
             self._manager._lineage_controller._script_input_for_node(
                 self._manager._tool_graph.nodes[selected_uid],

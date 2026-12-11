@@ -2950,3 +2950,74 @@ def test_edit_repeated_recorded_input_preserves_distinct_pending_recipes(graph):
     assert graph.followed_entries("total") == {"a", "b"}
     assert graph.is_stale("total")
     xr.testing.assert_identical(graph.data(graph.refresh("total")), xr.DataArray(40))
+
+
+def test_history_batch_evaluates_all_windows_before_publication(graph):
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._operations import IselOperation
+
+    graph.add_source("signal", xr.DataArray([1.0, 2.0], dims="x"))
+    older = {
+        uid: graph.derive(uid, Recipe.bind(Scale(2), Follow("signal")), auto=True)
+        for uid in ("first", "second")
+    }
+    with pytest.raises((ValueError, IndexError)):
+        graph.change_history(
+            [
+                HistoryChange("first", older["first"], "edit", Scale(3)),
+                HistoryChange(
+                    "second", older["second"], "edit", IselOperation(kwargs={"x": 3})
+                ),
+            ]
+        )
+    with pytest.raises(ValueError, match="cycle"):
+        graph.change_history(
+            [
+                HistoryChange(
+                    "first",
+                    older["first"],
+                    "edit",
+                    Scale(3),
+                    {"data": Follow("second")},
+                ),
+                HistoryChange(
+                    "second",
+                    older["second"],
+                    "edit",
+                    Scale(3),
+                    {"data": Follow("first")},
+                ),
+            ]
+        )
+    assert {uid: graph.current_revision(uid) for uid in older} == older
+    assert all(graph.entry(uid).auto for uid in older)
+
+
+def test_deleting_an_earlier_operation_connects_its_inputs_directly(graph):
+    from erlab._provenance import HistoryChange
+
+    signal = graph.add_source("signal", xr.DataArray(3))
+    graph.add_source("offset", xr.DataArray(4))
+    first = graph.derive("result", Recipe.bind(Scale(2), Follow("signal")))
+    graph.replace(
+        "result", Recipe.bind(Add(), Follow("offset"), other=Follow("result"))
+    )
+    graph.change_history([HistoryChange("result", first, "delete")])
+    current = graph.source_revision("result")
+    assert dict(graph.revision(current).producer.inputs)["other"] == signal
+    assert graph.followed_entries("result") == {"offset", "signal"}
+    xr.testing.assert_identical(graph.data(current), xr.DataArray(7))
+    graph.replace("signal", Recipe.bind(Scale(3), Follow("signal")))
+    xr.testing.assert_identical(graph.data(graph.refresh("result")), xr.DataArray(13))
+
+
+def test_deleting_the_only_operation_restores_its_input_checkpoint(graph):
+    from erlab._provenance import HistoryChange
+
+    original = graph.add_source("signal", xr.DataArray(3))
+    first = graph.derive("result", Recipe.bind(Scale(2), Follow("signal")))
+    graph.change_history([HistoryChange("result", first, "delete")])
+    assert graph.source_revision("result") == original
+    assert graph.entry("result").recipe is None
+    assert graph.source_revision("signal") == original
+    xr.testing.assert_identical(graph.data(original), xr.DataArray(3))

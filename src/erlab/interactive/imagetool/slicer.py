@@ -435,6 +435,7 @@ class ArraySlicer(QtCore.QObject):
         *,
         copy_values: bool = True,
         preserve_dims: Sequence[Hashable] | None = None,
+        keep_layout: bool = True,
     ) -> bool:
         """Set the DataArray object to be sliced.
 
@@ -456,6 +457,8 @@ class ArraySlicer(QtCore.QObject):
             Dimension order to preserve after validation. This is used when rebuilding
             the slicer from the public source array without disturbing the current view
             layout.
+        keep_layout
+            Keep the current dimension order when the coordinates are compatible.
 
         Returns
         -------
@@ -502,7 +505,9 @@ class ArraySlicer(QtCore.QObject):
 
         if (obj_original is not None) and reset:
             # If same coords, keep cursors
-            if check_cursors_compatible(
+            if (
+                keep_layout or self._obj.dims == original_dims
+            ) and check_cursors_compatible(
                 obj_original, self._to_physical_data(self._obj)
             ):
                 if set(self._obj.dims) == set(original_dims):

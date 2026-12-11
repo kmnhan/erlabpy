@@ -7219,3 +7219,61 @@ def test_cancelled_live_replay_keeps_only_reusable_node_checkpoint(
             xr.testing.assert_identical(
                 manager._provenance_revisions.resolve_data(captured), data
             )
+
+
+def test_edit_managed_shift_uses_new_offset_window(qtbot, manager_context, monkeypatch):
+    from erlab._provenance._operations import ShiftFromInputOperation
+    from erlab.analysis.transform import shift
+    from erlab.interactive.imagetool.dialogs import ShiftDialog
+
+    signal = xr.DataArray(
+        np.arange(15.0).reshape(3, 5),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.linspace(-0.2, 0.2, 5)},
+    )
+    offsets = xr.DataArray([0.0, 0.1, -0.1], dims="x", coords={"x": np.arange(3)})
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as manager:
+        source, initial, alternate = [
+            manager._node_for_target(manager.add_imagetool(window(data), show=False))
+            for data in (signal, offsets, -offsets)
+        ]
+        uid = manager._operations.submit(
+            ShiftFromInputOperation(along="eV", negate=False),
+            {
+                "data": Follow(source.uid, "source"),
+                "shift": Follow(initial.uid, "source"),
+            },
+            placement="detach",
+            make_window=window,
+            output_name="shifted",
+        )
+        result = manager._node_for_target(uid)
+        manager._set_metadata_node(result)
+        graph = manager._operations.graph
+        graph.set_auto(uid, enabled=True)
+        row = next(
+            row
+            for row in result.derivation_display_rows
+            if row.application_id == graph.source_revision(uid)
+        )
+
+        def select_offset(dialog):
+            dialog.shift_tool_selector.set_current_uid(alternate.uid)
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(ShiftDialog, "exec", select_offset)
+        manager._provenance_edit_controller.edit_row(row)
+        assert graph.followed_entries(uid) == {source.uid, alternate.uid}
+        assert graph.entry(uid).auto
+        xr.testing.assert_identical(
+            result.slicer_area.displayed_data, shift(signal, -offsets, along="eV")
+        )
+        alternate.slicer_area.replace_source_data(0 * offsets)
+        qtbot.wait_until(lambda: not graph.is_stale(uid))
+        xr.testing.assert_identical(
+            result.slicer_area.displayed_data, shift(signal, 0 * offsets, along="eV")
+        )
