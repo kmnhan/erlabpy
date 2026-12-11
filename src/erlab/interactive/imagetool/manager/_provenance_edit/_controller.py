@@ -29,7 +29,6 @@ from erlab._provenance._model import (
     compose_display_provenance,
     compose_full_provenance,
     full_data,
-    iter_operation_refs,
     require_live_source_spec,
     restamp_operation_groups,
     script,
@@ -3760,6 +3759,13 @@ class _ProvenanceEditController:
             )
             self._manager._update_info(uid=edit.node.uid)
             return
+        replacement_filter = (
+            edit.node.slicer_area._replacement_filter(
+                typing.cast("ToolProvenanceOperation", edit.filter_operation), edit.data
+            )
+            if edit.replace_filter
+            else None
+        )
         self._replace_node_data(
             edit.node,
             edit.scope,
@@ -3775,10 +3781,9 @@ class _ProvenanceEditController:
                 )
             ),
         )
-        if edit.replace_filter:
-            edit.node.slicer_area.apply_filter_operation(
-                typing.cast("ToolProvenanceOperation", edit.filter_operation),
-                emit_edited=True,
+        if replacement_filter is not None:
+            edit.node.slicer_area._apply_recorded_filter(
+                replacement_filter, update=True, emit_edited=True, preview=False
             )
         self._manager._update_info(uid=edit.node.uid)
 
@@ -4083,12 +4088,15 @@ class _ProvenanceEditController:
     ) -> _ProvenanceStepRef | None:
         if node.imagetool is None:
             return None
-        active = node.slicer_area._accepted_filter_provenance_operation
-        if active is None:
-            return None
-        for ref, operation in reversed(tuple(iter_operation_refs(spec))):
-            if operation == active:
-                return ref
+        steps = node.slicer_area._display_filter_steps()
+        if steps:
+            operations = spec.operations
+            for start in range(len(operations) - len(steps), -1, -1):
+                if operations[start : start + len(steps)] == steps:
+                    # A filter is either the sole step or lies between two transposes.
+                    return _ProvenanceStepRef(
+                        "operation", operation_index=start + len(steps) // 2
+                    )
         return None
 
     def _split_active_filter(
@@ -4107,7 +4115,22 @@ class _ProvenanceEditController:
         active_operation = spec._operation_for_ref(active_ref)
         if active_operation is None:
             return spec, None
-        base_spec = spec._replace_operation_ref(active_ref, ())
+        index = typing.cast("int", active_ref.operation_index)
+        start, stop = index, index + 1
+        steps = node.slicer_area._display_filter_steps()
+        operations = spec.operations
+        # Remove the layout transposes with the filter, including when its
+        # parameters changed in the candidate spec.
+        if (
+            len(steps) == 3
+            and index > 0
+            and stop < len(operations)
+            and operations[index - 1] == steps[0]
+            and operations[stop] == steps[2]
+        ):
+            start -= 1
+            stop += 1
+        base_spec = spec._replace_operation_range_ref(active_ref, start, stop, ())
         return base_spec, active_operation
 
     def _confirm_revert(self) -> bool:

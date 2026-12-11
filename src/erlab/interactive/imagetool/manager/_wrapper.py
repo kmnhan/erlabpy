@@ -711,7 +711,7 @@ class _ManagedWindowNode(QtCore.QObject):
             value.slicer_area.sigHistoryChanged.connect(
                 self._handle_imagetool_state_changed
             )
-            value.slicer_area.sigShapeChanged.connect(
+            value.slicer_area.sigDisplayedLayoutChanged.connect(
                 self._handle_imagetool_displayed_layout_changed
             )
             value.slicer_area.sigDataEdited.connect(self._handle_imagetool_data_edited)
@@ -929,7 +929,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._handle_imagetool_state_changed
             )
         with contextlib.suppress(Exception):
-            old.slicer_area.sigShapeChanged.disconnect(
+            old.slicer_area.sigDisplayedLayoutChanged.disconnect(
                 self._handle_imagetool_displayed_layout_changed
             )
         with contextlib.suppress(Exception):
@@ -2897,26 +2897,28 @@ class _ManagedWindowNode(QtCore.QObject):
         if materialize:
             data = data.compute()
         previous_revision_id = self.revision_id_for_role("source")
-        accepted_filter_operation = None
+        view = None
         filtered = None
         if preserve_filter and self.imagetool is not None:
             accepted_filter_operation = (
                 self.slicer_area._accepted_filter_provenance_operation
             )
             if accepted_filter_operation is not None:
+                view = self.slicer_area._replacement_filter(
+                    accepted_filter_operation, data
+                )
                 filtered = self.slicer_area._filter_operation_result_for_replacement(
                     data,
                     accepted_filter_operation,
                 )
         with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
             self.slicer_area.replace_source_data(data)
-            if accepted_filter_operation is not None:
+            if view is not None:
                 self.slicer_area._apply_filter_result(
                     typing.cast("xr.DataArray", filtered),
-                    self.slicer_area._filter_func_from_operation(
-                        accepted_filter_operation
-                    ),
-                    operation=accepted_filter_operation,
+                    self.slicer_area._filter_func_from_operation(view.operation),
+                    operation=view.operation,
+                    input_dims=view.input_dims,
                     accept=True,
                 )
         if on_commit is not None:
@@ -3302,7 +3304,27 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot()
     def _handle_imagetool_displayed_layout_changed(self) -> None:
-        self._advance_displayed_snapshot_token(defer_refresh=True)
+        operations = self.manager._operations
+        if (
+            self._suspend_snapshot_token_updates
+            or operations.installing(self.uid)
+            or self.uid not in operations.graph
+        ):
+            self._advance_displayed_snapshot_token(defer_refresh=True)
+            return
+        from erlab._provenance._operations import TransposeOperation
+
+        operation = TransposeOperation(
+            dims=self.slicer_area._public_source_dims_for_current_layout()
+        )
+        with operations.authored_edit(self, operation, input_role="source"):
+            if (spec := self.provenance_spec) is not None:
+                self.set_displayed_provenance(
+                    spec.append_operations(operation), advance_snapshot=False
+                )
+            self._advance_snapshot_token(defer_refresh=True)
+            if self.slicer_area._accepted_filter_provenance_operation is not None:
+                self._advance_displayed_snapshot_token(defer_refresh=True)
 
     @QtCore.Slot()
     def _handle_imagetool_provenance_changed(self) -> None:

@@ -3854,7 +3854,117 @@ def test_filtered_interpolation_refresh_clear_and_copy(
         assert graph.current_revision(child.uid) == graph.source_revision(child.uid)
 
 
-@pytest.mark.parametrize("edit", ["rename", "assign"])
+@pytest.mark.parametrize("redo", [False, True], ids=["undo", "redo"])
+def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
+    qtbot, interpolation_tools, monkeypatch, redo
+):
+    from erlab._provenance._operations import GaussianFilterOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._pending import (
+        _PendingWorkspacePayloads,
+    )
+
+    manager, source, target = interpolation_tools
+    raw = xr.DataArray(
+        np.random.default_rng(77).normal(size=(11, 13)).astype(np.float32),
+        dims=("x", "y"),
+        coords={"x": np.arange(11.0), "y": np.arange(13.0)},
+        name="sample",
+    )
+    source.slicer_area.replace_source_data(raw)
+    grid = raw.rename("grid")
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target, placement="detach").accept()
+    result = manager._node_for_target(2)
+    area = result.slicer_area
+    filtered = GaussianFilterOperation(sigma={"x": 1.0, "y": 1.5})
+    area.apply_filter_operation(filtered)
+    expected = area.displayed_data.transpose().copy(deep=True)
+    original = result.data_for_role("source")
+    assert not expected.identical(filtered.apply(original.transpose()))
+
+    area.transpose_act.trigger()
+    xr.testing.assert_identical(area.displayed_data, expected)
+    graph = manager._operations.graph
+    area.undo_act.trigger()
+    if redo:
+        area.redo_act.trigger()
+    else:
+        expected = expected.transpose()
+    xr.testing.assert_identical(area.displayed_data, expected)
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision(result.uid)), expected
+    )
+    assert graph.has_recipe(result.uid)
+
+    revision = graph.current_revision(result.uid)
+    zoomed = area.state
+    zoomed["manual_limits"] = {"x": [2.0, 5.0]}
+    area.state = zoomed
+    assert graph.current_revision(result.uid) == revision
+
+    manager._set_metadata_node(result)
+    assert not manager.next_inputs_box.isHidden()
+    console = ToolsNamespace(manager)
+    namespace = {}
+    copied = []
+
+    def name_checkpoint(key, _reserved):
+        name = f"input_{len(namespace)}"
+        namespace[name] = console.checkpoint(key)
+        return name
+
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    manager._metadata_copy_full_action.trigger()
+    exec(copied.pop(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["interpolated"], expected)
+
+    editor = manager._provenance_edit_controller
+    spec = result.displayed_provenance_spec
+    filter_ref = editor._active_filter_ref(result, spec)
+    assert spec._operation_for_ref(filter_ref) == filtered
+    edited_filter = GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5})
+    candidate = spec._replace_operation_ref(filter_ref, (edited_filter,))
+    base_spec, edit_filter = editor._split_active_filter(
+        result, candidate, active_filter_ref=filter_ref
+    )
+    assert base_spec.steps == result.provenance_spec.steps
+    assert base_spec.script_inputs == result.provenance_spec.script_inputs
+    assert edit_filter == edited_filter
+
+    saved_data, state = area.persistence_data_and_state()
+    reopened = itool(saved_data, manager=False, execute=False)
+    qtbot.addWidget(reopened)
+    reopened.slicer_area.state = state
+    xr.testing.assert_identical(reopened.slicer_area.displayed_data, expected)
+    xr.testing.assert_identical(
+        _PendingWorkspacePayloads._apply_pending_workspace_filter(
+            saved_data,
+            *_PendingWorkspacePayloads._saved_display_filter(json.dumps(state)),
+        ),
+        expected,
+    )
+
+    if redo:
+        manager.update_auto_check.click()
+    changed = (3 * raw).rename(raw.name)
+    source.slicer_area.replace_source_data(changed)
+    if not redo:
+        assert graph.is_stale(result.uid)
+        manager.refresh_revision_button.click()
+    qtbot.waitUntil(lambda: not graph.is_stale(result.uid))
+    refreshed = changed.interp_like(grid)
+    xr.testing.assert_identical(
+        area.displayed_data, filtered.apply(refreshed).transpose(*expected.dims)
+    )
+    area.apply_filter_operation(None)
+    xr.testing.assert_identical(
+        area.displayed_data, refreshed.transpose(*expected.dims)
+    )
+
+
+@pytest.mark.parametrize("edit", ["rename", "assign", "transpose"])
 def test_authored_edit_of_filtered_stale_interpolation(
     qtbot, interpolation_tools, monkeypatch, edit
 ):
@@ -3896,6 +4006,8 @@ def test_authored_edit_of_filtered_stale_interpolation(
         original = data.interp_like(grid)
         if edit == "rename":
             return original.rename("calibrated")
+        if edit == "transpose":
+            return original.transpose()
         edited = original - original.min("x")
         edited[0, 0] = 1234.0
         return edited
@@ -3909,20 +4021,30 @@ def test_authored_edit_of_filtered_stale_interpolation(
         if edit == "rename":
             model = manager.tree_view.model()
             assert model.setData(model._row_index(child.uid), "calibrated")
+        elif edit == "transpose":
+            area.transpose_act.trigger()
         else:
             console[0].children[0][0, 0] = 1234.0
         assert graph.is_stale(child.uid)
         assert graph.entry(child.uid).auto
         current = graph.source_revision(child.uid)
         assert graph.revision(current).producer.inputs == (
-            ("data", previous_source if edit == "rename" else previous_display),
+            ("data", previous_display if edit == "assign" else previous_source),
         )
         expected = expected_source(raw)
-        if edit == "rename":
+        if edit != "assign":
             assert area.has_active_filter
-            assert graph.revision(
-                graph.current_revision(child.uid)
-            ).producer.inputs == (("data", current),)
+            lineage = graph.recorded_lineage(graph.current_revision(child.uid))
+            source_index = next(
+                i
+                for i, revision in enumerate(lineage)
+                if revision.revision_id == current
+            )
+            assert [r.producer.operation.op for r in lineage[source_index + 1 :]] == (
+                ["transpose", "normalize", "transpose"]
+                if edit == "transpose"
+                else ["normalize"]
+            )
             expected = expected - expected.min("x")
         else:
             assert not area.has_active_filter
@@ -3931,7 +4053,7 @@ def test_authored_edit_of_filtered_stale_interpolation(
         manager.refresh_revision_button.click()
         assert not graph.is_stale(child.uid)
         refreshed = expected_source(changed)
-        if edit == "rename":
+        if edit != "assign":
             check_display(refreshed - refreshed.min("x"))
             area.apply_filter_operation(None)
             assert graph.current_revision(child.uid) == graph.source_revision(child.uid)

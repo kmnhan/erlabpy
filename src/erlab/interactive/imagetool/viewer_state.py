@@ -156,6 +156,7 @@ class ImageSlicerState(typing.TypedDict):
     manual_limits: dict[str, list[float]]
     axis_inversions: typing.NotRequired[dict[str, bool]]
     filter_operation: typing.NotRequired[dict[str, typing.Any] | None]
+    filter_input_dims: typing.NotRequired[dict[str, typing.Any]]
     cursor_colors: list[str]
     controls_visible: typing.NotRequired[bool]
     file_path: typing.NotRequired[str | None]

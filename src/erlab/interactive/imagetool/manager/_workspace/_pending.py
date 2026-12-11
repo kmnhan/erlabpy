@@ -28,6 +28,7 @@ from erlab._provenance._model import (
     mark_promoted_1d_source,
     parse_tool_provenance_operation,
 )
+from erlab._provenance._operations import TransposeOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._colorlevels import resolve_image_levels
@@ -223,7 +224,7 @@ class _PendingWorkspacePayloads:
         return data.transpose(*ordered_dims, transpose_coords=True)
 
     @staticmethod
-    def _saved_display_filter(raw_state: object) -> object:
+    def _saved_display_filter(raw_state: object) -> tuple[object, object]:
         if isinstance(raw_state, bytes):
             with contextlib.suppress(UnicodeDecodeError):
                 raw_state = raw_state.decode()
@@ -234,8 +235,8 @@ class _PendingWorkspacePayloads:
                 logger.debug("Ignoring invalid pending ImageTool state", exc_info=True)
             else:
                 if isinstance(state, collections.abc.Mapping):
-                    return state.get("filter_operation")
-        return None
+                    return state.get("filter_operation"), state.get("filter_input_dims")
+        return None, None
 
     def _pending_coordinate_check(
         self, check: Callable[[xr.DataArray], str | None]
@@ -245,7 +246,7 @@ class _PendingWorkspacePayloads:
 
         @functools.cache
         def has_filter(state: str | bytes | None) -> bool:
-            return self._saved_display_filter(state) is not None
+            return self._saved_display_filter(state)[0] is not None
 
         def inspect(node: _ManagedWindowNode) -> str | None:
             payload = node.pending_workspace_memory_payload
@@ -275,7 +276,7 @@ class _PendingWorkspacePayloads:
 
     @staticmethod
     def _apply_pending_workspace_filter(
-        data: xr.DataArray, filter_payload: object
+        data: xr.DataArray, filter_payload: object, input_dims: object = None
     ) -> xr.DataArray:
         if filter_payload is None:
             return data
@@ -288,7 +289,12 @@ class _PendingWorkspacePayloads:
                 "filters"
             )
         source_shape = tuple(data.sizes[dim] for dim in data.dims)
-        filtered = operation.apply(data)
+        filter_source = data
+        if input_dims is not None and (
+            dims := TransposeOperation.model_validate({"dims": input_dims}).dims
+        ):
+            filter_source = data.transpose(*dims)
+        filtered = operation.apply(filter_source)
         if filtered.ndim != data.ndim or set(filtered.dims) != set(data.dims):
             raise ValueError("Pending filter changed data dimensions")
         expected_shape = tuple(data.sizes[dim] for dim in filtered.dims)
@@ -361,7 +367,7 @@ class _PendingWorkspacePayloads:
         data = cls._pending_workspace_data_with_saved_dim_order(data, attrs)
         if data_role == "displayed":
             data = cls._apply_pending_workspace_filter(
-                data, cls._saved_display_filter(attrs.get("itool_state"))
+                data, *cls._saved_display_filter(attrs.get("itool_state"))
             )
         if source_input_ndim == 1:
             data = mark_promoted_1d_source(data)

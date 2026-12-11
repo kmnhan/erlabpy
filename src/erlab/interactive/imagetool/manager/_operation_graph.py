@@ -153,7 +153,7 @@ class _ManagedOperations:
         store = self.revisions
         shown = store._captured_data(revision)
         area = node.slicer_area if node.imagetool is not None else None
-        operation = None if area is None else area._accepted_filter_provenance_operation
+        operation = None if area is None else area._recorded_filter
         display = None
         source_key, source_data = revision, shown
         if operation is not None:
@@ -266,7 +266,7 @@ class _ManagedOperations:
             key = node.revision_id_for_role("source", graph_owned=True)
             store = self.revisions
             display = None
-            accepted = node.slicer_area._accepted_filter_provenance_operation
+            accepted = node.slicer_area._recorded_filter
             if accepted is not None:
                 shown = node.revision_id_for_role("displayed", graph_owned=True)
                 display = (shown, accepted, store._captured_data(shown))
@@ -302,7 +302,7 @@ class _ManagedOperations:
             and node.imagetool is not None
             and node.current_revision_id == source
         ):
-            operation = node.slicer_area._accepted_filter_provenance_operation
+            operation = node.slicer_area._recorded_filter
             if operation is not None or self.graph.current_revision(uid) != source:
                 store = self.revisions
                 if operation is None:
@@ -559,7 +559,7 @@ class _ManagedOperations:
             node.restore_current_revision_id(update.revision.revision_id)
             if update.display is not None:
                 displayed = update.display
-                application = typing.cast("Application", displayed.revision.producer)
+                view = displayed.filter
                 area = node.slicer_area
                 with (
                     node._suspend_descendant_propagation(),
@@ -567,8 +567,9 @@ class _ManagedOperations:
                 ):
                     area._apply_filter_result(
                         displayed.data,
-                        area._filter_func_from_operation(application.operation),
-                        operation=application.operation,
+                        area._filter_func_from_operation(view.operation),
+                        operation=view.operation,
+                        input_dims=view.input_dims,
                         accept=True,
                     )
                 node._advance_displayed_snapshot_token(defer_refresh=True)

@@ -47,6 +47,7 @@ from erlab._provenance._files import (
     _semantic_file_data_selection,
     _serialize_loader_kwargs,
 )
+from erlab._provenance._graph import DisplayFilter
 from erlab._provenance._model import (
     FileDataSelection,
     FileReplayCall,
@@ -59,6 +60,7 @@ from erlab._provenance._model import (
     parse_tool_provenance_operation,
     require_live_source_spec,
 )
+from erlab._provenance._operations import TransposeOperation
 from erlab.extensions._api import _registered_script_capability_status
 from erlab.interactive import _shortcut_sequences
 from erlab.interactive._options.runtime import (
@@ -288,6 +290,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     _file_input: _FileInput | None
 
     sigSourceDataReplaced = QtCore.Signal(object)  #: :meta private:
+    sigDisplayedLayoutChanged = QtCore.Signal()  #: :meta private:
     sigDisplayedProvenanceChanged = QtCore.Signal()  #: :meta private:
     sigPointValueChanged = QtCore.Signal(float)  #: :meta private:
 
@@ -407,9 +410,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._applied_func: Callable[[xr.DataArray], xr.DataArray] | None = None
         self._applied_provenance_operation: ToolProvenanceOperation | None = None
         self._applied_filter_data: xr.DataArray | None = None
-        self._accepted_filter_provenance_operation: ToolProvenanceOperation | None = (
-            None
-        )
+        self._recorded_filter: DisplayFilter | None = None
         self._accepted_filter_data: xr.DataArray | None = None
         self._accepted_filter_revision = 0
         self._source_reload_in_progress = False
@@ -531,6 +532,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             preparation_operations=preparation_operations,
             auto_compute=auto_compute,
         )
+        self.sigShapeChanged.connect(self.sigDisplayedLayoutChanged.emit)
 
         if self.bench:
             print("\n")
@@ -870,9 +872,12 @@ class ImageSlicerArea(QtWidgets.QWidget):
             "controls_visible": self.controls_visible,
             "plotitem_states": [p._serializable_state for p in self.axes],
         }
-        filter_operation = self._accepted_filter_provenance_operation
-        if filter_operation is not None:
-            state["filter_operation"] = filter_operation.model_dump(mode="json")
+        if (view := self._recorded_filter) is not None:
+            state["filter_operation"] = view.operation.model_dump(mode="json")
+            if view.input_dims != self._public_source_dims_for_current_layout():
+                state["filter_input_dims"] = TransposeOperation(
+                    dims=view.input_dims
+                ).model_dump(mode="json")["dims"]
         return state
 
     @state.setter
@@ -898,6 +903,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         emit_filter_edited: bool = False,
     ) -> None:
+        previous_dims = self._rendered_data.dims
         logger.debug("Restoring state...")
         with self._workspace_load_stage("imagetool state restore: layout"):
             window = self.window()
@@ -965,6 +971,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         with self._workspace_load_stage("imagetool state restore: filter"):
             self._restore_filter_operation_from_state(
                 state.get("filter_operation", None),
+                input_dims=state.get("filter_input_dims"),
                 emit_edited=emit_filter_edited,
             )
             logger.debug("Restored filter operation")
@@ -993,6 +1000,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 ax.set_cursor_colors(self.cursor_colors)
             self.sigCursorColorsChanged.emit()
             logger.debug("Reapplied saved cursor colors")
+
+        if self._rendered_data.dims != previous_dims:
+            # State restoration preserves ROIs and guidelines from the history entry.
+            # Publish the layout without triggering the plot reset in sigShapeChanged.
+            self.sigDisplayedLayoutChanged.emit()
 
     def _restore_serialized_load_func(
         self,
@@ -1413,13 +1425,32 @@ class ImageSlicerArea(QtWidgets.QWidget):
         """Return the revision of accepted filter provenance."""
         return self._accepted_filter_revision
 
+    @property
+    def _accepted_filter_provenance_operation(self) -> ToolProvenanceOperation | None:
+        view = self._recorded_filter
+        return None if view is None else view.operation
+
+    def _display_filter_steps(self) -> tuple[ToolProvenanceOperation, ...]:
+        view = self._recorded_filter
+        return (
+            ()
+            if view is None
+            else view.steps(self._public_source_dims_for_current_layout())
+        )
+
     def _set_accepted_filter(
         self,
         operation: ToolProvenanceOperation | None,
         data: xr.DataArray | None,
+        input_dims: tuple[Hashable, ...] | None = None,
     ) -> None:
-        provenance_changed = operation != self._accepted_filter_provenance_operation
-        self._accepted_filter_provenance_operation = operation
+        view = (
+            None
+            if operation is None
+            else DisplayFilter(operation, input_dims or self._data.dims)
+        )
+        provenance_changed = self._recorded_filter != view
+        self._recorded_filter = view
         self._accepted_filter_data = data
         if provenance_changed:
             self._accepted_filter_revision += 1
@@ -1436,10 +1467,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
     ) -> ToolProvenanceSpec | None:
         """Return live source provenance including the accepted display filter."""
         source_spec = require_live_source_spec(base_spec)
-        operation = self._accepted_filter_provenance_operation
-        if source_spec is None or operation is None:
-            return source_spec
-        return source_spec.append_display_operation(operation)
+        if source_spec is None:
+            return None
+        for operation in self._display_filter_steps():
+            source_spec = source_spec.append_display_operation(operation)
+        return source_spec
 
     def _accepted_data_for_dims(self, dims: tuple[Hashable, ...]) -> xr.DataArray:
         operation = self._accepted_filter_provenance_operation
@@ -1541,13 +1573,25 @@ class ImageSlicerArea(QtWidgets.QWidget):
             return tuple(self._rendered_data.dims)
         return tuple(validated.dims)
 
+    def _replacement_filter(
+        self, operation: ToolProvenanceOperation, data: xr.DataArray
+    ) -> DisplayFilter:
+        current = self._recorded_filter
+        dims = (
+            current.input_dims
+            if current is not None and set(current.input_dims) == set(data.dims)
+            else data.dims
+        )
+        return DisplayFilter(operation, dims)
+
     def _filter_operation_result_for_replacement(
         self,
         data: xr.DataArray,
         operation: ToolProvenanceOperation,
     ) -> xr.DataArray:
+        view = self._replacement_filter(operation, data)
         return self._filter_operation_result_for_data(
-            data,
+            data if data.dims == view.input_dims else data.transpose(*view.input_dims),
             operation,
             self._replacement_display_dims(data),
         )
@@ -1573,15 +1617,31 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self,
         payload: dict[str, typing.Any] | None,
         *,
+        input_dims: dict[str, typing.Any] | None = None,
         emit_edited: bool = False,
     ) -> None:
         operation = self._parse_filter_operation_state(payload)
-        if operation == self._accepted_filter_provenance_operation and (
+        dims = (
+            TransposeOperation.model_validate({"dims": input_dims}).dims
+            if input_dims is not None
+            else self._data.dims
+        )
+        view = (
+            None
+            if operation is None
+            else DisplayFilter(operation, dims or self._data.dims)
+        )
+        if view == self._recorded_filter and (
             (operation is None and self._accepted_filter_data is None)
             or (operation is not None and self._accepted_filter_data is not None)
         ):
             return
-        self.apply_filter_operation(operation, update=False, emit_edited=emit_edited)
+        if view is None:
+            self.apply_filter_operation(None, update=False, emit_edited=emit_edited)
+        else:
+            self._apply_recorded_filter(
+                view, update=False, emit_edited=emit_edited, preview=False
+            )
 
     @staticmethod
     def _owned_values_copy(darr: xr.DataArray) -> typing.Any:
@@ -3437,6 +3497,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self.replace_source_data(data, **kwargs)
             return
 
+        view = self._replacement_filter(accepted_filter_operation, data)
         filtered = self._filter_operation_result_for_replacement(
             data,
             accepted_filter_operation,
@@ -3447,6 +3508,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             filtered,
             self._filter_func_from_operation(accepted_filter_operation),
             operation=accepted_filter_operation,
+            input_dims=view.input_dims,
             accept=True,
             emit_edited=True,
         )
@@ -3556,12 +3618,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
         """Return provenance for the currently displayed data values."""
         if base_spec is None:
             base_spec = self.provenance_spec
-        operation = self._accepted_filter_provenance_operation
-        if operation is None:
-            return base_spec
-        return compose_full_provenance(
-            base_spec,
-            full_data(operation),
+        steps = self._display_filter_steps()
+        return (
+            compose_full_provenance(base_spec, full_data(*steps))
+            if steps
+            else base_spec
         )
 
     def apply_func(
@@ -3650,6 +3711,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         operation: (ToolProvenanceOperation | None) = None,
         accept: bool = False,
+        input_dims: tuple[Hashable, ...] | None = None,
         emit_edited: bool = False,
     ) -> None:
         if filtered is not self._applied_filter_data:
@@ -3680,7 +3742,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._applied_provenance_operation = operation
         self._applied_filter_data = filtered.copy(deep=False)
         if accept:
-            self._set_accepted_filter(operation, filtered.copy(deep=False))
+            self._set_accepted_filter(operation, filtered.copy(deep=False), input_dims)
         self._notify_filter_change(accepted=accept, edited=emit_edited)
 
     def _notify_filter_change(self, *, accepted: bool, edited: bool) -> None:
@@ -3706,16 +3768,30 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 emit_edited=emit_edited,
             )
             return
+        self._apply_recorded_filter(
+            DisplayFilter(operation, self._data.dims),
+            update=update,
+            emit_edited=emit_edited,
+            preview=preview,
+        )
+
+    def _apply_recorded_filter(
+        self, view: DisplayFilter, *, update: bool, emit_edited: bool, preview: bool
+    ) -> None:
+        data = self._data
+        if data.dims != view.input_dims:
+            data = data.transpose(*view.input_dims)
         filtered = self._filter_operation_result_for_data(
-            self._data,
-            operation,
+            data,
+            view.operation,
             tuple(self._rendered_data.dims),
         )
         self._apply_filter_result(
             filtered,
-            self._filter_func_from_operation(operation),
+            self._filter_func_from_operation(view.operation),
             update=update,
-            operation=operation,
+            operation=view.operation,
+            input_dims=view.input_dims,
             accept=not preview,
             emit_edited=emit_edited,
         )

@@ -1363,6 +1363,7 @@ def test_itool_state_schema_guard() -> None:
         "manual_limits",
         "axis_inversions",
         "filter_operation",
+        "filter_input_dims",
         "cursor_colors",
         "controls_visible",
         "file_path",

@@ -47,6 +47,25 @@ if typing.TYPE_CHECKING:
     )
 
 
+@dataclass(frozen=True)
+class DisplayFilter:
+    """An accepted filter and the public dimension order used to calculate it."""
+
+    operation: ToolProvenanceOperation
+    input_dims: tuple[Hashable, ...]
+
+    def steps(self, dims: tuple[Hashable, ...]) -> tuple[ToolProvenanceOperation, ...]:
+        if dims == self.input_dims:
+            return (self.operation,)
+        from erlab._provenance._operations import TransposeOperation
+
+        return (
+            TransposeOperation(dims=self.input_dims),
+            self.operation,
+            TransposeOperation(dims=dims),
+        )
+
+
 @dataclass(eq=False, slots=True, weakref_slot=True)
 class _StoredRevision:
     """A record staged in dependency order and sealed at publication."""
@@ -58,6 +77,7 @@ class _StoredRevision:
     checkpoint: xr.DataArray | None
     # Keep exact inputs and earlier steps for as long as this revision is reachable.
     parents: tuple[_StoredRevision, ...]
+    display_filter: DisplayFilter | None = None
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -233,6 +253,7 @@ class EvaluatedDisplay:
 
     revision: DataRevision
     data: xr.DataArray
+    filter: DisplayFilter
 
 
 @dataclass(frozen=True)
@@ -267,7 +288,11 @@ class _EntryResult:
             None
             if shown_id == source_id
             else EvaluatedDisplay(
-                copy.deepcopy(revisions[shown_id].record), shown_data
+                copy.deepcopy(revisions[shown_id].record),
+                shown_data,
+                copy.deepcopy(
+                    typing.cast("DisplayFilter", revisions[shown_id].display_filter)
+                ),
             ),
         )
 
@@ -493,7 +518,8 @@ class ProvenanceGraph:
         *,
         file_load: FileLoad | None = None,
         backing: FileVersion | None = None,
-        display: tuple[str, ToolProvenanceOperation, xr.DataArray] | None = None,
+        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
+        | None = None,
     ) -> None:
         """Bind an already protected checkpoint from the host revision store."""
         self._write_generation()
@@ -529,7 +555,8 @@ class ProvenanceGraph:
         operation: ToolProvenanceOperation,
         *,
         input_role: ScriptInputDataRole,
-        display: tuple[str, ToolProvenanceOperation, xr.DataArray] | None = None,
+        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
+        | None = None,
     ) -> None:
         """Record an edit of the selected role and publish its source and display."""
         self._write_generation()
@@ -594,7 +621,8 @@ class ProvenanceGraph:
         raw: xr.DataArray,
         steps: Sequence[ToolProvenanceOperation],
         source: tuple[str, xr.DataArray],
-        display: tuple[str, ToolProvenanceOperation, xr.DataArray] | None,
+        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
+        | None,
     ) -> None:
         """Publish a prepared file source and its displayed value in one change."""
         if not steps:
@@ -644,7 +672,8 @@ class ProvenanceGraph:
         stored: _StoredRevision,
         owned: xr.DataArray,
         *,
-        display: tuple[str, ToolProvenanceOperation, xr.DataArray] | None = None,
+        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
+        | None = None,
         auto: bool = False,
         ancestors: Sequence[_StoredRevision] = (),
         sources: set[str] | None = None,
@@ -657,7 +686,11 @@ class ProvenanceGraph:
             key, operation, values = display
             if key == source_id:
                 raise ValueError("An accepted filter needs its own revision ID")
-            shown = self._record_unary(stored, key, operation, EarlierStep(source_id))
+            staged = self._record_display(
+                stored, EarlierStep(source_id), key, operation, owned.dims
+            )
+            ancestors = (*ancestors, *staged[:-1])
+            shown = staged[-1]
         revision_id = shown.record.revision_id
         current = self._entries.get(entry_id)
         recipe = stored.recipe
@@ -745,21 +778,50 @@ class ProvenanceGraph:
     ) -> Pin | EarlierStep:
         """Bind a past value while preserving what its next refresh will use."""
         source = self._previous_step(entry.source_revision_id, entry.recipe)
-        if role == "displayed" and (view := self._display_recipe(entry)) is not None:
-            return self._previous_step(
-                entry.revision_id, view._with_inputs((("data", source),))
-            )
+        if role == "displayed":
+            for key, view in self._display_steps(entry):
+                source = self._previous_step(
+                    key, view._with_inputs((("data", source),))
+                )
         return source
 
-    def _display_recipe(self, entry: ImageToolEntry) -> Recipe | None:
-        if entry.revision_id == entry.source_revision_id:
-            return None
-        return typing.cast("Recipe", self._revisions[entry.revision_id].recipe)
+    def _display_steps(self, entry: ImageToolEntry) -> list[tuple[str, Recipe]]:
+        steps: list[tuple[str, Recipe]] = []
+        key = entry.revision_id
+        while key != entry.source_revision_id:
+            stored = self._revisions[key]
+            steps.append((key, typing.cast("Recipe", stored.recipe)))
+            key = typing.cast("Application", stored.record.producer).inputs[0][1]
+        steps.reverse()
+        return steps
+
+    def _record_display(
+        self,
+        base: _StoredRevision,
+        binding: Pin | EarlierStep,
+        key: str,
+        operation: ToolProvenanceOperation | DisplayFilter,
+        dims: tuple[Hashable, ...],
+    ) -> list[_StoredRevision]:
+        view = (
+            operation
+            if isinstance(operation, DisplayFilter)
+            else DisplayFilter(operation, dims)
+        )
+        steps = view.steps(dims)
+        staged: list[_StoredRevision] = []
+        for i, step in enumerate(steps):
+            target = key if i == len(steps) - 1 else uuid.uuid4().hex
+            base = self._record_unary(base, target, step, binding)
+            staged.append(base)
+            binding = EarlierStep(target)
+        staged[-1].display_filter = copy.deepcopy(view)
+        return staged
 
     def set_display_operation(
         self,
         entry_id: str,
-        operation: ToolProvenanceOperation | None,
+        operation: ToolProvenanceOperation | DisplayFilter | None,
         *,
         revision_id: str | None = None,
         data: xr.DataArray | None = None,
@@ -769,6 +831,7 @@ class ProvenanceGraph:
         entry = self._entries[entry_id]
         base_id = entry.source_revision_id
         base = self._revisions[base_id]
+        staged: list[_StoredRevision] = []
         if operation is None:
             if entry.revision_id == base_id:
                 return base_id
@@ -779,17 +842,26 @@ class ProvenanceGraph:
             check_id(key)
             if key in self._revisions:
                 raise ValueError("An accepted filter needs its own revision ID")
-            shown = self._record_unary(
-                base, key, operation, self._previous_step(base_id, entry.recipe)
+            raw = self._displayed[base_id].data
+            staged = self._record_display(
+                base,
+                self._previous_step(base_id, entry.recipe),
+                key,
+                operation,
+                raw.dims,
             )
+            shown = staged[-1]
             if data is None:
-                application = typing.cast("Application", shown.record.producer)
-                data = application.apply({base_id: self._displayed[base_id].data})
+                data = raw
+                for step in staged:
+                    application = typing.cast("Application", step.record.producer)
+                    data = application.apply({application.inputs[0][1]: data})
             values = protected_data(data)
         if self._generation != generation and self._entries.get(entry_id) is not entry:
             raise _SupersededEvaluation("The filter source changed during evaluation")
         key = shown.record.revision_id
-        self._revisions[key] = shown
+        for stage in staged:
+            self._revisions[stage.record.revision_id] = stage
         self._bind_entry(
             replace(entry, revision_id=key), self._displayed[base_id].data, values
         )
@@ -1415,13 +1487,17 @@ class ProvenanceGraph:
                 and (mode != "displayed" or (keep_display and binding == root))
                 and isinstance(step, Recipe | FileLoad)
                 and (entry := self._entries.get(binding.entry_id)) is not None
-                and (view := self._display_recipe(entry)) is not None
+                and (views := self._display_steps(entry))
             ):
                 # Plan the source and accepted filter as two ordinary applications.
                 source = EarlierStep(entry.source_revision_id, PendingRecipe(step))
                 requested[source] = step
                 display_sources[entry.entry_id] = source
-                step = view._with_inputs((("data", source),))
+                for view_id, view_recipe in views:
+                    step = view_recipe._with_inputs((("data", source),))
+                    if view_id != entry.revision_id:
+                        source = EarlierStep(view_id, PendingRecipe(step))
+                        requested[source] = step
             if (
                 mode != "displayed"
                 and not isinstance(binding, Pin)
@@ -1496,14 +1572,23 @@ class ProvenanceGraph:
                 raw = shown
                 if (source := plan.display_sources.get(binding.entry_id)) is not None:
                     raw = result.values[source]
-                    # Point the accepted filter at the new source, so the superseded
-                    # source chain can be released after installation.
-                    stored = result.revisions[shown[0]]
-                    filter_recipe = typing.cast("Recipe", stored.recipe)
-                    stored.recipe = filter_recipe._with_inputs(
-                        (("data", EarlierStep(raw[0])),)
-                    )
-                    stored.parents = (result.revisions[raw[0]],)
+                    # Bind each display step to the newly evaluated input.
+                    current = result.revisions[shown[0]]
+                    entry = self._entries[binding.entry_id]
+                    current.display_filter = self._revisions[
+                        entry.revision_id
+                    ].display_filter
+                    while current.record.revision_id != raw[0]:
+                        parent_id = typing.cast(
+                            "Application", current.record.producer
+                        ).inputs[0][1]
+                        parent = result.revisions[parent_id]
+                        view_recipe = typing.cast("Recipe", current.recipe)
+                        current.recipe = view_recipe._with_inputs(
+                            (("data", EarlierStep(parent_id)),)
+                        )
+                        current.parents = (parent,)
+                        current = parent
                 result.entries[binding.entry_id] = _EntryResult(raw, shown)
         return result
 

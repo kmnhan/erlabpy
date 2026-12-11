@@ -379,4 +379,9 @@ def _fake_edit_node(
         ),
     )
     node.resolved_replay_source_data = lambda: node.replay_source_data
+    node.slicer_area._display_filter_steps = lambda: (
+        (node.slicer_area._accepted_filter_provenance_operation,)
+        if node.slicer_area._accepted_filter_provenance_operation is not None
+        else ()
+    )
     return node
