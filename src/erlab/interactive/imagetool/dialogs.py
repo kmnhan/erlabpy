@@ -1186,17 +1186,19 @@ class DataFilterDialog(_DataManipulationDialog):
         operation = self.filter_operation()
         if operation is not None:
             filtered = self.slicer_area._applied_filter_data
+            view = self.slicer_area._applied_filter
             if (
                 not preview
                 and self._previewed
-                and operation == self.slicer_area._applied_provenance_operation
+                and view is not None
+                and operation == view.operation
                 and filtered is not None
             ):
                 self.slicer_area._apply_filter_result(
                     filtered,
-                    self.slicer_area._filter_func_from_operation(operation),
+                    view.apply,
                     update=update,
-                    operation=operation,
+                    view=view,
                     accept=True,
                     emit_edited=emit_edited,
                 )
@@ -1230,17 +1232,16 @@ class DataFilterDialog(_DataManipulationDialog):
         if self._previewed:
             if self._starting_filter_operation is not None:
                 accepted = self.slicer_area._accepted_filter_data
+                view = self.slicer_area._recorded_filter
                 if (
-                    self._starting_filter_operation
-                    == self.slicer_area._accepted_filter_provenance_operation
+                    view is not None
+                    and self._starting_filter_operation == view.operation
                     and accepted is not None
                 ):
                     self.slicer_area._apply_filter_result(
                         accepted,
-                        self.slicer_area._filter_func_from_operation(
-                            self._starting_filter_operation
-                        ),
-                        operation=self._starting_filter_operation,
+                        view.apply,
+                        view=view,
                     )
                 else:
                     self.slicer_area.apply_filter_operation(

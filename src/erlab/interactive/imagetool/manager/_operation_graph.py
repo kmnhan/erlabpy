@@ -643,9 +643,8 @@ class _ManagedOperations:
                 ):
                     area._apply_filter_result(
                         displayed.data,
-                        area._filter_func_from_operation(view.operation),
-                        operation=view.operation,
-                        input_dims=view.input_dims,
+                        view.apply,
+                        view=view,
                         accept=True,
                     )
                 node._advance_displayed_snapshot_token(defer_refresh=True)

@@ -38,6 +38,7 @@ from erlab._provenance._records import (
     Recipe,
     check_id,
 )
+from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, Iterator, Sequence
@@ -51,10 +52,17 @@ if typing.TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class DisplayFilter:
-    """An accepted filter and the public dimension order used to calculate it."""
+    """The operation, dimension order and settings used to calculate a filter."""
 
     operation: ToolProvenanceOperation
     input_dims: tuple[Hashable, ...]
+    execution: ExecutionSettings = field(default_factory=ExecutionSettings.capture)
+
+    def apply(self, data: xr.DataArray) -> xr.DataArray:
+        if data.dims != self.input_dims:
+            data = data.transpose(*self.input_dims)
+        with self.execution.scope():
+            return self.operation.apply(data)
 
     def steps(self, dims: tuple[Hashable, ...]) -> tuple[ToolProvenanceOperation, ...]:
         if dims == self.input_dims:
@@ -666,9 +674,11 @@ class ProvenanceGraph:
         revision_id: str,
         operation: ToolProvenanceOperation,
         binding: Binding,
+        *,
+        execution: ExecutionSettings | None = None,
     ) -> _StoredRevision:
         check_id(revision_id)
-        recipe = Recipe.bind(operation, binding)
+        recipe = Recipe(operation, (("data", binding),), execution=execution)
         application = Application(
             recipe._captured.operation,
             (("data", parent.record.revision_id),),
@@ -898,7 +908,9 @@ class ProvenanceGraph:
         staged: list[_StoredRevision] = []
         for i, step in enumerate(steps):
             target = key if i == len(steps) - 1 else uuid.uuid4().hex
-            base = self._record_unary(base, target, step, binding)
+            base = self._record_unary(
+                base, target, step, binding, execution=view.execution
+            )
             staged.append(base)
             binding = EarlierStep(target)
         staged[-1].display_filter = copy.deepcopy(view)

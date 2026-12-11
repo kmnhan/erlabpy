@@ -320,13 +320,23 @@ class GraphDocument(_Record):
                 else recipes[saved_revision.recipe]
             )
             view = saved_revision.view
+            if view is not None and not isinstance(producer, Application):
+                raise ValueError(
+                    "A workspace display filter needs a recorded calculation"
+                )
             records[key] = _StoredRevision(
                 DataRevision(key, producer, checkpointed, backing),
                 revision(saved_revision.producer_id),
                 stored_recipe,
                 functools.partial(checkpoint, key) if checkpointed else None,
                 (),
-                None if view is None else DisplayFilter(view.operation, view.dims),
+                None
+                if view is None
+                else DisplayFilter(
+                    view.operation,
+                    view.dims,
+                    typing.cast("Application", producer).execution,
+                ),
             )
             parents = {revision(v) for _, v in saved_revision.operands}
             if stored_recipe is not None:

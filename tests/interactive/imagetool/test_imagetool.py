@@ -16485,7 +16485,7 @@ def test_itool_filter_preview_reject_restores_active_filter(qtbot) -> None:
 
     xarray.testing.assert_identical(win.slicer_area.data, first_expected)
     xarray.testing.assert_identical(win.slicer_area.displayed_data, first_expected)
-    assert win.slicer_area._applied_provenance_operation == first_operation
+    assert win.slicer_area._applied_filter.operation == first_operation
     win.close()
 
 
@@ -16611,15 +16611,8 @@ def test_filter_helpers_reject_invalid_normalized_results(qtbot, monkeypatch) ->
         dims=["x", "y"],
         coords={"x": np.arange(3, dtype=float), "y": np.arange(3, dtype=float)},
     )
-    operation = NormalizeOperation(
-        dims=("x",),
-        mode="min",
-    )
     win = ImageTool(data)
     qtbot.addWidget(win)
-
-    func = win.slicer_area._filter_func_from_operation(operation)
-    xarray.testing.assert_identical(func(data), operation.apply(data))
 
     monkeypatch.setattr(
         win.slicer_area,
@@ -16753,7 +16746,7 @@ def test_itool_reload_reapplies_accepted_filter(qtbot, tmp_path: pathlib.Path) -
     xarray.testing.assert_identical(win.slicer_area._data, updated)
     xarray.testing.assert_identical(win.slicer_area.data, updated_expected)
     xarray.testing.assert_identical(win.slicer_area.displayed_data, updated_expected)
-    assert win.slicer_area._applied_provenance_operation == operation
+    assert win.slicer_area._applied_filter.operation == operation
     assert source_changed == [True]
     assert len(source_replaced) == 1
     xarray.testing.assert_identical(source_replaced[0], updated_expected)
@@ -16829,7 +16822,7 @@ def test_itool_empty_filter_accept_clears_active_filter(qtbot) -> None:
     dialog.accept()
 
     assert win.slicer_area._applied_func is None
-    assert win.slicer_area._applied_provenance_operation is None
+    assert win.slicer_area._applied_filter is None
     xarray.testing.assert_identical(win.slicer_area.data, data)
     win.close()
 

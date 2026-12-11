@@ -3446,3 +3446,47 @@ def test_manager_workspace_attr_update_keeps_pending_hidden_memory_unmaterialize
                 group[_persistence_constants.ITOOL_DATA_NAME][...],
                 data.values,
             )
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hidden):
+    from erlab._provenance._operations import NormalizeOperation
+
+    line = np.ones(17, dtype=np.float32)
+    line[:2] = [1e8, -1e8]
+    scan = xr.DataArray(
+        np.tile(line, (3, 1)), dims=("x", "y"), name="scan", attrs={"units": "counts"}
+    )
+    with manager_context() as manager:
+        tool = itool(scan, manager=False, execute=False)
+        manager.add_imagetool(tool, show=True)
+        node = manager._node_for_target(0)
+        with xr.set_options(use_numbagg=True, keep_attrs=True):
+            tool.slicer_area.apply_filter_operation(
+                NormalizeOperation(dims=("y",), mode="area")
+            )
+            expected = tool.slicer_area.displayed_data
+        with xr.set_options(use_numbagg=False, keep_attrs=False):
+            manager._operations.observe(node)
+            graph = manager._operations.graph
+            shown = graph.current_revision(node.uid)
+            calculation = graph.revision(shown).producer
+            root = graph.source_revision(node.uid)
+            xr.testing.assert_identical(calculation.apply({root: scan}), expected)
+            if hidden:
+                tool.hide()
+            path = tmp_path / "filtered.itws"
+            controller = manager._workspace_controller
+            controller.saving._save_workspace_document(path)
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            node = manager._node_for_target(0)
+            assert (node.imagetool is None) is hidden
+            restored = node.data_for_role("displayed")
+            xr.testing.assert_identical(restored, expected)
+            assert (node.imagetool is None) is hidden
+            graph = manager._operations.graph
+            xr.testing.assert_identical(graph.data(shown), expected)
+            area = manager.get_imagetool(0).slicer_area
+            xr.testing.assert_identical(area.displayed_data, expected)

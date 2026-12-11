@@ -2938,9 +2938,8 @@ class _ManagedWindowNode(QtCore.QObject):
             if view is not None:
                 self.slicer_area._apply_filter_result(
                     typing.cast("xr.DataArray", filtered),
-                    self.slicer_area._filter_func_from_operation(view.operation),
-                    operation=view.operation,
-                    input_dims=view.input_dims,
+                    view.apply,
+                    view=view,
                     accept=True,
                 )
         if on_commit is not None:

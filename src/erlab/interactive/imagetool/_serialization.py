@@ -39,6 +39,33 @@ _STALE_BACKEND_ENCODING_KEYS = frozenset(
 )
 
 
+def calculation_chunks(dataset: xr.Dataset) -> str:
+    """Record each calculation array's chunks independently of HDF5 storage."""
+    return json.dumps(
+        [
+            (encode_attr_key(name), variable.chunks)
+            for name, variable in dataset.variables.items()
+        ]
+    )
+
+
+def restore_calculation_chunks(dataset: xr.Dataset, serialized: str) -> xr.Dataset:
+    """Restore the NumPy or Dask input used for each variable."""
+    layouts = {decode_attr_key(name): chunks for name, chunks in json.loads(serialized)}
+    # The workspace store may add dimension coordinates for a shared HDF5 group.
+    dataset = dataset.drop_vars(
+        [name for name in dataset.coords if name not in layouts]
+    )
+    for name, chunks in layouts.items():
+        variable = dataset.variables[name]
+        if chunks is None:
+            dataset[name] = variable.copy(deep=False).load()
+        else:
+            layout = dict(zip(variable.dims, map(tuple, chunks), strict=True))
+            dataset[name] = variable.chunk(layout)
+    return dataset
+
+
 def restore_legacy_nonuniform_data(
     data: xr.DataArray, saved_version: str
 ) -> xr.DataArray:

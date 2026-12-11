@@ -16,6 +16,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
+from erlab._provenance._graph import DisplayFilter
 from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
@@ -28,6 +29,7 @@ from erlab._provenance._operations import (
     AssignScalarCoordOperation,
     ImageToolSelectionSourceBinding,
 )
+from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
 from erlab.interactive.imagetool import _kspace_conversion
 from erlab.interactive.imagetool._mainwindow import ImageTool
@@ -927,6 +929,7 @@ class _ActionsController:
         error_text = "Batch filter failed before changing data."
         target: int | str | None = None
         try:
+            execution = ExecutionSettings.capture()
             with tempfile.TemporaryDirectory(prefix="erlab-filter-") as directory:
                 plan: list[
                     tuple[
@@ -947,7 +950,7 @@ class _ActionsController:
                         continue
                     filtered = slicer_area._filter_operation_result_for_data(
                         slicer_area._data,
-                        operation,
+                        DisplayFilter(operation, slicer_area._data.dims, execution),
                         tuple(slicer_area.data.dims),
                     )
                     if filtered.chunks is not None:
@@ -987,7 +990,7 @@ class _ActionsController:
                         # child. Its staged result belongs to a different source.
                         filtered = slicer_area._filter_operation_result_for_data(
                             slicer_area._data,
-                            operation,
+                            DisplayFilter(operation, slicer_area._data.dims, execution),
                             tuple(slicer_area.data.dims),
                         )
                     elif path is not None:
@@ -1016,10 +1019,11 @@ class _ActionsController:
                         if op is None:
                             area.apply_filter_operation(None, emit_edited=edited)
                             return
+                        view = DisplayFilter(op, area._data.dims, execution)
                         area._apply_filter_result(
                             typing.cast("xr.DataArray", result),
-                            area._filter_func_from_operation(op),
-                            operation=op,
+                            view.apply,
+                            view=view,
                             accept=True,
                             emit_edited=edited,
                         )

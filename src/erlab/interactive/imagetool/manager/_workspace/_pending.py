@@ -30,6 +30,7 @@ from erlab._provenance._model import (
     parse_tool_provenance_operation,
 )
 from erlab._provenance._operations import TransposeOperation
+from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._colorlevels import resolve_image_levels
@@ -226,7 +227,7 @@ class _PendingWorkspacePayloads:
         return data.transpose(*ordered_dims, transpose_coords=True)
 
     @staticmethod
-    def _saved_display_filter(raw_state: object) -> tuple[object, object]:
+    def _saved_display_filter(raw_state: object) -> tuple[object, object, object]:
         if isinstance(raw_state, bytes):
             with contextlib.suppress(UnicodeDecodeError):
                 raw_state = raw_state.decode()
@@ -237,8 +238,12 @@ class _PendingWorkspacePayloads:
                 logger.debug("Ignoring invalid pending ImageTool state", exc_info=True)
             else:
                 if isinstance(state, collections.abc.Mapping):
-                    return state.get("filter_operation"), state.get("filter_input_dims")
-        return None, None
+                    return (
+                        state.get("filter_operation"),
+                        state.get("filter_input_dims"),
+                        state.get("filter_execution"),
+                    )
+        return None, None, None
 
     def _pending_coordinate_check(
         self, check: Callable[[xr.DataArray], str | None]
@@ -292,7 +297,7 @@ class _PendingWorkspacePayloads:
 
     @staticmethod
     def _parse_saved_filter(
-        filter_payload: object, input_dims: object
+        filter_payload: object, input_dims: object, options: object = None
     ) -> DisplayFilter | ToolProvenanceOperation | None:
         if filter_payload is None:
             return None
@@ -307,24 +312,28 @@ class _PendingWorkspacePayloads:
         if input_dims is not None and (
             dims := TransposeOperation.model_validate({"dims": input_dims}).dims
         ):
-            return DisplayFilter(operation, dims)
+            if options is None:
+                return DisplayFilter(operation, dims)
+            if not isinstance(options, dict):
+                raise TypeError("Invalid saved filter execution settings")
+            return DisplayFilter(
+                operation, dims, ExecutionSettings.from_options(options)
+            )
         return operation
 
     @classmethod
     def _apply_pending_workspace_filter(
-        cls, data: xr.DataArray, filter_payload: object, input_dims: object = None
+        cls,
+        data: xr.DataArray,
+        filter_payload: object,
+        input_dims: object = None,
+        options: object = None,
     ) -> xr.DataArray:
-        filter_ = cls._parse_saved_filter(filter_payload, input_dims)
+        filter_ = cls._parse_saved_filter(filter_payload, input_dims, options)
         if filter_ is None:
             return data
         source_shape = tuple(data.sizes[dim] for dim in data.dims)
-        if isinstance(filter_, DisplayFilter):
-            filter_source = data.transpose(*filter_.input_dims)
-            operation = filter_.operation
-        else:
-            filter_source = data
-            operation = filter_
-        filtered = operation.apply(filter_source)
+        filtered = filter_.apply(data)
         if filtered.ndim != data.ndim or set(filtered.dims) != set(data.dims):
             raise ValueError("Pending filter changed data dimensions")
         expected_shape = tuple(data.sizes[dim] for dim in filtered.dims)
@@ -388,9 +397,14 @@ class _PendingWorkspacePayloads:
         )
         if _persistence_constants.ITOOL_DATA_NAME not in ds:
             raise ValueError("Pending workspace payload has no ImageTool data")
-        data = ds[_persistence_constants.ITOOL_DATA_NAME].rename(name)
         if attrs is None:
             attrs = ds.attrs
+        if (
+            data_role == "displayed"
+            and (layout := attrs.get("itool_filter_chunks")) is not None
+        ):
+            ds = _serialization.restore_calculation_chunks(ds, layout)
+        data = ds[_persistence_constants.ITOOL_DATA_NAME].rename(name)
         data = _serialization.restore_legacy_nonuniform_data(
             data, str(attrs.get("erlab_version", "0.0.0"))
         )

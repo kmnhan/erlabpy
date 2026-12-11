@@ -312,6 +312,8 @@ class BaseImageTool(QtWidgets.QMainWindow):
             "itool_window_state": _qt_state.qt_window_state_json(self),
             "erlab_version": erlab.__version__,
         }
+        if state.get("filter_operation") is not None:
+            attrs["itool_filter_chunks"] = _serialization.calculation_chunks(ds)
         if spec is not None:
             attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = json.dumps(
                 spec.model_dump(mode="json")
@@ -356,6 +358,8 @@ class BaseImageTool(QtWidgets.QMainWindow):
                 f"({saved_version}) than the current version "
                 f"({erlab.__version__}). Some features may not be supported.",
             )
+        if (layout := ds.attrs.get("itool_filter_chunks")) is not None:
+            ds = _serialization.restore_calculation_chunks(ds, layout)
         name = ds.attrs["itool_name"]
         name = None if name == "" else name
         tool = cls(
