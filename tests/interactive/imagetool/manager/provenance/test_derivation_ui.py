@@ -4039,7 +4039,10 @@ def test_workspace_replays_recorded_settings_and_file_versions(
         xr.testing.assert_identical(result.data_for_role("source"), expected)
 
 
-def test_duplicate_interpolation_branch_keeps_its_inputs(qtbot, interpolation_tools):
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
+def test_duplicate_interpolation_branch_keeps_its_inputs(
+    qtbot, interpolation_tools, tmp_path, reopen
+):
     from erlab._provenance import Follow, Recipe
     from erlab._provenance._operations import InterpolationFromInputOperation
 
@@ -4059,6 +4062,15 @@ def test_duplicate_interpolation_branch_keeps_its_inputs(qtbot, interpolation_to
         ),
     )
     manager._node_for_target(uid).slicer_area.transpose_act.trigger()
+    if reopen:
+        workspace = tmp_path / "branch.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source, target = (manager._node_for_target(i) for i in (0, 1))
+        graph = manager._operations.graph
     duplicate = manager._node_for_target(manager.duplicate_imagetool(source.index))
     (copied_uid,) = duplicate._childtool_indices
     result = manager._node_for_target(copied_uid)
@@ -4068,6 +4080,20 @@ def test_duplicate_interpolation_branch_keeps_its_inputs(qtbot, interpolation_to
         result.data_for_role("displayed"), raw.interp_like(grid).transpose()
     )
 
+    if reopen:
+        from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+        manager.remove_imagetool(source.index)
+        # Removing another window collects the original branch's unused checkpoints.
+        spare = manager.add_imagetool(
+            itool(raw, manager=False, execute=False), show=False
+        )
+        manager.remove_imagetool(spare)
+        xr.testing.assert_identical(
+            ToolsNamespace(manager).checkpoint(graph.current_revision(copied_uid)),
+            raw.interp_like(grid).transpose(),
+        )
+
     updated = (raw + 10).rename(raw.name)
     duplicate.slicer_area.replace_source_data(updated)
     graph.set_auto(copied_uid, enabled=True)
@@ -4076,11 +4102,12 @@ def test_duplicate_interpolation_branch_keeps_its_inputs(qtbot, interpolation_to
         result.data_for_role("displayed"),
         updated.interp_like(grid, method="nearest").transpose(),
     )
-    assert graph.is_stale(uid)
-    xr.testing.assert_identical(
-        manager._node_for_target(uid).data_for_role("displayed"),
-        raw.interp_like(grid).transpose(),
-    )
+    if not reopen:
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(
+            manager._node_for_target(uid).data_for_role("displayed"),
+            raw.interp_like(grid).transpose(),
+        )
 
 
 def test_imported_interpolation_refreshes_only_its_own_inputs(

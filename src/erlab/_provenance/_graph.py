@@ -76,7 +76,7 @@ class DisplayFilter:
         )
 
 
-_Payload: typing.TypeAlias = xr.DataArray | Callable[[], xr.DataArray]
+_Payload: typing.TypeAlias = xr.DataArray | Callable[[str], xr.DataArray]
 
 
 @dataclass(eq=False, slots=True, weakref_slot=True)
@@ -102,7 +102,9 @@ class _VisibleRevision:
 
     @property
     def data(self) -> xr.DataArray:
-        return self.payload() if callable(self.payload) else self.payload
+        if callable(self.payload):
+            return self.payload(self.stored.record.revision_id)
+        return self.payload
 
 
 _Mode: typing.TypeAlias = typing.Literal["displayed", "refresh", "reload"]
@@ -1840,7 +1842,7 @@ class ProvenanceGraph:
                 key, payload = step
                 result.values[binding] = (
                     key,
-                    payload() if callable(payload) else payload,
+                    payload(key) if callable(payload) else payload,
                 )
             elif isinstance(step, Binding):
                 if (

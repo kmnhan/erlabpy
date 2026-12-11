@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import typing
 import uuid
 from graphlib import TopologicalSorter
@@ -328,7 +327,7 @@ class GraphDocument(_Record):
                 DataRevision(key, producer, checkpointed, backing),
                 revision(saved_revision.producer_id),
                 stored_recipe,
-                functools.partial(checkpoint, key) if checkpointed else None,
+                checkpoint if checkpointed else None,
                 (),
                 None
                 if view is None
@@ -395,11 +394,7 @@ class GraphDocument(_Record):
                 next_order + saved_entry.order,
                 source,
             )
-            staged._bind_entry(
-                entry,
-                functools.partial(checkpoint, source),
-                functools.partial(checkpoint, shown),
-            )
+            staged._bind_entry(entry, checkpoint, checkpoint)
             if saved_entry.stale:
                 staged._stale.add(uid)
         for uid, entry in staged._entries.items():
