@@ -9,6 +9,7 @@ from __future__ import annotations
 
 __all__ = ["FeSuMaLoader"]
 
+import itertools
 import pathlib
 import typing
 from collections.abc import Mapping
@@ -527,8 +528,7 @@ class FeSuMaLoader(LoaderBase):
                     "FeSuMa source chunk size must be a positive integer or -1"
                 )
             blocks = []
-            for start in range(0, count, block_size):
-                block_paths = dataset_paths[start : start + block_size]
+            for block_paths in itertools.batched(dataset_paths, block_size):
                 block = delayed(_read_images)(path, block_paths, image_shape, dtype)
                 blocks.append(
                     da.from_delayed(
