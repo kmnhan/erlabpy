@@ -66,6 +66,7 @@ from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
     _ProvenanceReorderListModel,
     _ProvenanceReorderListView,
 )
+from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
@@ -85,6 +86,168 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _set_aggregate,
     _set_provenance_steps_clipboard,
 )
+
+
+def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tmp_path):
+    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+
+    path = tmp_path / "sample.nc"
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="sample")
+    data.to_netcdf(path, engine="h5netcdf")
+    latest = (data + 100).rename("sample")
+    with manager_context() as manager:
+        store = manager._provenance_revisions
+        revision = store.add(data, _manager_replay_file_spec(path))
+        edges = tuple(
+            ScriptInput(
+                name=name,
+                node_uid="closed",
+                revision_id=revision,
+                provenance_from_revision=True,
+                source_spec=full_data(IselOperation(kwargs={"y": slice(lo, lo + 2)})),
+            )
+            for name, lo in (("low", 0), ("high", 2))
+        )
+        spec = script(
+            ScriptCodeOperation(label="Combine halves", code="result = low + high"),
+            start_label="Add detector halves",
+            active_name="result",
+            script_inputs=edges,
+        )
+        expected = (data[:, :2] + data[:, 2:]).rename(data.name)
+        tool = _add_file_replay_tool(manager, expected, spec)
+        assert (
+            manager_source_labels.script_input_source_label(manager, edges[0])
+            == path.name
+        )
+        resolve = Mock(wraps=store.input_producer)
+        graph, output = spec._generated_replay_graph(input_provenance_resolver=resolve)
+        assert resolve.call_count == 1
+        code = emit_replay_code(
+            graph,
+            output_name=output,
+            include_framework_imports=True,
+            publish_output=True,
+        )
+        assert code.count("load_dataarray(") == 1
+        namespace = {}
+        exec(code, namespace)  # noqa: S102
+        xr.testing.assert_identical(namespace[output], expected)
+
+        latest.to_netcdf(path, engine="h5netcdf")
+        lineage = manager._lineage_controller
+        assert lineage._input_resolution_plan(edges).unavailable_reason is None
+        recorded = lineage._rebuild_script_provenance(
+            spec, prefer_recorded_revisions=True
+        )
+        xr.testing.assert_identical(recorded.data, expected)
+        updated = lineage._rebuild_script_provenance(spec)
+        refreshed = latest[:, :2] + latest[:, 2:]
+        xr.testing.assert_identical(updated.data, refreshed)
+        for edge in updated.provenance_spec.script_inputs:
+            assert edge.producer_revision_id is not None
+            assert edge.provenance_spec is None
+            xr.testing.assert_identical(
+                updated.revisions.resolve_data(edge.revision_id), latest
+            )
+            assert edge.resolved_revision_id != edge.revision_id
+            selected = updated.revisions.get(edge.resolved_revision_id).provenance_spec
+            xr.testing.assert_identical(
+                replay_file_provenance(selected),
+                latest.isel(y=slice(0, 2) if edge.name == "low" else slice(2, 4)),
+            )
+        export = tmp_path / "standalone.h5"
+        tool.to_file(export)
+
+    reopened = erlab.interactive.imagetool.ImageTool.from_file(export)
+    qtbot.addWidget(reopened)
+    assert all(
+        edge.provenance_spec and not edge.provenance_from_revision
+        for edge in reopened.provenance_spec.script_inputs
+    )
+    xr.testing.assert_identical(
+        replay_script_provenance(
+            reopened.provenance_spec, {}, authorize=_authorize_execution
+        ),
+        refreshed,
+    )
+
+
+def test_compact_reload_uses_its_own_revision_code_approval(
+    manager_context, tmp_path, monkeypatch
+):
+    from erlab.interactive._code_trust import (
+        execution_capability_allows,
+        untrusted_document_trust,
+    )
+    from erlab.interactive.imagetool._provenance._trust import (
+        provenance_code_trust_entries,
+    )
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    path = tmp_path / "raw.nc"
+    data.to_netcdf(path, engine="h5netcdf")
+    producer = script(
+        ScriptCodeOperation(
+            label="Double", code="import math\nresult = raw * math.sqrt(4)"
+        ),
+        primary_input="raw",
+        active_name="result",
+        start_label="Double",
+        script_inputs=(
+            ScriptInput(name="raw", provenance_spec=_manager_replay_file_spec(path)),
+        ),
+    )
+    with manager_context() as manager:
+        store = manager._provenance_revisions
+        nodes = []
+        for _ in range(2):
+            revision = store.add(2 * data, producer)
+            spec = script(
+                RenameOperation(name="doubled"),
+                start_label="Rename channel",
+                primary_input="data",
+                active_name="result",
+                script_inputs=(
+                    ScriptInput(
+                        name="data", revision_id=revision, provenance_from_revision=True
+                    ),
+                ),
+            )
+            _add_file_replay_tool(manager, (2 * data).rename("doubled"), spec)
+            nodes.append(manager._node_for_target(len(nodes)))
+        controller = manager._workspace_controller
+        controller._set_workspace_code_trust(
+            untrusted_document_trust(current_workspace_code_trust_manifest(manager))
+        )
+        approved = nodes[0].provenance_spec.replay_inputs[0].revision_id
+        entries = provenance_code_trust_entries(
+            producer, location_prefix=f"revisions/{approved}/provenance"
+        )
+        with controller.local_code_edit(entries, edited_entries=entries):
+            pass
+        monkeypatch.setattr(
+            store,
+            "portable_spec",
+            lambda *_: pytest.fail("Authorization expanded the revision tree"),
+        )
+        for index, node in enumerate(nodes):
+            manifest, capability = node.imagetool._provenance_code_authorization()
+            assert execution_capability_allows(capability, manifest.entries) is (
+                index == 0
+            )
+        lineage = manager._lineage_controller
+        result = lineage._rebuild_script_provenance(
+            nodes[0].provenance_spec, target_node_uid=nodes[0].uid
+        )
+        xr.testing.assert_identical(result.data, (2 * data).rename("doubled"))
+        with pytest.raises(_TrustedProvenanceReplayCancelled):
+            lineage._rebuild_script_provenance(
+                nodes[1].provenance_spec, target_node_uid=nodes[1].uid
+            )
 
 
 def _composed_reorder_file_spec(file_path: pathlib.Path) -> ToolProvenanceSpec:
@@ -1901,6 +2064,7 @@ def test_manager_provenance_reorder_controller_tracks_dependencies_and_targets(
             return f"token-{role}"
 
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _tool_graph=types.SimpleNamespace(nodes={"available": _Dependency()}),
         _workspace_controller=types.SimpleNamespace(
             issue_code_execution_capability=lambda entries, **_kwargs: (
@@ -2250,6 +2414,7 @@ def test_manager_provenance_reorder_session_rejects_each_stale_input(
     )
     parent = types.SimpleNamespace(snapshot_token=parent_revision)
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _tool_graph=types.SimpleNamespace(nodes={"node": node, "parent": parent}),
         _parent_node=lambda _node: parent,
     )

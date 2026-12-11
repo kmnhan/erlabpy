@@ -1432,6 +1432,7 @@ def test_manager_source_bound_derivation_rows_are_metadata_only(
     )
     child.manager = types.SimpleNamespace(
         _parent_node=lambda _node: parent,
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _lineage_controller=types.SimpleNamespace(
             _has_recorded_script_input=lambda _item: False
         ),
@@ -1581,23 +1582,18 @@ def test_manager_provenance_lightweight_helper_edges() -> None:
         type_badge_text="",
         name="",
     )
-    panel = types.SimpleNamespace(
-        _manager=types.SimpleNamespace(
-            _tool_graph=types.SimpleNamespace(
-                nodes={"parent": parent},
-                root_wrappers={},
-                node_path=lambda _node: None,
-            )
-        )
+    manager = types.SimpleNamespace(
+        _tool_graph=types.SimpleNamespace(
+            nodes={"parent": parent},
+            root_wrappers={},
+            node_path=lambda _node: None,
+        ),
+        _provenance_revisions=_ProvenanceRevisionStore(),
     )
-
-    assert (
-        manager_details_panel._DetailsPanelController._script_input_current_node_label(
-            typing.cast("typing.Any", panel),
-            child,
-        )
-        == "ImageTool child"
+    panel = manager_details_panel._DetailsPanelController(
+        typing.cast("typing.Any", manager)
     )
+    assert panel._script_input_current_node_label(child) == "ImageTool child"
 
     script_input_row = _ProvenanceDisplayRow(
         DerivationEntry("Use data_0 from Input", None),
@@ -1608,14 +1604,14 @@ def test_manager_provenance_lightweight_helper_edges() -> None:
         script_input_path=(0,),
     )
     assert (
-        manager_details_panel._DetailsPanelController._script_input_for_row(
+        panel._script_input_for_row(
             full_data(),
             script_input_row,
         )
         is None
     )
     assert (
-        manager_details_panel._DetailsPanelController._script_input_for_row(
+        panel._script_input_for_row(
             script(
                 start_label="Run script",
                 active_name="derived",

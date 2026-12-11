@@ -5,19 +5,26 @@ import typing
 from collections import deque
 from collections.abc import Callable, Mapping
 
+from erlab._provenance._model import ScriptInput
+
 if typing.TYPE_CHECKING:
-    from erlab._provenance._model import ScriptInput
     from erlab.interactive.imagetool.manager import ImageToolManager
 
 
-def _recorded_file_basename(script_input: ScriptInput) -> str | None:
+def _recorded_file_basename(
+    manager: ImageToolManager, script_input: ScriptInput
+) -> str | None:
+    revisions: set[str] = set()
+    if (revision := script_input.producer_revision_id) is not None:
+        revisions.add(revision)
+        script_input = manager._provenance_revisions.resolve_input(script_input)
     pending = deque((script_input.provenance_spec, script_input.source_spec))
-    seen: set[int] = set()
+    seen: dict[int, Mapping] = {}
     while pending:
         payload = pending.popleft()
         if not isinstance(payload, Mapping) or id(payload) in seen:
             continue
-        seen.add(id(payload))
+        seen[id(payload)] = payload
         file_source = payload.get("file_load_source")
         if isinstance(file_source, Mapping):
             path = file_source.get("path")
@@ -37,7 +44,19 @@ def _recorded_file_basename(script_input: ScriptInput) -> str | None:
                 else None
             )
         if isinstance(nested, Mapping):
-            pending.extend((nested.get("provenance_spec"), nested.get("source_spec")))
+            revision = nested.get("revision_id")
+            if nested.get("provenance_from_revision") and isinstance(revision, str):
+                if revision in revisions:
+                    continue
+                revisions.add(revision)
+                item = manager._provenance_revisions.resolve_input(
+                    ScriptInput.model_validate(nested)
+                )
+                pending.extend((item.provenance_spec, item.source_spec))
+            else:
+                pending.extend(
+                    (nested.get("provenance_spec"), nested.get("source_spec"))
+                )
     return None
 
 
@@ -61,7 +80,7 @@ def script_input_source_label(
         if node.is_imagetool:
             return "ImageTool child"
         return node.type_badge_text or node.name or "Tool"
-    basename = _recorded_file_basename(script_input)
+    basename = _recorded_file_basename(manager, script_input)
     if basename is not None:
         return basename
     if retained_input_resolver is not None and retained_input_resolver(script_input):

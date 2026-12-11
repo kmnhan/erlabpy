@@ -59,6 +59,7 @@ from erlab.interactive.imagetool.manager import replace_data
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
+from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
@@ -975,7 +976,10 @@ def test_manager_metadata_missing_script_input_uses_neutral_label(
 def test_manager_copy_selected_derivation_code_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = types.SimpleNamespace(_selected_derivation_code=lambda: "derived = data")
+    manager = types.SimpleNamespace(
+        _selected_derivation_code=lambda: "derived = data",
+        _provenance_revisions=_ProvenanceRevisionStore(),
+    )
     controller = manager_details_panel._DetailsPanelController(
         typing.cast("typing.Any", manager)
     )
@@ -1016,6 +1020,8 @@ def test_manager_unavailable_replay_details_skip_replayable_script_inputs() -> N
         seed_code="derived = xr.DataArray([1.0], dims=('x',))",
         active_name="derived",
     )
+    store = _ProvenanceRevisionStore()
+    revision = store.add(spec=source_spec)
     spec = script(
         ScriptCodeOperation(
             label="Run opaque code",
@@ -1028,7 +1034,8 @@ def test_manager_unavailable_replay_details_skip_replayable_script_inputs() -> N
             ScriptInput(
                 name="data_3",
                 label="ImageTool 3: D10cu",
-                provenance_spec=source_spec,
+                revision_id=revision,
+                provenance_from_revision=True,
             ),
         ),
     )
@@ -1042,6 +1049,7 @@ def test_manager_unavailable_replay_details_skip_replayable_script_inputs() -> N
         typing.cast(
             "typing.Any",
             types.SimpleNamespace(
+                _provenance_revisions=store,
                 _tool_graph=types.SimpleNamespace(nodes={}),
                 _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
                 _lineage_controller=types.SimpleNamespace(
@@ -1989,6 +1997,88 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
             operation.apply_with_inputs(destination, {"target": changed_grid}),
         )
         assert manager.dependency_status_for_uid(destination_node.uid) == "current"
+
+
+def test_copied_interpolation_uses_file_backed_target_history_in_another_manager(
+    qtbot, manager_context, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("x", "y"),
+        coords={"x": [0, 1, 2, 3], "y": [0, 1, 2]},
+        name="signal",
+    )
+    grid = scan.isel(x=[0, 2], y=[0, 2]).rename("grid")
+    destination = (scan * 10).rename("other")
+    mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+    with manager_context() as manager:
+        for array in (scan, grid):
+            path = tmp_path / f"{array.name}.h5"
+            array.to_netcdf(path, engine="h5netcdf")
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(handler.sigFinished, timeout=10000):
+                handler.start()
+        source = manager._node_for_target(0)
+        target = manager._node_for_target(1)
+        for dimensions in (("x",), None):
+            uid = manager._operations.submit(
+                InterpolationFromInputOperation(dimensions=dimensions),
+                {"data": source.uid, "target": target.uid},
+                placement="detach",
+                make_window=lambda data: itool(data, manager=False, execute=False),
+                output_name="interpolated",
+            )
+            target = manager._node_for_target(uid)
+        select_tools(manager, [3])
+        manager._update_info()
+        spec = target.provenance_spec
+        tree = manager.metadata_derivation_list
+        (row_index,) = [
+            index
+            for index in range(tree.conceptual_count())
+            if (item := tree.conceptual_item(index)) is not None
+            and (
+                row := item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+            )
+            and row.edit_ref is not None
+            and not row.script_input_path
+            and isinstance(
+                spec._operation_for_ref(row.edit_ref), InterpolationFromInputOperation
+            )
+        ]
+        select_metadata_rows(manager, [row_index])
+        manager._copy_selected_derivation_code()
+        payload_bytes = bytes(
+            QtWidgets.QApplication.clipboard().mimeData().data(mime_type)
+        )
+        assert payload_bytes
+
+    with manager_context() as receiver:
+        receiver._workspace_controller.local_code_edit = _authorize_local_edit
+        index = receiver.add_imagetool(
+            itool(destination, manager=False, execute=False), show=False
+        )
+        select_tools(receiver, [index])
+        receiver._update_info()
+        mime = QtCore.QMimeData()
+        mime.setData(mime_type, payload_bytes)
+        QtWidgets.QApplication.clipboard().setMimeData(mime)
+
+        def fail_paste(_title, error, **kwargs):
+            raise error
+
+        monkeypatch.setattr(
+            receiver._provenance_edit_controller, "_show_failed", fail_paste
+        )
+        receiver._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(
+            receiver._node_for_target(index).current_source_data(),
+            destination.interp(x=grid.x),
+        )
 
 
 def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(

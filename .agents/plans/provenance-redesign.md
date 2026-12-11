@@ -1,6 +1,30 @@
 # ImageTool provenance redesign
 
-## Current goal and acceptance
+## Framework fixes before further operation ports
+
+- Replay an archived revision from its recorded application. Refresh uses its current
+  recipe. Verify both values and execute the archived revision's notebook code.
+- Resolve open and closed inputs consistently. Historical edits must report stale
+  inputs, and closing the last blocking window must resume queued Auto work.
+- Keep the producer when a managed result is transposed. Check the displayed array,
+  its copied Python, Undo and Redo, the next Refresh and the Auto setting.
+  A filter must keep the dimension order in which it was applied, including after
+  reopening the result. Float32 Gaussian filtering exposes a change in that order.
+- Keep one compatibility record per revision. Check shared interpolation operands,
+  workspace reopen, clipboard transfer and standalone ImageTool files. Importing
+  the same workspace twice must keep the two sets of window bindings independent.
+  A console assignment that removes a self-reference must still track upstream
+  inputs. Keep extension requirements and code approvals tied to the recorded owner.
+- Use the original worker context when evaluating deferred extensions. Compute the
+  same chunks after changing the caller's working directory and module search path.
+
+An 11-step interpolation chain with two original file inputs saved 13 distinct
+input and result revisions. The final producer occupied 987 bytes of compact
+JSON and referred directly to its two operands. After an upstream signal changed,
+Copy Full Code from the reopened workspace emitted 11 interpolation calls and
+reproduced the original displayed array.
+
+## Earlier framework milestones
 
 The integrated review at `7de1ab29` found cases where the Manager, graph
 and extension worker used different inputs for one action. The steps below

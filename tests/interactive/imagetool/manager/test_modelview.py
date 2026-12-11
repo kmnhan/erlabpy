@@ -336,10 +336,10 @@ def test_dependency_tracker_cache_follows_node_identity_and_revision(
     ref_scans = 0
     original_refs = manager_dependency.script_inputs_dependency_refs
 
-    def _record_refs(script_inputs):
+    def _record_refs(script_inputs, **kwargs):
         nonlocal ref_scans
         ref_scans += 1
-        return original_refs(script_inputs)
+        return original_refs(script_inputs, **kwargs)
 
     monkeypatch.setattr(
         manager_dependency,

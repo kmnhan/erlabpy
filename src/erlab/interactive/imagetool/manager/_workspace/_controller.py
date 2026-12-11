@@ -388,6 +388,36 @@ class _WorkspaceController:
             | extra_roots
         )
 
+    @contextlib.contextmanager
+    def remap_provenance_owners(
+        self, transform: Callable[[ToolProvenanceSpec], ToolProvenanceSpec]
+    ) -> Iterator[bool]:
+        """Replace shared recipes once and update their owners as one transaction."""
+        revisions = self._manager._provenance_revisions
+        roots = workspace_revisions.retained_revision_ids(
+            self._manager, include_retained_roots=False
+        )
+        with revisions.normalize_provenance_revisions(transform, roots=roots) as ids:
+
+            def remap(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+                return _remap_provenance_revision_ids(transform(spec), ids)
+
+            applied = []
+            try:
+                for node in tuple(self._manager._tool_graph.nodes.values()):
+                    snapshot, changed = node.remap_provenance_owners(
+                        remap, revision_ids=ids
+                    )
+                    if changed:
+                        applied.append((node, snapshot))
+                yield bool(applied)
+                for node, _snapshot in applied:
+                    node.commit_provenance_owner_remap()
+            except Exception:
+                for node, snapshot in reversed(applied):
+                    node.restore_provenance_owners(snapshot)
+                raise
+
     def _normalize_approved_workspace_provenance(self) -> None:
         """Adopt data-only fit payloads across all approved provenance owners."""
         previous = self._manager._workspace_state.code_trust
@@ -405,8 +435,6 @@ class _WorkspaceController:
         if capability is None:
             return
         normalize = provenance_spec_normalizer(authorization=capability)
-        revisions = self._manager._provenance_revisions
-        applied: list[tuple[typing.Any, typing.Any]] = []
         try:
             with (
                 contextlib.ExitStack() as staged,
@@ -414,29 +442,8 @@ class _WorkspaceController:
                     execution_entries=manifest.entries, adopt_derived_entries=True
                 ),
             ):
-                revision_ids = staged.enter_context(
-                    revisions.normalize_provenance_revisions(
-                        normalize,
-                        roots=workspace_revisions.retained_revision_ids(
-                            self._manager, include_retained_roots=False
-                        ),
-                    )
-                )
-
-                def remap(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
-                    return _remap_provenance_revision_ids(normalize(spec), revision_ids)
-
-                for node in tuple(self._manager._tool_graph.nodes.values()):
-                    snapshot, changed = node.remap_provenance_owners(
-                        remap, revision_ids=revision_ids
-                    )
-                    if changed:
-                        applied.append((node, snapshot))
-                for node, _snapshot in applied:
-                    node.commit_provenance_owner_remap()
+                staged.enter_context(self.remap_provenance_owners(normalize))
         except Exception:
-            for node, snapshot in reversed(applied):
-                node.restore_provenance_owners(snapshot)
             self._set_workspace_code_trust(previous)
             raise
 
@@ -751,6 +758,14 @@ class _WorkspaceController:
         location_prefix = (
             f"{self.saving._workspace_node_path_for_node(node)}/provenance"
         )
+        spec = node.passive_displayed_provenance_spec
+        if spec is not None:
+            return workspace_trust.locate_replay_code_entries(
+                self._manager._provenance_revisions,
+                spec,
+                entries,
+                location_prefix=location_prefix,
+            )
         return relocate_manifest_entries(
             create_manifest("erlab.workspace-imagetool-location", 1, entries),
             location_prefix=location_prefix,

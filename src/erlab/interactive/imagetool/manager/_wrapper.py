@@ -336,18 +336,6 @@ def _append_unique_path(paths: list[pathlib.Path], path: str | pathlib.Path) -> 
         paths.append(normalized)
 
 
-def _collect_provenance_file_paths(
-    spec: ToolProvenanceSpec | None,
-    paths: list[pathlib.Path],
-) -> None:
-    if spec is None:
-        return
-    if spec.file_load_source is not None:
-        _append_unique_path(paths, spec.file_load_source.path)
-    for script_input in spec.replay_inputs:
-        _collect_provenance_file_paths(script_input.parsed_provenance_spec(), paths)
-
-
 def _compact_file_suffix(paths: Sequence[pathlib.Path]) -> str:
     if not paths:
         return ""
@@ -1305,7 +1293,15 @@ class _ManagedWindowNode(QtCore.QObject):
         paths: list[pathlib.Path] = []
         if self.imagetool is not None and self.slicer_area._file_path is not None:
             _append_unique_path(paths, self.slicer_area._file_path)
-        _collect_provenance_file_paths(self.displayed_provenance_spec, paths)
+        spec = self.displayed_provenance_spec
+        if spec is not None:
+            if spec.file_load_source is not None:
+                _append_unique_path(paths, spec.file_load_source.path)
+            for _, producer in self.manager._provenance_revisions.walk_input_producers(
+                spec.replay_inputs
+            ):
+                if producer is not None and producer.file_load_source is not None:
+                    _append_unique_path(paths, producer.file_load_source.path)
         return tuple(paths)
 
     @property
@@ -2493,6 +2489,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 rows.extend(
                     parent_provenance.display_rows(
                         _lazy_script_inputs=True,
+                        _input_history=self.manager._provenance_revisions.input_history,
                         source_label_resolver=source_label_resolver,
                     )
                 )
@@ -2502,6 +2499,7 @@ class _ManagedWindowNode(QtCore.QObject):
                     source_spec.display_rows(
                         scope="source",
                         _lazy_script_inputs=True,
+                        _input_history=self.manager._provenance_revisions.input_history,
                         source_label_resolver=source_label_resolver,
                     )
                 )
@@ -2512,6 +2510,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 if provenance_spec is None
                 else provenance_spec.display_rows(
                     _lazy_script_inputs=True,
+                    _input_history=self.manager._provenance_revisions.input_history,
                     source_label_resolver=source_label_resolver,
                 )
             )
@@ -2593,10 +2592,16 @@ class _ManagedWindowNode(QtCore.QObject):
             )
 
             try:
-                compile_replay_graph(provenance_spec, trusted_user_code=True)
+                compile_replay_graph(
+                    provenance_spec,
+                    trusted_user_code=True,
+                    input_provenance_resolver=self.manager._provenance_revisions.input_producer,
+                )
             except ReplayGraphError:
                 return None
-        return provenance_spec._generated_replay_graph()
+        return provenance_spec._generated_replay_graph(
+            input_provenance_resolver=self.manager._provenance_revisions.input_producer
+        )
 
     @property
     def derivation_code(self) -> str | None:

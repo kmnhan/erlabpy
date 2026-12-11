@@ -642,7 +642,7 @@ class _WorkspaceSaver:
                 node.index if isinstance(node, _ImageToolWrapper) else node.uid
             )
             tool = self._manager.get_imagetool(target)
-            ds = tool.to_dataset()
+            ds = tool._state_dataset(None)
             ds.attrs["itool_title"] = node.name
             constructor[f"{path}/imagetool"] = self._annotate_workspace_dataset(
                 ds,

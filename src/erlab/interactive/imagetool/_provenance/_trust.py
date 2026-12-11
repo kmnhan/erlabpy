@@ -29,7 +29,10 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
     from erlab._provenance._model import ScriptInput
-    from erlab.interactive.imagetool._provenance._graph import LiveInputResolver
+    from erlab.interactive.imagetool._provenance._graph import (
+        InputProvenanceResolver,
+        LiveInputResolver,
+    )
 
 
 def _model_fit_parameter_expressions(
@@ -285,6 +288,8 @@ def _stored_spec_code_trust_entries(
     *,
     location_prefix: str,
     include_inputs: bool | Callable[[ScriptInput], bool] = True,
+    input_provenance_resolver: InputProvenanceResolver | None = None,
+    visited_revisions: set[str] | None = None,
 ):
     """Conservatively inventory stored code when a graph cannot compile."""
     parsed = parse_tool_provenance_spec(spec)
@@ -331,18 +336,31 @@ def _stored_spec_code_trust_entries(
                     context=context,
                 )
             )
+    if visited_revisions is None:
+        visited_revisions = set()
     for index, script_input in enumerate(parsed.replay_inputs):
         if not (
             include_inputs(script_input) if callable(include_inputs) else include_inputs
         ):
             continue
-        entries.extend(
-            _stored_spec_code_trust_entries(
-                script_input.parsed_provenance_spec(),
-                location_prefix=f"{location_prefix}/inputs/{index}:{script_input.name}",
-                include_inputs=include_inputs,
+        revision = script_input.producer_revision_id
+        if revision is None or revision not in visited_revisions:
+            if revision is not None:
+                visited_revisions.add(revision)
+            producer = (
+                script_input.parsed_provenance_spec()
+                if input_provenance_resolver is None
+                else input_provenance_resolver(script_input)
             )
-        )
+            entries.extend(
+                _stored_spec_code_trust_entries(
+                    producer,
+                    location_prefix=f"{location_prefix}/inputs/{index}:{script_input.name}",
+                    include_inputs=include_inputs,
+                    input_provenance_resolver=input_provenance_resolver,
+                    visited_revisions=visited_revisions,
+                )
+            )
         entries.extend(
             _stored_spec_code_trust_entries(
                 script_input.parsed_source_spec(),
@@ -350,6 +368,8 @@ def _stored_spec_code_trust_entries(
                     f"{location_prefix}/inputs/{index}:{script_input.name}/source"
                 ),
                 include_inputs=include_inputs,
+                input_provenance_resolver=input_provenance_resolver,
+                visited_revisions=visited_revisions,
             )
         )
     return tuple(entries)
@@ -391,6 +411,7 @@ def provenance_code_trust_entries(
     location_prefix: str,
     external_input_names: set[str] | None = None,
     live_input_resolver: LiveInputResolver | None = None,
+    input_provenance_resolver: InputProvenanceResolver | None = None,
     include_inputs: bool | Callable[[ScriptInput], bool] = True,
 ):
     """Return stored code that can reach a provenance execution boundary."""
@@ -413,6 +434,7 @@ def provenance_code_trust_entries(
             trusted_user_code=True,
             external_inputs=external_inputs or None,
             live_input_resolver=live_input_resolver,
+            input_provenance_resolver=input_provenance_resolver,
             allow_unresolved_inputs=True,
         )
     except (ReplayGraphError, TypeError, ValueError):
@@ -420,6 +442,7 @@ def provenance_code_trust_entries(
             parsed,
             location_prefix=location_prefix,
             include_inputs=include_inputs,
+            input_provenance_resolver=input_provenance_resolver,
         )
     return provenance_replay_graph_code_trust_entries(
         graph,

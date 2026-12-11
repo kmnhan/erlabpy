@@ -214,7 +214,7 @@ class _ProvenanceEditController:
             follow_source = follow_source and owner.follow_source
             if depth == len(row.script_input_path) - 1:
                 return owner.model_copy(update={"follow_source": follow_source})
-            nested = owner.resolved_provenance_spec()
+            nested = self._manager._provenance_revisions.input_history(owner)
             if nested is None:
                 return None
             parent = nested
@@ -259,6 +259,7 @@ class _ProvenanceEditController:
                         "resolved_revision_id": None,
                         "source_spec": None,
                         "fallback_role": "raw",
+                        "provenance_from_revision": False,
                         "provenance_spec": None
                         if spec is None
                         else spec.model_dump(mode="json"),
@@ -288,7 +289,9 @@ class _ProvenanceEditController:
                 index = row.replay_ref.script_input_index
                 if index is None:
                     return None
-                candidate = spec.replay_inputs[index].resolved_provenance_spec()
+                candidate = self._manager._provenance_revisions.input_history(
+                    spec.replay_inputs[index]
+                )
             else:
                 candidate = spec._prefix_through_ref(row.replay_ref)
             if row.revision_id is not None and store.has_data(row.revision_id):
@@ -349,12 +352,13 @@ class _ProvenanceEditController:
             record = store.get(owner.revision_id)
             raw = None if record is None else record.provenance_spec
         else:
-            raw = owner.parsed_provenance_spec()
+            raw = store.input_producer(owner)
         raw_input = owner.model_copy(
             update={
                 "source_spec": None,
                 "resolved_revision_id": None,
                 "fallback_role": "raw",
+                "provenance_from_revision": False,
                 "provenance_spec": None if raw is None else raw.model_dump(mode="json"),
             }
         )
@@ -425,7 +429,9 @@ class _ProvenanceEditController:
             return
         self._manager.add_imagetool(
             tool,
-            provenance_spec=script_input.resolved_provenance_spec(),
+            provenance_spec=self._manager._provenance_revisions.input_history(
+                script_input
+            ),
             show=True,
             activate=True,
         )
@@ -463,6 +469,7 @@ class _ProvenanceEditController:
         for ref in script_input_dependency_refs(
             spec,
             resolved_input=self._manager._lineage_controller._has_recorded_script_input,
+            input_provenance_resolver=self._manager._provenance_revisions.input_producer,
         ):
             key = (ref.node_uid, ref.data_role)
             if key in seen:
@@ -2232,8 +2239,8 @@ class _ProvenanceEditController:
             return spec
         return self._script_input_path_spec(spec, row.script_input_path)
 
-    @staticmethod
     def _script_input_path_spec(
+        self,
         spec: ToolProvenanceSpec,
         path: tuple[int, ...],
     ) -> ToolProvenanceSpec | None:
@@ -2241,7 +2248,9 @@ class _ProvenanceEditController:
         for index in path:
             if index < 0 or index >= len(current.replay_inputs):
                 return None
-            nested = current.replay_inputs[index].resolved_provenance_spec()
+            nested = self._manager._provenance_revisions.input_history(
+                current.replay_inputs[index]
+            )
             if nested is None:
                 return None
             current = nested
@@ -2276,7 +2285,7 @@ class _ProvenanceEditController:
         if index < 0 or index >= len(spec.replay_inputs):
             raise IndexError("Script input provenance path is not available")
         script_input = spec.replay_inputs[index]
-        nested = script_input.resolved_provenance_spec()
+        nested = self._manager._provenance_revisions.input_history(script_input)
         if nested is None:
             raise RuntimeError("Script input does not have replayable provenance")
         replaced = self._replace_script_input_path_spec(
@@ -2293,6 +2302,7 @@ class _ProvenanceEditController:
                 "resolved_revision_id": None,
                 "source_spec": None,
                 "fallback_role": "raw",
+                "provenance_from_revision": False,
                 "provenance_spec": replaced.model_dump(mode="json"),
             }
         )
@@ -2361,7 +2371,7 @@ class _ProvenanceEditController:
         if spec.kind != "script":
             return
         for index, script_input in enumerate(spec.replay_inputs):
-            nested = script_input.resolved_provenance_spec()
+            nested = self._manager._provenance_revisions.input_history(script_input)
             self._append_file_load_targets(
                 targets,
                 node,

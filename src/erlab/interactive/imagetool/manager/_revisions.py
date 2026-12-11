@@ -356,6 +356,7 @@ class _ProvenanceRevisionStore:
         remap: Callable[[ToolProvenanceSpec], ToolProvenanceSpec],
         *,
         roots: Iterable[str],
+        source_owner_uids: Mapping[str, str] | None = None,
     ) -> Iterator[Mapping[str, str]]:
         """Publish normalized revisions and their dependents under new identities."""
         records = {
@@ -396,6 +397,13 @@ class _ProvenanceRevisionStore:
             staged._records[revision_id] = replace(
                 previous,
                 revision_id=revision_id,
+                source_owner_uid=(
+                    previous.source_owner_uid
+                    if source_owner_uids is None or previous.source_owner_uid is None
+                    else source_owner_uids.get(
+                        previous.source_owner_uid, previous.source_owner_uid
+                    )
+                ),
                 provenance_spec=(
                     None
                     if spec is None
@@ -459,6 +467,35 @@ class _ProvenanceRevisionStore:
         if record is None or record.provenance_spec is None:
             return None
         return record.provenance_spec.to_replay_spec()
+
+    def walk_input_producers(
+        self,
+        inputs: Iterable[ScriptInput],
+        *,
+        stop_at_file: bool = False,
+        skip_producer: Callable[[ScriptInput], bool] | None = None,
+    ) -> Iterator[tuple[ScriptInput, ToolProvenanceSpec | None]]:
+        """Yield inputs in depth-first order and expand each shared producer once."""
+        visited: set[str] = set()
+        for root in inputs:
+            pending = [root]
+            while pending:
+                item = pending.pop()
+                if skip_producer is not None and skip_producer(item):
+                    yield item, None
+                    continue
+                revision = item.producer_revision_id
+                if revision is not None:
+                    if revision in visited:
+                        yield item, None
+                        continue
+                    visited.add(revision)
+                producer = self.input_producer(item)
+                yield item, producer
+                if producer is not None and (
+                    not stop_at_file or producer.file_load_source is None
+                ):
+                    pending.extend(reversed(producer.replay_inputs))
 
     def resolve_input(self, item: ScriptInput) -> ScriptInput:
         """Look up one reference for a reader of legacy input specifications."""

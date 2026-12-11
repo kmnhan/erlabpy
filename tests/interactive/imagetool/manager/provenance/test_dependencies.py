@@ -22,6 +22,7 @@ import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
+    FileLoadSource,
     ScriptInput,
     ScriptInputDataRole,
     ToolProvenanceSpec,
@@ -253,6 +254,75 @@ def test_duplicated_subtree_history_keeps_duplicated_source(
         xr.testing.assert_identical(target.current_source_data(), data + 11)
 
 
+@pytest.mark.parametrize("transfer", ["duplicate", "import"])
+def test_transfer_rebases_a_shared_revision_once(manager_context, tmp_path, transfer):
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        window = erlab.interactive.imagetool.ImageTool
+        original = manager._node_for_target(
+            manager.add_imagetool(window(data, _in_manager=True), show=False)
+        )
+        store = manager._provenance_revisions
+        producer = script(
+            ScriptCodeOperation(label="Double", code="result = raw * 2"),
+            start_label="Double the input",
+            active_name="result",
+            script_inputs=(
+                manager._lineage_controller._script_input_for_node(
+                    original, name="raw"
+                ),
+            ),
+        )
+        revision = store.add(2 * data, producer, source_owner_uid=original.uid)
+        spec = script(
+            ScriptCodeOperation(label="Sum", code="result = left + right"),
+            start_label="Sum",
+            active_name="result",
+            script_inputs=tuple(
+                ScriptInput(
+                    name=name, revision_id=revision, provenance_from_revision=True
+                )
+                for name in ("left", "right")
+            ),
+        )
+        manager.add_imagetool_child(
+            window(4 * data, _in_manager=True),
+            original.uid,
+            show=False,
+            provenance_spec=spec,
+        )
+        if transfer == "duplicate":
+            duplicate = manager._node_for_target(
+                manager.duplicate_imagetool(original.index)
+            )
+        else:
+            controller = manager._workspace_controller
+            path = tmp_path / "shared.itws"
+            controller.saving._save_workspace_document(path)
+            assert controller.loading._load_workspace_file(
+                path, replace=False, associate=False, mark_dirty=True, select=False
+            )
+            duplicate = manager._node_for_target(1)
+        result = manager._child_node(duplicate._childtool_indices[0])
+        left, right = result.provenance_spec.replay_inputs
+        assert left.producer_revision_id == right.producer_revision_id
+        assert left.producer_revision_id not in (revision, None)
+        assert store.get(left.revision_id).source_owner_uid == duplicate.uid
+        assert store.input_producer(left).replay_inputs[0].node_uid == duplicate.uid
+        assert (
+            store.get(revision).provenance_spec.replay_inputs[0].node_uid
+            == original.uid
+        )
+        original.slicer_area.replace_source_data(data + 100)
+        manager.get_imagetool(duplicate.index).slicer_area.replace_source_data(
+            data + 10
+        )
+        reloaded = manager._lineage_controller._rebuild_script_provenance(
+            result.provenance_spec
+        )
+        xr.testing.assert_identical(reloaded.data, 4 * (data + 10))
+
+
 def test_input_plan_rejects_missing_captured_input() -> None:
     manager = types.SimpleNamespace(
         _provenance_revisions=_ProvenanceRevisionStore(),
@@ -285,6 +355,7 @@ def test_open_script_input_plan_rejects_invalid_replay() -> None:
         provenance_spec=spec,
     )
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None
         ),
@@ -342,6 +413,7 @@ def test_pending_reload_reports_unreplayable_script() -> None:
         has_replay_source=False,
     )
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None,
             capability_status=lambda *_args, **_kwargs: None,
@@ -1661,7 +1733,9 @@ def test_input_resolution_plan_classifies_each_live_fallback_once(
         active_name="result",
         script_inputs=(live_input,),
     )
-    controller = manager_lineage._LineageController(types.SimpleNamespace())
+    controller = manager_lineage._LineageController(
+        types.SimpleNamespace(_provenance_revisions=_ProvenanceRevisionStore())
+    )
     calls: dict[str, int] = {}
 
     def resolve_live(script_input: ScriptInput, **_kwargs):
@@ -1687,6 +1761,7 @@ def test_pending_script_reload_rejects_missing_recorded_input() -> None:
         script_inputs=(ScriptInput(name="missing"),),
     )
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None,
         ),
@@ -1768,6 +1843,7 @@ def test_owner_replay_source_does_not_resolve_nested_fallback_input() -> None:
         has_replay_source=True,
     )
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None,
             capability_status=lambda *_args, **_kwargs: None,
@@ -6581,6 +6657,114 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
             .qsel.mean("alpha")
             .rename(None),
         )
+
+
+def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatch):
+    path = tmp_path / "scan.h5"
+    revisions = _ProvenanceRevisionStore()
+    revision = revisions.add(
+        spec=script(
+            start_label="Open scan",
+            file_load_source=FileLoadSource(
+                path=str(path), loader_label="test", loader_text="", kwargs_text=""
+            ),
+        )
+    )
+
+    def link(name, revision, **kwargs):
+        return ScriptInput(
+            name=name, revision_id=revision, provenance_from_revision=True, **kwargs
+        )
+
+    shared_count = 6
+    for _ in range(shared_count):
+        revision = revisions.add(
+            spec=script(
+                start_label="Combine inputs",
+                script_inputs=(link("left", revision), link("right", revision)),
+            )
+        )
+    # The matching live edge comes after a pinned edge to the same producer.
+    node = types.SimpleNamespace(
+        is_imagetool=False,
+        provenance_revision=0,
+        tool_script_inputs=(
+            link("pinned", revision, follow_source=False),
+            link("data", revision, node_uid="closed"),
+        ),
+    )
+    graph = types.SimpleNamespace(nodes={"result": node})
+    tracker = manager_dependency._ManagerDependencyTracker(
+        graph, revisions.input_producer
+    )
+    lineage = manager_lineage._LineageController(
+        types.SimpleNamespace(
+            _tool_graph=graph,
+            _dependency_tracker=tracker,
+            _provenance_revisions=revisions,
+        )
+    )
+    reads = []
+    original = revisions.input_producer
+
+    def record_read(item):
+        reads.append(item.producer_revision_id)
+        return original(item)
+
+    monkeypatch.setattr(revisions, "input_producer", record_read)
+    assert not lineage._missing_dependencies_have_recorded_file("result")
+    # One scan finds the missing binding and one checks its recorded file.
+    assert len(reads) <= 2 * (shared_count + 1)
+    path.touch()
+    assert lineage._missing_dependencies_have_recorded_file("result")
+
+
+def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
+    manager_context,
+) -> None:
+    from erlab._provenance._operations import InterpolationFromInputOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("x", "y"),
+        coords={"x": [0, 1], "y": [0, 1, 2]},
+    )
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as manager:
+        source, grid = [
+            manager._node_for_target(manager.add_imagetool(window(data), show=False))
+            for data in (scan, scan.assign_coords(y=[0.0, 0.5, 2.0]))
+        ]
+
+        def interpolate(primary):
+            return manager._node_for_target(
+                manager._operations.submit(
+                    InterpolationFromInputOperation(),
+                    {"data": primary.uid, "target": grid.uid},
+                    placement="detach",
+                    make_window=window,
+                    output_name="interpolated",
+                )
+            )
+
+        previous = interpolate(source)
+        result = interpolate(previous)
+        tools = ToolsNamespace(manager)
+        tools[previous.index].data = tools[result.index]
+        inputs = previous.provenance_spec.replay_inputs
+        assert inputs[0].node_uid is None
+        assert inputs[0].producer_revision_id is not None
+        tracker = manager._dependency_tracker
+        assert {ref.node_uid for ref in tracker.refs_for_uid(previous.uid)} == {
+            source.uid,
+            grid.uid,
+        }
+        assert previous.uid in tracker.dependent_uids(source.uid)
+        assert tracker.would_create_script_input_cycle(source.uid, inputs)
 
 
 @pytest.mark.parametrize("is_imagetool", [False, True])

@@ -386,8 +386,6 @@ class _ManagedOperations:
             binding = bindings[name]
             uid = binding.entry_id if isinstance(binding, Follow) else None
             node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
-            captured = self.revisions.get(revision)
-            source = None if captured is None else captured.provenance_spec
             inputs.append(
                 ScriptInput(
                     name=name,
@@ -400,9 +398,7 @@ class _ManagedOperations:
                     revision_id=revision,
                     resolved_revision_id=revision,
                     data_role="displayed",
-                    provenance_spec=None
-                    if source is None
-                    else source.to_replay_spec().model_dump(mode="json"),
+                    provenance_from_revision=self.revisions.has_provenance(revision),
                 )
             )
         return recipe(

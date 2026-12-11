@@ -45,6 +45,7 @@ from erlab._provenance._operations import (
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import replace_data
+from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     select_child_tool,
@@ -138,13 +139,20 @@ def test_workspace_dependency_rebase_updates_tool_data_references() -> None:
             self.tool_window = _LiveTool()
             self._workspace_tool_data_references = references
 
+        @property
+        def tool_script_inputs(self):
+            return self.tool_window.script_inputs
+
         def _set_workspace_tool_data_references(self, updated) -> None:
             self._workspace_tool_data_references = updated
 
     pending_node = _PendingNode()
     live_node = _LiveNode()
     nodes = {"pending": pending_node, "live": live_node}
-    manager = types.SimpleNamespace(_node_for_target=nodes.__getitem__)
+    manager = types.SimpleNamespace(
+        _node_for_target=nodes.__getitem__,
+        _provenance_revisions=_ProvenanceRevisionStore(),
+    )
     controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))
 
     controller._rebase_node_dependency_refs(nodes, {saved_uid: actual_uid})

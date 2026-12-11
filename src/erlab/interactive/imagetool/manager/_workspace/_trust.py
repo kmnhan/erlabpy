@@ -26,11 +26,13 @@ from erlab.interactive.imagetool._provenance._trust import provenance_code_trust
 
 if typing.TYPE_CHECKING:
     import os
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
+    from erlab._provenance._model import ScriptInput
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._code_trust._core import CodeTrustEntry
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.utils import ToolWindow
 
 WORKSPACE_CODE_TRUST_DOMAIN = "erlab.workspace"
@@ -183,6 +185,33 @@ def _node_code_trust_entries(
     if tool_manifest is not None:
         entries.extend(relocate_manifest_entries(tool_manifest, location_prefix=path))
     return entries
+
+
+def locate_replay_code_entries(
+    store: _ProvenanceRevisionStore,
+    spec: ToolProvenanceSpec,
+    entries: Iterable[CodeTrustEntry],
+    *,
+    location_prefix: str,
+    skip_producer: Callable[[ScriptInput], bool] | None = None,
+) -> tuple[CodeTrustEntry, ...]:
+    """Match executed code to the signed locations of its recorded producers."""
+    requested = {entry.execution_identity() for entry in entries}
+    if not requested:
+        return ()
+    owners = [(location_prefix, spec)]
+    for item, producer in store.walk_input_producers(
+        spec.replay_inputs, skip_producer=skip_producer
+    ):
+        revision = item.producer_revision_id
+        if revision is not None and producer is not None:
+            owners.append((f"revisions/{revision}/provenance", producer))
+    return tuple(
+        entry
+        for prefix, owner in owners
+        for entry in provenance_code_trust_entries(owner, location_prefix=prefix)
+        if entry.execution_identity() in requested
+    )
 
 
 def workspace_code_trust_manifest(

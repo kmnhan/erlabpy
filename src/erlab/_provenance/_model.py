@@ -4383,17 +4383,15 @@ def script_inputs_dependency_refs(
     script_inputs: Sequence[ScriptInput],
     *,
     resolved_input: Callable[[ScriptInput], bool] | None = None,
+    input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+    | None = None,
 ) -> tuple[ScriptInputDependencyRef, ...]:
     """Return the live dependencies selected by named input resolution."""
     refs: list[ScriptInputDependencyRef] = []
-    pending: list[ScriptInput | Mapping[str, typing.Any]] = list(
-        reversed(script_inputs)
-    )
+    visited: set[str] = set()
+    pending = list(reversed(script_inputs))
     while pending:
-        item = pending.pop()
-        script_input = (
-            item if isinstance(item, ScriptInput) else ScriptInput.model_validate(item)
-        )
+        script_input = pending.pop()
         if not script_input.follow_source or (
             resolved_input is not None and resolved_input(script_input)
         ):
@@ -4409,11 +4407,18 @@ def script_inputs_dependency_refs(
                 )
             )
             continue
-        fallback = script_input.provenance_spec
-        if fallback is not None:
-            pending.extend(reversed(fallback.get("script_inputs", ())))
-            if fallback.get("root_input") is not None:
-                pending.append(fallback["root_input"])
+        revision = script_input.producer_revision_id
+        if revision is not None:
+            if revision in visited:
+                continue
+            visited.add(revision)
+        producer = (
+            script_input.parsed_provenance_spec()
+            if input_provenance_resolver is None
+            else input_provenance_resolver(script_input)
+        )
+        if producer is not None:
+            pending.extend(reversed(producer.replay_inputs))
     return tuple(refs)
 
 
@@ -4421,6 +4426,8 @@ def script_input_dependency_refs(
     value: ToolProvenanceSpec | Mapping[str, typing.Any] | None,
     *,
     resolved_input: Callable[[ScriptInput], bool] | None = None,
+    input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+    | None = None,
 ) -> tuple[ScriptInputDependencyRef, ...]:
     """Return live dependency references selected by a provenance spec."""
     spec = parse_tool_provenance_spec(value)
@@ -4428,7 +4435,9 @@ def script_input_dependency_refs(
         ()
         if spec is None
         else script_inputs_dependency_refs(
-            spec.replay_inputs, resolved_input=resolved_input
+            spec.replay_inputs,
+            resolved_input=resolved_input,
+            input_provenance_resolver=input_provenance_resolver,
         )
     )
 

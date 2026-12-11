@@ -38,6 +38,7 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import (
     ImageToolSelectionSourceBinding,
+    InterpolationFromInputOperation,
     IselOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
@@ -62,6 +63,7 @@ from erlab.interactive.imagetool.manager._workspace import (
 )
 from erlab.interactive.kspace import KspaceTool
 from tests.interactive.imagetool.manager.helpers import (
+    _exec_generated_code,
     action_map_by_object_name,
     adopt_workspace_path,
     select_child_tool,
@@ -409,6 +411,87 @@ def test_manager_workspace_restores_revision_history_without_recipe_execution(
         assert len(records) == 2
         assert all(
             record.checkpoint.source.file_path == str(path) for record in records
+        )
+
+
+def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
+    qtbot, tmp_path, manager_context, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("x", "y"),
+        coords={"x": [0, 1, 2, 3], "y": [0, 1, 2]},
+        name="scan",
+    )
+    grid = scan.assign_coords(x=[0.0, 0.5, 2.5, 3.0]).rename("grid")
+    operation = InterpolationFromInputOperation()
+    with manager_context() as manager:
+        uids = []
+        for array in (scan, grid):
+            path = tmp_path / f"{array.name}.h5"
+            array.to_netcdf(path, engine="h5netcdf")
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(handler.sigFinished, timeout=10000):
+                handler.start()
+            uids.append(manager._node_for_target(len(uids)).uid)
+
+        expected = [scan, grid]
+        applications = 5
+        for _ in range(applications):
+            # Each new result reuses the previous two, so expanding either edge
+            # recursively would store the same history more than once.
+            uids.append(
+                manager._operations.submit(
+                    operation,
+                    {"data": uids[-2], "target": uids[-1]},
+                    placement="detach",
+                    make_window=lambda data: itool(data, manager=False, execute=False),
+                    output_name="interpolated",
+                )
+            )
+            expected.append(expected[-2].interp_like(expected[-1]))
+
+        graph = manager._operations.graph
+        ids = [graph.current_revision(uid) for uid in uids]
+        manager._node_for_target(uids[0]).slicer_area.replace_source_data(scan + 100)
+        qtbot.wait_until(lambda: graph.is_stale(uids[-1]))
+        workspace = tmp_path / "shared.itws"
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        records = {
+            record["revision_id"]: record
+            for record in _current_workspace_manifest(workspace)["provenance_revisions"]
+        }
+        for index, revision in enumerate(ids[2:], start=2):
+            spec = parse_tool_provenance_spec(records[revision]["provenance_spec"])
+            assert [item.resolved_revision_id for item in spec.replay_inputs] == ids[
+                index - 2 : index
+            ]
+            assert spec.operations == (operation,)
+        serialized = json.dumps([records[key]["provenance_spec"] for key in ids])
+        assert serialized.count('"op": "interpolate_from_input"') == applications
+
+        assert manager._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager._node_for_target(uids[-1])
+        xr.testing.assert_identical(restored.data_for_role("source"), expected[-1])
+        manager._set_metadata_node(restored)
+        copied = []
+        monkeypatch.setattr(
+            manager,
+            "_prompt_replay_input_name",
+            lambda node: pytest.fail("Both inputs have file origins"),
+        )
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._copy_full_derivation_code()
+        (code,) = copied
+        assert code.count(".interp_like(") == applications
+        xr.testing.assert_identical(
+            _exec_generated_code(code, {})["interpolated"], expected[-1]
         )
 
 

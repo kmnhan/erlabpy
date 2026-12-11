@@ -8046,11 +8046,11 @@ def test_workspace_script_remap_updates_node_provenance_owners(
 
 
 @pytest.mark.parametrize("root_input", [False, True])
-@pytest.mark.parametrize("source_transform", [False, True])
+@pytest.mark.parametrize("history", ["inline", "source", "revision"])
 def test_workspace_script_remap_updates_nested_and_loader_provenance(
     manager_context,
     root_input,
-    source_transform,
+    history,
 ) -> None:
     source_hash = "a" * 64
     operation = ExtensionRoutineOperation(
@@ -8063,8 +8063,8 @@ def test_workspace_script_remap_updates_nested_and_loader_provenance(
     nested = full_data(operation)
     nested_input = ScriptInput(
         name="nested",
-        provenance_spec=full_data() if source_transform else nested,
-        source_spec=nested if source_transform else None,
+        provenance_spec=full_data() if history == "source" else nested,
+        source_spec=nested if history == "source" else None,
     )
     provenance = ToolProvenanceSpec(
         kind="script",
@@ -8089,6 +8089,18 @@ def test_workspace_script_remap_updates_nested_and_loader_provenance(
     )
 
     with manager_context() as manager:
+        store = manager._provenance_revisions
+        if history == "revision":
+            revision = store.add(spec=nested)
+            provenance = provenance.with_replay_inputs(
+                (
+                    ScriptInput(
+                        name="nested",
+                        revision_id=revision,
+                        provenance_from_revision=True,
+                    ),
+                )
+            )
         index = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(xr.DataArray([1.0])),
             show=False,
@@ -8107,9 +8119,12 @@ def test_workspace_script_remap_updates_nested_and_loader_provenance(
         remapped_input = remapped.replay_inputs[0]
         remapped_nested = (
             remapped_input.parsed_source_spec()
-            if source_transform
-            else remapped_input.parsed_provenance_spec()
+            if history == "source"
+            else store.input_producer(remapped_input)
         )
+        if history == "revision":
+            assert remapped_input.provenance_spec is None
+            assert remapped_input.producer_revision_id != revision
         if remapped_nested is None:
             raise RuntimeError("The nested provenance was not retained")
         remapped_operation = typing.cast(
@@ -8237,10 +8252,11 @@ def test_workspace_script_remap_rolls_back_all_node_owners(
         def fail_second_node(
             node: _ManagedWindowNode,
             remap: Callable[[ToolProvenanceSpec], ToolProvenanceSpec],
+            **kwargs,
         ):
             if node is second:
                 raise RuntimeError("remap failed")
-            return original_remap(node, remap)
+            return original_remap(node, remap, **kwargs)
 
         monkeypatch.setattr(
             wrapper_type,

@@ -205,17 +205,35 @@ class BaseImageTool(QtWidgets.QMainWindow):
         if _code_trust is not None:
             self._provenance_code_trust = _code_trust
 
+    def _portable_provenance(
+        self, spec: ToolProvenanceSpec | None
+    ) -> ToolProvenanceSpec | None:
+        manager = (
+            self.slicer_area._manager_instance if self.slicer_area._in_manager else None
+        )
+        if manager is not None and spec is not None:
+            return manager._provenance_revisions.portable_spec(spec)
+        return spec
+
     def _provenance_code_trust_manifest(self) -> CodeTrustManifest:
         from erlab.interactive.imagetool._provenance._trust import (
             provenance_code_trust_entries,
         )
 
+        manager = (
+            self.slicer_area._manager_instance if self.slicer_area._in_manager else None
+        )
         return create_manifest(
             "erlab.imagetool-provenance",
             1,
             provenance_code_trust_entries(
                 self.slicer_area.displayed_provenance_spec(),
                 location_prefix="runtime",
+                input_provenance_resolver=(
+                    None
+                    if manager is None
+                    else manager._provenance_revisions.input_producer
+                ),
             ),
         )
 
@@ -277,6 +295,9 @@ class BaseImageTool(QtWidgets.QMainWindow):
         return True
 
     def to_dataset(self) -> xr.Dataset:
+        return self._state_dataset(self._portable_provenance(self.provenance_spec))
+
+    def _state_dataset(self, spec: ToolProvenanceSpec | None) -> xr.Dataset:
         data, state = self.slicer_area.persistence_data_and_state()
         name = data.name
         if name is None:
@@ -291,9 +312,9 @@ class BaseImageTool(QtWidgets.QMainWindow):
             "itool_window_state": _qt_state.qt_window_state_json(self),
             "erlab_version": erlab.__version__,
         }
-        if self._provenance_spec is not None:
+        if spec is not None:
             attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = json.dumps(
-                self._provenance_spec.model_dump(mode="json")
+                spec.model_dump(mode="json")
             )
         return ds.assign_attrs(attrs)
 
@@ -421,8 +442,11 @@ class BaseImageTool(QtWidgets.QMainWindow):
         data, state = self.slicer_area.persistence_data_and_state()
         kwargs["state"] = state
         new_tool = self.__class__(data.copy(deep=False), **kwargs)
+        spec = self.provenance_spec
+        if not kwargs.get("_in_manager"):
+            spec = self._portable_provenance(spec)
         new_tool.set_provenance_spec(
-            self.provenance_spec, _code_trust=self._provenance_code_trust_for_copy()
+            spec, _code_trust=self._provenance_code_trust_for_copy()
         )
         new_tool.setGeometry(self.geometry())
         return new_tool

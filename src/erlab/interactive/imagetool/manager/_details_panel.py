@@ -699,8 +699,8 @@ class _DetailsPanelController:
             "Missing" if label == "Missing" else f"Use {script_input.name} from {label}"
         )
 
-    @staticmethod
     def _script_input_for_row(
+        self,
         spec: ToolProvenanceSpec | None,
         row: _ProvenanceDisplayRow,
     ) -> ScriptInput | None:
@@ -716,7 +716,9 @@ class _DetailsPanelController:
         for index in row.script_input_path:
             if current.kind != "script" or index >= len(current.replay_inputs):
                 return None
-            nested = current.replay_inputs[index].resolved_provenance_spec()
+            nested = self._manager._provenance_revisions.input_history(
+                current.replay_inputs[index]
+            )
             if nested is None:
                 return None
             current = nested
@@ -1353,7 +1355,7 @@ class _DetailsPanelController:
                         if item.name != primary_input:
                             primary_chain = False
                             break
-                    current = item.resolved_provenance_spec()
+                    current = self._manager._provenance_revisions.input_history(item)
                 if (
                     primary_chain
                     and input_name is not None
@@ -1369,7 +1371,15 @@ class _DetailsPanelController:
     def _selected_derivation_code(self) -> str | None:
         try:
             scopes = self._selected_derivation_scopes()
-            return (selected_provenance_code(scopes) or None) if scopes else None
+            if not scopes:
+                return None
+            return (
+                selected_provenance_code(
+                    scopes,
+                    input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                )
+                or None
+            )
         except ReplayGraphError:
             return None
 
@@ -1626,7 +1636,9 @@ class _DetailsPanelController:
             {
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
                 "version": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
-                "provenance_spec": payload.spec.model_dump(mode="json"),
+                "provenance_spec": self._manager._provenance_revisions.portable_spec(
+                    payload.spec
+                ).model_dump(mode="json"),
                 "source_manager_id": payload.source_manager_id,
             },
             separators=(",", ":"),
@@ -1695,7 +1707,11 @@ class _DetailsPanelController:
         replayable_labels: set[str] = set()
         for script_input in spec.replay_inputs:
             try:
-                script_inputs_code((script_input,), display=True)
+                script_inputs_code(
+                    (script_input,),
+                    display=True,
+                    input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                )
             except ReplayGraphError:
                 continue
             replayable_labels.add(

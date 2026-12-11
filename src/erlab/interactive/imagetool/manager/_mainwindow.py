@@ -259,7 +259,10 @@ class ImageToolManager(_ImageToolManagerBase):
         self._tool_graph = _ManagerToolGraph(self._handle_tool_graph_node_changed)
         self._workspace_link_color_indices: dict[str, int] = {}
         self._workspace_link_color_cache_dirty = True
-        self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+        self._dependency_tracker = _ManagerDependencyTracker(
+            self._tool_graph,
+            lambda item: self._provenance_revisions.input_producer(item),
+        )
         # This map is the single coalescing boundary for expensive node-derived work.
         self._pending_node_changes: dict[str, _ManagedNodeChange] = {}
         self._operations = _ManagedOperations(self)
