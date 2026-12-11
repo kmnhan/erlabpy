@@ -12426,9 +12426,11 @@ def test_interpolation_file_reload_prefers_recorded_origin_over_viable_local_loa
             manager.add_imagetool(itool(grid, manager=False, execute=False), show=False)
         )
         graph = manager._operations.graph
-        assert node.uid not in graph
+        assert isinstance(
+            graph.revision(graph.source_revision(node.uid)).producer, FileLoad
+        )
 
-        # A viable, contradictory legacy origin exists before the graph sees this row.
+        # A viable, contradictory legacy origin exists on the same window.
         area = node.slicer_area
         area._file_path = other_path
         area._load_func = local_loader

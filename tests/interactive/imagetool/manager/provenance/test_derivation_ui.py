@@ -3775,6 +3775,54 @@ def _managed_interpolation_dialog(qtbot, source, target, placement="nest"):
     return dialog
 
 
+def test_refresh_interpolation_from_a_stale_source_linked_child(
+    qtbot, interpolation_tools, monkeypatch
+):
+    manager, source, grid = interpolation_tools
+    original = source.slicer_area.displayed_data
+    raw_grid = grid.slicer_area.displayed_data
+    child_uid = manager.add_imagetool_child(
+        itool(original.copy(), manager=False, execute=False),
+        source.index,
+        show=False,
+        source_spec=full_data(),
+        source_auto_update=False,
+    )
+    child = manager._child_node(child_uid)
+    _managed_interpolation_dialog(qtbot, child, grid).accept()
+    result = manager._child_node(child._childtool_indices[-1])
+    graph = manager._operations.graph
+    before = graph.current_revision(result.uid)
+    result._set_source_auto_update(True)
+
+    changed = (original + 100).rename(original.name)
+    source.slicer_area.replace_source_data(changed)
+    qtbot.wait_until(lambda: child.source_state == "stale")
+    assert result.source_state == "stale"
+    assert graph.auto_blockers(result.uid) == {child_uid}
+    assert graph.current_revision(result.uid) == before
+    with monkeypatch.context() as failed:
+        failed.setattr(child, "_update_from_parent_source", lambda: False)
+        assert not manager._operations.update(result.uid)
+        assert graph.current_revision(result.uid) == before
+    manager._set_metadata_node(result)
+    manager.refresh_revision_button.click()
+    assert child.source_state == result.source_state == "fresh"
+    xr.testing.assert_identical(
+        result.slicer_area.displayed_data, changed.interp_like(raw_grid)
+    )
+
+    before_auto = graph.current_revision(result.uid)
+    child._set_source_auto_update(True)
+    newest = (changed + 1).rename(changed.name)
+    source.slicer_area.replace_source_data(newest)
+    qtbot.wait_until(lambda: graph.current_revision(result.uid) != before_auto)
+    assert child.source_state == result.source_state == "fresh"
+    xr.testing.assert_identical(
+        result.slicer_area.displayed_data, newest.interp_like(raw_grid)
+    )
+
+
 def test_next_inputs_identifies_stale_prerequisites_and_replaced_steps(
     qtbot, interpolation_tools
 ):
@@ -3897,8 +3945,9 @@ def test_copy_full_code_rechecks_file_after_checkpoint_prompt(
     clipboard.assert_not_called()
 
 
+@pytest.mark.parametrize("reopen_inputs", [False, True])
 def test_workspace_replays_recorded_settings_and_file_versions(
-    qtbot, manager_context, monkeypatch, tmp_path
+    qtbot, manager_context, monkeypatch, tmp_path, reopen_inputs
 ):
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
     from tests.interactive.imagetool.manager.helpers import _exec_generated_code
@@ -3920,6 +3969,14 @@ def test_workspace_replays_recorded_settings_and_file_versions(
             )
             with qtbot.waitSignal(handler.sigFinished):
                 handler.start()
+        workspace = tmp_path / "interpolation.itws"
+        if reopen_inputs:
+            manager._node_for_target(1).hide()
+            manager._workspace_controller.saving._save_workspace_document(workspace)
+            assert manager._workspace_controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            manager.get_imagetool(0)
         source, target = (manager._node_for_target(index) for index in (0, 1))
         with xr.set_options(keep_attrs=True):
             source.slicer_area.apply_filter_operation(
@@ -3929,7 +3986,8 @@ def test_workspace_replays_recorded_settings_and_file_versions(
             (uid,) = source._childtool_indices
             expected = (scan - scan.min("x")).interp_like(grid)
         assert expected.attrs == {"units": "counts"}
-        workspace = tmp_path / "interpolation.itws"
+        if reopen_inputs:
+            assert target.imagetool is None
         manager._workspace_controller.saving._save_workspace_document(workspace)
         assert manager._workspace_controller.loading._load_workspace_file(
             workspace, replace=True, associate=True, mark_dirty=False, select=False
@@ -3938,6 +3996,11 @@ def test_workspace_replays_recorded_settings_and_file_versions(
         xr.testing.assert_identical(result.data_for_role("source"), expected)
         manager._set_metadata_node(result)
         clipboard = Mock()
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("Both inputs have verified file origins"),
+        )
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", clipboard)
         with xr.set_options(keep_attrs=False):
             manager._metadata_copy_full_action.trigger()

@@ -811,6 +811,45 @@ def test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites():
     assert not graph.is_stale("E")
 
 
+def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles():
+    from erlab._provenance import Pin
+
+    reads = []
+
+    def refresh(uid):
+        reads.append(uid)
+        graph.adopt_checkpoint(
+            uid,
+            "next_source",
+            xr.DataArray(4),
+            display=("next_display", Scale(3), xr.DataArray(12)),
+        )
+        return True
+
+    graph = ProvenanceGraph(refresh_checkpoint=refresh)
+    old = graph.add_source("window", xr.DataArray(1))
+    graph.set_display_operation("window", Scale(3))
+    graph.derive(
+        "live",
+        Recipe.bind(Add(), Follow("window", "source"), other=Follow("window")),
+    )
+    graph.derive("pinned", Recipe.bind(Scale(2), Pin(old)))
+    graph.set_checkpoint_stale("window", stale=True)
+
+    plan = graph.plan_update("live", command="refresh")
+    assert plan.entries == ("window", "live")
+    assert not plan.current_inputs
+    assert graph.data(graph.refresh("pinned")).item() == 2
+    assert not reads
+    key = graph.refresh("live")
+    assert reads == ["window"]
+    assert graph.revision(key).producer.inputs == (
+        ("data", "next_source"),
+        ("other", "next_display"),
+    )
+    assert graph.data(key).item() == 16
+
+
 def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs():
     callbacks = []
     graph = ProvenanceGraph(schedule_auto=callbacks.append)

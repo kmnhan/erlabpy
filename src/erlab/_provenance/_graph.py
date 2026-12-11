@@ -206,12 +206,20 @@ class _Plan:
     producer_ids: dict[Binding, str]
     display_sources: dict[str, EarlierStep]
 
+    def stale_checkpoints(self) -> tuple[str, ...]:
+        return tuple(
+            uid
+            for uid, (entry, stale) in self.observed.items()
+            if stale and entry is not None and entry.recipe is None
+        )
+
     def describe(self, graph: ProvenanceGraph) -> UpdatePlan:
-        entries = []
+        entries: dict[str, None] = {}
         earlier = []
         files = []
         current = []
         pins: dict[str, None] = {}
+        stale_checkpoints = set(self.stale_checkpoints())
         for binding, step in self.steps:
             if isinstance(binding, Pin):
                 # Reconstructing a pin only uses recorded data.
@@ -220,7 +228,7 @@ class _Plan:
                 if isinstance(binding, Follow):
                     if binding.role == "source":
                         continue  # The displayed request publishes both roles.
-                    entries.append(binding.entry_id)
+                    entries[binding.entry_id] = None
                 else:
                     earlier.append(copy.deepcopy(binding))
                 if isinstance(step, FileLoad):
@@ -230,7 +238,10 @@ class _Plan:
                         if isinstance(source, Pin):
                             pins[source.revision_id] = None
             elif isinstance(binding, Follow) and isinstance(step, Pin):
-                current.append((binding.entry_id, step.revision_id))
+                if binding.entry_id in stale_checkpoints:
+                    entries[binding.entry_id] = None
+                else:
+                    current.append((binding.entry_id, step.revision_id))
         return UpdatePlan(
             entries=tuple(entries),
             earlier_steps=tuple(earlier),
@@ -377,6 +388,7 @@ class ProvenanceGraph:
         ]
         | None = None,
         schedule_auto: Callable[[Callable[[], None]], None] | None = None,
+        refresh_checkpoint: Callable[[str], bool] | None = None,
         install: Callable[[tuple[EvaluatedEntry, ...]], AbstractContextManager[None]]
         | None = None,
     ) -> None:
@@ -400,6 +412,7 @@ class ProvenanceGraph:
         self._followers: dict[str, dict[str, set[ScriptInputDataRole]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
+        self._refresh_checkpoint = refresh_checkpoint
         self._schedule_auto = schedule_auto
         self._auto_pending: dict[str, None] = {}
         self._auto_scheduled = False
@@ -1145,6 +1158,25 @@ class ProvenanceGraph:
             raise ValueError("The displayed revision changed. Reopen the editor.")
         return self._run(entry_id, edits[source].next, edits=edits)
 
+    def set_checkpoint_stale(self, entry_id: str, *, stale: bool) -> None:
+        """Update followers when a host-managed source needs a refresh."""
+        self._write_generation()
+        entry = self._entries.get(entry_id)
+        if (
+            entry is None
+            or entry.recipe is not None
+            or stale == (entry_id in self._stale)
+        ):
+            return
+        if stale:
+            self._stale.add(entry_id)
+            candidates = self._invalidate({entry_id})
+        else:
+            self._stale.remove(entry_id)
+            candidates = set(self._followers.get(entry_id, ()))
+        self._generation += 1
+        self._queue_auto(candidates)
+
     def set_auto(self, entry_id: str, *, enabled: bool) -> None:
         self._write_generation()
         entry = self._entries[entry_id]
@@ -1468,7 +1500,7 @@ class ProvenanceGraph:
         choose_destination: Callable[[xr.DataArray], str | None] | None = None,
     ) -> str:
         generation = self._write_generation()
-        if recipe is None and mode != "displayed":
+        if recipe is None and mode != "displayed" and entry_id not in self._stale:
             _check_cancelled(is_cancelled)
             return self._entries[entry_id].revision_id
         sources = (
@@ -1485,6 +1517,29 @@ class ProvenanceGraph:
             mode=mode,
             edits=edits,
         )
+        if mode != "displayed" and (checkpoints := plan.stale_checkpoints()):
+            target = self._entries[entry_id]
+            for uid in checkpoints:
+                _check_cancelled(is_cancelled)
+                if uid not in self._stale:
+                    continue
+                if self._refresh_checkpoint is None:
+                    raise ValueError(f"Refresh the source of entry {uid!r} first")
+                if not self._refresh_checkpoint(uid):
+                    raise CancelledError(
+                        f"Could not refresh the source of entry {uid!r}"
+                    )
+            _check_cancelled(is_cancelled)
+            if recipe is None and entry_id not in self._stale:
+                return self.current_revision(entry_id)
+            if self._entries.get(entry_id) is not target:
+                raise _SupersededEvaluation(
+                    "The target changed while refreshing its inputs"
+                )
+            generation = self._generation
+            plan = self._plan(root, recipe=recipe, mode=mode)
+            if plan.stale_checkpoints():
+                raise _SupersededEvaluation("A checkpoint input still needs a refresh")
         try:
             result = self._evaluate(plan, is_cancelled=is_cancelled)
         except _SupersededEvaluation:

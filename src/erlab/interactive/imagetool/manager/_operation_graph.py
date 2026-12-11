@@ -103,6 +103,9 @@ class _ManagedOperations:
             read_file=_read_file,
             install=self._install,
             schedule_auto=self._schedule_auto,
+            refresh_checkpoint=lambda uid: (
+                self.manager._lineage_controller._refresh_source_chain_to_uid(uid)
+            ),
         )
         self._tokens: dict[str, str] = {}
         self._placements: dict[str, _Placement] = {}
@@ -171,6 +174,15 @@ class _ManagedOperations:
             node.bind_displayed_revision(self.graph.current_revision(uid))
             self._tokens[uid] = node.snapshot_token
 
+    def observe_file(self, node: _ManagedWindowNode) -> None:
+        """Record a verified file when it enters the Manager."""
+        if self.manager._workspace_state.loading_depth:
+            return  # The incoming workspace supplies its own records.
+        if node.imagetool is not None:
+            origin = node.slicer_area._file_input
+            if origin is not None and origin.call is not None:
+                self.observe(node)
+
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
     ) -> None:
@@ -221,6 +233,7 @@ class _ManagedOperations:
             )
         else:
             self.graph.adopt_checkpoint(uid, source_key, source_data, display=display)
+            self.graph.set_checkpoint_stale(uid, stale=node.source_state != "fresh")
         if display is not None:
             self._retain_host_revision(source_key, uid)
         if area is not None:
@@ -325,6 +338,7 @@ class _ManagedOperations:
             return
         if uid not in self.graph:
             node.release_inactive_graph_bindings()
+            self.observe_file(node)
             return
         source = self.graph.source_revision(uid)
         # Only a display publication on the same source can keep its recipe.
