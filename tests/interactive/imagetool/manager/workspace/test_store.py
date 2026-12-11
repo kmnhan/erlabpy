@@ -908,10 +908,11 @@ def test_revision_capture_freezes_lazy_values_and_coordinates(tmp_path) -> None:
         attrs={"nested": {"value": 1}},
     )
     resolved = registry.resolve_data(revision_id)
-    assert not isinstance(resolved.data, da.Array)
-    assert not isinstance(resolved.offset.data, da.Array)
+    assert resolved.chunks == data.chunks
+    assert resolved.offset.chunks == data.offset.chunks
     xr.testing.assert_identical(resolved, expected)
-    resolved.values[:] = -1
+    resolved.data[:] = -1
+    np.testing.assert_array_equal(resolved.values, np.full_like(original, -1))
     xr.testing.assert_identical(registry.resolve_data(revision_id), expected)
 
 
