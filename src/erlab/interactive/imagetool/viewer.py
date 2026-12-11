@@ -18,6 +18,7 @@ import time
 import typing
 import uuid
 import weakref
+from dataclasses import dataclass
 
 import numpy as np
 import numpy.typing as npt
@@ -26,33 +27,31 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.extensions._api import _registered_script_capability_status
-from erlab.interactive import _shortcut_sequences
-from erlab.interactive._options.runtime import (
-    effective_cursor_colors,
-    initialize_plot_defaults,
+from erlab._provenance._checkpoint import (
+    FileVersion,
+    _guard_file_variables,
+    _immutable_values,
+    _needs_file_guard,
+    _read_versioned_file,
+    protected_data,
 )
-from erlab.interactive.imagetool import _history, _kspace_conversion
-from erlab.interactive.imagetool._load_source import (
+from erlab._provenance._files import (
+    _capture_loader_file,
     _deserialize_loader_kwargs,
     _extension_loader_identity,
     _LoadFunc,
     _parse_serialized_file_data_selection,
     _register_local_callable_loader,
     _registered_local_callable_loader,
-    _serialize_loader_kwargs,
-)
-from erlab.interactive.imagetool._provenance._execution import (
+    _resolve_load_func,
     _select_replay_input,
     _semantic_file_data_selection,
-    can_reload_with_trusted_code,
-    can_reload_without_trust,
-    file_load_source_status,
-    replay_file_provenance,
-    replay_script_provenance,
+    _serialize_loader_kwargs,
 )
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._graph import DisplayFilter
+from erlab._provenance._model import (
     FileDataSelection,
+    FileReplayCall,
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
@@ -61,6 +60,26 @@ from erlab.interactive.imagetool._provenance._model import (
     has_file_load_source,
     parse_tool_provenance_operation,
     require_live_source_spec,
+)
+from erlab._provenance._operations import (
+    ChunkOperation,
+    ComputeOperation,
+    TransposeOperation,
+)
+from erlab._provenance._settings import ExecutionSettings
+from erlab.extensions._api import _registered_script_capability_status
+from erlab.interactive import _shortcut_sequences
+from erlab.interactive._options.runtime import (
+    effective_cursor_colors,
+    initialize_plot_defaults,
+)
+from erlab.interactive.imagetool import _history, _kspace_conversion
+from erlab.interactive.imagetool._provenance._execution import (
+    can_reload_with_trusted_code,
+    can_reload_without_trust,
+    file_load_source_status,
+    replay_file_provenance,
+    replay_script_provenance,
 )
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
@@ -77,6 +96,7 @@ if typing.TYPE_CHECKING:
 
     import qtawesome
 
+    from erlab._provenance._checkpoint import _BufferMemo
     from erlab.extensions._api import _CapabilityStatus
     from erlab.interactive._options.schema import AppOptions
     from erlab.interactive.imagetool.plot_items import (
@@ -134,6 +154,16 @@ def _repeatable_xarray_resource_closer(
             break
         closer = owner_closer
     return closer if callable(closer) else None
+
+
+@dataclass(frozen=True)
+class _FileInput:
+    """Identity of the source data received from a versioned loader."""
+
+    backing: FileVersion
+    call: FileReplayCall | None
+    name: Hashable | None
+    dims: tuple[Hashable, ...]
 
 
 class ImageSlicerArea(QtWidgets.QWidget):
@@ -263,7 +293,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
     sigDataEdited = QtCore.Signal()  #: :meta private:
     sigDataBackingChanged = QtCore.Signal()  #: :meta private:
     sigSourceDataChanged = QtCore.Signal()  #: :meta private:
+    _file_input: _FileInput | None
+
     sigSourceDataReplaced = QtCore.Signal(object)  #: :meta private:
+    sigDisplayedLayoutChanged = QtCore.Signal()  #: :meta private:
     sigDisplayedProvenanceChanged = QtCore.Signal()  #: :meta private:
     sigPointValueChanged = QtCore.Signal(float)  #: :meta private:
 
@@ -319,6 +352,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         _defer_state_refresh: bool = False,
         _defer_secondary_plots: bool = False,
         _workspace_load_profiler: typing.Any = None,
+        _file_backing: FileVersion | None = None,
     ) -> None:
         super().__init__(parent)
         initialize_plot_defaults()
@@ -380,11 +414,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
         # Current plot filter. Accepted filters are represented by the operation below.
         self._applied_func: Callable[[xr.DataArray], xr.DataArray] | None = None
-        self._applied_provenance_operation: ToolProvenanceOperation | None = None
+        self._applied_filter: DisplayFilter | None = None
         self._applied_filter_data: xr.DataArray | None = None
-        self._accepted_filter_provenance_operation: ToolProvenanceOperation | None = (
-            None
-        )
+        self._recorded_filter: DisplayFilter | None = None
         self._accepted_filter_data: xr.DataArray | None = None
         self._accepted_filter_revision = 0
         self._source_reload_in_progress = False
@@ -398,7 +430,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._data_shares_external_values: bool = False
 
         # If the following flag is True, `self._data` shares memory with
-        # `self.array_slicer._obj`. It turns False when user actions such as a call to
+        # `self._rendered_data`. It turns False when user actions such as a call to
         # `self.apply_func` cause the data to detach.
         self._obj_shares_data_values: bool = False
 
@@ -500,11 +532,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.set_data(
             data,
             rad2deg=rad2deg,
+            _file_backing=_file_backing,
             file_path=file_path,
             load_func=load_func,
             preparation_operations=preparation_operations,
             auto_compute=auto_compute,
         )
+        self.sigShapeChanged.connect(self.sigDisplayedLayoutChanged.emit)
 
         if self.bench:
             print("\n")
@@ -570,7 +604,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         return specs[index].copy()
 
     def _slice_axes_indices(self) -> tuple[int, ...]:
-        match self.data.ndim:
+        match self._rendered_data.ndim:
             case 2:
                 return ()
             case 3:
@@ -581,7 +615,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 raise ValueError("Data must have 2 to 4 dimensions")
 
     def _profile_axes_indices(self) -> tuple[int, ...]:
-        match self.data.ndim:
+        match self._rendered_data.ndim:
             case 2:
                 return (1, 2)
             case 3:
@@ -844,9 +878,12 @@ class ImageSlicerArea(QtWidgets.QWidget):
             "controls_visible": self.controls_visible,
             "plotitem_states": [p._serializable_state for p in self.axes],
         }
-        filter_operation = self._accepted_filter_provenance_operation
-        if filter_operation is not None:
-            state["filter_operation"] = filter_operation.model_dump(mode="json")
+        if (view := self._recorded_filter) is not None:
+            state["filter_operation"] = view.operation.model_dump(mode="json")
+            state["filter_execution"] = view.execution.as_dict()
+            state["filter_input_dims"] = TransposeOperation(
+                dims=view.input_dims
+            ).model_dump(mode="json")["dims"]
         return state
 
     @state.setter
@@ -872,6 +909,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         emit_filter_edited: bool = False,
     ) -> None:
+        previous_dims = self._rendered_data.dims
         logger.debug("Restoring state...")
         with self._workspace_load_stage("imagetool state restore: layout"):
             window = self.window()
@@ -903,7 +941,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             logger.debug("Restored current cursor")
 
             self.array_slicer.state = state["slice"]
-            self.sigBinChanged.emit(self.current_cursor, tuple(range(self.data.ndim)))
+            self.sigBinChanged.emit(
+                self.current_cursor, tuple(range(self._rendered_data.ndim))
+            )
             for ax in self._materialized_axes():
                 if ax.is_image:
                     ax.sync_guidelines_to_active_cursor()
@@ -937,6 +977,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         with self._workspace_load_stage("imagetool state restore: filter"):
             self._restore_filter_operation_from_state(
                 state.get("filter_operation", None),
+                input_dims=state.get("filter_input_dims"),
+                options=state.get("filter_execution"),
                 emit_edited=emit_filter_edited,
             )
             logger.debug("Restored filter operation")
@@ -965,6 +1007,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 ax.set_cursor_colors(self.cursor_colors)
             self.sigCursorColorsChanged.emit()
             logger.debug("Reapplied saved cursor colors")
+
+        if self._rendered_data.dims != previous_dims:
+            # State restoration preserves ROIs and guidelines from the history entry.
+            # Publish the layout without triggering the plot reset in sigShapeChanged.
+            self.sigDisplayedLayoutChanged.emit()
 
     def _restore_serialized_load_func(
         self,
@@ -1016,7 +1063,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     def _set_linked_splitter_sizes(
         self, sizes: list[list[int]], source_ndim: int
     ) -> None:
-        if self.data.ndim != source_ndim:
+        if self._rendered_data.ndim != source_ndim:
             return
         self.splitter_sizes = sizes
 
@@ -1067,7 +1114,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     # at the gesture boundary.
                     self._set_linked_splitter_sizes(
                         self._capture_splitter_layout(self._splitter_move_indices),
-                        self.data.ndim,
+                        self._rendered_data.ndim,
                     )
                 elif self._splitter_layout is not None:
                     # Closing the tool can discard the history group before the
@@ -1269,14 +1316,54 @@ class ImageSlicerArea(QtWidgets.QWidget):
         return self.array_slicer.get_values(self.current_cursor, uniform=True)
 
     @property
-    def data(self) -> xr.DataArray:
+    def _rendered_data(self) -> xr.DataArray:
         return self.array_slicer._obj
+
+    def _public_data(self, data: xr.DataArray) -> xr.DataArray:
+        return protected_data(data) if self._in_manager else data
+
+    @property
+    def data(self) -> xr.DataArray:
+        """Return the data in the current slicer layout.
+
+        In a managed ImageTool, eager numerical values and coordinates are
+        read-only. Make an editable copy with ``data.copy(deep=True)``. Assign
+        through the Manager to publish a change and retain the earlier revision.
+        """
+        return self._public_data(self._rendered_data)
+
+    def _take_manager_ownership(self) -> None:
+        """Adopt a live window with its current preview and accepted filter."""
+        if self._in_manager:
+            return
+        self._in_manager = True
+        if self.array_slicer._protect_values:
+            return
+        self.array_slicer._protect_values = True
+        memo: _BufferMemo = {}
+        self._data = protected_data(self._data, memo=memo)
+        self._data_shares_external_values = False
+        if self._applied_filter_data is not None:
+            self._applied_filter_data = protected_data(
+                self._applied_filter_data, memo=memo
+            )
+        if self._accepted_filter_data is not None:
+            self._accepted_filter_data = protected_data(
+                self._accepted_filter_data, memo=memo
+            )
+        if self._obj_shares_data_values:
+            self._restore_obj_from_source(update=False)
+        else:
+            self._clear_plot_data()
+            current = protected_data(self._rendered_data, memo=memo)
+            self.array_slicer.set_array(current, validate=False, reset=False)
+        self.refresh_all(only_plots=True)
 
     @property
     def displayed_data(self) -> xr.DataArray:
         """Return the public data values committed for derived outputs."""
-        accepted = self._accepted_data_for_dims(tuple(self.data.dims))
-        return self._restore_public_source_layout(accepted)
+        accepted = self._accepted_data_for_dims(tuple(self._rendered_data.dims))
+        return self._public_data(self._restore_public_source_layout(accepted))
 
     def _public_source_dims_for_current_layout(self) -> tuple[Hashable, ...]:
         """Merge the saved slicer order with source-only singleton dimensions."""
@@ -1345,13 +1432,24 @@ class ImageSlicerArea(QtWidgets.QWidget):
         """Return the revision of accepted filter provenance."""
         return self._accepted_filter_revision
 
+    @property
+    def _accepted_filter_provenance_operation(self) -> ToolProvenanceOperation | None:
+        view = self._recorded_filter
+        return None if view is None else view.operation
+
+    def _display_filter_steps(self) -> tuple[ToolProvenanceOperation, ...]:
+        view = self._recorded_filter
+        return (
+            ()
+            if view is None
+            else view.steps(self._public_source_dims_for_current_layout())
+        )
+
     def _set_accepted_filter(
-        self,
-        operation: ToolProvenanceOperation | None,
-        data: xr.DataArray | None,
+        self, view: DisplayFilter | None, data: xr.DataArray | None
     ) -> None:
-        provenance_changed = operation != self._accepted_filter_provenance_operation
-        self._accepted_filter_provenance_operation = operation
+        provenance_changed = self._recorded_filter != view
+        self._recorded_filter = view
         self._accepted_filter_data = data
         if provenance_changed:
             self._accepted_filter_revision += 1
@@ -1359,8 +1457,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def persistence_data_and_state(self) -> tuple[xr.DataArray, ImageSlicerState]:
         """Return public source data in the saved slicer layout and its state."""
-        source = self._data_aligned_to_dims(self._data, tuple(self.data.dims))
-        return self._restore_public_source_layout(source), self.state
+        source = self._data_aligned_to_dims(self._data, tuple(self._rendered_data.dims))
+        return self._public_data(self._restore_public_source_layout(source)), self.state
 
     def displayed_live_source_spec(
         self,
@@ -1368,10 +1466,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
     ) -> ToolProvenanceSpec | None:
         """Return live source provenance including the accepted display filter."""
         source_spec = require_live_source_spec(base_spec)
-        operation = self._accepted_filter_provenance_operation
-        if source_spec is None or operation is None:
-            return source_spec
-        return source_spec.append_display_operation(operation)
+        if source_spec is None:
+            return None
+        for operation in self._display_filter_steps():
+            source_spec = source_spec.append_display_operation(operation)
+        return source_spec
 
     def _accepted_data_for_dims(self, dims: tuple[Hashable, ...]) -> xr.DataArray:
         operation = self._accepted_filter_provenance_operation
@@ -1435,27 +1534,29 @@ class ImageSlicerArea(QtWidgets.QWidget):
     def _filtered_data_for_dims(
         self, func: Callable[[xr.DataArray], xr.DataArray], dims: tuple[Hashable, ...]
     ) -> xr.DataArray:
-        return self._normalize_filter_result_for_dims(func(self._data), dims)
+        return self._normalize_filter_result_for_dims(
+            func(self._public_data(self._data)), dims
+        )
 
     def _filtered_data_for_display(
         self, func: Callable[[xr.DataArray], xr.DataArray]
     ) -> xr.DataArray:
-        return self._filtered_data_for_dims(func, tuple(self.data.dims))
+        return self._filtered_data_for_dims(func, tuple(self._rendered_data.dims))
 
     def _filter_operation_result_for_data(
         self,
         data: xr.DataArray,
-        operation: ToolProvenanceOperation,
+        view: DisplayFilter,
         dims: tuple[Hashable, ...],
     ) -> xr.DataArray:
-        if provenance_operation_requires_code_trust(operation):
+        if provenance_operation_requires_code_trust(view.operation):
             raise TypeError(
                 "Operations that can execute stored Python cannot be used as display "
                 "filters"
             )
         return self._normalize_filter_result_for_source_dims(
             data,
-            operation.apply(data),
+            view.apply(data),
             dims,
         )
 
@@ -1468,28 +1569,33 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self.displayed_data,
             data,
         ):
-            return tuple(self.data.dims)
+            return tuple(self._rendered_data.dims)
         return tuple(validated.dims)
+
+    def _replacement_filter(
+        self, operation: ToolProvenanceOperation, data: xr.DataArray
+    ) -> DisplayFilter:
+        current = self._recorded_filter
+        dims = (
+            current.input_dims
+            if current is not None and set(current.input_dims) == set(data.dims)
+            else data.dims
+        )
+        if current is not None and current.operation == operation:
+            return DisplayFilter(operation, dims, current.execution)
+        return DisplayFilter(operation, dims)
 
     def _filter_operation_result_for_replacement(
         self,
         data: xr.DataArray,
         operation: ToolProvenanceOperation,
     ) -> xr.DataArray:
+        view = self._replacement_filter(operation, data)
         return self._filter_operation_result_for_data(
             data,
-            operation,
+            view,
             self._replacement_display_dims(data),
         )
-
-    @staticmethod
-    def _filter_func_from_operation(
-        operation: ToolProvenanceOperation,
-    ) -> Callable[[xr.DataArray], xr.DataArray]:
-        def _apply_filter(darr: xr.DataArray) -> xr.DataArray:
-            return operation.apply(darr)
-
-        return _apply_filter
 
     def _parse_filter_operation_state(
         self,
@@ -1503,15 +1609,38 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self,
         payload: dict[str, typing.Any] | None,
         *,
+        input_dims: dict[str, typing.Any] | None = None,
+        options: dict[str, bool | str] | None = None,
         emit_edited: bool = False,
     ) -> None:
         operation = self._parse_filter_operation_state(payload)
-        if operation == self._accepted_filter_provenance_operation and (
+        dims = (
+            TransposeOperation.model_validate({"dims": input_dims}).dims
+            if input_dims is not None
+            else self._data.dims
+        )
+        view = (
+            None
+            if operation is None
+            else DisplayFilter(
+                operation,
+                dims or self._data.dims,
+                ExecutionSettings.capture()
+                if options is None
+                else ExecutionSettings.from_options(options),
+            )
+        )
+        if view == self._recorded_filter and (
             (operation is None and self._accepted_filter_data is None)
             or (operation is not None and self._accepted_filter_data is not None)
         ):
             return
-        self.apply_filter_operation(operation, update=False, emit_edited=emit_edited)
+        if view is None:
+            self.apply_filter_operation(None, update=False, emit_edited=emit_edited)
+        else:
+            self._apply_recorded_filter(
+                view, update=False, emit_edited=emit_edited, preview=False
+            )
 
     @staticmethod
     def _owned_values_copy(darr: xr.DataArray) -> typing.Any:
@@ -1542,9 +1671,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     def _restore_obj_from_source(self, update: bool = True) -> None:
         """Rebuild the internal slicer array so it shares the current source values."""
         preserve_dims = (
-            tuple(self.array_slicer._obj.dims)
-            if hasattr(self, "_array_slicer")
-            else None
+            tuple(self._rendered_data.dims) if hasattr(self, "_array_slicer") else None
         )
         self._clear_plot_data()
         self._applied_filter_data = None
@@ -1561,11 +1688,31 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _set_source_item(self, key, value, *, emit_signals: bool = True) -> None:
         """Safely update a subset of the public source array in place."""
+        if self._in_manager:
+            # Assignment is the managed edit boundary. Build the new revision before
+            # changing the viewer so a failed assignment leaves its filter intact.
+            edited = self._data.copy(
+                deep=False, data=self._owned_values_copy(self._data)
+            )
+            edited[key] = value
+            self._data = protected_data(edited)
+            self._file_input = None
+            self._applied_func = None
+            self._applied_filter = None
+            self._applied_filter_data = None
+            self._restore_obj_from_source(update=True)
+            self._set_accepted_filter(None, None)
+            if emit_signals:
+                self.sigSourceDataChanged.emit()
+                self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
+                self.sigDataEdited.emit()
+            return
+
         need_restore = (
             self._applied_func is not None or not self._obj_shares_data_values
         )
         self._applied_func = None
-        self._applied_provenance_operation = None
+        self._applied_filter = None
         self._applied_filter_data = None
         self._set_accepted_filter(None, None)
         restored_obj = False
@@ -1583,6 +1730,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         updated = False
         try:
             self._data[key] = value
+            self._file_input = None
             updated = True
         finally:
             self.array_slicer.clear_val_cache()
@@ -1854,7 +2002,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         current = self._history_state_snapshot()
         if entry is None:
             if (
-                self.data.ndim != source_ndim
+                self._rendered_data.ndim != source_ndim
                 or not self._is_splitter_history_entry(source_entry)
                 or not _history.entry_matches_current(source_entry, current, undo=undo)
             ):
@@ -1884,7 +2032,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             for target in tuple(self.linked_slicers):
                 target._apply_matching_linked_history_entry(
                     entry,
-                    self.data.ndim,
+                    self._rendered_data.ndim,
                     undo=undo,
                 )
         if any(path and path[0] == "splitter_sizes" for path in entry.changed_paths):
@@ -1892,9 +2040,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 "_set_linked_splitter_sizes",
                 {
                     "sizes": self.splitter_sizes,
-                    "source_ndim": self.data.ndim,
+                    "source_ndim": self._rendered_data.ndim,
                 },
-                tuple(self.data.dims),
+                tuple(self._rendered_data.dims),
                 False,
                 False,
                 False,
@@ -2355,7 +2503,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             Tuple of axis indices to refresh. If `None`, all axes are refreshed.
 
         """
-        if self.array_slicer._obj.chunks is None:
+        if self._rendered_data.chunks is None:
             return
         if self._state_refresh_deferred():
             # The delayed initial update will compute all plots from the final state.
@@ -2526,6 +2674,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         auto_compute: bool = True,
         *,
         source_replaced: bool = False,
+        _file_backing: FileVersion | None = None,
+        _restore_file_checkpoint: bool = False,
+        _keep_layout: bool = True,
     ) -> None:
         """Set the data to be displayed.
 
@@ -2560,6 +2711,14 @@ class ImageSlicerArea(QtWidgets.QWidget):
             if isinstance(data, xr.DataArray)
             else None
         )
+        if _file_backing is not None and isinstance(data, xr.DataArray):
+            # Captured values can outlive their original file version.
+            if not _restore_file_checkpoint or any(
+                _needs_file_guard(variable)
+                for variable in (data.variable, *data.coords.variables.values())
+            ):
+                _file_backing.verify()
+            data = _guard_file_variables(data, _file_backing)
         prepared_data = _prepare_input_data(data, self)
         if prepared_data is None:
             raise ValueError("Opening high-dimensional data was canceled.")
@@ -2607,6 +2766,18 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
         data = darr_list[0]
         self._source_input_dtype = prepared_data[0].source_dtype
+        call = None
+        if _file_backing is not None and not rad2deg and not preparation_operations:
+            resolved = _resolve_load_func(
+                self._load_func, source_input_dtype=self._source_input_dtype
+            )
+            if resolved is not None:
+                call = resolved.replay_call()
+        self._file_input = (
+            None
+            if _file_backing is None
+            else _FileInput(_file_backing, call, data.name, data.dims)
+        )
         shares_external_values = True
         if hasattr(self, "_data") and data is self._data:
             shares_external_values = False
@@ -2641,12 +2812,16 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 data_resource_closer()
                 data_resource_closer = None
 
-        self._data = source.copy(deep=False)
+        self._data = (
+            protected_data(source) if self._in_manager else source.copy(deep=False)
+        )
         self._data_resource_closer = data_resource_closer
-        self._data_shares_external_values = shares_external_values
+        self._data_shares_external_values = (
+            shares_external_values and not self._in_manager
+        )
         self._obj_shares_data_values = True
         self._applied_func = None
-        self._applied_provenance_operation = None
+        self._applied_filter = None
         self._applied_filter_data = None
         self._set_accepted_filter(None, None)
 
@@ -2664,13 +2839,14 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 if self._array_slicer._obj.ndim == _processed_ndim(self._data):
                     ndim_changed = False
                 cursors_reset = self._array_slicer.set_array(
-                    self._data, reset=True, copy_values=False
+                    self._data, reset=True, copy_values=False, keep_layout=_keep_layout
                 )
 
             else:
                 self._array_slicer = erlab.interactive.imagetool.slicer.ArraySlicer(
                     self._data,
                     self,
+                    protect_values=self._in_manager,
                     display_value_abs_limit=(
                         self._options_model.colors.max_rendered_abs_value
                     ),
@@ -2746,6 +2922,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         auto_compute: bool = True,
         *,
         emit_edited: bool = False,
+        _file_backing: FileVersion | None = None,
+        _restore_file_checkpoint: bool = False,
+        _keep_layout: bool = True,
     ) -> None:
         """Replace the underlying source data and notify bound child tools.
 
@@ -2756,14 +2935,37 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.set_data(
             data,
             rad2deg=rad2deg,
+            _file_backing=_file_backing,
+            _restore_file_checkpoint=_restore_file_checkpoint,
             file_path=file_path,
             load_func=load_func,
             preparation_operations=preparation_operations,
             auto_compute=auto_compute,
             source_replaced=True,
+            _keep_layout=_keep_layout,
         )
         if emit_edited:
             self.sigDataEdited.emit()
+
+    def _replace_recorded_source(
+        self,
+        data: xr.DataArray,
+        *,
+        file_path: pathlib.Path | None = None,
+        load_func: _LoadFunc | None = None,
+        file_backing: FileVersion | None = None,
+        restore_file_checkpoint: bool = False,
+    ) -> None:
+        """Install a recorded array with its calculation layout intact."""
+        self.replace_source_data(
+            data,
+            file_path=file_path,
+            load_func=load_func,
+            auto_compute=False,
+            _file_backing=file_backing,
+            _restore_file_checkpoint=restore_file_checkpoint,
+            _keep_layout=False,
+        )
 
     def _update_if_delayed(self) -> None:
         if self._update_delayed:
@@ -2804,8 +3006,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             and provenance_requires_code_trust(provenance_spec)
             and self._stored_code_authorizer is None
         )
-        if self._managed_source_chain_reload_target() is not None:
-            return True
+        if managed := self._managed_source_chain_reload_target():
+            manager, uid = managed
+            return manager._reload_unavailable_reason_for_target(uid) is None
         if not stored_code_without_host and self._direct_reloadable():
             return True
         if (manager := self._script_input_reload_manager()) is not None:
@@ -2834,6 +3037,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if manager is None:
             return None
         target = manager.target_from_slicer_area(self)
+        if isinstance(target, int):
+            uid = manager._node_for_target(target).uid
+            return (manager, uid) if manager._operations.graph.has_recipe(uid) else None
         if not isinstance(target, str):
             return None
         if manager._reload_target_for_child(target) is None:
@@ -3086,8 +3292,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _reload_unavailable_reason(self) -> str | None:
         """Return why Reload Data cannot run, or `None` when reload is available."""
-        if self._managed_source_chain_reload_target() is not None:
-            return None
+        if managed := self._managed_source_chain_reload_target():
+            manager, uid = managed
+            return manager._reload_unavailable_reason_for_target(uid)
         manager = self._manager_instance if self._in_manager else None
         provenance_spec = self.provenance_spec
         if (
@@ -3107,7 +3314,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             return None
         return self._local_reload_unavailable_reason()
 
-    def _fetch_for_reload(self) -> xr.DataArray:
+    def _fetch_for_reload(self, backing: FileVersion | None = None) -> xr.DataArray:
         file_path = self._file_path
         load_func = self._load_func
         if file_path is None or load_func is None:
@@ -3120,7 +3327,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         )
         reloaded = typing.cast(
             "xr.DataArray | xr.Dataset | xr.DataTree",
-            func(file_path, **load_func[1]),
+            _read_versioned_file(func, file_path, load_func[1], backing),
         )
         selection = _semantic_file_data_selection(reloaded, load_func[2])
         if selection != load_func[2]:
@@ -3218,10 +3425,18 @@ class ImageSlicerArea(QtWidgets.QWidget):
         ):
             return self._fetch_for_provenance_reload(), {}
         if self._direct_reloadable():
-            return (
-                self._fetch_for_reload(),
-                {"file_path": self._file_path, "load_func": self._load_func},
-            )
+            kwargs: dict[str, typing.Any] = {"file_path": self._file_path}
+            version = None
+            if self._file_path is not None and self._load_func is not None:
+                version = _capture_loader_file(
+                    self._file_path, self._load_func[0], self._load_func[1]
+                )
+                if version is not None:
+                    kwargs["_file_backing"] = version
+            data = self._fetch_for_reload(version)
+            # Fetching resolves a saved positional selection against the opened file.
+            kwargs["load_func"] = self._load_func
+            return data, kwargs
         if self._provenance_reloadable():
             return self._fetch_for_provenance_reload(), {}
         raise RuntimeError("Data cannot be reloaded")
@@ -3312,6 +3527,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self.replace_source_data(data, **kwargs)
             return
 
+        view = self._replacement_filter(accepted_filter_operation, data)
         filtered = self._filter_operation_result_for_replacement(
             data,
             accepted_filter_operation,
@@ -3320,8 +3536,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.sigSourceDataChanged.emit()
         self._apply_filter_result(
             filtered,
-            self._filter_func_from_operation(accepted_filter_operation),
-            operation=accepted_filter_operation,
+            view.apply,
+            view=view,
             accept=True,
             emit_edited=True,
         )
@@ -3373,43 +3589,47 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
         """
         if isinstance(values, xr.DataArray):
-            if self.data.ndim != values.ndim:
+            if self._rendered_data.ndim != values.ndim:
                 raise ValueError("DataArray dimensions do not match")
-            if set(self.data.dims) != set(values.dims):
+            if set(self._rendered_data.dims) != set(values.dims):
                 raise ValueError("DataArray dimensions do not match")
 
-            if self.data.dims != values.dims:
-                values = values.transpose(*self.data.dims)
-            if self.data.shape != values.shape:
+            if self._rendered_data.dims != values.dims:
+                values = values.transpose(*self._rendered_data.dims)
+            if self._rendered_data.shape != values.shape:
                 raise ValueError("DataArray shape does not match")
 
             values = values.values
-        elif self.data.shape != values.shape:
+        elif self._rendered_data.shape != values.shape:
             raise ValueError(
                 "Data shape does not match. Array is "
-                f"{self.data.shape} but {values.shape} given"
+                f"{self._rendered_data.shape} but {values.shape} given"
             )
         accepted = self._accepted_filter_data
         shares_accepted = (
             accepted is not None
             and accepted.chunks is None
-            and self.data.chunks is None
-            and np.may_share_memory(self.data.data, accepted.data)
+            and self._rendered_data.chunks is None
+            and np.may_share_memory(self._rendered_data.data, accepted.data)
         )
         self._applied_filter_data = None
         if (
             not self._obj_shares_data_values
-            and self.data.chunks is None
+            and self._rendered_data.chunks is None
             and not shares_accepted
-            and self.data.data.flags.writeable
+            and self._rendered_data.data.flags.writeable
         ):
-            self.array_slicer._obj[:] = values
+            self._rendered_data[:] = values
         else:
             # Copy replacement values once when the old renderer shares source or
             # committed filter data. Do not copy old values only to overwrite them.
-            replacement = np.array(values, dtype=self.data.dtype, copy=True)
+            replacement = (
+                _immutable_values(np.asarray(values, dtype=self._rendered_data.dtype))
+                if self._in_manager
+                else np.array(values, dtype=self._rendered_data.dtype, copy=True)
+            )
             self._clear_plot_data()
-            self._replace_data_values(self.array_slicer._obj, replacement)
+            self._replace_data_values(self._rendered_data, replacement)
         self._obj_shares_data_values = False
         self.array_slicer.clear_val_cache()
 
@@ -3427,12 +3647,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
         """Return provenance for the currently displayed data values."""
         if base_spec is None:
             base_spec = self.provenance_spec
-        operation = self._accepted_filter_provenance_operation
-        if operation is None:
-            return base_spec
-        return compose_full_provenance(
-            base_spec,
-            full_data(operation),
+        steps = self._display_filter_steps()
+        return (
+            compose_full_provenance(base_spec, full_data(*steps))
+            if steps
+            else base_spec
         )
 
     def apply_func(
@@ -3477,7 +3696,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._apply_filter_func(
             func,
             update=update,
-            operation=None,
             accept=False,
             emit_edited=emit_edited,
         )
@@ -3487,19 +3705,19 @@ class ImageSlicerArea(QtWidgets.QWidget):
         func: Callable[[xr.DataArray], xr.DataArray] | None,
         update: bool = True,
         *,
-        operation: (ToolProvenanceOperation | None) = None,
         accept: bool = False,
         emit_edited: bool = False,
     ) -> None:
         if func is None:
             self._applied_func = None
-            self._applied_provenance_operation = None
+            self._applied_filter = None
             self._restore_obj_from_source(update=update)
+            had_filter = self._accepted_filter_data is not None
             if accept:
                 self._set_accepted_filter(None, None)
-            if emit_edited:
-                self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
-                self.sigDataEdited.emit()
+            self._notify_filter_change(
+                accepted=accept and had_filter, edited=emit_edited
+            )
             return
 
         filtered = self._filtered_data_for_display(func)
@@ -3507,7 +3725,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             filtered,
             func,
             update=update,
-            operation=operation,
             accept=accept,
             emit_edited=emit_edited,
         )
@@ -3518,20 +3735,22 @@ class ImageSlicerArea(QtWidgets.QWidget):
         func: Callable[[xr.DataArray], xr.DataArray],
         update: bool = True,
         *,
-        operation: (ToolProvenanceOperation | None) = None,
+        view: DisplayFilter | None = None,
         accept: bool = False,
         emit_edited: bool = False,
     ) -> None:
         if filtered is not self._applied_filter_data:
-            if (
+            if self._in_manager:
+                filtered = protected_data(filtered)
+            elif (
                 filtered.chunks is None
                 and self._data.chunks is None
                 and np.may_share_memory(filtered.data, self._data.data)
             ):
                 filtered = filtered.copy(deep=False, data=filtered.data.copy())
             display_data = filtered
-            if filtered.chunks is None and filtered.dtype != self.data.dtype:
-                display_data = filtered.astype(self.data.dtype)
+            if filtered.chunks is None and filtered.dtype != self._rendered_data.dtype:
+                display_data = filtered.astype(self._rendered_data.dtype)
             self._clear_plot_data()
             self.array_slicer.set_array(
                 self._restore_public_source_layout(display_data),
@@ -3545,12 +3764,16 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 self.refresh_all(only_plots=True)
                 self.lock_levels(self.levels_locked)
         self._applied_func = func
-        self._applied_provenance_operation = operation
+        self._applied_filter = view
         self._applied_filter_data = filtered.copy(deep=False)
         if accept:
-            self._set_accepted_filter(operation, filtered.copy(deep=False))
-        if emit_edited:
+            self._set_accepted_filter(view, filtered.copy(deep=False))
+        self._notify_filter_change(accepted=accept, edited=emit_edited)
+
+    def _notify_filter_change(self, *, accepted: bool, edited: bool) -> None:
+        if edited or (accepted and self._in_manager):
             self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
+        if edited:
             self.sigDataEdited.emit()
 
     def apply_filter_operation(
@@ -3570,16 +3793,26 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 emit_edited=emit_edited,
             )
             return
+        self._apply_recorded_filter(
+            DisplayFilter(operation, self._data.dims),
+            update=update,
+            emit_edited=emit_edited,
+            preview=preview,
+        )
+
+    def _apply_recorded_filter(
+        self, view: DisplayFilter, *, update: bool, emit_edited: bool, preview: bool
+    ) -> None:
         filtered = self._filter_operation_result_for_data(
             self._data,
-            operation,
-            tuple(self.data.dims),
+            view,
+            tuple(self._rendered_data.dims),
         )
         self._apply_filter_result(
             filtered,
-            self._filter_func_from_operation(operation),
+            view.apply,
             update=update,
-            operation=operation,
+            view=view,
             accept=not preview,
             emit_edited=emit_edited,
         )
@@ -3590,7 +3823,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         Replaces the current manual limits with the given limits dictionary and updates
         all child axes accordingly.
         """
-        valid_dims = set(self.data.dims)
+        valid_dims = set(self._rendered_data.dims)
         self.manual_limits = {
             dim: copy.deepcopy(limits)
             for dim, limits in manual_limits.items()
@@ -3604,7 +3837,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     ) -> dict[str, bool]:
         if axis_inversions is None:
             return {}
-        valid_dims = {str(dim) for dim in self.data.dims}
+        valid_dims = {str(dim) for dim in self._rendered_data.dims}
         return {
             str(dim): True
             for dim, inverted in axis_inversions.items()
@@ -3632,7 +3865,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     @link_slicer
     @record_history
     def set_axis_inverted(self, dim: str, inverted: bool) -> None:
-        valid_dims = {str(dim_name) for dim_name in self.data.dims}
+        valid_dims = {str(dim_name) for dim_name in self._rendered_data.dims}
         if dim not in valid_dims:
             return
         if bool(self.axis_inversions.get(dim, False)) == inverted:
@@ -3674,9 +3907,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         """
         slice_dict: dict[Hashable, slice] = {}
         for k, v in self.manual_limits.items():
-            if k not in self.data.dims:
+            if k not in self._rendered_data.dims:
                 continue
-            ax_idx = self.data.dims.index(k)
+            ax_idx = self._rendered_data.dims.index(k)
             start, end = min(v), max(v)
             if self.array_slicer.incs_uniform[ax_idx] < 0:
                 start, end = end, start
@@ -3736,11 +3969,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         """
         if self.data_loadable:
             try:
-                state = copy.deepcopy(self.state)
                 with erlab.interactive.utils.wait_dialog(self, "Computing…"):
-                    self.set_data(self._data.load())
-                    self.state = state
-                self.sigDataBackingChanged.emit()
+                    self._change_calculation_layout(ComputeOperation())
             except Exception:
                 erlab.interactive.utils.MessageDialog.critical(
                     self, "Error", "An error occurred while loading data into memory."
@@ -3766,9 +3996,25 @@ class ImageSlicerArea(QtWidgets.QWidget):
         chunks
             Chunk size to set. Passed to :meth:`xarray.DataArray.chunk`.
         """
-        state = copy.deepcopy(self.state)
         with erlab.interactive.utils.wait_dialog(self, "Setting Chunks…"):
-            self.set_data(self._data.chunk(chunks), auto_compute=False)
+            self._change_calculation_layout(ChunkOperation.capture(chunks))
+
+    def _change_calculation_layout(
+        self, operation: ComputeOperation | ChunkOperation
+    ) -> None:
+        manager = self._manager_instance if self._in_manager else None
+        node = None if manager is None else manager.node_from_slicer_area(self)
+        graph = None if manager is None else manager._operations.graph
+        if graph is not None and node is not None and graph.has_recipe(node.uid):
+            graph.append_operations(node.uid, (operation,), input_role="source")
+        else:
+            state = copy.deepcopy(self.state)
+            data = (
+                self._data.load()
+                if isinstance(operation, ComputeOperation)
+                else self._data.chunk(operation.chunks)
+            )
+            self.set_data(data, auto_compute=False)
             self.state = state
         self.sigDataBackingChanged.emit()
 
@@ -3842,7 +4088,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     ) -> None:
         if cursor is None:  # pragma: no branch
             cursor = self.current_cursor
-        new_bins: list[int | None] = [None] * self.data.ndim
+        new_bins: list[int | None] = [None] * self._rendered_data.ndim
         new_bins[axis] = value
         self.array_slicer.set_bins(cursor, new_bins, update)
 
@@ -3850,7 +4096,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     @link_slicer(indices=True, steps=True)
     @record_history
     def set_bin_all(self, axis: int, value: int, update: bool = True) -> None:
-        new_bins: list[int | None] = [None] * self.data.ndim
+        new_bins: list[int | None] = [None] * self._rendered_data.ndim
         new_bins[axis] = value
         for c in range(self.n_cursors):
             self.array_slicer.set_bins(c, new_bins, update)
@@ -4396,10 +4642,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
         r0, r1, r2, r3 = r
 
         # TODO: automate this based on ItoolPlotItem.display_axis
-        if self.data.ndim == 2:
+        if self._rendered_data.ndim == 2:
             invalid = [4, 5, 6, 7]
             r1 = r0 / 6
-        elif self.data.ndim == 3:
+        elif self._rendered_data.ndim == 3:
             invalid = [6, 7]
 
         r01 = r0 / r1
@@ -4414,7 +4660,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             (r2,),
             ((r3 * (r0 + r1) - d) / r01, (r3 * (r0 + r1) - d) * r01),
         ]
-        if self.data.ndim == 4:
+        if self._rendered_data.ndim == 4:
             full = r0 + r1 - d
             sizes[3] = (full / 4, full / 4, full / 2)
         splitter_sizes = [[round(size * scale) for size in row] for row in sizes]
@@ -4431,7 +4677,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
         # reserve space, only hide plotItem
         if self._plots[3] is not None:
-            self.get_axes(3).setVisible(self.data.ndim != 2)
+            self.get_axes(3).setVisible(self._rendered_data.ndim != 2)
 
         self._colorbar.set_dimensions(
             width=self.HORIZ_PAD + 30,

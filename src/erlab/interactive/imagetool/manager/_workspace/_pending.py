@@ -23,15 +23,18 @@ import erlab.interactive.imagetool.manager._workspace._arrays as workspace_array
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool import _serialization
-from erlab.interactive.imagetool._colorlevels import resolve_image_levels
-from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._graph import DisplayFilter
+from erlab._provenance._model import (
     ScriptInputDataRole,
     mark_promoted_1d_source,
     parse_tool_provenance_operation,
 )
+from erlab._provenance._operations import TransposeOperation
+from erlab._provenance._settings import ExecutionSettings
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import _serialization
+from erlab.interactive.imagetool._colorlevels import resolve_image_levels
+from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
 )
@@ -46,11 +49,12 @@ from erlab.interactive.imagetool.viewer_state import _ColorMapSettings
 if typing.TYPE_CHECKING:
     import os
     import pathlib
-    from collections.abc import Hashable, Mapping, Sequence
+    from collections.abc import Callable, Hashable, Mapping, Sequence
 
     import h5py
     import xarray as xr
 
+    from erlab._provenance._model import ToolProvenanceOperation
     from erlab.interactive.imagetool.manager._workspace._controller import (
         _WorkspaceController,
     )
@@ -223,11 +227,80 @@ class _PendingWorkspacePayloads:
         return data.transpose(*ordered_dims, transpose_coords=True)
 
     @staticmethod
-    def _apply_pending_workspace_filter(
-        data: xr.DataArray, filter_payload: object
-    ) -> xr.DataArray:
+    def _saved_display_filter(raw_state: object) -> tuple[object, object, object]:
+        if isinstance(raw_state, bytes):
+            with contextlib.suppress(UnicodeDecodeError):
+                raw_state = raw_state.decode()
+        if isinstance(raw_state, str):
+            try:
+                state = json.loads(raw_state)
+            except Exception:
+                logger.debug("Ignoring invalid pending ImageTool state", exc_info=True)
+            else:
+                if isinstance(state, collections.abc.Mapping):
+                    return (
+                        state.get("filter_operation"),
+                        state.get("filter_input_dims"),
+                        state.get("filter_execution"),
+                    )
+        return None, None, None
+
+    def _pending_coordinate_check(
+        self, check: Callable[[xr.DataArray], str | None]
+    ) -> Callable[[_ManagedWindowNode], str | None]:
+        errors: dict[tuple[object, ...], str | None] = {}
+        objects = _persistence_constants.WORKSPACE_OBJECTS_GROUP + "/"
+
+        @functools.cache
+        def has_filter(state: str | bytes | None) -> bool:
+            return self._saved_display_filter(state)[0] is not None
+
+        def inspect(node: _ManagedWindowNode) -> str | None:
+            payload = node.pending_workspace_memory_payload
+            if payload is None:
+                raise ValueError("Node has no pending ImageTool workspace payload")
+            attrs = node.pending_workspace_payload_attrs
+            key = None
+            if attrs is not None and payload[1].startswith(objects):
+                state = attrs.get("itool_state")
+                state = state if isinstance(state, (str, bytes)) else None
+                if not has_filter(state):
+                    key = (payload, str(attrs.get("erlab_version", "0.0.0")), state)
+                    if key in errors:
+                        return errors[key]
+            # Unfiltered coordinates ignore the display name. A saved filter can
+            # inspect it or other inputs. Legacy files can store filters on disk.
+            with workspace_arrays.open_workspace_dataset(*payload, chunks={}) as ds:
+                data = self._workspace_imagetool_source_data(
+                    node, ds, attrs=attrs, data_role="displayed"
+                )
+                error = check(data)
+            if key is not None:
+                errors[key] = error
+            return error
+
+        return inspect
+
+    def recorded_display_filter(
+        self, node: _ManagedWindowNode
+    ) -> DisplayFilter | ToolProvenanceOperation | None:
+        """Read the accepted filter without opening its ImageTool."""
+        attrs = node.pending_workspace_payload_attrs
+        if attrs is None:
+            opened = self._loader._workspace_imagetool_reference_dataset(
+                node, owner_node=node
+            )
+            attrs = workspace_format._restore_workspace_serialized_attrs(opened.attrs)
+        return self._parse_saved_filter(
+            *self._saved_display_filter(attrs.get("itool_state"))
+        )
+
+    @staticmethod
+    def _parse_saved_filter(
+        filter_payload: object, input_dims: object, options: object = None
+    ) -> DisplayFilter | ToolProvenanceOperation | None:
         if filter_payload is None:
-            return data
+            return None
         if not isinstance(filter_payload, dict):
             raise TypeError("Invalid pending filter operation")
         operation = parse_tool_provenance_operation(filter_payload)
@@ -236,8 +309,31 @@ class _PendingWorkspacePayloads:
                 "Operations that can execute stored Python cannot be used as display "
                 "filters"
             )
+        if input_dims is not None and (
+            dims := TransposeOperation.model_validate({"dims": input_dims}).dims
+        ):
+            if options is None:
+                return DisplayFilter(operation, dims)
+            if not isinstance(options, dict):
+                raise TypeError("Invalid saved filter execution settings")
+            return DisplayFilter(
+                operation, dims, ExecutionSettings.from_options(options)
+            )
+        return operation
+
+    @classmethod
+    def _apply_pending_workspace_filter(
+        cls,
+        data: xr.DataArray,
+        filter_payload: object,
+        input_dims: object = None,
+        options: object = None,
+    ) -> xr.DataArray:
+        filter_ = cls._parse_saved_filter(filter_payload, input_dims, options)
+        if filter_ is None:
+            return data
         source_shape = tuple(data.sizes[dim] for dim in data.dims)
-        filtered = operation.apply(data)
+        filtered = filter_.apply(data)
         if filtered.ndim != data.ndim or set(filtered.dims) != set(data.dims):
             raise ValueError("Pending filter changed data dimensions")
         expected_shape = tuple(data.sizes[dim] for dim in filtered.dims)
@@ -301,30 +397,22 @@ class _PendingWorkspacePayloads:
         )
         if _persistence_constants.ITOOL_DATA_NAME not in ds:
             raise ValueError("Pending workspace payload has no ImageTool data")
-        data = ds[_persistence_constants.ITOOL_DATA_NAME].rename(name)
         if attrs is None:
             attrs = ds.attrs
+        if (
+            data_role == "displayed"
+            and (layout := attrs.get("itool_filter_chunks")) is not None
+        ):
+            ds = _serialization.restore_calculation_chunks(ds, layout)
+        data = ds[_persistence_constants.ITOOL_DATA_NAME].rename(name)
         data = _serialization.restore_legacy_nonuniform_data(
             data, str(attrs.get("erlab_version", "0.0.0"))
         )
         data = cls._pending_workspace_data_with_saved_dim_order(data, attrs)
         if data_role == "displayed":
-            raw_state = attrs.get("itool_state")
-            if isinstance(raw_state, bytes):
-                with contextlib.suppress(UnicodeDecodeError):
-                    raw_state = raw_state.decode()
-            if isinstance(raw_state, str):
-                try:
-                    state = json.loads(raw_state)
-                except Exception:
-                    logger.debug(
-                        "Ignoring invalid pending ImageTool state", exc_info=True
-                    )
-                else:
-                    if isinstance(state, collections.abc.Mapping):
-                        data = cls._apply_pending_workspace_filter(
-                            data, state.get("filter_operation")
-                        )
+            data = cls._apply_pending_workspace_filter(
+                data, *cls._saved_display_filter(attrs.get("itool_state"))
+            )
         if source_input_ndim == 1:
             data = mark_promoted_1d_source(data)
         return data.copy(deep=False)

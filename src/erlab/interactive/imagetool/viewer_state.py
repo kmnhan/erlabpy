@@ -17,10 +17,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool._provenance._model import (
-    FileDataSelection,
-    ToolProvenanceOperation,
-)
+from erlab._provenance._model import FileDataSelection, ToolProvenanceOperation
 
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Sequence
@@ -159,6 +156,8 @@ class ImageSlicerState(typing.TypedDict):
     manual_limits: dict[str, list[float]]
     axis_inversions: typing.NotRequired[dict[str, bool]]
     filter_operation: typing.NotRequired[dict[str, typing.Any] | None]
+    filter_execution: typing.NotRequired[dict[str, bool | str]]
+    filter_input_dims: typing.NotRequired[dict[str, typing.Any]]
     cursor_colors: list[str]
     controls_visible: typing.NotRequired[bool]
     file_path: typing.NotRequired[str | None]

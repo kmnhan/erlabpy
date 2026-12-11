@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import typing
 from collections.abc import Mapping
+from dataclasses import replace
+from graphlib import CycleError, TopologicalSorter
 
+from erlab._provenance._model import parse_tool_provenance_spec
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
-from erlab.interactive.imagetool._provenance._model import parse_tool_provenance_spec
 from erlab.interactive.imagetool.manager._revisions import (
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
+    _RevisionCheckpoint,
     _RevisionCheckpointSource,
     _script_input_revision_ids,
     _spec_revision_ids,
@@ -41,17 +44,29 @@ def retained_revision_ids(
         else set()
     )
     for node in manager._tool_graph.nodes.values():
-        if node._current_revision_id is not None:
-            ids.add(node._current_revision_id)
-        ids.update(
-            revision_id
-            for role, (token, revision_id) in node._revision_ids_by_role.items()
-            if token == node.snapshot_token_for_role(role)
-        )
+        if node._legacy_source_history_id is not None:
+            ids.add(node._legacy_source_history_id)
+        ids.update(node.active_revision_ids())
         ids.update(_spec_revision_ids(node.passive_displayed_provenance_spec))
         ids.update(_spec_revision_ids(node.source_spec))
         ids.update(_script_input_revision_ids(node.active_tool_script_inputs))
     return frozenset(ids)
+
+
+def workspace_records(manager: ImageToolManager) -> tuple[_ProvenanceRevision, ...]:
+    """Include each checkpoint needed by either a native or a legacy reader."""
+    graph = manager._operations.graph
+    existing = {
+        record.revision_id: record
+        for record in manager._provenance_revisions.reachable(
+            retained_revision_ids(manager) | graph.revision_ids
+        )
+    }
+    for key in sorted(graph.checkpoint_ids):
+        record = existing.get(key, _ProvenanceRevision(key, None))
+        if record.checkpoint is None:
+            existing[key] = replace(record, checkpoint=_RevisionCheckpoint())
+    return tuple(existing.values())
 
 
 def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any]:
@@ -71,7 +86,10 @@ def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any
 
 
 def revision_object_writes(
-    store: _ProvenanceRevisionStore, records: Iterable[_ProvenanceRevision]
+    store: _ProvenanceRevisionStore,
+    records: Iterable[_ProvenanceRevision],
+    *,
+    native_data: Callable[[str], xr.DataArray] | None = None,
 ) -> tuple[_WorkspaceObjectWrite, ...]:
     writes = []
     for record in records:
@@ -87,11 +105,16 @@ def revision_object_writes(
                 )
             )
             continue
-        data = store._checkpoint_data_for_save(record.revision_id)
+        data = (
+            native_data(record.revision_id)
+            if native_data is not None and not store.has_data(record.revision_id)
+            else store._checkpoint_data_for_save(record.revision_id)
+        )
         dataset = data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
         dataset.attrs["revision_data_name"] = json.dumps(
             _serialization.encode_attr_value(data.name)
         )
+        dataset.attrs["revision_chunks"] = _serialization.calculation_chunks(dataset)
         dataset.attrs["revision_coordinate_names"] = json.dumps(
             [_serialization.encode_attr_key(name) for name in data.coords]
         )
@@ -107,6 +130,10 @@ def revision_object_writes(
 def _read_revision_checkpoint(path: str, group: str) -> xr.DataArray:
     dataset = workspace_arrays.open_workspace_dataset(path, group, chunks={})
     dataset = workspace_format._restore_workspace_dataset_attrs(dataset)
+    if "revision_chunks" in dataset.attrs:
+        dataset = _serialization.restore_calculation_chunks(
+            dataset, dataset.attrs["revision_chunks"]
+        )
     data = dataset[_persistence_constants.ITOOL_DATA_NAME]
     coordinate_names = {
         _serialization.decode_attr_key(name)
@@ -142,6 +169,35 @@ def bind_saved_revision_sources(
                     None if source_access is None else source_access(path),
                 ),
             )
+
+
+def _validate_producer_references(
+    staged: _ProvenanceRevisionStore, existing: _ProvenanceRevisionStore
+) -> None:
+    """Check new producer edges, including those completed by this import."""
+    graph: TopologicalSorter[str] = TopologicalSorter()
+    pending = list(staged.revision_ids)
+    visited: set[str] = set()
+    while pending:
+        revision = pending.pop()
+        if revision in visited:
+            continue
+        visited.add(revision)
+        record = staged.get(revision) or existing.get(revision)
+        if record is None or record.provenance_spec is None:
+            continue
+        inputs = list(record.provenance_spec.replay_inputs)
+        while inputs:
+            item = inputs.pop()
+            if (parent := item.producer_revision_id) is not None:
+                graph.add(revision, parent)
+                pending.append(parent)
+            elif (inline := item.parsed_provenance_spec()) is not None:
+                inputs.extend(inline.replay_inputs)
+    try:
+        graph.prepare()
+    except CycleError as exc:
+        raise ValueError("Cycle in workspace provenance revision producers") from exc
 
 
 def restore_revision_store(
@@ -222,6 +278,7 @@ def restore_revision_store(
             source=source,
             primary_checkpoint_required=primary_checkpoint_required,
         )
+    _validate_producer_references(staged, store)
     store.merge(staged)
     for revision_id, checkpoint_source in checkpoint_upgrades.items():
         store.bind_checkpoint_source(revision_id, checkpoint_source, restore=True)

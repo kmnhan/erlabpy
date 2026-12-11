@@ -29,24 +29,26 @@ import erlab.interactive.imagetool.manager._workspace._state as workspace_state
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.viewer as imagetool_viewer
-from erlab.interactive import _persistence_constants
-from erlab.interactive._figurecomposer import FigureComposerTool, FigureSourceState
-from erlab.interactive._options.schema import AppOptions
-from erlab.interactive.derivative import DerivativeTool
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Follow, ProvenanceGraph
+from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
     full_data,
     parse_tool_provenance_spec,
     script,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     ImageToolSelectionSourceBinding,
+    InterpolationFromInputOperation,
     IselOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
 )
+from erlab.interactive import _persistence_constants
+from erlab.interactive._figurecomposer import FigureComposerTool, FigureSourceState
+from erlab.interactive._options.schema import AppOptions
+from erlab.interactive.derivative import DerivativeTool
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import ImageToolManager
 from erlab.interactive.imagetool.manager._extensions._models import (
     _WorkspaceScriptRequirement,
@@ -55,12 +57,14 @@ from erlab.interactive.imagetool.manager._metadata_editor import (
     MetadataCellEdit,
     MetadataField,
 )
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._workspace import (
     _controller as workspace_controller,
 )
 from erlab.interactive.kspace import KspaceTool
 from tests.interactive.imagetool.manager.helpers import (
+    _exec_generated_code,
     action_map_by_object_name,
     adopt_workspace_path,
     select_child_tool,
@@ -393,7 +397,8 @@ def test_manager_workspace_restores_revision_history_without_recipe_execution(
             raise AssertionError("workspace load executed provenance")
 
         monkeypatch.setattr(manager, "_apply_provenance", _forbid_replay)
-        manager._provenance_revisions = type(manager._provenance_revisions)()
+        manager.remove_all_tools()
+        assert not manager._provenance_revisions.revision_ids
         assert manager._workspace_controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -407,6 +412,90 @@ def test_manager_workspace_restores_revision_history_without_recipe_execution(
         assert len(records) == 2
         assert all(
             record.checkpoint.source.file_path == str(path) for record in records
+        )
+
+
+def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
+    qtbot, tmp_path, manager_context, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("x", "y"),
+        coords={"x": [0, 1, 2, 3], "y": [0, 1, 2]},
+        name="scan",
+    )
+    grid = scan.assign_coords(x=[0.0, 0.5, 2.5, 3.0]).rename("grid")
+    operation = InterpolationFromInputOperation()
+    with manager_context() as manager:
+        uids = []
+        for array in (scan, grid):
+            path = tmp_path / f"{array.name}.h5"
+            array.to_netcdf(path, engine="h5netcdf")
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(handler.sigFinished, timeout=10000):
+                handler.start()
+            uids.append(manager._node_for_target(len(uids)).uid)
+
+        expected = [scan, grid]
+        applications = 5
+        for _ in range(applications):
+            # Each new result reuses the previous two, so expanding either edge
+            # recursively would store the same history more than once.
+            uids.append(
+                manager._operations.submit(
+                    operation,
+                    {
+                        "data": Follow(uids[-2], "displayed"),
+                        "target": Follow(uids[-1], "displayed"),
+                    },
+                    placement="detach",
+                    make_window=lambda data: itool(data, manager=False, execute=False),
+                    output_name="interpolated",
+                )
+            )
+            expected.append(expected[-2].interp_like(expected[-1]))
+
+        graph = manager._operations.graph
+        ids = [graph.current_revision(uid) for uid in uids]
+        manager._node_for_target(uids[0]).slicer_area.replace_source_data(scan + 100)
+        qtbot.wait_until(lambda: graph.is_stale(uids[-1]))
+        workspace = tmp_path / "shared.itws"
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        records = {
+            record["revision_id"]: record
+            for record in _current_workspace_manifest(workspace)["provenance_revisions"]
+        }
+        for index, revision in enumerate(ids[2:], start=2):
+            spec = parse_tool_provenance_spec(records[revision]["provenance_spec"])
+            assert [item.resolved_revision_id for item in spec.replay_inputs] == ids[
+                index - 2 : index
+            ]
+            assert spec.operations == (operation,)
+        serialized = json.dumps([records[key]["provenance_spec"] for key in ids])
+        assert serialized.count('"op": "interpolate_from_input"') == applications
+
+        assert manager._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager._node_for_target(uids[-1])
+        xr.testing.assert_identical(restored.data_for_role("source"), expected[-1])
+        manager._set_metadata_node(restored)
+        copied = []
+        monkeypatch.setattr(
+            manager,
+            "_prompt_replay_input_name",
+            lambda node: pytest.fail("Both inputs have file origins"),
+        )
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._copy_full_derivation_code()
+        (code,) = copied
+        assert code.count(".interp_like(") == applications
+        xr.testing.assert_identical(
+            _exec_generated_code(code, {})["interpolated"], expected[-1]
         )
 
 
@@ -1338,6 +1427,7 @@ def test_workspace_save_snapshot_selects_and_preserves_extension_objects(
         state.saved_manifest = source_store.current_generation().manifest
         state.saved_extension_object_ids = frozenset({carried_entry.object_id})
         manager = types.SimpleNamespace(
+            _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
             _provenance_revisions=_ProvenanceRevisionStore(),
             _workspace_state=state,
             _tool_graph=types.SimpleNamespace(nodes={}),
@@ -1395,6 +1485,10 @@ def test_committed_generation_merges_embedded_source_into_live_state(
         _provenance_revisions=revisions,
         _tool_graph=types.SimpleNamespace(nodes={}),
     )
+    manager._operations = _ManagedOperations(manager, revisions)
+    displayed = xr.DataArray([3.0])
+    graph_revision_id = revisions.add(displayed, graph_owned=True)
+    manager._operations.graph.adopt_checkpoint("scan", graph_revision_id, displayed)
     controller = workspace_controller._WorkspaceController.__new__(
         workspace_controller._WorkspaceController
     )
@@ -1444,6 +1538,7 @@ def test_committed_generation_merges_embedded_source_into_live_state(
     assert manager._workspace_state.saved_manifest == snapshot.generation_plan.manifest
     assert unused_revision_id not in revisions
     assert retained_revision_id in revisions
+    xr.testing.assert_identical(revisions.resolve_data(graph_revision_id), displayed)
     assert (
         manager._workspace_state.schema_version
         == _persistence_constants.WORKSPACE_SCHEMA_VERSION
@@ -8036,8 +8131,12 @@ def test_manager_workspace_load_keeps_visible_saved_data_in_memory(
         assert not loaded.data_file_backed
         assert loaded.data_loadable is False
         assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
-        assert loaded._data.values.flags.writeable
-        np.testing.assert_array_equal(loaded._data.values, data.values)
+        restored = loaded.data
+        assert not restored.values.flags.writeable
+        np.testing.assert_array_equal(restored.values, data.values)
+        manager._data_replace([data + 1.0], [0])
+        xr.testing.assert_identical(loaded.displayed_data, data + 1.0)
+        np.testing.assert_array_equal(restored.values, data.values)
 
 
 def test_manager_workspace_lazy_data_delta_save_uses_pending_group_before_replacing(
@@ -8582,3 +8681,66 @@ def test_workspace_source_ownership_follows_promoted_lazy_window(
         manager.remove_imagetool(target)
         lock = workspace_storage._acquire_workspace_document_lock(source)
         lock.unlock()
+
+
+def test_memory_checkpoint_replays_float32_mean_after_reopen(
+    manager_context, monkeypatch, tmp_path
+):
+    from erlab._provenance._operations import AverageOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace import _revisions
+
+    line = np.ones(17, dtype=np.float32)
+    line[:2] = [1e8, -1e8]
+    scan = xr.DataArray(np.tile(line, (3, 3, 1)), dims=("x", "y", "z"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0).uid
+        with xr.set_options(use_numbagg=True):
+            uid = manager._operations.submit(
+                AverageOperation(dims=("z",)),
+                {"data": Follow(source, "displayed")},
+                placement="detach",
+                make_window=lambda data: itool(data, manager=False, execute=False),
+                output_name="averaged",
+            )
+            expected = manager._node_for_target(uid).data_for_role("source")
+            path = tmp_path / "mean.itws"
+            controller = manager._workspace_controller
+            controller.saving._save_workspace_document(path)
+        checkpoint_reader = _revisions._read_revision_checkpoint
+        reads = []
+
+        def read(path, group):
+            reads.append(group)
+            return checkpoint_reader(path, group)
+
+        monkeypatch.setattr(_revisions, "_read_revision_checkpoint", read)
+        with xr.set_options(use_numbagg=False):
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            assert not reads
+            graph = manager._operations.graph
+            restored_input = ToolsNamespace(manager).checkpoint(
+                graph.source_revision(source)
+            )
+            assert restored_input.chunks is None
+            assert len(reads) == 1
+            manager._set_metadata_node(manager._node_for_target(uid))
+            copied = []
+            monkeypatch.setattr(
+                manager._details_panel, "_checkpoint_name", lambda *_: "scan"
+            )
+            monkeypatch.setattr(
+                erlab.interactive.utils, "copy_to_clipboard", copied.append
+            )
+            manager._copy_full_derivation_code()
+            actual = _exec_generated_code(copied[0], {"scan": restored_input})[
+                "averaged"
+            ]
+            xr.testing.assert_identical(actual, expected)
+            graph.refresh(uid)
+            xr.testing.assert_identical(
+                manager._node_for_target(uid).data_for_role("source"), expected
+            )

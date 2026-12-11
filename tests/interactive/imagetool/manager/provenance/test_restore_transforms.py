@@ -10,8 +10,7 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     FileDataSelection,
     ReplayStep,
     ScriptInput,
@@ -23,7 +22,7 @@ from erlab.interactive.imagetool._provenance._model import (
     script,
     selection,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignAttrsOperation,
     IselOperation,
     NormalizeOperation,
@@ -33,7 +32,9 @@ from erlab.interactive.imagetool._provenance._operations import (
     ShiftOperation,
     TransposeOperation,
 )
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import fetch, replace_data
+from erlab.interactive.imagetool.manager._console import ToolNamespace
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
@@ -48,6 +49,298 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_local_edit,
     _manager_replay_file_spec,
 )
+
+
+@pytest.mark.parametrize("action", ["delete", "revert"])
+def test_recorded_file_history_after_replacing_file(
+    qtbot, manager_context, monkeypatch, tmp_path, action
+) -> None:
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        dims=("x", "y"),
+        coords={"x": np.arange(4), "y": np.arange(6)},
+        name="scan",
+    )
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        loader = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(loader.sigFinished, timeout=10000):
+            loader.start()
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        initial = graph.source_revision(node.uid)
+        backing = graph.revision(initial).backing
+        assert backing is not None
+        node.slicer_area.transpose_act.trigger()
+        transposed = graph.source_revision(node.uid)
+        assert transposed != initial
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan.transpose())
+
+        select_tools(manager, [0])
+        manager._update_info()
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._metadata_copy_full_action.trigger()
+        (code,) = copied
+
+        replacement = tmp_path / "replacement.nc"
+        (scan + 100).to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        with pytest.raises(OSError, match=r"scan\.nc"):
+            _exec_generated_code(code, {})
+
+        controller = manager._provenance_edit_controller
+        monkeypatch.setattr(controller, "_confirm_revert", lambda: True)
+        monkeypatch.setattr(controller, "_show_unavailable", pytest.fail)
+        monkeypatch.setattr(
+            controller,
+            "_show_failed",
+            lambda title, exc: pytest.fail(f"{title}: {exc}"),
+        )
+        selected = transposed if action == "delete" else initial
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == selected
+        )
+        if action == "delete":
+            controller.delete_row(row)
+        else:
+            controller.revert_row(row)
+
+        assert graph.source_revision(node.uid) == initial
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan)
+        origin = node.slicer_area._file_input
+        assert origin is not None
+        assert origin.backing == backing
+        restored_row = next(
+            row for row in node.derivation_display_rows if row.application_id == initial
+        )
+        assert not controller.can_revert_row(restored_row)[0]
+        assert controller.can_edit_row(restored_row)[0]
+        assert manager._operations.update(node.uid, reload=True)
+        assert graph.source_revision(node.uid) != initial
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan + 100)
+
+
+def _omit_virtual_file_loads_from_history_projection(patch) -> None:
+    from dataclasses import replace
+
+    from erlab._provenance import FileLoad
+    from erlab._provenance._graph import _EntryResult
+
+    for_host = _EntryResult.for_host
+
+    def for_host_without_files(self, *args, **kwargs):
+        update = for_host(self, *args, **kwargs)
+        return replace(
+            update,
+            earlier=tuple(
+                (revision, bindings)
+                for revision, bindings in update.earlier
+                if not isinstance(revision.producer, FileLoad)
+            ),
+        )
+
+    patch.setattr(_EntryResult, "for_host", for_host_without_files)
+
+
+@pytest.mark.parametrize("workspace_version", [None, "current", "older"])
+def test_reloaded_file_remains_in_history(
+    qtbot, manager_context, monkeypatch, tmp_path, workspace_version
+) -> None:
+    from erlab._provenance import Application, FileLoad
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        dims=("x", "y"),
+        coords={"x": np.arange(4), "y": np.arange(6)},
+        name="scan",
+    )
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    replacement = tmp_path / "replacement.nc"
+    updated_scan = scan + 100
+    with manager_context() as manager:
+        loader = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(loader.sigFinished, timeout=10000):
+            loader.start()
+        node = manager._node_for_target(0)
+        original = manager._operations.graph.source_revision(node.uid)
+        node.slicer_area.transpose_act.trigger()
+
+        updated_scan.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        select_tools(manager, [0])
+        with monkeypatch.context() as patch:
+            if workspace_version == "older":
+                _omit_virtual_file_loads_from_history_projection(patch)
+            manager.reload_selected()
+        xr.testing.assert_identical(node.slicer_area.displayed_data, updated_scan.T)
+        graph = manager._operations.graph
+        transposed = graph.revision(graph.source_revision(node.uid)).producer
+        assert isinstance(transposed, Application)
+        ((_, reloaded),) = transposed.inputs
+        assert reloaded != original
+        record = graph.revision(reloaded)
+        assert isinstance(record.producer, FileLoad)
+        assert record.backing is not None
+
+        if workspace_version is not None:
+            workspace = tmp_path / "reloaded.itws"
+            workspace_controller = manager._workspace_controller
+            workspace_controller.saving._save_workspace_document(workspace)
+            assert workspace_controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            node = manager._node_for_target(0)
+            graph = manager._operations.graph
+
+        if workspace_version == "older":
+            assert not manager._provenance_revisions.has_provenance(reloaded)
+            primary_input = node.displayed_provenance_spec.replay_inputs[0]
+            assert not primary_input.has_recorded_producer
+        select_tools(manager, [0])
+        manager._update_info()
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._metadata_copy_full_action.trigger()
+        (code,) = copied
+        xr.testing.assert_identical(
+            _exec_generated_code(code, {})[manager._operations.output_name(node.uid)],
+            updated_scan.T,
+        )
+
+        scan.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == reloaded
+        )
+        controller = manager._provenance_edit_controller
+        assert controller.can_edit_row(row)[0]
+        assert controller.can_revert_row(row)[0]
+        monkeypatch.setattr(controller, "_confirm_revert", lambda: True)
+        monkeypatch.setattr(
+            controller,
+            "_show_failed",
+            lambda title, exc: pytest.fail(f"{title}: {exc}"),
+        )
+        controller.revert_row(row)
+        assert graph.source_revision(node.uid) == reloaded
+        assert graph.revision(reloaded).backing == record.backing
+        xr.testing.assert_identical(node.slicer_area.displayed_data, updated_scan)
+
+
+def test_older_workspace_expands_owned_file_input(
+    qtbot, manager_context, monkeypatch, tmp_path
+) -> None:
+    from erlab._provenance import Application, FileLoad
+    from erlab.interactive.imagetool.dialogs import InterpolationDialog
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    initial_grid = scan.isel(x=[0, 2]).rename("grid")
+    updated_grid = initial_grid.assign_coords(x=[0.5, 1.5])
+    path = tmp_path / "grid.h5"
+    initial_grid.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager:
+        reader = _MultiFileHandler(
+            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(reader.sigFinished, timeout=10000):
+            reader.start()
+        grid = manager._node_for_target(0)
+        source = manager._node_for_target(
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        )
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(grid.uid)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+        replacement = tmp_path / "replacement.h5"
+        updated_grid.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda _: "new",
+        )
+        select_tools(manager, [2])
+        with monkeypatch.context() as patch:
+            _omit_virtual_file_loads_from_history_projection(patch)
+            manager.reload_selected()
+
+        fork = manager._node_for_target(3)
+        graph = manager._operations.graph
+        application = graph.revision(graph.source_revision(fork.uid)).producer
+        assert isinstance(application, Application)
+        grid_revision = dict(application.inputs)["target"]
+        assert isinstance(graph.revision(grid_revision).producer, FileLoad)
+        workspace = tmp_path / "fork.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+
+        fork = manager._node_for_target(3)
+        xr.testing.assert_identical(
+            fork.slicer_area.displayed_data, scan.interp_like(updated_grid)
+        )
+        assert not manager._provenance_revisions.has_provenance(grid_revision)
+        rows = manager._details_panel._flatten_derivation_rows(
+            fork.derivation_display_rows
+        )
+        row = next(row for row in rows if row.application_id == grid_revision)
+        assert row.replay_ref is not None
+        assert row.replay_ref.kind == "file_load"
+        assert not row.on_primary_chain
+        spec = manager._provenance_edit_controller._display_spec_for_row(fork, row)
+        assert spec is not None
+        assert spec.file_load_source is not None
+        assert pathlib.Path(spec.file_load_source.path) == path
+
+
+@pytest.mark.parametrize("chunks", [None, {}], ids=["backend", "dask"])
+def test_installing_recorded_lazy_file_checks_current_version(qtbot, tmp_path, chunks):
+    from erlab._provenance import FileVersion
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    version = FileVersion.capture(path)
+    tool = itool(scan, manager=False, execute=False)
+    qtbot.addWidget(tool)
+    with xr.open_dataarray(path, engine="h5netcdf", chunks=chunks, cache=False) as lazy:
+        assert not lazy.variable._in_memory
+    replacement = tmp_path / "replacement.nc"
+    (scan + 100).to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
+    with pytest.raises(OSError, match=r"scan\.nc"):
+        tool.slicer_area._replace_recorded_source(
+            lazy, file_backing=version, restore_file_checkpoint=True
+        )
+    xr.testing.assert_identical(tool.slicer_area.displayed_data, scan)
 
 
 @pytest.mark.parametrize(
@@ -565,13 +858,10 @@ def test_selected_input_revert_preserves_exact_raw_revision_code_approval(
 def test_relative_restore_keeps_only_its_own_parameter_expression_approval(
     qtbot, tmp_path, manager_context, approved, file_backed
 ) -> None:
+    from erlab._provenance._operations import ModelFitOperation, _ModelFitParameterSpec
     from erlab.interactive._code_trust import (
         execution_capability_allows,
         untrusted_document_trust,
-    )
-    from erlab.interactive.imagetool._provenance._operations import (
-        ModelFitOperation,
-        _ModelFitParameterSpec,
     )
     from erlab.interactive.imagetool._provenance._trust import (
         provenance_code_trust_entries,
@@ -678,11 +968,8 @@ def test_relative_restore_keeps_only_its_own_parameter_expression_approval(
 def test_exact_selected_checkpoint_revert_keeps_pin_without_replaying_fit(
     qtbot, monkeypatch, tmp_path, manager_context, approved, multiple
 ) -> None:
+    from erlab._provenance._operations import ModelFitOperation, _ModelFitParameterSpec
     from erlab.interactive._code_trust import untrusted_document_trust
-    from erlab.interactive.imagetool._provenance._operations import (
-        ModelFitOperation,
-        _ModelFitParameterSpec,
-    )
     from erlab.interactive.imagetool._provenance._trust import (
         provenance_code_trust_entries,
     )
@@ -1165,7 +1452,10 @@ def test_manager_recorded_input_edit_uses_captured_data_and_open_input_is_indepe
         assert manager.ntools == previous_count + 1
         opened = manager._node_for_target(manager._tool_graph.next_index - 1)
         xr.testing.assert_identical(opened.current_public_data(), correction)
-        opened.slicer_area.data.values[:] = 100.0
+        ToolNamespace(opened)[:] = 100.0
+        xr.testing.assert_identical(
+            opened.current_public_data(), xr.full_like(correction, 100.0)
+        )
         xr.testing.assert_identical(
             manager._provenance_revisions.resolve_data(
                 spec.script_inputs[1].revision_id

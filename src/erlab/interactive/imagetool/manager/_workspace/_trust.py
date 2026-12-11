@@ -11,6 +11,8 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
+from erlab._provenance._document import GraphDocument
+from erlab._provenance._model import ToolProvenanceSpec, parse_tool_provenance_spec
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
     create_manifest,
@@ -21,19 +23,20 @@ from erlab.interactive._code_trust import (
 from erlab.interactive._code_trust._core import CodeTrustReason
 from erlab.interactive._code_trust._payloads import store_code_payload_entries
 from erlab.interactive._saved_tools import resolve_saved_tool_class
-from erlab.interactive.imagetool._provenance._model import (
-    ToolProvenanceSpec,
-    parse_tool_provenance_spec,
+from erlab.interactive.imagetool._provenance._trust import (
+    provenance_code_trust_entries,
+    provenance_operation_code_trust_entries,
 )
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 
 if typing.TYPE_CHECKING:
     import os
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
+    from erlab._provenance._model import ScriptInput
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._code_trust._core import CodeTrustEntry
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.utils import ToolWindow
 
 WORKSPACE_CODE_TRUST_DOMAIN = "erlab.workspace"
@@ -188,6 +191,43 @@ def _node_code_trust_entries(
     return entries
 
 
+def locate_replay_code_entries(
+    store: _ProvenanceRevisionStore,
+    spec: ToolProvenanceSpec,
+    entries: Iterable[CodeTrustEntry],
+    *,
+    location_prefix: str,
+    skip_producer: Callable[[ScriptInput], bool] | None = None,
+) -> tuple[CodeTrustEntry, ...]:
+    """Match executed code to the signed locations of its recorded producers."""
+    requested = {entry.execution_identity() for entry in entries}
+    if not requested:
+        return ()
+    owners = [(location_prefix, spec)]
+    for item, producer in store.walk_input_producers(
+        spec.replay_inputs, skip_producer=skip_producer
+    ):
+        revision = item.producer_revision_id
+        if revision is not None and producer is not None:
+            owners.append((f"revisions/{revision}/provenance", producer))
+    return tuple(
+        entry
+        for prefix, owner in owners
+        for entry in provenance_code_trust_entries(owner, location_prefix=prefix)
+        if entry.execution_identity() in requested
+    )
+
+
+def _native_operation_trust_entries(document: GraphDocument):
+    return tuple(
+        entry
+        for location, operation in document.operations()
+        for entry in provenance_operation_code_trust_entries(
+            operation, location_prefix=f"operation-graph/{location}"
+        )
+    )
+
+
 def workspace_code_trust_manifest(
     workspace_manifest: Mapping[str, typing.Any],
     *,
@@ -230,6 +270,10 @@ def workspace_code_trust_manifest(
                     spec, location_prefix=f"revisions/{entry['revision_id']}/provenance"
                 )
             )
+    if (payload := workspace_manifest.get("operation_graph")) is not None:
+        entries.extend(
+            _native_operation_trust_entries(GraphDocument.model_validate(payload))
+        )
     return create_manifest(*_MANIFEST_ID, entries)
 
 
@@ -283,6 +327,12 @@ def current_workspace_code_trust_manifest(
                     location_prefix=f"revisions/{record.revision_id}/provenance",
                 )
             )
+    if manager._operations.graph.entry_ids:
+        entries.extend(
+            _native_operation_trust_entries(
+                GraphDocument.capture(manager._operations.graph)
+            )
+        )
     return create_manifest(*_MANIFEST_ID, entries)
 
 

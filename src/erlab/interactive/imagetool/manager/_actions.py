@@ -16,21 +16,23 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
-from erlab.interactive._file_loaders import builtin_file_loader_for_id
-from erlab.interactive.imagetool import _kspace_conversion
-from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._graph import DisplayFilter
+from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     compose_display_provenance,
     compose_full_provenance,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignCoord1DOperation,
     AssignScalarCoordOperation,
     ImageToolSelectionSourceBinding,
 )
+from erlab._provenance._settings import ExecutionSettings
+from erlab.interactive._file_loaders import builtin_file_loader_for_id
+from erlab.interactive.imagetool import _kspace_conversion
+from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager._dependency import _combine_source_states
 from erlab.interactive.imagetool.manager._dialogs import (
@@ -290,11 +292,17 @@ class _ActionsController:
         msg_box = QtWidgets.QMessageBox(self._manager)
         msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         msg_box.setText("Promote selected ImageTool to a top-level window?")
-        msg_box.setInformativeText(
-            "This will detach the ImageTool from its parent. Live update linkage and "
-            "automatic updates from the parent will be removed, but existing "
-            "provenance and derivation metadata will be retained as detached history."
-        )
+        if self._manager._operations.graph.has_recipe(uid):
+            msg_box.setInformativeText(
+                "The ImageTool will keep its inputs and automatic update setting."
+            )
+        else:
+            msg_box.setInformativeText(
+                "This will detach the ImageTool from its parent. Live update linkage "
+                "and automatic updates from the parent will be removed, but existing "
+                "provenance and derivation metadata will be retained as detached "
+                "history."
+            )
         msg_box.setStandardButtons(
             QtWidgets.QMessageBox.StandardButton.Yes
             | QtWidgets.QMessageBox.StandardButton.Cancel
@@ -346,17 +354,12 @@ class _ActionsController:
         snapshot_token = node.snapshot_token
         source_snapshot_token = node.source_snapshot_token
         current_revision_id = node.current_revision_id
-        workspace_sources = {
-            path: access.retain() for path, access in node._workspace_sources.items()
-        }
+        workspace_sources = node._workspace_sources
         note = node.note
 
-        self._manager.tree_view.childtool_removed(uid)
-        # The promoted wrapper keeps the same UID. Do not expose the short gap
-        # between unregistering the child and registering the root to dependents.
-        self._manager._unregister_node(uid, refresh_dependents=False)
-
         with self._manager._workspace_load_context():
+            self._manager.tree_view.childtool_removed(uid)
+            self._manager._unregister_node_view(uid)
             new_index = self._manager.add_imagetool(
                 promoted_window,
                 show=False,
@@ -370,7 +373,12 @@ class _ActionsController:
             )
         wrapper = self._manager._tool_graph.root_wrappers[new_index]
         wrapper._workspace_sources = workspace_sources
-        wrapper.restore_current_revision_id(current_revision_id)
+        node._workspace_sources = {}
+        operations = self._manager._operations
+        if uid in operations.graph:
+            operations.promote(wrapper)
+        else:
+            wrapper.restore_current_revision_id(current_revision_id)
         wrapper._recent_geometry = recent_geometry
         self._manager._tool_graph.replace_child_references(
             wrapper.uid, childtool_indices, childtools
@@ -927,6 +935,7 @@ class _ActionsController:
         error_text = "Batch filter failed before changing data."
         target: int | str | None = None
         try:
+            execution = ExecutionSettings.capture()
             with tempfile.TemporaryDirectory(prefix="erlab-filter-") as directory:
                 plan: list[
                     tuple[
@@ -947,7 +956,7 @@ class _ActionsController:
                         continue
                     filtered = slicer_area._filter_operation_result_for_data(
                         slicer_area._data,
-                        operation,
+                        DisplayFilter(operation, slicer_area._data.dims, execution),
                         tuple(slicer_area.data.dims),
                     )
                     if filtered.chunks is not None:
@@ -987,7 +996,7 @@ class _ActionsController:
                         # child. Its staged result belongs to a different source.
                         filtered = slicer_area._filter_operation_result_for_data(
                             slicer_area._data,
-                            operation,
+                            DisplayFilter(operation, slicer_area._data.dims, execution),
                             tuple(slicer_area.data.dims),
                         )
                     elif path is not None:
@@ -1016,10 +1025,11 @@ class _ActionsController:
                         if op is None:
                             area.apply_filter_operation(None, emit_edited=edited)
                             return
+                        view = DisplayFilter(op, area._data.dims, execution)
                         area._apply_filter_result(
                             typing.cast("xr.DataArray", result),
-                            area._filter_func_from_operation(op),
-                            operation=op,
+                            view.apply,
+                            view=view,
                             accept=True,
                             emit_edited=edited,
                         )
@@ -1092,10 +1102,7 @@ class _ActionsController:
                         target,
                         uid_map=uid_map,
                     )
-                    self._manager._lineage_controller._rebase_node_dependency_refs(
-                        uid_map.values(),
-                        uid_map,
-                    )
+                    self._manager._operations.duplicate_branch(uid_map)
                 self._finish_duplicated_subtree(duplicated)
             except Exception:
                 try:
@@ -1121,7 +1128,8 @@ class _ActionsController:
             if node.is_imagetool:
                 persistence = node.persistence_view()
                 duplicated_window = self._manager.get_imagetool(target).duplicate(
-                    _in_manager=True
+                    _in_manager=True,
+                    auto_compute=node.uid not in self._manager._operations.graph,
                 )
                 if isinstance(node, _ImageToolWrapper):
                     new_target = self._manager.add_imagetool(

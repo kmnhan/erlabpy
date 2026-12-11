@@ -18,9 +18,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
     full_data,
@@ -29,13 +27,17 @@ from erlab.interactive.imagetool._provenance._model import (
     script,
     selection,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignAttrsOperation,
     AssignScalarCoordOperation,
     IselOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
 )
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import itool
+from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
+from erlab.interactive.imagetool.dialogs import InterpolationDialog
 from erlab.interactive.imagetool.manager._revisions import (
     _ProvenanceRevisionStore,
     _RevisionCheckpointSource,
@@ -334,6 +336,61 @@ def test_refresh_retention_preserves_inputs_operation_states_and_temporary_roots
     registry.discard_unreachable((latest,))
     assert not registry.has_data(edited)
     assert registry.has_data(original)  # Preserve the distinct operation boundary.
+
+
+def test_workspace_retains_graph_result_and_inputs_across_refresh(
+    qtbot, manager_context
+):
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(6, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(6), "y": np.arange(4)},
+        name="scan",
+    )
+    grid = scan.isel(x=[1, 3], y=[0, 2]).rename("grid")
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source, target = (manager._node_for_target(i) for i in (0, 1))
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(target.uid)
+        dialog.accept()
+        child = source._childtool_indices[-1]
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        scan_id, grid_id, result_id = (
+            graph.current_revision(uid) for uid in (source.uid, target.uid, child)
+        )
+        with store.retain((scan_id,)):
+            with store.retain((result_id,)):
+                manager._data_replace(
+                    [scan + 1, grid + 1], [source.index, target.index]
+                )
+                assert manager._operations.update(child)
+                xr.testing.assert_identical(
+                    store.resolve_data(result_id), scan.interp_like(grid)
+                )
+                xr.testing.assert_identical(store.resolve_data(scan_id), scan)
+                xr.testing.assert_identical(store.resolve_data(grid_id), grid)
+
+                intermediate = graph.current_revision(child)
+                manager._data_replace([scan + 2], [source.index])
+                assert manager._operations.update(child)
+                assert intermediate not in store
+
+                # An independent recorded result also needs the original grid.
+                store.add(
+                    spec=script(
+                        start_label="Old grid",
+                        root_input=ScriptInput(name="grid", revision_id=grid_id),
+                    )
+                )
+            assert result_id not in store
+            xr.testing.assert_identical(store.resolve_data(scan_id), scan)
+        assert scan_id not in store
+        xr.testing.assert_identical(store.resolve_data(grid_id), grid)
 
 
 def test_refresh_retention_roundtrip_keeps_metadata_without_reading_old_arrays(
@@ -773,7 +830,7 @@ def test_bound_revision_requires_explicit_legacy_normalization_seed() -> None:
 
 
 def test_bound_revision_keeps_loader_arguments_exact() -> None:
-    from erlab.interactive.imagetool._provenance._model import (
+    from erlab._provenance._model import (
         FileDataSelection,
         FileLoadSource,
         FileReplayCall,
@@ -851,10 +908,11 @@ def test_revision_capture_freezes_lazy_values_and_coordinates(tmp_path) -> None:
         attrs={"nested": {"value": 1}},
     )
     resolved = registry.resolve_data(revision_id)
-    assert not isinstance(resolved.data, da.Array)
-    assert not isinstance(resolved.offset.data, da.Array)
+    assert resolved.chunks == data.chunks
+    assert resolved.offset.chunks == data.offset.chunks
     xr.testing.assert_identical(resolved, expected)
-    resolved.values[:] = -1
+    resolved.data[:] = -1
+    np.testing.assert_array_equal(resolved.values, np.full_like(original, -1))
     xr.testing.assert_identical(registry.resolve_data(revision_id), expected)
 
 
@@ -1164,6 +1222,51 @@ def test_revision_restore_rejects_malformed_metadata_without_reading_data(
     assert registry.revision_ids == frozenset()
 
 
+def test_restore_checks_compact_producer_cycles_before_publishing():
+    def recipe(*inputs):
+        return script(
+            start_label="Compute result", active_name="result", script_inputs=inputs
+        )
+
+    def reference(name, revision):
+        return ScriptInput(
+            name=name, revision_id=revision, provenance_from_revision=True
+        )
+
+    def import_recipe(revision, spec):
+        entry = {
+            "revision_id": revision,
+            "provenance_spec": spec.model_dump(mode="json"),
+        }
+        workspace_revisions.restore_revision_store(
+            store, {"provenance_revisions": [entry]}, "incoming.itws"
+        )
+
+    # An unavailable producer is allowed until a later import supplies its recipe.
+    store = _ProvenanceRevisionStore()
+    import_recipe("A", recipe(reference("missing", "B")))
+    # A revision ID can also identify input data whose history is already inline
+    # or absent. Neither use establishes a producer edge back to this revision.
+    import_recipe(
+        "saved",
+        recipe(
+            ScriptInput(name="checkpoint", revision_id="saved"),
+            ScriptInput(
+                name="inline",
+                revision_id="saved",
+                provenance_from_revision=True,
+                provenance_spec=full_data(),
+            ),
+        ),
+    )
+    nested = ScriptInput(
+        name="inline", provenance_spec=recipe(reference("source", "A"))
+    )
+    with pytest.raises(ValueError, match="Cycle"):
+        import_recipe("B", recipe(nested))
+    assert store.revision_ids == {"A", "saved"}
+
+
 def test_recipe_only_revision_roundtrip_preserves_unavailable_inputs() -> None:
     registry = _ProvenanceRevisionStore()
     recipe = script(
@@ -1467,15 +1570,8 @@ def test_revision_retention_includes_tool_inputs_and_current_role_caches() -> No
         script_inputs=(ScriptInput(name="inner", revision_id=nested_id),),
     )
     node = SimpleNamespace(
-        _current_revision_id=current,
-        _revision_ids_by_role={
-            "source": ("stale-source", stale),
-            "displayed": ("live-display", displayed),
-        },
-        snapshot_token_for_role=lambda role: {
-            "source": "live-source",
-            "displayed": "live-display",
-        }[role],
+        _legacy_source_history_id=current,
+        active_revision_ids=lambda: iter((displayed,)),
         passive_displayed_provenance_spec=None,
         source_spec=None,
         active_tool_script_inputs=(
@@ -4675,3 +4771,34 @@ def test_workspace_store_conflict_keeps_lazy_data_for_save_as(
         path if replace_open_file else replacement
     ) as replacement_store:
         assert replacement_store.current_generation().manifest == _manifest("external")
+
+
+@pytest.mark.parametrize("chunked", [True, False])
+def test_checkpoint_restores_each_variables_calculation_chunks(tmp_path, chunked):
+    registry = _ProvenanceRevisionStore()
+    data = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
+    if chunked:
+        data = data.chunk({"x": (1, 3), "y": (2, 1, 3)})
+    data = data.assign_coords(
+        offset=xr.DataArray(np.arange(4.0), dims="x").chunk({"x": (3, 1)}),
+        sample=("y", np.arange(6)),
+    )
+    key = "calculated"
+    registry.adopt_result(key, data, full_data(), "window")
+    (write,) = workspace_revisions.revision_object_writes(
+        registry, registry.reachable((key,))
+    )
+    path = tmp_path / "layout.h5"
+    ds = write.dataset
+    ds.to_netcdf(path, group="current", engine="h5netcdf")
+    restored = workspace_revisions._read_revision_checkpoint(str(path), "current")
+    assert restored.chunks == data.chunks
+    assert restored.offset.chunks == data.offset.chunks
+    assert restored.sample.chunks is None
+    xr.testing.assert_identical(restored, data)
+    del ds.attrs["revision_chunks"]
+    legacy_path = tmp_path / "legacy.h5"
+    ds.to_netcdf(legacy_path, group="legacy", engine="h5netcdf")
+    legacy = workspace_revisions._read_revision_checkpoint(str(legacy_path), "legacy")
+    assert legacy.chunks is not None
+    xr.testing.assert_identical(legacy, data)

@@ -7,13 +7,13 @@ functionality of the ImageTool window, including GUI controls and keyboard short
 
 from __future__ import annotations
 
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     FileDataSelection,
     ReplayStep,
     ToolProvenanceSpec,
     parse_tool_provenance_spec,
 )
+from erlab.interactive import _persistence_constants
 
 __all__ = ["BaseImageTool", "ImageTool"]
 
@@ -27,6 +27,11 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._checkpoint import _read_versioned_file
+from erlab._provenance._files import (
+    _capture_loader_file,
+    _load_provenance_from_file_details,
+)
 from erlab.interactive import _qt_state, _shortcut_sequences
 from erlab.interactive._code_trust import (
     create_manifest,
@@ -37,7 +42,6 @@ from erlab.interactive._code_trust import (
 )
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._controls_bar import _ControlsBar
-from erlab.interactive.imagetool._load_source import _load_provenance_from_file_details
 from erlab.interactive.imagetool.viewer_state import _select_input_dataarrays
 
 if typing.TYPE_CHECKING:
@@ -201,17 +205,35 @@ class BaseImageTool(QtWidgets.QMainWindow):
         if _code_trust is not None:
             self._provenance_code_trust = _code_trust
 
+    def _portable_provenance(
+        self, spec: ToolProvenanceSpec | None
+    ) -> ToolProvenanceSpec | None:
+        manager = (
+            self.slicer_area._manager_instance if self.slicer_area._in_manager else None
+        )
+        if manager is not None and spec is not None:
+            return manager._provenance_revisions.portable_spec(spec)
+        return spec
+
     def _provenance_code_trust_manifest(self) -> CodeTrustManifest:
         from erlab.interactive.imagetool._provenance._trust import (
             provenance_code_trust_entries,
         )
 
+        manager = (
+            self.slicer_area._manager_instance if self.slicer_area._in_manager else None
+        )
         return create_manifest(
             "erlab.imagetool-provenance",
             1,
             provenance_code_trust_entries(
                 self.slicer_area.displayed_provenance_spec(),
                 location_prefix="runtime",
+                input_provenance_resolver=(
+                    None
+                    if manager is None
+                    else manager._provenance_revisions.input_producer
+                ),
             ),
         )
 
@@ -273,6 +295,9 @@ class BaseImageTool(QtWidgets.QMainWindow):
         return True
 
     def to_dataset(self) -> xr.Dataset:
+        return self._state_dataset(self._portable_provenance(self.provenance_spec))
+
+    def _state_dataset(self, spec: ToolProvenanceSpec | None) -> xr.Dataset:
         data, state = self.slicer_area.persistence_data_and_state()
         name = data.name
         if name is None:
@@ -287,9 +312,11 @@ class BaseImageTool(QtWidgets.QMainWindow):
             "itool_window_state": _qt_state.qt_window_state_json(self),
             "erlab_version": erlab.__version__,
         }
-        if self._provenance_spec is not None:
+        if state.get("filter_operation") is not None:
+            attrs["itool_filter_chunks"] = _serialization.calculation_chunks(ds)
+        if spec is not None:
             attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = json.dumps(
-                self._provenance_spec.model_dump(mode="json")
+                spec.model_dump(mode="json")
             )
         return ds.assign_attrs(attrs)
 
@@ -331,6 +358,8 @@ class BaseImageTool(QtWidgets.QMainWindow):
                 f"({saved_version}) than the current version "
                 f"({erlab.__version__}). Some features may not be supported.",
             )
+        if (layout := ds.attrs.get("itool_filter_chunks")) is not None:
+            ds = _serialization.restore_calculation_chunks(ds, layout)
         name = ds.attrs["itool_name"]
         name = None if name == "" else name
         tool = cls(
@@ -417,8 +446,11 @@ class BaseImageTool(QtWidgets.QMainWindow):
         data, state = self.slicer_area.persistence_data_and_state()
         kwargs["state"] = state
         new_tool = self.__class__(data.copy(deep=False), **kwargs)
+        spec = self.provenance_spec
+        if not kwargs.get("_in_manager"):
+            spec = self._portable_provenance(spec)
         new_tool.set_provenance_spec(
-            self.provenance_spec, _code_trust=self._provenance_code_trust_for_copy()
+            spec, _code_trust=self._provenance_code_trust_for_copy()
         )
         new_tool.setGeometry(self.geometry())
         return new_tool
@@ -650,13 +682,15 @@ class ImageTool(BaseImageTool):
 
             try:
                 with erlab.interactive.utils.wait_dialog(self, "Loading..."):
-                    loaded_data = fn(fname, **kargs)
+                    backing = _capture_loader_file(fname, fn, kargs)
+                    loaded_data = _read_versioned_file(fn, fname, kargs, backing)
                 selected_data = _select_input_dataarrays(loaded_data, self)
                 if selected_data is None:
                     return
                 first = selected_data[0]
                 self.slicer_area.replace_source_data(
                     first.data,
+                    _file_backing=backing,
                     file_path=fname,
                     load_func=(fn, kargs, first.selection),
                     preparation_operations=first.operations,
@@ -664,6 +698,7 @@ class ImageTool(BaseImageTool):
                 for prepared in selected_data[1:]:
                     tool = ImageTool(
                         prepared.data,
+                        _file_backing=backing,
                         file_path=fname,
                         load_func=(fn, kargs, prepared.selection),
                         preparation_operations=prepared.operations,

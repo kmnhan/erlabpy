@@ -9,12 +9,28 @@ import pathlib
 import traceback
 import typing
 import uuid
+from graphlib import CycleError, TopologicalSorter
 
 import numpy as np
 from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.slicer
+from erlab._provenance._model import (
+    ReplayStep,
+    ScriptInput,
+    ScriptInputDataRole,
+    ScriptInputDependencyRef,
+    ToolProvenanceOperation,
+    ToolProvenanceSpec,
+    has_file_load_source,
+    rebase_script_input_node_uids,
+    rebase_script_inputs_node_uids,
+    recipe,
+    script,
+    to_replay_provenance_spec,
+)
+from erlab._provenance._operations import ScriptCodeOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import execution_capability_allows
 from erlab.interactive.imagetool._mainwindow import ImageTool
@@ -31,24 +47,12 @@ from erlab.interactive.imagetool._provenance._graph import (
     ReplayGraphError,
     ResolvedReplayInput,
 )
-from erlab.interactive.imagetool._provenance._model import (
-    ReplayStep,
-    ScriptInput,
-    ScriptInputDataRole,
-    ScriptInputDependencyRef,
-    ToolProvenanceOperation,
-    ToolProvenanceSpec,
-    has_file_load_source,
-    rebase_script_input_node_uids,
-    rebase_script_inputs_node_uids,
-    recipe,
-    script,
-    to_replay_provenance_spec,
-)
-from erlab.interactive.imagetool._provenance._operations import ScriptCodeOperation
 from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager._dependency import _combine_source_states
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+from erlab.interactive.imagetool.manager._revisions import (
+    _remap_provenance_revision_ids,
+)
 from erlab.interactive.imagetool.manager._source_labels import script_input_source_label
 from erlab.interactive.imagetool.manager._widgets import (
     _DEPENDENCY_STATUS_BADGES,
@@ -64,7 +68,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     import xarray as xr
 
@@ -184,7 +188,7 @@ class _LineageController:
             return None
         tooltip = _DEPENDENCY_STATUS_TOOLTIPS[status]
         node = self._manager._tool_graph.nodes.get(uid)
-        if node is not None and self._node_can_reload_script_inputs(node):
+        if node is not None and self._dependency_reload_problem(node) is None:
             tooltip += " Click for Reload Data options."
         if status == "missing" and self._missing_dependencies_have_recorded_file(uid):
             tooltip += " Recorded source files found for at least one missing input."
@@ -204,6 +208,16 @@ class _LineageController:
             or None
         )
 
+    def _dependency_reload_problem(
+        self, node: _ImageToolWrapper | _ManagedWindowNode
+    ) -> str | None:
+        operations = self._manager._operations
+        if operations.graph.has_recipe(node.uid):
+            return operations.reload_problem(node.uid)
+        if not self._node_can_reload_script_inputs(node):
+            return "The recorded provenance is not complete enough to replay."
+        return None
+
     def _show_dependency_reload_dialog(self, target: int | str) -> None:
         node = self._manager._node_for_target(target)
         status = self._manager.dependency_status_for_uid(node.uid)
@@ -216,12 +230,10 @@ class _LineageController:
         if details:
             msg_box.setDetailedText(details)
 
-        if not self._node_can_reload_script_inputs(node):
+        if (problem := self._dependency_reload_problem(node)) is not None:
             msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
             msg_box.setText("This result cannot be reloaded from its recorded inputs.")
-            msg_box.setInformativeText(
-                "The recorded provenance is not complete enough to replay."
-            )
+            msg_box.setInformativeText(problem)
             msg_box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Close)
             msg_box.exec()
             return
@@ -237,31 +249,11 @@ class _LineageController:
         reload_button = msg_box.addButton(
             "Reload Data", QtWidgets.QMessageBox.ButtonRole.AcceptRole
         )
-        cancel_button = msg_box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        msg_box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
         msg_box.setDefaultButton(typing.cast("QtWidgets.QPushButton", reload_button))
         msg_box.exec()
         if msg_box.clickedButton() is reload_button:
-            self._reload_script_derived_target(target)
-        elif msg_box.clickedButton() is cancel_button:
-            return
-
-    def _script_input_has_recorded_file(
-        self,
-        script_input: ScriptInput,
-    ) -> bool:
-        spec = script_input.parsed_provenance_spec()
-        if spec is None:
-            return False
-        source_status = file_load_source_status(
-            spec,
-            extension_status_resolver=self._manager._extensions.capability_status,
-        )
-        if source_status != "no-file-load-source":
-            return source_status != "missing-file"
-        for nested_input in spec.replay_inputs:
-            if self._script_input_has_recorded_file(nested_input):
-                return True
-        return False
+            self._reload_target_with_continuations(target, ())
 
     def _file_load_source_unavailable_reason(
         self,
@@ -323,28 +315,6 @@ class _LineageController:
             )
         return None
 
-    def _dependency_ref_has_recorded_file_in_inputs(
-        self,
-        script_inputs: Sequence[ScriptInput],
-        ref: ScriptInputDependencyRef,
-    ) -> bool:
-        for script_input in script_inputs:
-            if (
-                script_input.name == ref.name
-                and script_input.node_uid == ref.node_uid
-                and script_input.node_snapshot_token == ref.node_snapshot_token
-                and script_input.data_role == ref.data_role
-                and self._script_input_has_recorded_file(script_input)
-            ):
-                return True
-            fallback = script_input.parsed_provenance_spec()
-            if self._dependency_ref_has_recorded_file_in_inputs(
-                () if fallback is None else fallback.replay_inputs,
-                ref,
-            ):
-                return True
-        return False
-
     @staticmethod
     def _dependency_script_inputs(
         node: _ImageToolWrapper | _ManagedWindowNode | None,
@@ -355,13 +325,29 @@ class _LineageController:
         return () if spec is None else spec.replay_inputs
 
     def _missing_dependencies_have_recorded_file(self, uid: str) -> bool:
-        script_inputs = self._dependency_script_inputs(
+        missing = {
+            (ref.name, ref.node_uid, ref.node_snapshot_token, ref.data_role)
+            for ref in self._dependency_refs_for_uid(uid)
+            if ref.node_uid not in self._manager._tool_graph.nodes
+        }
+        if not missing:
+            return False
+        inputs = self._dependency_script_inputs(
             self._manager._tool_graph.nodes.get(uid)
         )
+        revisions = self._manager._provenance_revisions
+        matching_inputs = (
+            item
+            for item, _ in revisions.walk_input_producers(inputs)
+            if (item.name, item.node_uid, item.node_snapshot_token, item.data_role)
+            in missing
+        )
         return any(
-            self._manager._tool_graph.nodes.get(ref.node_uid) is None
-            and self._dependency_ref_has_recorded_file_in_inputs(script_inputs, ref)
-            for ref in self._dependency_refs_for_uid(uid)
+            pathlib.Path(producer.file_load_source.path).exists()
+            for _, producer in revisions.walk_input_producers(
+                matching_inputs, stop_at_file=True
+            )
+            if producer is not None and producer.file_load_source is not None
         )
 
     def _refresh_dependency_dependents(self, uid: str) -> None:
@@ -690,7 +676,7 @@ class _LineageController:
             script_input, target_node_uid=target_node_uid
         )
         if node is None:
-            if script_input.provenance_spec is None:
+            if not script_input.has_recorded_producer:
                 raw_id = script_input.revision_id
                 if raw_id is not None and store.has_data(raw_id):
                     return ResolvedReplayInput(
@@ -748,11 +734,14 @@ class _LineageController:
     ) -> ScriptInput:
         revision_id = revisions.add(
             data,
-            script_input.parsed_provenance_spec(),
+            revisions.input_producer(script_input),
             primary_revision_id=script_input.revision_id,
             source_owner_uid=source_owner_uid,
         )
-        return script_input.model_copy(update={"revision_id": revision_id})
+        updates: dict[str, typing.Any] = {"revision_id": revision_id}
+        if script_input.provenance_from_revision:
+            updates["provenance_spec"] = None
+        return script_input.model_copy(update=updates)
 
     def _live_input_resolver(
         self,
@@ -779,7 +768,7 @@ class _LineageController:
                         and (
                             prefer_recorded_revisions
                             or not item.follow_source
-                            or item.provenance_spec is None
+                            or not item.has_recorded_producer
                         )
                     )
                 )
@@ -823,7 +812,7 @@ class _LineageController:
                         and (
                             prefer_recorded_revisions
                             or not item.follow_source
-                            or item.provenance_spec is None
+                            or not item.has_recorded_producer
                         )
                     )
                     or (
@@ -838,7 +827,11 @@ class _LineageController:
                     return ResolvedReplayInput(typing.cast("xr.DataArray", None), item)
                 return None
 
-            validation = _script_replay_validation(spec, live_input_resolver=resolve)
+            validation = _script_replay_validation(
+                spec,
+                live_input_resolver=resolve,
+                input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+            )
             return validation.permissive_replayable
 
         def plan_inputs(
@@ -965,7 +958,7 @@ class _LineageController:
                     prefer_recorded_revisions
                     or not script_input.follow_source
                     or (
-                        script_input.provenance_spec is None
+                        not script_input.has_recorded_producer
                         and self._manager._tool_graph.nodes.get(
                             script_input.node_uid or ""
                         )
@@ -1019,7 +1012,7 @@ class _LineageController:
                 elif force:
                     return f"{script_input.label} is not connected to a reload source."
 
-            spec = script_input.parsed_provenance_spec()
+            spec = self._manager._provenance_revisions.input_producer(script_input)
             if spec is None:
                 return f"{script_input.label} has no recorded reload source."
             if spec.kind == "file" or has_file_load_source(spec):
@@ -1107,14 +1100,20 @@ class _LineageController:
             ):
                 reloaded_uids.add(uid)
                 continue
-            if kind == "reload" and self._node_can_reload_script_inputs(node):
-                updated = self._reload_script_derived_target(
-                    uid,
-                    continuation_uids=() if target_uid == uid else (target_uid,),
-                    reloaded_uids=reloaded_uids,
-                )
-            elif kind == "reload":
-                updated = node.reload_source_data()
+            if kind == "reload":
+                if self._manager._operations.graph.has_recipe(uid):
+                    self._manager._operations.update(
+                        uid, reload=True, reloaded_uids=reloaded_uids
+                    )
+                elif self._node_can_reload_script_inputs(node):
+                    self._reload_script_derived_target(
+                        uid,
+                        continuation_uids=() if target_uid == uid else (target_uid,),
+                        reloaded_uids=reloaded_uids,
+                    )
+                elif node.reload_source_data():
+                    reloaded_uids.add(uid)
+                updated = uid in reloaded_uids
             elif kind == "refresh":
                 updated = self._refresh_source_chain_to_uid(uid)
             else:
@@ -1125,8 +1124,6 @@ class _LineageController:
                     reloaded_uids=reloaded_uids,
                 )
             if updated:
-                if kind != "refresh":
-                    reloaded_uids.add(uid)
                 continue
 
             tool = node.tool_window
@@ -1224,6 +1221,7 @@ class _LineageController:
             try:
                 resolved, refreshed_inputs = rebuild_script_inputs(
                     plan.script_inputs,
+                    input_provenance_resolver=self._manager._provenance_revisions.input_producer,
                     live_input_resolver=resolve_live,
                     extension_executor=(
                         self._manager._extensions.execution.run_operation
@@ -1311,15 +1309,16 @@ class _LineageController:
                         raise _TrustedProvenanceReplayCancelled
                     saving = self._manager._workspace_controller.saving
                     path = saving._workspace_node_path_for_node(node)
-                    # Live inputs can change graph node indices. Check the owning
-                    # stored inventory before issuing a location-free capability.
-                    requested = {entry.execution_identity() for entry in entries}
-                    located_entries = tuple(
-                        entry
-                        for entry in provenance_code_trust_entries(
-                            spec, location_prefix=f"{path}/provenance"
-                        )
-                        if entry.execution_identity() in requested
+                    from erlab.interactive.imagetool.manager._workspace._trust import (
+                        locate_replay_code_entries,
+                    )
+
+                    located_entries = locate_replay_code_entries(
+                        self._manager._provenance_revisions,
+                        spec,
+                        entries,
+                        location_prefix=f"{path}/provenance",
+                        skip_producer=lambda item: resolve_live(item) is not None,
                     )
                 capability = self._authorize_provenance_execution(
                     located_entries,
@@ -1334,6 +1333,7 @@ class _LineageController:
         try:
             data, rebuilt_spec = rebuild_script_provenance(
                 spec,
+                input_provenance_resolver=self._manager._provenance_revisions.input_producer,
                 live_input_resolver=resolve_live,
                 extension_executor=self._manager._extensions.execution.run_operation,
                 extension_loader_executor=self._manager._extensions.replay_loader,
@@ -1424,7 +1424,7 @@ class _LineageController:
                     item.node_uid in (resolved_live_uids or ())
                     or (
                         self._has_recorded_script_input(item)
-                        and (not item.follow_source or item.provenance_spec is None)
+                        and (not item.follow_source or not item.has_recorded_producer)
                     )
                     or (
                         resolved_live_uids is None
@@ -1441,6 +1441,7 @@ class _LineageController:
             validation = _script_replay_validation(
                 spec,
                 live_input_resolver=resolve_live,
+                input_provenance_resolver=self._manager._provenance_revisions.input_producer,
             )
             if validation.permissive_replayable:
                 return None
@@ -1470,8 +1471,11 @@ class _LineageController:
         return not execute or self._reload_script_derived_target(target)
 
     def _rebase_loaded_workspace_dependency_refs(
-        self, loaded_targets_by_uid: Mapping[str, int | str]
-    ) -> None:
+        self,
+        loaded_targets_by_uid: Mapping[str, int | str],
+        *,
+        fork_revisions: Collection[str] = (),
+    ) -> tuple[dict[str, str], Mapping[str, str]]:
         uid_map: dict[str, str] = {}
         pending: list[ScriptInput] = []
         for saved_uid, target in loaded_targets_by_uid.items():
@@ -1484,19 +1488,19 @@ class _LineageController:
             pending.extend(node.tool_script_inputs)
             if node.provenance_spec is not None:
                 pending.extend(node.provenance_spec.replay_inputs)
-        while pending:
-            item = pending.pop()
+        for item, _ in self._manager._provenance_revisions.walk_input_producers(
+            pending
+        ):
             if item.node_uid is not None and item.node_uid not in loaded_targets_by_uid:
                 # A closed source belongs to this document, even when another
                 # document has an open tool with the same saved UID.
                 uid_map.setdefault(item.node_uid, uuid.uuid4().hex)
-            nested = item.parsed_provenance_spec()
-            if nested is not None:
-                pending.extend(nested.replay_inputs)
-        if not uid_map:
-            return
-
-        self._rebase_node_dependency_refs(loaded_targets_by_uid.values(), uid_map)
+        if not uid_map and not fork_revisions:
+            return {}, {}
+        revision_ids = self._rebase_node_dependency_refs(
+            loaded_targets_by_uid.values(), uid_map, fork_revisions=fork_revisions
+        )
+        return uid_map, revision_ids
 
     @staticmethod
     def _rebase_tool_data_reference_node_uids(
@@ -1516,16 +1520,73 @@ class _LineageController:
         self,
         targets: Iterable[int | str],
         uid_map: Mapping[str, str],
-    ) -> None:
+        *,
+        fork_revisions: Collection[str] = (),
+    ) -> Mapping[str, str]:
         """Rebase all framework and tool-owned references for selected nodes."""
-        if not uid_map:
-            return
+        if not uid_map and not fork_revisions:
+            return {}
 
+        nodes = []
+        compact_roots: set[str] = set(fork_revisions)
         for target in targets:
             try:
                 node = self._manager._node_for_target(target)
             except KeyError:
                 continue
+            nodes.append(node)
+            compact = {
+                item.producer_revision_id
+                for item, _ in self._manager._provenance_revisions.walk_input_producers(
+                    itertools.chain(
+                        node.tool_script_inputs,
+                        ()
+                        if node.provenance_spec is None
+                        else node.provenance_spec.replay_inputs,
+                    ),
+                    skip_producer=lambda item: item.producer_revision_id is not None,
+                )
+                if item.producer_revision_id is not None
+            }
+            if compact:
+                compact_roots.update(compact)
+                compact_roots.update(node.active_revision_ids())
+
+        if not compact_roots:
+            self._rebase_owned_node_uids(nodes, uid_map)
+            return {}
+
+        store = self._manager._provenance_revisions
+        applied = []
+        with store.normalize_provenance_revisions(
+            lambda spec: rebase_script_input_node_uids(spec, uid_map),
+            roots=compact_roots,
+            source_owner_uids=uid_map,
+            fork_revisions=fork_revisions,
+        ) as revision_ids:
+            try:
+                for node in nodes:
+                    snapshot, changed = node.remap_provenance_owners(
+                        lambda spec: _remap_provenance_revision_ids(spec, revision_ids),
+                        revision_ids=revision_ids,
+                    )
+                    if changed:
+                        applied.append((node, snapshot))
+                self._rebase_owned_node_uids(nodes, uid_map)
+                for node, _snapshot in applied:
+                    node.commit_provenance_owner_remap()
+            except Exception:
+                for node, snapshot in reversed(applied):
+                    node.restore_provenance_owners(snapshot)
+                raise
+        return revision_ids
+
+    def _rebase_owned_node_uids(
+        self,
+        nodes: Iterable[_ImageToolWrapper | _ManagedWindowNode],
+        uid_map: Mapping[str, str],
+    ) -> None:
+        for node in nodes:
             if node.tool_window is not None:
                 tool = node.tool_window
                 rebased_inputs = rebase_script_inputs_node_uids(
@@ -1659,6 +1720,8 @@ class _LineageController:
         return reload_boundary
 
     def _reload_target_for_child(self, uid: str) -> int | str | None:
+        if self._manager._operations.graph.has_recipe(uid):
+            return uid
         boundary = self._reload_boundary_for_child(uid)
         if boundary is None:
             return None
@@ -1694,6 +1757,8 @@ class _LineageController:
             node = self._manager._node_for_target(target)
         except KeyError:
             return "The selected item is no longer available. Select an open item."
+        if self._manager._operations.graph.has_recipe(node.uid):
+            return self._manager._operations.reload_problem(node.uid)
         if isinstance(target, str):
             if self._reload_target_for_child(target) is not None:
                 return None
@@ -1720,6 +1785,10 @@ class _LineageController:
         reloaded_uids = set() if reloaded_uids is None else reloaded_uids
         if node.uid in reloaded_uids:
             reloaded = True
+        elif self._manager._operations.graph.has_recipe(node.uid):
+            reloaded = self._manager._operations.update(
+                node.uid, reload=True, reloaded_uids=reloaded_uids
+            )
         elif node.tool_script_inputs:
             reloaded = self._refresh_tool_inputs(
                 node.uid,
@@ -1736,6 +1805,8 @@ class _LineageController:
             )
         else:
             reloaded = node.reload_source_data()
+            if reloaded:
+                reloaded_uids.add(node.uid)
         if not reloaded:
             tool = node.tool_window
             if (
@@ -1749,7 +1820,9 @@ class _LineageController:
                         target_uid,
                     )
             return False
-        reloaded_uids.add(node.uid)
+        if node.uid not in reloaded_uids:
+            # A successful fork did not update the source for these continuations.
+            return not target_uids
         refreshed = True
         for target_uid in target_uids:
             refreshed &= self._refresh_source_chain_to_uid(target_uid)
@@ -1762,7 +1835,59 @@ class _LineageController:
             return
         self._manager._child_node(uid).show_source_update_dialog(parent=self._manager)
 
+    def _checkpoint_sources(self, uid: str) -> tuple[str, ...]:
+        """Return explicit live inputs for a Manager calculation outside the graph."""
+        node = self._manager._tool_graph.nodes.get(uid)
+        if node is None:
+            return ()
+        if (
+            node.is_imagetool
+            and node.has_source_binding
+            and node.parent_uid is not None
+        ):
+            return (node.parent_uid,)
+        return tuple(
+            dict.fromkeys(ref.node_uid for ref in self._dependency_refs_for_uid(uid))
+        )
+
+    def _reload_checkpoint(self, uid: str, reloaded_uids: set[str]) -> bool | None:
+        """Reload a followed compatibility input through its declared source."""
+        nodes = self._manager._tool_graph.nodes
+        native = self._manager._operations.graph
+        node = nodes.get(uid)
+        if node is None:
+            return None
+        boundary = node
+        while (
+            boundary.is_imagetool
+            and boundary.has_source_binding
+            and not native.has_recipe(boundary.uid)
+        ):
+            if boundary.parent_uid is None:
+                break
+            boundary = nodes[boundary.parent_uid]
+
+        spec = boundary.provenance_spec
+        if not (
+            native.has_recipe(boundary.uid)
+            or boundary.tool_script_inputs
+            or self._node_can_reload_script_inputs(boundary)
+            or (spec is not None and has_file_load_source(spec))
+        ):
+            return None
+
+        return (
+            self._reload_target_with_continuations(
+                boundary.uid,
+                () if uid == boundary.uid else (uid,),
+                reloaded_uids=reloaded_uids,
+            )
+            and boundary.uid in reloaded_uids
+        )
+
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
+        if self._manager._operations.graph.has_recipe(uid):
+            return self._manager._operations.update(uid)
         node = self._manager._tool_graph.nodes.get(uid)
         if (
             node is not None
@@ -1781,11 +1906,18 @@ class _LineageController:
             return False
 
         refresh_chain = [node]
-        while True:
+        graph = self._manager._operations.graph
+        while node.has_source_binding and node.parent_uid is not None:
             try:
                 parent = self._manager._parent_node(node)
             except KeyError:
                 return False
+            if graph.has_recipe(parent.uid):
+                if graph.is_stale(parent.uid) and not self._manager._operations.update(
+                    parent.uid
+                ):
+                    return False
+                break
             if isinstance(parent, _ImageToolWrapper):
                 break
             refresh_chain.append(parent)
@@ -1947,6 +2079,10 @@ class _LineageController:
     def _propagate_source_change_from_uid(
         self, uid: str, parent_data: xr.DataArray | None = None
     ) -> None:
+        graph = self._manager._operations.graph
+        if graph.has_recipe(uid) and graph.is_stale(uid):
+            self._propagate_source_state_from_uid(uid, "stale")
+            return
         if parent_data is None:
             try:
                 parent_data = self._manager._node_for_target(uid).current_source_data()
@@ -2007,12 +2143,60 @@ class _LineageController:
             )
             return
 
+        selected = {
+            self._manager._node_for_target(target).uid: target
+            for target in reload_targets
+        }
+        graph = self._manager._operations.graph
+        inputs: dict[str, set[str]] = {}
+        for uid in selected:
+            inputs[uid] = prerequisites = set()
+            visited: set[str] = set()
+            pending = list(graph.live_sources(uid))
+            while pending:
+                source = pending.pop()
+                if source in visited:
+                    continue
+                visited.add(source)
+                if source in selected:
+                    prerequisites.add(source)
+                else:
+                    pending.extend(graph.live_sources(source))
+        sorter = TopologicalSorter[str](dict.fromkeys(selected, ()))
+        for uid, prerequisites in inputs.items():
+            sorter.add(uid, *prerequisites)
+        try:
+            order = tuple(sorter.static_order())
+        except CycleError:
+            erlab.interactive.utils._show_reload_unavailable_dialog(
+                self._manager,
+                "The selected items have a dependency cycle. Change their inputs "
+                "before reloading.",
+            )
+            return
+
         reloaded_uids: set[str] = set()
-        for target in reload_targets:
+        unchanged: set[str] = set()
+        skipped = False
+        for uid in order:
+            if not unchanged.isdisjoint(inputs[uid]):
+                unchanged.add(uid)
+                skipped = True
+                continue
+            target = selected[uid]
             self._reload_target_with_continuations(
                 target,
                 child_targets.get(target, ()),
                 reloaded_uids=reloaded_uids,
+            )
+            if uid not in reloaded_uids:
+                unchanged.add(uid)
+                skipped |= bool(child_targets.get(target))
+        if skipped:
+            self._manager._status_bar.showMessage(
+                "Some selected results still use their previous data. "
+                "Reload their original inputs to update them.",
+                5000,
             )
 
     @staticmethod
@@ -2159,17 +2343,16 @@ class _LineageController:
                 return False
 
             current = node.current_source_data()
-            if erlab.interactive.imagetool.slicer.check_cursors_compatible(
-                current, result.data
-            ):
-                publication.require_current_for_publication()
-                self._replace_script_reload_target(node, result)
-                self._manager._status_bar.showMessage("Reloaded data from inputs", 5000)
-                publication.publish()
-                return True
-
-            details = self._reload_incompatibility_details(current, result.data)
-            match self._prompt_incompatible_reload_commit(details):
+            choice = (
+                "replace"
+                if erlab.interactive.imagetool.slicer.check_cursors_compatible(
+                    current, result.data
+                )
+                else self._prompt_incompatible_reload_commit(
+                    self._reload_incompatibility_details(current, result.data)
+                )
+            )
+            match choice:
                 case "replace":
                     publication.require_current_for_publication()
                     self._replace_script_reload_target(node, result)
@@ -2177,6 +2360,7 @@ class _LineageController:
                         "Reloaded data from inputs", 5000
                     )
                     publication.publish()
+                    reloaded_uids.add(node.uid)
                     return True
                 case "new":
                     tool = erlab.interactive.itool(
@@ -2201,11 +2385,13 @@ class _LineageController:
                             self._manager._provenance_revisions,
                         ),
                     )
-                    created_uids.append(self._manager._node_for_target(created).uid)
+                    created_uid = self._manager._node_for_target(created).uid
+                    created_uids.append(created_uid)
                     self._manager._status_bar.showMessage(
                         "Opened reloaded data as a new tool", 5000
                     )
                     publication.publish()
+                    reloaded_uids.add(created_uid)
                     return True
                 case _:
                     return False

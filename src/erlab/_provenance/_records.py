@@ -1,0 +1,326 @@
+"""Data records for the ImageTool provenance graph."""
+
+from __future__ import annotations
+
+import copy
+import keyword
+import typing
+from dataclasses import dataclass, field
+
+import xarray as xr
+
+from erlab._provenance._checkpoint import editable_data
+from erlab._provenance._settings import ExecutionSettings
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from erlab._provenance._checkpoint import FileVersion
+    from erlab._provenance._model import (
+        FileReplayCall,
+        ScriptInputDataRole,
+        ToolProvenanceOperation,
+    )
+
+
+def check_id(identifier: object) -> None:
+    if (
+        not isinstance(identifier, str)
+        or not identifier.strip()
+        or "/" in identifier
+        or "\x00" in identifier
+        or identifier in {".", ".."}
+    ):
+        raise ValueError(f"Invalid provenance ID {identifier!r}")
+
+
+@dataclass(frozen=True)
+class HistoryStep:
+    """Identity of a calculation row while the Manager displays this result."""
+
+    operation_type: type[ToolProvenanceOperation] | None
+    primary_input: str | None
+    editable: bool
+
+
+@dataclass(frozen=True)
+class Follow:
+    """Follow the source or displayed revision of an ImageTool entry."""
+
+    entry_id: str
+    role: ScriptInputDataRole = "displayed"
+
+    def __post_init__(self) -> None:
+        if self.role not in ("source", "displayed"):
+            raise ValueError(f"Unknown ImageTool input role {self.role!r}")
+
+
+@dataclass(frozen=True)
+class Pin:
+    """Use this exact data revision."""
+
+    revision_id: str
+
+
+@dataclass(frozen=True, eq=False)
+class PendingRecipe:
+    """A producer edit captured by Replace. Each snapshot is a distinct plan input."""
+
+    recipe: Recipe | FileLoad
+
+
+@dataclass(frozen=True)
+class EarlierStep:
+    """Consume this revision now. Refresh uses its captured edit, if any."""
+
+    revision_id: str
+    pending: PendingRecipe | None = None
+
+
+Binding: typing.TypeAlias = Follow | Pin | EarlierStep
+
+
+def _check_slots(operation: ToolProvenanceOperation, names: tuple[str, ...]) -> None:
+    slots = ("data", *operation.input_slots())
+    if (
+        names != slots
+        or len(set(slots)) != len(slots)
+        or any(not slot.isidentifier() or keyword.iskeyword(slot) for slot in slots)
+    ):
+        raise ValueError("Bindings must match the ordered operation input slots")
+
+
+_T = typing.TypeVar("_T")
+
+
+@dataclass
+class _Settings(typing.Generic[_T]):
+    """Share a captured value until this owner hands out a writable reference."""
+
+    value: _T
+    exposed: bool = field(default=False, compare=False, repr=False)
+
+    def editable(self) -> _T:
+        if not self.exposed:
+            self.value = copy.deepcopy(self.value)
+            self.exposed = True
+        return self.value
+
+    def __deepcopy__(self, memo: dict[int, typing.Any]) -> _Settings[_T]:
+        return _Settings(
+            copy.deepcopy(self.value, memo) if self.exposed else self.value
+        )
+
+
+@dataclass(frozen=True)
+class _RecipeData:
+    execution: ExecutionSettings
+    operation: ToolProvenanceOperation
+    inputs: tuple[tuple[str, Binding], ...]
+
+
+@dataclass(frozen=True, init=False)
+class Recipe:
+    _settings: _Settings[_RecipeData]
+
+    def __init__(
+        self,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[tuple[str, Binding], ...],
+        *,
+        execution: ExecutionSettings | None = None,
+    ) -> None:
+        self._set_snapshot(
+            copy.deepcopy(operation),
+            copy.deepcopy(inputs),
+            execution or ExecutionSettings.capture(),
+        )
+
+    def _set_snapshot(
+        self,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[tuple[str, Binding], ...],
+        execution: ExecutionSettings,
+    ) -> None:
+        from erlab._provenance._calls import WorkerCallOperation
+
+        _check_slots(operation, tuple(slot for slot, _ in inputs))
+        if isinstance(operation, WorkerCallOperation):
+            execution = operation.effective_settings(execution)
+        object.__setattr__(
+            self, "_settings", _Settings(_RecipeData(execution, operation, inputs))
+        )
+
+    @classmethod
+    def _from_snapshot(
+        cls,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[tuple[str, Binding], ...],
+        *,
+        execution: ExecutionSettings,
+    ) -> Recipe:
+        """Bind an operation and operands already owned by the graph."""
+        result = cls.__new__(cls)
+        result._set_snapshot(operation, inputs, execution)
+        return result
+
+    @property
+    def _captured(self) -> _RecipeData:
+        return self._settings.value
+
+    @property
+    def operation(self) -> ToolProvenanceOperation:
+        """Return this recipe's editable operation, isolated from other snapshots."""
+        return self._settings.editable().operation
+
+    @property
+    def inputs(self) -> tuple[tuple[str, Binding], ...]:
+        bindings = self._captured.inputs
+        if any(
+            isinstance(b, EarlierStep) and b.pending is not None for _, b in bindings
+        ):
+            # Detach nested editable recipes before exposing their settings.
+            return self._settings.editable().inputs
+        return bindings
+
+    def _with_inputs(self, inputs: tuple[tuple[str, Binding], ...]) -> Recipe:
+        return self._from_snapshot(
+            self._captured.operation, inputs, execution=self._captured.execution
+        )
+
+    @classmethod
+    def bind(
+        cls, operation: ToolProvenanceOperation, data: Binding, **inputs: Binding
+    ) -> Recipe:
+        slots = operation.input_slots()
+        if set(inputs) != set(slots):
+            raise ValueError("Bindings must match the operation input slots")
+        return cls(
+            operation, (("data", data), *((slot, inputs[slot]) for slot in slots))
+        )
+
+
+@dataclass(frozen=True)
+class Application:
+    """One calculation. Each ordered slot gives one edge to the result."""
+
+    operation: ToolProvenanceOperation
+    inputs: tuple[tuple[str, str], ...]
+    execution: ExecutionSettings = field(default_factory=ExecutionSettings.capture)
+
+    def __post_init__(self) -> None:
+        from erlab._provenance._calls import WorkerCallOperation
+
+        if isinstance(self.operation, WorkerCallOperation):
+            settings = self.operation.effective_settings(self.execution)
+            object.__setattr__(self, "execution", settings)
+            if self.operation.execution_options != settings.as_dict():
+                operation = self.operation.model_copy(
+                    update={"execution_options": settings.as_dict()}
+                )
+                object.__setattr__(self, "operation", operation)
+        _check_slots(self.operation, tuple(slot for slot, _ in self.inputs))
+        for _, node in self.inputs:
+            check_id(node)
+
+    @property
+    def local_execution(self) -> ExecutionSettings:
+        """Options this application must install in the calling interpreter."""
+        from erlab._provenance._calls import WorkerCallOperation
+
+        if isinstance(self.operation, WorkerCallOperation):
+            return ExecutionSettings()
+        return self.execution
+
+    def apply(self, values: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        from erlab._provenance._calls import CallOperation, MetadataSetterOperation
+
+        (_, primary), *others = self.inputs
+        with self.local_execution.scope():
+            if isinstance(self.operation, CallOperation):
+                operands = {slot: values[node] for slot, node in self.inputs}
+                result = self.operation.evaluate(operands)
+            elif isinstance(self.operation, MetadataSetterOperation):
+                result = self.operation.apply(values[primary])
+            else:
+                # Legacy callbacks can write into any operand. Repeated uses of the
+                # same revision share one isolated copy.
+                isolated = {
+                    node: editable_data(values[node])
+                    for node in dict.fromkeys(node for _, node in self.inputs)
+                }
+                if others:
+                    result = self.operation.apply_with_inputs(
+                        isolated[primary],
+                        {slot: isolated[node] for slot, node in others},
+                    )
+                else:
+                    result = self.operation.apply(isolated[primary])
+        if not isinstance(result, xr.DataArray):
+            raise TypeError("An operation must produce a DataArray")
+        return result
+
+    def code(self, names: Mapping[str, str], *, output_name: str) -> str:
+        """Emit the applied step using names for its exact input revisions."""
+        (_, primary), *others = self.inputs
+        statement = self.operation.replay_code(
+            names[primary],
+            output_name=output_name,
+            bound_inputs={slot: names[node] for slot, node in others},
+            reserved_names=(*names.values(), output_name),
+        )
+        return self.local_execution.wrap_code(statement)
+
+
+@dataclass(frozen=True)
+class FileSource:
+    source_id: str
+    path: str
+
+    def __deepcopy__(self, memo: dict[int, typing.Any]) -> FileSource:
+        return self
+
+
+@dataclass(frozen=True, init=False)
+class FileLoad:
+    """The file is a node. Loader settings and selection belong to the edge."""
+
+    source: FileSource
+    _settings: _Settings[FileReplayCall]
+
+    def __init__(self, source: FileSource, call: FileReplayCall) -> None:
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "_settings", _Settings(copy.deepcopy(call)))
+
+    @property
+    def _captured(self) -> FileReplayCall:
+        return self._settings.value
+
+    @property
+    def call(self) -> FileReplayCall:
+        """Return this load's editable call, isolated from other snapshots."""
+        return self._settings.editable()
+
+    @property
+    def inputs(self) -> tuple[tuple[str, str], ...]:
+        return (("file", self.source.source_id),)
+
+
+@dataclass(frozen=True)
+class DataRevision:
+    revision_id: str
+    producer: Application | FileLoad | None
+    checkpointed: bool
+    backing: FileVersion | None = None
+
+
+@dataclass(frozen=True)
+class ImageToolEntry:
+    entry_id: str
+    revision_id: str
+    recipe: Recipe | FileLoad | None
+    auto: bool
+    parent_id: str | None
+    order: int
+    # The source recipe regenerates this revision. A display filter consumes it.
+    source_revision_id: str

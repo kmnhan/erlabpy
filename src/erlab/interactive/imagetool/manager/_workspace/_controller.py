@@ -84,6 +84,7 @@ if typing.TYPE_CHECKING:
     import h5py
     import xarray as xr
 
+    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._code_trust._core import (
         CodeTrustEntry,
@@ -91,7 +92,6 @@ if typing.TYPE_CHECKING:
         CodeTrustManifest,
     )
     from erlab.interactive.imagetool._mainwindow import ImageTool
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._workspace._state import (
         _WorkspaceStateSnapshot,
@@ -379,10 +379,44 @@ class _WorkspaceController:
         self._normalize_approved_workspace_provenance()
         self._discard_unreachable_provenance_revisions()
 
-    def _discard_unreachable_provenance_revisions(self) -> None:
+    def _discard_unreachable_provenance_revisions(
+        self, extra_roots: frozenset[str] = frozenset()
+    ) -> None:
         self._manager._provenance_revisions.discard_unreachable(
             workspace_revisions.retained_revision_ids(self._manager)
+            | self._manager._operations.graph.revision_ids
+            | extra_roots
         )
+
+    @contextlib.contextmanager
+    def remap_provenance_owners(
+        self, transform: Callable[[ToolProvenanceSpec], ToolProvenanceSpec]
+    ) -> Iterator[bool]:
+        """Replace shared recipes once and update their owners as one transaction."""
+        revisions = self._manager._provenance_revisions
+        roots = workspace_revisions.retained_revision_ids(
+            self._manager, include_retained_roots=False
+        )
+        with revisions.normalize_provenance_revisions(transform, roots=roots) as ids:
+
+            def remap(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+                return _remap_provenance_revision_ids(transform(spec), ids)
+
+            applied = []
+            try:
+                for node in tuple(self._manager._tool_graph.nodes.values()):
+                    snapshot, changed = node.remap_provenance_owners(
+                        remap, revision_ids=ids
+                    )
+                    if changed:
+                        applied.append((node, snapshot))
+                yield bool(applied)
+                for node, _snapshot in applied:
+                    node.commit_provenance_owner_remap()
+            except Exception:
+                for node, snapshot in reversed(applied):
+                    node.restore_provenance_owners(snapshot)
+                raise
 
     def _normalize_approved_workspace_provenance(self) -> None:
         """Adopt data-only fit payloads across all approved provenance owners."""
@@ -401,8 +435,6 @@ class _WorkspaceController:
         if capability is None:
             return
         normalize = provenance_spec_normalizer(authorization=capability)
-        revisions = self._manager._provenance_revisions
-        applied: list[tuple[typing.Any, typing.Any]] = []
         try:
             with (
                 contextlib.ExitStack() as staged,
@@ -410,29 +442,8 @@ class _WorkspaceController:
                     execution_entries=manifest.entries, adopt_derived_entries=True
                 ),
             ):
-                revision_ids = staged.enter_context(
-                    revisions.normalize_provenance_revisions(
-                        normalize,
-                        roots=workspace_revisions.retained_revision_ids(
-                            self._manager, include_retained_roots=False
-                        ),
-                    )
-                )
-
-                def remap(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
-                    return _remap_provenance_revision_ids(normalize(spec), revision_ids)
-
-                for node in tuple(self._manager._tool_graph.nodes.values()):
-                    snapshot, changed = node.remap_provenance_owners(
-                        remap, revision_ids=revision_ids
-                    )
-                    if changed:
-                        applied.append((node, snapshot))
-                for node, _snapshot in applied:
-                    node.commit_provenance_owner_remap()
+                staged.enter_context(self.remap_provenance_owners(normalize))
         except Exception:
-            for node, snapshot in reversed(applied):
-                node.restore_provenance_owners(snapshot)
             self._set_workspace_code_trust(previous)
             raise
 
@@ -567,7 +578,7 @@ class _WorkspaceController:
             for uid in self._manager._tool_graph.nodes
         }
         revision_caches = {
-            uid: (node._current_revision_id, node._revision_ids_by_role.copy())
+            uid: node.snapshot_revision_bindings()
             for uid, node in self._manager._tool_graph.nodes.items()
         }
         previous_pending = self._code_trust_manifest_binding_pending
@@ -602,11 +613,10 @@ class _WorkspaceController:
         except Exception:
             # A failed action must not retain checkpoint copies that were never
             # published. Their immutable records can be collected when unreachable.
-            for uid, (current, roles) in revision_caches.items():
+            for uid, bindings in revision_caches.items():
                 node = self._manager._tool_graph.nodes.get(uid)
                 if node is not None:
-                    node._current_revision_id = current
-                    node._revision_ids_by_role = roles
+                    node.restore_revision_bindings(bindings)
             raise
         finally:
             self._local_provenance_changes = None
@@ -748,6 +758,14 @@ class _WorkspaceController:
         location_prefix = (
             f"{self.saving._workspace_node_path_for_node(node)}/provenance"
         )
+        spec = node.passive_displayed_provenance_spec
+        if spec is not None:
+            return workspace_trust.locate_replay_code_entries(
+                self._manager._provenance_revisions,
+                spec,
+                entries,
+                location_prefix=location_prefix,
+            )
         return relocate_manifest_entries(
             create_manifest("erlab.workspace-imagetool-location", 1, entries),
             location_prefix=location_prefix,

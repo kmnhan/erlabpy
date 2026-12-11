@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import typing
 
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     ScriptInputDependencyRef,
     script_inputs_dependency_refs,
 )
@@ -12,9 +12,9 @@ from erlab.interactive.imagetool._provenance._model import (
 __all__ = ["_DependencyStatus", "_ManagerDependencyTracker"]
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
-    from erlab.interactive.imagetool._provenance._model import ScriptInput
+    from erlab._provenance._model import ScriptInput, ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
@@ -36,7 +36,13 @@ def _combine_source_states(states: Iterable[_SourceState]) -> _SourceState:
 class _ManagerDependencyTracker:
     """Track script-input dependencies and deferred source refresh requests."""
 
-    def __init__(self, graph: _ManagerToolGraph) -> None:
+    def __init__(
+        self,
+        graph: _ManagerToolGraph,
+        input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+        | None = None,
+    ) -> None:
+        self._input_provenance_resolver = input_provenance_resolver
         self._graph = graph
         self._ref_cache: dict[
             str,
@@ -96,7 +102,9 @@ class _ManagerDependencyTracker:
         ):
             self._unindexed_uids.pop(uid, None)
             return cached[2]
-        refs = script_inputs_dependency_refs(script_inputs)
+        refs = script_inputs_dependency_refs(
+            script_inputs, input_provenance_resolver=self._input_provenance_resolver
+        )
         self._remove_reverse_refs(uid)
         source_uids = {ref.node_uid for ref in refs}
         self._source_uids_by_dependent[uid] = source_uids
@@ -177,7 +185,9 @@ class _ManagerDependencyTracker:
         script_inputs: Sequence[ScriptInput],
     ) -> bool:
         """Return whether replacing a node would create an input cycle."""
-        for ref in script_inputs_dependency_refs(script_inputs):
+        for ref in script_inputs_dependency_refs(
+            script_inputs, input_provenance_resolver=self._input_provenance_resolver
+        ):
             if ref.node_uid == dependent_uid or self.transitively_depends_on(
                 ref.node_uid, dependent_uid
             ):

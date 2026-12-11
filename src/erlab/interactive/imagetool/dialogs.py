@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import math
 import operator
 import traceback
@@ -18,15 +19,9 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool import _kspace_conversion
-from erlab.interactive.imagetool._dialog_widgets import (
-    CoordinateEditorWidget,
-    CoordinateGridWidget,
-    KspaceInputCoordinatesControl,
-    prompt_kspace_input_coordinates,
-)
-from erlab.interactive.imagetool._provenance._code import _provenance_value_code
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Follow
+from erlab._provenance._code import _provenance_value_code
+from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     compose_full_provenance,
@@ -34,7 +29,7 @@ from erlab.interactive.imagetool._provenance._model import (
     public_data,
     require_live_source_spec,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     SHIFT_MODES,
     AffineCoordOperation,
     AssignAttrsOperation,
@@ -78,6 +73,13 @@ from erlab.interactive.imagetool._provenance._operations import (
     SymmetrizeOperation,
     ThinOperation,
     UniformInterpolationOperation,
+)
+from erlab.interactive.imagetool import _kspace_conversion
+from erlab.interactive.imagetool._dialog_widgets import (
+    CoordinateEditorWidget,
+    CoordinateGridWidget,
+    KspaceInputCoordinatesControl,
+    prompt_kspace_input_coordinates,
 )
 from erlab.interactive.imagetool.viewer_state import _child_colormap_kwargs
 
@@ -987,16 +989,39 @@ class DataTransformDialog(_DataManipulationDialog):
             super().accept()
             return
 
-        input_name = self.data.name
-
         try:
             input_data = self.data
             self.preflight_data(input_data)
-            processed = self.process_data(input_data)
-            processed = processed.rename(input_name)
-
             manager, target = self._manager_target()
-            source_spec = self.source_spec()
+            source_spec = None
+            if (
+                manager is not None
+                and target is not None
+                and self.launch_mode == "replace"
+            ):
+                node = manager._node_for_target(target)
+                graph = manager._operations.graph
+                if graph.has_recipe(node.uid):
+                    source_spec = self.source_spec_for_data(input_data)
+                    operations = source_spec.operations
+                    if (
+                        source_spec.kind == "public_data"
+                        and operations
+                        and all(
+                            op.live_applicable and not op.input_slots()
+                            for op in operations
+                        )
+                    ):
+                        graph.append_operations(
+                            node.uid, operations, input_role="displayed"
+                        )
+                        self.slicer_area.sigDataEdited.emit()
+                        super().accept()
+                        return
+
+            processed = self.process_data(input_data).rename(input_data.name)
+            if source_spec is None:
+                source_spec = self.source_spec()
             parent_provenance = self.slicer_area.displayed_provenance_spec()
             if manager is not None and target is not None:
                 with contextlib.suppress(Exception):
@@ -1184,17 +1209,19 @@ class DataFilterDialog(_DataManipulationDialog):
         operation = self.filter_operation()
         if operation is not None:
             filtered = self.slicer_area._applied_filter_data
+            view = self.slicer_area._applied_filter
             if (
                 not preview
                 and self._previewed
-                and operation == self.slicer_area._applied_provenance_operation
+                and view is not None
+                and operation == view.operation
                 and filtered is not None
             ):
                 self.slicer_area._apply_filter_result(
                     filtered,
-                    self.slicer_area._filter_func_from_operation(operation),
+                    view.apply,
                     update=update,
-                    operation=operation,
+                    view=view,
                     accept=True,
                     emit_edited=emit_edited,
                 )
@@ -1228,17 +1255,16 @@ class DataFilterDialog(_DataManipulationDialog):
         if self._previewed:
             if self._starting_filter_operation is not None:
                 accepted = self.slicer_area._accepted_filter_data
+                view = self.slicer_area._recorded_filter
                 if (
-                    self._starting_filter_operation
-                    == self.slicer_area._accepted_filter_provenance_operation
+                    view is not None
+                    and self._starting_filter_operation == view.operation
                     and accepted is not None
                 ):
                     self.slicer_area._apply_filter_result(
                         accepted,
-                        self.slicer_area._filter_func_from_operation(
-                            self._starting_filter_operation
-                        ),
-                        operation=self._starting_filter_operation,
+                        view.apply,
+                        view=view,
                     )
                 else:
                     self.slicer_area.apply_filter_operation(
@@ -3029,12 +3055,15 @@ class InterpolationDialog(DataTransformDialog):
         target_layout = QtWidgets.QVBoxLayout(target_page)
         from erlab.interactive.imagetool.manager._source_selector import (
             ManagerSourceSelector,
+            _DeferredSourceEligibility,
         )
 
         manager, target = self._manager_target()
         target_layout.addWidget(QtWidgets.QLabel("ImageTool"))
         self.target_tool_selector = ManagerSourceSelector(
-            manager, eligibility=self._target_candidate_error, parent=self
+            manager,
+            eligibility=_DeferredSourceEligibility(self._target_eligibility),
+            parent=self,
         )
         target_layout.addWidget(self.target_tool_selector)
         self.all_coords_check = QtWidgets.QCheckBox("All matching coordinates")
@@ -3162,12 +3191,8 @@ class InterpolationDialog(DataTransformDialog):
             coord = np.arange(self._source_data.sizes[dim], dtype=np.float64)
         self.coord_widget.set_reference_coord(coord)
 
-    def _candidate_data(
-        self,
-        manager: ImageToolManager,
-        uid: str,
-        source_data: xr.DataArray,
-    ) -> xr.DataArray:
+    @staticmethod
+    def _current_target_node(manager: ImageToolManager, uid: str) -> _ManagedWindowNode:
         node = manager._tool_graph.nodes.get(uid)
         if node is None or not node.is_imagetool:
             raise ValueError("The selected target ImageTool is no longer available.")
@@ -3176,15 +3201,32 @@ class InterpolationDialog(DataTransformDialog):
             "missing",
         }:
             raise ValueError("The selected target ImageTool is not current.")
-        target_data = node.data_for_role("displayed", owner_node=node)
+        return node
+
+    def _target_coordinates_error(
+        self, source_data: xr.DataArray, target_data: xr.DataArray
+    ) -> str | None:
         matching = self._matching_dimensions(source_data, target_data)
         if not matching:
-            raise ValueError("The ImageTools have no matching dimension coordinates.")
+            return "The ImageTools have no matching dimension coordinates."
         if all(
             self._coordinate_error(source_data, target_data, dim) is not None
             for dim in matching
         ):
-            raise ValueError("The ImageTools have no usable matching coordinates.")
+            return "The ImageTools have no usable matching coordinates."
+        return None
+
+    def _candidate_data(
+        self,
+        manager: ImageToolManager,
+        uid: str,
+        source_data: xr.DataArray,
+    ) -> xr.DataArray:
+        node = self._current_target_node(manager, uid)
+        target_data = node.data_for_role("displayed", owner_node=node)
+        error = self._target_coordinates_error(source_data, target_data)
+        if error is not None:
+            raise ValueError(error)
         return target_data
 
     @staticmethod
@@ -3205,23 +3247,46 @@ class InterpolationDialog(DataTransformDialog):
             return str(exc)
         return None
 
-    def _target_candidate_error(self, node: _ManagedWindowNode) -> str | None:
+    def _target_eligibility(self) -> Callable[[_ManagedWindowNode], str | None]:
         manager, target = self._manager_target()
         if manager is None or target is None or self.is_batch_mode:
-            return "Select a target from an individual ImageTool in Manager."
+            return lambda _node: (
+                "Select a target from an individual ImageTool in Manager."
+            )
         try:
-            if node.uid == manager._node_for_target(target).uid:
-                return "Select another ImageTool as the interpolation target."
-            self._candidate_data(manager, node.uid, self._source_data)
-        except (LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            return str(exc)
-        return None
+            source_uid = manager._node_for_target(target).uid
+        except LookupError as exc:
+            message = str(exc)
+            return lambda _node: message
+        coordinate_error = functools.partial(
+            self._target_coordinates_error, self._source_data
+        )
+        check_pending = (
+            manager._workspace_controller.loading.pending._pending_coordinate_check(
+                coordinate_error
+            )
+        )
+
+        def check(node: _ManagedWindowNode) -> str | None:
+            try:
+                if node.uid == source_uid:
+                    return "Select another ImageTool as the interpolation target."
+                self._current_target_node(manager, node.uid)
+                if node.pending_workspace_memory_payload is not None:
+                    return check_pending(node)
+                return coordinate_error(
+                    node.data_for_role("displayed", owner_node=node)
+                )
+            except (LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                return str(exc)
+
+        return check
 
     def _target_data(self) -> xr.DataArray:
         uid = self.target_tool_selector.current_uid
+        if self._recorded_target is not None:
+            return self._recorded_target
         if uid is None:
-            if self._recorded_target is not None:
-                return self._recorded_target
             raise ValueError("Select a target ImageTool.")
         manager, _target = self._manager_target()
         if manager is None:
@@ -3558,9 +3623,7 @@ class InterpolationDialog(DataTransformDialog):
         recorded_data: xr.DataArray | None = None,
     ) -> None:
         self.target_tool_selector.set_current_uid(uid)
-        self._recorded_target = (
-            recorded_data if self.target_tool_selector.current_uid is None else None
-        )
+        self._recorded_target = recorded_data
         self.restore_transform_operation(operation)
 
     def _copy_code_for_operations(
@@ -3595,61 +3658,32 @@ class InterpolationDialog(DataTransformDialog):
         uid = self.target_tool_selector.current_uid
         if uid is None:
             raise ValueError("Select a target ImageTool.")
-        data = current_node.data_for_role("displayed", owner_node=current_node)
-        target_data = self._candidate_data(manager, uid, data)
-        operation = typing.cast(
-            "InterpolationFromInputOperation", self.source_transform_operation()
-        )
+        operation = self.source_transform_operation()
         if self.launch_mode == "replace" and not self._replacement_is_safe():
             raise ValueError(
                 "Replacement would create a dependency cycle. Select a child or "
                 "top-level result."
             )
-        processed = operation.apply_with_inputs(data, {"target": target_data}).rename(
-            data.name
-        )
-        provenance_spec = manager._multi_input_operation_provenance(
-            (target, uid),
-            operation=operation,
-            active_name="interpolated",
-            start_label="Interpolate ImageTool data",
-            detached_input_uid=(
-                current_node.uid if self.launch_mode == "replace" else None
-            ),
-            data_role="displayed",
-            input_names=("data", "target"),
-            primary_input="data",
-            input_bindings={"target": "target"},
-        )
-        if self.launch_mode == "replace":
-            current_node.replace_with_detached_data(
-                processed,
-                provenance_spec,
-                propagate_descendants=True,
-                preserve_filter=False,
-                replay_source_data=data,
+
+        def make_window(data: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
+            tool = erlab.interactive.itool(
+                manager=False, auto_compute=False, **self._itool_kwargs(data)
             )
-            manager.tree_view.refresh(current_node.uid)
-            manager._sigDataReplaced.emit()
-        else:
-            tool = typing.cast(
-                "erlab.interactive.imagetool.ImageTool | None",
-                erlab.interactive.itool(manager=False, **self._itool_kwargs(processed)),
-            )
-            if tool is None:
-                raise RuntimeError("Could not create the interpolated ImageTool.")
-            if self.launch_mode == "nest":
-                manager.add_imagetool_child(
-                    tool,
-                    target,
-                    activate=True,
-                    provenance_spec=provenance_spec,
-                    source_state="fresh",
-                )
-            else:
-                manager.add_imagetool(
-                    tool, activate=True, provenance_spec=provenance_spec
-                )
+            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
+                raise TypeError("Expected an interpolated ImageTool.")
+            return tool
+
+        manager._operations.submit(
+            operation,
+            {
+                "data": Follow(current_node.uid, "displayed"),
+                "target": Follow(uid, "displayed"),
+            },
+            placement=self.launch_mode,
+            destination=None if self.launch_mode == "detach" else current_node.uid,
+            make_window=make_window,
+            output_name="interpolated",
+        )
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -5192,6 +5226,7 @@ class ShiftDialog(DataTransformDialog):
 
     _SOURCE_SCALAR = "scalar"
     _SOURCE_MANAGER = "manager"
+    _SOURCE_RECORDED = "recorded"
     _CONSTANT_MODES = frozenset(("constant", "grid-constant"))
     _BOUNDARY_MODES = SHIFT_MODES
 
@@ -5339,6 +5374,17 @@ class ShiftDialog(DataTransformDialog):
             == self._SOURCE_MANAGER
         )
 
+    @property
+    def uses_recorded_shift(self) -> bool:
+        return self.shift_source_combo.currentData() == self._SOURCE_RECORDED
+
+    def use_recorded_shift(self) -> None:
+        if self.shift_source_combo.findData(self._SOURCE_RECORDED) < 0:
+            self.shift_source_combo.addItem(
+                "Recorded offset", userData=self._SOURCE_RECORDED
+            )
+        _set_combo_data(self.shift_source_combo, self._SOURCE_RECORDED)
+
     def source_transform_operation(self) -> ShiftOperation:
         return ShiftOperation(
             shift=float(self.shift_value_spin.value()),
@@ -5382,20 +5428,22 @@ class ShiftDialog(DataTransformDialog):
     @QtCore.Slot(int)
     def _sync_shift_controls(self, *_args: object) -> None:
         manager_shift = self.uses_manager_shift
-        self.shift_value_spin.setEnabled(not manager_shift)
+        self.shift_value_spin.setEnabled(
+            not (manager_shift or self.uses_recorded_shift)
+        )
         self.shift_tool_selector.setEnabled(manager_shift)
         self.cval_spin.setEnabled(self.boundary_mode in self._CONSTANT_MODES)
         self._sync_replacement_availability()
 
     def _current_manager_context(
         self,
-    ) -> tuple[ImageToolManager, int | str, typing.Any]:
+    ) -> tuple[ImageToolManager, _ManagedWindowNode]:
         manager, target = self._manager_target()
         if manager is None or target is None:
             raise RuntimeError(
                 "An existing ImageTool shift requires a manager-backed ImageTool."
             )
-        return manager, target, manager._node_for_target(target)
+        return manager, manager._node_for_target(target)
 
     def _candidate_data(
         self,
@@ -5475,7 +5523,7 @@ class ShiftDialog(DataTransformDialog):
         if selected_uid is None:
             return False
         try:
-            manager, _target, current_node = self._current_manager_context()
+            manager, current_node = self._current_manager_context()
         except RuntimeError:
             return False
         return not manager._dependency_tracker.transitively_depends_on(
@@ -5510,18 +5558,15 @@ class ShiftDialog(DataTransformDialog):
         operations: Sequence[ToolProvenanceOperation],
         input_name: str,
     ) -> str:
-        if not self.uses_manager_shift:
+        if not (self.uses_manager_shift or self.uses_recorded_shift):
             return super()._copy_code_for_operations(operations, input_name)
-        operation = self.source_transform_operation()
-        shift_arg = "|-shift|" if operation.negate else "|shift|"
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.shift,
-            ["|data|", shift_arg],
-            operation.code_kwargs,
-            module="era.transform",
-            assign="shifted",
-            remove_defaults=False,
+        return self._bound_shift_operation().replay_code(
+            "data", output_name="shifted", bound_inputs={"shift": "shift"}
         )
+
+    def _bound_shift_operation(self) -> ShiftFromInputOperation:
+        settings = self.source_transform_operation()
+        return ShiftFromInputOperation(negate=settings.negate, **settings.kwargs)
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -5532,8 +5577,20 @@ class ShiftDialog(DataTransformDialog):
         ):
             super().accept()
             return
+
+        def make_window(data: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
+            tool = typing.cast(
+                "erlab.interactive.imagetool.ImageTool | None",
+                erlab.interactive.itool(
+                    manager=False, auto_compute=False, **self._itool_kwargs(data)
+                ),
+            )
+            if tool is None:
+                raise RuntimeError("Could not create the shifted ImageTool.")
+            return tool
+
         try:
-            manager, target, current_node = self._current_manager_context()
+            manager, current_node = self._current_manager_context()
             selected_uid = self.shift_tool_selector.current_uid
             if selected_uid is None:
                 QtWidgets.QMessageBox.warning(
@@ -5543,7 +5600,7 @@ class ShiftDialog(DataTransformDialog):
                 )
                 return
             data = current_node.data_for_role("source", owner_node=current_node)
-            shift_data = self._candidate_data(manager, selected_uid, data)
+            self._candidate_data(manager, selected_uid, data)
             if self.launch_mode == "replace" and not self._replacement_is_safe():
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -5552,75 +5609,18 @@ class ShiftDialog(DataTransformDialog):
                     "top-level result.",
                 )
                 return
-            operation = self.source_transform_operation()
-            effective_shift = -shift_data if operation.negate else shift_data
-            processed = erlab.analysis.transform.shift(
-                data,
-                effective_shift,
-                **operation.kwargs,
-            ).rename(data.name)
-            provenance_spec = manager._multi_input_operation_provenance(
-                (target, selected_uid),
-                operation=ShiftFromInputOperation(
-                    negate=operation.negate,
-                    along=operation.along,
-                    shift_coords=operation.shift_coords,
-                    keep_dim_order=operation.keep_dim_order,
-                    assume_sorted=operation.assume_sorted,
-                    order=operation.order,
-                    mode=operation.mode,
-                    cval=operation.cval,
-                    prefilter=operation.prefilter,
-                ),
-                active_name="shifted",
-                start_label="Shift ImageTool data",
-                detached_input_uid=(
-                    current_node.uid if self.launch_mode == "replace" else None
-                ),
-                data_role="source",
-                input_names=("data", "shift"),
-                primary_input="data",
-                input_bindings={"shift": "shift"},
+
+            manager._operations.submit(
+                self._bound_shift_operation(),
+                {
+                    "data": Follow(current_node.uid, "source"),
+                    "shift": Follow(selected_uid, "source"),
+                },
+                placement=self.launch_mode,
+                destination=None if self.launch_mode == "detach" else current_node.uid,
+                make_window=make_window,
+                output_name="shifted",
             )
-            if self.launch_mode == "replace":
-                current_node.replace_with_detached_data(
-                    processed,
-                    provenance_spec,
-                    propagate_descendants=True,
-                    preserve_filter=False,
-                    replay_source_data=data,
-                )
-                manager.tree_view.refresh(current_node.uid)
-                manager._sigDataReplaced.emit()
-            else:
-                tool = typing.cast(
-                    "erlab.interactive.imagetool.ImageTool | None",
-                    erlab.interactive.itool(
-                        manager=False,
-                        **self._itool_kwargs(processed),
-                    ),
-                )
-                if tool is None:
-                    erlab.interactive.utils.MessageDialog.critical(
-                        self,
-                        "Error",
-                        "Could not create the shifted ImageTool.",
-                    )
-                    return
-                if self.launch_mode == "nest":
-                    manager.add_imagetool_child(
-                        tool,
-                        target,
-                        activate=True,
-                        provenance_spec=provenance_spec,
-                        source_state="fresh",
-                    )
-                else:
-                    manager.add_imagetool(
-                        tool,
-                        activate=True,
-                        provenance_spec=provenance_spec,
-                    )
         except (KeyError, TypeError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot Shift", str(exc))
             return

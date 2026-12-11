@@ -4,6 +4,7 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -16,12 +17,7 @@ import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._mainwindow as manager_mainwindow
 import erlab.interactive.imagetool.manager._source_labels as manager_source_labels
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._execution import (
-    replay_file_provenance,
-    replay_script_provenance,
-)
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
     ReplayStep,
@@ -39,7 +35,7 @@ from erlab.interactive.imagetool._provenance._model import (
     script,
     stamp_operation_group,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignAttrsOperation,
     AssignCoordsOperation,
     InterpolationOperation,
@@ -48,6 +44,11 @@ from erlab.interactive.imagetool._provenance._operations import (
     QSelAggregationOperation,
     RenameOperation,
     ScriptCodeOperation,
+)
+from erlab.interactive.imagetool import itool
+from erlab.interactive.imagetool._provenance._execution import (
+    replay_file_provenance,
+    replay_script_provenance,
 )
 from erlab.interactive.imagetool._provenance._trust import (
     script_replay_source_input_names,
@@ -65,6 +66,7 @@ from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
     _ProvenanceReorderListModel,
     _ProvenanceReorderListView,
 )
+from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
@@ -74,8 +76,7 @@ from tests.interactive.imagetool.manager.helpers import (
     select_metadata_rows,
     select_tools,
 )
-
-from ._common import (
+from tests.interactive.imagetool.manager.provenance._common import (
     _add_file_replay_tool,
     _authorize_execution,
     _fake_edit_controller,
@@ -85,6 +86,168 @@ from ._common import (
     _set_aggregate,
     _set_provenance_steps_clipboard,
 )
+
+
+def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tmp_path):
+    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+
+    path = tmp_path / "sample.nc"
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="sample")
+    data.to_netcdf(path, engine="h5netcdf")
+    latest = (data + 100).rename("sample")
+    with manager_context() as manager:
+        store = manager._provenance_revisions
+        revision = store.add(data, _manager_replay_file_spec(path))
+        edges = tuple(
+            ScriptInput(
+                name=name,
+                node_uid="closed",
+                revision_id=revision,
+                provenance_from_revision=True,
+                source_spec=full_data(IselOperation(kwargs={"y": slice(lo, lo + 2)})),
+            )
+            for name, lo in (("low", 0), ("high", 2))
+        )
+        spec = script(
+            ScriptCodeOperation(label="Combine halves", code="result = low + high"),
+            start_label="Add detector halves",
+            active_name="result",
+            script_inputs=edges,
+        )
+        expected = (data[:, :2] + data[:, 2:]).rename(data.name)
+        tool = _add_file_replay_tool(manager, expected, spec)
+        assert (
+            manager_source_labels.script_input_source_label(manager, edges[0])
+            == path.name
+        )
+        resolve = Mock(wraps=store.input_producer)
+        graph, output = spec._generated_replay_graph(input_provenance_resolver=resolve)
+        assert resolve.call_count == 1
+        code = emit_replay_code(
+            graph,
+            output_name=output,
+            include_framework_imports=True,
+            publish_output=True,
+        )
+        assert code.count("load_dataarray(") == 1
+        namespace = {}
+        exec(code, namespace)  # noqa: S102
+        xr.testing.assert_identical(namespace[output], expected)
+
+        latest.to_netcdf(path, engine="h5netcdf")
+        lineage = manager._lineage_controller
+        assert lineage._input_resolution_plan(edges).unavailable_reason is None
+        recorded = lineage._rebuild_script_provenance(
+            spec, prefer_recorded_revisions=True
+        )
+        xr.testing.assert_identical(recorded.data, expected)
+        updated = lineage._rebuild_script_provenance(spec)
+        refreshed = latest[:, :2] + latest[:, 2:]
+        xr.testing.assert_identical(updated.data, refreshed)
+        for edge in updated.provenance_spec.script_inputs:
+            assert edge.producer_revision_id is not None
+            assert edge.provenance_spec is None
+            xr.testing.assert_identical(
+                updated.revisions.resolve_data(edge.revision_id), latest
+            )
+            assert edge.resolved_revision_id != edge.revision_id
+            selected = updated.revisions.get(edge.resolved_revision_id).provenance_spec
+            xr.testing.assert_identical(
+                replay_file_provenance(selected),
+                latest.isel(y=slice(0, 2) if edge.name == "low" else slice(2, 4)),
+            )
+        export = tmp_path / "standalone.h5"
+        tool.to_file(export)
+
+    reopened = erlab.interactive.imagetool.ImageTool.from_file(export)
+    qtbot.addWidget(reopened)
+    assert all(
+        edge.provenance_spec and not edge.provenance_from_revision
+        for edge in reopened.provenance_spec.script_inputs
+    )
+    xr.testing.assert_identical(
+        replay_script_provenance(
+            reopened.provenance_spec, {}, authorize=_authorize_execution
+        ),
+        refreshed,
+    )
+
+
+def test_compact_reload_uses_its_own_revision_code_approval(
+    manager_context, tmp_path, monkeypatch
+):
+    from erlab.interactive._code_trust import (
+        execution_capability_allows,
+        untrusted_document_trust,
+    )
+    from erlab.interactive.imagetool._provenance._trust import (
+        provenance_code_trust_entries,
+    )
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    path = tmp_path / "raw.nc"
+    data.to_netcdf(path, engine="h5netcdf")
+    producer = script(
+        ScriptCodeOperation(
+            label="Double", code="import math\nresult = raw * math.sqrt(4)"
+        ),
+        primary_input="raw",
+        active_name="result",
+        start_label="Double",
+        script_inputs=(
+            ScriptInput(name="raw", provenance_spec=_manager_replay_file_spec(path)),
+        ),
+    )
+    with manager_context() as manager:
+        store = manager._provenance_revisions
+        nodes = []
+        for _ in range(2):
+            revision = store.add(2 * data, producer)
+            spec = script(
+                RenameOperation(name="doubled"),
+                start_label="Rename channel",
+                primary_input="data",
+                active_name="result",
+                script_inputs=(
+                    ScriptInput(
+                        name="data", revision_id=revision, provenance_from_revision=True
+                    ),
+                ),
+            )
+            _add_file_replay_tool(manager, (2 * data).rename("doubled"), spec)
+            nodes.append(manager._node_for_target(len(nodes)))
+        controller = manager._workspace_controller
+        controller._set_workspace_code_trust(
+            untrusted_document_trust(current_workspace_code_trust_manifest(manager))
+        )
+        approved = nodes[0].provenance_spec.replay_inputs[0].revision_id
+        entries = provenance_code_trust_entries(
+            producer, location_prefix=f"revisions/{approved}/provenance"
+        )
+        with controller.local_code_edit(entries, edited_entries=entries):
+            pass
+        monkeypatch.setattr(
+            store,
+            "portable_spec",
+            lambda *_: pytest.fail("Authorization expanded the revision tree"),
+        )
+        for index, node in enumerate(nodes):
+            manifest, capability = node.imagetool._provenance_code_authorization()
+            assert execution_capability_allows(capability, manifest.entries) is (
+                index == 0
+            )
+        lineage = manager._lineage_controller
+        result = lineage._rebuild_script_provenance(
+            nodes[0].provenance_spec, target_node_uid=nodes[0].uid
+        )
+        xr.testing.assert_identical(result.data, (2 * data).rename("doubled"))
+        with pytest.raises(_TrustedProvenanceReplayCancelled):
+            lineage._rebuild_script_provenance(
+                nodes[1].provenance_spec, target_node_uid=nodes[1].uid
+            )
 
 
 def _composed_reorder_file_spec(file_path: pathlib.Path) -> ToolProvenanceSpec:
@@ -1901,6 +2064,7 @@ def test_manager_provenance_reorder_controller_tracks_dependencies_and_targets(
             return f"token-{role}"
 
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _tool_graph=types.SimpleNamespace(nodes={"available": _Dependency()}),
         _workspace_controller=types.SimpleNamespace(
             issue_code_execution_capability=lambda entries, **_kwargs: (
@@ -2250,6 +2414,7 @@ def test_manager_provenance_reorder_session_rejects_each_stale_input(
     )
     parent = types.SimpleNamespace(snapshot_token=parent_revision)
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _tool_graph=types.SimpleNamespace(nodes={"node": node, "parent": parent}),
         _parent_node=lambda _node: parent,
     )
@@ -3583,3 +3748,1414 @@ def test_source_label_generic_merge_uses_only_primary_file(primary, retained) ->
         manager, source, retained_input_resolver=lambda item: retained
     )
     assert label == ("shift.h5" if primary else "Saved" if retained else "Missing")
+
+
+@pytest.fixture
+def interpolation_tools(manager_context):
+    raw = _provenance_paste_test_data("sample scan").isel(z=0, drop=True)
+    grid = raw.isel(x=[0, 2], y=[0, 2]).rename("target grid")
+    with manager_context() as manager:
+        for array in (raw, grid):
+            manager.add_imagetool(
+                itool(array, manager=False, execute=False), show=False
+            )
+        yield manager, manager._node_for_target(0), manager._node_for_target(1)
+
+
+def _managed_interpolation_dialog(qtbot, source, target, placement="nest"):
+    from erlab.interactive.imagetool.dialogs import InterpolationDialog
+
+    dialog = InterpolationDialog(source.slicer_area)
+    qtbot.addWidget(dialog)
+    dialog.target_tabs.setCurrentIndex(1)
+    dialog.target_tool_selector.set_current_uid(target.uid)
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData(placement)
+    )
+    return dialog
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_refresh_interpolation_from_a_stale_source_linked_child(
+    qtbot, interpolation_tools, monkeypatch, tmp_path, reopen
+):
+    manager, source, grid = interpolation_tools
+    original = source.slicer_area.displayed_data
+    raw_grid = grid.slicer_area.displayed_data
+    child_uid = manager.add_imagetool_child(
+        itool(original.copy(), manager=False, execute=False),
+        source.index,
+        show=False,
+        source_spec=full_data(),
+        source_auto_update=False,
+    )
+    child = manager._child_node(child_uid)
+    _managed_interpolation_dialog(qtbot, child, grid).accept()
+    result = manager._child_node(child._childtool_indices[-1])
+    if reopen:
+        child.hide()
+        path = tmp_path / "linked.itws"
+        manager._workspace_controller.saving._save_workspace_document(path)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        manager.get_imagetool(0)
+        source = manager._node_for_target(0)
+        child = manager._child_node(child_uid)
+        result = manager._child_node(child._childtool_indices[-1])
+        assert child.imagetool is None
+    graph = manager._operations.graph
+    before = graph.current_revision(result.uid)
+    result._set_source_auto_update(True)
+
+    changed = (original + 100).rename(original.name)
+    source.slicer_area.replace_source_data(changed)
+    qtbot.wait_until(lambda: child.source_state == "stale")
+    assert result.source_state == "stale"
+    assert graph.auto_blockers(result.uid) == {child_uid}
+    assert graph.current_revision(result.uid) == before
+    with monkeypatch.context() as failed:
+        failed.setattr(child, "_update_from_parent_source", lambda: False)
+        assert not manager._operations.update(result.uid)
+        assert graph.current_revision(result.uid) == before
+    manager._set_metadata_node(result)
+    manager.refresh_revision_button.click()
+    assert child.source_state == result.source_state == "fresh"
+    xr.testing.assert_identical(
+        result.slicer_area.displayed_data, changed.interp_like(raw_grid)
+    )
+
+    before_auto = graph.current_revision(result.uid)
+    child._set_source_auto_update(True)
+    newest = (changed + 1).rename(changed.name)
+    source.slicer_area.replace_source_data(newest)
+    qtbot.wait_until(lambda: graph.current_revision(result.uid) != before_auto)
+    assert child.source_state == result.source_state == "fresh"
+    xr.testing.assert_identical(
+        result.slicer_area.displayed_data, newest.interp_like(raw_grid)
+    )
+
+
+def test_aggregate_replace_keeps_live_interpolation(qtbot, manager_context):
+    from erlab.interactive.imagetool.dialogs import AggregateDialog
+
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
+    grid = scan.assign_coords(x=[0.0, 0.8, 2.0]).rename("grid")
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source, target = (manager._node_for_target(i) for i in (0, 1))
+        _managed_interpolation_dialog(qtbot, source, target).accept()
+        (uid,) = source._childtool_indices
+        result = manager._node_for_target(uid)
+        graph = manager._operations.graph
+        graph.set_auto(uid, enabled=True)
+
+        dialog = AggregateDialog(result.slicer_area)
+        qtbot.addWidget(dialog)
+        _set_aggregate(dialog, dims=("x",), func="mean")
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("replace")
+        )
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        xr.testing.assert_identical(
+            result.data_for_role("displayed"), scan.interp_like(grid).qsel.mean("x")
+        )
+        assert graph.followed_entries(uid) == {source.uid, target.uid}
+        assert graph.entry(uid).auto
+
+        revision = graph.current_revision(uid)
+        updated = (scan + 100).rename(scan.name)
+        source.slicer_area.replace_source_data(updated)
+        qtbot.wait_until(lambda: graph.current_revision(uid) != revision)
+        xr.testing.assert_identical(
+            result.data_for_role("displayed"), updated.interp_like(grid).qsel.mean("x")
+        )
+
+
+def test_next_inputs_identifies_stale_prerequisites_and_replaced_steps(
+    qtbot, interpolation_tools
+):
+    manager, source, target = interpolation_tools
+    graph = manager._operations.graph
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    parent = manager._child_node(source._childtool_indices[-1])
+    _managed_interpolation_dialog(qtbot, parent, target).accept()
+    child = manager._child_node(parent._childtool_indices[-1])
+    manager._set_metadata_node(source)
+    assert manager.next_inputs_box.isHidden()
+    changed = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
+    target.slicer_area.replace_source_data(changed)
+    manager._set_metadata_node(child)
+    assert graph.is_stale(parent.uid)
+    assert graph.is_stale(child.uid)
+    assert parent.display_text in manager.next_inputs_text.text()
+    manager.update_auto_check.click()
+    assert graph.entry(child.uid).auto
+    # A stale manual prerequisite has to publish before Auto can refresh this child.
+    manager._set_metadata_node(parent)
+    manager.update_auto_check.click()
+    qtbot.wait_until(lambda: not graph.is_stale(child.uid))
+    expected = source.slicer_area.displayed_data.interp_like(changed)
+    xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+    before = graph.current_revision(parent.uid)
+    dialog = _managed_interpolation_dialog(qtbot, parent, target, "replace")
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    manager._set_metadata_node(parent)
+    assert before[:8] in manager.next_inputs_text.text()
+    assert graph.current_revision(parent.uid) != before
+
+
+def test_copy_full_code_validates_checkpoint_names_before_copy(
+    qtbot, interpolation_tools, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    manager, source, target = interpolation_tools
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    child = manager._child_node(source._childtool_indices[-1])
+    graph = manager._operations.graph
+    manager._set_metadata_node(child)
+    copied = []
+    warnings = []
+    suggestions = []
+    inputs = dict(graph.revision(graph.current_revision(child.uid)).producer.inputs)
+    reserved = iter([("np", True), ("sum", True), ("\uff45rlab", True), ("", False)])
+
+    def cancel_name(parent, title, message, *, text):
+        suggestions.append(text)
+        return next(reserved)
+
+    def warn(parent, title, message):
+        warnings.append(message)
+
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getText", cancel_name)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", warn)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    manager._metadata_copy_full_action.trigger()
+    assert len(warnings) == 3
+    assert not copied
+    assert suggestions == [f"source_{inputs['data'][:8]}"] * 4
+
+    namespace = {}
+
+    def accept_name(parent, title, message, *, text):
+        slot, key = next((slot, key) for slot, key in inputs.items() if key in message)
+        assert text == f"source_{key[:8]}"
+        name = f"recorded_{slot}"
+        namespace[name] = ToolsNamespace(manager).checkpoint(key)
+        return name, True
+
+    lineage = Mock(wraps=graph.recorded_lineage)
+    monkeypatch.setattr(graph, "recorded_lineage", lineage)
+    revision = graph.current_revision(child.uid)
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getText", accept_name)
+    manager._metadata_copy_full_action.trigger()
+    lineage.assert_called_once_with(revision)
+    (code,) = copied
+    exec(code, namespace)  # noqa: S102
+    xr.testing.assert_identical(
+        namespace["interpolated"], child.slicer_area.displayed_data
+    )
+
+
+def test_copy_full_code_rechecks_file_after_checkpoint_prompt(
+    qtbot, interpolation_tools, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    manager, source, target = interpolation_tools
+    path = tmp_path / "signal.h5"
+    data = source.slicer_area.displayed_data
+    data.to_netcdf(path, engine="h5netcdf")
+    replacement = tmp_path / "replacement.h5"
+    (data + 1).to_netcdf(replacement, engine="h5netcdf")
+    handler = _MultiFileHandler(
+        manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+    )
+    with qtbot.waitSignal(handler.sigFinished):
+        handler.start()
+    loaded = manager._node_for_target(2)
+    _managed_interpolation_dialog(qtbot, loaded, target).accept()
+    manager._set_metadata_node(manager._child_node(loaded._childtool_indices[-1]))
+
+    def name_checkpoint(key, reserved):
+        replacement.replace(path)
+        return "grid"
+
+    warning = Mock()
+    clipboard = Mock()
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", warning)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", clipboard)
+    manager._metadata_copy_full_action.trigger()
+    assert not replacement.exists()
+    warning.assert_called_once()
+    clipboard.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "workflow", ["interpolate", "reopen_inputs", "duplicate", "promote"]
+)
+def test_workspace_replays_recorded_settings_and_file_versions(
+    qtbot, manager_context, monkeypatch, tmp_path, workflow
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+    from tests.interactive.imagetool.manager.helpers import _exec_generated_code
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("x", "y"),
+        coords={"x": np.arange(4.0), "y": np.arange(3.0)},
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    grid = xr.zeros_like(scan).assign_coords(x=[0.0, 0.5, 2.5, 3.0]).rename("grid")
+    with manager_context() as manager:
+        for array in (scan, grid):
+            path = tmp_path / f"{array.name}.h5"
+            array.to_netcdf(path, engine="h5netcdf")
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(handler.sigFinished):
+                handler.start()
+        workspace = tmp_path / "interpolation.itws"
+        if workflow == "reopen_inputs":
+            manager._node_for_target(1).hide()
+            manager._workspace_controller.saving._save_workspace_document(workspace)
+            assert manager._workspace_controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            manager.get_imagetool(0)
+        source, target = (manager._node_for_target(index) for index in (0, 1))
+        with xr.set_options(keep_attrs=True):
+            source.slicer_area.apply_filter_operation(
+                NormalizeOperation(dims=("x",), mode="min")
+            )
+            _managed_interpolation_dialog(qtbot, source, target).accept()
+            (uid,) = source._childtool_indices
+            expected = (scan - scan.min("x")).interp_like(grid)
+        if workflow in {"duplicate", "promote"}:
+            uid = manager._node_for_target(manager.duplicate_imagetool(uid)).uid
+            graph = manager._operations.graph
+            assert graph.has_recorded_derivation(uid)
+            if workflow == "promote":
+                revision = graph.current_revision(uid)
+                graph.set_auto(uid, enabled=True)
+                select_child_tool(manager, uid)
+                monkeypatch.setattr(
+                    QtWidgets.QMessageBox,
+                    "exec",
+                    lambda _: QtWidgets.QMessageBox.StandardButton.Yes,
+                )
+                manager.promote_action.trigger()
+                assert manager._node_for_target(uid).parent_uid is None
+                assert graph.current_revision(uid) == revision
+                assert graph.entry(uid).parent_id is None
+                assert graph.entry(uid).auto
+                assert graph.followed_entries(uid) == {source.uid, target.uid}
+        assert expected.attrs == {"units": "counts"}
+        if workflow == "reopen_inputs":
+            assert target.imagetool is None
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        result = manager._node_for_target(uid)
+        xr.testing.assert_identical(result.data_for_role("source"), expected)
+        if workflow == "promote":
+            graph = manager._operations.graph
+            assert result.parent_uid is None
+            assert graph.entry(uid).auto
+            assert graph.followed_entries(uid) == {source.uid, target.uid}
+        manager._set_metadata_node(result)
+        clipboard = Mock()
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("Both inputs have verified file origins"),
+        )
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", clipboard)
+        with xr.set_options(keep_attrs=False):
+            manager._metadata_copy_full_action.trigger()
+            clipboard.assert_called_once()
+            (code,) = clipboard.call_args.args
+            xr.testing.assert_identical(
+                _exec_generated_code(code, {})["interpolated"], expected
+            )
+
+        replacement = tmp_path / "replacement.h5"
+        (2 * scan + 100).to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(tmp_path / "scan.h5")
+        with pytest.raises(OSError, match=r"scan\.h5.*changed"):
+            _exec_generated_code(code, {})
+        warning = Mock()
+        monkeypatch.setattr(QtWidgets.QMessageBox, "warning", warning)
+        manager._metadata_copy_full_action.trigger()
+        warning.assert_called_once()
+        clipboard.assert_called_once()
+        xr.testing.assert_identical(result.data_for_role("source"), expected)
+
+
+def test_remove_transpose_restores_the_file_revision(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("x", "y"),
+        coords={"x": np.arange(4.0), "y": np.arange(3.0)},
+        name="scan",
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        loader = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(loader.sigFinished):
+            loader.start()
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        original = graph.source_revision(node.uid)
+        node.slicer_area.transpose_act.trigger()
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan.transpose())
+
+        manager._set_metadata_node(node)
+        selected = graph.source_revision(node.uid)
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == selected
+        )
+        editor = manager._provenance_edit_controller
+        monkeypatch.setattr(
+            editor, "_show_failed", lambda title, exc: pytest.fail(f"{title}: {exc}")
+        )
+        assert editor.can_delete_row(row)[0]
+        editor.delete_row(row)
+
+        assert graph.source_revision(node.uid) == original
+        xr.testing.assert_identical(graph.data(original), scan)
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan)
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
+def test_duplicate_interpolation_branch_keeps_its_inputs(
+    qtbot, interpolation_tools, tmp_path, reopen
+):
+    from erlab._provenance import Follow, Recipe
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    manager, source, target = interpolation_tools
+    raw = source.slicer_area.displayed_data.copy(deep=True)
+    grid = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (uid,) = source._childtool_indices
+    graph = manager._operations.graph
+    graph.set_recipe(
+        uid,
+        Recipe.bind(
+            InterpolationFromInputOperation(method="nearest"),
+            Follow(source.uid),
+            target=Follow(target.uid),
+        ),
+    )
+    manager._node_for_target(uid).slicer_area.transpose_act.trigger()
+    if reopen:
+        workspace = tmp_path / "branch.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source, target = (manager._node_for_target(i) for i in (0, 1))
+        graph = manager._operations.graph
+    duplicate = manager._node_for_target(manager.duplicate_imagetool(source.index))
+    (copied_uid,) = duplicate._childtool_indices
+    result = manager._node_for_target(copied_uid)
+    assert graph.followed_entries(copied_uid) == {duplicate.uid, target.uid}
+    assert graph.is_stale(copied_uid)
+    xr.testing.assert_identical(
+        result.data_for_role("displayed"), raw.interp_like(grid).transpose()
+    )
+
+    if reopen:
+        from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+        manager.remove_imagetool(source.index)
+        # Removing another window collects the original branch's unused checkpoints.
+        spare = manager.add_imagetool(
+            itool(raw, manager=False, execute=False), show=False
+        )
+        manager.remove_imagetool(spare)
+        xr.testing.assert_identical(
+            ToolsNamespace(manager).checkpoint(graph.current_revision(copied_uid)),
+            raw.interp_like(grid).transpose(),
+        )
+
+    updated = (raw + 10).rename(raw.name)
+    duplicate.slicer_area.replace_source_data(updated)
+    graph.set_auto(copied_uid, enabled=True)
+    qtbot.waitUntil(lambda: not graph.is_stale(copied_uid))
+    xr.testing.assert_identical(
+        result.data_for_role("displayed"),
+        updated.interp_like(grid, method="nearest").transpose(),
+    )
+    if not reopen:
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(
+            manager._node_for_target(uid).data_for_role("displayed"),
+            raw.interp_like(grid).transpose(),
+        )
+
+
+def test_imported_interpolation_refreshes_only_its_own_inputs(
+    qtbot, interpolation_tools, tmp_path
+):
+    from erlab._provenance import Follow, Recipe
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    manager, source, target = interpolation_tools
+    grid = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (original_uid,) = source._childtool_indices
+    raw = source.slicer_area.displayed_data.copy(deep=True)
+    expected = raw.interp_like(grid)
+    graph = manager._operations.graph
+    graph.set_recipe(
+        original_uid,
+        Recipe.bind(
+            InterpolationFromInputOperation(method="nearest"),
+            Follow(source.uid),
+            target=Follow(target.uid),
+        ),
+    )
+    workspace = tmp_path / "workflow.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(workspace)
+    for _ in range(2):
+        assert controller.loading._load_workspace_file(
+            workspace, replace=False, associate=False, mark_dirty=True, select=False
+        )
+
+    for source_index, change in ((2, 10), (4, 20)):
+        imported = manager._node_for_target(source_index)
+        imported_grid = manager._node_for_target(source_index + 1)
+        (uid,) = imported._childtool_indices
+        assert graph.followed_entries(uid) == {imported.uid, imported_grid.uid}
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(
+            manager._child_node(uid).data_for_role("source"), expected
+        )
+        changed = (raw + change).rename(raw.name)
+        manager.get_imagetool(source_index).slicer_area.replace_source_data(changed)
+        assert graph.is_stale(uid)
+        graph.refresh(uid)
+        xr.testing.assert_identical(
+            manager._child_node(uid).data_for_role("source"),
+            changed.interp_like(grid, method="nearest"),
+        )
+    assert graph.is_stale(original_uid)
+    xr.testing.assert_identical(
+        manager._child_node(original_uid).data_for_role("source"), expected
+    )
+
+
+@pytest.mark.parametrize("placement", ["nest", "detach"])
+def test_failed_interpolation_publication_removes_only_uncommitted_window(
+    qtbot, interpolation_tools, monkeypatch, accept_dialog, placement
+):
+    manager, source, target = interpolation_tools
+    original = set(manager._tool_graph.nodes)
+    graph = manager._operations.graph
+    registered = []
+
+    def reject_checkpoint(revision_id, protected, spec, owner):
+        registered.append(owner)
+        assert owner in manager._tool_graph.nodes
+        raise OSError("Result storage unavailable")
+
+    dialog = _managed_interpolation_dialog(qtbot, source, target, placement)
+    with monkeypatch.context() as patch:
+        patch.setattr(manager._provenance_revisions, "adopt_result", reject_checkpoint)
+        accept_dialog(dialog.accept)
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert len(registered) == 1
+    assert set(manager._tool_graph.nodes) == original
+    assert not graph.entry_ids
+    assert not source._childtool_indices
+    # The same dialog can be retried when storage is available again.
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    (output,) = set(manager._tool_graph.nodes) - original
+    xr.testing.assert_identical(
+        manager._node_for_target(output).slicer_area.displayed_data,
+        source.slicer_area.displayed_data.interp_like(
+            target.slicer_area.displayed_data
+        ),
+    )
+
+
+def test_failed_refresh_preserves_the_display_until_target_is_usable(
+    qtbot, interpolation_tools, accept_dialog
+):
+    manager, source, target = interpolation_tools
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    node = manager._child_node(source._childtool_indices[-1])
+    graph = manager._operations.graph
+    manager._set_metadata_node(node)
+    original = graph.current_revision(node.uid)
+    displayed = node.slicer_area.displayed_data
+    grid = target.slicer_area.displayed_data
+    target.slicer_area.replace_source_data(grid.rename({"x": "a", "y": "b"}))
+
+    def confirm(message):
+        assert "target" in message.text().lower()
+        message.accept()
+
+    accept_dialog(manager.refresh_revision_button.click, accept_call=confirm)
+    assert graph.is_stale(node.uid)
+    assert graph.current_revision(node.uid) == original
+    xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
+    manager.update_auto_check.click()
+    qtbot.wait_until(lambda: node.source_state == "unavailable")
+    assert graph.current_revision(node.uid) == original
+    xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
+    changed = grid.assign_coords(x=[0.5, 1.5])
+    target.slicer_area.replace_source_data(changed)
+    qtbot.wait_until(lambda: node.source_state == "fresh")
+    assert not graph.is_stale(node.uid)
+    xr.testing.assert_identical(
+        node.slicer_area.displayed_data,
+        source.slicer_area.displayed_data.interp_like(changed),
+    )
+
+
+def test_failed_history_edit_restores_the_display_and_releases_new_steps(
+    qtbot, interpolation_tools, monkeypatch
+):
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    manager, source, target = interpolation_tools
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (uid,) = source._childtool_indices
+    result = manager._child_node(uid)
+    graph = manager._operations.graph
+    selected = graph.source_revision(uid)
+    result.slicer_area.transpose_act.trigger()
+    shown = graph.current_revision(uid)
+    expected = result.slicer_area.displayed_data.copy(deep=True)
+    store = manager._provenance_revisions
+    previous = store.revision_ids
+
+    def reject_result(*args):
+        # The edited interpolation precedes the visible transposed result.
+        assert store.revision_ids - previous
+        raise OSError("Cannot store the result")
+
+    monkeypatch.setattr(store, "adopt_result", reject_result)
+    with pytest.raises(OSError, match="Cannot store the result"):
+        graph.edit_application(
+            uid, selected, InterpolationFromInputOperation(method="nearest")
+        )
+    assert store.revision_ids == previous
+    assert graph.current_revision(uid) == shown
+    assert graph.followed_entries(uid) == {source.uid, target.uid}
+    xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+
+
+def test_filtered_interpolation_refresh_clear_and_copy(
+    qtbot, interpolation_tools, monkeypatch
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    manager, source, target = interpolation_tools
+    raw = source.slicer_area.displayed_data
+    grid = target.slicer_area.displayed_data
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    child = manager._child_node(source._childtool_indices[-1])
+    graph = manager._operations.graph
+    area = child.slicer_area
+    manager._set_metadata_node(child)
+    area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+    initial = graph.current_revision(child.uid)
+    assert graph.has_recipe(child.uid)
+    assert not manager.next_inputs_box.isHidden()
+    assert graph.source_revision(child.uid) != initial
+    namespace = {}
+
+    def checkpoint_name(key, reserved):
+        name = f"input_{len(namespace)}"
+        namespace[name] = ToolsNamespace(manager).checkpoint(key)
+        return name
+
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint_name)
+    copied = []
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    manager._metadata_copy_full_action.trigger()
+    exec(copied.pop(), namespace)  # noqa: S102
+    original = raw.interp_like(grid)
+    xr.testing.assert_identical(namespace["interpolated"], area.displayed_data)
+    np.testing.assert_allclose(area.displayed_data, original - original.min("x"))
+
+    with graph.retain(initial):
+        source.slicer_area.replace_source_data((raw * 2).rename(raw.name))
+        assert graph.is_stale(child.uid)
+        manager.refresh_revision_button.click()
+        current = (raw * 2).rename(raw.name).interp_like(grid)
+        np.testing.assert_allclose(area.displayed_data, current - current.min("x"))
+        xr.testing.assert_identical(graph.data(initial), namespace["interpolated"])
+        assert area._accepted_filter_provenance_operation is not None
+        graph.set_auto(child.uid, enabled=True)
+        area.apply_filter_operation(None)
+        assert graph.has_recipe(child.uid)
+        assert graph.entry(child.uid).auto
+        assert not manager.next_inputs_box.isHidden()
+        xr.testing.assert_identical(area.displayed_data, current)
+        assert graph.current_revision(child.uid) == graph.source_revision(child.uid)
+
+
+@pytest.mark.parametrize("redo", [False, True], ids=["undo", "redo"])
+def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
+    qtbot, interpolation_tools, monkeypatch, redo
+):
+    from erlab._provenance._operations import GaussianFilterOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._pending import (
+        _PendingWorkspacePayloads,
+    )
+
+    manager, source, target = interpolation_tools
+    raw = xr.DataArray(
+        np.random.default_rng(77).normal(size=(11, 13)).astype(np.float32),
+        dims=("x", "y"),
+        coords={"x": np.arange(11.0), "y": np.arange(13.0)},
+        name="sample",
+    )
+    source.slicer_area.replace_source_data(raw)
+    grid = raw.rename("grid")
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target, placement="detach").accept()
+    result = manager._node_for_target(2)
+    area = result.slicer_area
+    filtered = GaussianFilterOperation(sigma={"x": 1.0, "y": 1.5})
+    area.apply_filter_operation(filtered)
+    expected = area.displayed_data.transpose().copy(deep=True)
+    original = result.data_for_role("source")
+    assert not expected.identical(filtered.apply(original.transpose()))
+
+    area.transpose_act.trigger()
+    xr.testing.assert_identical(area.displayed_data, expected)
+    graph = manager._operations.graph
+    area.undo_act.trigger()
+    if redo:
+        area.redo_act.trigger()
+    else:
+        expected = expected.transpose()
+    xr.testing.assert_identical(area.displayed_data, expected)
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision(result.uid)), expected
+    )
+    assert graph.has_recipe(result.uid)
+
+    revision = graph.current_revision(result.uid)
+    zoomed = area.state
+    zoomed["manual_limits"] = {"x": [2.0, 5.0]}
+    area.state = zoomed
+    assert graph.current_revision(result.uid) == revision
+
+    manager._set_metadata_node(result)
+    assert not manager.next_inputs_box.isHidden()
+    console = ToolsNamespace(manager)
+    namespace = {}
+    copied = []
+
+    def name_checkpoint(key, _reserved):
+        name = f"input_{len(namespace)}"
+        namespace[name] = console.checkpoint(key)
+        return name
+
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    manager._metadata_copy_full_action.trigger()
+    exec(copied.pop(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["interpolated"], expected)
+
+    editor = manager._provenance_edit_controller
+    spec = result.displayed_provenance_spec
+    filter_ref = editor._active_filter_ref(result, spec)
+    assert spec._operation_for_ref(filter_ref) == filtered
+    edited_filter = GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5})
+    candidate = spec._replace_operation_ref(filter_ref, (edited_filter,))
+    base_spec, edit_filter = editor._split_active_filter(
+        result, candidate, active_filter_ref=filter_ref
+    )
+    assert base_spec.steps == result.provenance_spec.steps
+    assert base_spec.script_inputs == result.provenance_spec.script_inputs
+    assert edit_filter == edited_filter
+
+    saved_data, state = area.persistence_data_and_state()
+    reopened = itool(saved_data, manager=False, execute=False)
+    qtbot.addWidget(reopened)
+    reopened.slicer_area.state = state
+    xr.testing.assert_identical(reopened.slicer_area.displayed_data, expected)
+    xr.testing.assert_identical(
+        _PendingWorkspacePayloads._apply_pending_workspace_filter(
+            saved_data,
+            *_PendingWorkspacePayloads._saved_display_filter(json.dumps(state)),
+        ),
+        expected,
+    )
+
+    if redo:
+        manager.update_auto_check.click()
+    changed = (3 * raw).rename(raw.name)
+    source.slicer_area.replace_source_data(changed)
+    if not redo:
+        assert graph.is_stale(result.uid)
+        manager.refresh_revision_button.click()
+    qtbot.waitUntil(lambda: not graph.is_stale(result.uid))
+    refreshed = changed.interp_like(grid)
+    xr.testing.assert_identical(
+        area.displayed_data, filtered.apply(refreshed).transpose(*expected.dims)
+    )
+    area.apply_filter_operation(None)
+    xr.testing.assert_identical(
+        area.displayed_data, refreshed.transpose(*expected.dims)
+    )
+
+
+@pytest.mark.parametrize("edit", ["rename", "assign", "transpose"])
+def test_authored_edit_of_filtered_stale_interpolation(
+    qtbot, interpolation_tools, monkeypatch, edit
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    manager, source, target = interpolation_tools
+    raw = source.slicer_area.displayed_data
+    grid = target.slicer_area.displayed_data
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    child = manager._child_node(source._childtool_indices[-1])
+    area = child.slicer_area
+    graph = manager._operations.graph
+    area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+    graph.set_auto(child.uid, enabled=True)
+    manager._set_metadata_node(child)
+    console = ToolsNamespace(manager)
+    namespace = {}
+    copied = []
+
+    def checkpoint(key, _reserved):
+        name = f"input_{len(namespace)}"
+        namespace[name] = console.checkpoint(key)
+        return name
+
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+
+    def check_display(expected):
+        xr.testing.assert_identical(area.displayed_data, expected)
+        manager._set_metadata_node(child)
+        manager._copy_full_derivation_code()
+        exec(copied.pop(), namespace)  # noqa: S102
+        xr.testing.assert_identical(
+            namespace[manager._operations.output_name(child.uid)], expected
+        )
+
+    def expected_source(data):
+        original = data.interp_like(grid)
+        if edit == "rename":
+            return original.rename("calibrated")
+        if edit == "transpose":
+            return original.transpose()
+        edited = original - original.min("x")
+        edited[0, 0] = 1234.0
+        return edited
+
+    previous_source = graph.source_revision(child.uid)
+    previous_display = graph.current_revision(child.uid)
+    changed = (3 * raw).rename(raw.name)
+    with graph.retain(previous_display):
+        source.slicer_area.replace_source_data(changed)
+        assert graph.is_stale(child.uid)
+        if edit == "rename":
+            model = manager.tree_view.model()
+            assert model.setData(model._row_index(child.uid), "calibrated")
+        elif edit == "transpose":
+            area.transpose_act.trigger()
+        else:
+            console[0].children[0][0, 0] = 1234.0
+        assert graph.is_stale(child.uid)
+        assert graph.entry(child.uid).auto
+        current = graph.source_revision(child.uid)
+        assert graph.revision(current).producer.inputs == (
+            ("data", previous_display if edit == "assign" else previous_source),
+        )
+        expected = expected_source(raw)
+        if edit != "assign":
+            assert area.has_active_filter
+            lineage = graph.recorded_lineage(graph.current_revision(child.uid))
+            source_index = next(
+                i
+                for i, revision in enumerate(lineage)
+                if revision.revision_id == current
+            )
+            assert [r.producer.operation.op for r in lineage[source_index + 1 :]] == (
+                ["transpose", "normalize", "transpose"]
+                if edit == "transpose"
+                else ["normalize"]
+            )
+            expected = expected - expected.min("x")
+        else:
+            assert not area.has_active_filter
+            assert graph.current_revision(child.uid) == current
+        check_display(expected)
+        manager.refresh_revision_button.click()
+        assert not graph.is_stale(child.uid)
+        refreshed = expected_source(changed)
+        if edit != "assign":
+            check_display(refreshed - refreshed.min("x"))
+            area.apply_filter_operation(None)
+            assert graph.current_revision(child.uid) == graph.source_revision(child.uid)
+        check_display(refreshed)
+        # Auto stays enabled after both edits and after clearing a display filter.
+        latest = (5 * raw).rename(raw.name)
+        source.slicer_area.replace_source_data(latest)
+        qtbot.waitUntil(lambda: not graph.is_stale(child.uid))
+        check_display(expected_source(latest))
+        historical = raw.interp_like(grid)
+        xr.testing.assert_identical(
+            graph.data(previous_display), historical - historical.min("x")
+        )
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
+def test_edit_recorded_interpolation_after_transpose(
+    qtbot, interpolation_tools, monkeypatch, tmp_path, reopen
+):
+    from erlab.interactive.imagetool.dialogs import InterpolationDialog
+
+    manager, source, target = interpolation_tools
+    raw = source.slicer_area.displayed_data.copy(deep=True)
+    grid = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (uid,) = source._childtool_indices
+    child = manager._child_node(uid)
+    graph = manager._operations.graph
+    graph.set_auto(uid, enabled=True)
+    child.slicer_area.transpose_act.trigger()
+    if reopen:
+        workspace = tmp_path / "edited.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source, target = (manager._node_for_target(index) for index in (0, 1))
+        child = manager._child_node(uid)
+        manager.get_imagetool(uid)
+        graph = manager._operations.graph
+    manager._set_metadata_node(child)
+    editor = manager._provenance_edit_controller
+    for method in ("nearest", "linear"):
+        previous = graph.source_revision(uid)
+        interpolation = graph.revision(previous).producer.inputs[0][1]
+        row = next(
+            row
+            for row in child.derivation_display_rows
+            if row.application_id == interpolation
+        )
+        assert editor.can_edit_row(row) == (True, "")
+
+        def accept_edit(dialog, method=method):
+            dialog.method_combo.setCurrentText(method)
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(InterpolationDialog, "exec", accept_edit)
+        editor.edit_row(row)
+        assert graph.source_revision(uid) != previous
+        assert graph.entry(uid).auto
+        assert graph.followed_entries(uid) == {source.uid, target.uid}
+        xr.testing.assert_identical(
+            child.slicer_area.displayed_data,
+            raw.interp_like(grid, method=method).transpose(),
+        )
+        raw = (3 * raw).rename(raw.name)
+        manager.get_imagetool(source.uid).slicer_area.replace_source_data(raw)
+        qtbot.wait_until(lambda: not graph.is_stale(uid))
+        xr.testing.assert_identical(
+            child.slicer_area.displayed_data,
+            raw.interp_like(grid, method=method).transpose(),
+        )
+
+
+def test_edit_submitted_operation_with_its_regular_dialog(
+    qtbot, accept_dialog, interpolation_tools
+):
+    from erlab._provenance import Follow
+
+    manager, source, _ = interpolation_tools
+    raw = source.slicer_area.displayed_data
+    uid = manager._operations.submit(
+        QSelAggregationOperation(dims=("x",), func="mean"),
+        {"data": Follow(source.uid, role="displayed")},
+        placement="detach",
+        make_window=lambda data: itool(data, manager=False, execute=False),
+        output_name="averaged",
+    )
+    result = manager._node_for_target(uid)
+    manager._set_metadata_node(result)
+    graph = manager._operations.graph
+    revision = graph.source_revision(uid)
+    row = next(
+        row for row in result.derivation_display_rows if row.application_id == revision
+    )
+    editor = manager._provenance_edit_controller
+    assert editor.can_edit_row(row) == (True, "")
+    consumer_uid = manager._operations.submit(
+        RenameOperation(name="copy"),
+        {"data": Follow(result.uid, role="displayed")},
+        placement="detach",
+        make_window=lambda data: itool(data, manager=False, execute=False),
+        output_name="minimum",
+    )
+    consumer = manager._node_for_target(consumer_uid)
+    inherited = next(
+        row
+        for row in consumer.derivation_display_rows
+        if row.edit_owner_uid == result.uid
+    )
+    assert not editor._can_edit_row(consumer, inherited)[0]
+    manager._set_metadata_node(result)
+    accept_dialog(
+        lambda: editor.edit_row(row),
+        pre_call=lambda dialog: _set_aggregate(dialog, dims=("y",), func="sum"),
+    )
+    assert graph.source_revision(uid) != revision
+    assert graph.followed_entries(uid) == {source.uid}
+    xr.testing.assert_identical(result.slicer_area.displayed_data, raw.qsel.sum("y"))
+
+
+@pytest.mark.parametrize("action", ["delete", "revert"])
+def test_remove_transpose_preserves_the_interpolation(
+    qtbot, interpolation_tools, monkeypatch, action
+):
+    manager, source, grid = interpolation_tools
+    _managed_interpolation_dialog(qtbot, source, grid).accept()
+    child = manager._child_node(source._childtool_indices[-1])
+    uid = child.uid
+    graph = manager._operations.graph
+    interpolated = graph.source_revision(uid)
+    graph.set_auto(uid, enabled=True)
+    child.slicer_area.transpose_act.trigger()
+    transposed = graph.source_revision(uid)
+    manager._set_metadata_node(child)
+    selected = transposed if action == "delete" else interpolated
+    row = next(
+        row for row in child.derivation_display_rows if row.application_id == selected
+    )
+    editor = manager._provenance_edit_controller
+    if action == "delete":
+        assert editor.can_delete_row(row)[0]
+        editor.delete_row(row)
+    else:
+        monkeypatch.setattr(editor, "_confirm_revert", lambda: True)
+        assert editor.can_revert_row(row)[0]
+        editor.revert_row(row)
+
+    raw, target = source.slicer_area.displayed_data, grid.slicer_area.displayed_data
+    assert graph.source_revision(uid) == interpolated
+    assert graph.entry(uid).auto
+    assert graph.followed_entries(uid) == {source.uid, grid.uid}
+    xr.testing.assert_identical(
+        child.slicer_area.displayed_data, raw.interp_like(target)
+    )
+    updated = (3 * raw).rename(raw.name)
+    source.slicer_area.replace_source_data(updated)
+    qtbot.wait_until(lambda: not graph.is_stale(uid))
+    xr.testing.assert_identical(
+        child.slicer_area.displayed_data, updated.interp_like(target)
+    )
+
+
+@pytest.mark.parametrize("mode", ["native", "mixed", "rollback"])
+def test_shared_history_edit_keeps_each_live_interpolation(
+    qtbot, interpolation_tools, monkeypatch, mode
+):
+    from erlab.interactive.imagetool.dialogs import InterpolationDialog
+
+    manager, source, grid = interpolation_tools
+    editor = manager._provenance_edit_controller
+    graph = manager._operations.graph
+    coords = {"x": [0.25, 1.5]}
+
+    def choose_grid(dialog):
+        dialog.restore_transform_operation(InterpolationOperation(coords=coords))
+        return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(InterpolationDialog, "exec", choose_grid)
+
+    def current_row(result):
+        return next(
+            row
+            for row in result.derivation_display_rows
+            if row.application_id == graph.source_revision(result.uid)
+        )
+
+    targets = []
+    for index in (2, 3):
+        if index == 3 and mode == "mixed":
+            native = manager._node_for_target(2)
+            manager.add_imagetool(
+                itool(native.slicer_area.displayed_data, manager=False, execute=False),
+                provenance_spec=native.provenance_spec,
+            )
+            legacy = manager._node_for_target(3)
+            row = next(
+                row
+                for row in legacy.derivation_display_rows
+                if row.edit_ref is not None and row.edit_ref.kind == "operation"
+            )
+            assert row.application_id is None
+            targets.append((legacy.uid, row))
+            continue
+        _managed_interpolation_dialog(qtbot, source, grid, placement="detach").accept()
+        result = manager._node_for_target(index)
+        manager._set_metadata_node(result)
+        graph.set_auto(result.uid, enabled=True)
+        editor.edit_row(current_row(result))
+        targets.append((result.uid, current_row(result)))
+
+    select_tools(manager, [2, 3])
+    manager._update_info()
+    assert editor.can_edit_rows(targets)[0]
+
+    def choose_nearest(dialog):
+        dialog.method_combo.setCurrentText("nearest")
+        return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(InterpolationDialog, "exec", choose_nearest)
+    if mode == "rollback":
+        store = manager._provenance_revisions
+        old_graph = graph.revision_ids
+        saved = [
+            (
+                graph.source_revision(uid),
+                manager._node_for_target(uid).slicer_area.displayed_data.copy(),
+            )
+            for uid, _ in targets
+        ]
+        adopt = store.adopt_result
+
+        def fail_second(revision_id, data, spec, owner):
+            if owner == targets[1][0]:
+                raise OSError("Could not install the second result")
+            adopt(revision_id, data, spec, owner)
+
+        errors = []
+        monkeypatch.setattr(store, "adopt_result", fail_second)
+        monkeypatch.setattr(
+            editor, "_show_failed", lambda title, exc: errors.append(exc)
+        )
+        editor.edit_rows(targets)
+        assert len(errors) == 1
+        assert isinstance(errors[0], OSError)
+        assert graph.revision_ids == old_graph
+        for (uid, _), (revision, data) in zip(targets, saved, strict=True):
+            assert graph.source_revision(uid) == revision
+            assert graph.followed_entries(uid) == {source.uid}
+            assert graph.entry(uid).auto
+            xr.testing.assert_identical(
+                manager._node_for_target(uid).slicer_area.displayed_data, data
+            )
+        return
+
+    editor.edit_rows(targets)
+    if mode == "mixed":
+        legacy_uid, _ = targets.pop()
+        xr.testing.assert_identical(
+            manager._node_for_target(legacy_uid).slicer_area.displayed_data,
+            source.slicer_area.displayed_data.interp(coords, method="nearest"),
+        )
+    updated = (3 * source.slicer_area.displayed_data).rename("updated")
+    source.slicer_area.replace_source_data(updated)
+    for uid, _ in targets:
+        assert graph.followed_entries(uid) == {source.uid}
+        assert graph.entry(uid).auto
+        qtbot.wait_until(lambda uid=uid: not graph.is_stale(uid))
+        xr.testing.assert_identical(
+            manager._node_for_target(uid).slicer_area.displayed_data,
+            updated.interp(coords, method="nearest"),
+        )
+
+
+@pytest.mark.parametrize("action", ["delete", "revert", "delete_selection"])
+def test_filter_history_removes_only_the_display_calculation(
+    qtbot, interpolation_tools, monkeypatch, action
+):
+    manager, source, grid = interpolation_tools
+    graph = manager._operations.graph
+    editor = manager._provenance_edit_controller
+    old_source = source.slicer_area.displayed_data.copy()
+    target = grid.slicer_area.displayed_data.copy()
+    operation = NormalizeOperation(dims=("x",), mode="min")
+    rows = []
+    saved = {}
+    for index in range(2, 4 if action == "delete_selection" else 3):
+        _managed_interpolation_dialog(qtbot, source, grid, placement="detach").accept()
+        node = manager._node_for_target(index)
+        uid = node.uid
+        graph.set_auto(uid, enabled=True)
+        raw = graph.source_revision(uid)
+        token = node.source_snapshot_token
+        node.slicer_area.apply_filter_operation(operation)
+        shown = graph.current_revision(uid)
+        assert shown != raw
+        saved[uid] = (raw, token)
+        selected = raw if action == "revert" else shown
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == selected
+        )
+        rows.append((uid, row))
+
+    monkeypatch.setattr(editor, "_confirm_revert", lambda: True)
+    monkeypatch.setattr(editor, "_confirm_delete_multiple", lambda: True)
+    select_tools(manager, list(range(2, 2 + len(rows))))
+    manager._update_info()
+    if action == "revert":
+        assert editor.can_revert_rows(rows)[0]
+        editor.revert_rows(rows)
+    else:
+        assert editor.can_delete_rows(rows)[0]
+        editor.delete_rows(rows)
+
+    for uid, _ in rows:
+        node = manager._node_for_target(uid)
+        raw, token = saved[uid]
+        assert graph.current_revision(uid) == graph.source_revision(uid) == raw
+        assert node.source_snapshot_token == token
+        assert graph.entry(uid).auto
+        assert graph.followed_entries(uid) == {source.uid, grid.uid}
+        assert not node.slicer_area.has_active_filter
+        xr.testing.assert_identical(
+            node.slicer_area.displayed_data, old_source.interp_like(target)
+        )
+    new_source = (old_source + 10).rename(old_source.name)
+    source.slicer_area.replace_source_data(new_source)
+    for uid, _ in rows:
+        qtbot.wait_until(lambda uid=uid: not graph.is_stale(uid))
+        xr.testing.assert_identical(
+            manager._node_for_target(uid).slicer_area.displayed_data,
+            new_source.interp_like(target),
+        )
+
+
+@pytest.mark.parametrize(("placement", "filtered"), [("nest", True), ("detach", False)])
+def test_paste_preserves_live_interpolation(
+    qtbot, interpolation_tools, monkeypatch, placement, filtered
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.helpers import _exec_generated_code
+
+    manager, source, grid = interpolation_tools
+    original = source.slicer_area.displayed_data.copy()
+    target = grid.slicer_area.displayed_data.copy()
+    _managed_interpolation_dialog(qtbot, source, grid, placement=placement).accept()
+    if placement == "nest":
+        (uid,) = source._childtool_indices
+        select_child_tool(manager, uid)
+    else:
+        uid = manager._node_for_target(2).uid
+        select_tools(manager, [2])
+    node = manager._node_for_target(uid)
+    graph = manager._operations.graph
+    operation = NormalizeOperation(dims=("x",), mode="min")
+    if filtered:
+        node.slicer_area.apply_filter_operation(operation)
+    manager._update_info()
+
+    new_source = (original * 3 + 5).rename(original.name)
+    source.slicer_area.replace_source_data(new_source)
+    assert graph.is_stale(uid)
+    shown = node.slicer_area.displayed_data.copy()
+    steps = (
+        AssignAttrsOperation(attrs={"units": "counts"}),
+        AssignAttrsOperation(attrs={"sample": "A"}),
+    )
+    _set_provenance_steps_clipboard(steps)
+    manager._metadata_paste_steps_action.trigger()
+    expected = shown.assign_attrs(units="counts", sample="A")
+    xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+    assert graph.is_stale(uid)
+    assert graph.followed_entries(uid) == {source.uid, grid.uid}
+
+    console = ToolsNamespace(manager)
+    namespace = {}
+    copied = []
+
+    def name_checkpoint(key, _reserved):
+        name = f"input_{len(namespace)}"
+        namespace[name] = console.checkpoint(key)
+        return name
+
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    manager._metadata_copy_full_action.trigger()
+    xr.testing.assert_identical(
+        _exec_generated_code(copied.pop(), namespace)["interpolated"], expected
+    )
+
+    manager.refresh_revision_button.click()
+    updated = new_source.interp_like(target)
+    if filtered:
+        updated = operation.apply(updated)
+    xr.testing.assert_identical(
+        node.slicer_area.displayed_data,
+        updated.assign_attrs(units="counts", sample="A"),
+    )
+    assert not graph.is_stale(uid)
+
+
+@pytest.mark.parametrize("reload_file", [False, True], ids=["refresh", "reload"])
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
+def test_graph_updates_through_legacy_aggregate(
+    qtbot, manager_context, tmp_path, reload_file, reopen
+):
+    from erlab._provenance._operations import InterpolationFromInputOperation
+    from erlab.interactive.imagetool.dialogs import AggregateDialog
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    dims = ("x", "y", "z")
+    raw = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5),
+        dims=dims,
+        coords={
+            dim: np.arange(n, dtype=float)
+            for dim, n in zip(dims, (3, 4, 5), strict=True)
+        },
+        name="scan",
+    )
+    grid_data = raw.rename("grid")
+    if not reload_file:
+        grid_data = grid_data.assign_coords(y=[0.25, 1.25, 2.25, 3.0])
+    with manager_context() as manager:
+        if reload_file:
+            path = tmp_path / "scan.h5"
+            raw.to_netcdf(path, engine="h5netcdf")
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(handler.sigFinished):
+                handler.start()
+        else:
+            manager.add_imagetool(itool(raw, manager=False, execute=False), show=False)
+        manager.add_imagetool(
+            itool(grid_data, manager=False, execute=False), show=False
+        )
+        source = manager._node_for_target(0)
+        grid = manager._node_for_target(1)
+        if reload_file:
+            upstream = source
+        else:
+            _managed_interpolation_dialog(
+                qtbot, source, grid, placement="detach"
+            ).accept()
+            upstream = manager._node_for_target(2)
+        dialog = AggregateDialog(upstream.slicer_area)
+        qtbot.addWidget(dialog)
+        _set_aggregate(dialog, dims=("x",), func="mean")
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("nest")
+        )
+        dialog.accept()
+        (aggregate_uid,) = upstream._childtool_indices
+        aggregate = manager._child_node(aggregate_uid)
+        assert aggregate.has_source_binding
+        aggregate._set_source_auto_update(False)
+        _managed_interpolation_dialog(
+            qtbot, aggregate, grid, placement="detach"
+        ).accept()
+        downstream = manager._node_for_target(manager.ntools - 1)
+        upstream_uid, downstream_uid = upstream.uid, downstream.uid
+
+        if reopen:
+            aggregate.hide()
+            workspace = tmp_path / "aggregate.itws"
+            controller = manager._workspace_controller
+            controller.saving._save_workspace_document(workspace)
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            source, upstream, aggregate, downstream = (
+                manager._node_for_target(uid)
+                for uid in (source.uid, upstream_uid, aggregate_uid, downstream_uid)
+            )
+            assert aggregate.imagetool is None
+            manager.get_imagetool(source.uid)
+            manager.get_imagetool(downstream_uid)
+
+        changed = (raw + 100).rename(raw.name)
+        graph = manager._operations.graph
+        if reload_file:
+            replacement = tmp_path / "replacement.h5"
+            changed.to_netcdf(replacement, engine="h5netcdf")
+            path.unlink()
+            assert manager._operations.reload_problem(downstream_uid) is not None
+            replacement.replace(path)
+            downstream.slicer_area.reload_act.trigger()
+        else:
+            aggregate._set_source_auto_update(True)
+            downstream._set_source_auto_update(True)
+            previous_aggregate = graph.current_revision(aggregate_uid)
+            previous_downstream = graph.current_revision(downstream_uid)
+            source.slicer_area.replace_source_data(changed)
+            qtbot.wait_until(lambda: downstream.source_state == "stale")
+            assert upstream.source_state == aggregate.source_state == "stale"
+
+            graph.edit_application(
+                upstream_uid,
+                graph.source_revision(upstream_uid),
+                InterpolationFromInputOperation(method="nearest"),
+            )
+            assert upstream.source_state == aggregate.source_state == "stale"
+            assert graph.current_revision(aggregate_uid) == previous_aggregate
+            assert graph.current_revision(downstream_uid) == previous_downstream
+            assert graph.auto_blockers(downstream_uid) == {aggregate_uid}
+
+            manager._set_metadata_node(downstream)
+            manager.refresh_revision_button.click()
+
+        assert (
+            upstream.source_state
+            == aggregate.source_state
+            == downstream.source_state
+            == "fresh"
+        )
+        xr.testing.assert_identical(
+            downstream.slicer_area.displayed_data,
+            changed.interp_like(grid_data, method="nearest").qsel.mean("x"),
+        )
+        downstream._set_source_auto_update(True)
+        aggregate._set_source_auto_update(True)
+        upstream._set_source_auto_update(True)
+        latest = (changed + 1).rename(raw.name)
+        previous = graph.current_revision(downstream_uid)
+        source.slicer_area.replace_source_data(latest)
+        qtbot.wait_until(lambda: graph.current_revision(downstream_uid) != previous)
+        assert downstream.source_state == "fresh"
+        xr.testing.assert_identical(
+            downstream.slicer_area.displayed_data,
+            latest.interp_like(grid_data, method="nearest").qsel.mean("x"),
+        )

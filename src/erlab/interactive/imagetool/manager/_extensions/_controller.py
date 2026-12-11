@@ -15,10 +15,10 @@ from collections import defaultdict, deque
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._files import _deserialize_loader_kwargs
+from erlab._provenance._model import iter_operation_refs
 from erlab.extensions import EXTENSION_API_VERSION, LoaderDescriptor, RoutineDescriptor
 from erlab.extensions._models import _script_name_key
-from erlab.interactive.imagetool._load_source import _deserialize_loader_kwargs
-from erlab.interactive.imagetool._provenance._model import iter_operation_refs
 from erlab.interactive.imagetool.manager._extensions._catalog import (
     _ExtensionCatalog,
     _ExtensionCatalogConflictError,
@@ -51,20 +51,18 @@ from erlab.interactive.imagetool.manager._registry import (
 from erlab.io.dataloader import _filename_matches_extensions
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable
+    from collections.abc import Callable, Collection, Iterable, Iterator
 
     import xarray as xr
 
-    from erlab.extensions._api import _CapabilityStatus
-    from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
-    from erlab.interactive.imagetool._provenance._model import (
+    from erlab._provenance._model import (
         FileLoadSource,
         FileReplayCall,
         ToolProvenanceSpec,
     )
-    from erlab.interactive.imagetool._provenance._operations import (
-        ExtensionRoutineOperation,
-    )
+    from erlab._provenance._operations import ExtensionRoutineOperation
+    from erlab.extensions._api import _CapabilityStatus
+    from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 logger = logging.getLogger(__name__)
@@ -1155,20 +1153,25 @@ class _ExtensionController(QtCore.QObject):
         loader_references: dict[tuple[str, str, str], set[str]] = defaultdict(set)
         loader_files: dict[tuple[str, str, str], set[str]] = defaultdict(set)
         loader_script_names: dict[tuple[str, str, str], str] = {}
+
+        def histories(root: ToolProvenanceSpec) -> Iterator[ToolProvenanceSpec]:
+            yield root
+            for (
+                edge,
+                producer,
+            ) in self._manager._provenance_revisions.walk_input_producers(
+                root.replay_inputs
+            ):
+                if producer is not None:
+                    yield producer
+                if (source := edge.parsed_source_spec()) is not None:
+                    yield source
+
         for uid, node in self._manager._tool_graph.nodes.items():
             spec = node.passive_displayed_provenance_spec
-            pending_specs = deque(() if spec is None else (spec,))
-            while pending_specs:
-                current_spec = pending_specs.popleft()
-                pending_specs.extend(
-                    nested
-                    for script_input in current_spec.replay_inputs
-                    for nested in (
-                        script_input.parsed_provenance_spec(),
-                        script_input.parsed_source_spec(),
-                    )
-                    if nested is not None
-                )
+            if spec is None:
+                continue
+            for current_spec in histories(spec):
                 for _ref, operation in iter_operation_refs(current_spec):
                     if getattr(operation, "op", None) != "extension_routine":
                         continue
@@ -1479,24 +1482,16 @@ class _ExtensionController(QtCore.QObject):
             or remapped_state.explicit_sources != original_state.explicit_sources
         )
 
-        applied: list[tuple[typing.Any, typing.Any]] = []
         try:
-            for node in tuple(self._manager._tool_graph.nodes.values()):
-                snapshot, changed = node.remap_provenance_owners(remap_spec)
-                if changed:
-                    applied.append((node, snapshot))
-            if state_changed:
-                state.replace(remapped_state)
+            with self._manager._workspace_controller.remap_provenance_owners(
+                remap_spec
+            ) as owners_changed:
+                if state_changed:
+                    state.replace(remapped_state)
         except Exception:
-            with contextlib.suppress(Exception):
-                state.replace(original_state)
-            for node, snapshot in reversed(applied):
-                with contextlib.suppress(Exception):
-                    node.restore_provenance_owners(snapshot)
+            state.replace(original_state)
             raise
-        for node, _snapshot in applied:
-            node.commit_provenance_owner_remap()
-        if state_changed and not applied:
+        if state_changed and not owners_changed:
             self._manager._mark_workspace_structure_dirty("Remapped extension script")
 
     def resolved_workspace_requirements(
