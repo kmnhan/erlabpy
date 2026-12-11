@@ -4,6 +4,7 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -3683,13 +3684,52 @@ def test_copy_full_code_validates_checkpoint_names_before_copy(
         namespace[name] = ToolsNamespace(manager).checkpoint(key)
         return name, True
 
+    lineage = Mock(wraps=graph.recorded_lineage)
+    monkeypatch.setattr(graph, "recorded_lineage", lineage)
+    revision = graph.current_revision(child.uid)
     monkeypatch.setattr(QtWidgets.QInputDialog, "getText", accept_name)
     manager._metadata_copy_full_action.trigger()
+    lineage.assert_called_once_with(revision)
     (code,) = copied
     exec(code, namespace)  # noqa: S102
     xr.testing.assert_identical(
         namespace["interpolated"], child.slicer_area.displayed_data
     )
+
+
+def test_copy_full_code_rechecks_file_after_checkpoint_prompt(
+    qtbot, interpolation_tools, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    manager, source, target = interpolation_tools
+    path = tmp_path / "signal.h5"
+    data = source.slicer_area.displayed_data
+    data.to_netcdf(path, engine="h5netcdf")
+    replacement = tmp_path / "replacement.h5"
+    (data + 1).to_netcdf(replacement, engine="h5netcdf")
+    handler = _MultiFileHandler(
+        manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+    )
+    with qtbot.waitSignal(handler.sigFinished):
+        handler.start()
+    loaded = manager._node_for_target(2)
+    _managed_interpolation_dialog(qtbot, loaded, target).accept()
+    manager._set_metadata_node(manager._child_node(loaded._childtool_indices[-1]))
+
+    def name_checkpoint(key, reserved):
+        replacement.replace(path)
+        return "grid"
+
+    warning = Mock()
+    clipboard = Mock()
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", warning)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", clipboard)
+    manager._metadata_copy_full_action.trigger()
+    assert not replacement.exists()
+    warning.assert_called_once()
+    clipboard.assert_not_called()
 
 
 @pytest.mark.parametrize("placement", ["nest", "detach"])

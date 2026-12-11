@@ -101,80 +101,95 @@ def full_code(
     read only when the caller verifies that the recorded source can reproduce that
     revision. A versioned source is also checked when the notebook reads it.
     """
+    with graph.retain(revision_id):
+        return _emit_recorded_lineage(
+            graph.recorded_lineage(revision_id),
+            output_name=output_name,
+            source_names=source_names,
+            verify_file=verify_file,
+        )
+
+
+def _emit_recorded_lineage(
+    lineage: tuple[DataRevision, ...],
+    *,
+    output_name: str,
+    source_names: Mapping[str, str] | None,
+    verify_file: Callable[[DataRevision], bool] | None,
+) -> str:
+    revision_id = lineage[-1].revision_id
     output_name = _notebook_name(output_name)
     names = {key: _notebook_name(name) for key, name in (source_names or {}).items()}
     if len(set(names.values())) != len(names):
         raise ValueError("Distinct revisions require distinct checkpoint names")
-    with graph.retain(revision_id):
-        lineage = graph.recorded_lineage(revision_id)
-        roots = {
-            node.revision_id
-            for node in lineage
-            if not isinstance(node.producer, Application)
-        }
-        if unknown := names.keys() - roots:
-            raise ValueError(
-                f"Checkpoint names must identify recorded origins: {sorted(unknown)!r}"
-            )
+    roots = {
+        node.revision_id
+        for node in lineage
+        if not isinstance(node.producer, Application)
+    }
+    if unknown := names.keys() - roots:
+        raise ValueError(
+            f"Checkpoint names must identify recorded origins: {sorted(unknown)!r}"
+        )
 
-        replay = ReplayGraph(display=True)
-        for node in lineage:
-            key = node.revision_id
-            producer = node.producer
-            if key in names:
-                if key == revision_id:
-                    return (
-                        names[key]
-                        if names[key] == output_name
-                        else f"{output_name} = {names[key]}"
+    replay = ReplayGraph(display=True)
+    for node in lineage:
+        key = node.revision_id
+        producer = node.producer
+        if key in names:
+            if key == revision_id:
+                return (
+                    names[key]
+                    if names[key] == output_name
+                    else f"{output_name} = {names[key]}"
+                )
+            replay.add_node(key, "external_input", payload={"name": names[key]})
+        elif isinstance(producer, Application):
+            (_, primary), *others = producer.inputs
+            # The code emitter takes both the receiver and its source context.
+            replay.add_node(
+                key,
+                "operation",
+                parents=(primary, primary, *(source for _, source in others)),
+                payload={
+                    "operation": producer.operation,
+                    "execution_settings": producer.local_execution,
+                    "input_bindings": tuple(others),
+                },
+            )
+        elif isinstance(producer, FileLoad):
+            unavailable = (
+                f"Supply a notebook name for checkpointed revision {key!r} "
+                f"(file {producer.source.path!r})."
+            )
+            if verify_file is None:
+                raise ReplayGraphError(unavailable)
+            backing = node.backing
+            if backing is None:
+                # A caller can verify an older checkpoint by content.
+                # Bind that check to the file the notebook will reopen.
+                call = producer.call
+                if call.kind == "callable":
+                    backing = _capture_loader_file(
+                        producer.source.path,
+                        _registered_local_callable_loader(call.target),
+                        _deserialize_loader_kwargs(call.kwargs),
                     )
-                replay.add_node(key, "external_input", payload={"name": names[key]})
-            elif isinstance(producer, Application):
-                (_, primary), *others = producer.inputs
-                # The code emitter takes both the receiver and its source context.
-                replay.add_node(
-                    key,
-                    "operation",
-                    parents=(primary, primary, *(source for _, source in others)),
-                    payload={
-                        "operation": producer.operation,
-                        "execution_settings": producer.local_execution,
-                        "input_bindings": tuple(others),
-                    },
-                )
-            elif isinstance(producer, FileLoad):
-                unavailable = (
-                    f"Supply a notebook name for checkpointed revision {key!r} "
-                    f"(file {producer.source.path!r})."
-                )
-                if verify_file is None:
+            if backing is None:
+                raise ReplayGraphError(unavailable)
+            try:
+                backing.verify()
+                if not verify_file(copy.deepcopy(node)):
                     raise ReplayGraphError(unavailable)
-                backing = node.backing
-                if backing is None:
-                    # A caller can verify an older checkpoint by content.
-                    # Bind that check to the file the notebook will reopen.
-                    call = producer.call
-                    if call.kind == "callable":
-                        backing = _capture_loader_file(
-                            producer.source.path,
-                            _registered_local_callable_loader(call.target),
-                            _deserialize_loader_kwargs(call.kwargs),
-                        )
-                if backing is None:
-                    raise ReplayGraphError(unavailable)
-                try:
-                    backing.verify()
-                    if not verify_file(copy.deepcopy(node)):
-                        raise ReplayGraphError(unavailable)
-                    backing.verify()
-                except OSError as exc:
-                    raise ReplayGraphError(unavailable) from exc
-                _add_recorded_file(replay, key, producer, backing)
-            else:
-                raise ReplayGraphError(
-                    f"Supply a notebook name for checkpointed revision {key!r} "
-                    "(memory source)."
-                )
+                backing.verify()
+            except OSError as exc:
+                raise ReplayGraphError(unavailable) from exc
+            _add_recorded_file(replay, key, producer, backing)
+        else:
+            raise ReplayGraphError(
+                f"Supply a notebook name for checkpointed revision {key!r} "
+                "(memory source)."
+            )
     replay.output_key = revision_id
     return emit_replay_code(
         replay,

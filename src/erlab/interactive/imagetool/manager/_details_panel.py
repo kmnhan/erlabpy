@@ -41,8 +41,8 @@ from erlab.interactive.imagetool._provenance._graph import (
     selected_steps_spec,
 )
 from erlab.interactive.imagetool._provenance._recorded_code import (
+    _emit_recorded_lineage,
     _notebook_name,
-    full_code,
 )
 from erlab.interactive.imagetool.manager._source_labels import script_input_source_label
 from erlab.interactive.imagetool.manager._widgets import (
@@ -1803,9 +1803,10 @@ class _DetailsPanelController:
             key = native.current_revision(node.uid)
             output_name = self._manager._operations.output_name(node.uid)
             with native.retain(key):
+                lineage = native.recorded_lineage(key)
                 names = {}
                 reserved = {output_name, "era", "xr", "np"}
-                for revision in native.recorded_lineage(key):
+                for revision in lineage:
                     if isinstance(revision.producer, Application):
                         continue
                     if isinstance(revision.producer, FileLoad) and revision.backing:
@@ -1826,13 +1827,18 @@ class _DetailsPanelController:
                         return
                     names[revision.revision_id] = checkpoint_name
                     reserved.add(checkpoint_name)
-                code = full_code(
-                    native,
-                    key,
-                    output_name=output_name,
-                    source_names=names,
-                    verify_file=lambda revision: revision.backing is not None,
-                )
+                try:
+                    code = _emit_recorded_lineage(
+                        lineage,
+                        output_name=output_name,
+                        source_names=names,
+                        verify_file=lambda revision: revision.backing is not None,
+                    )
+                except ReplayGraphError as exc:
+                    QtWidgets.QMessageBox.warning(
+                        self._manager, "Copy Full Code", str(exc)
+                    )
+                    return
             if code:
                 erlab.interactive.utils.copy_to_clipboard(code)
             return
