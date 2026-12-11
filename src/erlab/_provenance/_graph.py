@@ -1186,14 +1186,36 @@ class ProvenanceGraph:
             if key in steps:
                 yield steps[key]
 
+    def _primary_file_history(self, entry_id: str) -> _RetainedCalculation | None:
+        """Find the file load on this entry's owned primary history chain."""
+        entry = self._entries[entry_id]
+        revision_id = entry.source_revision_id
+        recipe = entry.recipe
+        while isinstance(recipe, Recipe):
+            primary = recipe._captured.inputs[0][1]
+            applied = self._revisions[revision_id].record.producer
+            if not isinstance(primary, EarlierStep) or not isinstance(
+                applied, Application
+            ):
+                return None
+            revision_id = applied.inputs[0][1]
+            recipe = self._earlier_recipe(primary)
+        if isinstance(recipe, FileLoad) and isinstance(
+            self._revisions[revision_id].record.producer, FileLoad
+        ):
+            return _RetainedCalculation(revision_id, recipe)
+        return None
+
     def editable_history(self, entry_id: str) -> dict[str, HistoryStep]:
-        """Locate recorded operations represented by the history rows of this entry."""
+        """Locate the recorded calculations behind this entry's history rows."""
         history = {
             step.key.revision_id: HistoryStep(
                 type(step.applied.operation), step.applied.inputs[0][1], editable=True
             )
             for step in self._editable_steps(entry_id)
         }
+        if (file := self._primary_file_history(entry_id)) is not None:
+            history[file.revision_id] = HistoryStep(None, None, editable=False)
         filter_revision = self.display_filter_revision(entry_id)
         for revision, _ in self._display_steps(self._entries[entry_id]):
             view = typing.cast("Application", self._revisions[revision].record.producer)
@@ -1226,6 +1248,10 @@ class ProvenanceGraph:
         self, change: HistoryChange
     ) -> dict[EarlierStep, _EditedApplication] | _RetainedCalculation:
         """Map each affected application to its recorded and future inputs."""
+        if change.action == "revert":
+            file = self._primary_file_history(change.entry_id)
+            if file is not None and file.revision_id == change.revision_id:
+                return file
         edits: dict[EarlierStep, _EditedApplication] = {}
         removed: dict[EarlierStep, tuple[Pin, Binding]] = {}
         source = EarlierStep(self.source_revision(change.entry_id))

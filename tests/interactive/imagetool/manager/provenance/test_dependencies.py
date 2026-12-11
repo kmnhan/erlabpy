@@ -47,9 +47,10 @@ from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
-from erlab.interactive.imagetool.dialogs import SelectionDialog
+from erlab.interactive.imagetool.dialogs import InterpolationDialog, SelectionDialog
 from erlab.interactive.imagetool.manager import fetch, replace_data
 from erlab.interactive.imagetool.manager._dialogs import _RenameDialog
+from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 from erlab.interactive.imagetool.manager._modelview import (
     _NODE_UID_ROLE,
     _ImageToolWrapperItemDelegate,
@@ -3862,6 +3863,110 @@ def test_managed_input_reload_uses_detached_child_file_source(
         xr.testing.assert_identical(fetch(child_uid), updated)
         xr.testing.assert_identical(consumer.tool_data, updated)
         assert consumer.update_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("choice", "selection"),
+    [
+        ("new", "direct"),
+        ("new", "source-first"),
+        ("new", "dependent-first"),
+        ("replace", "dependent-first"),
+        ("cancel", "source-first"),
+    ],
+)
+def test_grouped_reload_respects_the_source_destination(
+    qtbot, monkeypatch, tmp_path, manager_context, choice, selection
+):
+    scan = xr.DataArray(
+        np.ones((3, 4)),
+        dims=("x", "y"),
+        coords={"x": [0.0, 1.0, 2.0], "y": np.arange(4.0)},
+        name="scan",
+    )
+    updated = scan.interp(x=[0.25, 0.75, 1.25, 1.75, 2.25])
+    updated = xr.full_like(updated, 10.0)
+    grid = xr.zeros_like(scan.interp(x=[0.5, 1.5])).rename("grid")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        source = manager._node_for_target(0)
+        source.slicer_area.transpose_act.trigger()
+
+        grid_index = manager.add_imagetool(
+            itool(grid, manager=False, execute=False), show=False
+        )
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(
+            manager._node_for_target(grid_index).uid
+        )
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        result = manager._node_for_target(2)
+
+        graph = manager._operations.graph
+        source_before = graph.current_revision(source.uid)
+        result_before = graph.current_revision(result.uid)
+        assert graph.followed_entries(result.uid) == {
+            source.uid,
+            manager._node_for_target(grid_index).uid,
+        }
+        if selection == "dependent-first":
+            root = QtCore.QModelIndex()
+            assert manager.tree_view._model._apply_moves(None, [(2, 0)], root, root)
+
+        replacement = tmp_path / "replacement.h5"
+        updated.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        prompts = []
+
+        def choose_destination(details):
+            prompts.append(details)
+            return choice
+
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            choose_destination,
+        )
+        if selection == "direct":
+            assert source.slicer_area._reload()
+        else:
+            select_tools(manager, [source.index, result.index])
+            assert manager.tree_view.selected_imagetool_indices == (
+                [result.index, source.index]
+                if selection == "dependent-first"
+                else [source.index, result.index]
+            )
+            manager.reload_selected()
+
+        assert len(prompts) == 1
+        assert manager.ntools == (4 if choice == "new" else 3)
+        if choice == "replace":
+            assert graph.current_revision(source.uid) != source_before
+            assert graph.current_revision(result.uid) != result_before
+            xr.testing.assert_identical(
+                result.current_source_data(), updated.T.interp_like(grid)
+            )
+        else:
+            assert graph.current_revision(source.uid) == source_before
+            assert graph.current_revision(result.uid) == result_before
+            assert source.uid in graph.followed_entries(result.uid)
+            xr.testing.assert_identical(
+                result.current_source_data(), scan.T.interp_like(grid)
+            )
+            if choice == "new":
+                fork = manager._node_for_target(3)
+                xr.testing.assert_identical(fork.current_source_data(), updated.T)
+                assert fork.uid not in graph.followed_entries(result.uid)
 
 
 def test_selected_script_results_dedupe_nested_file_reload(

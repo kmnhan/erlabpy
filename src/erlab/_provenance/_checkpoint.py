@@ -333,12 +333,18 @@ _guarded_graphs: weakref.WeakValueDictionary[
 ] = weakref.WeakValueDictionary()
 
 
+def _needs_file_guard(variable: xr.Variable) -> bool:
+    return not variable._in_memory or isinstance(
+        _buffer_owner(variable.data), mmap.mmap
+    )
+
+
 def _guard_variable(
     variable: xr.Variable,
     backing: FileVersion,
     storage_key: str | None = None,
 ) -> None:
-    if variable._in_memory and not isinstance(_buffer_owner(variable.data), mmap.mmap):
+    if not _needs_file_guard(variable):
         return
     import dask.array as da
 

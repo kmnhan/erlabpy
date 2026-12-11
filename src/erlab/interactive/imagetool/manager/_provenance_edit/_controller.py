@@ -1331,6 +1331,12 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         if not row.on_primary_chain:
             return False, "Open or edit this input to change its history."
+        if row.replay_ref.kind == "file_load" and row.application_id is not None:
+            if row.application_id == self._manager._operations.graph.current_revision(
+                node.uid
+            ):
+                return False, "Already at this provenance step."
+            return True, ""
         if row.application_id is not None and (
             row.application_id
             == self._manager._operations.graph.display_filter_revision(node.uid)

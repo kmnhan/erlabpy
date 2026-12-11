@@ -9,6 +9,7 @@ import pathlib
 import traceback
 import typing
 import uuid
+from graphlib import CycleError, TopologicalSorter
 
 import numpy as np
 from qtpy import QtCore, QtWidgets
@@ -1093,14 +1094,20 @@ class _LineageController:
             ):
                 reloaded_uids.add(uid)
                 continue
-            if kind == "reload" and self._node_can_reload_script_inputs(node):
-                updated = self._reload_script_derived_target(
-                    uid,
-                    continuation_uids=() if target_uid == uid else (target_uid,),
-                    reloaded_uids=reloaded_uids,
-                )
-            elif kind == "reload":
-                updated = node.reload_source_data()
+            if kind == "reload":
+                if self._manager._operations.graph.has_recipe(uid):
+                    self._manager._operations.update(
+                        uid, reload=True, reloaded_uids=reloaded_uids
+                    )
+                elif self._node_can_reload_script_inputs(node):
+                    self._reload_script_derived_target(
+                        uid,
+                        continuation_uids=() if target_uid == uid else (target_uid,),
+                        reloaded_uids=reloaded_uids,
+                    )
+                elif node.reload_source_data():
+                    reloaded_uids.add(uid)
+                updated = uid in reloaded_uids
             elif kind == "refresh":
                 updated = self._refresh_source_chain_to_uid(uid)
             else:
@@ -1111,8 +1118,6 @@ class _LineageController:
                     reloaded_uids=reloaded_uids,
                 )
             if updated:
-                if kind != "refresh":
-                    reloaded_uids.add(uid)
                 continue
 
             tool = node.tool_window
@@ -1778,9 +1783,6 @@ class _LineageController:
             reloaded = self._manager._operations.update(
                 node.uid, reload=True, reloaded_uids=reloaded_uids
             )
-            if target_uids and node.uid not in reloaded_uids:
-                # Opening the new result in another window did not update this input.
-                return False
         elif node.tool_script_inputs:
             reloaded = self._refresh_tool_inputs(
                 node.uid,
@@ -1797,6 +1799,8 @@ class _LineageController:
             )
         else:
             reloaded = node.reload_source_data()
+            if reloaded:
+                reloaded_uids.add(node.uid)
         if not reloaded:
             tool = node.tool_window
             if (
@@ -1810,7 +1814,9 @@ class _LineageController:
                         target_uid,
                     )
             return False
-        reloaded_uids.add(node.uid)
+        if node.uid not in reloaded_uids:
+            # A successful fork did not update the source for these continuations.
+            return not target_uids
         refreshed = True
         for target_uid in target_uids:
             refreshed &= self._refresh_source_chain_to_uid(target_uid)
@@ -1864,10 +1870,13 @@ class _LineageController:
         ):
             return None
 
-        return self._reload_target_with_continuations(
-            boundary.uid,
-            () if uid == boundary.uid else (uid,),
-            reloaded_uids=reloaded_uids,
+        return (
+            self._reload_target_with_continuations(
+                boundary.uid,
+                () if uid == boundary.uid else (uid,),
+                reloaded_uids=reloaded_uids,
+            )
+            and boundary.uid in reloaded_uids
         )
 
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
@@ -2128,12 +2137,60 @@ class _LineageController:
             )
             return
 
+        selected = {
+            self._manager._node_for_target(target).uid: target
+            for target in reload_targets
+        }
+        graph = self._manager._operations.graph
+        inputs: dict[str, set[str]] = {}
+        for uid in selected:
+            inputs[uid] = prerequisites = set()
+            visited: set[str] = set()
+            pending = list(graph.live_sources(uid))
+            while pending:
+                source = pending.pop()
+                if source in visited:
+                    continue
+                visited.add(source)
+                if source in selected:
+                    prerequisites.add(source)
+                else:
+                    pending.extend(graph.live_sources(source))
+        sorter = TopologicalSorter[str](dict.fromkeys(selected, ()))
+        for uid, prerequisites in inputs.items():
+            sorter.add(uid, *prerequisites)
+        try:
+            order = tuple(sorter.static_order())
+        except CycleError:
+            erlab.interactive.utils._show_reload_unavailable_dialog(
+                self._manager,
+                "The selected items have a dependency cycle. Change their inputs "
+                "before reloading.",
+            )
+            return
+
         reloaded_uids: set[str] = set()
-        for target in reload_targets:
+        unchanged: set[str] = set()
+        skipped = False
+        for uid in order:
+            if not unchanged.isdisjoint(inputs[uid]):
+                unchanged.add(uid)
+                skipped = True
+                continue
+            target = selected[uid]
             self._reload_target_with_continuations(
                 target,
                 child_targets.get(target, ()),
                 reloaded_uids=reloaded_uids,
+            )
+            if uid not in reloaded_uids:
+                unchanged.add(uid)
+                skipped |= bool(child_targets.get(target))
+        if skipped:
+            self._manager._status_bar.showMessage(
+                "Some selected results still use their previous data. "
+                "Reload their original inputs to update them.",
+                5000,
             )
 
     @staticmethod
@@ -2280,17 +2337,16 @@ class _LineageController:
                 return False
 
             current = node.current_source_data()
-            if erlab.interactive.imagetool.slicer.check_cursors_compatible(
-                current, result.data
-            ):
-                publication.require_current_for_publication()
-                self._replace_script_reload_target(node, result)
-                self._manager._status_bar.showMessage("Reloaded data from inputs", 5000)
-                publication.publish()
-                return True
-
-            details = self._reload_incompatibility_details(current, result.data)
-            match self._prompt_incompatible_reload_commit(details):
+            choice = (
+                "replace"
+                if erlab.interactive.imagetool.slicer.check_cursors_compatible(
+                    current, result.data
+                )
+                else self._prompt_incompatible_reload_commit(
+                    self._reload_incompatibility_details(current, result.data)
+                )
+            )
+            match choice:
                 case "replace":
                     publication.require_current_for_publication()
                     self._replace_script_reload_target(node, result)
@@ -2298,6 +2354,7 @@ class _LineageController:
                         "Reloaded data from inputs", 5000
                     )
                     publication.publish()
+                    reloaded_uids.add(node.uid)
                     return True
                 case "new":
                     tool = erlab.interactive.itool(
@@ -2322,11 +2379,13 @@ class _LineageController:
                             self._manager._provenance_revisions,
                         ),
                     )
-                    created_uids.append(self._manager._node_for_target(created).uid)
+                    created_uid = self._manager._node_for_target(created).uid
+                    created_uids.append(created_uid)
                     self._manager._status_bar.showMessage(
                         "Opened reloaded data as a new tool", 5000
                     )
                     publication.publish()
+                    reloaded_uids.add(created_uid)
                     return True
                 case _:
                     return False

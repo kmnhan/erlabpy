@@ -578,6 +578,9 @@ class _ManagedOperations:
                 file_path=path,
                 load_func=loader,
                 file_backing=update.revision.backing,
+                restore_file_checkpoint=self.graph.has_revision(
+                    update.revision.revision_id
+                ),
             )
             origin = node.slicer_area._file_input
             if origin is not None:

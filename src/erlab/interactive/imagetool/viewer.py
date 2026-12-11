@@ -31,6 +31,7 @@ from erlab._provenance._checkpoint import (
     FileVersion,
     _guard_file_variables,
     _immutable_values,
+    _needs_file_guard,
     _read_versioned_file,
     protected_data,
 )
@@ -2674,6 +2675,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         source_replaced: bool = False,
         _file_backing: FileVersion | None = None,
+        _restore_file_checkpoint: bool = False,
         _keep_layout: bool = True,
     ) -> None:
         """Set the data to be displayed.
@@ -2710,7 +2712,12 @@ class ImageSlicerArea(QtWidgets.QWidget):
             else None
         )
         if _file_backing is not None and isinstance(data, xr.DataArray):
-            _file_backing.verify()
+            # Captured values can outlive their original file version.
+            if not _restore_file_checkpoint or any(
+                _needs_file_guard(variable)
+                for variable in (data.variable, *data.coords.variables.values())
+            ):
+                _file_backing.verify()
             data = _guard_file_variables(data, _file_backing)
         prepared_data = _prepare_input_data(data, self)
         if prepared_data is None:
@@ -2916,6 +2923,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         emit_edited: bool = False,
         _file_backing: FileVersion | None = None,
+        _restore_file_checkpoint: bool = False,
         _keep_layout: bool = True,
     ) -> None:
         """Replace the underlying source data and notify bound child tools.
@@ -2928,6 +2936,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             data,
             rad2deg=rad2deg,
             _file_backing=_file_backing,
+            _restore_file_checkpoint=_restore_file_checkpoint,
             file_path=file_path,
             load_func=load_func,
             preparation_operations=preparation_operations,
@@ -2945,6 +2954,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         file_path: pathlib.Path | None = None,
         load_func: _LoadFunc | None = None,
         file_backing: FileVersion | None = None,
+        restore_file_checkpoint: bool = False,
     ) -> None:
         """Install a recorded array with its calculation layout intact."""
         self.replace_source_data(
@@ -2953,6 +2963,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             load_func=load_func,
             auto_compute=False,
             _file_backing=file_backing,
+            _restore_file_checkpoint=restore_file_checkpoint,
             _keep_layout=False,
         )
 

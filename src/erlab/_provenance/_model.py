@@ -4165,9 +4165,20 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             or (self.kind == "script" and self.file_load_source is not None)
             else "start"
         )
+        file_revision = None
+        if (
+            start_ref.kind == "file_load"
+            and current is not None
+            and _editable_history
+            and _edit_owner_uid is None
+        ):
+            start_step = _editable_history.get(current)
+            if start_step is not None and start_step.operation_type is None:
+                file_revision = current
         rows = [
             _ProvenanceDisplayRow(
                 self._start_entry(),
+                application_id=file_revision,
                 edit_ref=start_ref if start_ref.kind == "file_load" else None,
                 replay_ref=start_ref,
                 scope=scope,

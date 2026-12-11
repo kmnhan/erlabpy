@@ -51,6 +51,105 @@ from tests.interactive.imagetool.manager.provenance._common import (
 )
 
 
+@pytest.mark.parametrize("action", ["delete", "revert"])
+def test_recorded_file_history_after_replacing_file(
+    qtbot, manager_context, monkeypatch, tmp_path, action
+) -> None:
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        dims=("x", "y"),
+        coords={"x": np.arange(4), "y": np.arange(6)},
+        name="scan",
+    )
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        loader = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(loader.sigFinished, timeout=10000):
+            loader.start()
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        initial = graph.source_revision(node.uid)
+        backing = graph.revision(initial).backing
+        assert backing is not None
+        node.slicer_area.transpose_act.trigger()
+        transposed = graph.source_revision(node.uid)
+        assert transposed != initial
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan.transpose())
+
+        select_tools(manager, [0])
+        manager._update_info()
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._metadata_copy_full_action.trigger()
+        (code,) = copied
+
+        replacement = tmp_path / "replacement.nc"
+        (scan + 100).to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        with pytest.raises(OSError, match=r"scan\.nc"):
+            _exec_generated_code(code, {})
+
+        controller = manager._provenance_edit_controller
+        monkeypatch.setattr(controller, "_confirm_revert", lambda: True)
+        monkeypatch.setattr(controller, "_show_unavailable", pytest.fail)
+        monkeypatch.setattr(
+            controller,
+            "_show_failed",
+            lambda title, exc: pytest.fail(f"{title}: {exc}"),
+        )
+        selected = transposed if action == "delete" else initial
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == selected
+        )
+        if action == "delete":
+            controller.delete_row(row)
+        else:
+            controller.revert_row(row)
+
+        assert graph.source_revision(node.uid) == initial
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan)
+        origin = node.slicer_area._file_input
+        assert origin is not None
+        assert origin.backing == backing
+        restored_row = next(
+            row for row in node.derivation_display_rows if row.application_id == initial
+        )
+        assert not controller.can_revert_row(restored_row)[0]
+        assert controller.can_edit_row(restored_row)[0]
+        assert manager._operations.update(node.uid, reload=True)
+        assert graph.source_revision(node.uid) != initial
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan + 100)
+
+
+@pytest.mark.parametrize("chunks", [None, {}], ids=["backend", "dask"])
+def test_installing_recorded_lazy_file_checks_current_version(qtbot, tmp_path, chunks):
+    from erlab._provenance import FileVersion
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    version = FileVersion.capture(path)
+    tool = itool(scan, manager=False, execute=False)
+    qtbot.addWidget(tool)
+    with xr.open_dataarray(path, engine="h5netcdf", chunks=chunks, cache=False) as lazy:
+        assert not lazy.variable._in_memory
+    replacement = tmp_path / "replacement.nc"
+    (scan + 100).to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
+    with pytest.raises(OSError, match=r"scan\.nc"):
+        tool.slicer_area._replace_recorded_source(
+            lazy, file_backing=version, restore_file_checkpoint=True
+        )
+    xr.testing.assert_identical(tool.slicer_area.displayed_data, scan)
+
+
 @pytest.mark.parametrize(
     ("nested", "multiple", "missing"),
     [

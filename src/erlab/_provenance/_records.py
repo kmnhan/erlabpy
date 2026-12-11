@@ -36,10 +36,10 @@ def check_id(identifier: object) -> None:
 
 @dataclass(frozen=True)
 class HistoryStep:
-    """Identity of an operation row while the Manager displays this result."""
+    """Identity of a calculation row while the Manager displays this result."""
 
-    operation_type: type[ToolProvenanceOperation]
-    primary_input: str
+    operation_type: type[ToolProvenanceOperation] | None
+    primary_input: str | None
     editable: bool
 
 
