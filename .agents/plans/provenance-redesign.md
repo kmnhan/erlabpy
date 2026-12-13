@@ -6,10 +6,10 @@ The Manager must show these answers even after a workspace is reopened. A
 contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
-The next steps for [PR #682](https://github.com/kmnhan/erlabpy/pull/682) are
-to protect cursor positions during Reload, submit Concatenate through the
-graph, then move a family of ordinary transforms together. Review what code
-these changes remove before expanding the framework again.
+[PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all views
+that a graph Reload would replace. Next, submit Concatenate through the graph,
+then move a family of ordinary transforms together. Review what code these
+changes remove before expanding the framework again.
 
 ## Starting point
 
@@ -37,21 +37,17 @@ migrated paths. The Manager still exports compatibility records and accepts
 legacy inputs. A legacy prerequisite can publish separately during an update.
 Keep that limit explicit until its last caller moves.
 
-## Next milestones
+## Milestones
 
-### 1. Protect every view affected by Reload
+### 1. Reload and cursor positions (complete)
 
-Reload an interpolation on a fixed target grid after recalibrating the scan
-so that its old axis values are missing. The interpolation still fits its
-old view. The scan can lose its cursor positions without warning. Reloading
-the file window directly also bypasses the current check.
-
-Have the [graph](../../src/erlab/_provenance/_graph.py) identify all existing
-windows the staged command would replace. Let the
+When a scan is recalibrated, an interpolation can keep its target grid while
+the scan loses cursor coordinates. The [graph](../../src/erlab/_provenance/_graph.py)
+now passes all staged displays to the
 [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
-apply the existing [cursor compatibility rule](../../src/erlab/interactive/imagetool/slicer.py)
-to each one before publication. Identify the views that would reset and why.
-Keep the prompt and the user's choice in Qt.
+before publication. The Manager applies the existing
+[cursor compatibility rule](../../src/erlab/interactive/imagetool/slicer.py)
+to each view. One prompt names the affected views and explains each reset.
 
 - **Replace and Reset View** publishes the approved changes together. Preserve
   compatible cursors and reset only the incompatible views.
@@ -60,9 +56,9 @@ Keep the prompt and the user's choice in Qt.
 - **Cancel** leaves the graph and views unchanged. A compatible update needs
   no prompt.
 
-Cover the upstream case and direct file Reload through the applicable menu
-and badge actions. Check the affected windows and revision IDs. Reuse the
-existing result-grid coverage. Continue to Concatenate once these cases work.
+The tests cover the file window, the upstream scan, the result grid, the
+menu and the Changed badge. They also check that a new file window can
+reload again. A legacy prerequisite can still publish separately.
 
 ### 2. Submit Concatenate through the graph
 
@@ -146,8 +142,7 @@ shows it is insufficient.
 | One editor rejects a valid choice or offers an unsupported one | Fix the editor and its capability check locally. Continue independent ports. |
 | A failure needs special timing or an extreme input | Record the trigger, impact and next occasion to revisit it. Assess any risk of silent corruption explicitly. Keep independent work moving. |
 
-The cursor reset is the immediate shared issue. Track the following separately
-from the next two ports.
+Track these findings separately from the remaining ports.
 
 - **File Load editor.** Match recorded loaders with explicit chunk sizes.
   Offer only choices the graph can apply. Explain how to proceed when the

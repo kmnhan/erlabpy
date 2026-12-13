@@ -1368,7 +1368,7 @@ def test_edit_file_load_in_an_owned_auxiliary_input(file_graph):
 
     new_values = xr.DataArray([10, 20])
     new_values.to_netcdf(path, engine="h5netcdf")
-    graph.reload("original", choose_destination=lambda _array: "fork")
+    graph.reload("original", choose_destination=lambda _updates: "fork")
     (auxiliary,) = graph.owned_file_loads("fork")
     assert graph.owned_file_load("fork") is None
     assert auxiliary.revision_id in graph.editable_history("fork")
@@ -2851,8 +2851,9 @@ def test_reload_destination_conflict_preserves_independent_publication(
     xr.DataArray([3, 5]).to_netcdf(path, engine="h5netcdf")
     active = True
 
-    def choose(array):
-        xr.testing.assert_identical(array, xr.DataArray([3, 5]))
+    def choose(updates):
+        assert set(updates) == {"source"}
+        xr.testing.assert_identical(updates["source"], xr.DataArray([3, 5]))
         if when == "choosing":
             graph.add_source("fork", xr.DataArray(19))
         return "fork"
@@ -3294,8 +3295,11 @@ def test_reload_publishes_only_the_chosen_branch(file_graph, destination):
     xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
     published = set()
 
-    def choose(data):
-        xr.testing.assert_identical(data, xr.DataArray([21, 41]))
+    def choose(updates):
+        assert set(updates) == {"file", "doubled", "original"}
+        xr.testing.assert_identical(updates["file"], xr.DataArray([10, 20]))
+        xr.testing.assert_identical(updates["doubled"], xr.DataArray([20, 40]))
+        xr.testing.assert_identical(updates["original"], xr.DataArray([21, 41]))
         assert graph.source_revision("file") == file
         assert graph.source_revision("doubled") == doubled
         assert graph.source_revision("original") == original

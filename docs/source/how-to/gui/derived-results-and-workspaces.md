@@ -70,6 +70,15 @@ the Manager reports which file changed. Reload the input and refresh the result
 to use the new file in your analysis. File verification is available for
 workspaces that recorded the version of the input file.
 
+Reloading a result can also update its inputs. For example, the target grid
+of an interpolation can stay the same while a recalibrated scan loses some of
+its original axis values. If an affected ImageTool cannot keep its cursor
+positions, the Manager identifies the affected views before replacing data.
+Choose {guilabel}`Open as New` to inspect the result and keep the original
+windows unchanged. Choose {guilabel}`Replace and Reset View` to update the
+windows and reset only the incompatible views. {guilabel}`Cancel` discards
+the update.
+
 For a concatenation or console expression made from several ImageTools:
 
 1. Confirm whether the badge is {guilabel}`Changed` or {guilabel}`Missing`.

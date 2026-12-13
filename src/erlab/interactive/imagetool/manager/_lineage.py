@@ -2244,16 +2244,33 @@ class _LineageController:
                 )
         return "\n".join(lines)
 
-    def _prompt_incompatible_reload_commit(self, details: str) -> str:
+    def _choose_reload_commit(self, updates: Mapping[str, xr.DataArray]) -> str:
+        resets = []
+        for uid, rebuilt in updates.items():
+            node = self._manager._node_for_target(uid)
+            current = node.current_source_data()
+            if not erlab.interactive.imagetool.slicer.check_cursors_compatible(
+                current, rebuilt
+            ):
+                details = self._reload_incompatibility_details(current, rebuilt)
+                resets.append((node.display_text, details))
+        return self._prompt_incompatible_reload_commit(resets) if resets else "replace"
+
+    def _prompt_incompatible_reload_commit(
+        self, resets: Sequence[tuple[str, str]]
+    ) -> str:
         msg_box = QtWidgets.QMessageBox(self._manager)
         msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         msg_box.setWindowTitle("Reload Data")
         msg_box.setText("The reloaded data has different coordinates.")
+        views = "\n".join(label for label, _ in resets)
         msg_box.setInformativeText(
-            "The current ImageTool view can only be preserved when the reloaded data "
-            "keeps the current cursor coordinates."
+            "Replacing the data resets cursor positions in the following views. "
+            "Open as New keeps all current views.\n\n" + views
         )
-        msg_box.setDetailedText(details)
+        msg_box.setDetailedText(
+            "\n\n".join(f"{label}\n{details}" for label, details in resets)
+        )
         replace_button = msg_box.addButton(
             "Replace and Reset View", QtWidgets.QMessageBox.ButtonRole.AcceptRole
         )
@@ -2342,16 +2359,7 @@ class _LineageController:
                 )
                 return False
 
-            current = node.current_source_data()
-            choice = (
-                "replace"
-                if erlab.interactive.imagetool.slicer.check_cursors_compatible(
-                    current, result.data
-                )
-                else self._prompt_incompatible_reload_commit(
-                    self._reload_incompatibility_details(current, result.data)
-                )
-            )
+            choice = self._choose_reload_commit({node.uid: result.data})
             match choice:
                 case "replace":
                     publication.require_current_for_publication()

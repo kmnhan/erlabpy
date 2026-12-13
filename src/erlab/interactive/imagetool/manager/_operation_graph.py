@@ -98,7 +98,7 @@ def _read_file(
 @dataclass(frozen=True)
 class _Placement:
     parent: str | None
-    make_window: Callable[[xr.DataArray], ImageTool]
+    make_window: Callable[[EvaluatedEntry], ImageTool]
     output_name: str
 
 
@@ -475,7 +475,11 @@ class _ManagedOperations:
         try:
             for target in uids:
                 self.observe(self.manager._node_for_target(target))
-            self._placements[uid] = _Placement(parent, make_window, output_name)
+            self._placements[uid] = _Placement(
+                parent,
+                lambda update: make_window(protected_data(update.data)),
+                output_name,
+            )
             if placement == "replace":
                 self.graph.replace(uid, bound)
                 self.manager._sigDataReplaced.emit()
@@ -651,9 +655,7 @@ class _ManagedOperations:
                 )
             if not update.source_changed and node is not None:
                 spec = node.provenance_spec
-            elif isinstance(update.revision.producer, FileLoad):
-                if node is None:
-                    raise RuntimeError("The file window is no longer available.")
+            elif node is not None and isinstance(update.revision.producer, FileLoad):
                 spec = self._install_file(node, update, update.revision.producer)
             else:
                 existing = self.revisions.get(update.revision.revision_id)
@@ -663,13 +665,12 @@ class _ManagedOperations:
                     spec = None
                 else:
                     spec = self._legacy_projection(update.revision, update.recipe, name)
-                data = protected_data(update.data)
                 if node is None:
                     if destination is None:
                         raise RuntimeError(
                             "The destination window is no longer available."
                         )
-                    tool = destination.make_window(data)
+                    tool = destination.make_window(update)
                     if destination.parent is None:
                         self.manager.add_imagetool(
                             tool, uid=uid, activate=True, provenance_spec=spec
@@ -685,7 +686,7 @@ class _ManagedOperations:
                     node = self.manager._node_for_target(uid)
                 else:
                     node.replace_with_detached_data(
-                        data,
+                        protected_data(update.data),
                         spec,
                         propagate_descendants=False,
                         preserve_filter=False,
@@ -758,31 +759,29 @@ class _ManagedOperations:
         return None
 
     def _reload(self, uid: str, reloaded_uids: set[str] | None) -> None:
-        node = self.manager._node_for_target(uid)
-        graph = self.graph
-        if isinstance(graph.revision(graph.source_revision(uid)).producer, FileLoad):
-            graph.reload(uid, reloaded_uids=reloaded_uids)
-            return
 
-        def make_window(data: xr.DataArray) -> ImageTool:
-            tool = erlab.interactive.itool(
-                data, manager=False, execute=False, auto_compute=False
+        def make_window(update: EvaluatedEntry) -> ImageTool:
+            data = protected_data(update.data)
+            load = update.revision.producer
+            if not isinstance(load, FileLoad):
+                return erlab.interactive.imagetool.ImageTool(data, auto_compute=False)
+            tool = erlab.interactive.imagetool.ImageTool(
+                data,
+                auto_compute=False,
+                file_path=pathlib.Path(load.source.path),
+                load_func=_file_loader(load.call),
+                _file_backing=update.revision.backing,
             )
-            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
-                raise TypeError("Expected an ImageTool for the reloaded data.")
+            origin = tool.slicer_area._file_input
+            if origin is not None:
+                tool.slicer_area._file_input = replace(origin, call=load.call)
             return tool
 
         with ExitStack() as placements:
 
-            def choose_destination(rebuilt: xr.DataArray) -> str | None:
-                current = node.current_source_data()
-                if erlab.interactive.imagetool.slicer.check_cursors_compatible(
-                    current, rebuilt
-                ):
-                    return uid
+            def choose_destination(updates: Mapping[str, xr.DataArray]) -> str | None:
                 lineage = self.manager._lineage_controller
-                details = lineage._reload_incompatibility_details(current, rebuilt)
-                match lineage._prompt_incompatible_reload_commit(details):
+                match lineage._choose_reload_commit(updates):
                     case "replace":
                         return uid
                     case "new":
@@ -795,7 +794,7 @@ class _ManagedOperations:
                     case _:
                         return None
 
-            graph.reload(
+            self.graph.reload(
                 uid, choose_destination=choose_destination, reloaded_uids=reloaded_uids
             )
 

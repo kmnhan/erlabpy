@@ -1671,13 +1671,15 @@ class ProvenanceGraph:
         entry_id: str,
         *,
         is_cancelled: Callable[[], bool] | None = None,
-        choose_destination: Callable[[xr.DataArray], str | None] | None = None,
+        choose_destination: Callable[[Mapping[str, xr.DataArray]], str | None]
+        | None = None,
         reloaded_uids: set[str] | None = None,
     ) -> str:
         """Reload once and let the host choose a window for the evaluated result.
 
-        The host borrows the result for inspection. Return the current entry ID,
-        a new entry ID, or None to cancel the complete update.
+        The host can inspect the staged display for every entry that Reload
+        would replace. Return the requested entry ID to publish all updates,
+        a new ID to fork the requested result, or None to cancel the update.
         """
         return self._run(
             entry_id,
@@ -2028,7 +2030,8 @@ class ProvenanceGraph:
         auto: bool = False,
         parent_id: str | None = None,
         is_cancelled: Callable[[], bool] | None = None,
-        choose_destination: Callable[[xr.DataArray], str | None] | None = None,
+        choose_destination: Callable[[Mapping[str, xr.DataArray]], str | None]
+        | None = None,
         reloaded_uids: set[str] | None = None,
     ) -> str:
         generation = self._write_generation()
@@ -2080,7 +2083,9 @@ class ProvenanceGraph:
 
         forked = False
         if choose_destination is not None:
-            destination = choose_destination(result.entries[entry_id].displayed[1])
+            destination = choose_destination(
+                {uid: staged.displayed[1] for uid, staged in result.entries.items()}
+            )
             if destination is None:
                 raise CancelledError("The reloaded data was not published")
             if self._generation != generation:

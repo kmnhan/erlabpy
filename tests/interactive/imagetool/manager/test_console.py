@@ -3750,6 +3750,7 @@ def test_manager_reload_script_derived_target_rejects_non_imagetool_result(
     )
     node = types.SimpleNamespace(
         uid="node",
+        display_text="Scan",
         provenance_spec=spec,
         current_source_data=lambda: xr.DataArray([1.0], dims=("x",)),
     )
@@ -4761,7 +4762,7 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             FakeMessageBox.clicked_index = clicked_index
             assert (
                 manager._lineage_controller._prompt_incompatible_reload_commit(
-                    "details"
+                    [("Scan", "details")]
                 )
                 == expected
             )

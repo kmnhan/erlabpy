@@ -12853,3 +12853,143 @@ def test_graph_interpolation_incompatible_reload_choices(
         target.slicer_area.replace_source_data(grid)
         assert graph.is_stale(fork)
         assert graph.is_stale(output.uid)
+
+
+@pytest.mark.parametrize("command", ["file", "result", "badge"])
+def test_reload_recalibrated_scan_on_fixed_grid(
+    qtbot, tmp_path, manager_context, accept_dialog, monkeypatch, command
+):
+    from tests.interactive.imagetool.manager.helpers import (
+        dependency_status_badge,
+        set_transform_launch_mode,
+    )
+
+    scan = xr.DataArray(
+        np.ones((3, 4)),
+        dims=("x", "y"),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    grid = xr.zeros_like(scan.interp(x=[0.5, 1.5])).rename("grid")
+    updated = xr.full_like(scan.interp(x=[0.25, 0.75, 1.25, 1.75, 2.25]), 10.0)
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager:
+        manager.show()
+        handler = manager_io._MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        source = manager._node_for_target(0)
+        grid_index = manager.add_imagetool(
+            itool(grid, manager=False, execute=False), show=False
+        )
+        target = manager._node_for_target(grid_index)
+        dialog = imagetool_dialogs.InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(target.uid)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        result = manager._node_for_target(2)
+        graph = manager._operations.graph
+        if command == "badge":
+            # Show the Changed badge without changing the target grid.
+            target.slicer_area.replace_source_data(grid + 1)
+            qtbot.wait_until(
+                lambda: manager.dependency_status_for_uid(result.uid) == "changed"
+            )
+        else:
+            graph.set_auto(result.uid, enabled=True)
+        requested = source if command == "file" else result
+        source.slicer_area.set_index(0, 0)
+        result.slicer_area.set_index(1, 3)
+        before = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
+        bindings = graph.entry(result.uid).recipe.inputs
+        revisions = graph.revision_ids
+        replacement = tmp_path / "replacement.h5"
+        updated.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+
+        def reload_with(label):
+            def choose(message):
+                assert source.display_text in message.informativeText()
+                assert result.display_text not in message.informativeText()
+                assert target.display_text not in message.informativeText()
+                assert "x: 3 current coordinate values" in message.detailedText()
+                next(
+                    button for button in message.buttons() if button.text() == label
+                ).click()
+
+            if command == "badge":
+                rect, _ = dependency_status_badge(manager, result.index)
+                accept_dialog(
+                    lambda: click_tree_view_pos(manager.tree_view, rect.center()),
+                    accept_call=[None, choose],
+                    chained_dialogs=2,
+                )
+            else:
+                manager.tree_view.deselect_all()
+                select_tools(manager, [requested.index])
+                manager._update_actions()
+                assert manager.reload_action.isEnabled()
+                accept_dialog(manager.reload_action.trigger, accept_call=choose)
+
+        def check_originals():
+            assert {uid: graph.current_revision(uid) for uid in before} == before
+            assert graph.entry(result.uid).recipe.inputs == bindings
+            assert graph.entry(result.uid).auto == (command != "badge")
+            assert source.slicer_area.get_current_index(0) == 0
+            assert result.slicer_area.get_current_index(1) == 3
+            xr.testing.assert_identical(source.current_source_data(), scan)
+            xr.testing.assert_identical(
+                result.current_source_data(), scan.interp_like(grid)
+            )
+
+        reload_with("Cancel")
+        assert graph.revision_ids == revisions
+        check_originals()
+
+        reload_with("Open as New")
+        (fork_uid,) = set(graph.entry_ids) - before.keys()
+        fork = manager._node_for_target(fork_uid)
+        if command == "file":
+            xr.testing.assert_identical(fork.current_source_data(), updated)
+            assert (
+                fork.slicer_area._file_input.call == source.slicer_area._file_input.call
+            )
+            assert fork.slicer_area._file_path == path
+        else:
+            xr.testing.assert_identical(
+                fork.current_source_data(), updated.interp_like(grid)
+            )
+            assert graph.followed_entries(fork_uid) == {target.uid}
+        check_originals()
+        fork_revision = graph.current_revision(fork_uid)
+
+        reload_with("Replace and Reset View")
+        qtbot.wait_until(
+            lambda: graph.current_revision(result.uid) != before[result.uid]
+        )
+        assert graph.current_revision(source.uid) != before[source.uid]
+        assert graph.current_revision(target.uid) == before[target.uid]
+        assert graph.current_revision(fork_uid) == fork_revision
+        assert source.slicer_area.get_current_index(0) == 2
+        assert result.slicer_area.get_current_index(1) == 3
+        xr.testing.assert_identical(source.current_source_data(), updated)
+        xr.testing.assert_identical(
+            result.current_source_data(), updated.interp_like(grid)
+        )
+
+        if command == "file":
+            monkeypatch.setattr(
+                manager._lineage_controller,
+                "_prompt_incompatible_reload_commit",
+                lambda _: pytest.fail("Compatible file Reload prompted"),
+            )
+            fork.slicer_area.set_index(0, 0)
+            fork.slicer_area.reload()
+            assert graph.current_revision(fork_uid) != fork_revision
+            assert fork.slicer_area.get_current_index(0) == 0
