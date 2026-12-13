@@ -168,18 +168,20 @@ ImageTool transformation dialogs use {guilabel}`Result Placement`:
   the earlier data and recorded steps in its history.
 
 For {guilabel}`Rotate`, {guilabel}`Symmetrize`, {guilabel}`Rotational Symmetrize`,
-{guilabel}`Sort By`, {guilabel}`Thin` and {guilabel}`Aggregate`, child and top-level
-results both follow the displayed input, including accepted filters. Refresh uses the current
-input with the recorded settings. For example, if a scan's temperature
-coordinates change, {guilabel}`Sort By` uses the new temperatures in the
-original sort direction.
+{guilabel}`Sort By`, {guilabel}`Thin`, {guilabel}`Aggregate` and {guilabel}`Leading Edge`,
+child and top-level results both follow the displayed input, including accepted
+filters. Refresh uses the current input with the recorded settings. For example,
+if a scan's temperature coordinates change, {guilabel}`Sort By` uses the new
+temperatures in the original sort direction.
 
 To apply one of these transforms to several rows, select the rows and
 choose {menuselection}`Edit --> Batch Operation…`. Each result uses the data
-shown in its own window when you start the operation. For {guilabel}`Aggregate`,
-select dimensions that all inputs have in common. Leave at least one dimension
-in each result. If any calculation or window update fails, the Manager keeps
-all selected rows unchanged.
+shown in its own window when you start the operation. For {guilabel}`Aggregate`
+and {guilabel}`Leading Edge`, select dimensions that all inputs have in common.
+Leave at least one dimension in each result. For {guilabel}`Leading Edge`,
+each scan can have its own coordinate grid. The coordinate values must be
+real, finite and unique within each scan. If any calculation or window update
+fails, the Manager keeps all selected rows unchanged.
 
 (imagetool-manager-workspace-properties)=
 

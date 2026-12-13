@@ -703,7 +703,7 @@ class UniformInterpolationOperation(ToolProvenanceOperation):
         return "processed_data"
 
 
-class LeadingEdgeOperation(ToolProvenanceOperation):
+class LeadingEdgeOperation(CallOperation):
     op: typing.Literal["leading_edge"] = "leading_edge"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -729,21 +729,15 @@ class LeadingEdgeOperation(ToolProvenanceOperation):
             "direction": self.direction,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.interpolate.leading_edge(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.interpolate.leading_edge,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Leading Edge({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.interpolate.leading_edge,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.interpolate",
-        )
 
 
 class DivideByCoordOperation(ToolProvenanceOperation):

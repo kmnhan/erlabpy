@@ -2968,50 +2968,65 @@ def test_interpolation_expression_preserves_input_grouping(dimensions) -> None:
     xr.testing.assert_identical(namespace["result"], custom.apply(data + 1))
 
 
-def test_tool_provenance_leading_edge_operation_round_trip_and_code() -> None:
-    ev = np.linspace(0.0, 4.0, 5)
+@pytest.mark.parametrize(
+    ("kwargs", "chunks"),
+    [
+        ({}, None),
+        (
+            {"fraction": 0.25, "dim": "binding energy", "direction": "negative"},
+            {"x": 1},
+        ),
+    ],
+    ids=["defaults", "negative-dask"],
+)
+def test_tool_provenance_leading_edge_operation_round_trip_and_code(
+    kwargs, chunks
+) -> None:
+    dim = kwargs.get("dim", "eV")
+    energy = np.linspace(-2.0, 2.0, 5)
+    profile = 4.0 - energy**2
     data = xr.DataArray(
-        np.vstack([4.0 - ev, 8.0 - 2.0 * ev, 2.0 - 0.5 * ev]),
-        dims=("x", "eV"),
-        coords={"x": np.arange(3), "eV": ev},
+        np.vstack([profile, profile + 0.5, profile + 1.0]),
+        dims=("x", dim),
+        coords={"x": np.arange(3), dim: energy},
         name="data",
     )
-    operation = LeadingEdgeOperation(
-        fraction=0.5,
-        dim="eV",
-        direction="positive",
-    )
-    expected = erlab.analysis.interpolate.leading_edge(data)
-
-    xr.testing.assert_identical(operation.apply(data), expected)
+    expected = erlab.analysis.interpolate.leading_edge(data, **kwargs)
+    if chunks is not None:
+        data = data.transpose().chunk(chunks)
+    operation = LeadingEdgeOperation(**kwargs)
+    assert operation.invocation().target is erlab.analysis.interpolate.leading_edge
     parsed = parse_tool_provenance_operation(operation.model_dump(mode="json"))
     assert parsed == operation
-    xr.testing.assert_identical(parsed.apply(data), expected)
 
     payload = full_data(operation).model_dump(mode="json")
     json.dumps(payload)
     reparsed_spec = parse_tool_provenance_spec(payload)
     assert reparsed_spec is not None
-    xr.testing.assert_identical(reparsed_spec.apply(data), expected)
 
     entry = operation.derivation_entry()
     assert entry.copyable is True
     assert entry.code is not None
-    assert "leading_edge" in entry.code
-    namespace = _exec_generated_code(
-        entry.code,
-        {"derived": data.copy(deep=True), "era": erlab.analysis},
-    )
-    xr.testing.assert_identical(namespace["derived"], expected)
-
-    code = full_data(operation).to_replay_spec().display_code(parent_data=data)
+    code = reparsed_spec.to_replay_spec().display_code(parent_data=data)
     assert code is not None
-    assert any(call.endswith(".leading_edge") for call in _generated_call_names(code))
-    namespace = _exec_generated_code(
-        code,
-        {"data": data.copy(deep=True), "era": erlab.analysis},
+    for source in (entry.code, code):
+        assert _generated_call_names(source).count("era.interpolate.leading_edge") == 1
+    step = _exec_generated_code(
+        entry.code, {"derived": data.copy(deep=True), "era": erlab.analysis}
     )
-    xr.testing.assert_identical(namespace["derived"], expected)
+    replay = _exec_generated_code(
+        code, {"data": data.copy(deep=True), "era": erlab.analysis}
+    )
+    for result in (
+        operation.apply(data),
+        parsed.apply(data),
+        reparsed_spec.apply(data),
+        step["derived"],
+        replay["derived"],
+    ):
+        if chunks is not None:
+            assert result.chunks == (data.chunksizes["x"],)
+        xr.testing.assert_identical(result.compute(), expected)
 
 
 @pytest.mark.parametrize(

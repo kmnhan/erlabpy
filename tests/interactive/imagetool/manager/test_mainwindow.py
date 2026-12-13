@@ -5308,6 +5308,51 @@ def test_batch_aggregate_preflight_failure_leaves_all_targets_unchanged(
         )
 
 
+@pytest.mark.parametrize(
+    ("dim", "coord", "reason"),
+    [
+        ("other", [0.0, 1.0, 2.0], "not available"),
+        ("x", [0.0, 1.0, 1.0], "unique"),
+        ("x", [0.0, np.nan, 2.0], "finite"),
+    ],
+)
+def test_batch_leading_edge_checks_each_coordinate_before_calculation(
+    qtbot, monkeypatch, manager_context, dim, coord, reason
+) -> None:
+    messages = _block_message_dialog(monkeypatch)
+    first = _batch_data("scan0")
+    last = _batch_data("scan1", dims=(dim, "y"), first_coord=coord)
+
+    with manager_context() as manager:
+        manager.show()
+        _add_batch_tools(qtbot, manager, first, last)
+        select_tools(manager, [0, 1])
+        dialog = imagetool_dialogs.LeadingEdgeDialog(
+            manager.get_imagetool(0).slicer_area, batch_manager=manager
+        )
+        qtbot.addWidget(dialog)
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("replace")
+        )
+        graph = manager._operations.graph
+        before = graph.entry_ids, graph.revision_ids
+        monkeypatch.setattr(
+            erlab.analysis.interpolate,
+            "leading_edge",
+            lambda *_args, **_kwargs: pytest.fail("Calculated before input validation"),
+        )
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+        ((_, details),) = messages
+        assert manager._node_for_target(1).display_text in details["informative_text"]
+        assert reason in details["informative_text"]
+        assert (graph.entry_ids, graph.revision_ids) == before
+        for index, data in enumerate((first, last)):
+            xr.testing.assert_identical(
+                manager.get_imagetool(index).slicer_area.displayed_data, data
+            )
+
+
 @pytest.mark.parametrize("method", ["sortby", "thin"])
 def test_batch_missing_coordinate_leaves_all_targets_unchanged(
     qtbot,

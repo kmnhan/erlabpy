@@ -3049,6 +3049,21 @@ class SelectionDialog(DataTransformDialog):
         super().accept()
 
 
+def _source_coordinate_error(coord: npt.NDArray) -> str | None:
+    if coord.ndim != 1:
+        return "The selected dimension coordinate must be one-dimensional."
+    if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
+        coord.dtype, np.complexfloating
+    ):
+        return "The selected dimension coordinate must contain real numbers."
+    numeric = coord.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(numeric)):
+        return "The selected dimension coordinate must be finite."
+    if np.unique(numeric).size != numeric.size:
+        return "The selected dimension coordinate values must be unique."
+    return None
+
+
 class InterpolationDialog(DataTransformDialog):
     title = "Interpolate"
     enable_copy = True
@@ -3202,19 +3217,7 @@ class InterpolationDialog(DataTransformDialog):
         return np.asarray(self._source_data.coords[dim].values)
 
     def _source_coord_error(self, dim: Hashable) -> str | None:
-        coord = self._source_coord_values(dim)
-        if coord.ndim != 1:
-            return "The selected dimension coordinate must be one-dimensional."
-        if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
-            coord.dtype, np.complexfloating
-        ):
-            return "The selected dimension coordinate must contain real numbers."
-        numeric = coord.astype(np.float64, copy=False)
-        if not np.all(np.isfinite(numeric)):
-            return "The selected dimension coordinate must be finite."
-        if np.unique(numeric).size != numeric.size:
-            return "The selected dimension coordinate values must be unique."
-        return None
+        return _source_coordinate_error(self._source_coord_values(dim))
 
     @QtCore.Slot()
     @QtCore.Slot(int)
@@ -4448,12 +4451,11 @@ class LeadingEdgeDialog(DataTransformDialog):
     title = "Leading Edge"
     enable_copy = True
     operation_types = (LeadingEdgeOperation,)
+    _graph_output_name = "leading_edge"
 
     def setup_widgets(self) -> None:
-        self._source_data = self.data
-
         self.dim_combo = QtWidgets.QComboBox()
-        for dim in self._source_data.dims:
+        for dim in self.data.dims:
             self.dim_combo.addItem(str(dim), userData=dim)
         ev_index = self.dim_combo.findData("eV", QtCore.Qt.ItemDataRole.UserRole)
         if ev_index >= 0:
@@ -4473,9 +4475,9 @@ class LeadingEdgeDialog(DataTransformDialog):
         self.layout_.addRow("Direction", self.direction_combo)
 
     @property
-    def _selected_dim(self) -> Hashable | None:
+    def _selected_dim(self) -> Hashable:
         if self.dim_combo.currentIndex() < 0:
-            return None
+            raise ValueError("No dimension selected. Choose a dimension to process.")
         return typing.cast(
             "Hashable",
             self.dim_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
@@ -4488,33 +4490,33 @@ class LeadingEdgeDialog(DataTransformDialog):
             self.direction_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
         )
 
-    def _source_coord_error(self, dim: Hashable) -> str | None:
-        coord = np.asarray(self._source_data[dim].values)
-        if coord.ndim != 1:
-            return "The selected dimension coordinate must be one-dimensional."
-        if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
-            coord.dtype, np.complexfloating
-        ):
-            return "The selected dimension coordinate must contain real numbers."
-        numeric = coord.astype(np.float64, copy=False)
-        if not np.all(np.isfinite(numeric)):
-            return "The selected dimension coordinate must be finite."
-        if np.unique(numeric).size != numeric.size:
-            return "The selected dimension coordinate values must be unique."
-        return None
-
-    def source_transform_operation(
-        self,
-    ) -> LeadingEdgeOperation:
+    def _validate_input(self, data: xr.DataArray) -> None:
         dim = self._selected_dim
-        if dim is None:
-            raise ValueError("No dimension selected")
-        source_error = self._source_coord_error(dim)
-        if source_error is not None:
-            raise ValueError(source_error)
+        if dim not in data.dims:
+            raise ValueError(
+                f"Dimension {dim!r} is not available. "
+                "Choose a dimension present in all inputs."
+            )
+        if data.ndim < 2:
+            raise ValueError(
+                "Leading Edge removes one dimension. "
+                "Choose data with at least two dimensions."
+            )
+        error = _source_coordinate_error(np.asarray(data[dim].values))
+        if error is not None:
+            raise ValueError(f"{error} Check the coordinate for {dim!r}.")
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        # Batch settings are shared. Check the coordinate on each selected row.
+        if self.is_batch_mode:
+            self._validate_input(data)
+
+    def source_transform_operation(self) -> LeadingEdgeOperation:
+        if not self.is_batch_mode:
+            self._validate_input(self.data)
         return LeadingEdgeOperation(
             fraction=float(self.fraction_spin.value()),
-            dim=dim,
+            dim=self._selected_dim,
             direction=self._direction,
         )
 
@@ -4522,10 +4524,7 @@ class LeadingEdgeDialog(DataTransformDialog):
         self,
         operation: ToolProvenanceOperation,
     ) -> None:
-        if not isinstance(
-            operation,
-            LeadingEdgeOperation,
-        ):
+        if not isinstance(operation, LeadingEdgeOperation):
             return
         if not _set_combo_data(self.dim_combo, operation.dim):
             raise ValueError(f"Dimension {operation.dim!r} is not available")
@@ -4535,22 +4534,14 @@ class LeadingEdgeDialog(DataTransformDialog):
 
     @QtCore.Slot()
     def accept(self) -> None:
-        dim = self._selected_dim
-        if dim is None:
-            QtWidgets.QMessageBox.warning(
-                self, "No Dimension Selected", "Choose a dimension to process."
-            )
-            return
-
-        source_error = self._source_coord_error(dim)
-        if source_error is not None:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Invalid Source Coordinate",
-                source_error,
-            )
-            return
-
+        if not self.is_batch_mode:
+            try:
+                self._validate_input(self.data)
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(
+                    self, "Invalid Source Coordinate", str(exc)
+                )
+                return
         super().accept()
 
 

@@ -13822,6 +13822,7 @@ def test_leading_edge_dialog_defaults_to_first_dimension(qtbot) -> None:
     [
         np.zeros((2, 2)),
         np.array(["a", "b"]),
+        np.array([1j, 2j]),
         np.array([0.0, np.nan]),
         np.array([0.0, 0.0]),
     ],
@@ -13835,12 +13836,34 @@ def test_leading_edge_dialog_source_coord_validation(qtbot, coord) -> None:
     win = itool(data, execute=False)
     qtbot.addWidget(win)
     dialog = LeadingEdgeDialog(win.slicer_area)
-    dialog._source_data = {"eV": types.SimpleNamespace(values=coord)}
-
-    assert dialog._source_coord_error("eV") is not None
+    invalid = xr.DataArray(
+        np.ones((2, 2)),
+        dims=("x", "eV"),
+        coords={"eV": (("x", "eV"), coord) if coord.ndim == 2 else coord},
+    )
+    with pytest.raises(ValueError, match="coordinate"):
+        dialog._validate_input(invalid)
 
     dialog.close()
     win.close()
+
+
+def test_leading_edge_rejects_scalar_result(qtbot, monkeypatch) -> None:
+    data = xr.DataArray([1.0, 3.0, 1.0], dims="eV", coords={"eV": [-1.0, 0.0, 1.0]})
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = LeadingEdgeDialog(win.slicer_area)
+    qtbot.addWidget(dialog)
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda _parent, _title, text: warnings.append(text),
+    )
+    dialog.accept()
+    assert "at least two dimensions" in warnings.pop()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    xr.testing.assert_identical(win.slicer_area.displayed_data, data)
 
 
 def test_leading_edge_dialog_rejects_invalid_source_coord(qtbot, monkeypatch) -> None:

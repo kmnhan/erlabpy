@@ -41,6 +41,7 @@ from erlab._provenance._operations import (
     AssignCoordsOperation,
     InterpolationOperation,
     IselOperation,
+    LeadingEdgeOperation,
     NormalizeOperation,
     QSelAggregationOperation,
     RenameOperation,
@@ -61,6 +62,7 @@ from erlab.interactive.imagetool._provenance._trust import (
 )
 from erlab.interactive.imagetool.dialogs import (
     AggregateDialog,
+    LeadingEdgeDialog,
     RotationDialog,
     SortByDialog,
     SymmetrizeDialog,
@@ -3947,6 +3949,11 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
             QSelAggregationOperation(dims=("x",), func="sum"),
             "aggregated",
         ),
+        (
+            LeadingEdgeDialog,
+            LeadingEdgeOperation(dim="y", fraction=0.65, direction="negative"),
+            "leading_edge",
+        ),
     ],
 )
 def test_transform_submits_displayed_input_once(
@@ -3968,10 +3975,21 @@ def test_transform_submits_displayed_input_once(
         # The tie requires the second key. Reversing the keys changes the result.
         raw = raw.assign_coords(priority=("x", [1, 1, 0]))
         area.replace_source_data(raw)
+    elif isinstance(operation, LeadingEdgeOperation):
+        # Each row has a different rising edge even after subtracting the minimum.
+        raw = raw.copy(
+            data=np.array([[2, 40, 8, 4], [3, 10, 50, 3], [4, 8, 12, 60]], dtype=float)
+        )
+        area.replace_source_data(raw)
     area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
     targets = [(source, raw - raw.min("x"))]
     if batch:
         other = (raw**2 + 10).rename("reference")
+        if isinstance(operation, LeadingEdgeOperation):
+            # Direction follows the physical coordinate, even on a descending grid.
+            other = other.assign_coords(y=[-2.0, -1.5, 0.0, 1.5]).isel(
+                y=slice(None, None, -1)
+            )
         second.slicer_area.replace_source_data(other)
         targets.append((second, other))
         select_tools(manager, [0, 1])
@@ -3985,6 +4003,8 @@ def test_transform_submits_displayed_input_once(
     transform = getattr(erlab.analysis.transform, operation.op, operation.op)
     if isinstance(operation, QSelAggregationOperation):
         transform = f"qsel.{operation.func}"
+    elif isinstance(operation, LeadingEdgeOperation):
+        transform = erlab.analysis.interpolate.leading_edge
 
     def calculate(data):
         if isinstance(operation, SortByOperation):
@@ -3993,6 +4013,10 @@ def test_transform_submits_displayed_input_once(
             return data.thin(2) if operation.mode == "global" else data.thin(y=3)
         if isinstance(operation, QSelAggregationOperation):
             return getattr(data.qsel, operation.func)("x")
+        if isinstance(operation, LeadingEdgeOperation):
+            return transform(
+                data, dim="y", fraction=0.65, direction="negative", on_failure="raise"
+            )
         return transform(data, **operation.kwargs)
 
     evaluate = Call.evaluate
@@ -4040,11 +4064,19 @@ def test_transform_submits_displayed_input_once(
         xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
         _assert_transform_copy(manager, result, output_name, expected, monkeypatch)
         if placement == "detach" and isinstance(
-            operation, (SortByOperation, ThinOperation, QSelAggregationOperation)
+            operation,
+            (
+                SortByOperation,
+                ThinOperation,
+                QSelAggregationOperation,
+                LeadingEdgeOperation,
+            ),
         ):
             updated = (displayed + 10).rename(displayed.name)
             if isinstance(operation, SortByOperation):
                 updated = updated.assign_coords(priority=("x", [0, 1, 1]))
+            elif isinstance(operation, LeadingEdgeOperation):
+                updated = updated.assign_coords(y=updated.y + 0.25)
             node.slicer_area.replace_source_data(updated)
             assert graph.is_stale(result.uid)
             xr.testing.assert_identical(result.slicer_area.displayed_data, expected)

@@ -9,8 +9,9 @@ those rules again.
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
 Shift uses the same sign for calculation and Python export. Rotate, both
-symmetry actions, Sort By, Thin and Aggregate use the graph for one window
-or a batch of selected rows. Saved averages open in Aggregate with Mean selected.
+symmetry actions, Sort By, Thin, Aggregate and Leading Edge use the graph for
+one window or a batch of selected rows. Saved averages open in Aggregate with
+Mean selected.
 
 ## Migration status
 
@@ -28,13 +29,14 @@ selects its inputs and publishes the result?
 | Sort By | One `DataArray.sortby` call keeps key order and direction | Submits each displayed input. Refresh sorts the current coordinates. |
 | Thin | One `DataArray.thin` call uses a global factor or a mapping of dimensions to factors | Submits each displayed input. A missing dimension stops the whole batch. |
 | Aggregate | One `qsel` call uses the selected dimensions and reducer | Submits each displayed input. Each result must have at least one dimension. |
+| Leading Edge | One `era.interpolate.leading_edge` call keeps the dimension, fraction and direction | Checks each scan's coordinate before calculating a batch. Refresh uses the current grid. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 52 operations and the `source_view` marker. Twenty use
-the shared call or assignment classes. Nine Manager actions use
+lists 52 operations and the `source_view` marker. Of the 52 operations,
+21 use the shared call or assignment classes. Ten Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
-Six of these actions share the batch path. A dialog, editor or worker can
+Seven of these actions share the batch path. A dialog, editor or worker can
 still choose its own inputs after its operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
@@ -124,7 +126,7 @@ The following counts use `git diff --numstat` against the previous milestone.
 The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `14391ca73`. The single-window transforms are `e4846bc48` and Shift is
 `4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
-are `6f1fc796f`. Documentation counts exclude this plan.
+are `6f1fc796f`. Aggregate is `33172aace`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -135,6 +137,7 @@ are `6f1fc796f`. Documentation counts exclude this plan.
 | Batch rotation and symmetry | 467 / 152 | 345 / 34 | 5 / 0 |
 | Sort By and Thin | 48 / 49 | 138 / 22 | 14 / 8 |
 | Aggregate and saved averages | 58 / 110 | 622 / 469 | 10 / 6 |
+| Leading Edge | 60 / 75 | 147 / 32 | 14 / 9 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -252,15 +255,49 @@ before and after workspace reopen.
 Local PyQt6 runs passed 1,213 graph, replay, module and workspace tests,
 537 Manager provenance tests and 96 focused dialog, batch and console
 tests. These selections overlap. Ruff, import checks, mypy, partition checks
-and the HTML build passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
+and the HTML build passed. [Aggregate CI](https://github.com/kmnhan/erlabpy/actions/runs/49090796527)
+passed on both Qt bindings.
+
+### 9. Leading Edge (complete)
+
+[Leading Edge](../../src/erlab/_provenance/_operations/_analysis.py) now uses
+the same public function call for calculation, replay and Python export.
+The saved operation fields are unchanged. A negative direction searches
+from the peak toward smaller coordinate values, even on a descending grid.
+The graph records the displayed input, including accepted filters. Refresh
+uses the current input and the recorded dimension, fraction and direction.
+
+Previously the [dialog](../../src/erlab/interactive/imagetool/dialogs.py)
+checked only the first scan. A duplicate coordinate on a later scan could
+produce missing edge values. The Manager now checks every target before
+the first calculation. Each input must contain the selected dimension
+with real, finite and distinct coordinate values. Removing that dimension
+must leave at least one dimension. The scans can use different grids.
+These checks apply to the coordinate. The analysis function still ignores
+nonfinite intensity samples and returns `NaN` for an unresolved edge.
+
+Tests cover all placements, single and batch actions, filtered input,
+one-dimensional results and executed Copy Full Code. A second scan uses a
+descending nonuniform grid. After the grid changes, Refresh uses the new
+coordinates and keeps the requested direction. A missing dimension,
+duplicate value or nonfinite coordinate on the final scan stops the batch
+before any calculation. For a transposed Dask input, the saved operation
+and exported Python preserve the chunks on the remaining axis.
+
+Local PyQt6 runs passed 1,283 analysis, graph, provenance and replay checks
+and 118 focused UI checks. All six Leading Edge placement cases passed again
+with the changed grids. Ruff, import checks, mypy, partition checks and the
+HTML build passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
 cover both Qt bindings.
 
 ### Next work
 
-1. Move Leading Edge to one `erlab.analysis.interpolate.leading_edge` call.
-   Preserve the dimension, fraction and direction. Validate each target's
-   coordinate, including a last input with duplicate or nonfinite values.
-   Check a one-dimensional result and execute the exported Python.
+1. Move Coarsen to a shared definition of `DataArray.coarsen` followed by
+   its reducer. Keep window sizes, boundary, side and coordinate function.
+   Use an explicit dimension mapping when an axis name matches an option
+   such as `boundary`. Before calculating a batch, check that each target
+   supports the requested windows. Cover a partial block with `exact`,
+   `trim` and `pad`, including a final input that would lose all blocks.
 2. Keep operations whose settings depend on the selected data separate until
    each target can supply its own validated operation. In particular, retain
    the memory check for momentum conversion before calculating any result.

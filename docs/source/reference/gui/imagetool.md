@@ -271,6 +271,9 @@ top-level row, or replace the current row.
   to change the order. Later keys break ties.
 - {menuselection}`Edit --> Leading Edge…` calls
   {func}`erlab.analysis.interpolate.leading_edge` along a selected dimension.
+  Set the fraction of the peak intensity. From the peak, {guilabel}`Positive`
+  searches toward larger coordinate values and {guilabel}`Negative` searches
+  toward smaller values, even if the axis runs in descending order.
 - {menuselection}`Edit --> Coarsen` provides window, boundary, side, coordinate, and
   reduction controls for {meth}`xarray.DataArray.coarsen`.
 - {menuselection}`Edit --> Thin` calls {meth}`xarray.DataArray.thin`. Apply one
