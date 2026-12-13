@@ -345,6 +345,7 @@ class SlicerLinkProxy:
             converted_args = self.convert_args(
                 source,
                 target,
+                funcname,
                 dict(arguments),
                 source_dims,
                 indices,
@@ -360,6 +361,7 @@ class SlicerLinkProxy:
         self,
         source: ImageSlicerArea,
         target: ImageSlicerArea,
+        funcname: str,
         args: dict[str, typing.Any],
         source_dims: tuple[Hashable, ...],
         indices: bool,
@@ -408,7 +410,7 @@ class SlicerLinkProxy:
                         "with the `indices=True` argument"
                     )
 
-                args["value"] = self.convert_index(
+                converted = self.convert_index(
                     source,
                     target,
                     source_axis_for_index,
@@ -416,6 +418,13 @@ class SlicerLinkProxy:
                     index,
                     steps,
                 )
+                if funcname in {"set_bin", "set_bin_all"}:
+                    # A bin spans samples regardless of the axis direction. Only
+                    # cursor steps can be negative or round to zero.
+                    converted = target.array_slicer._bounded_bin_width(
+                        mapped_index_axis, abs(converted)
+                    )
+                args["value"] = converted
 
         args["__slicer_skip_sync"] = True  # passed onto the decorator
         args["__slicer_transaction_id"] = transaction_id

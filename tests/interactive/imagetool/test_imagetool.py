@@ -7631,6 +7631,44 @@ def test_linked_axis_arguments_follow_dimension_names(qtbot) -> None:
         win.close()
 
 
+def test_linked_bin_widths_follow_target_spacing_and_size(qtbot) -> None:
+    data = xr.DataArray(
+        np.arange(35.0).reshape(7, 5),
+        dims=("x", "y"),
+        coords={"x": np.arange(-3.0, 4.0), "y": np.arange(-2.0, 3.0)},
+    )
+    peer = data.T.assign_coords(x=10 * data.x, y=-0.5 * data.y)
+    wins = itool([data, peer], execute=False, link=True, manager=False)
+    for win in wins:
+        qtbot.addWidget(win)
+    source = wins[0].slicer_area
+    target = wins[1].slicer_area.array_slicer
+    source.add_cursor()
+
+    # Two source samples span four samples on the reversed y axis.
+    source.set_bin(axis=1, value=2)
+    assert target.get_bins(0) == [1, 1]
+    assert target.get_bins(1) == [4, 1]
+    assert target.point_value(1) == peer.isel(y=slice(0, 4), x=3).mean().item()
+
+    # The coarse x axis needs at least one sample. The y axis has only five.
+    target.set_bin(0, 1, 3)
+    source.set_bin_all(axis=0, value=2)
+    source.set_bin_all(axis=1, value=3)
+    for cursor in range(2):
+        assert target.get_bins(cursor) == [5, 1]
+        assert target.point_value(cursor) == peer.isel(x=3).mean().item()
+
+    # Cursor steps still have a direction and can round to zero.
+    source.step_index(axis=1, value=1)
+    source.step_index_all(axis=0, value=1)
+    assert target.get_indices(0) == [2, 3]
+    assert target.get_indices(1) == [0, 3]
+
+    for win in wins:
+        win.close()
+
+
 def test_manual_limits_ignore_dimensions_missing_from_data(qtbot) -> None:
     data = xr.DataArray(
         np.arange(5).astype(float),

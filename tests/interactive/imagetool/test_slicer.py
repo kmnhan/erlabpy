@@ -590,6 +590,26 @@ def test_state_restore_rebuilds_layout_caches_before_cursor_restore(qtbot) -> No
     np.testing.assert_allclose(slicer.get_values(0), saved_state["values"][0])
 
 
+def test_state_restore_bounds_legacy_linked_bin_widths(qtbot) -> None:
+    data = xr.DataArray(np.arange(60.0).reshape(3, 4, 5), dims=("x", "y", "z"))
+    parent = QtCore.QObject()
+    slicer = ArraySlicer(data, parent=parent)
+    slicer.set_index(0, 2, 0, update=False)
+    state = slicer.state
+    state["bins"] = [[0, -2, 20]]
+    observed_bins = []
+    slicer.sigTwinChanged.connect(
+        lambda: observed_bins.append(list(slicer.get_bins(0)))
+    )
+
+    slicer.state = state
+
+    assert observed_bins == [[1, 1, 5]]
+    assert slicer.get_bins(0) == [1, 1, 5]
+    assert slicer.get_binned(0) == (False, False, True)
+    assert slicer.point_value(0) == data.isel(x=1, y=1).mean().item()
+
+
 def test_state_restore_preserves_valid_off_grid_cursor_values(qtbot) -> None:
     data = xr.DataArray(
         np.zeros((3, 4), dtype=np.float32),
