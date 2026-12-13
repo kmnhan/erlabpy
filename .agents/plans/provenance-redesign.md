@@ -16,6 +16,8 @@ still uses the original values. A slice or mask from a region of interest
 (ROI) keeps the recorded vertices in axis coordinates when a grid changes.
 New Window and Open Associated Coordinate keep the choices made on the
 plot. Moving the cursor later leaves the saved selection unchanged.
+The Dask menu records chunk sizes or a load into memory on the source.
+ImageTool then applies the accepted display filter.
 
 ## Migration status
 
@@ -54,16 +56,21 @@ selects its inputs and publishes the result?
 | Mask Data with ROI | `era.mask.mask_with_polygon` keeps the axis order, vertices, inversion and trimming options. | Applies the same polygon to the current grid on Refresh. |
 | New Window | A plot uses the saved selection, bin widths and optional crop. A whole plot uses a source view. | The child follows the displayed revision, including accepted filters. It inherits the parent color settings and file path. |
 | Open Associated Coordinate | `era.transform.select_coord` checks the plot axes and selects a real numeric coordinate. | Full Coordinate uses the entire coordinate. Displayed Profile applies the saved selection first. |
-| Other transforms | Six operation types remain outside the shared call and assignment classes. | Chunking still has two execution paths. Fitted edge correction still calculates first and composes history afterward. |
+| Chunk and Auto Chunk | One call records explicit sizes, automatic sizes or a mix of both. | Refresh and copied Python reuse the recorded Dask settings for automatic sizes. |
+| Load Into Memory | Computes the source without modifying the previous revision. | The result stays in memory after Refresh. A stale result keeps its original inputs until Refresh. |
+| Other transforms | Five operation types remain outside the shared call and assignment classes. | These cover missing values, fitted edge correction, model fits, scripts and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-46 use the shared call or assignment classes. Thirty Manager actions use
+47 use the shared call or assignment classes. Thirty Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
 Convert to kspace each count as one action. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
+The three Dask menu actions use
+[`append_operations`](../../src/erlab/_provenance/_graph.py) on the source
+revision. Chunk and Auto Chunk share one operation.
 A dialog, editor or worker can still choose its own inputs after its
 operation has a shared definition.
 
@@ -157,7 +164,8 @@ The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
 Phase 1 is `cf618823b`, Phase 2 is `da07b1e27` and Phase 3 is `1fd9de7e0`.
 Phase 4 is `99b885ccb`, Phase 5 is `23c7efbe5` and Phase 6 is `0df64fa9c`.
-The two ROI actions are `1de85f707`. Documentation counts exclude this plan.
+The two ROI actions are `1de85f707`. The plot actions are `afc89aca3` and
+their color test update is `57e9bcdc2`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -177,6 +185,8 @@ The two ROI actions are `1de85f707`. Documentation counts exclude this plan.
 | Phase 6, specialized transforms | 758 / 654 | 1003 / 66 | 29 / 0 |
 | ROI paths and polygon masks | 261 / 117 | 488 / 82 | 18 / 3 |
 | Plot windows and associated coordinates | 234 / 54 | 444 / 42 | 19 / 2 |
+| Plot window color tests | 0 / 0 | 46 / 59 | 0 / 0 |
+| Dask menu | 170 / 34 | 473 / 5 | 13 / 3 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -693,20 +703,60 @@ literal coordinate names and lazy Dask arrays.
 Local checks passed for 1,321 graph, provenance, replay and module tests,
 136 analysis tests, 32 ImageTool tests and 41 Manager and slicer tests.
 GUI tests used PyQt6. Ruff, import checks, mypy, the test partition, plan
-links and the HTML build passed. The
-[PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover both
-Qt bindings.
+links and the HTML build passed.
+[Plot window CI](https://github.com/kmnhan/erlabpy/actions/runs/49103725282)
+found eight [color tests](../../tests/interactive/test_colors.py) that still
+called the old window helper. They now use the plot actions in standalone
+windows and in the Manager. All 110 color tests passed locally with PyQt6.
+
+### 18. Chunk, Auto Chunk and Load Into Memory (complete)
+
+Previously, the [Dask menu](../../src/erlab/interactive/imagetool/viewer.py)
+recorded a change only if the Manager already had a recipe for the window.
+Other windows could lose the chunk sizes on Reload. Loading data into memory
+could also modify the input array in place.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+now records each change on the source revision before it applies the accepted
+filter. A stale result keeps the inputs that produced it. Refresh repeats the
+change on the updated inputs. The view keeps its axes, cursor and limits.
+An unfiltered figure can keep its reference to the same values. Calculations
+use a new revision because chunk boundaries can affect reductions.
+
+- **Chunk** and **Auto Chunk** use the same
+  [operation](../../src/erlab/_provenance/_operations/_selection.py). Automatic
+  axes use the saved Dask settings in the application and in Copy Full Code.
+  A different input shape can give different chunk sizes. Older records
+  without settings use the current Dask settings.
+- **Load Into Memory** computes a separate result. If the Manager cannot
+  install it, the previous source, chunks and filter remain available.
+  A verified file can stay lazy during chunking. For a lazy input without
+  a reproducible origin, the first [checkpoint](../../src/erlab/_provenance/_checkpoint.py)
+  can require a full read to preserve the original values.
+- Standalone windows record the same calls for Reload. Older live children,
+  scripts and loaders keep their existing Refresh bindings. Changing the
+  chunks does not execute a stored script or grant permission to run it.
+
+The [menu tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+compare the displayed array and its chunks with executed Copy Full Code
+before and after Refresh. They cover cancellation and failed installations.
+The [file tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+save and reopen a workspace, replace the file and verify that old code
+rejects the new file. Reload then records the new version.
+
+Local checks passed for 1,326 graph, provenance, replay and module tests,
+41 ImageTool tests and 101 Manager tests. GUI tests used PyQt6. Ruff,
+import checks, mypy, the test partition, plan links and the HTML build
+passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
+cover both Qt bindings.
 
 ### Next work
 
-Next, migrate **Chunk** (including **Auto Chunk**) and **Load Into Memory**
-together. The [Dask menu](../../src/erlab/interactive/imagetool/viewer.py)
-already appends these operations to a window with a recipe. Other windows
-still load or rechunk the source directly. Use the source revision in both
-cases. Preserve the layout, accepted filter and input links. Check lazy
-execution, explicit and automatic chunks, Refresh, workspace reopen and
-executed Copy Full Code. Keep fitted edge correction with the fit and code
-approval work.
+Use [DerivativeTool](../../src/erlab/interactive/derivative.py) as the first
+ToolWindow output to migrate. Move missing value replacement to a shared
+call. Use the same steps for the preview, the published result and copied
+Python. Check the output transpose, stale inputs, Refresh and workspace
+reopen. Keep fitted edge correction with the fit and code approval work.
 
 ## Review priorities
 
@@ -853,7 +903,7 @@ may serve a legacy reader. It must never choose the inputs for a migrated action
 
 | Group | Behavior that establishes completion |
 | --- | --- |
-| Other transforms | Migrate chunking, loading into memory and missing value replacement. Keep coordinate order cleanup with the schema-v2 reader until its retirement. |
+| Other transforms | Migrate missing value replacement with DerivativeTool. Keep coordinate order cleanup with the schema-v2 reader until its retirement. |
 | Selections, filters and metadata | Preserve cursor selection, binning, associated coordinates and dimension order. Record accepted filters separately from source data. A preview leaves the accepted result intact. Restore an editable group from any member. Paste and edit affect only the selected branch. |
 | File, notebook, server and watched inputs | Capture each replacement once with its effective metadata and display filter. Preserve file selections across Dataset, DataTree and sequence loads. A growing acquisition must remain responsive during slicing and publication. |
 | Console | A window handle is live. A calculated result retains its inputs. Editing a `.data` snapshot is independent. Item assignment records an edit. Assigning a plain array creates a checkpoint. Assigning a recorded result preserves its history. Cover `xr`, `era`, repeated operands and `tools.apply`. |

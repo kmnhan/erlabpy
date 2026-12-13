@@ -3525,6 +3525,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
         kwargs: dict[str, typing.Any],
     ) -> None:
         """Replace source data during reload and reapply the accepted filter."""
+        if data.chunks is not None and ChunkOperation.is_final_step(
+            self.provenance_spec
+        ):
+            kwargs = {**kwargs, "auto_compute": False}
         accepted_filter_operation = self._accepted_filter_provenance_operation
         if accepted_filter_operation is None:
             self.replace_source_data(data, **kwargs)
@@ -4039,9 +4043,12 @@ class ImageSlicerArea(QtWidgets.QWidget):
             try:
                 with erlab.interactive.utils.wait_dialog(self, "Computing…"):
                     self._change_calculation_layout(ComputeOperation())
-            except Exception:
+            except Exception as exc:
                 erlab.interactive.utils.MessageDialog.critical(
-                    self, "Error", "An error occurred while loading data into memory."
+                    self,
+                    "Cannot Load Data Into Memory",
+                    str(exc),
+                    "Check that the source is available and the array fits in memory.",
                 )
 
     @QtCore.Slot()
@@ -4064,27 +4071,43 @@ class ImageSlicerArea(QtWidgets.QWidget):
         chunks
             Chunk size to set. Passed to :meth:`xarray.DataArray.chunk`.
         """
-        with erlab.interactive.utils.wait_dialog(self, "Setting Chunks…"):
-            self._change_calculation_layout(ChunkOperation.capture(chunks))
+        try:
+            with erlab.interactive.utils.wait_dialog(self, "Setting Chunks…"):
+                self._change_calculation_layout(ChunkOperation.capture(chunks))
+        except Exception as exc:
+            erlab.interactive.utils.MessageDialog.critical(
+                self,
+                "Cannot Set Chunks",
+                str(exc),
+                "Check the source and make sure the chunks cover each dimension.",
+            )
 
     def _change_calculation_layout(
         self, operation: ComputeOperation | ChunkOperation
     ) -> None:
         manager = self._manager_instance if self._in_manager else None
         node = None if manager is None else manager.node_from_slicer_area(self)
-        graph = None if manager is None else manager._operations.graph
-        if graph is not None and node is not None and graph.has_recipe(node.uid):
-            graph.append_operations(node.uid, (operation,), input_role="source")
+        if manager is not None and node is not None:
+            manager._operations.change_calculation_layout(node, operation)
         else:
-            state = copy.deepcopy(self.state)
-            data = (
-                self._data.load()
-                if isinstance(operation, ComputeOperation)
-                else self._data.chunk(operation.chunks)
-            )
-            self.set_data(data, auto_compute=False)
-            self.state = state
+            spec = self.provenance_spec or full_data()
+            self._install_calculation_layout(operation.apply(self._data))
+            window = self.window()
+            if isinstance(window, erlab.interactive.imagetool.ImageTool):
+                window.set_provenance_spec(spec.append_operations(operation))
         self.sigDataBackingChanged.emit()
+
+    def _install_calculation_layout(
+        self, data: xr.DataArray, *, restore_filter: bool = True
+    ) -> None:
+        state = self.state
+        if not restore_filter:
+            # The graph has already evaluated the filter on the new layout.
+            state.pop("filter_operation", None)
+        if data.dims != self._data.dims:
+            data = data.transpose(*self._data.dims, transpose_coords=True)
+        self.set_data(data, auto_compute=False)
+        self.state = state
 
     @QtCore.Slot(int, int)
     @link_slicer

@@ -17292,6 +17292,41 @@ def test_itool_gaussian_filter_disables_unsupported_dimensions(qtbot) -> None:
     win.close()
 
 
+def test_standalone_dask_menu_replays_layout_after_reload(qtbot, tmp_path):
+    import dask
+
+    scan = xr.DataArray(np.arange(48.0).reshape(6, 8), dims=("x", "y"), name="scan")
+    path = tmp_path / "chunked.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    win = ImageTool(
+        scan,
+        file_path=path,
+        load_func=(
+            xr.load_dataarray,
+            {"engine": "h5netcdf"},
+            FileDataSelection(kind="dataarray"),
+        ),
+    )
+    qtbot.addWidget(win)
+    area = win.slicer_area
+    with dask.config.set({"array.chunk-size": "64 B"}):
+        expected = scan.chunk("auto")
+        area.chunk_auto_act.trigger()
+    for action in ("auto", "chunk", "compute"):
+        if action == "chunk":
+            area._set_chunks({"x": 3})
+            expected = expected.chunk({"x": 3})
+        elif action == "compute":
+            area.compute_act.trigger()
+            expected = expected.compute()
+        assert area._reload()
+        code = win.provenance_spec.display_code()
+        copied = _exec_generated_code(code, {})[win.provenance_spec.active_name]
+        for actual in (area.displayed_data, copied):
+            assert actual.chunks == expected.chunks
+            xr.testing.assert_identical(actual, expected)
+
+
 def test_itool_auto_chunk(qtbot) -> None:
     data = xr.DataArray(
         np.arange(100).reshape((10, 10)).astype(float),

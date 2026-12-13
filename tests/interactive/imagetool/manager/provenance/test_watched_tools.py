@@ -822,6 +822,33 @@ def test_manager_watched_root_child_imagetool_copy_code_uses_variable_name(
         assert prompts == [f"source_{key[:8]}"] * 2
 
 
+def test_watched_layout_history_uses_original_variable(manager_context, monkeypatch):
+    scan = xr.DataArray(np.arange(24).reshape(4, 6), dims=("x", "y"), name="raw")
+    with manager_context() as manager:
+        manager._data_ingress.receive_data(
+            [scan], {}, watched_var=("scan", "kernel-0"), show=False
+        )
+        root = manager._node_for_target(0)
+        area = root.slicer_area
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("The watched input is current"),
+        )
+        for change in (lambda: area._set_chunks({"x": 2}), area.compute_act.trigger):
+            change()
+            manager._set_metadata_node(root)
+            manager._metadata_copy_full_action.trigger()
+            namespace = {"scan": scan}
+            exec(copied.pop(), namespace)  # noqa: S102
+            active = namespace[manager._operations.output_name(root.uid)]
+            assert active.chunks == area._data.chunks
+            assert active.dtype == area._data.dtype
+            xr.testing.assert_identical(active, area.displayed_data)
+
+
 @pytest.mark.parametrize("name", ["derived", "selected", "np", "other.value"])
 def test_manager_watched_child_prompts_for_unsafe_name(
     name, manager_context, monkeypatch, test_data

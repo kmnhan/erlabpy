@@ -3943,6 +3943,197 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     return namespace[name]
 
 
+@pytest.mark.parametrize("derived", [False, True], ids=["source", "child"])
+@pytest.mark.parametrize("action", ["chunk", "auto", "compute"])
+def test_dask_menu_applies_to_raw_input_before_filter(
+    manager_context, monkeypatch, accept_dialog, derived, action
+):
+    import dask
+
+    scan = xr.DataArray(
+        np.arange(48.0).reshape(6, 8) ** 2 + 1,
+        dims=("x", "y"),
+        coords={"x": np.arange(6.0), "y": np.arange(8.0)},
+        name="scan",
+    ).chunk({"x": 3, "y": 4})
+    with manager_context() as manager, dask.config.set({"array.chunk-size": "1 MiB"}):
+        manager.add_imagetool(
+            itool(scan, manager=False, execute=False, auto_compute=False), show=False
+        )
+        parent = node = manager._node_for_target(0)
+        if derived:
+            parent.slicer_area.main_image.open_in_new_window()
+            (uid,) = parent._childtool_indices
+            node = manager._child_node(uid)
+        area = node.slicer_area
+        area.swap_axes(0, 1)
+        area.set_index(axis=0, value=1)
+        area.set_manual_limits({"y": [1.0, 5.0]})
+        area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        graph = manager._operations.graph
+        updated = (scan * 3).rename("scan")
+        if derived:
+            # Changing the layout of a stale result must not refresh it.
+            parent.slicer_area.replace_source_data(updated, auto_compute=False)
+            assert graph.is_stale(node.uid)
+        else:
+            assert not graph.has_recipe(node.uid)
+
+        if action == "chunk":
+
+            def configure(dialog):
+                for row, dim in enumerate(dialog._darr.dims):
+                    dialog.table.item(row, 2).setText("2, 4" if dim == "x" else "3")
+
+            before = graph.revision_ids
+            accept_dialog(
+                area.chunk_act.trigger,
+                pre_call=configure,
+                accept_call=lambda dialog: dialog.reject(),
+            )
+            assert graph.revision_ids == before
+            accept_dialog(area.chunk_act.trigger, pre_call=configure)
+            expected = scan.chunk({"x": (2, 4), "y": 3})
+        elif action == "auto":
+            with dask.config.set({"array.chunk-size": "32 B"}):
+                expected = scan.chunk("auto")
+                area.chunk_auto_act.trigger()
+            assert expected.chunks != scan.chunk("auto").chunks
+        else:
+            area.compute_act.trigger()
+            expected = scan.compute()
+
+        assert area.get_current_index(0) == 1
+        assert area.manual_limits == {"y": [1.0, 5.0]}
+
+        def check(raw):
+            source = graph.source_revision(node.uid)
+            producer = graph.revision(source).producer
+            assert producer.operation.op == (
+                "compute" if action == "compute" else "chunk"
+            )
+            assert source != graph.current_revision(node.uid)
+            assert area.has_active_filter
+            raw = raw.transpose()
+            for actual in (node.data_for_role("source"), graph.data(source)):
+                assert actual.chunks == raw.chunks
+                xr.testing.assert_identical(actual, raw)
+            displayed = raw - raw.min("x")
+            assert area.displayed_data.chunks == displayed.chunks
+            xr.testing.assert_identical(area.displayed_data, displayed)
+            name = manager._operations.output_name(node.uid)
+            copied = _assert_transform_copy(manager, node, name, displayed, monkeypatch)
+            assert copied.chunks == displayed.chunks
+
+        check(expected)
+        if derived:
+            assert graph.followed_entries(node.uid) == {parent.uid}
+            assert graph.is_stale(node.uid)
+            graph.refresh(node.uid)
+            assert not graph.is_stale(node.uid)
+            check((expected * 3).rename("scan"))
+
+
+@pytest.mark.parametrize("load", [False, True])
+def test_failed_layout_change_keeps_prior_backing(manager_context, monkeypatch, load):
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        area = node.slicer_area
+        graph = manager._operations.graph
+        if load:
+            area._set_chunks({"x": 2})
+            area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        area.set_index(axis=0, value=2)
+        before = graph.entry_ids, graph.revision_ids, node.snapshot_revision_bindings()
+        source = node.data_for_role("source")
+        shown = area.displayed_data
+        errors = Mock()
+        changed = Mock()
+        monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
+        area.sigDataBackingChanged.connect(changed)
+        if load:
+            install = area._install_calculation_layout
+
+            def fail_after_install(*args, **kwargs):
+                install(*args, **kwargs)
+                assert not area.data_chunked
+                raise RuntimeError("Cannot install the computed data")
+
+            monkeypatch.setattr(area, "_install_calculation_layout", fail_after_install)
+            area.compute_act.trigger()
+        else:
+            # The selected chunks cover only three of the four points.
+            area._set_chunks({"x": (1, 2)})
+        errors.assert_called_once()
+        if load:
+            assert "Cannot install the computed data" in errors.call_args.args[2]
+        changed.assert_not_called()
+        assert (
+            graph.entry_ids,
+            graph.revision_ids,
+            node.snapshot_revision_bindings(),
+        ) == before
+        assert area.get_current_index(0) == 2
+        assert area._data.chunks == source.chunks
+        assert area.displayed_data.chunks == shown.chunks
+        xr.testing.assert_identical(area.displayed_data, shown)
+
+
+def test_failed_load_restores_legacy_chunks(interpolation_tools, monkeypatch):
+    manager, parent, _ = interpolation_tools
+    scan = parent.slicer_area.displayed_data
+    uid = manager.add_imagetool_child(
+        itool(scan, manager=False, execute=False),
+        parent.index,
+        show=False,
+        source_spec=full_data(),
+    )
+    child = manager._child_node(uid)
+    area = child.slicer_area
+    area._set_chunks({"x": 2})
+    chunks, binding = area._data.chunks, child.source_spec
+    assert chunks is not None
+    monkeypatch.setattr(
+        child, "set_source_binding", Mock(side_effect=RuntimeError("Binding failed"))
+    )
+    errors = Mock()
+    monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
+    area.compute_act.trigger()
+    errors.assert_called_once()
+    assert "Binding failed" in errors.call_args.args[2]
+    assert area._data.chunks == chunks
+    assert child.source_spec == binding
+    xr.testing.assert_identical(area.displayed_data, scan)
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_chunk_keeps_legacy_parent_binding(interpolation_tools, auto):
+    manager, parent, _ = interpolation_tools
+    scan = parent.slicer_area.displayed_data
+    uid = manager.add_imagetool_child(
+        itool(scan, manager=False, execute=False),
+        parent.index,
+        show=False,
+        source_spec=full_data(),
+        source_auto_update=auto,
+    )
+    child = manager._child_node(uid)
+    child.slicer_area._set_chunks({"x": 2})
+    assert child.has_source_binding
+    assert child.source_auto_update == auto
+    assert child.source_spec.operations[-1].op == "chunk"
+    updated = scan + 1
+    parent.slicer_area.replace_source_data(updated)
+    if not auto:
+        assert child.source_state == "stale"
+        assert child._update_from_parent_source()
+    assert child.source_state == "fresh"
+    assert child.slicer_area._data.chunks == updated.chunk({"x": 2}).chunks
+    xr.testing.assert_identical(child.slicer_area.displayed_data, updated)
+
+
 @pytest.mark.parametrize("ndim", [1, 2])
 def test_whole_plot_follows_displayed_revision(manager_context, monkeypatch, ndim):
     scan = xr.DataArray(

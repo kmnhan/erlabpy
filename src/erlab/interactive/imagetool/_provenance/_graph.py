@@ -3683,6 +3683,12 @@ def emit_replay_code(
                 )
                 settings = node.payload.get("execution_settings")
                 if settings is not None:
+                    # Keep generated imports visible to the import grouper when
+                    # the calculation runs inside its own xarray options block.
+                    if statement.startswith("import "):
+                        leading, statement = _leading_top_level_imports(statement)
+                        for _, import_statement in leading:
+                            append_code(import_statement, group_imports=True)
                     statement = settings.wrap_code(statement)
                 append_code(
                     statement,

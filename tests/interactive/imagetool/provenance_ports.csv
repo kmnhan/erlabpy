@@ -5,7 +5,7 @@ assign_coord_1d,erlab.analysis.transform.assign_coord with dim or DataArray.assi
 assign_coords,erlab.analysis.transform.replace_coord
 assign_scalar_coord,erlab.analysis.transform.assign_coord
 boxcar_filter,erlab.analysis.image.boxcar_filter
-chunk,DataArray.chunk with the recorded sizes and Dask settings
+chunk,DataArray.chunk with recorded Dask settings when any dimension uses auto
 coarsen,DataArray.coarsen followed by the selected reduction
 compute,DataArray.compute
 concat,xarray.concat with an ordered list of input references including repetitions

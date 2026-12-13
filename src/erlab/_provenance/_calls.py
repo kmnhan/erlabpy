@@ -358,6 +358,8 @@ class CallOperation(ToolProvenanceOperation):
         *,
         source_name: str | None = None,
     ) -> str:
+        if not inputs:
+            return self.expression_code(input_name, source_name=source_name)
         return self.invocation().expression({**inputs, "data": input_name})
 
 

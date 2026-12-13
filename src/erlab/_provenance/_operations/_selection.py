@@ -18,7 +18,7 @@ from erlab._provenance._calls import (
     InputRef,
     SetItem,
 )
-from erlab._provenance._code import _provenance_value_code
+from erlab._provenance._code import _code_uses_name_any_scope, _provenance_value_code
 from erlab._provenance._model import (
     _SORT_COORD_ORDER_DERIVATION_LABEL,
     ConsoleCall,
@@ -387,10 +387,16 @@ class ComputeOperation(ArrayMethodOperation):
         return "Load into memory"
 
 
-class ChunkOperation(ToolProvenanceOperation):
+class ChunkOperation(CallOperation):
     op: typing.Literal["chunk"] = "chunk"
     chunks: typing.Literal["auto"] | ProvenanceMapping
     auto_options: dict[str, str | float] = pydantic.Field(default_factory=dict)
+
+    @classmethod
+    def is_final_step(cls, spec: ToolProvenanceSpec | None) -> bool:
+        """Keep explicit chunks when a legacy or standalone window reloads data."""
+        steps = spec.operations if spec is not None else ()
+        return bool(steps) and isinstance(steps[-1], cls)
 
     @classmethod
     def capture(cls, chunks: typing.Literal["auto"] | ProvenanceMapping) -> typing.Self:
@@ -406,13 +412,16 @@ class ChunkOperation(ToolProvenanceOperation):
             },
         )
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
+    def invocation(self) -> Call:
+        return Call.method("chunk", args=(self.chunks,))
+
+    def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
         if not self.auto_options:
-            return data.chunk(self.chunks)
+            return super().evaluate(operands)
         import dask
 
         with dask.config.set(self.auto_options):
-            return data.chunk(self.chunks)
+            return super().evaluate(operands)
 
     def derivation_label(self) -> str:
         return f"Set chunks ({_provenance_value_code(self.chunks)})"
@@ -422,7 +431,7 @@ class ChunkOperation(ToolProvenanceOperation):
     ) -> str:
         if self.auto_options:
             raise NotImplementedError
-        return f"{input_name}.chunk({_provenance_value_code(self.chunks)})"
+        return super().expression_code(input_name, source_name=source_name)
 
     def _statement_replay_code(
         self,
@@ -433,14 +442,16 @@ class ChunkOperation(ToolProvenanceOperation):
         reserved_names: Collection[str] = (),
     ) -> str:
         alias = "dask"
-        while alias in {*reserved_names, input_name, output_name}:
+        while alias in {*reserved_names, output_name} or _code_uses_name_any_scope(
+            input_name, alias
+        ):
             alias += "_"
         imported = "import dask" if alias == "dask" else f"import dask as {alias}"
-        chunks = _provenance_value_code(self.chunks)
+        expression = super().expression_code(input_name, source_name=source_name)
         return (
             f"{imported}\n"
             f"with {alias}.config.set({self.auto_options!r}):\n"
-            f"    {output_name} = {input_name}.chunk({chunks})"
+            f"    {output_name} = {expression}"
         )
 
 

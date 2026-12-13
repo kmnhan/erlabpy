@@ -40,7 +40,12 @@ from erlab._provenance._model import (
     ScriptInput,
     recipe,
 )
-from erlab._provenance._operations import RenameOperation, TransposeOperation
+from erlab._provenance._operations import (
+    ChunkOperation,
+    ComputeOperation,
+    RenameOperation,
+    TransposeOperation,
+)
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 
 if typing.TYPE_CHECKING:
@@ -62,6 +67,16 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
+
+
+def _layout_input(revision: DataRevision) -> str | None:
+    """Return the unchanged source values behind a chunk or compute step."""
+    producer = revision.producer
+    if isinstance(producer, Application) and isinstance(
+        producer.operation, (ChunkOperation, ComputeOperation)
+    ):
+        return producer.inputs[0][1]
+    return None
 
 
 def _file_loader(call: FileReplayCall) -> _LoadFunc:
@@ -453,9 +468,7 @@ class _ManagedOperations:
         finally:
             self._installing.remove(node.uid)
 
-    def _observe_filter_source(
-        self, node: _ManagedWindowNode, rollback: ExitStack
-    ) -> None:
+    def _observe_source(self, node: _ManagedWindowNode, rollback: ExitStack) -> None:
         if node.uid not in self.graph:
             token = node.snapshot_token
             previous = node.snapshot_revision_bindings()
@@ -469,6 +482,59 @@ class _ManagedOperations:
 
             rollback.callback(restore)
         self.observe(node)
+
+    def _uses_legacy_refresh(self, node: _ManagedWindowNode) -> bool:
+        if self.graph.has_recipe(node.uid):
+            return False
+        if node.has_source_binding:
+            return True
+        # A watched variable generates a script for export only. A stored
+        # script or a loader outside the graph still owns its inputs.
+        spec = node._provenance_spec
+        if spec is None:
+            return False
+        return spec.kind == "script" or (
+            spec.kind == "file" and self._legacy_file_load(node) is None
+        )
+
+    def change_calculation_layout(
+        self, node: _ManagedWindowNode, operation: ChunkOperation | ComputeOperation
+    ) -> None:
+        """Change the source layout before reapplying the accepted display filter."""
+        # A checkpoint cannot replace the live binding of a legacy child or
+        # the inputs and authorization of a script that still owns Refresh.
+        if self._uses_legacy_refresh(node):
+            area = node.slicer_area
+            spec = node.provenance_spec
+            extended = None if spec is None else spec.append_operations(operation)
+            data = operation.apply(area._data)
+            with ExitStack() as rollback:
+                rollback.callback(node._undo_data_installation())
+                area._install_calculation_layout(data)
+                if node.source_spec is not None:
+                    node.set_source_binding(
+                        node.source_spec.append_operations(operation),
+                        provenance_spec=extended,
+                        auto_update=node.source_auto_update,
+                        state=node.source_state,
+                    )
+                elif extended is not None:
+                    node.set_displayed_provenance(extended)
+                rollback.pop_all()
+            return
+        with ExitStack() as rollback:
+            self._observe_source(node, rollback)
+            self.graph.append_operations(node.uid, (operation,), input_role="source")
+            rollback.pop_all()
+
+    def layout_origin(self, key: str) -> str:
+        """Trace a source back through changes that keep all values and axes."""
+        while self.graph.has_revision(key):
+            previous = _layout_input(self.graph.revision(key))
+            if previous is None:
+                break
+            key = previous
+        return key
 
     @contextmanager
     def display_filters(
@@ -490,7 +556,7 @@ class _ManagedOperations:
                 return
             if node.uid in targets:
                 raise ValueError("Select each filter window only once.")
-            self._observe_filter_source(node, rollback)
+            self._observe_source(node, rollback)
             # Hold the previous projection until this row has the new binding.
             renders.enter_context(
                 self.graph.retain(self.graph.current_revision(node.uid))
@@ -927,6 +993,20 @@ class _ManagedOperations:
                         tool.deleteLater()
                     raise
                 node = self.manager._node_for_target(uid)
+            elif (
+                layout_input := _layout_input(update.revision)
+            ) is not None and layout_input == self.graph.source_revision(uid):
+                # Only the backing changed. Figures can keep their snapshot
+                # references. A recalculated filter gets its own display token below.
+                with (
+                    node._suspend_descendant_propagation(),
+                    node._suspend_snapshot_updates(),
+                ):
+                    node.slicer_area._install_calculation_layout(
+                        update.data, restore_filter=False
+                    )
+                    node.set_displayed_provenance(spec, advance_snapshot=False)
+                self.manager.tree_view.refresh(uid)
             else:
                 node.replace_with_detached_data(
                     protected_data(update.data),
@@ -946,6 +1026,8 @@ class _ManagedOperations:
             node.restore_current_revision_id(update.revision.revision_id)
         if update.display is not None or not update.source_changed:
             self._install_display(node, update, spec)
+        else:
+            node.bind_displayed_revision(update.revision.revision_id)
         self._tokens[uid] = node.snapshot_token
 
     def _install_display(

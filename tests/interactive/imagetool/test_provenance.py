@@ -4909,6 +4909,75 @@ def test_tool_provenance_validation_helpers_and_error_branches() -> None:
         script(start_label="Start", active_name="derived")._display_operations()
 
 
+@pytest.mark.parametrize("sizes", ["auto", {"x": (6, 18), "y": "auto"}])
+def test_auto_chunk_replays_saved_options_and_preserves_input_names(sizes) -> None:
+    import dask
+
+    scan = xr.DataArray(np.arange(288).reshape(24, 12), dims=("x", "y"), name="scan")
+    settings = {"array.chunk-size": "384 B", "array.chunk-size-tolerance": 1.0}
+    with dask.config.set(settings):
+        operation = ChunkOperation.capture(sizes)
+        expected = (scan + 1).chunk(sizes)
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    assert restored == operation
+    assert operation.auto_options == settings
+
+    current = {"array.chunk-size": "128 MiB", "array.chunk-size-tolerance": 1.8}
+    with dask.config.set(current):
+        assert scan.chunk(sizes).chunks != expected.chunks
+        # A bare expression would silently use the notebook's Dask settings.
+        with pytest.raises(NotImplementedError):
+            restored.replay_code("scan")
+        code = restored.replay_code(
+            "dask + 1", output_name="dask_", reserved_names=("dask__",)
+        )
+        with dask.callbacks.Callback(
+            pretask=lambda *_: pytest.fail("Computed a chunk")
+        ):
+            actual = restored.apply(scan + 1)
+            namespace = _exec_generated_code(code, {"dask": scan, "dask__": "kept"})
+        assert namespace["dask"] is scan
+        assert namespace["dask__"] == "kept"
+        assert {key: dask.config.get(key) for key in current} == current
+        for result in (actual, namespace["dask_"]):
+            assert result.chunks == expected.chunks
+            xr.testing.assert_identical(result.compute(), expected.compute())
+
+
+def test_explicit_chunks_and_compute_keep_the_lazy_input() -> None:
+    scan = _base_data().rename(x="|detector|").chunk({"y": 2})
+    sizes = {"|detector|": (1, 2), "z": -1}
+    operation = ChunkOperation.capture(sizes)
+    assert not operation.auto_options
+    assert operation.invocation() == Call.method("chunk", args=(sizes,))
+    chunked = operation.apply(scan)
+    loaded = ComputeOperation().apply(chunked)
+    code = operation.replay_code("scan", output_name="chunked")
+    code += "\n" + ComputeOperation().replay_code("chunked", output_name="loaded")
+    namespace = _exec_generated_code(code, {"scan": scan})
+
+    assert scan.chunks == ((3,), (2, 2), (2,))
+    for result in (chunked, namespace["chunked"]):
+        assert result.chunks == ((1, 2), (2, 2), (2,))
+    for result in (loaded, namespace["loaded"]):
+        assert result.chunks is None
+        xr.testing.assert_identical(result, scan.compute())
+
+
+def test_legacy_auto_chunk_uses_current_options() -> None:
+    import dask
+
+    scan = _base_data()
+    operation = parse_tool_provenance_operation({"op": "chunk", "chunks": "auto"})
+    code = operation.replay_code("scan", output_name="chunked")
+    with dask.config.set({"array.chunk-size": "32 B"}):
+        copied = _exec_generated_code(code, {"scan": scan})["chunked"]
+        expected = scan.chunk("auto")
+        for result in (operation.apply(scan), copied):
+            assert result.chunks == expected.chunks
+            xr.testing.assert_identical(result.compute(), scan)
+
+
 def test_select_coord_operation_round_trips_and_applies() -> None:
     data = _base_data().assign_coords(temp=("x", [100.0, 200.0, 300.0]))
     operation = SelectCoordOperation(coord_name="temp")

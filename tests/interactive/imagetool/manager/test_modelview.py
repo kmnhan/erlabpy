@@ -2561,7 +2561,7 @@ def test_imagetool_backing_changes_preserve_snapshot_references(
         if operation != "auto_chunk":
             area._auto_chunk()
         area.swap_axes(0, 1)
-        assert wrapper.snapshot_token != wrapper.source_snapshot_token
+        assert area.displayed_data.dims == ("eV", "alpha")
 
         figure_uid = manager.create_figure_from_targets((0,), show=False)
         assert figure_uid is not None
@@ -2571,7 +2571,7 @@ def test_imagetool_backing_changes_preserve_snapshot_references(
         script_inputs = figure.script_inputs
         snapshot_token = wrapper.snapshot_token
         source_snapshot_token = wrapper.source_snapshot_token
-        revision_id = wrapper.revision_id_for_role("source")
+        revision_id = wrapper.revision_id_for_role("displayed")
         original_data = wrapper.current_public_data().copy(deep=True)
         manager._flush_idle_work(force=True)
         manager._workspace_controller._mark_workspace_clean()
@@ -2586,8 +2586,15 @@ def test_imagetool_backing_changes_preserve_snapshot_references(
 
         assert wrapper.snapshot_token == snapshot_token
         assert wrapper.source_snapshot_token == source_snapshot_token
-        assert wrapper.current_revision_id == revision_id
-        assert wrapper.revision_id_for_role("source") == revision_id
+        # Calculations need the new chunks. Existing figures still show the
+        # same values on the same axes and keep their snapshot references.
+        graph = manager._operations.graph
+        current = graph.source_revision(wrapper.uid)
+        assert wrapper.current_revision_id == current
+        assert wrapper.revision_id_for_role("displayed") == current
+        assert current != revision_id
+        assert graph.revision(current).producer.inputs == (("data", revision_id),)
+        assert graph.data(current).chunks == area.displayed_data.chunks
         assert manager._workspace_state.dirty_data == {wrapper.uid}
         assert figure.script_inputs == script_inputs
         assert figure_node.source_state == "fresh"

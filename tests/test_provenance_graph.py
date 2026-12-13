@@ -1324,6 +1324,37 @@ def test_scheduling_failure_preserves_source_and_allows_retry():
     assert graph.auto_error("B") is None
 
 
+def test_full_code_shares_dask_import_across_automatic_chunks(graph):
+    import dask
+
+    from erlab._provenance._operations import ChunkOperation
+    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+
+    scan = xr.DataArray(np.arange(288).reshape(24, 12), dims=("x", "y"))
+    source = graph.add_source("scan", scan)
+    with dask.config.set({"array.chunk-size": "384 B"}):
+        graph.derive(
+            "result", Recipe.bind(ChunkOperation.capture("auto"), Follow("scan"))
+        )
+    with dask.config.set({"array.chunk-size": "64 B"}):
+        graph.append_operations(
+            "result",
+            (ChunkOperation.capture({"x": "auto", "y": 2}),),
+            input_role="source",
+        )
+    revision = graph.current_revision("result")
+    code = full_code(
+        graph, revision, source_names={source: "dask"}, output_name="dask_"
+    )
+    namespace = {"dask": scan}
+    exec(code, namespace)  # noqa: S102
+    expected = graph.data(revision)
+    assert namespace["dask"] is scan
+    assert namespace["dask_"].chunks == expected.chunks
+    xr.testing.assert_identical(namespace["dask_"].compute(), expected.compute())
+    assert code.count("import dask") == 1
+
+
 def test_full_code_preserves_a_shared_auxiliary_input(graph):
     from erlab._provenance._operations import (
         ConcatOperation,

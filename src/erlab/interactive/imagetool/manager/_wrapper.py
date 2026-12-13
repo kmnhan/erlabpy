@@ -15,7 +15,10 @@ from erlab._provenance._model import (
     require_live_source_spec,
     script,
 )
-from erlab._provenance._operations import ImageToolSelectionSourceBinding
+from erlab._provenance._operations import (
+    ChunkOperation,
+    ImageToolSelectionSourceBinding,
+)
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool._provenance._trust import remap_script_input_provenance
 
@@ -2911,7 +2914,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._suspend_descendant_propagation(),
                 self._suspend_snapshot_updates(),
             ):
-                self.slicer_area.replace_source_data(source)
+                self.slicer_area.replace_source_data(source, auto_compute=False)
                 self.slicer_area._restore_state(state)
                 self.slicer_area._file_input = file_input
                 self._source_binding, self._source_auto_update = binding, auto
@@ -2962,6 +2965,10 @@ class _ManagedWindowNode(QtCore.QObject):
         restored_revision_id: str | None = None,
         materialize: bool = True,
     ) -> None:
+        # Refresh of an older parent binding still goes through this installer.
+        # Honor an explicit chunk layout even for a small result.
+        if data.chunks is not None and ChunkOperation.is_final_step(provenance_spec):
+            materialize = False
         if materialize:
             data = data.compute()
         previous_revision_id = self.revision_id_for_role("source")
@@ -2981,7 +2988,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 )
         with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
             if restored_revision_id is None:
-                self.slicer_area.replace_source_data(data)
+                self.slicer_area.replace_source_data(data, auto_compute=materialize)
             else:
                 self.slicer_area._replace_recorded_source(data)
             if view is not None:

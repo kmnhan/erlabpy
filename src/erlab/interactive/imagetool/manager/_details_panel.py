@@ -1785,7 +1785,7 @@ class _DetailsPanelController:
             not isinstance(source, _ImageToolWrapper)
             or not source._watched_connected
             or source._watched_varname is None
-            or source.current_revision_id != key
+            or (current := source.current_revision_id) is None
         ):
             return None
         name = source._watched_varname
@@ -1795,7 +1795,12 @@ class _DetailsPanelController:
         except (ValueError, ReplayGraphError):
             return None
         # Build the input from the live binding. Never emit saved script text.
-        spec = source._watched_root_provenance_spec()
+        if current == key:
+            spec = source._watched_root_provenance_spec()
+        elif self._manager._operations.layout_origin(current) == key:
+            spec = source._watched_input_provenance_spec()
+        else:
+            return None
         if spec is None or spec != recorded or name == spec.active_name:
             return None
         return name, spec

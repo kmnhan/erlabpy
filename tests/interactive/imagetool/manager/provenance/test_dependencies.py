@@ -3608,6 +3608,31 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
         assert manager.dependency_status_for_uid(child_uid) == "current"
 
 
+def test_chunk_preserves_legacy_script_inputs(manager_context):
+    original = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"))
+    other = xr.ones_like(original)
+    with manager_context() as manager:
+        for data in (original, other):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        target = manager._lineage_controller._show_multi_input_script_result(
+            original + other,
+            (0, 1),
+            operation_label="Add inputs",
+            operation_code="derived = data_0 + data_1",
+        )
+        node = manager._node_for_target(target)
+        inputs = node.provenance_spec.replay_inputs
+        node.slicer_area._set_chunks({"x": 2})
+        assert node.provenance_spec.replay_inputs == inputs
+        assert node.provenance_spec.operations[-1].op == "chunk"
+        manager.get_imagetool(0).slicer_area.replace_source_data(original * 2)
+        assert node.reload_source_data()
+        expected = (original * 2 + other).chunk({"x": 2})
+        actual = node.slicer_area.displayed_data
+        assert actual.chunks == expected.chunks
+        xr.testing.assert_identical(actual, expected)
+
+
 def test_managed_input_reload_refreshes_script_source_once(
     qtbot,
     manager_context: Callable[
@@ -7194,6 +7219,89 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
         xr.testing.assert_identical(
             _exec_generated_code(code, inputs)["aggregated"], expected
         )
+
+
+@pytest.mark.parametrize("action", ["chunk", "compute"])
+def test_file_layout_survives_workspace_and_reload(
+    qtbot, monkeypatch, tmp_path, manager_context, request, action
+):
+    import dask
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        dims=("x", "y"),
+        coords={"x": np.arange(4), "y": np.arange(6)},
+        name="scan",
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager, dask.config.set({"array.chunk-size": "1 MiB"}):
+        option = "io/dask/compute_threshold"
+        previous = erlab.interactive.options[option]
+        request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+        erlab.interactive.options[option] = 0
+        handler = _MultiFileHandler(
+            manager, [path], xr.open_dataarray, {"engine": "h5netcdf", "chunks": {}}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        node = manager._node_for_target(0)
+        uid = node.uid
+        area = node.slicer_area
+        assert area.data_chunked
+        if action == "chunk":
+            # The same saved target size must apply to the automatic axis on Reload.
+            sizes = {"x": 2, "y": "auto"}
+            with dask.config.set({"array.chunk-size": "32 B"}):
+                chunks = scan.chunk(sizes).chunks
+                area._set_chunks(sizes)
+            assert chunks != scan.chunk(sizes).chunks
+        else:
+            area.compute_act.trigger()
+            chunks = None
+
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("The captured file version supplies the input"),
+        )
+
+        def check(expected):
+            source = manager._node_for_target(uid)
+            graph = manager._operations.graph
+            origin, result = graph.recorded_lineage(graph.current_revision(uid))
+            assert isinstance(origin.producer, FileLoad)
+            assert origin.backing is not None
+            assert result.producer.operation.op == action
+            manager._set_metadata_node(source)
+            manager._metadata_copy_full_action.trigger()
+            code = copied.pop()
+            replayed = _exec_generated_code(code, {})["derived"]
+            for data in (source.data_for_role("source"), replayed):
+                assert data.chunks == chunks
+                xr.testing.assert_identical(data.compute(), expected)
+
+            return code
+
+        check(scan)
+        workspace = tmp_path / "layout.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        previous_code = check(scan)
+        replacement = tmp_path / "replacement.h5"
+        updated = scan + 10
+        updated.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        with pytest.raises(OSError, match=r"scan\.h5.*changed"):
+            _exec_generated_code(previous_code, {})
+        assert manager._node_for_target(uid).reload_source_data()
+        check(updated)
 
 
 def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatch):

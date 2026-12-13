@@ -151,9 +151,19 @@ reduction dialog before ImageTool creates a window.
   missing on Refresh, the previous result stays on screen. Restore the
   calibration or select another coordinate.
 
-- Dask-backed arrays are fully supported. The dedicated {guilabel}`Dask` menu exposes
-  actions to compute the array into memory, rechunk automatically, or choose custom
-  chunk shapes within ImageTool.
+- Use {menuselection}`Dask --> Chunk…` to set chunk sizes by dimension.
+  {guilabel}`Auto Chunk` lets Dask choose the sizes. {guilabel}`Load Into Memory`
+  reads the entire array into memory.
+
+  In the Manager, each action changes the source before ImageTool applies
+  the accepted display filter. A stale result keeps its original inputs
+  until you refresh it. The Manager records the automatic chunk settings
+  for Refresh and {guilabel}`Copy Full Code`. Dask can choose different
+  chunk sizes if the shape of the input changes.
+
+  A verified file can stay lazy while you change chunks. If the Manager
+  has no reproducible source for a lazy array, it can read the array to
+  save an independent copy of the original input.
 
 - Overlay plots of numeric non-dimensional coordinates, such as temperature, on profile
   plots from {menuselection}`View --> Plot Associated Coordinates`. Multi-dimensional
