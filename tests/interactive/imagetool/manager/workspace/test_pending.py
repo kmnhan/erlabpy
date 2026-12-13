@@ -36,9 +36,9 @@ from erlab._provenance._model import (
     selection,
 )
 from erlab._provenance._operations import (
-    AverageOperation,
     BoxcarFilterOperation,
     GaussianFilterOperation,
+    QSelAggregationOperation,
     SortCoordOrderOperation,
     SqueezeOperation,
 )
@@ -905,7 +905,7 @@ def test_manager_pending_memory_child_routes_reload_to_file_source_parent(
             child,
             0,
             show=False,
-            source_spec=full_data(AverageOperation(dims=("alpha",))),
+            source_spec=full_data(QSelAggregationOperation(dims=("alpha",))),
             source_state="stale",
         )
         child.hide()
@@ -989,7 +989,7 @@ def test_manager_pending_memory_child_source_change_marks_stale_not_unavailable(
             child,
             0,
             show=False,
-            source_spec=full_data(AverageOperation(dims=("alpha",))),
+            source_spec=full_data(QSelAggregationOperation(dims=("alpha",))),
         )
         child.hide()
 

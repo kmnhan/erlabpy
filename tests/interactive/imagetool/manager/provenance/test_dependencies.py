@@ -19,7 +19,7 @@ import erlab.interactive.imagetool.manager._dependency as manager_dependency
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab._provenance import Follow
+from erlab._provenance import FileLoad, Follow
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -38,6 +38,7 @@ from erlab._provenance._operations import (
     AssignAttrsOperation,
     GaussianFilterOperation,
     IselOperation,
+    QSelAggregationOperation,
     QSelOperation,
     ScriptCodeOperation,
 )
@@ -6462,7 +6463,7 @@ def test_manager_promote_selected_cancel_keeps_nested_imagetool(
         assert manager._child_node(child_uid).parent_uid == parent.uid
 
 
-def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance(
+def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
     qtbot,
     monkeypatch,
     accept_dialog,
@@ -6518,6 +6519,10 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance
             == "averaged child"
         )
         child_before = fetch(child_uid).copy(deep=True)
+        graph = manager._operations.graph
+        original = graph.entry(child_uid)
+        assert original.parent_id == parent.uid
+        assert graph.followed_entries(child_uid) == {parent.uid}
 
         child_tool.slicer_area.images[0].open_in_dtool()
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
@@ -6539,6 +6544,11 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance
         assert promoted.uid == child_uid
         assert child_uid not in parent._childtool_indices
         assert promoted.parent_uid is None
+        entry = graph.entry(child_uid)
+        assert entry.parent_id is None
+        assert entry.revision_id == original.revision_id
+        assert entry.recipe == original.recipe
+        assert not entry.auto
         assert promoted.source_spec is None
         assert promoted.provenance_spec is not None
         assert promoted._childtool_indices == [nested_uid]
@@ -6569,8 +6579,13 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        assert promoted.source_state == "fresh"
+        qtbot.wait_until(lambda: promoted.source_state == "stale")
         xr.testing.assert_identical(fetch(child_uid), child_before)
+        assert manager._operations.update(child_uid)
+        assert promoted.source_state == "fresh"
+        xr.testing.assert_identical(
+            fetch(child_uid), updated.qsel.mean("x").rename("averaged child")
+        )
 
 
 def test_manager_promote_live_child_retains_replay_source(
@@ -6653,34 +6668,30 @@ def test_manager_replace_current_sets_provenance_on_provenance_free_root(
         assert root.source_spec is None
         assert root.provenance_spec is not None
         derivation_code = root.provenance_spec.derivation_code()
-        assert derivation_code.count("derived =") == 1
+        assert derivation_code.count("aggregated =") == 1
         namespace = _exec_generated_code(
             derivation_code,
             {"data": data.copy(deep=True)},
         )
-        derived = namespace["derived"]
-        assert isinstance(derived, xr.DataArray)
-        xr.testing.assert_identical(
-            derived.rename(None), data.qsel.mean("x").rename(None)
-        )
-        xr.testing.assert_identical(
-            root_tool.slicer_area._data.rename(None),
-            data.qsel.mean("x").rename(None),
-        )
+        expected = data.qsel.mean("x")
+        xr.testing.assert_identical(namespace["aggregated"], expected)
+        xr.testing.assert_identical(fetch(0), expected)
 
         manager.tree_view.clearSelection()
         select_tools(manager, [0])
         manager._update_info()
         derivation = metadata_derivation_texts(manager)
-        assert derivation == [
+        assert derivation[-2:] == [
             "Use data from Saved",
             'Aggregate(dims=("x",), func="mean")',
         ]
 
 
+@pytest.mark.parametrize("auto", [False, True])
 def test_manager_aggregate_child_refreshes_from_parent(
     qtbot,
     accept_dialog,
+    auto: bool,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -6713,23 +6724,31 @@ def test_manager_aggregate_child_refreshes_from_parent(
         child_uid = parent._childtool_indices[0]
         child_node = manager._child_node(child_uid)
 
-        assert child_node.source_spec is not None
-        assert [op.op for op in child_node.source_spec.operations] == [
-            "qsel_aggregate",
-        ]
-        xr.testing.assert_identical(
-            fetch(child_uid).rename(None), data.qsel.sum("x").rename(None)
+        graph = manager._operations.graph
+        child_node._set_source_auto_update(auto)
+        entry = graph.entry(child_uid)
+        assert entry.auto == auto
+        assert entry.parent_id == parent.uid
+        assert entry.recipe.inputs == (("data", Follow(parent.uid, "displayed")),)
+        assert entry.recipe.operation == QSelAggregationOperation(
+            dims=("x",), func="sum"
         )
+        expected = data.qsel.sum("x")
+        xr.testing.assert_identical(fetch(child_uid), expected)
 
         updated = data + 10
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
-        xr.testing.assert_identical(
-            fetch(child_uid).rename(None), updated.qsel.sum("x").rename(None)
-        )
+        if not auto:
+            qtbot.wait_until(lambda: child_node.source_state == "stale")
+            assert graph.current_revision(child_uid) == entry.revision_id
+            xr.testing.assert_identical(fetch(child_uid), expected)
+            assert manager._operations.update(child_uid)
+        qtbot.wait_until(lambda: graph.current_revision(child_uid) != entry.revision_id)
+        assert child_node.source_state == "fresh"
+        assert not graph.is_stale(child_uid)
+        xr.testing.assert_identical(fetch(child_uid), updated.qsel.sum("x"))
 
 
 def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
@@ -6802,6 +6821,7 @@ def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
         )
 
 
+@pytest.mark.parametrize("verified", [False, True])
 @pytest.mark.parametrize("nonuniform", [False, True])
 def test_manager_file_backed_replace_current_keeps_file_provenance(
     qtbot,
@@ -6810,6 +6830,7 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
     tmp_path: pathlib.Path,
     test_data,
     nonuniform: bool,
+    verified: bool,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -6823,16 +6844,25 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-        itool(
-            test_data,
-            manager=True,
-            file_path=file_path,
-            load_func=(
-                xr.load_dataarray,
-                {"engine": "h5netcdf"},
-                FileDataSelection(kind="dataarray"),
-            ),
-        )
+        if verified:
+            loader = _MultiFileHandler(
+                manager, [file_path], xr.load_dataarray, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(loader.sigFinished, timeout=10000):
+                loader.start()
+        else:
+            # A caller can attach a path to an array that differs from the file.
+            test_data = test_data + 10
+            itool(
+                test_data,
+                manager=True,
+                file_path=file_path,
+                load_func=(
+                    xr.load_dataarray,
+                    {"engine": "h5netcdf"},
+                    FileDataSelection(kind="dataarray"),
+                ),
+            )
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         root = manager._tool_graph.root_wrappers[0]
@@ -6848,20 +6878,24 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
 
         accept_dialog(root_tool.mnb._average, pre_call=_replace_average)
 
-        assert root.provenance_spec is not None
-        assert root.provenance_spec.kind == "file"
-        assert [op.op for op in root.provenance_spec.operations] == ["qsel_aggregate"]
-        assert [step.input_policy for step in root.provenance_spec.steps] == [
-            "restored"
-        ]
-        entries = root.provenance_spec.display_entries()
-        assert entries[0].label == "Load data from file 'scan.h5'"
-        assert any("Aggregate" in entry.label for entry in entries)
+        graph = manager._operations.graph
+        source, result = graph.recorded_lineage(graph.current_revision(root.uid))
+        assert isinstance(source.producer, FileLoad)
+        assert (source.backing is not None) == verified
+        assert pathlib.Path(source.producer.source.path) == file_path
+        assert source.producer.call.selection == FileDataSelection(kind="dataarray")
+        assert result.producer.inputs == (("data", source.revision_id),)
+        assert result.producer.operation == QSelAggregationOperation(
+            dims=("alpha",), func="mean"
+        )
 
         manager.tree_view.clearSelection()
         select_tools(manager, [0])
         manager._update_info()
-        assert metadata_derivation_texts(manager)[0] == "Load data from file 'scan.h5'"
+        assert metadata_derivation_texts(manager)[-2:] == [
+            "Load data from file 'scan.h5'",
+            'Aggregate(dims=("alpha",), func="mean")',
+        ]
 
         copied: list[str] = []
         monkeypatch.setattr(
@@ -6869,26 +6903,25 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
             "copy_to_clipboard",
             lambda text: copied.append(text) or text,
         )
-        monkeypatch.setattr(
-            manager,
-            "_prompt_replay_input_name",
-            lambda _node: pytest.fail("file-backed replay should not prompt"),
-        )
+        inputs = {}
+
+        def name_checkpoint(key, _reserved):
+            assert not verified
+            assert key == source.revision_id
+            inputs["scan"] = graph.data(key)
+            return "scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
         trigger_menu_action(menu, manager._metadata_copy_full_action)
-        assert copied
-        assert "scan.h5" in copied[-1]
+        (code,) = copied
+        assert ("scan.h5" in code) == verified
 
-        namespace = _exec_generated_code(copied[-1], {})
-        derived = namespace["derived"]
-        assert isinstance(derived, xr.DataArray)
+        expected = test_data.astype(np.float64).qsel.mean("alpha")
+        xr.testing.assert_identical(fetch(0), expected)
         xr.testing.assert_identical(
-            derived.rename(None),
-            xr.load_dataarray(file_path, engine="h5netcdf")
-            .astype(np.float64)
-            .qsel.mean("alpha")
-            .rename(None),
+            _exec_generated_code(code, inputs)["aggregated"], expected
         )
 
 

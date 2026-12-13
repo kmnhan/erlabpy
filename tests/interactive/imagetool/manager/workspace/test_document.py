@@ -30,8 +30,11 @@ import erlab.interactive.imagetool.manager._workspace._arrays as workspace_array
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.viewer as imagetool_viewer
-from erlab._provenance._model import full_data
-from erlab._provenance._operations import GaussianFilterOperation
+from erlab._provenance._model import full_data, public_data
+from erlab._provenance._operations import (
+    GaussianFilterOperation,
+    QSelAggregationOperation,
+)
 from erlab.interactive import _persistence_constants
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
@@ -55,7 +58,6 @@ from tests.interactive.imagetool.manager.helpers import (
     make_fit2d_child,
     select_child_tool,
     select_tools,
-    set_transform_launch_mode,
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _AddedTimeChildTool,
@@ -3101,7 +3103,6 @@ def test_manager_workspace_roundtrip_fit2d_child_with_spaced_axis(
 
 def test_manager_workspace_roundtrip_recursive_nested_imagetools(
     qtbot,
-    accept_dialog,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -3120,21 +3121,11 @@ def test_manager_workspace_roundtrip_recursive_nested_imagetools(
         itool(data, link=False, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
-        def _nest_average(dialog) -> None:
-            dialog.dim_checks["x"].setChecked(True)
-            set_transform_launch_mode(dialog, "nest")
-
-        accept_dialog(manager.get_imagetool(0).mnb._average, pre_call=_nest_average)
-
-        root_wrapper = manager._tool_graph.root_wrappers[0]
-        qtbot.wait_until(
-            lambda: len(root_wrapper._childtool_indices) == 1, timeout=5000
-        )
-        child_uid = root_wrapper._childtool_indices[0]
+        # Schema 3 stores the live parent binding on the child, outside the graph.
+        child_spec = public_data(QSelAggregationOperation(dims=("x",)))
+        child_tool = itool(data.qsel.mean("x"), manager=False, execute=False)
+        child_uid = manager.add_imagetool_child(child_tool, 0, source_spec=child_spec)
         child_node = manager._child_node(child_uid)
-        child_spec = child_node.source_spec
-
-        child_tool = manager.get_imagetool(child_uid)
         child_tool.slicer_area.images[0].open_in_dtool()
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
         tool_uid = child_node._childtool_indices[0]

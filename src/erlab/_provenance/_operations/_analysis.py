@@ -363,56 +363,7 @@ class ShiftFromInputOperation(_BaseShiftOperation):
         return f"Shift({_format_derivation_value(label_kwargs)})"
 
 
-def _format_qsel_dims_arg(dims: ProvenanceHashableTuple) -> str:
-    return (
-        erlab.utils._code._parse_single_arg(dims[0])
-        if len(dims) == 1 and isinstance(dims[0], str)
-        else erlab.utils._code._parse_single_arg(dims)
-    )
-
-
-class AverageOperation(ToolProvenanceOperation):
-    op: typing.Literal["average"] = "average"
-    dims: ProvenanceHashableTuple
-
-    @classmethod
-    def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
-        if (
-            call.has_extra_tracked_inputs
-            or call.dataarray_method is not None
-            or call.accessor_path != ("qsel", "average")
-            or len(call.args) > 1
-        ):
-            return None
-        kwargs = dict(call.kwargs)
-        if call.args:
-            if "dim" in kwargs:
-                return None
-            dim = call.args[0]
-        else:
-            dim = kwargs.pop("dim", None)
-        if kwargs or dim is None:
-            return None
-        dims = (dim,) if isinstance(dim, str) or not isinstance(dim, Sequence) else dim
-        with contextlib.suppress(TypeError, ValueError, pydantic.ValidationError):
-            return cls(dims=typing.cast("tuple[Hashable, ...]", dims))
-        return None
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.qsel.mean(self.dims)
-
-    def derivation_label(self) -> str:
-        label_kwargs = {"dims": self.dims}
-        return f"Average({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        arg = _format_qsel_dims_arg(self.dims)
-        return f"{input_name}.qsel.mean({arg})"
-
-
-class QSelAggregationOperation(ToolProvenanceOperation):
+class QSelAggregationOperation(CallOperation):
     op: typing.Literal["qsel_aggregate"] = "qsel_aggregate"
     batch_available: typing.ClassVar[bool] = True
     dims: ProvenanceHashableTuple
@@ -420,15 +371,18 @@ class QSelAggregationOperation(ToolProvenanceOperation):
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
-        func = call.accessor_path[1] if len(call.accessor_path) == 2 else None
         if (
             call.has_extra_tracked_inputs
             or call.dataarray_method is not None
             or len(call.accessor_path) != 2
             or call.accessor_path[0] != "qsel"
-            or func not in {"mean", "min", "max", "sum"}
             or len(call.args) > 1
         ):
+            return None
+        func = call.accessor_path[1]
+        if func == "average":
+            func = "mean"
+        if func not in {"mean", "min", "max", "sum"}:
             return None
         kwargs = dict(call.kwargs)
         if call.args:
@@ -448,18 +402,18 @@ class QSelAggregationOperation(ToolProvenanceOperation):
             )
         return None
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return typing.cast("xr.DataArray", getattr(data.qsel, self.func)(self.dims))
+    def invocation(self) -> Call:
+        # A tuple-valued dimension must stay inside the sequence of dimensions.
+        dim = (
+            self.dims[0]
+            if len(self.dims) == 1 and isinstance(self.dims[0], str)
+            else self.dims
+        )
+        return Call.method(f"qsel.{self.func}", args=(dim,))
 
     def derivation_label(self) -> str:
         label_kwargs = {"dims": self.dims, "func": self.func}
         return f"Aggregate({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        arg = _format_qsel_dims_arg(self.dims)
-        return f"{input_name}.qsel.{self.func}({arg})"
 
 
 def _interpolation_expression_code(

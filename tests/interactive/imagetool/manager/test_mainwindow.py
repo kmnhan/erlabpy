@@ -3742,6 +3742,7 @@ def test_batch_operation_metadata_matches_launcher() -> None:
         for dialog_cls in dialog_classes
     ]
     assert dialog_classes
+    assert imagetool_dialogs.AggregateDialog in dialog_classes
     assert imagetool_dialogs.EdgeCorrectionDialog not in dialog_classes
     assert imagetool_dialogs.ROIPathDialog not in dialog_classes
     assert imagetool_dialogs.ROIMaskDialog not in dialog_classes
@@ -4708,7 +4709,9 @@ def test_aggregate_placements_retain_one_raw_source_checkpoint(
         parent = manager._node_for_target(0)
         if filtered:
             tool.slicer_area.apply_filter_operation(NormalizeOperation(dims=("x",)))
-        expected = tool.slicer_area.displayed_data.qsel.mean(("x", "y"))
+        raw = tool.slicer_area._data
+        displayed = tool.slicer_area.displayed_data
+        expected = displayed.qsel.mean(("x", "y"))
 
         dialog = imagetool_dialogs.AggregateDialog(tool.slicer_area)
         qtbot.addWidget(dialog)
@@ -4720,13 +4723,6 @@ def test_aggregate_placements_retain_one_raw_source_checkpoint(
         dialog.accept()
         assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
 
-        store = manager._provenance_revisions
-        source_checkpoints = {
-            revision_id: data
-            for revision_id, data in store._data.items()
-            if data.shape == original.shape
-        }
-        assert len(source_checkpoints) == (0 if launch_mode == "nest" else 1)
         target = (
             parent
             if launch_mode == "replace"
@@ -4736,47 +4732,47 @@ def test_aggregate_placements_retain_one_raw_source_checkpoint(
         )
         xr.testing.assert_identical(target.current_public_data(), expected)
 
-        if launch_mode == "nest":
-            assert parent.current_revision_id is None
-            updated = original + 100.0
-            tool.slicer_area.replace_source_data(updated)
-            assert target._update_from_parent_source()
-            xr.testing.assert_identical(
-                target.current_public_data(), updated.qsel.mean(("x", "y"))
-            )
-            return
-
-        source_revision_id, checkpoint = next(iter(source_checkpoints.items()))
-        xr.testing.assert_identical(checkpoint, original)
-        assert not np.shares_memory(checkpoint.data, source.data)
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        result_id = graph.source_revision(target.uid)
+        lineage = graph.recorded_lineage(result_id)
+        (raw_id,) = (rev.revision_id for rev in lineage if rev.checkpointed)
+        displayed_id = lineage[-2].revision_id
+        assert (raw_id != displayed_id) == filtered
+        assert lineage[-1].producer.inputs == (("data", displayed_id),)
+        assert np.shares_memory(store._data[raw_id].data, raw.data)
+        assert np.shares_memory(store._data[displayed_id].data, displayed.data)
+        assert not np.shares_memory(store._data[raw_id].data, source.data)
+        xr.testing.assert_identical(graph.data(displayed_id), displayed)
         provenance = target.provenance_spec
         assert provenance is not None
-        assert provenance.replay_inputs[0].revision_id == source_revision_id
-        if launch_mode == "replace":
-            current_revision = store.get(parent.current_revision_id)
-            assert current_revision is not None
-            assert current_revision.primary_revision_id == source_revision_id
-        else:
-            assert parent.current_revision_id == source_revision_id
+        assert provenance.replay_inputs[0].revision_id == displayed_id
+        if launch_mode != "replace":
+            assert graph.source_revision(parent.uid) == raw_id
+            assert graph.current_revision(parent.uid) == displayed_id
             dialog.accept()
-            assert (
-                len(
-                    [
-                        data
-                        for data in store._data.values()
-                        if data.shape == original.shape
-                    ]
-                )
-                == 1
+            other = manager._node_for_target(
+                parent._childtool_indices[1] if launch_mode == "nest" else 2
             )
-            assert manager._node_for_target(2).provenance_spec == provenance
+            assert other.provenance_spec == provenance
+        assert {
+            key for key, data in store._data.items() if data.shape == original.shape
+        } == {raw_id, displayed_id}
 
         source.values[...] = -100.0
-        xr.testing.assert_identical(store.resolve_data(source_revision_id), original)
+        xr.testing.assert_identical(store.resolve_data(raw_id), original)
         replayed = manager._provenance_edit_controller._replay_candidate_result(
             target, "display", provenance
         ).data
         xr.testing.assert_identical(replayed, expected)
+        if launch_mode != "replace":
+            updated = original + 100.0
+            tool.slicer_area.replace_source_data(updated)
+            assert graph.is_stale(target.uid)
+            graph.refresh(target.uid)
+            xr.testing.assert_identical(
+                target.current_public_data(), updated.qsel.mean(("x", "y"))
+            )
 
 
 @pytest.mark.parametrize("launch_mode", ["replace", "nest", "detach"])
@@ -4832,13 +4828,16 @@ def test_batch_transform_placements(
                     expected_data.rename(None),
                 )
 
-        assert len(
-            [
-                data
-                for data in manager._provenance_revisions._data.values()
-                if data.shape == data0.shape
-            ]
-        ) == (0 if launch_mode == "nest" else 2)
+        assert (
+            len(
+                [
+                    data
+                    for data in manager._provenance_revisions._data.values()
+                    if data.shape == data0.shape
+                ]
+            )
+            == 2
+        )
 
 
 def test_batch_sortby_transform_replace(
@@ -5252,16 +5251,27 @@ def test_batch_filter_applies_in_place_only(
             xarray.testing.assert_identical(area.displayed_data, area._data)
 
 
-def test_batch_transform_preflight_failure_leaves_all_targets_unchanged(
+@pytest.mark.parametrize(
+    ("dims", "target", "message"),
+    [
+        (("x", "other"), 1, "Missing dimensions ['y']"),
+        (("x", "y"), 1, "Leave at least one dimension"),
+        (("x", "y"), 0, "Leave at least one dimension"),
+    ],
+)
+def test_batch_aggregate_preflight_failure_leaves_all_targets_unchanged(
     qtbot,
     monkeypatch,
+    dims,
+    target,
+    message,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
     messages = _block_message_dialog(monkeypatch)
-    data0 = _batch_volume("scan0")
-    data1 = _batch_volume("scan1", dims=("x", "other", "z"), offset=100.0)
+    data0 = _batch_data("scan0") if target == 0 else _batch_volume("scan0")
+    data1 = _batch_data("scan1", dims=dims, offset=100.0)
 
     with manager_context() as manager:
         manager.show()
@@ -5272,10 +5282,22 @@ def test_batch_transform_preflight_failure_leaves_all_targets_unchanged(
             manager.get_imagetool(0).slicer_area,
             batch_manager=manager,
         )
+        qtbot.addWidget(dialog)
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("replace")
+        )
+        dialog.dim_checks["x"].setChecked(True)
         dialog.dim_checks["y"].setChecked(True)
-
-        assert not manager.apply_batch_transform_dialog(dialog, "replace")
-        assert messages
+        graph = manager._operations.graph
+        original = graph.entry_ids, graph.revision_ids
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+        ((_, details),) = messages
+        assert (
+            manager._node_for_target(target).display_text in details["informative_text"]
+        )
+        assert message in details["informative_text"]
+        assert (graph.entry_ids, graph.revision_ids) == original
         xarray.testing.assert_identical(
             manager.get_imagetool(0).slicer_area._data.rename(None),
             data0.rename(None),
@@ -5367,6 +5389,7 @@ def test_batch_add_coord_duplicate_target_aborts_all_unchanged(
 def test_batch_nonuniform_inputs_keep_physical_data_and_provenance(
     qtbot,
     tmp_path,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -5392,22 +5415,29 @@ def test_batch_nonuniform_inputs_keep_physical_data_and_provenance(
         assert manager.apply_batch_transform_dialog(dialog, "nest")
 
         checkpoints = []
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel, "_checkpoint_name", lambda *_args: "data"
+        )
         for index, source in enumerate((uniform, nonuniform)):
             parent = manager._tool_graph.root_wrappers[index]
             child = manager._child_node(parent._childtool_indices[0])
-            spec = child.source_spec
+            spec = child.provenance_spec
             assert spec is not None
             assert [op.op for op in spec.operations] == ["qsel_aggregate"]
+            assert spec.replay_inputs[0].revision_id == parent.current_revision_id
             expected = source.qsel.mean("y")
             xr.testing.assert_identical(parent.current_source_data(), source)
             xr.testing.assert_identical(child.current_source_data(), expected)
-            code = spec.display_code(parent_data=source)
-            assert code is not None
+            manager._set_metadata_node(child)
+            manager._copy_full_derivation_code()
+            code = copied.pop()
             assert "_idx" not in code
             assert "restore_nonuniform" not in code
             assert "restore_nonuniform" not in spec.model_dump_json()
             xr.testing.assert_identical(
-                _exec_generated_code(code, {"data": source})["derived"], expected
+                _exec_generated_code(code, {"data": source})["aggregated"], expected
             )
             for node, data in ((parent, source), (child, expected)):
                 revision_id = node.revision_id_for_role("source")

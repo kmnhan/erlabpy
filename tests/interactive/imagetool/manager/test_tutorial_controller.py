@@ -256,9 +256,9 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
     from erlab._provenance._model import ReplayStep, stamp_operation_group
     from erlab._provenance._operations import (
         AffineCoordOperation,
-        AverageOperation,
         KspaceConvertOperation,
         KspaceSetNormalOperation,
+        QSelAggregationOperation,
     )
     from erlab.interactive.imagetool import _kspace_conversion
     from erlab.interactive.imagetool.manager import _details_panel
@@ -325,7 +325,7 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
     set_operations(expected)
     assert controller._provenance_steps_on_clipboard()
 
-    set_operations((AverageOperation(dims=("eV",)),))
+    set_operations((QSelAggregationOperation(dims=("eV",)),))
     assert not controller._provenance_steps_on_clipboard()
     menu = QtWidgets.QMenu(manager)
     event = QtCore.QEvent(QtCore.QEvent.Type.MouseButtonPress)

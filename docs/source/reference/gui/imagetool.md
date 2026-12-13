@@ -254,7 +254,9 @@ top-level row, or replace the current row.
   {meth}`xarray.DataArray.qsel`, {meth}`xarray.DataArray.sel`, or
   {meth}`xarray.DataArray.isel`.
 - {menuselection}`Edit --> Aggregate…` reduces selected dimensions with mean, minimum,
-  maximum, or sum.
+  maximum, or sum. Numeric coordinates that depend on these dimensions always
+  use the mean. For example, if you sum the intensity over an energy range,
+  the result keeps the mean energy as a coordinate.
 - {menuselection}`Edit --> Interpolate…` interpolates with `linear` or `nearest`.
   In {guilabel}`Custom Grid`, set the target coordinate values for a dimension.
   In {guilabel}`From ImageTool`, select another ImageTool from the Manager tree.

@@ -36,7 +36,6 @@ from erlab._provenance._operations import (
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
-    AverageOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
     CorrectWithEdgeOperation,
@@ -2365,10 +2364,8 @@ class RotationDialog(DataTransformDialog):
 class AggregateDialog(DataTransformDialog):
     title = "Aggregate Over Dimensions"
     enable_copy = True
-    operation_types = (
-        AverageOperation,
-        QSelAggregationOperation,
-    )
+    operation_types = (QSelAggregationOperation,)
+    _graph_output_name = "aggregated"
 
     def setup_widgets(self) -> None:
         dim_group = QtWidgets.QGroupBox("Dimensions")
@@ -2376,6 +2373,7 @@ class AggregateDialog(DataTransformDialog):
         dim_group.setLayout(dim_layout)
 
         self.dim_checks: dict[Hashable, QtWidgets.QCheckBox] = {}
+        self._restored_dims: tuple[Hashable, ...] = ()
 
         for d in self.data.dims:
             self.dim_checks[d] = QtWidgets.QCheckBox(str(d))
@@ -2389,48 +2387,51 @@ class AggregateDialog(DataTransformDialog):
 
     @property
     def _target_dims(self) -> tuple[Hashable, ...]:
-        return tuple(k for k, v in self.dim_checks.items() if v.isChecked())
+        selected = tuple(
+            dim for dim, check in self.dim_checks.items() if check.isChecked()
+        )
+        # The checkboxes show the input order. A reducer edit must keep the
+        # dimension order recorded by a console call or a previous layout.
+        if set(selected) == set(self._restored_dims):
+            return self._restored_dims
+        return selected
 
     @property
     def _reducer(self) -> typing.Literal["mean", "min", "max", "sum"]:
         return _current_reducer(self.reducer_combo)
 
-    def source_transform_operation(
-        self,
-    ) -> ToolProvenanceOperation:
-        if not self._target_dims:
+    def source_transform_operation(self) -> QSelAggregationOperation:
+        dims = self._target_dims
+        if not dims:
             raise ValueError("No dimensions selected")
-        return QSelAggregationOperation(
-            dims=self._target_dims,
-            func=self._reducer,
-        )
+        return QSelAggregationOperation(dims=dims, func=self._reducer)
 
     def restore_transform_operation(
         self,
         operation: ToolProvenanceOperation,
     ) -> None:
-        if isinstance(
-            operation,
-            AverageOperation,
-        ):
-            dims = operation.dims
-            func = "mean"
-        elif isinstance(
-            operation,
-            QSelAggregationOperation,
-        ):
-            dims = operation.dims
-            func = operation.func
-        else:
+        if not isinstance(operation, QSelAggregationOperation):
             return
         for check in self.dim_checks.values():
             check.setChecked(False)
-        for dim in dims:
+        for dim in operation.dims:
             if dim not in self.dim_checks:
                 raise ValueError(f"Dimension {dim!r} is not available")
             self.dim_checks[dim].setChecked(True)
-        if not _set_combo_data(self.reducer_combo, func):
-            raise ValueError(f"Reducer {func!r} is not available")
+        if not _set_combo_data(self.reducer_combo, operation.func):
+            raise ValueError(f"Reducer {operation.func!r} is not available")
+        self._restored_dims = operation.dims
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        dims = self._target_dims
+        missing = [dim for dim in dims if dim not in data.dims]
+        if missing:
+            raise ValueError(
+                f"Missing dimensions {missing!r}. "
+                "Select dimensions available in all inputs."
+            )
+        if data.ndim <= len(dims):
+            raise ValueError("Leave at least one dimension to display the result.")
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -2442,14 +2443,12 @@ class AggregateDialog(DataTransformDialog):
             )
             return
 
-        if (self.data.ndim - len(self._target_dims)) < 1:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Not Enough Dimensions Left",
-                "Data must have at least 1 dimension after aggregation to be "
-                "displayed.",
-            )
-            return
+        if self.batch_manager is None:
+            try:
+                self.preflight_data(self.data)
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(self, "Invalid Dimensions", str(exc))
+                return
 
         super().accept()
 

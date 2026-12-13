@@ -44,6 +44,7 @@ from erlab._provenance._model import (
     compose_display_provenance,
     file_load,
     full_data,
+    parse_tool_provenance_operation,
     script,
     selection,
 )
@@ -53,7 +54,6 @@ from erlab._provenance._operations import (
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
-    AverageOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
     DivideByCoordOperation,
@@ -4984,7 +4984,7 @@ def test_itool_provenance_reload_rejects_incomplete_or_invalid_replay(
         seed_code=safe_seed,
         active_name="derived",
         file_load_source=safe_load_source,
-    ).append_replay_stage(full_data(AverageOperation(dims=("x",))))
+    ).append_replay_stage(full_data(QSelAggregationOperation(dims=("x",))))
     win.set_provenance_spec(safe_script_spec)
     assert win.slicer_area.reloadable
     assert win.slicer_area._provenance_reload_unavailable_reason() is None
@@ -11240,7 +11240,7 @@ def test_itool_aggregate_sum(qtbot, accept_dialog) -> None:
     win.close()
 
 
-@pytest.mark.parametrize("reducer", ["mean", "sum"])
+@pytest.mark.parametrize("reducer", ["mean", "min", "max", "sum"])
 @pytest.mark.parametrize("dim", ["x", "y"])
 def test_aggregate_uses_physical_nonuniform_dimensions(qtbot, reducer, dim) -> None:
     data = xr.DataArray(
@@ -12330,7 +12330,7 @@ def _restore_dialog_data() -> xr.DataArray:
     [
         (
             AggregateDialog,
-            AverageOperation(dims=("x",)),
+            parse_tool_provenance_operation({"op": "average", "dims": ["x"]}),
             QSelAggregationOperation(dims=("x",), func="mean"),
         ),
         (
@@ -12494,6 +12494,25 @@ def test_transform_dialog_restore_operation_roundtrip(
 
     dialog.close()
     win.close()
+
+
+def test_aggregate_edit_preserves_recorded_dimension_order(qtbot) -> None:
+    data = _restore_dialog_data().expand_dims(z=[0.0, 1.0])
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = AggregateDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(dialog)
+    dialog.restore_transform_operation(
+        parse_tool_provenance_operation({"op": "average", "dims": ["y", "x"]})
+    )
+    _set_combo_data(dialog.reducer_combo, "sum")
+    assert dialog.source_transform_operation() == QSelAggregationOperation(
+        dims=("y", "x"), func="sum"
+    )
+    dialog.dim_checks["x"].setChecked(False)
+    assert dialog.source_transform_operation() == QSelAggregationOperation(
+        dims=("y",), func="sum"
+    )
 
 
 def test_assign_coords_restore_scalar_offset_requires_coordinate(qtbot) -> None:

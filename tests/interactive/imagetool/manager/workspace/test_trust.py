@@ -28,9 +28,9 @@ from erlab._provenance._model import (
     selection,
 )
 from erlab._provenance._operations import (
-    AverageOperation,
     IselOperation,
     ModelFitOperation,
+    QSelAggregationOperation,
     ScriptCodeOperation,
     _ModelFitParameterSpec,
 )
@@ -2558,7 +2558,7 @@ def test_current_workspace_manifest_includes_distinct_pending_itool_provenance(
     data = xr.DataArray(np.arange(3.0), dims="x", name="data")
     tool = ImageTool(data)
     qtbot.addWidget(tool)
-    safe = full_data(AverageOperation(dims=("x",)))
+    safe = full_data(QSelAggregationOperation(dims=("x",)))
     executable = _script_source()
     attrs = {
         "manager_node_provenance_spec": safe.model_dump_json(),
@@ -2650,7 +2650,7 @@ def test_provenance_manifest_ignores_safe_pipeline_and_review_state() -> None:
             active_name="derived",
             steps=(
                 ReplayStep(
-                    operation=AverageOperation(dims=(average_dim,)),
+                    operation=QSelAggregationOperation(dims=(average_dim,)),
                     input_policy="current",
                 ),
             ),

@@ -1897,20 +1897,18 @@ def parse_tool_provenance_operation(
     if not isinstance(op, str):
         raise TypeError("Serialized provenance operations must include a string `op`")
 
-    _ensure_operation_catalog_loaded()
-    operation_type = _OPERATION_TYPES.get(op)
-    if operation_type is None:
-        raise ValueError(
-            f"Unknown provenance operation {op!r}; "
-            f"expected one of {sorted(_OPERATION_TYPES)}"
-        )
     payload = dict(value)
-    if op == "script_code" and isinstance(payload.get("code"), str):
+    if op == "average":
+        if "func" in payload:
+            raise ValueError("A saved average operation cannot specify a reducer")
+        op = payload["op"] = "qsel_aggregate"
+        payload["func"] = "mean"
+    elif op == "script_code" and isinstance(payload.get("code"), str):
         original_code = payload["code"]
         payload["code"] = _migrate_legacy_nonuniform_restore_code(original_code)
         if payload["code"] != original_code:
             payload["uses_implicit_framework_imports"] = True
-    return operation_type.model_validate(payload)
+    return _operation_type(op).model_validate(payload)
 
 
 def _normalize_legacy_display_operation(
@@ -1921,7 +1919,6 @@ def _normalize_legacy_display_operation(
     operation = parse_tool_provenance_operation(value)
     # Averaging and coordinate edits retain their meaning after dimension renaming.
     fields = {
-        "average": "dims",
         "qsel_aggregate": "dims",
         "assign_coords": "coord_name",
     }

@@ -49,7 +49,6 @@ from erlab._provenance._model import (
     selection,
 )
 from erlab._provenance._operations import (
-    AverageOperation,
     CoarsenOperation,
     ConcatOperation,
     CorrectWithEdgeOperation,
@@ -60,6 +59,7 @@ from erlab._provenance._operations import (
     IselOperation,
     KspaceWorkFunctionOperation,
     ModelFitOperation,
+    QSelAggregationOperation,
     QSelOperation,
     RenameOperation,
     RotateOperation,
@@ -288,7 +288,7 @@ def test_concrete_bound_input_operation_replays_without_stored_code() -> None:
 
     replaced = reparsed._replace_operation_ref(
         _ProvenanceStepRef("operation", operation_index=0),
-        (AverageOperation(dims=("y",)),),
+        (QSelAggregationOperation(dims=("y",)),),
     )
     assert tuple(item.name for item in replaced.script_inputs) == ("data",)
 
@@ -322,7 +322,7 @@ def test_saved_manager_concat_migrates_to_bound_operation() -> None:
     migrated = parse_tool_provenance_spec(original.model_dump(mode="json"))
     assert migrated is not None
     assert isinstance(migrated.operations[0], ConcatOperation)
-    assert isinstance(migrated.operations[1], AverageOperation)
+    assert migrated.operations[1] == QSelAggregationOperation(dims=("y",), func="mean")
     assert migrated.operations[0].group == group
     assert migrated.script_inputs == inputs
     assert migrated.primary_input == "right"
@@ -494,7 +494,7 @@ def test_nested_saved_concat_uses_the_same_deserialize_boundary() -> None:
         script_inputs=(ScriptInput(name="left"), ScriptInput(name="right")),
     )
     outer = recipe(
-        ReplayStep(operation=AverageOperation(dims=("y",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("y",))),
         start_label="Average concat",
         active_name="averaged",
         primary_input="combined",
@@ -523,7 +523,7 @@ def test_bound_input_step_validates_its_slots_and_primary_input() -> None:
     with pytest.raises(ValueError, match="must match the operation input slots"):
         step.model_copy(update={"input_bindings": {}})
     with pytest.raises(ValueError, match="must match the operation input slots"):
-        step.model_copy(update={"operation": AverageOperation(dims=("x",))})
+        step.model_copy(update={"operation": QSelAggregationOperation(dims=("x",))})
     with pytest.raises(ValueError, match="must match the operation input slots"):
         ReplayStep.model_validate({"operation": operation, "input_bindings": None})
     with pytest.raises(TypeError, match="must be a mapping"):
@@ -633,7 +633,7 @@ def test_recipe_is_a_code_free_concrete_authoring_boundary() -> None:
     with pytest.raises(ValueError, match="require direct replay steps"):
         recipe(
             ReplayStep(
-                operation=AverageOperation(dims=("x",)),
+                operation=QSelAggregationOperation(dims=("x",)),
                 input_policy="current",
             ),
             start_label="Context-backed operation",
@@ -1130,7 +1130,7 @@ class Child(Base, metaclass=data_5):
     with pytest.raises(ReplayGraphError, match="no replay code"):
         _validate_script_provenance(
             script(
-                AverageOperation(dims=("x",)),
+                QSelAggregationOperation(dims=("x",)),
                 start_label="Run script",
                 active_name="derived",
             )
@@ -1188,7 +1188,7 @@ class Child(Base, metaclass=data_5):
                 replay_stages=(
                     ReplayStage(
                         source_kind="full_data",
-                        operations=(AverageOperation(dims=("x",)),),
+                        operations=(QSelAggregationOperation(dims=("x",)),),
                     ),
                 ),
             )
@@ -1666,7 +1666,7 @@ def test_rebuild_recipe_does_not_copy_unused_resolved_inputs(
     live = source_spec.apply(source) if input_role == "resolved" else source
     expected = source if input_role == "raw" else source_spec.apply(source)
     spec = recipe(
-        ReplayStep(operation=AverageOperation(dims=("x",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
         start_label="Average input",
         active_name="averaged",
         script_inputs=(owner,),
@@ -1952,7 +1952,7 @@ def test_rebuild_script_provenance_cache_separates_live_inputs(
 
     def nested(node_uid, data_role):
         return script(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             start_label="Average input",
             active_name="data_0",
             script_inputs=(
@@ -2004,7 +2004,7 @@ def test_rebuild_cache_separates_live_input_source_transforms() -> None:
     def nested(start: int) -> ToolProvenanceSpec:
         source_spec = selection(IselOperation(kwargs={"x": slice(start, start + 2)}))
         return script(
-            AverageOperation(dims=("y",)),
+            QSelAggregationOperation(dims=("y",)),
             start_label="Average selected input",
             active_name="data",
             script_inputs=(
@@ -2060,7 +2060,7 @@ def test_replay_cache_uses_resolved_live_input_snapshot() -> None:
         node_uid="shared-node",
     )
     spec = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Average input",
         active_name="data_0",
         script_inputs=(live_input,),
@@ -2088,7 +2088,7 @@ def test_replay_cache_separates_anonymous_external_inputs() -> None:
 
     for script_inputs in ((), (ScriptInput(name="data"),)):
         spec = script(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             start_label="Average input",
             seed_code="result = data",
             active_name="result",
@@ -2525,7 +2525,7 @@ def test_rebuild_cache_separates_detached_recorded_inputs(
 
     def nested(path):
         return script(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             start_label="Average input",
             active_name="data_0",
             script_inputs=(
@@ -2940,7 +2940,7 @@ def test_replay_graph_emits_shared_file_and_operation_prefix(
     path = tmp_path / "polarization.nc"
     source = _polarization_source(path)
     file_spec = _file_spec(path)
-    shared_stage = full_data(AverageOperation(dims=("k",)))
+    shared_stage = full_data(QSelAggregationOperation(dims=("k",)))
     left_stage = selection(
         SelOperation(kwargs={"pol": "LH"}),
         SqueezeOperation(),
@@ -3216,7 +3216,7 @@ def test_replay_graph_replays_script_with_preserved_file_steps(
     )
     source.to_netcdf(path)
     file_spec = _file_spec(path).append_replay_stage(
-        full_data(AverageOperation(dims=("x",)))
+        full_data(QSelAggregationOperation(dims=("x",)))
     )
     local = script(
         ScriptCodeOperation(
@@ -3231,11 +3231,13 @@ def test_replay_graph_replays_script_with_preserved_file_steps(
     spec = compose_full_provenance(file_spec, local)
     assert spec is not None
     assert spec.kind == "script"
-    assert any(isinstance(step.operation, AverageOperation) for step in spec.steps)
+    assert any(
+        isinstance(step.operation, QSelAggregationOperation) for step in spec.steps
+    )
 
     replayed = replay_script_provenance(spec, {}, authorize=_authorize_execution)
 
-    expected_input = AverageOperation(dims=("x",)).apply(source)
+    expected_input = QSelAggregationOperation(dims=("x",)).apply(source)
     xr.testing.assert_identical(replayed, expected_input - expected_input.mean())
     code = typing.cast("str", spec.display_code())
     assert code.count("xr.load_dataarray") == 1
@@ -3314,7 +3316,9 @@ def test_replay_graph_composes_local_script_stage_after_script_parent() -> None:
         start_label="Run local script",
         active_name="result",
         replay_stages=(
-            ReplayStage.from_source_spec(full_data(AverageOperation(dims=("x",)))),
+            ReplayStage.from_source_spec(
+                full_data(QSelAggregationOperation(dims=("x",)))
+            ),
         ),
     )
 
@@ -3323,7 +3327,7 @@ def test_replay_graph_composes_local_script_stage_after_script_parent() -> None:
     assert spec.kind == "script"
     assert [operation.op for operation in spec.operations] == [
         "script_code",
-        "average",
+        "qsel_aggregate",
         "script_code",
     ]
 
@@ -3593,7 +3597,7 @@ def test_replay_graph_handles_structured_script_operations(
     )
     data.to_netcdf(path)
     spec = script(
-        AverageOperation(dims=("alpha",)),
+        QSelAggregationOperation(dims=("alpha",)),
         start_label="Run script",
         seed_code="avg = data_0",
         active_name="avg",
@@ -3657,7 +3661,7 @@ def test_replay_graph_emits_structured_script_operation_without_identity_relays(
 def test_replay_graph_preserves_script_inputs_after_structured_operation() -> None:
     data = xr.DataArray(np.arange(3.0), dims=("x",))
     spec = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         ScriptCodeOperation(
             label="Use original input",
             code="derived = derived + data_0.qsel.average('x')",
@@ -3690,7 +3694,7 @@ def test_replay_graph_preserves_script_inputs_after_structured_operation() -> No
 def test_replay_graph_keeps_structured_operations_in_opaque_script() -> None:
     data = xr.DataArray(np.arange(3.0), dims=("x",))
     spec = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         ScriptCodeOperation(
             label="Use temp",
             code="derived = derived + tmp.qsel.average('x') + data_0.qsel.average('x')",
@@ -3790,7 +3794,7 @@ def test_replay_graph_shares_structured_console_alias_prefixes(
     path = tmp_path / "polarization.nc"
     source = _polarization_source(path)
     averaged = script(
-        AverageOperation(dims=("k",)),
+        QSelAggregationOperation(dims=("k",)),
         start_label="Run script",
         seed_code="avg = data_0",
         active_name="avg",
@@ -3820,7 +3824,8 @@ def test_replay_graph_shares_structured_console_alias_prefixes(
     assert code.count(".copy(deep=True)") == 2
     assert (
         sum(
-            node.kind == "operation" and node.payload["operation"].op == "average"
+            node.kind == "operation"
+            and node.payload["operation"].op == "qsel_aggregate"
             for node in graph.nodes
         )
         == 1
@@ -6386,7 +6391,7 @@ def test_replay_graph_execution_matches_emitted_code(tmp_path: pathlib.Path) -> 
     source.to_netcdf(path)
     spec = compose_full_provenance(
         _file_spec(path),
-        full_data(AverageOperation(dims=("y",))),
+        full_data(QSelAggregationOperation(dims=("y",))),
     )
     assert spec is not None
 
@@ -6827,7 +6832,7 @@ def test_selected_steps_code_preserves_script_inputs_and_function_scope(
                 ),
             )
         ),
-        ReplayStep(operation=AverageOperation(dims=("x",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
     )
 
     code = selected_steps_code(
@@ -8861,10 +8866,14 @@ def test_selected_notebook_scopes_reserve_emitted_extension_bindings(
 def test_selected_notebook_scopes_forward_captured_source_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def expression_code(self, input_name, *, source_name=None):
+    def expression_code_with_inputs(self, input_name, inputs, *, source_name=None):
         return f"({input_name} + {source_name}).qsel.mean('x')"
 
-    monkeypatch.setattr(AverageOperation, "expression_code", expression_code)
+    monkeypatch.setattr(
+        QSelAggregationOperation,
+        "expression_code_with_inputs",
+        expression_code_with_inputs,
+    )
     source = xr.DataArray(np.arange(6.0).reshape(3, 2), dims=("x", "y"))
     first = selected_steps_spec(
         (
@@ -8889,7 +8898,7 @@ def test_selected_notebook_scopes_forward_captured_source_names(
         output_name="derived",
     )
     last = selected_steps_spec(
-        (ReplayStep(operation=AverageOperation(dims=("x",))),),
+        (ReplayStep(operation=QSelAggregationOperation(dims=("x",))),),
         input_name="data",
         output_name="result",
     )
@@ -9280,7 +9289,7 @@ def test_composed_primary_source_runs_once(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "composed-source.nc"
     raw.to_netcdf(path)
     local = recipe(
-        ReplayStep(operation=AverageOperation(dims=("y",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("y",))),
         start_label="Average source",
         active_name="average",
         primary_input="data",

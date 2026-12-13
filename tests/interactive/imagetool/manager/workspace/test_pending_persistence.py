@@ -29,9 +29,9 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
-    AverageOperation,
     ImageToolSelectionSourceBinding,
     IselOperation,
+    QSelAggregationOperation,
 )
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import itool
@@ -1247,7 +1247,7 @@ def test_manager_pending_memory_file_source_full_code_uses_saved_load_code(
 
         node = manager._tool_graph.root_wrappers[0]
         node.set_detached_provenance(
-            full_data(AverageOperation(dims=("alpha",))),
+            full_data(QSelAggregationOperation(dims=("alpha",))),
             replay_source_data=None,
         )
 

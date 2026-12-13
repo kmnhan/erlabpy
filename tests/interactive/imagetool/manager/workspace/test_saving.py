@@ -8686,7 +8686,7 @@ def test_workspace_source_ownership_follows_promoted_lazy_window(
 def test_memory_checkpoint_replays_float32_mean_after_reopen(
     manager_context, monkeypatch, tmp_path
 ):
-    from erlab._provenance._operations import AverageOperation
+    from erlab._provenance._operations import QSelAggregationOperation
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
     from erlab.interactive.imagetool.manager._workspace import _revisions
 
@@ -8698,7 +8698,7 @@ def test_memory_checkpoint_replays_float32_mean_after_reopen(
         source = manager._node_for_target(0).uid
         with xr.set_options(use_numbagg=True):
             uid = manager._operations.submit(
-                AverageOperation(dims=("z",)),
+                QSelAggregationOperation(dims=("z",)),
                 {"data": Follow(source, "displayed")},
                 placement="detach",
                 make_window=lambda data: itool(data, manager=False, execute=False),

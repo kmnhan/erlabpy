@@ -264,6 +264,38 @@ def test_document_preserves_ordered_slots_and_reads_checkpoints_on_demand(graph)
     assert len(reads) == 2
 
 
+def test_document_restores_legacy_average_as_qsel_mean(graph) -> None:
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import QSelAggregationOperation
+
+    data = xr.DataArray([[1, 2], [4, 5]], dims=("x", "y"), coords={"x": [2, 6]})
+    graph.add_source("A", data)
+    mean = QSelAggregationOperation(dims=("x",), func="mean")
+    key = graph.derive("B", Recipe.bind(mean, Follow("A")))
+    document = GraphDocument.capture(graph)
+    payload = document.model_dump(mode="json")
+    (call,) = payload["calculations"]
+    call["operation"] = {"op": "average", "dims": call["operation"]["dims"]}
+
+    restored = ProvenanceGraph()
+    GraphDocument.model_validate(payload).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    assert restored.revision(key).producer.operation == mean
+    assert GraphDocument.capture(restored).model_dump(
+        mode="json"
+    ) == document.model_dump(mode="json")
+    restored.replace("A", Recipe.bind(Scale(factor=2), Follow("A")))
+    xr.testing.assert_identical(
+        restored.data(restored.refresh("B")), (data * 2).qsel.mean("x")
+    )
+
+
 def test_cycle_checks_apply_to_followed_entries_only(graph) -> None:
     from erlab._provenance import Pin
 

@@ -32,6 +32,7 @@ from erlab._provenance._model import (
     _ProvenanceStepRef,
     compose_full_provenance,
     full_data,
+    public_data,
     script,
     stamp_operation_group,
 )
@@ -59,6 +60,7 @@ from erlab.interactive.imagetool._provenance._trust import (
     script_replay_source_input_names,
 )
 from erlab.interactive.imagetool.dialogs import (
+    AggregateDialog,
     RotationDialog,
     SortByDialog,
     SymmetrizeDialog,
@@ -3849,8 +3851,6 @@ def test_refresh_interpolation_from_a_stale_source_linked_child(
 
 
 def test_aggregate_replace_keeps_live_interpolation(qtbot, manager_context):
-    from erlab.interactive.imagetool.dialogs import AggregateDialog
-
     scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
     grid = scan.assign_coords(x=[0.0, 0.8, 2.0]).rename("grid")
     with manager_context() as manager:
@@ -3937,6 +3937,16 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
         ),
         (ThinDialog, ThinOperation(mode="global", factor=2), "thinned"),
         (ThinDialog, ThinOperation(mode="per_dim", factors={"y": 3}), "thinned"),
+        (
+            AggregateDialog,
+            QSelAggregationOperation(dims=("x",), func="mean"),
+            "aggregated",
+        ),
+        (
+            AggregateDialog,
+            QSelAggregationOperation(dims=("x",), func="sum"),
+            "aggregated",
+        ),
     ],
 )
 def test_transform_submits_displayed_input_once(
@@ -3973,12 +3983,16 @@ def test_transform_submits_displayed_input_once(
     )
 
     transform = getattr(erlab.analysis.transform, operation.op, operation.op)
+    if isinstance(operation, QSelAggregationOperation):
+        transform = f"qsel.{operation.func}"
 
     def calculate(data):
         if isinstance(operation, SortByOperation):
             return data.sortby(["priority", "x"], ascending=False)
         if isinstance(operation, ThinOperation):
             return data.thin(2) if operation.mode == "global" else data.thin(y=3)
+        if isinstance(operation, QSelAggregationOperation):
+            return getattr(data.qsel, operation.func)("x")
         return transform(data, **operation.kwargs)
 
     evaluate = Call.evaluate
@@ -4026,7 +4040,7 @@ def test_transform_submits_displayed_input_once(
         xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
         _assert_transform_copy(manager, result, output_name, expected, monkeypatch)
         if placement == "detach" and isinstance(
-            operation, (SortByOperation, ThinOperation)
+            operation, (SortByOperation, ThinOperation, QSelAggregationOperation)
         ):
             updated = (displayed + 10).rename(displayed.name)
             if isinstance(operation, SortByOperation):
@@ -5555,11 +5569,11 @@ def test_paste_preserves_live_interpolation(
 
 @pytest.mark.parametrize("reload_file", [False, True], ids=["refresh", "reload"])
 @pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
-def test_graph_updates_through_legacy_aggregate(
-    qtbot, manager_context, tmp_path, reload_file, reopen
+@pytest.mark.parametrize("legacy", [False, True], ids=["graph", "parent_link"])
+def test_graph_updates_through_aggregate(
+    qtbot, manager_context, tmp_path, reload_file, reopen, legacy
 ):
     from erlab._provenance._operations import InterpolationFromInputOperation
-    from erlab.interactive.imagetool.dialogs import AggregateDialog
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
     dims = ("x", "y", "z")
@@ -5598,16 +5612,29 @@ def test_graph_updates_through_legacy_aggregate(
                 qtbot, source, grid, placement="detach"
             ).accept()
             upstream = manager._node_for_target(2)
-        dialog = AggregateDialog(upstream.slicer_area)
-        qtbot.addWidget(dialog)
-        _set_aggregate(dialog, dims=("x",), func="mean")
-        dialog.launch_mode_combo.setCurrentIndex(
-            dialog.launch_mode_combo.findData("nest")
-        )
-        dialog.accept()
+        if legacy:
+            # Older workspaces keep the live link on the child.
+            result = upstream.slicer_area.displayed_data.qsel.mean("x")
+            manager.add_imagetool_child(
+                itool(result, manager=False, execute=False),
+                upstream.uid,
+                source_spec=public_data(QSelAggregationOperation(dims=("x",))),
+            )
+        else:
+            dialog = AggregateDialog(upstream.slicer_area)
+            qtbot.addWidget(dialog)
+            _set_aggregate(dialog, dims=("x",), func="mean")
+            dialog.launch_mode_combo.setCurrentIndex(
+                dialog.launch_mode_combo.findData("nest")
+            )
+            dialog.accept()
         (aggregate_uid,) = upstream._childtool_indices
         aggregate = manager._child_node(aggregate_uid)
-        assert aggregate.has_source_binding
+        assert aggregate.has_source_binding == legacy
+        if not legacy:
+            assert manager._operations.graph.followed_entries(aggregate_uid) == {
+                upstream.uid
+            }
         aggregate._set_source_auto_update(False)
         _managed_interpolation_dialog(
             qtbot, aggregate, grid, placement="detach"

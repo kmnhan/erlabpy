@@ -35,7 +35,6 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AffineCoordOperation,
     AssignAttrsOperation,
-    AverageOperation,
     DivideByCoordOperation,
     GaussianFilterOperation,
     InterpolationFromInputOperation,
@@ -43,6 +42,7 @@ from erlab._provenance._operations import (
     KspaceConvertOperation,
     KspaceSetNormalOperation,
     KspaceWorkFunctionOperation,
+    QSelAggregationOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
     SortByOperation,
@@ -179,7 +179,7 @@ def test_released_clipboard_normalizes_whole_display_operation_sequence(
         coords={"energy": [0.0, 0.2, 0.8, 1.4], "y": np.arange(3.0)},
     )
     operations = [
-        AverageOperation(dims=("energy_idx",)).model_dump(mode="json"),
+        {"op": "average", "dims": ["energy_idx"]},
         {
             "op": "restore_nonuniform_dims",
             "dimension_mapping": {"energy_idx": "energy"},
@@ -208,7 +208,7 @@ def test_released_clipboard_normalizes_whole_display_operation_sequence(
     )
     payload = manager_details_panel._provenance_step_clipboard_payload(mime)
     assert payload is not None
-    assert payload.operations == (AverageOperation(dims=("energy",)),)
+    assert payload.operations == (QSelAggregationOperation(dims=("energy",)),)
     pasted = full_data(*payload.operations)
     code = pasted.display_code(parent_data=data)
     assert code is not None
@@ -220,7 +220,7 @@ def test_released_clipboard_normalizes_whole_display_operation_sequence(
 
 
 def test_manager_provenance_step_clipboard_payload_validation() -> None:
-    operation_payload = AverageOperation(dims=("z",)).model_dump(mode="json")
+    operation_payload = QSelAggregationOperation(dims=("z",)).model_dump(mode="json")
     valid_payload = {
         "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
         "version": 2,
@@ -238,7 +238,9 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     )
     payload = manager_details_panel._provenance_step_clipboard_payload(mime_data)
     assert payload is not None
-    assert payload.steps == (ReplayStep(operation=AverageOperation(dims=("z",))),)
+    assert payload.steps == (
+        ReplayStep(operation=QSelAggregationOperation(dims=("z",))),
+    )
     assert payload.active_name == "derived"
     assert payload.primary_input is None
     assert payload.script_inputs == ()
@@ -275,7 +277,9 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     )
     v1_payload = manager_details_panel._provenance_step_clipboard_payload(v1_mime_data)
     assert v1_payload is not None
-    assert v1_payload.steps == (ReplayStep(operation=AverageOperation(dims=("z",))),)
+    assert v1_payload.steps == (
+        ReplayStep(operation=QSelAggregationOperation(dims=("z",))),
+    )
     assert v1_payload.primary_input is None
     assert v1_payload.script_inputs == ()
     assert v1_payload.source_manager_id is None
@@ -341,9 +345,9 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
         },
         {
             **canonical_payload,
-            "provenance_spec": full_data(AverageOperation(dims=("z",))).model_dump(
-                mode="json"
-            ),
+            "provenance_spec": full_data(
+                QSelAggregationOperation(dims=("z",))
+            ).model_dump(mode="json"),
         },
         {**canonical_payload, "source_manager_id": 1},
         {
@@ -460,7 +464,7 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
             start_label="Start script b",
             active_name="b",
         ),
-        missing_operation_row: full_data(AverageOperation(dims=("x",))),
+        missing_operation_row: full_data(QSelAggregationOperation(dims=("x",))),
         non_copyable_script_row: types.SimpleNamespace(
             kind="full",
             _operation_for_ref=lambda _ref: ScriptCodeOperation(
@@ -1004,7 +1008,7 @@ def test_manager_copy_selected_derivation_code_fallbacks(
         "_selected_derivation_step_payload",
         lambda: manager_details_panel._ProvenanceStepsClipboardPayload(
             spec=script(
-                AverageOperation(dims=("x",)),
+                QSelAggregationOperation(dims=("x",)),
                 start_label="Average data",
                 seed_code="derived = data",
                 active_name="derived",
@@ -1106,7 +1110,7 @@ def test_manager_paste_steps_validation_error_branches(
     monkeypatch.setattr(controller, "_show_unavailable", unavailable.append)
     controller.paste_steps(
         script(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             start_label="Copied average",
             active_name="derived",
         ),
@@ -1129,7 +1133,7 @@ def test_manager_paste_steps_validation_error_branches(
     with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure) as exc_info:
         controller._paste_structured_steps(
             node,
-            (AverageOperation(dims=("x",)),),
+            (QSelAggregationOperation(dims=("x",)),),
         )
     assert "pasted provenance steps" in exc_info.value.where
 
@@ -1173,7 +1177,7 @@ def test_manager_paste_detached_steps_uses_replay_spec_fallback(
 ) -> None:
     data = _provenance_paste_test_data()
     replay_source = data.copy(deep=True)
-    local = full_data(AverageOperation(dims=("z",)))
+    local = full_data(QSelAggregationOperation(dims=("z",)))
     controller = _fake_edit_controller(None, metadata_uid=None)
     replaced: list[
         tuple[xr.DataArray, ToolProvenanceSpec, bool, xr.DataArray | None]
@@ -1235,7 +1239,7 @@ def test_manager_can_delete_row_reports_unavailable_branches(
     assert reason
 
     source_child = _fake_edit_node(
-        full_data(AverageOperation(dims=("x",))),
+        full_data(QSelAggregationOperation(dims=("x",))),
         parent_uid="parent",
         source_spec=full_data(),
     )
@@ -1257,7 +1261,7 @@ def test_manager_can_delete_row_reports_unavailable_branches(
         ),
     )
     controller = _fake_edit_controller(
-        _fake_edit_node(full_data(AverageOperation(dims=("x",))))
+        _fake_edit_node(full_data(QSelAggregationOperation(dims=("x",))))
     )
     deletable, reason = controller.can_delete_row(missing_ref_row)
     assert not deletable
@@ -1306,7 +1310,7 @@ def test_manager_can_delete_row_reports_unavailable_branches(
     assert deletable
     assert reason == ""
 
-    source_live_spec = full_data(AverageOperation(dims=("x",)))
+    source_live_spec = full_data(QSelAggregationOperation(dims=("x",)))
     live_row = source_live_spec.display_rows(scope="source")[1]
     source_bound = _fake_edit_node(
         full_data(),
@@ -1334,7 +1338,7 @@ def test_manager_delete_row_error_branches(
             operation_index=0,
         ),
     )
-    node = _fake_edit_node(full_data(AverageOperation(dims=("x",))))
+    node = _fake_edit_node(full_data(QSelAggregationOperation(dims=("x",))))
     controller = _fake_edit_controller(node)
     monkeypatch.setattr(controller, "can_delete_row", lambda _row: (True, ""))
 
@@ -1352,7 +1356,7 @@ def test_manager_delete_row_error_branches(
     monkeypatch.setattr(
         controller,
         "_display_spec_for_row",
-        lambda *_args: full_data(AverageOperation(dims=("x",))),
+        lambda *_args: full_data(QSelAggregationOperation(dims=("x",))),
     )
     monkeypatch.setattr(
         controller,
@@ -1376,7 +1380,7 @@ def test_manager_delete_row_error_branches(
     controller.delete_row(row)
     assert failures == []
 
-    live_row = full_data(AverageOperation(dims=("x",))).display_rows()[1]
+    live_row = full_data(QSelAggregationOperation(dims=("x",))).display_rows()[1]
     replaced: list[
         tuple[
             object,
@@ -1388,7 +1392,7 @@ def test_manager_delete_row_error_branches(
     monkeypatch.setattr(
         controller,
         "_display_spec_for_row",
-        lambda *_args: full_data(AverageOperation(dims=("x",))),
+        lambda *_args: full_data(QSelAggregationOperation(dims=("x",))),
     )
     monkeypatch.setattr(
         controller,
@@ -1412,7 +1416,7 @@ def test_manager_delete_provenance_step_preserves_later_operations(
     file_path = tmp_path / "scan.h5"
     data.to_netcdf(file_path, engine="h5netcdf")
     operations = (
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
         IselOperation(kwargs={"y": 1}),
     )
     spec = _manager_replay_file_spec(file_path, *operations)
@@ -1514,7 +1518,7 @@ def test_manager_copy_paste_structured_provenance_steps(
     source_base = _provenance_paste_test_data("source")
     source_operations = (
         AssignAttrsOperation(attrs={"copied": "yes"}),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
     )
     source_spec = full_data(*source_operations)
     source_data = source_spec.apply(source_base)
@@ -1632,7 +1636,7 @@ def test_manager_copied_nonuniform_steps_use_physical_inputs(
     ],
 ) -> None:
     data = _provenance_paste_test_data().assign_coords(x=[0.0, 0.2, 1.0])
-    operations = (AverageOperation(dims=("z",)),)
+    operations = (QSelAggregationOperation(dims=("z",)),)
     spec = script(
         *operations,
         start_label="Start from notebook data",
@@ -1688,7 +1692,7 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
         ScriptCodeOperation(
             label="Offset magnitude", code="derived = np.abs(derived) + 1"
         ),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
         ScriptCodeOperation(label="Scale result", code="result = derived * 2"),
         start_label="Use notebook data",
         seed_code="derived = data",
@@ -2096,7 +2100,7 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
         [0.0, 0.05, -0.05], dims="x", coords={"x": data.x}, name="offsets"
     )
     primary_spec = script(
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
         start_label="Use sample data",
         seed_code="prepared = sample",
         active_name="prepared",
@@ -2274,7 +2278,7 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
     correction = xr.DataArray(
         [0.0, 0.25, -0.25], dims="x", coords={"x": data.x}, name="offsets"
     )
-    average = AverageOperation(dims=("z",))
+    average = QSelAggregationOperation(dims=("z",))
     average_step: ToolProvenanceOperation = average
     if script_steps:
         average_step = ScriptCodeOperation(
@@ -2969,7 +2973,7 @@ def test_manager_paste_structured_provenance_steps_into_selected_imagetools(
 ) -> None:
     operations = (
         AssignAttrsOperation(attrs={"copied": "yes"}),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
     )
     source_spec = full_data(*operations)
     dest_data_a = _provenance_paste_test_data("dest_a") + 100.0
@@ -3280,7 +3284,7 @@ def test_manager_paste_structured_provenance_steps_reports_partial_failures(
 ) -> None:
     operations = (
         AssignAttrsOperation(attrs={"copied": "yes"}),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
     )
     source_spec = full_data(*operations)
     good_data = _provenance_paste_test_data("good") + 100.0
@@ -3499,7 +3503,7 @@ def test_manager_paste_structured_steps_preserves_source_binding(
     ],
 ) -> None:
     parent_data = _provenance_paste_test_data("parent")
-    copied_operation = AverageOperation(dims=("z",))
+    copied_operation = QSelAggregationOperation(dims=("z",))
     source_spec = full_data(copied_operation)
     source_data = source_spec.apply(parent_data)
     child_base_spec = full_data(AssignAttrsOperation(attrs={"child": "bound"}))
@@ -3572,7 +3576,7 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
             label="Offset data",
             code="result = derived + 2.0",
         ),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
     )
     script_spec = script(
         *script_operations,

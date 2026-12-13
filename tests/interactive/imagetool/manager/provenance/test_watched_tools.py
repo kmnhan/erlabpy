@@ -15,7 +15,7 @@ import erlab.interactive.imagetool.manager._details_panel as manager_details_pan
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 from erlab._provenance._model import FileDataSelection, ScriptInput, full_data
-from erlab._provenance._operations import AverageOperation, RenameOperation
+from erlab._provenance._operations import QSelAggregationOperation, RenameOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
@@ -116,7 +116,7 @@ def test_manager_data_watched_update_replaces_existing_tool_source_data(
             wrapper.resolved_replay_source_data(), test_data.rename("data")
         )
         wrapper.set_detached_provenance(
-            full_data(AverageOperation(dims=("alpha",))),
+            full_data(QSelAggregationOperation(dims=("alpha",))),
             replay_source_data=test_data,
         )
         updated = test_data.copy(deep=True)
@@ -480,7 +480,7 @@ def test_manager_non_watched_full_code_prompts_for_source_variable(
 
         node = manager._tool_graph.root_wrappers[0]
         node.set_detached_provenance(
-            full_data(AverageOperation(dims=("alpha",))),
+            full_data(QSelAggregationOperation(dims=("alpha",))),
             replay_source_data=None,
         )
 
@@ -528,7 +528,7 @@ def test_manager_non_watched_full_code_prompt_cancel_does_not_copy(
 
         node = manager._tool_graph.root_wrappers[0]
         node.set_detached_provenance(
-            full_data(AverageOperation(dims=("alpha",))),
+            full_data(QSelAggregationOperation(dims=("alpha",))),
             replay_source_data=None,
         )
 
@@ -579,7 +579,7 @@ def test_manager_file_backed_full_code_uses_load_code(
 
         node = manager._tool_graph.root_wrappers[0]
         node.set_detached_provenance(
-            full_data(AverageOperation(dims=("alpha",))),
+            full_data(QSelAggregationOperation(dims=("alpha",))),
             replay_source_data=None,
         )
 
@@ -681,7 +681,7 @@ def test_manager_file_backed_full_code_prefers_scan_number_loader(
 
         node = manager._tool_graph.root_wrappers[0]
         node.set_detached_provenance(
-            full_data(AverageOperation(dims=("alpha",))),
+            full_data(QSelAggregationOperation(dims=("alpha",))),
             replay_source_data=None,
         )
 

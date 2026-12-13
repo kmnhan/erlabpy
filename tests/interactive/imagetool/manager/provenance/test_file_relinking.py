@@ -25,8 +25,8 @@ from erlab._provenance._model import (
     selection,
 )
 from erlab._provenance._operations import (
-    AverageOperation,
     IselOperation,
+    QSelAggregationOperation,
     RenameOperation,
     ScriptCodeOperation,
     SortByOperation,
@@ -983,7 +983,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     assert not controller.can_revert_row(row)[0]
 
     nested_parent_history = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         IselOperation(kwargs={"y": 0}),
         start_label="Load parent input",
         seed_code="data_0 = xr.DataArray([[1.0]], dims=['x', 'y'])",
@@ -1092,7 +1092,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
             label="Create derived data",
             code="derived = data_0 + 1.0",
         ),
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Run script",
         active_name="derived",
         script_inputs=(ScriptInput(name="data_0", label="Input"),),
@@ -1133,7 +1133,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     )
     assert controller.can_edit_row(sort_row) == (True, "")
 
-    active_filter = AverageOperation(dims=("x",))
+    active_filter = QSelAggregationOperation(dims=("x",))
     active_filter_spec = script(
         ScriptCodeOperation(
             label="Create derived data",
@@ -1206,7 +1206,7 @@ def test_manager_provenance_edit_nested_script_input_operation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     parent_spec = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Load parent",
         seed_code="data_0 = xr.DataArray([1.0, 2.0], dims=['x'])",
         active_name="data_0",
@@ -1235,7 +1235,7 @@ def test_manager_provenance_edit_nested_script_input_operation(
     assert controller._display_spec_for_row(node, nested_row) == parent_spec
     assert controller.can_edit_row(nested_row) == (True, "")
 
-    replacement = AverageOperation(dims=("y",))
+    replacement = QSelAggregationOperation(dims=("y",))
     replaced: list[ToolProvenanceSpec] = []
     monkeypatch.setattr(
         controller,
@@ -1269,7 +1269,7 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
 ) -> None:
     file_spec = _manager_provenance_file_spec(pathlib.Path("scan.h5"))
     parent_spec = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         IselOperation(kwargs={"y": 0}),
         start_label="Use file parent",
         active_name="data_0",
@@ -1356,7 +1356,9 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
     assert len(replaced) == 1
     reverted_parent = replaced[-1].script_inputs[0].parsed_provenance_spec()
     assert reverted_parent is not None
-    assert [operation.op for operation in reverted_parent.operations] == ["average"]
+    assert [operation.op for operation in reverted_parent.operations] == [
+        "qsel_aggregate"
+    ]
     assert replaced[-1].script_inputs[0].node_uid is None
 
     replaced.clear()
@@ -1365,7 +1367,9 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
     assert len(replaced) == 1
     deleted_parent = replaced[-1].script_inputs[0].parsed_provenance_spec()
     assert deleted_parent is not None
-    assert [operation.op for operation in deleted_parent.operations] == ["average"]
+    assert [operation.op for operation in deleted_parent.operations] == [
+        "qsel_aggregate"
+    ]
 
     file_load_row = nested_rows[1].children[0]
     file_load_calls: list[
@@ -3231,7 +3235,7 @@ def test_manager_provenance_missing_source_repair_relinks_repair_root_candidate(
             label="Use file input",
             code="derived = data_0",
         ),
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         IselOperation(kwargs={"y": 0}),
         start_label="Run manager script",
         active_name="derived",

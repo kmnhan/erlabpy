@@ -14,7 +14,6 @@ from erlab._provenance._model import (
     FileDataSelection,
     ReplayStep,
     ScriptInput,
-    ToolProvenanceSpec,
     compose_full_provenance,
     full_data,
     public_data,
@@ -26,6 +25,7 @@ from erlab._provenance._operations import (
     AssignAttrsOperation,
     IselOperation,
     NormalizeOperation,
+    QSelAggregationOperation,
     RenameOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
@@ -34,7 +34,7 @@ from erlab._provenance._operations import (
 )
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import fetch, replace_data
-from erlab.interactive.imagetool.manager._console import ToolNamespace
+from erlab.interactive.imagetool.manager._console import ToolNamespace, ToolsNamespace
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
@@ -1472,6 +1472,8 @@ def test_manager_detached_file_provenance_metadata_and_reload_roundtrip(
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
+    from erlab._provenance import Application, FileLoad
+
     if nonuniform:
         test_data = test_data.assign_coords(alpha=[0.0, 0.25, 1.1, 3.0, 10.0])
     file_path = tmp_path / "scan.h5"
@@ -1502,45 +1504,41 @@ def test_manager_detached_file_provenance_metadata_and_reload_roundtrip(
         accept_dialog(root_tool.mnb._average, pre_call=_detach_average)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        provenance_payload = json.loads(
-            tree["1/imagetool"].attrs["manager_node_provenance_spec"]
+        workspace = tmp_path / "aggregated.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
         )
-        assert provenance_payload["schema_version"] == 3
-        assert provenance_payload["kind"] == "file"
-        assert provenance_payload["operations"] == []
-        assert len(provenance_payload["steps"]) == 1
-        assert provenance_payload["steps"][0]["input_policy"] == "restored"
-        assert provenance_payload["steps"][0]["operation"]["op"] == "qsel_aggregate"
-        assert (
-            provenance_payload["file_load_source"]["replay_call"]["target"]
-            == "xarray.load_dataarray"
-        )
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        assert manager.ntools == 2
         detached = manager._tool_graph.root_wrappers[1]
         detached_tool = manager.get_imagetool(1)
         assert detached.parent_uid is None
         assert detached.output_id is None
         assert detached.source_spec is None
         assert detached.provenance_spec is not None
-        assert detached.provenance_spec.file_load_source is not None
+        graph = manager._operations.graph
+        origin, result = graph.recorded_lineage(graph.current_revision(detached.uid))
+        assert isinstance(origin.producer, FileLoad)
+        assert origin.producer.source.path == str(file_path)
+        assert origin.producer.call.target == "xarray.load_dataarray"
+        assert isinstance(result.producer, Application)
+        assert result.producer.inputs == (("data", origin.revision_id),)
+        assert result.producer.operation == QSelAggregationOperation(dims=("alpha",))
+        assert graph.followed_entries(detached.uid) == {manager._node_for_target(0).uid}
         assert detached.reloadable
         assert detached_tool.slicer_area._file_path is None
 
         manager.tree_view.clearSelection()
+        select_tools(manager, [0])
+        manager._update_info()
+        assert metadata_detail_map(manager)["File"] == str(file_path)
+        manager.tree_view.clearSelection()
         select_tools(manager, [1])
         manager._update_actions()
         manager._update_info()
-        assert metadata_detail_map(manager)["File"] == str(file_path)
-        assert metadata_derivation_texts(manager)[0] == "Load data from file 'scan.h5'"
+        assert metadata_detail_map(manager)["Inputs"] == "data: ImageTool 0"
+        assert "Load data from file 'scan.h5'" in metadata_derivation_texts(manager)
         assert manager.reload_action.isVisible()
 
         updated = test_data + 100
@@ -1642,7 +1640,7 @@ def test_manager_workspace_loads_legacy_321_provenance_payload(
         assert metadata_detail_map(manager)["File"] == str(file_path)
         assert metadata_derivation_texts(manager) == [
             "Load data from file 'scan.h5'",
-            'Average(dims=("alpha",))',
+            'Aggregate(dims=("alpha",), func="mean")',
         ]
 
 
@@ -1836,6 +1834,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
 
         child_uid = parent._childtool_indices[0]
         child_node = manager._child_node(child_uid)
+        assert child_node.parent_uid == parent.uid
         child_tool = manager.get_imagetool(child_uid)
         xr.testing.assert_identical(
             child_tool.slicer_area._data.rename(None),
@@ -1865,30 +1864,26 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
 
         accept_dialog(child_tool.mnb._average, pre_call=_replace_average)
 
-        transforms = [
-            op
-            for op in typing.cast(
-                "ToolProvenanceSpec",
-                child_node.source_spec,
-            ).operations
-            if op.op == "qsel_aggregate"
+        graph = manager._operations.graph
+        expected = data.qsel.mean("x").qsel.mean("y")
+        expected_steps = [
+            QSelAggregationOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("y",)),
         ]
-        assert [op.op for op in transforms] == ["qsel_aggregate", "qsel_aggregate"]
-        xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            data.qsel.mean("x").qsel.mean("y").rename(None),
-        )
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        lineage = graph.recorded_lineage(graph.current_revision(child_uid))
+        assert [r.producer.operation for r in lineage[1:]] == expected_steps
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)
         manager._update_info(uid=child_uid)
         derivation = metadata_derivation_texts(manager)
-        assert derivation[0] == "Start from current parent ImageTool data"
-        assert len(derivation) == 3
-        assert "Aggregate" in derivation[1]
-        assert "dims=" in derivation[1]
-        assert "Aggregate" in derivation[2]
-        assert "dims=" in derivation[2]
+        assert derivation[0] == "Inputs used"
+        assert "Use data from ImageTool 0" in derivation
+        rows = [i for i, label in enumerate(derivation) if "Aggregate" in label]
+        assert len(rows) == 2
+        assert all("dims=" in derivation[i] for i in rows)
         manager.metadata_derivation_list.setFocus()
         clipboard = QtWidgets.QApplication.clipboard()
         select_metadata_rows(manager, [0])
@@ -1901,7 +1896,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         assert copied == []
         assert clipboard.text() == ""
 
-        select_metadata_rows(manager, [1, 2])
+        select_metadata_rows(manager, rows)
         qtbot.keyClick(
             manager.metadata_derivation_list,
             QtCore.Qt.Key.Key_C,
@@ -1914,53 +1909,25 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         assert clipboard.mimeData().hasFormat(
             manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
         )
-        selected_result = selected_namespace["derived"]
-        assert isinstance(selected_result, xr.DataArray)
-        xr.testing.assert_identical(
-            selected_result.rename(None),
-            data.qsel.mean("x").qsel.mean("y").rename(None),
-        )
+        xr.testing.assert_identical(selected_namespace["aggregated"], expected)
 
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
+        clipboard.clear()
         trigger_menu_action(menu, manager._metadata_copy_selected_action)
-        selected_namespace = _exec_generated_code(
-            clipboard.text(),
-            {"data": data.copy(deep=True)},
-        )
-        selected_result = selected_namespace["derived"]
-        assert isinstance(selected_result, xr.DataArray)
-        xr.testing.assert_identical(
-            selected_result.rename(None),
-            data.qsel.mean("x").qsel.mean("y").rename(None),
-        )
+        selected_namespace = _exec_generated_code(clipboard.text(), {"data": data})
+        xr.testing.assert_identical(selected_namespace["aggregated"], expected)
 
-        monkeypatch.setattr(
-            manager,
-            "_prompt_replay_input_name",
-            lambda _node: "source_data",
-        )
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["source_data"] = ToolsNamespace(manager).checkpoint(key)
+            return "source_data"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
         trigger_menu_action(menu, manager._metadata_copy_full_action)
-        full_namespace = _exec_generated_code(
-            copied[-1],
-            {"source_data": data.copy(deep=True)},
-        )
-        full_result = full_namespace["derived"]
-        assert isinstance(full_result, xr.DataArray)
-        xr.testing.assert_identical(
-            full_result.rename(None),
-            data.qsel.mean("x").qsel.mean("y").rename(None),
-        )
-
-        manual = xr.DataArray(
-            np.arange(5, dtype=float) + 100.0,
-            dims=["z"],
-            coords={"z": data["z"].values},
-            name=child_tool.slicer_area._data.name,
-        )
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(child_uid, manual)
-        xr.testing.assert_identical(fetch(child_uid), manual)
+        full_namespace = _exec_generated_code(copied.pop(), inputs)
+        xr.testing.assert_identical(full_namespace["aggregated"], expected)
 
         updated = data.copy(deep=True)
         updated.data = np.asarray(updated.data) * 2
@@ -1968,8 +1935,9 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
+        assert graph.is_stale(child_uid)
+        manager.refresh_revision_button.click()
+        assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
             child_tool.slicer_area._data.rename(None),
             updated.qsel.mean("x").qsel.mean("y").rename(None),
@@ -1986,41 +1954,19 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         assert detached.source_spec is None
         assert detached.provenance_spec is not None
         assert detached.replay_source_data is None
-        assert detached.provenance_spec.root_input is not None
-        seed_revision = detached.provenance_spec.root_input.revision_id
+        assert graph.followed_entries(detached.uid) == {parent.uid}
+        seed_revision = graph.current_revision(parent.uid)
         assert manager._provenance_revisions.has_data(seed_revision)
         detached_tool = manager.get_imagetool(1)
-        detached_derivation_before = detached.provenance_spec.derivation_code()
+        first = graph.current_revision(detached.uid)
 
-        def _replace_detached_average(dialog) -> None:
-            dialog.dim_checks["y"].setChecked(True)
-            set_transform_launch_mode(dialog, "replace")
-
-        accept_dialog(detached_tool.mnb._average, pre_call=_replace_detached_average)
+        accept_dialog(detached_tool.mnb._average, pre_call=_replace_average)
         assert detached.source_spec is None
         assert detached.provenance_spec is not None
-        detached_transforms = [
-            op
-            for op in detached.provenance_spec.operations
-            if op.op == "qsel_aggregate"
-        ]
-        assert [op.op for op in detached_transforms] == [
-            "qsel_aggregate",
-            "qsel_aggregate",
-        ]
-        detached_derivation = detached.provenance_spec.derivation_code()
-        assert detached_derivation.count("derived =") == 1
-        detached_namespace = _exec_generated_code(
-            detached_derivation,
-            {"data": updated.copy(deep=True)},
-        )
-        detached_result = detached_namespace["derived"]
-        assert isinstance(detached_result, xr.DataArray)
-        xr.testing.assert_identical(
-            detached_result.rename(None),
-            updated.qsel.mean("x").qsel.mean("y").rename(None),
-        )
-        assert detached.provenance_spec.derivation_code() != detached_derivation_before
+        assert graph.followed_entries(detached.uid) == {parent.uid}
+        lineage = graph.recorded_lineage(graph.current_revision(detached.uid))
+        assert [r.revision_id for r in lineage[:-1]] == [seed_revision, first]
+        assert [r.producer.operation for r in lineage[1:]] == expected_steps
         xr.testing.assert_identical(
             detached_tool.slicer_area._data.rename(None),
             updated.qsel.mean("x").qsel.mean("y").rename(None),
@@ -2031,11 +1977,10 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         select_tools(manager, [1])
         manager._update_info()
         detached_derivation = metadata_derivation_texts(manager)
-        assert detached_derivation[0] == "Use data from Saved"
-        assert len(detached_derivation) == 3
-        assert "Aggregate" in detached_derivation[1]
-        assert "Aggregate" in detached_derivation[2]
-
+        assert "Use data from ImageTool 0" in detached_derivation
+        assert [label for label in detached_derivation if "Aggregate" in label] == [
+            derivation[i] for i in rows
+        ]
         duplicated_detached_index = typing.cast("int", manager.duplicate_imagetool(1))
         duplicated_detached = manager._tool_graph.root_wrappers[
             duplicated_detached_index
@@ -2051,13 +1996,46 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
             detached_tool.slicer_area._data.rename(None),
         )
 
+        manual = xr.DataArray(
+            np.arange(5, dtype=float) + 100.0,
+            dims=["z"],
+            coords={"z": data["z"].values},
+            name=child_tool.slicer_area._data.name,
+        )
+        with qtbot.wait_signal(manager._sigDataReplaced):
+            replace_data(child_uid, manual)
+        xr.testing.assert_identical(fetch(child_uid), manual)
+
+        assert not graph.has_recipe(child_uid)
+        assert child_node.parent_uid == parent.uid
         updated2 = data.copy(deep=True)
         updated2.data = np.asarray(updated2.data) * 3
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated2)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
+        assert not graph.is_stale(child_uid)
+        xr.testing.assert_identical(fetch(child_uid), manual)
+        assert graph.is_stale(detached.uid)
+        assert graph.is_stale(duplicated_detached.uid)
         xr.testing.assert_identical(detached_tool.slicer_area._data, detached_before)
+
+        manager.tree_view.clearSelection()
+        select_tools(manager, [1])
+        manager._update_info()
+        inputs.clear()
+        manager._metadata_copy_full_action.trigger()
+        detached_namespace = _exec_generated_code(copied.pop(), inputs)
+        xr.testing.assert_identical(detached_namespace["aggregated"], detached_before)
+        manager.refresh_revision_button.click()
+        assert not graph.is_stale(detached.uid)
+        xr.testing.assert_identical(
+            detached_tool.slicer_area.displayed_data,
+            updated2.qsel.mean("x").qsel.mean("y"),
+        )
+        assert graph.is_stale(duplicated_detached.uid)
+        xr.testing.assert_identical(
+            duplicated_detached.slicer_area.displayed_data, detached_before
+        )
 
         manager.tree_view.clearSelection()
         manager._update_info()

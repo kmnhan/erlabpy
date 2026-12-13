@@ -2,7 +2,6 @@
 
 from erlab._provenance._operations._analysis import (
     SHIFT_MODES,
-    AverageOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
     ConcatOperation,
@@ -76,7 +75,6 @@ __all__ = (
     "AssignCoord1DOperation",
     "AssignCoordsOperation",
     "AssignScalarCoordOperation",
-    "AverageOperation",
     "BoxcarFilterOperation",
     "ChunkOperation",
     "CoarsenOperation",

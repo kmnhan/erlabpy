@@ -118,7 +118,6 @@ from erlab._provenance._operations import (
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
-    AverageOperation,
     BoxcarFilterOperation,
     ChunkOperation,
     CoarsenOperation,
@@ -333,8 +332,8 @@ def test_provenance_import_keeps_analysis_targets_lazy() -> None:
     code = (
         "import sys\n"
         "from erlab.interactive.imagetool import provenance\n"
-        "assert 'AverageOperation' not in provenance.__all__\n"
-        "assert not hasattr(provenance, 'AverageOperation')\n"
+        "assert 'QSelAggregationOperation' not in provenance.__all__\n"
+        "assert not hasattr(provenance, 'QSelAggregationOperation')\n"
         "assert 'erlab._provenance._operations' "
         "not in sys.modules\n"
         "loaded = sorted("
@@ -425,11 +424,11 @@ def test_provenance_model_registers_operations_in_fresh_process() -> None:
         "}\n"
         "parsed = parse_tool_provenance_spec(payload)\n"
         "from erlab._provenance._operations import (\n"
-        "    AverageOperation, IselOperation, RenameOperation,\n"
+        "    QSelAggregationOperation, IselOperation, RenameOperation,\n"
         "    ScriptCodeOperation,\n"
         ")\n"
         "assert isinstance(parsed, ToolProvenanceSpec)\n"
-        "assert isinstance(parsed.operations[0], AverageOperation)\n"
+        "assert isinstance(parsed.operations[0], QSelAggregationOperation)\n"
         "assert parsed.operations[-1] == RenameOperation(name='avg')\n"
         "assert isinstance(\n"
         "    parse_tool_provenance_operation("
@@ -563,7 +562,6 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
         RotateOperation(angle=0.0, axes=("x", "y"), center=(0.0, 10.0)),
         DenoiseOperation(along="x", resize=(32, 48)),
         ShiftOperation(shift=0.5, negate=True, along="x"),
-        AverageOperation(dims=("x",)),
         QSelAggregationOperation(dims=("x",), func="sum"),
         InterpolationOperation(dim="x", values=[0.25, 0.75]),
         UniformInterpolationOperation(sizes={"x": 4}),
@@ -933,7 +931,7 @@ def test_display_code_preserves_conditional_callable_after_temp_renaming(
 def test_operation_group_markers_round_trip_and_strip_partial_groups() -> None:
     operations = stamp_operation_group(
         (
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             SqueezeOperation(),
         ),
         kind="demo",
@@ -945,7 +943,7 @@ def test_operation_group_markers_round_trip_and_strip_partial_groups() -> None:
     assert operation_group_range(operations, 1, kind="demo") == (0, 2)
     assert operations[0].group is not None
     assert operations[0].group.focus == "first"
-    assert "group" not in AverageOperation(dims=("x",)).model_dump(mode="json")
+    assert "group" not in QSelAggregationOperation(dims=("x",)).model_dump(mode="json")
 
     parsed = tuple(
         parse_tool_provenance_operation(operation.model_dump(mode="json"))
@@ -974,7 +972,7 @@ def test_operation_group_markers_round_trip_and_strip_partial_groups() -> None:
     assert adjacent[2].group is not None
     assert adjacent[0].group.id != adjacent[2].group.id
 
-    grouped_spec = full_data(*operations, AverageOperation(dims=("y",)))
+    grouped_spec = full_data(*operations, QSelAggregationOperation(dims=("y",)))
     assert grouped_spec._operation_block_ref(
         _ProvenanceStepRef("operation", operation_index=0)
     ) == _ProvenanceOperationBlockRef(0, 2)
@@ -1018,13 +1016,13 @@ def test_operation_group_marker_rejects_invalid_metadata(
 def test_operation_group_helpers_reject_broken_ranges() -> None:
     operations = stamp_operation_group(
         (
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             SqueezeOperation(),
         ),
         kind="demo",
         group_id="group-1",
     )
-    plain = AverageOperation(dims=("y",))
+    plain = QSelAggregationOperation(dims=("y",))
 
     assert stamp_operation_group((), kind="demo") == ()
     with pytest.raises(ValueError, match="focuses must match"):
@@ -1071,15 +1069,15 @@ def test_tool_provenance_codec_and_combinators() -> None:
         ("beta", 0): {"nested": [1, 2, 3]},
     }
 
-    spec = full_data(AverageOperation(dims=("y",))).append_final_rename("avg")
+    spec = full_data(QSelAggregationOperation(dims=("y",))).append_final_rename("avg")
     trimmed = spec.drop_trailing_rename()
     replaced = spec.append_replacement_operations(
         ThinOperation(mode="global", factor=2)
     )
 
-    assert [op.op for op in spec.operations] == ["average", "rename"]
-    assert [op.op for op in trimmed.operations] == ["average"]
-    assert [op.op for op in replaced.operations] == ["average", "thin"]
+    assert [op.op for op in spec.operations] == ["qsel_aggregate", "rename"]
+    assert [op.op for op in trimmed.operations] == ["qsel_aggregate"]
+    assert [op.op for op in replaced.operations] == ["qsel_aggregate", "thin"]
 
     with pytest.raises(ValidationError, match="Instance is frozen"):
         spec.kind = "selection"
@@ -1105,15 +1103,15 @@ def test_tool_provenance_parse_final_payload_and_migrate_legacy_schema() -> None
 
     assert spec is not None
     assert spec.schema_version == 3
-    assert [op.op for op in spec.operations] == ["average", "rename"]
+    assert [op.op for op in spec.operations] == ["qsel_aggregate", "rename"]
     assert [entry.label for entry in spec.derivation_entries()] == [
         "Start from current parent ImageTool data",
-        'Average(dims=("x",))',
+        'Aggregate(dims=("x",), func="mean")',
         "rename('avg')",
     ]
     assert [entry.label for entry in spec.display_entries()] == [
         "Start from current parent ImageTool data",
-        'Average(dims=("x",))',
+        'Aggregate(dims=("x",), func="mean")',
     ]
     derivation_code = spec.derivation_code()
     assert derivation_code is not None
@@ -1137,10 +1135,21 @@ def test_tool_provenance_parse_final_payload_and_migrate_legacy_schema() -> None
     assert dumped["schema_version"] == 3
     assert "active_name" in dumped
     assert dumped["active_name"] is None
-    assert dumped["operations"][0]["op"] == "average"
-    assert dumped["operations"][0]["dims"] == {_TUPLE_MARKER: ["x"]}
+    assert dumped["operations"][0] == {
+        "op": "qsel_aggregate",
+        "dims": {_TUPLE_MARKER: ["x"]},
+        "func": "mean",
+    }
     assert dumped["steps"] == []
     assert spec.to_replay_spec().active_name == "derived"
+
+    with pytest.raises(ValueError, match="cannot specify a reducer"):
+        parse_tool_provenance_spec(
+            {
+                "kind": "full_data",
+                "operations": [{"op": "average", "dims": ["x"], "func": "sum"}],
+            }
+        )
 
     with pytest.raises(ValidationError, match="Unknown provenance operation"):
         parse_tool_provenance_spec(
@@ -1307,10 +1316,10 @@ def test_tool_provenance_migrates_legacy_top_level_operation_context(
         "operations": [{"op": "average", "dims": ["x"]}],
     }
     seen_contexts: list[tuple[xr.DataArray, xr.DataArray]] = []
-    original_apply = AverageOperation.apply
+    original_apply = QSelAggregationOperation.apply
 
     def apply_schema_v2(
-        self: AverageOperation,
+        self: QSelAggregationOperation,
         data: xr.DataArray,
         *,
         parent_data: xr.DataArray,
@@ -1319,7 +1328,7 @@ def test_tool_provenance_migrates_legacy_top_level_operation_context(
         seen_contexts.append((data, parent_data))
         return original_apply(self, data)
 
-    monkeypatch.setattr(AverageOperation, "_apply_schema_v2", apply_schema_v2)
+    monkeypatch.setattr(QSelAggregationOperation, "_apply_schema_v2", apply_schema_v2)
 
     spec = parse_tool_provenance_spec(payload)
 
@@ -2146,7 +2155,7 @@ def test_generated_provenance_code_elides_meaningless_reassignments() -> None:
     )
     structured = compose_full_provenance(
         parent,
-        full_data(AverageOperation(dims=("x",))),
+        full_data(QSelAggregationOperation(dims=("x",))),
     )
     scripted = compose_full_provenance(
         parent,
@@ -2160,7 +2169,11 @@ def test_generated_provenance_code_elides_meaningless_reassignments() -> None:
     assert scripted is not None
 
     cases = (
-        (full_data(AverageOperation(dims=("x",))), "derived", data.qsel.mean("x")),
+        (
+            full_data(QSelAggregationOperation(dims=("x",))),
+            "derived",
+            data.qsel.mean("x"),
+        ),
         (structured, "derived", (data + 1).qsel.mean("x")),
         (scripted, "result", (data + 1).mean()),
     )
@@ -2338,7 +2351,7 @@ def test_tool_provenance_parse_legacy_file_script_metadata(
     assert spec.file_load_source is not None
     assert spec.file_load_source.path == str(path)
     assert spec.file_load_source.replay_call is None
-    assert [operation.op for operation in spec.operations] == ["average"]
+    assert [operation.op for operation in spec.operations] == ["qsel_aggregate"]
     assert spec.display_rows()[1].edit_ref == _ProvenanceStepRef(
         "operation",
         operation_index=0,
@@ -2401,7 +2414,7 @@ def test_tool_provenance_apply_selection_and_xarray_operations() -> None:
     )
 
     xr.testing.assert_identical(
-        full_data(AverageOperation(dims=("y",))).apply(data),
+        full_data(QSelAggregationOperation(dims=("y",))).apply(data),
         data.qsel.mean("y"),
     )
     xr.testing.assert_identical(
@@ -3746,11 +3759,25 @@ def test_tool_provenance_preserves_hashable_dims_and_mapping_keys() -> None:
     transpose_expected = data.transpose(("beta", 0), 1)
     xr.testing.assert_identical(transpose_spec.apply(data), transpose_expected)
 
-    average_spec = full_data(AverageOperation(dims=("k-space",)))
+    average_spec = full_data(QSelAggregationOperation(dims=("k-space",)))
     average_expected = string_key_data.qsel.mean("k-space")
     xr.testing.assert_identical(average_spec.apply(string_key_data), average_expected)
 
-    tuple_average_spec = full_data(AverageOperation(dims=(("beta", 0),)))
+    tuple_average_spec = parse_tool_provenance_spec(
+        {
+            "kind": "full_data",
+            "operations": [
+                {
+                    "op": "average",
+                    "dims": {_TUPLE_MARKER: [{_TUPLE_MARKER: ["beta", 0]}]},
+                }
+            ],
+        }
+    )
+    assert tuple_average_spec is not None
+    assert tuple_average_spec == full_data(
+        QSelAggregationOperation(dims=(("beta", 0),), func="mean")
+    )
     tuple_average_expected = data.qsel.mean((("beta", 0),))
     xr.testing.assert_identical(tuple_average_spec.apply(data), tuple_average_expected)
 
@@ -3758,14 +3785,6 @@ def test_tool_provenance_preserves_hashable_dims_and_mapping_keys() -> None:
     aggregate_expected = string_key_data.qsel.sum("k-space")
     xr.testing.assert_identical(
         aggregate_spec.apply(string_key_data), aggregate_expected
-    )
-
-    mean_aggregate_spec = full_data(
-        QSelAggregationOperation(dims=(("beta", 0),), func="mean")
-    )
-    mean_aggregate_expected = data.qsel.mean((("beta", 0),))
-    xr.testing.assert_identical(
-        mean_aggregate_spec.apply(data), mean_aggregate_expected
     )
 
     dumped = aggregate_spec.model_dump(mode="json")
@@ -3806,7 +3825,6 @@ def test_tool_provenance_preserves_hashable_dims_and_mapping_keys() -> None:
         (average_spec, string_key_data, average_expected),
         (tuple_average_spec, data, tuple_average_expected),
         (aggregate_spec, string_key_data, aggregate_expected),
-        (mean_aggregate_spec, data, mean_aggregate_expected),
         (coarsen_spec, data, coarsen_expected),
         (thin_spec, data, thin_expected),
         (swap_spec, data, swap_expected),
@@ -4056,7 +4074,7 @@ def test_tool_provenance_display_metadata_context_branches() -> None:
     )
     assert mixed_squeeze_context.advance(SqueezeOperation(dims=("x",))).dims == ("z",)
     assert mixed_squeeze_context.advance(SqueezeOperation()).dims == ("z",)
-    assert context.advance(AverageOperation(dims=("x",))).dims is None
+    assert context.advance(QSelAggregationOperation(dims=("x",))).dims is None
 
 
 def test_tool_provenance_display_entries_keep_ambiguous_script_steps() -> None:
@@ -4224,7 +4242,7 @@ def test_tool_provenance_rejects_unsupported_hashables() -> None:
             return 0
 
     with pytest.raises(TypeError, match="provenance hashable fields only support"):
-        AverageOperation(dims=(_UnsupportedHashable(),))
+        QSelAggregationOperation(dims=(_UnsupportedHashable(),))
 
 
 def test_tool_provenance_validation_helpers_and_error_branches() -> None:
@@ -4442,7 +4460,7 @@ def test_tool_provenance_remaining_operation_and_display_branches() -> None:
     assert (
         compose_display_provenance(
             parent,
-            selection(AverageOperation(dims=("x",))),
+            selection(QSelAggregationOperation(dims=("x",))),
             parent_data=promoted,
         )
         is not parent
@@ -5260,7 +5278,7 @@ def test_tool_provenance_compose_full_uses_parent_active_name_for_live_local() -
         start_label="Start from current tool input data",
         active_name="result",
     )
-    local = full_data(AverageOperation(dims=("x",)))
+    local = full_data(QSelAggregationOperation(dims=("x",)))
 
     composed = compose_full_provenance(parent, local)
 
@@ -5289,7 +5307,7 @@ def test_tool_provenance_compose_full_preserves_structured_live_steps() -> None:
     )
     local = full_data(
         SortByOperation(variables=("x",), ascending=False),
-        AverageOperation(dims=("y",)),
+        QSelAggregationOperation(dims=("y",)),
     )
 
     composed = compose_full_provenance(parent, local)
@@ -5298,7 +5316,7 @@ def test_tool_provenance_compose_full_preserves_structured_live_steps() -> None:
     assert [operation.op for operation in composed.operations] == [
         "script_code",
         "sortby",
-        "average",
+        "qsel_aggregate",
     ]
     rows = [
         row
@@ -5442,7 +5460,7 @@ def test_tool_provenance_script_context_bindings_follow_operation_edits() -> Non
         label="Offset copied result",
         code="result = derived + 2",
     )
-    average = AverageOperation(dims=("x",))
+    average = QSelAggregationOperation(dims=("x",))
     spec = ToolProvenanceSpec(
         kind="script",
         start_label="Run script",
@@ -5579,7 +5597,7 @@ def test_legacy_operations_model_copy_preserves_replay_step_metadata() -> None:
 
 
 def test_legacy_operations_model_copy_rejects_ambiguous_duplicate_metadata() -> None:
-    operation = AverageOperation(dims=("x",))
+    operation = QSelAggregationOperation(dims=("x",))
     spec = script(
         start_label="Run script",
         seed_code="derived = data",
@@ -5594,8 +5612,8 @@ def test_legacy_operations_model_copy_rejects_ambiguous_duplicate_metadata() -> 
         spec.model_copy(
             update={
                 "operations": (
-                    AverageOperation(dims=("x",)),
-                    AverageOperation(dims=("x",)),
+                    QSelAggregationOperation(dims=("x",)),
+                    QSelAggregationOperation(dims=("x",)),
                     SqueezeOperation(),
                 )
             }
@@ -5606,7 +5624,7 @@ def test_tool_provenance_script_flat_step_prefix_and_display_rows() -> None:
     stage = ReplayStage(
         source_kind="full_data",
         operations=(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             IselOperation(kwargs={"missing": 0}),
         ),
     )
@@ -5623,7 +5641,7 @@ def test_tool_provenance_script_flat_step_prefix_and_display_rows() -> None:
     )
 
     through_stage = spec._prefix_through_ref(stage_ref)
-    assert through_stage.operations == (AverageOperation(dims=("x",)),)
+    assert through_stage.operations == (QSelAggregationOperation(dims=("x",)),)
     assert through_stage.script_context_bindings == ()
     assert through_stage.active_name == "result"
 
@@ -5633,19 +5651,19 @@ def test_tool_provenance_script_flat_step_prefix_and_display_rows() -> None:
             operation_index=1,
         )
     )
-    assert before_stage.operations == (AverageOperation(dims=("x",)),)
+    assert before_stage.operations == (QSelAggregationOperation(dims=("x",)),)
     assert before_stage.script_context_bindings == ()
     assert before_stage.active_name == "result"
 
     data = xr.DataArray(np.arange(3.0), dims=("x",), name="scan")
     entries = spec.display_entries(parent_data=data)
     labels = [entry.label for entry in entries]
-    assert 'Average(dims=("x",))' in labels
+    assert 'Aggregate(dims=("x",), func="mean")' in labels
     assert "isel(missing=0)" in labels
     assert "Offset" in labels
     rows = spec.display_rows(parent_data=data)
     assert [row.entry.label for row in rows[1:3]] == [
-        'Average(dims=("x",))',
+        'Aggregate(dims=("x",), func="mean")',
         "isel(missing=0)",
     ]
     assert rows[3].entry.label == "Offset"
@@ -5703,7 +5721,7 @@ def test_tool_provenance_operation_group_replacement_preserves_script_context() 
                 label="Offset copied result",
                 code="result = derived + 2",
             ),
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
         ),
         kind="demo",
         group_id="group-1",
@@ -5744,7 +5762,7 @@ def test_tool_provenance_operation_group_replacement_preserves_script_context() 
 def test_tool_provenance_range_ref_helpers_cover_invalid_and_replay_refs() -> None:
     operations = stamp_operation_group(
         (
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             SqueezeOperation(),
         ),
         kind="demo",
@@ -5816,7 +5834,7 @@ def test_tool_provenance_reorder_keeps_groups_and_script_bindings_atomic() -> No
     grouped = stamp_operation_group(
         (
             ScriptCodeOperation(label="Copy result", code="result = derived + 2"),
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
         ),
         kind="demo",
         group_id="reorder-group",
@@ -5858,7 +5876,7 @@ def test_tool_provenance_reorder_keeps_groups_and_script_bindings_atomic() -> No
 
     assert [operation.op for operation in reordered.operations] == [
         "script_code",
-        "average",
+        "qsel_aggregate",
         "assign_attrs",
         "script_code",
     ]
@@ -6182,7 +6200,7 @@ def test_tool_provenance_script_context_names_are_validation_only() -> None:
         start_label="Run pasted script",
         active_name="result",
     )
-    local_structured = full_data(AverageOperation(dims=("x",)))
+    local_structured = full_data(QSelAggregationOperation(dims=("x",)))
 
     with pytest.raises(ValueError, match="script context names"):
         compose_full_provenance(
@@ -6465,7 +6483,7 @@ def test_provenance_file_source_capabilities_cover_script_backed_files(
         start_label="Load data",
         seed_code=seed_code,
         file_load_source=load_source,
-    ).append_replay_stage(full_data(AverageOperation(dims=("x",))))
+    ).append_replay_stage(full_data(QSelAggregationOperation(dims=("x",))))
     script_spec = script(
         start_label="Load data",
         seed_code=seed_code,
@@ -6479,7 +6497,7 @@ def test_provenance_file_source_capabilities_cover_script_backed_files(
         assert file_load_source_status(spec) == "loadable"
         operation_refs = tuple(iter_operation_refs(spec))
         assert [ref.operation_index for ref, _op in operation_refs] == [0]
-        assert isinstance(operation_refs[0][1], AverageOperation)
+        assert isinstance(operation_refs[0][1], QSelAggregationOperation)
     assert can_reload_without_trust(file_spec)
     assert not provenance_requires_code_trust(file_spec)
     assert not can_reload_without_trust(script_spec)
@@ -6782,7 +6800,7 @@ def test_file_provenance_validation_rejects_invalid_payloads() -> None:
             seed_code="derived = data",
             active_name="derived",
             file_load_source=file_source,
-            operations=[AverageOperation(dims=("x",))],
+            operations=[QSelAggregationOperation(dims=("x",))],
         )
     with pytest.raises(TypeError, match="Replay steps can only"):
         full_data().append_replay_stage(full_data())
@@ -6945,7 +6963,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     )
     assert compose_full_provenance(None, None) is None
     local_replay = compose_full_provenance(
-        None, full_data(AverageOperation(dims=("x",)))
+        None, full_data(QSelAggregationOperation(dims=("x",)))
     )
     assert local_replay is not None
     assert local_replay.kind == "script"
@@ -6968,7 +6986,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     )
 
     file_with_stage = file_spec.append_replay_stage(
-        full_data(AverageOperation(dims=("x",)))
+        full_data(QSelAggregationOperation(dims=("x",)))
     )
     staged_with_script = compose_full_provenance(
         file_with_stage,
@@ -6978,7 +6996,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     assert staged_with_script.kind == "script"
     assert staged_with_script.file_load_source == file_spec.file_load_source
     assert any(
-        isinstance(step.operation, AverageOperation)
+        isinstance(step.operation, QSelAggregationOperation)
         for step in staged_with_script.steps
     )
     assert all(
@@ -7007,7 +7025,9 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
         start_label="Run local script",
         active_name="result",
         replay_stages=(
-            ReplayStage.from_source_spec(selection(AverageOperation(dims=("x",)))),
+            ReplayStage.from_source_spec(
+                selection(QSelAggregationOperation(dims=("x",)))
+            ),
         ),
     )
     script_with_ordered_stage = compose_full_provenance(
@@ -7018,7 +7038,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     assert script_with_ordered_stage.kind == "script"
     assert [operation.op for operation in script_with_ordered_stage.operations] == [
         "script_code",
-        "average",
+        "qsel_aggregate",
         "script_code",
     ]
     ordered_rows = script_with_ordered_stage.display_rows()
@@ -7033,7 +7053,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     )
 
     alias_local = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Start from current ktool input data",
         seed_code="scan_kconv = derived",
         active_name="scan_kconv",
@@ -7043,7 +7063,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     assert alias_composed.kind == "script"
     assert isinstance(alias_composed.operations[0], ScriptCodeOperation)
     assert alias_composed.operations[0].visible is False
-    assert isinstance(alias_composed.operations[1], AverageOperation)
+    assert isinstance(alias_composed.operations[1], QSelAggregationOperation)
     assert all(
         row.entry.label != "Start from current ktool input data"
         for row in alias_composed.display_rows()
@@ -7269,7 +7289,7 @@ def test_script_input_code_reuses_shared_file_replay_prefix(
             ),
         ),
     )
-    shared_stage = full_data(AverageOperation(dims=("k",)))
+    shared_stage = full_data(QSelAggregationOperation(dims=("k",)))
     left_stage = selection(
         SelOperation(kwargs={"pol": "LH"}),
         SqueezeOperation(),
@@ -7405,7 +7425,9 @@ def test_lazy_script_input_rows_materialize_children_once(monkeypatch) -> None:
 
 
 def test_recipe_display_keeps_primary_history_and_lazy_auxiliary(monkeypatch) -> None:
-    primary = _file_provenance_spec().append_operations(AverageOperation(dims=("x",)))
+    primary = _file_provenance_spec().append_operations(
+        QSelAggregationOperation(dims=("x",))
+    )
     auxiliary = script(
         start_label="Load shift",
         seed_code="shift = data",
@@ -7472,7 +7494,7 @@ def test_recipe_display_keeps_primary_history_and_lazy_auxiliary(monkeypatch) ->
     ],
 )
 def test_python_step_display_preserves_its_declared_input_namespace(code) -> None:
-    reference_spec = full_data(AverageOperation(dims=("x",))).to_replay_spec()
+    reference_spec = full_data(QSelAggregationOperation(dims=("x",))).to_replay_spec()
     spec = script(
         ScriptCodeOperation(label="Normalize", code=code),
         start_label="Normalize data",
@@ -7649,14 +7671,14 @@ def test_python_history_keeps_an_input_named_like_the_module_scope() -> None:
 
 def test_recipe_display_source_rows_and_nested_revision_paths() -> None:
     inner = recipe(
-        ReplayStep(operation=AverageOperation(dims=("x",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
         start_label="Average data",
         active_name="average",
         script_inputs=(ScriptInput(name="raw", revision_id="raw-r"),),
         primary_input="raw",
     )
     outer = recipe(
-        ReplayStep(operation=AverageOperation(dims=("y",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("y",))),
         start_label="Average again",
         active_name="derived",
         script_inputs=(
@@ -7690,7 +7712,7 @@ def test_display_primary_checkpoint_skips_generic_input_branches() -> None:
         script_inputs=(ScriptInput(name="raw"),),
     )
     spec = recipe(
-        ReplayStep(operation=AverageOperation(dims=("x",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
         start_label="Average",
         active_name="average",
         script_inputs=(
@@ -7724,7 +7746,7 @@ def test_recipe_primary_display_keeps_replay_and_copied_code(tmp_path) -> None:
         start_label="Load data",
         seed_code=f"import xarray\nderived = xarray.load_dataarray({str(data_path)!r})",
         file_load_source=_file_replay_source(data_path),
-    ).append_operations(AverageOperation(dims=("z",)))
+    ).append_operations(QSelAggregationOperation(dims=("z",)))
     auxiliary = file_load(
         start_label="Load shift",
         seed_code=(
@@ -7779,7 +7801,7 @@ def test_selected_primary_display_does_not_claim_raw_revision(tmp_path, with_fal
         provenance_spec=fallback,
     )
     spec = recipe(
-        ReplayStep(operation=AverageOperation(dims=("y",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("y",))),
         start_label="Average selection",
         active_name="average",
         script_inputs=(primary_input,),
@@ -7852,7 +7874,7 @@ def test_display_graph_distinguishes_input_revisions() -> None:
 def test_replay_cache_uses_resolved_input_revision() -> None:
     legacy_snapshot = "legacy-token"
     spec = recipe(
-        ReplayStep(operation=AverageOperation(dims=("x",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
         start_label="Average input",
         active_name="average",
         script_inputs=(
@@ -8918,13 +8940,13 @@ def test_replay_script_provenance_rejects_unsupported_or_incomplete_code() -> No
         script_inputs=(ScriptInput(name="data_0", label="ImageTool 0"),),
     )
     missing_seed = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Run script",
         active_name="derived",
         script_inputs=(ScriptInput(name="data_0", label="ImageTool 0"),),
     )
     active_input = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Run script",
         active_name="data_0",
         script_inputs=(ScriptInput(name="data_0", label="ImageTool 0"),),
@@ -8937,7 +8959,7 @@ def test_replay_script_provenance_rejects_unsupported_or_incomplete_code() -> No
         script_inputs=(ScriptInput(name="data_0", label="ImageTool 0"),),
     )
     external_active_input = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Run script",
         active_name="data_0",
     )
@@ -9690,11 +9712,11 @@ def test_console_operations_match_branch_specific_calls() -> None:
         is None
     )
 
-    assert AverageOperation.from_console_call(
+    assert operation_from_console_call(
         call(accessor_path=("qsel", "average"), kwargs={"dim": "x"})
-    ) == AverageOperation(dims=("x",))
+    ) == QSelAggregationOperation(dims=("x",), func="mean")
     assert (
-        AverageOperation.from_console_call(
+        QSelAggregationOperation.from_console_call(
             call(accessor_path=("qsel", "average"), args=("x",), kwargs={"dim": "x"})
         )
         is None
@@ -10279,7 +10301,7 @@ def test_file_provenance_composes_structured_stages_and_replays_modified_source(
         ),
     )
     first_stage = full_data(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         RenameOperation(name="avg"),
     )
     second_stage = selection(
@@ -10307,7 +10329,7 @@ def test_file_provenance_composes_structured_stages_and_replays_modified_source(
         not isinstance(step.operation, ScriptCodeOperation) for step in composed.steps
     )
     assert composed.display_entries()[0].label == "Load data from file 'source.h5'"
-    assert any("Average" in entry.label for entry in composed.display_entries())
+    assert any("Aggregate" in entry.label for entry in composed.display_entries())
 
     code = composed.display_code()
     assert code is not None
@@ -11203,8 +11225,9 @@ def test_untrusted_compiler_does_not_inherit_framework_future_flags() -> None:
 
 
 @pytest.mark.parametrize("kind", ["full_data", "script", "file"])
+@pytest.mark.parametrize("reducer", ["mean", "sum"])
 def test_released_display_restore_steps_normalize_to_physical_data(
-    kind, tmp_path
+    kind, reducer, tmp_path
 ) -> None:
     data = xr.DataArray(
         np.arange(6.0).reshape(3, 2),
@@ -11213,7 +11236,11 @@ def test_released_display_restore_steps_normalize_to_physical_data(
     )
     path = tmp_path / "nonuniform.nc"
     data.to_netcdf(path)
-    operation = {"op": "qsel_aggregate", "dims": ["x_idx"], "func": "sum"}
+    operation = (
+        {"op": "average", "dims": ["x_idx"]}
+        if reducer == "mean"
+        else {"op": "qsel_aggregate", "dims": ["x_idx"], "func": "sum"}
+    )
     restore = {
         "op": "restore_nonuniform_dims",
         "dimension_mapping": {"x_idx": "x"},
@@ -11238,15 +11265,14 @@ def test_released_display_restore_steps_normalize_to_physical_data(
         payload["steps"] = [{"operation": item} for item in (operation, restore)]
     spec = parse_tool_provenance_spec(payload)
     assert spec is not None
-    assert len(spec.operations) == 1
-    assert spec.operations[0].dims == ("x",)
+    assert spec.operations == (QSelAggregationOperation(dims=("x",), func=reducer),)
     assert "restore_nonuniform_dims" not in spec.model_dump_json()
     assert "x_idx" not in spec.model_dump_json()
     code = spec.display_code(parent_data=data)
     assert code is not None
     xr.testing.assert_identical(
         _exec_generated_code(code, {"data": data})["derived"],
-        data.qsel.sum("x"),
+        data.qsel.mean("x") if reducer == "mean" else data.qsel.sum("x"),
     )
 
 

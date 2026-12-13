@@ -22,13 +22,13 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AssignAttrsOperation,
     AssignScalarCoordOperation,
-    AverageOperation,
     IselOperation,
     KspaceConfigurationOperation,
     KspaceConvertOperation,
     KspaceInnerPotentialOperation,
     KspaceSetNormalOperation,
     KspaceWorkFunctionOperation,
+    QSelAggregationOperation,
 )
 from erlab.accessors.kspace import IncompleteDataError, MomentumAccessor
 from erlab.constants import AxesConfiguration
@@ -1658,7 +1658,8 @@ def test_kspace_conversion_console_group_stamping_focuses_rows() -> None:
         is None
     )
     assert (
-        _kspace_conversion._focus_for_operation(AverageOperation(dims=("x",))) is None
+        _kspace_conversion._focus_for_operation(QSelAggregationOperation(dims=("x",)))
+        is None
     )
     assert (
         _kspace_conversion.stamp_kspace_conversion_groups(

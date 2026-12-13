@@ -9,8 +9,8 @@ those rules again.
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
 Shift uses the same sign for calculation and Python export. Rotate, both
-symmetry actions, Sort By and Thin use the graph for one window or a batch
-of selected rows.
+symmetry actions, Sort By, Thin and Aggregate use the graph for one window
+or a batch of selected rows. Saved averages open in Aggregate with Mean selected.
 
 ## Migration status
 
@@ -27,13 +27,14 @@ selects its inputs and publishes the result?
 | Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The dialog submits each displayed input. A batch publishes together. Replacing a legacy child preserves its parent binding. |
 | Sort By | One `DataArray.sortby` call keeps key order and direction | Submits each displayed input. Refresh sorts the current coordinates. |
 | Thin | One `DataArray.thin` call uses a global factor or a mapping of dimensions to factors | Submits each displayed input. A missing dimension stops the whole batch. |
+| Aggregate | One `qsel` call uses the selected dimensions and reducer | Submits each displayed input. Each result must have at least one dimension. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 53 operations and the `source_view` marker. Nineteen use
-the shared call or assignment classes. Eight Manager actions use
+lists 52 operations and the `source_view` marker. Twenty use
+the shared call or assignment classes. Nine Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
-Five of these actions share the batch path. A dialog, editor or worker can
+Six of these actions share the batch path. A dialog, editor or worker can
 still choose its own inputs after its operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
@@ -122,8 +123,8 @@ opt-in while other single-input dialogs still have different behavior.
 The following counts use `git diff --numstat` against the previous milestone.
 The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `14391ca73`. The single-window transforms are `e4846bc48` and Shift is
-`4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Documentation
-counts exclude this plan.
+`4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
+are `6f1fc796f`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -133,6 +134,7 @@ counts exclude this plan.
 | Shift direction | 37 / 57 | 70 / 51 | 0 / 0 |
 | Batch rotation and symmetry | 467 / 152 | 345 / 34 | 5 / 0 |
 | Sort By and Thin | 48 / 49 | 138 / 22 | 14 / 8 |
+| Aggregate and saved averages | 58 / 110 | 622 / 469 | 10 / 6 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -213,16 +215,52 @@ the original order until Refresh reads the changed coordinates.
 
 Local PyQt6 runs passed 1,209 graph, provenance and replay tests, 391
 Manager and dialog tests and 48 focused checks. The groups overlap. Ruff,
-import checks, mypy, partition checks and the HTML build passed. See the
-[PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) for both Qt bindings.
+import checks, mypy, partition checks and the HTML build passed.
+[CI](https://github.com/kmnhan/erlabpy/actions/runs/49089349086) passed on
+both Qt bindings after a retry of the Manager job. The tutorial had timed
+out waiting for a window to become active.
+
+### 8. Aggregate and saved averages (complete)
+
+[Aggregate](../../src/erlab/_provenance/_operations/_analysis.py) uses the
+same `qsel` call for calculation, replay and Python export. Mean, minimum,
+maximum and sum keep the mean of dependent numeric coordinates. Editing
+the reducer keeps the recorded dimension order, even if the window now
+shows the axes in a different order.
+
+The [reader](../../src/erlab/_provenance/_model.py) converts a saved
+`average` operation to `QSelAggregationOperation` with `func="mean"`.
+The console recognizes `qsel.average` as the same calculation. The public
+alias still works. New histories store only `qsel_aggregate`. Removing
+`AverageOperation` also makes Aggregate available in Batch Operation. The
+launcher previously excluded the dialog because one of its two operation
+types did not support batches.
+
+The Manager checks every input for the selected dimensions before it
+calculates a batch. A spectrum with one remaining dimension is valid.
+If any result would be a scalar, the message identifies the affected row
+and the Manager leaves all rows unchanged. Child and top-level results
+both follow the displayed input. Promoting a child keeps the same inputs.
+Replacing a result with a plain array starts an independent history.
+
+Tests cover saved histories, clipboard steps, the console alias and native
+graph documents. They exercise all placements, Auto, manual Refresh, Reload
+and executed Copy Full Code. The Interpolate → Aggregate → Interpolate
+test uses both a graph result and an older child with a parent binding,
+before and after workspace reopen.
+
+Local PyQt6 runs passed 1,213 graph, replay, module and workspace tests,
+537 Manager provenance tests and 96 focused dialog, batch and console
+tests. These selections overlap. Ruff, import checks, mypy, partition checks
+and the HTML build passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
+cover both Qt bindings.
 
 ### Next work
 
-1. Move Aggregate and its earlier Average operation to shared `qsel` calls.
-   Keep the selected reducer and dimension order. Check single and batch
-   actions, a result with one remaining dimension and a batch that would
-   leave one row with no displayable dimension. Keep existing Average
-   records editable in the Aggregate dialog.
+1. Move Leading Edge to one `erlab.analysis.interpolate.leading_edge` call.
+   Preserve the dimension, fraction and direction. Validate each target's
+   coordinate, including a last input with duplicate or nonfinite values.
+   Check a one-dimensional result and execute the exported Python.
 2. Keep operations whose settings depend on the selected data separate until
    each target can supply its own validated operation. In particular, retain
    the memory check for momentum conversion before calculating any result.
@@ -244,6 +282,13 @@ shows it is insufficient.
 
 Track these findings separately from the remaining ports.
 
+- **Filtered inputs.** Repeated Aggregate results share the Manager's
+  protected NumPy buffers. A filtered replacement can keep the previous
+  display in the [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+  even when the graph can replay the filter from the raw input. Before
+  releasing that buffer, check which legacy readers still need it. Measure
+  retained bytes and workspace size after replacement and after close for
+  NumPy and Dask inputs. Verify editing and replay across workspace reopen.
 - **File Load editor.** Match recorded loaders with explicit chunk sizes.
   Offer only choices the graph can apply. Explain how to proceed when the
   selected loader is unavailable. Check both cases when editing File Load.

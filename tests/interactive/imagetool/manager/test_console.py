@@ -37,10 +37,10 @@ from erlab._provenance._model import (
     to_replay_provenance_spec,
 )
 from erlab._provenance._operations import (
-    AverageOperation,
     ConcatOperation,
     GaussianFilterOperation,
     NormalizeOperation,
+    QSelAggregationOperation,
     ScriptCodeOperation,
     SelOperation,
     SqueezeOperation,
@@ -2571,7 +2571,9 @@ def test_manager_console_structures_erlab_and_xarray_calls(
         qtbot.wait_until(lambda: manager.ntools == 4, timeout=5000)
         avg_spec = manager._tool_graph.root_wrappers[3].provenance_spec
         assert avg_spec is not None
-        assert [operation.op for operation in avg_spec.operations] == ["average"]
+        assert avg_spec.operations == (
+            QSelAggregationOperation(dims=("alpha",), func="mean"),
+        )
         avg_data = manager.get_imagetool(3).slicer_area.data
         xr.testing.assert_identical(
             avg_data.isel(stack_dim=0, drop=True),
@@ -4319,7 +4321,7 @@ def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
             ),
         ),
     )
-    shared_stage = full_data(AverageOperation(dims=("k",)))
+    shared_stage = full_data(QSelAggregationOperation(dims=("k",)))
     left_stage = selection(
         SelOperation(kwargs={"pol": "LH"}),
         SqueezeOperation(),
@@ -4642,7 +4644,7 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             seed_code=typing.cast("str", file_spec.seed_code),
             active_name="derived",
             file_load_source=load_source,
-        ).append_replay_stage(full_data(AverageOperation(dims=("x",))))
+        ).append_replay_stage(full_data(QSelAggregationOperation(dims=("x",))))
         script_file_input = ScriptInput(
             name="script_file",
             label="Script-backed file",
