@@ -248,6 +248,13 @@ class Reduction:
         return f"{self.windows.expression(names)}.{self.reducer}()"
 
 
+def _metadata_statement(input_name: str, output_name: str, update: str) -> str:
+    if input_name == output_name:
+        return update
+    receiver = _expression_receiver_code(input_name)
+    return f"{output_name} = {receiver}.copy(deep=False)\n{update}"
+
+
 @dataclass(frozen=True, slots=True)
 class SetAttribute:
     """Assign a public metadata property on an isolated array wrapper."""
@@ -264,9 +271,23 @@ class SetAttribute:
     def statement(self, input_name: str, output_name: str) -> str:
         value = _argument_code(self.value, {})
         assignment = f"{output_name}.{self.accessor}.{self.attribute} = {value}"
-        if input_name == output_name:
-            return assignment
-        return f"{output_name} = {input_name}.copy(deep=False)\n{assignment}"
+        return _metadata_statement(input_name, output_name, assignment)
+
+
+@dataclass(frozen=True, slots=True)
+class MetadataMethod:
+    """Call a method that changes metadata on an isolated array wrapper."""
+
+    call: Call
+
+    def evaluate(self, data: xr.DataArray) -> xr.DataArray:
+        result = data.copy(deep=False)
+        self.call.evaluate({"data": result})
+        return result
+
+    def statement(self, input_name: str, output_name: str) -> str:
+        update = self.call.expression({"data": output_name})
+        return _metadata_statement(input_name, output_name, update)
 
 
 def _subscript_code(key) -> str:
@@ -458,7 +479,7 @@ class TupleOutputOperation(CallOperation):
 class AssignmentOperation(ToolProvenanceOperation):
     """A Python assignment with its own copy semantics."""
 
-    def assignment(self) -> SetAttribute | SetItem:
+    def assignment(self) -> SetAttribute | MetadataMethod | SetItem:
         raise NotImplementedError
 
     def apply(self, data: xr.DataArray) -> xr.DataArray:

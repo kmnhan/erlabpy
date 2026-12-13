@@ -44,15 +44,18 @@ from erlab._provenance._operations import (
     AssignScalarCoordOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
+    DenoiseOperation,
     DivideByCoordOperation,
     DropScalarCoordsOperation,
     GaussianFilterOperation,
+    ImageDerivativeOperation,
     InterpolationOperation,
     IselOperation,
     LeadingEdgeOperation,
     NormalizeOperation,
     QSelAggregationOperation,
     QSelOperation,
+    RemoveMeshOperation,
     RenameDimsCoordsOperation,
     RenameOperation,
     RotateOperation,
@@ -97,6 +100,9 @@ from erlab.interactive.imagetool.dialogs import (
     SymmetrizeNfoldDialog,
     ThinDialog,
     _BoxcarFilterDialog,
+    _DenoiseDialog,
+    _ImageDerivativeDialog,
+    _RemoveMeshDialog,
     _UniformInterpolationDialog,
 )
 from erlab.interactive.imagetool.manager._provenance_edit import (
@@ -3938,6 +3944,12 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
 
 
 def _transform_call_target(operation):
+    if isinstance(operation, ImageDerivativeOperation):
+        return getattr(erlab.analysis.image, operation.method)
+    if isinstance(operation, DenoiseOperation):
+        return erlab.analysis.image.ml.denoise
+    if isinstance(operation, RemoveMeshOperation):
+        return erlab.analysis.mesh.remove_mesh
     if isinstance(operation, InterpolationOperation):
         return erlab.analysis.interpolate.interp
     if isinstance(operation, UniformInterpolationOperation):
@@ -3955,6 +3967,78 @@ def _transform_call_target(operation):
     if isinstance(operation, (AssignScalarCoordOperation, AssignCoord1DOperation)):
         return erlab.analysis.transform.assign_coord
     return getattr(erlab.analysis.transform, operation.op, operation.op)
+
+
+def _image_scan():
+    return xr.DataArray(
+        np.random.default_rng(7).uniform(1.0, 20.0, (11, 11)),
+        dims=("alpha", "eV"),
+        coords={"alpha": np.arange(-5.0, 6.0), "eV": np.arange(11.0) / 4},
+        name="spectrum",
+    )
+
+
+_MESH_OPTIONS = {
+    "first_order_peaks": ((5, 5), (5, 7), (3, 5)),
+    "order": 1,
+    "n_pad": 0,
+    "roi_hw": 2,
+    "method": "circular",
+}
+
+
+@pytest.mark.parametrize(
+    ("dialog_type", "operation", "last"),
+    [
+        (
+            _ImageDerivativeDialog,
+            ImageDerivativeOperation(
+                method="diffn", kwargs={"coord": "eV", "order": 2}
+            ),
+            lambda scan: scan.isel(eV=slice(3)),
+        ),
+        (
+            _DenoiseDialog,
+            DenoiseOperation(),
+            lambda scan: scan.assign_coords(alpha=scan.alpha**3),
+        ),
+        (
+            _RemoveMeshDialog,
+            RemoveMeshOperation(**_MESH_OPTIONS),
+            lambda scan: scan.isel(eV=slice(7)),
+        ),
+    ],
+)
+def test_image_transform_checks_last_scan_before_calculating(
+    qtbot, interpolation_tools, monkeypatch, dialog_type, operation, last
+):
+    manager, source, second = interpolation_tools
+    first_scan = _image_scan()
+    last_scan = last(first_scan).rename("reference")
+    source.slicer_area.replace_source_data(first_scan)
+    second.slicer_area.replace_source_data(last_scan)
+    select_tools(manager, [0, 1])
+    dialog = dialog_type(source.slicer_area, batch_manager=manager)
+    qtbot.addWidget(dialog)
+    dialog.restore_transform_operation(operation)
+    failure = Mock()
+    monkeypatch.setattr(manager._actions_controller, "_show_batch_error", failure)
+    monkeypatch.setattr(
+        type(operation),
+        "evaluate",
+        lambda *_: pytest.fail("Calculated before validation"),
+    )
+    graph = manager._operations.graph
+    before = graph.entry_ids, graph.revision_ids
+    histories = [node.slicer_area.history_states() for node in (source, second)]
+    dialog.accept()
+    failure.assert_called_once()
+    assert failure.call_args.kwargs["target"] == 1
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert (graph.entry_ids, graph.revision_ids) == before
+    assert [node.slicer_area.history_states() for node in (source, second)] == histories
+    xr.testing.assert_identical(source.slicer_area.displayed_data, first_scan)
+    xr.testing.assert_identical(second.slicer_area.displayed_data, last_scan)
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -4157,6 +4241,44 @@ def _transform_call_target(operation):
                 method="nearest",
             ),
         ),
+        (
+            _ImageDerivativeDialog,
+            ImageDerivativeOperation(
+                method="diffn", kwargs={"coord": "eV", "order": 2}
+            ),
+            "result",
+            lambda data: erlab.analysis.image.diffn(data, coord="eV", order=2),
+        ),
+        (
+            _DenoiseDialog,
+            DenoiseOperation(
+                resize=(6, 8),
+                tta=False,
+                restore_size=False,
+                num_threads=1,
+                provider="cpu",
+            ),
+            "denoised",
+            lambda data: erlab.analysis.image.ml.denoise(
+                data,
+                resize=(6, 8),
+                tta=False,
+                restore_size=False,
+                num_threads=1,
+                provider="cpu",
+            ),
+        ),
+        *[
+            (
+                _RemoveMeshDialog,
+                RemoveMeshOperation(**_MESH_OPTIONS, output=output),
+                output,
+                lambda data, index=index: erlab.analysis.mesh.remove_mesh(
+                    data, **_MESH_OPTIONS
+                )[index],
+            )
+            for index, output in enumerate(("corrected", "mesh"))
+        ],
     ],
 )
 def test_transform_submits_displayed_input_once(
@@ -4179,6 +4301,11 @@ def test_transform_submits_displayed_input_once(
     operations = operation if isinstance(operation, tuple) else (operation,)
     is_selection = dialog_type in (SelectionDialog, CropDialog, CropToViewDialog)
     is_interpolation = dialog_type in (InterpolationDialog, _UniformInterpolationDialog)
+    is_image = dialog_type in (
+        _ImageDerivativeDialog,
+        _DenoiseDialog,
+        _RemoveMeshDialog,
+    )
     if isinstance(operation, SortByOperation):
         # The tie requires the second key. Reversing the keys changes the result.
         raw = raw.assign_coords(priority=("x", [1, 1, 0]))
@@ -4191,6 +4318,18 @@ def test_transform_submits_displayed_input_once(
         raw = raw.expand_dims(delay=[0.5], axis=-1)
     elif is_interpolation:
         raw = (raw**2).assign_coords(x=[0.0, 0.75, 2.0])
+    elif is_image:
+        raw = _image_scan()
+        if dialog_type is _DenoiseDialog:
+            # Exercise the public resampling and normalization without an ONNX runtime.
+            from erlab.analysis.image.ml import _denoise
+
+            monkeypatch.setattr(
+                _denoise, "_load_session", lambda *a, **kw: (None, None)
+            )
+            monkeypatch.setattr(
+                _denoise, "_predict", lambda _s, image, _tta, **kw: image
+            )
     elif dialog_type is AssignCoordsDialog:
         raw = raw.assign_coords(hv=21.25, delay=0.5, temperature_setpoint=20.0)
         raw.coords["x"].attrs = {"units": "eV", "calibration": "sample"}
@@ -4206,8 +4345,9 @@ def test_transform_submits_displayed_input_once(
         raw = raw.assign_coords(monitor=("x", [2.0, 3.0, 5.0]))
     if raw is not original:
         area.replace_source_data(raw)
-    area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
-    targets = [(source, raw - raw.min("x"))]
+    dim = "alpha" if is_image else "x"
+    area.apply_filter_operation(NormalizeOperation(dims=(dim,), mode="min"))
+    targets = [(source, raw - raw.min(dim))]
     if batch:
         other = (raw**2 + 10).rename("reference")
         if isinstance(operation, LeadingEdgeOperation):
@@ -4228,6 +4368,8 @@ def test_transform_submits_displayed_input_once(
         elif is_interpolation:
             # Sorting the input must not change the first and last target points.
             other = other.assign_coords(x=[3.0, 1.25, -1.0], y=[2.75, 4.25, -0.75, 0.0])
+        elif is_image:
+            other = other.assign_coords(eV=other.eV * 2, alpha=other.alpha / 2)
         second.slicer_area.replace_source_data(other)
         targets.append((second, other))
         select_tools(manager, [0, 1])
@@ -4337,11 +4479,99 @@ def test_transform_submits_displayed_input_once(
                 updated = updated.assign_coords(x=updated.x + 2, y=updated.y - 0.25)
             elif is_interpolation:
                 updated = updated.assign_coords(x=updated.x + 0.25, y=updated.y * 1.5)
+            elif is_image:
+                updated = updated.assign_coords(eV=updated.eV * 1.5)
             node.slicer_area.replace_source_data(updated)
             assert graph.is_stale(result.uid)
             check_result(result, displayed)
             graph.refresh(result.uid)
             check_result(result, updated)
+
+
+@pytest.mark.parametrize(("index", "output"), [(0, "corrected"), (1, "mesh")])
+def test_image_transform_reopens_derivative_of_selected_mesh_output(
+    qtbot, interpolation_tools, monkeypatch, tmp_path, index, output
+):
+    manager, source, _ = interpolation_tools
+    original = _image_scan()
+    source.slicer_area.replace_source_data(original)
+    mesh = _RemoveMeshDialog(source.slicer_area)
+    qtbot.addWidget(mesh)
+    operation = RemoveMeshOperation(**_MESH_OPTIONS, output=output)
+    mesh.restore_transform_operation(operation)
+    mesh.launch_mode_combo.setCurrentIndex(mesh.launch_mode_combo.findData("nest"))
+    mesh.accept()
+    (uid,) = source._childtool_indices
+    derivative = _ImageDerivativeDialog(manager.get_imagetool(uid).slicer_area)
+    qtbot.addWidget(derivative)
+    derivative.restore_transform_operation(
+        ImageDerivativeOperation(method="diffn", kwargs={"coord": "eV", "order": 2})
+    )
+    derivative.launch_mode_combo.setCurrentIndex(
+        derivative.launch_mode_combo.findData("replace")
+    )
+    derivative.accept()
+    assert derivative.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+    updated = (original**2).assign_coords(eV=original.eV * 2)
+    source.slicer_area.replace_source_data(updated)
+    path = tmp_path / "mesh.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    child = manager._child_node(uid)
+    graph = manager._operations.graph
+
+    def check_result(data):
+        selected = erlab.analysis.mesh.remove_mesh(data, **_MESH_OPTIONS)[index]
+        expected = erlab.analysis.image.diffn(selected, coord="eV", order=2)
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+        revision = graph.revision(graph.current_revision(uid))
+        ((_, mesh_revision),) = revision.producer.inputs
+        assert graph.revision(mesh_revision).producer.operation == operation
+        _assert_transform_copy(manager, child, "result", expected, monkeypatch)
+
+    assert graph.is_stale(uid)
+    check_result(original)
+    graph.refresh(uid)
+    assert not graph.is_stale(uid)
+    check_result(updated)
+
+
+def test_edit_mesh_output_updates_display_and_copied_variable(
+    qtbot, interpolation_tools, monkeypatch, accept_dialog
+):
+    manager, source, _ = interpolation_tools
+    scan = _image_scan()
+    source.slicer_area.replace_source_data(scan)
+    dialog = _RemoveMeshDialog(source.slicer_area)
+    qtbot.addWidget(dialog)
+    dialog.restore_transform_operation(
+        RemoveMeshOperation(**_MESH_OPTIONS, output="corrected")
+    )
+    dialog.launch_mode_combo.setCurrentIndex(dialog.launch_mode_combo.findData("nest"))
+    dialog.accept()
+    (uid,) = source._childtool_indices
+    result = manager._child_node(uid)
+    manager._set_metadata_node(result)
+    graph = manager._operations.graph
+    row = next(
+        row
+        for row in result.derivation_display_rows
+        if row.application_id == graph.current_revision(uid)
+    )
+    editor = manager._provenance_edit_controller
+    assert editor.can_edit_row(row) == (True, "")
+
+    def select_mesh(widget):
+        widget.output_combo.setCurrentIndex(widget.output_combo.findData("mesh"))
+
+    accept_dialog(lambda: editor.edit_row(row), pre_call=select_mesh)
+    _, expected = erlab.analysis.mesh.remove_mesh(scan, **_MESH_OPTIONS)
+    xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+    _assert_transform_copy(manager, result, "mesh", expected, monkeypatch)
 
 
 def test_coordinate_editor_reopen_keeps_original_result_on_name_conflict(

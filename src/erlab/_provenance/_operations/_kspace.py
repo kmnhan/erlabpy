@@ -9,7 +9,13 @@ import numpy as np
 import pydantic
 
 import erlab
-from erlab._provenance._calls import MetadataSetterOperation, SetAttribute
+from erlab._provenance._calls import (
+    Call,
+    CallOperation,
+    MetadataMethod,
+    MetadataSetterOperation,
+    SetAttribute,
+)
 from erlab._provenance._code import _TUPLE_MARKER
 from erlab._provenance._model import (
     ConsoleOperationPattern,
@@ -23,7 +29,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
 
-class KspaceConfigurationOperation(ToolProvenanceOperation):
+class KspaceConfigurationOperation(CallOperation):
     op: typing.Literal["kspace_configuration"] = "kspace_configuration"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -39,50 +45,12 @@ class KspaceConfigurationOperation(ToolProvenanceOperation):
     def _validate_configuration(cls, value: int) -> int:
         return int(erlab.constants.AxesConfiguration(int(value)))
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.kspace.as_configuration(self.configuration)
+    def invocation(self) -> Call:
+        return Call.method("kspace.as_configuration", args=(self.configuration,))
 
     def derivation_label(self) -> str:
         configuration = erlab.constants.AxesConfiguration(self.configuration)
         return f"Set kspace configuration({int(configuration)} {configuration.name})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return f"{input_name}.kspace.as_configuration({self.configuration})"
-
-
-class _MutatingKspaceOperation(ToolProvenanceOperation):
-    batch_available: typing.ClassVar[bool] = True
-    console_applies_to_receiver: typing.ClassVar[bool] = True
-    statement_mutates_input: typing.ClassVar[bool] = True
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        out = data.copy(deep=False)
-        self._apply_kspace_statement(out)
-        return out
-
-    def statement_code(
-        self,
-        input_name: str,
-        *,
-        output_name: str,
-        source_name: str | None = None,
-    ) -> str:
-        if input_name == output_name:
-            return self._kspace_statement_code(output_name)
-        return "\n".join(
-            (
-                f"{output_name} = {input_name}.copy(deep=False)",
-                self._kspace_statement_code(output_name),
-            )
-        )
-
-    def _apply_kspace_statement(self, data: xr.DataArray) -> None:
-        raise NotImplementedError
-
-    def _kspace_statement_code(self, output_name: str) -> str:
-        raise NotImplementedError
 
 
 class KspaceWorkFunctionOperation(MetadataSetterOperation):
@@ -113,8 +81,10 @@ class KspaceInnerPotentialOperation(MetadataSetterOperation):
         return SetAttribute("kspace", "inner_potential", self.inner_potential)
 
 
-class KspaceSetNormalOperation(_MutatingKspaceOperation):
+class KspaceSetNormalOperation(MetadataSetterOperation):
     op: typing.Literal["kspace_set_normal"] = "kspace_set_normal"
+    batch_available: typing.ClassVar[bool] = True
+    console_applies_to_receiver: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
             accessor_path=("kspace", "set_normal"),
@@ -133,26 +103,21 @@ class KspaceSetNormalOperation(_MutatingKspaceOperation):
         kwargs = {"alpha": self.alpha, "beta": self.beta}
         if self.delta is not None:
             kwargs["delta"] = self.delta
-        if self.alpha_scale is not None and not np.isclose(self.alpha_scale, 1.0):
+        # Omission preserves the source scale. An explicit 1.0 resets it.
+        if self.alpha_scale is not None:
             kwargs["alpha_scale"] = self.alpha_scale
-        if self.beta_scale is not None and not np.isclose(self.beta_scale, 1.0):
+        if self.beta_scale is not None:
             kwargs["beta_scale"] = self.beta_scale
         return kwargs
 
     def derivation_label(self) -> str:
         return f"Set normal emission({_format_derivation_value(self.kwargs)})"
 
-    def _apply_kspace_statement(self, data: xr.DataArray) -> None:
-        data.kspace.set_normal(**self.kwargs)
-
-    def _kspace_statement_code(self, output_name: str) -> str:
-        return (
-            f"{output_name}.kspace.set_normal("
-            f"{erlab.utils._code.format_call_kwargs(self.kwargs)})"
-        )
+    def assignment(self) -> MetadataMethod:
+        return MetadataMethod(Call.method("kspace.set_normal", kwargs=self.kwargs))
 
 
-class KspaceConvertOperation(ToolProvenanceOperation):
+class KspaceConvertOperation(CallOperation):
     op: typing.Literal["kspace_convert"] = "kspace_convert"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -189,23 +154,23 @@ class KspaceConvertOperation(ToolProvenanceOperation):
             kwargs["jacobian"] = True
         return kwargs
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.kspace.convert(
+    def invocation(self) -> Call:
+        return Call.method("kspace.convert", kwargs=self.kwargs)
+
+    def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        from erlab._provenance import _kspace_memory
+
+        # Refresh can change the grid and the memory available since acceptance.
+        _kspace_memory.validate_kspace_conversion_memory(
+            operands["data"],
             bounds=self.bounds,
             resolution=self.resolution,
-            method=self.method,
-            silent=self.silent,
             jacobian=self.jacobian,
         )
+        return super().evaluate(operands)
 
     def derivation_label(self) -> str:
         return f"Convert to momentum({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        kwargs_code = erlab.utils._code.format_call_kwargs(self.kwargs)
-        return f"{input_name}.kspace.convert({kwargs_code})"
 
 
 class SliceAlongPathOperation(ToolProvenanceOperation):

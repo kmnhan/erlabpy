@@ -8,7 +8,7 @@ those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
-Shift uses the same sign for calculation and Python export. Nineteen
+Shift uses the same sign for calculation and Python export. Twenty-three
 transforms and three display filters use the graph for one window or a
 batch of selected rows. For example, accepting a filter changes the
 input for the next Select Data update. Shift with an offset ImageTool
@@ -43,14 +43,18 @@ selects its inputs and publishes the result?
 | Select Data | Applies `isel`, `sel` and `qsel` in that order, skipping unused methods. | Records the bin center and width. Checks that every selected scan retains two to four dimensions. |
 | Crop and Crop to View | Use `sel` for uniform axes and `isel` for nonuniform axes. | Record the cursor or view bounds once. Publish one result per scan and keep each step in history. |
 | Normalize, Gaussian Filter and Boxcar Filter | Each uses one public analysis call with the recorded dimensions and settings. | Preview affects only the view. Accepting a filter replaces the display on the same source. Reset restores that source. A batch publishes all displays together. |
-| Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
+| Image Derivative | Calls the selected public image function with the recorded parameters. | Checks dimensions and sampling on each displayed scan. |
+| Denoise | Uses `era.image.ml.denoise` with the selected model, grid and execution provider. | Checks each energy and angle plane and its chunks before inference. |
+| Remove Mesh | Uses `era.mesh.remove_mesh` and selects the corrected data or extracted mesh. | Checks the Fourier indices on each scan. Editing the output also changes the variable in copied Python. |
+| Convert to kspace | Applies coordinate assignments, geometry, calibration and conversion in order. | Resolves each scan separately. Keeps the steps together for editing and checks available memory before conversion. |
+| Other transforms | Nine operations still have separate definitions for execution and export. | Some actions, such as ROI selection and fitted edge correction, still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-38 use the shared call or assignment classes. Twenty-two Manager actions use
+43 use the shared call or assignment classes. Twenty-six Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
-Nineteen of these actions share the batch path. Coordinate Editor counts
-as one action with five operations. Three more actions use
+All 23 transforms in Batch Operation use this path. Coordinate Editor and
+Convert to kspace each count as one action. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
 A dialog, editor or worker can still choose its own inputs after its
@@ -145,7 +149,8 @@ The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
 are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
 Phase 1 is `cf618823b`, Phase 2 is `da07b1e27` and Phase 3 is `1fd9de7e0`.
-Phase 4 is `99b885ccb`. Documentation counts exclude this plan.
+Phase 4 is `99b885ccb` and Phase 5 is `23c7efbe5`. Documentation counts
+exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -162,6 +167,7 @@ Phase 4 is `99b885ccb`. Documentation counts exclude this plan.
 | Phase 3, Select Data and both crops | 186 / 186 | 576 / 70 | 19 / 3 |
 | Phase 4, display filters | 406 / 292 | 666 / 53 | 26 / 6 |
 | Phase 5, custom and uniform interpolation | 285 / 201 | 429 / 20 | 16 / 0 |
+| Phase 6, specialized transforms | 758 / 654 | 1003 / 66 | 29 / 0 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -205,8 +211,7 @@ checks the results before changing windows. If it cannot install the last
 result, it removes the new windows and restores the previous data, history
 and bindings. A child still controlled by its parent joins the same rollback.
 This exception needs its own checkpoints until the graph owns those links.
-Remove the previous batch handler when its last caller moves, including
-operations that choose settings per input.
+Phase 6 removed the previous batch handler when momentum conversion moved.
 
 Tests cover all nine combinations of transform and placement, executed
 Python, one evaluation per input, cancellation, invalid axes, failed window
@@ -537,14 +542,73 @@ Local checks passed for 1,283 graph, provenance, replay and module tests,
 provenance tests and 233 batch and console tests. The checks include
 12 placement cases and 10 invalid batches. GUI tests used PyQt6. Ruff,
 import checks, mypy, test partition, plan links and the HTML build passed.
-The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
-both Qt bindings.
+[Phase 5 CI](https://github.com/kmnhan/erlabpy/actions/runs/49099765057)
+passed on both Qt bindings.
+
+### 15. Phase 6, specialized transforms (complete)
+
+Image Derivative, Denoise, Remove Mesh and Convert to kspace use the
+displayed data for all three result placements. The first three actions
+are now available from Edit and Batch Operation. The separate analysis
+tools retain their existing controls and output paths.
+
+- **Image Derivative** records the method and its arguments. Each scan
+  supplies its own coordinate spacing. The Manager checks the selected
+  dimensions and the number of samples needed by the derivative.
+- **Denoise** checks energy and angle coordinates and Dask chunks before
+  model inference. The result retains the name from the analysis function.
+  A custom model must remain available at the recorded path.
+- **Remove Mesh** records the center, two peak indices, filter settings and
+  selected output. Refresh and Copy Full Code use the same tuple member.
+  A batch needs the same Fourier peak positions in every scan.
+- **Convert to kspace** resolves missing geometry, scalar input coordinates
+  and angle scales for each scan. Edited coordinates stay fixed. For
+  example, an unedited photon energy follows the scan on Refresh. The
+  [memory check](../../src/erlab/_provenance/_kspace_memory.py) runs before
+  any scan is converted and again on the prepared data during execution.
+  Refresh can therefore reject a larger grid and keep the previous result.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_actions.py)
+now submits a separate sequence for each row in one graph transaction.
+The [graph](../../src/erlab/_provenance/_graph.py) captures every sequence
+before calculation. The previous batch path that installed windows one
+at a time is gone. A legacy child with a parent binding still joins the
+same rollback when replaced.
+
+Momentum setup and conversion keep separate input revisions. The
+[history editor](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
+edits or deletes the complete group from any member. Adding or removing
+a scalar override can change the number of steps. Later operations and
+the binding for the next Refresh survive the edit. Revert is available
+on the last member. The group must be complete, with a single input for
+each step. Stored programs and fits retain their approval checks.
+
+The [placement tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+and [Manager tests](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+cover 30 combinations of output, placement and batch or single submission.
+They compare the display with executed Copy Full Code, switch mesh outputs
+and check an invalid last scan. The
+[editing tests](../../tests/interactive/imagetool/manager/provenance/test_operation_editing.py)
+reopen a stale conversion followed by Thin, edit its setup, refresh it
+and delete the conversion while keeping Thin. Workspace tests also reopen
+both mesh outputs followed by a derivative on a changed energy grid.
+
+Local checks passed for 1,297 graph, provenance, replay and module tests,
+149 ImageTool tests, 185 momentum tests, 319 selected Manager tests and
+150 image tool and editor tests. Of the image analysis tests, 135 passed
+and five CUDA tests were skipped because CUDA was unavailable. GUI tests
+used PyQt6. The new Denoise dialog tests substitute the inference step.
+Ruff, import checks, mypy, test partition, plan links and the HTML build
+passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
+cover both Qt bindings.
 
 ### Next work
 
-**Phase 6. Specialized transforms.** Resolve settings that depend on each
-scan before publication. Keep the memory check for momentum conversion
-and approval checks for recorded fits and code.
+The six dialog phases are complete. Next, migrate the two ROI actions
+together. Record the path or polygon in physical coordinates and check
+the result after axis changes, Refresh and workspace reopen. Keep fitted
+edge correction with the fit and code approval work. The remaining
+callers and the conditions for retiring compatibility code are listed below.
 
 ## Review priorities
 
@@ -691,7 +755,7 @@ may serve a legacy reader. It must never choose the inputs for a migrated action
 
 | Group | Behavior that establishes completion |
 | --- | --- |
-| Other transforms and batch actions | Retire separate execution and export methods where a shared call applies. Validate all batch targets before publication. An invalid last target leaves the group unchanged. |
+| Other transforms | Migrate ROI paths and masks, coordinate selection and ordering, missing value replacement and chunking. Retire separate execution and export methods where a shared call applies. |
 | Selections, filters and metadata | Preserve cursor selection, binning, associated coordinates and dimension order. Record accepted filters separately from source data. A preview leaves the accepted result intact. Restore an editable group from any member. Paste and edit affect only the selected branch. |
 | File, notebook, server and watched inputs | Capture each replacement once with its effective metadata and display filter. Preserve file selections across Dataset, DataTree and sequence loads. A growing acquisition must remain responsive during slicing and publication. |
 | Console | A window handle is live. A calculated result retains its inputs. Editing a `.data` snapshot is independent. Item assignment records an edit. Assigning a plain array creates a checkpoint. Assigning a recorded result preserves its history. Cover `xr`, `era`, repeated operands and `tools.apply`. |

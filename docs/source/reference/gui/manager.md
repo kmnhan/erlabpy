@@ -181,6 +181,8 @@ displayed input, including accepted filters.
   {guilabel}`Crop to View`
 - {guilabel}`Interpolate` with {guilabel}`Custom Grid` and
   {guilabel}`Interpolate Uniform Grid`
+- {guilabel}`Image Derivative`, {guilabel}`Denoise`, {guilabel}`Remove Mesh`
+  and {guilabel}`Convert to kspace`
 
 Refresh uses the current input with the recorded settings. For example,
 if a scan's temperature coordinates change, {guilabel}`Sort By` uses the new
@@ -201,6 +203,18 @@ and specify a point count. Each selected source axis must have distinct,
 finite, real coordinates. If a scan fails this check, the Manager identifies
 it before interpolating any scan. To follow the grid of another ImageTool,
 open {guilabel}`Interpolate` on a single scan and select {guilabel}`From ImageTool`.
+
+For {guilabel}`Remove Mesh`, use a batch only when the Fourier peaks have
+the same indices in all scans. Each result keeps the selected output.
+For {guilabel}`Denoise`, keep a custom model file at its recorded path
+so that Refresh can load it again.
+
+For {guilabel}`Convert to kspace`, each scan supplies its own input
+coordinates unless you edit them. For example, leave the photon energy
+unchanged to convert scans taken at different photon energies. The Manager
+checks the output grid for every scan before conversion. The setup steps and
+conversion form one group in history. Editing or deleting a member applies
+to the whole group.
 
 The {guilabel}`Filters` group in {guilabel}`Batch Operation` includes
 {guilabel}`Normalize`, {guilabel}`Gaussian Filter` and {guilabel}`Boxcar Filter`.

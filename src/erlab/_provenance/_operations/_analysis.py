@@ -110,10 +110,11 @@ class ConcatOperation(CallOperation):
         return f"Concatenate({_format_derivation_value(self.kwargs)})"
 
 
-class DenoiseOperation(ToolProvenanceOperation):
+class DenoiseOperation(CallOperation):
     """Record the inputs for machine learning denoising."""
 
     op: typing.Literal["denoise"] = "denoise"
+    batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
             target="erlab.analysis.image.ml._denoise.denoise",
@@ -167,23 +168,20 @@ class DenoiseOperation(ToolProvenanceOperation):
             kwargs["provider"] = self.provider
         return kwargs
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.image.ml.denoise(data, **self.kwargs)
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        from erlab.analysis.image.ml._denoise import _processing_grid
+
+        _processing_grid(data, self.along, self.resize)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.image.ml.denoise,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Denoise({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.image.ml.denoise,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.image.ml",
-            name="denoise",
-            remove_defaults=False,
-        )
 
 
 class RotateOperation(CallOperation):
@@ -821,10 +819,11 @@ _IMAGE_DERIVATIVE_KWARGS: dict[str, frozenset[str]] = {
 }
 
 
-class ImageDerivativeOperation(ToolProvenanceOperation):
+class ImageDerivativeOperation(CallOperation):
     """Apply one of the public image-derivative functions."""
 
     op: typing.Literal["image_derivative"] = "image_derivative"
+    batch_available: typing.ClassVar[bool] = True
     method: typing.Literal[
         "diffn",
         "scaled_laplace",
@@ -863,28 +862,51 @@ class ImageDerivativeOperation(ToolProvenanceOperation):
             raise ValueError("a0 must be positive")
         return self
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        function = getattr(erlab.analysis.image, self.method)
-        kwargs = typing.cast("dict[str, typing.Any]", dict(self.kwargs))
-        result = function(data, **kwargs)
-        if not isinstance(result, xr.DataArray):  # pragma: no cover - validation guard.
-            raise TypeError(f"{self.method} did not return a DataArray")
-        return result
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        dims: tuple[Hashable, ...]
+        if self.method in {"diffn", "curvature1d"}:
+            axis = self.kwargs["coord" if self.method == "diffn" else "along"]
+            if axis not in data.dims:
+                raise ValueError(f"Derivative dimension {axis!r} is not available.")
+            dims = (axis,)
+            order = self.kwargs.get("order", 2)
+            # findiff uses order + 2 points for a one-sided difference at each
+            # of the first (order + 1) // 2 samples.
+            minimum = order + 1 + (order + 1) // 2
+        else:
+            if data.ndim < 2 or (self.method != "curvature" and data.ndim != 2):
+                raise ValueError(f"{self.method} requires a two-dimensional image.")
+            dims = data.dims[:2]
+            minimum = 2 if self.method == "minimum_gradient" else 4
+            if not erlab.utils.array.is_dims_uniform(data):
+                raise ValueError(
+                    f"{self.method} requires uniformly spaced coordinates."
+                )
+        for dim in dims:
+            if data.sizes[dim] < minimum:
+                raise ValueError(
+                    f"{self.method} needs at least {minimum} points along {dim!r}."
+                )
+            values = np.asarray(data[dim].values)
+            if (
+                values.dtype.kind not in "iuf"
+                or not np.isfinite(values).all()
+                or np.unique(values).size != values.size
+            ):
+                raise ValueError(
+                    f"Coordinate {dim!r} must have distinct, finite real values."
+                )
+
+    def invocation(self) -> Call:
+        return Call.function(
+            getattr(erlab.analysis.image, self.method),
+            args=(InputRef("data"),),
+            kwargs=typing.cast("dict[str, typing.Any]", self.kwargs),
+        )
 
     def derivation_label(self) -> str:
         return (
             f"Image Derivative({self.method}, {_format_derivation_value(self.kwargs)})"
-        )
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            getattr(erlab.analysis.image, self.method),
-            [f"|{input_name}|"],
-            typing.cast("dict[str, typing.Any]", dict(self.kwargs)),
-            module="era.image",
-            remove_defaults=False,
         )
 
     def preferred_replay_output_name(self) -> str:
@@ -898,6 +920,7 @@ class RemoveMeshOperation(TupleOutputOperation):
     """Remove a mesh pattern and select one of the two DataArray outputs."""
 
     op: typing.Literal["remove_mesh"] = "remove_mesh"
+    batch_available: typing.ClassVar[bool] = True
     first_order_peaks: tuple[tuple[int, int], tuple[int, int], tuple[int, int]]
     order: int = pydantic.Field(default=3, ge=0)
     n_pad: int = pydantic.Field(default=90, ge=0)
@@ -985,6 +1008,13 @@ class RemoveMeshOperation(TupleOutputOperation):
     @property
     def selected_output(self) -> str:
         return self.output
+
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        if "alpha" not in data.dims or "eV" not in data.dims:
+            raise ValueError("Mesh removal requires 'alpha' and 'eV' dimensions.")
+        erlab.analysis.mesh._validate_first_order_peaks(
+            self.first_order_peaks, (data.sizes["alpha"], data.sizes["eV"])
+        )
 
     def invocation(self) -> Call:
         return Call.function(

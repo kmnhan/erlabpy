@@ -1,3 +1,4 @@
+import functools
 import json
 import threading
 
@@ -77,6 +78,7 @@ def test_dntool_provider_execution_code_replay_and_persistence(
     data = xr.DataArray(np.ones((4, 5)), dims=("eV", "beta"))
     calls = []
 
+    @functools.wraps(erlab.analysis.image.ml.denoise)
     def denoise(data, **kwargs):
         calls.append(kwargs)
         scale = {"cpu": 2, "auto": 3, "coreml": 4, "cuda": 5}[
@@ -185,6 +187,7 @@ def test_dntool_legacy_completed_provider_restores_from_result(
     data = xr.DataArray(np.ones((4, 5)), dims=("eV", "beta"))
     calls = []
 
+    @functools.wraps(erlab.analysis.image.ml.denoise)
     def denoise(data, **kwargs):
         provider = kwargs.get("provider", "auto")
         calls.append(provider)

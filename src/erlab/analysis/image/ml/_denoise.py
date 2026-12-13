@@ -195,28 +195,45 @@ def _dimension_coordinate(
     return xr.DataArray(centers, dims=(dim,), attrs=attrs)
 
 
-def _output_coordinates(
-    data: xr.DataArray, sizes: "Mapping[str, int]", restore_size: bool
-) -> dict["Hashable", xr.DataArray]:
-    """Build the coordinates of the denoised array.
-
-    The selected dimension coordinates are always validated, even when
-    ``restore_size`` is true and the original coordinates are returned unchanged.
-    Otherwise they are resampled to ``sizes``, and auxiliary coordinates that
-    depend on a resized axis are dropped with a warning.
-    """
-    resized_dims = {dim for dim, size in sizes.items() if data.sizes[dim] != size}
-
+def _processing_grid(
+    data: xr.DataArray, along: str, resize: int | tuple[int, int]
+) -> tuple[dict[str, int], dict["Hashable", xr.DataArray]]:
+    """Check the model plane and its pixel centers without starting inference."""
+    if not isinstance(data, xr.DataArray):
+        raise TypeError("data must be an xarray.DataArray.")
+    if data.ndim < 2 or data.dtype.kind != "f":
+        raise TypeError("data must be a floating-point xarray.DataArray with >=2 dims.")
+    if not isinstance(along, str):
+        raise TypeError("along must be a dimension name.")
+    if along == "eV":
+        raise ValueError("along must be different from the energy dimension 'eV'.")
+    if "eV" not in data.dims or along not in data.dims:
+        raise ValueError(f"data must contain the 'eV' and {along!r} dimensions.")
+    if min(data.shape) == 0:
+        raise ValueError("data must be nonempty.")
+    sizes = dict(zip(("eV", along), _parse_shape(resize), strict=True))
     coords: dict[Hashable, xr.DataArray] = {}
     for dim, size in sizes.items():
+        if data.chunks is not None and len(data.chunks[data.get_axis_num(dim)]) > 1:
+            raise ValueError(f"Rechunk {dim!r} into a single chunk before denoising.")
         if dim in data.coords:
             coords[dim] = _dimension_coordinate(
-                data.coords[dim], dim, size, dim in resized_dims
+                data.coords[dim], dim, size, data.sizes[dim] != size
             )
+    return sizes, coords
 
+
+def _output_coordinates(
+    data: xr.DataArray,
+    sizes: "Mapping[str, int]",
+    coords: dict["Hashable", xr.DataArray],
+    restore_size: bool,
+) -> dict["Hashable", xr.DataArray]:
+    """Restore the original coordinates or retain the processing grid."""
     if restore_size:
         return {name: coord.copy(deep=True) for name, coord in data.coords.items()}
 
+    resized_dims = {dim for dim, size in sizes.items() if data.sizes[dim] != size}
     dropped = []
     for name, coord in data.coords.items():
         if name in sizes:
@@ -678,18 +695,7 @@ def denoise(
     The first use of each configuration can take longer for compilation and device
     preparation.
     """
-    if not isinstance(data, xr.DataArray):
-        raise TypeError("data must be an xarray.DataArray.")
-    if data.ndim < 2 or data.dtype.kind != "f":
-        raise TypeError("data must be a floating-point xarray.DataArray with >=2 dims.")
-    if not isinstance(along, str):
-        raise TypeError("along must be a dimension name.")
-    if along == "eV":
-        raise ValueError("along must be different from the energy dimension 'eV'.")
-    core_dims = ("eV", along)
-    if any(dim not in data.dims for dim in core_dims):
-        raise ValueError(f"data must contain the 'eV' and {along!r} dimensions.")
-    shape = _parse_shape(resize)
+    sizes, grid = _processing_grid(data, along, resize)
     if not all(_is_bool(flag) for flag in (tta, restore_scale, restore_size)):
         raise TypeError("tta, restore_scale, and restore_size must be booleans.")
     if not _is_int(num_threads) or num_threads < 0:
@@ -697,11 +703,9 @@ def denoise(
     if provider not in ("auto", "cpu", "cuda", "coreml"):
         raise ValueError("provider must be 'auto', 'cpu', 'cuda', or 'coreml'.")
 
-    if min(data.shape) == 0:
-        raise ValueError("data must be nonempty.")
-
-    sizes = dict(zip(core_dims, shape, strict=True))
-    coords = _output_coordinates(data, sizes, restore_size=bool(restore_size))
+    core_dims = ("eV", along)
+    shape = sizes["eV"], sizes[along]
+    coords = _output_coordinates(data, sizes, grid, restore_size=bool(restore_size))
     model_file = (
         None if model_path is None else pathlib.Path(model_path).expanduser().resolve()
     )

@@ -1,5 +1,6 @@
 import contextlib
 import dataclasses
+import functools
 import pathlib
 import types
 import typing
@@ -46,6 +47,7 @@ from erlab._provenance._operations import (
     KspaceConfigurationOperation,
     KspaceConvertOperation,
     KspaceSetNormalOperation,
+    KspaceWorkFunctionOperation,
     LeadingEdgeOperation,
     ModelFitOperation,
     NormalizeOperation,
@@ -56,6 +58,7 @@ from erlab._provenance._operations import (
     SelOperation,
     ShiftFromInputOperation,
     SortByOperation,
+    ThinOperation,
     TransposeOperation,
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
@@ -309,6 +312,7 @@ def test_manager_denoise_provenance_editor_restores_and_copies_parameters(
 
     calls = []
 
+    @functools.wraps(erlab.analysis.image.ml.denoise)
     def fake_denoise(input_data: xr.DataArray, **kwargs: typing.Any) -> xr.DataArray:
         calls.append(kwargs)
         return input_data + 7
@@ -2333,6 +2337,145 @@ def test_manager_bound_shift_edit_rejects_invalid_dialog_selection(
             ref,
             operation,
         )
+
+
+@pytest.mark.parametrize(
+    ("initial_override", "edited_override"),
+    [(True, True), (False, True), (True, False)],
+    ids=["keep-hv", "add-hv", "remove-hv"],
+)
+def test_native_kspace_edit_and_delete_keep_following_transform(
+    qtbot,
+    monkeypatch,
+    manager_context,
+    tmp_path,
+    anglemap,
+    initial_override,
+    edited_override,
+):
+    scan = anglemap.isel(alpha=slice(4), beta=slice(5), eV=slice(3)).rename("scan")
+
+    def set_override(editor, override):
+        editor._input_coordinates_widget.set_data(
+            editor.data,
+            values={"hv": 52.0} if override else None,
+            edited_names={"hv"} if override else (),
+        )
+        editor._input_coordinates_changed()
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        dialog = imagetool_dialogs.KspaceConversionDialog(parent.slicer_area)
+        qtbot.addWidget(dialog)
+        set_override(dialog, initial_override)
+        dialog._offset_spins["wf"].setValue(4.7)
+        dialog._set_normal_emission_spins((1.0, -2.0))
+        dialog.jacobian_check.setChecked(True)
+        set_transform_launch_mode(dialog, "nest")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        (uid,) = parent._childtool_indices
+        child = manager._child_node(uid)
+        thin = imagetool_dialogs.ThinDialog(child.slicer_area)
+        qtbot.addWidget(thin)
+        thin.restore_transform_operation(
+            ThinOperation(mode="per_dim", factors={"eV": 2})
+        )
+        set_transform_launch_mode(thin, "replace")
+        thin.accept()
+        assert thin.result() == QtWidgets.QDialog.DialogCode.Accepted
+        graph = manager._operations.graph
+        controller = manager._provenance_edit_controller
+
+        def fail(_title, exc):
+            raise exc
+
+        monkeypatch.setattr(controller, "_show_failed", fail)
+
+        def conversion_row(operation_type):
+            manager._set_metadata_node(child)
+            return next(
+                row
+                for row in child.derivation_display_rows
+                if row.application_id is not None
+                and isinstance(
+                    graph.revision(row.application_id).producer.operation,
+                    operation_type,
+                )
+            )
+
+        def expected(data, work_function, override):
+            prepared = data.copy(deep=True)
+            if override:
+                prepared = prepared.assign_coords(hv=52.0)
+            prepared.kspace.analyzer_work_function = work_function
+            prepared.kspace.set_normal(alpha=1.0, beta=-2.0, delta=0.0)
+            return prepared.kspace.convert(jacobian=True).thin(eV=2)
+
+        xr.testing.assert_identical(
+            child.current_source_data(), expected(scan, 4.7, initial_override)
+        )
+        updated = scan.copy(data=scan.data + 5).assign_coords(hv=41.0)
+        parent.slicer_area.replace_source_data(updated)
+        assert graph.is_stale(uid)
+        workspace = manager._workspace_controller
+        path = tmp_path / "stale-momentum.itws"
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        parent = manager._node_for_target(0)
+        child = manager._child_node(uid)
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(
+            child.current_source_data(), expected(scan, 4.7, initial_override)
+        )
+        row = conversion_row(
+            KspaceWorkFunctionOperation
+            if initial_override
+            else KspaceSetNormalOperation
+        )
+        assert controller.can_edit_row(row) == (True, "")
+
+        def edit(editor):
+            assert editor.is_provenance_edit_mode
+            xr.testing.assert_identical(editor.data, scan)
+            assert editor._input_coordinates_widget.resolved_values["hv"] == (
+                52.0 if initial_override else float(scan.hv)
+            )
+            assert editor._work_function == 4.7
+            assert editor.normal_emission == (1.0, -2.0)
+            assert editor.jacobian_check.isChecked()
+            if initial_override != edited_override:
+                # Overriding the scan's photon energy adds a step to the group.
+                set_override(editor, edited_override)
+            editor._offset_spins["wf"].setValue(4.1)
+            editor.accept()
+            return editor.result()
+
+        monkeypatch.setattr(imagetool_dialogs.KspaceConversionDialog, "exec", edit)
+        controller.edit_row(row)
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(
+            child.current_source_data(), expected(scan, 4.1, edited_override)
+        )
+        graph.refresh(uid)
+        assert not graph.is_stale(uid)
+        xr.testing.assert_identical(
+            child.current_source_data(), expected(updated, 4.1, edited_override)
+        )
+
+        row = conversion_row(KspaceSetNormalOperation)
+        assert controller.can_delete_row(row) == (True, "")
+        controller.delete_row(row)
+        xr.testing.assert_identical(child.current_source_data(), updated.thin(eV=2))
+        assert graph.followed_entries(uid) == {parent.uid}
+        assert len(graph.editable_history(uid)) == 1
+        parent.slicer_area.replace_source_data(scan)
+        graph.refresh(uid)
+        xr.testing.assert_identical(child.current_source_data(), scan.thin(eV=2))
 
 
 def test_manager_multi_provenance_grouped_edit_revert_and_delete(

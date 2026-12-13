@@ -30,6 +30,7 @@ import pyqtgraph as pg
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance import _kspace_memory
 from erlab.constants import AxesConfiguration
 from erlab.interactive._momentum_overlays._editor import MomentumOverlayEditor
 from erlab.interactive._momentum_overlays._state import (
@@ -421,9 +422,9 @@ class KspaceTool(KspaceToolGUI):
     _bz_cache_key: typing.Any
     _bz_cache_value: typing.Any
     _preview_memory_estimate_key_value: tuple[typing.Any, ...] | None
-    _preview_memory_estimate: _kspace_conversion.KspaceConversionEstimate | None
+    _preview_memory_estimate: _kspace_memory.KspaceConversionEstimate | None
     _output_memory_estimate_key_value: tuple[typing.Any, ...] | None
-    _output_memory_estimate: _kspace_conversion.KspaceConversionEstimate | None
+    _output_memory_estimate: _kspace_memory.KspaceConversionEstimate | None
     _pending_output_memory_preview_unavailable: bool
 
     @property
@@ -1658,7 +1659,7 @@ class KspaceTool(KspaceToolGUI):
     def _preview_conversion_estimate(
         self,
         data: xr.DataArray,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
+    ) -> _kspace_memory.KspaceConversionEstimate:
         bounds = self.bounds
         resolution = self.resolution
         key = self._preview_memory_estimate_key(data, bounds, resolution)
@@ -1667,12 +1668,12 @@ class KspaceTool(KspaceToolGUI):
             if estimate is not None:
                 estimate = dataclasses.replace(
                     estimate,
-                    memory=_kspace_conversion.system_memory_budget(),
+                    memory=_kspace_memory.system_memory_budget(),
                 )
                 self._preview_memory_estimate = estimate
                 return estimate
 
-        estimate = _kspace_conversion.estimate_kspace_conversion(
+        estimate = _kspace_memory.estimate_kspace_conversion(
             data,
             bounds=bounds,
             resolution=resolution,
@@ -1684,7 +1685,7 @@ class KspaceTool(KspaceToolGUI):
 
     def _output_conversion_estimate(
         self,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
+    ) -> _kspace_memory.KspaceConversionEstimate:
         bounds = self.bounds
         resolution = self.resolution
         key = self._output_memory_estimate_key(bounds, resolution)
@@ -1693,7 +1694,7 @@ class KspaceTool(KspaceToolGUI):
             if estimate is not None:
                 estimate = dataclasses.replace(
                     estimate,
-                    memory=_kspace_conversion.system_memory_budget(),
+                    memory=_kspace_memory.system_memory_budget(),
                 )
                 self._output_memory_estimate = estimate
                 return estimate
@@ -1703,7 +1704,7 @@ class KspaceTool(KspaceToolGUI):
             data,
             context="estimating converted ktool output",
         )
-        estimate = _kspace_conversion.estimate_kspace_conversion(
+        estimate = _kspace_memory.estimate_kspace_conversion(
             data,
             bounds=bounds,
             resolution=resolution,
@@ -1715,7 +1716,7 @@ class KspaceTool(KspaceToolGUI):
 
     def _set_memory_estimate(
         self,
-        estimate: _kspace_conversion.KspaceConversionEstimate,
+        estimate: _kspace_memory.KspaceConversionEstimate,
         *,
         preview: bool = False,
     ) -> None:
@@ -1781,8 +1782,8 @@ class KspaceTool(KspaceToolGUI):
         data: xr.DataArray,
         *,
         preview: bool = False,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
-        estimate = _kspace_conversion.estimate_kspace_conversion(
+    ) -> _kspace_memory.KspaceConversionEstimate:
+        estimate = _kspace_memory.estimate_kspace_conversion(
             data,
             bounds=self.bounds,
             resolution=self.resolution,
@@ -1796,15 +1797,15 @@ class KspaceTool(KspaceToolGUI):
         data: xr.DataArray,
         *,
         preview: bool = False,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
+    ) -> _kspace_memory.KspaceConversionEstimate:
         estimate = self._conversion_estimate(data, preview=preview)
         if not estimate.is_safe:
-            raise _kspace_conversion.KspaceConversionMemoryError(estimate)
+            raise _kspace_memory.KspaceConversionMemoryError(estimate)
         return estimate
 
     def _show_conversion_memory_error(
         self,
-        error: _kspace_conversion.KspaceConversionMemoryError,
+        error: _kspace_memory.KspaceConversionMemoryError,
     ) -> None:
         erlab.interactive.utils.MessageDialog.critical(
             self,
@@ -1838,7 +1839,7 @@ class KspaceTool(KspaceToolGUI):
         try:
             data = self._prepared_output_data()
             self._validate_conversion_memory(data)
-        except _kspace_conversion.KspaceConversionMemoryError as exc:
+        except _kspace_memory.KspaceConversionMemoryError as exc:
             self._show_conversion_memory_error(exc)
             return
 
@@ -2112,7 +2113,7 @@ class KspaceTool(KspaceToolGUI):
     def _preview_kspace_data(self, data_ang: xr.DataArray) -> xr.DataArray:
         estimate = self._preview_conversion_estimate(data_ang)
         if not estimate.is_safe:
-            raise _kspace_conversion.KspaceConversionMemoryError(estimate)
+            raise _kspace_memory.KspaceConversionMemoryError(estimate)
         return data_ang.kspace.convert(
             bounds=self.bounds,
             resolution=self.resolution,
@@ -2150,7 +2151,7 @@ class KspaceTool(KspaceToolGUI):
     def _update_now(self) -> None:
         try:
             ang, k = self.get_data()
-        except _kspace_conversion.KspaceConversionMemoryError:
+        except _kspace_memory.KspaceConversionMemoryError:
             ang = self._preview_angle_data()
             self._clear_kspace_preview_for_memory_refusal(ang)
             self._queue_output_memory_estimate(preview_unavailable=True)

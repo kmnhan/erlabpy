@@ -23,7 +23,7 @@ isel,DataArray.isel with positional indexers
 kspace_configuration,DataArray.kspace.as_configuration
 kspace_convert,DataArray.kspace.convert
 kspace_inner_potential,Public kspace.inner_potential setter on the isolated result
-kspace_set_normal,Mutating kspace.set_normal method on the isolated result
+kspace_set_normal,DataArray.kspace.set_normal on an independent array with the selected angle scales
 kspace_work_function,Public kspace.analyzer_work_function setter on the isolated result
 leading_edge,erlab.analysis.interpolate.leading_edge
 mask_with_polygon,erlab.analysis.mask.mask_with_polygon
@@ -31,7 +31,7 @@ model_fit,Fit helper that preserves optional uncertainty and authorized expressi
 normalize,erlab.analysis.transform.normalize
 qsel,DataArray.qsel with the recorded coordinates and bin widths
 qsel_aggregate,DataArray.qsel reducer with the selected dimensions including saved averages
-remove_mesh,Output selection helper around erlab.analysis.mesh.remove_mesh for the corrected array or mesh
+remove_mesh,erlab.analysis.mesh.remove_mesh with a recorded choice of corrected data or extracted mesh
 rename,DataArray.rename with the new array name
 rename_dims_coords,DataArray.rename with the name mapping
 rotate,erlab.analysis.transform.rotate

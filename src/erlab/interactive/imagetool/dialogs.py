@@ -19,7 +19,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab._provenance import Follow
+from erlab._provenance import Follow, _kspace_memory
 from erlab._provenance._code import (
     _REPLAY_FRAMEWORK_IMPORTS,
     _CodeAnalyzer,
@@ -975,6 +975,11 @@ class DataTransformDialog(_DataManipulationDialog):
     # Single-input dialogs opt into graph submission with their output name.
     _graph_output_name: typing.ClassVar[str | None] = None
 
+    @property
+    def graph_output_name(self) -> str | None:
+        """Name the result selected for this submission."""
+        return self._graph_output_name
+
     def _make_transform_window(
         self,
         result: xr.DataArray,
@@ -1040,14 +1045,15 @@ class DataTransformDialog(_DataManipulationDialog):
                 replacing = self.launch_mode == "replace"
                 # Replacing a legacy live child must extend its parent binding.
                 # The graph currently sees only a checkpoint for that child.
-                if self._graph_output_name is not None and not (
+                output_name = self.graph_output_name
+                if output_name is not None and not (
                     replacing and node.has_source_binding
                 ):
                     self._submit_transform(
                         manager,
-                        *self.source_operations(),
+                        *self.source_spec_for_data(input_data).operations,
                         data=Follow(node.uid, "displayed"),
-                        output_name=self._graph_output_name,
+                        output_name=output_name,
                     )
                     if replacing:
                         self.slicer_area.sigDataEdited.emit()
@@ -1072,7 +1078,9 @@ class DataTransformDialog(_DataManipulationDialog):
                         super().accept()
                         return
 
-            processed = self.process_data(input_data).rename(input_data.name)
+            processed = self.process_data(input_data)
+            if self.graph_output_name is None:
+                processed = processed.rename(input_data.name)
             if source_spec is None:
                 source_spec = self.source_spec()
             parent_provenance = self.slicer_area.displayed_provenance_spec()
@@ -1349,6 +1357,7 @@ class DataFilterDialog(_DataManipulationDialog):
 
 class KspaceConversionDialog(DataTransformDialog):
     title = "Convert to kspace"
+    _graph_output_name = "converted"
     enable_copy = True
     grouped_operation_only = True
     operation_group_kind = _kspace_conversion.KSPACE_CONVERSION_GROUP_KIND
@@ -1392,6 +1401,7 @@ class KspaceConversionDialog(DataTransformDialog):
         self._input_coordinates_signal_connected = False
         self._control_data = self._source_data
         self._normal_delta: float | None = None
+        self._fixed_angle_scales: tuple[float | None, float | None] = (None, None)
         self._source_configuration_missing = (
             _kspace_conversion.kspace_configuration(self._source_data) is None
         )
@@ -1785,6 +1795,10 @@ class KspaceConversionDialog(DataTransformDialog):
             edited_names=ktool._input_coordinates_widget.edited_names,
         )
         self._control_data.kspace.angle_scales = ktool.data.kspace.angle_scales
+        self._fixed_angle_scales = (
+            ktool.data.kspace.alpha_scale,
+            ktool.data.kspace.beta_scale,
+        )
         self._rebuild_kspace_controls(
             initial_normal_emission=ktool._current_normal_emission_angles(),
             initial_delta=ktool.offset_dict["delta"],
@@ -1888,26 +1902,6 @@ class KspaceConversionDialog(DataTransformDialog):
             beta_scale=self._control_data.kspace.beta_scale,
         )
 
-    def _conversion_input_for_data(self, data: xr.DataArray) -> xr.DataArray:
-        source_data = data
-        if _kspace_conversion.kspace_configuration(source_data) is None:
-            source_data = _kspace_conversion.assign_kspace_configuration(
-                source_data,
-                self._source_configuration,
-            )
-        if int(source_data.kspace.configuration) != int(self.current_configuration):
-            source_data = source_data.kspace.as_configuration(
-                self.current_configuration
-            )
-        source_data = _kspace_conversion.assign_kspace_input_coordinates(
-            source_data,
-            self._input_coordinates_for_data(source_data),
-        )
-        return self._parameterized_data(
-            source_data.copy(deep=False),
-            source_data=source_data,
-        )
-
     def _input_coordinates_for_data(
         self,
         data: xr.DataArray,
@@ -1938,17 +1932,22 @@ class KspaceConversionDialog(DataTransformDialog):
     def conversion_estimate_for_data(
         self,
         data: xr.DataArray,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
-        return _kspace_conversion.estimate_kspace_conversion(
-            self._conversion_input_for_data(data),
-            bounds=self.bounds,
-            resolution=self.resolution,
-            jacobian=self.jacobian_check.isChecked(),
+    ) -> _kspace_memory.KspaceConversionEstimate:
+        # Estimate the grid after the same setup steps that Refresh will run.
+        *setup, conversion = self._operations_for_data(data)
+        conversion = typing.cast("KspaceConvertOperation", conversion)
+        for operation in setup:
+            data = operation.apply(data)
+        return _kspace_memory.estimate_kspace_conversion(
+            data,
+            bounds=conversion.bounds,
+            resolution=conversion.resolution,
+            jacobian=conversion.jacobian,
         )
 
     def _set_memory_estimate(
         self,
-        estimate: _kspace_conversion.KspaceConversionEstimate,
+        estimate: _kspace_memory.KspaceConversionEstimate,
     ) -> None:
         if not hasattr(self, "_memory_estimate_label"):
             return
@@ -1985,10 +1984,10 @@ class KspaceConversionDialog(DataTransformDialog):
         estimate = self.conversion_estimate_for_data(data)
         self._set_memory_estimate(estimate)
         if not estimate.is_safe:
-            raise _kspace_conversion.KspaceConversionMemoryError(estimate)
+            raise _kspace_memory.KspaceConversionMemoryError(estimate)
 
     def _handle_process_error(self, exc: BaseException) -> bool:
-        if not isinstance(exc, _kspace_conversion.KspaceConversionMemoryError):
+        if not isinstance(exc, _kspace_memory.KspaceConversionMemoryError):
             return False
         erlab.interactive.utils.MessageDialog.critical(
             self,
@@ -2052,12 +2051,13 @@ class KspaceConversionDialog(DataTransformDialog):
             inner_potential=self._inner_potential,
             normal_emission=self.normal_emission,
             delta=self._normal_delta,
-            alpha_scale=self._control_data.kspace.alpha_scale,
-            beta_scale=self._control_data.kspace.beta_scale,
+            alpha_scale=self._fixed_angle_scales[0],
+            beta_scale=self._fixed_angle_scales[1],
             bounds=self.bounds,
             resolution=self.resolution,
             force_scalars=True,
             input_coordinates=self._input_coordinates_for_data(source_data),
+            edited_coordinates=self._input_coordinates_widget.edited_names,
             jacobian=self.jacobian_check.isChecked(),
         )
 
@@ -2173,6 +2173,7 @@ class KspaceConversionDialog(DataTransformDialog):
                 KspaceSetNormalOperation,
             ):
                 normal = (operation.alpha, operation.beta)
+                self._fixed_angle_scales = (operation.alpha_scale, operation.beta_scale)
                 delta = operation.delta
                 if operation.alpha_scale is not None:
                     self._control_data.kspace.alpha_scale = operation.alpha_scale
@@ -3823,14 +3824,30 @@ class _UniformInterpolationDialog(DataTransformDialog):
             )
 
 
-class _ImageDerivativeDialog(DataTransformDialog):
-    """Parameter editor for image-derivative provenance."""
+class _ImageTransformDialog(DataTransformDialog):
+    """Check a single image with the same rules as each scan in a batch."""
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if not self.is_batch_mode:
+            for operation in self.source_operations():
+                operation.validate_batch_input(data)
+
+    def _handle_process_error(self, exc: BaseException) -> bool:
+        if not isinstance(exc, (TypeError, ValueError, FileNotFoundError, ImportError)):
+            return False
+        QtWidgets.QMessageBox.warning(self, f"Cannot Apply {self.title}", str(exc))
+        return True
+
+
+class _ImageDerivativeDialog(_ImageTransformDialog):
+    """Apply an image derivative with the selected method and dimensions."""
 
     title = "Image Derivative"
     enable_copy = True
     operation_types = (ImageDerivativeOperation,)
+    _graph_output_name = "result"
     _METHODS: typing.ClassVar[tuple[tuple[str, str], ...]] = (
-        ("diffn", "Second Derivative"),
+        ("diffn", "Derivative"),
         ("scaled_laplace", "Scaled Laplace"),
         ("curvature1d", "1D Curvature"),
         ("curvature", "2D Curvature"),
@@ -3968,12 +3985,13 @@ class _ImageDerivativeDialog(DataTransformDialog):
         self._sync_method_controls()
 
 
-class _DenoiseDialog(DataTransformDialog):
-    """Parameter editor for denoising provenance."""
+class _DenoiseDialog(_ImageTransformDialog):
+    """Denoise the energy and angle planes of an image."""
 
     title = "Denoise"
     enable_copy = True
     operation_types = (DenoiseOperation,)
+    _graph_output_name = "denoised"
 
     def setup_widgets(self) -> None:
         self.along_combo = QtWidgets.QComboBox()
@@ -4065,8 +4083,13 @@ class _DenoiseDialog(DataTransformDialog):
 
     def source_transform_operation(self) -> DenoiseOperation:
         along = self.along_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
-        if "eV" not in self.data.dims or not isinstance(along, str):
-            raise ValueError("Denoising requires energy and angle dimensions")
+        if not isinstance(along, str) or (
+            not self.is_batch_mode and "eV" not in self.data.dims
+        ):
+            raise ValueError(
+                "Denoising requires energy and angle dimensions. "
+                "Choose a scan with 'eV' and a named angle dimension."
+            )
         return DenoiseOperation(
             along=along,
             resize=(self.energy_spin.value(), self.angle_spin.value()),
@@ -4101,8 +4124,8 @@ class _DenoiseDialog(DataTransformDialog):
         self.size_check.setChecked(operation.restore_size)
 
 
-class _RemoveMeshDialog(DataTransformDialog):
-    """Parameter editor for mesh-removal provenance."""
+class _RemoveMeshDialog(_ImageTransformDialog):
+    """Remove a mesh pattern or extract the mesh."""
 
     title = "Remove Mesh"
     enable_copy = True
@@ -4124,11 +4147,19 @@ class _RemoveMeshDialog(DataTransformDialog):
         peak_layout.addWidget(QtWidgets.QLabel("eV index"), 0, 2)
         alpha_max = max(0, self._source_data.sizes.get("alpha", 1) - 1)
         energy_max = max(0, self._source_data.sizes.get("eV", 1) - 1)
+        hint = QtWidgets.QLabel(
+            "Enter two distinct peaks in the unpadded Fourier image. "
+            "Indices start at zero."
+        )
+        hint.setWordWrap(True)
+        peak_layout.addWidget(hint, 4, 0, 1, 3)
         for row, label in enumerate(("Center", "Peak 1", "Peak 2"), start=1):
             alpha_spin = QtWidgets.QSpinBox()
             energy_spin = QtWidgets.QSpinBox()
             alpha_spin.setRange(0, alpha_max)
             energy_spin.setRange(0, energy_max)
+            alpha_spin.setValue((alpha_max + 1) // 2)
+            energy_spin.setValue((energy_max + 1) // 2)
             self.peak_spins.append((alpha_spin, energy_spin))
             peak_layout.addWidget(QtWidgets.QLabel(label), row, 0)
             peak_layout.addWidget(alpha_spin, row, 1)
@@ -4189,10 +4220,9 @@ class _RemoveMeshDialog(DataTransformDialog):
             values,
         )
 
-    def preflight_data(self, data: xr.DataArray) -> None:
-        missing = {"alpha", "eV"} - set(data.dims)
-        if missing:
-            raise ValueError("Mesh removal requires 'alpha' and 'eV' dimensions")
+    @property
+    def graph_output_name(self) -> str:
+        return str(self.output_combo.currentData())
 
     def source_transform_operation(self) -> RemoveMeshOperation:
         return RemoveMeshOperation(

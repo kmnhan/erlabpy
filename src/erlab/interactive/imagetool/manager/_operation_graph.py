@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 import erlab
 from erlab._provenance import (
     Application,
+    EarlierStep,
     EvaluatedEntry,
     FileLoad,
     FileSource,
@@ -30,7 +31,7 @@ from erlab._provenance._files import (
     _load_file_source_data,
     _load_provenance_from_file_details,
 )
-from erlab._provenance._graph import BatchCalculationError
+from erlab._provenance._graph import BatchCalculationError, is_unary_group
 from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
@@ -103,6 +104,7 @@ def _read_file(
 class OperationTarget:
     """Inputs and destination for one result in a Manager command."""
 
+    operations: Sequence[ToolProvenanceOperation]
     inputs: Mapping[str, Follow]
     destination: str | None
     make_window: Callable[[xr.DataArray], ImageTool]
@@ -597,8 +599,7 @@ class _ManagedOperations:
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
         (uid,) = self.submit_many(
-            (operation, *then),
-            [OperationTarget(inputs, destination, make_window)],
+            [OperationTarget((operation, *then), inputs, destination, make_window)],
             placement=placement,
             output_name=output_name,
         )
@@ -608,7 +609,6 @@ class _ManagedOperations:
 
     def submit_many(
         self,
-        operations: Sequence[ToolProvenanceOperation],
         targets: Sequence[OperationTarget],
         *,
         placement: typing.Literal["nest", "detach", "replace"],
@@ -616,7 +616,7 @@ class _ManagedOperations:
         install_peers: AbstractContextManager[None] | None = None,
     ) -> tuple[str, ...]:
         """Prepare all inputs and window placements for a single publication."""
-        operation, *following = operations
+        following = {}
         sources: set[str] = set()
         recipes = {}
         parents = {}
@@ -641,7 +641,10 @@ class _ManagedOperations:
                 raise ValueError("Select each replacement window only once.")
             if placement == "nest" and destination is not None:
                 parents[uid] = destination
+            operation, *steps = target.operations
             recipes[uid] = Recipe.bind(operation, **target.inputs)
+            if steps:
+                following[uid] = steps
             label = None
             if batch:
                 primary = target.inputs["data"].entry_id
@@ -689,6 +692,7 @@ class _ManagedOperations:
         revision: DataRevision,
         bindings: Recipe | FileLoad | None,
         output_name: str,
+        earlier: Mapping[str, tuple[DataRevision, Recipe | FileLoad]],
     ) -> ToolProvenanceSpec:
         """Describe the evaluated edges for existing workspace and clipboard readers."""
         producer = revision.producer
@@ -699,6 +703,30 @@ class _ManagedOperations:
             return spec
         if not isinstance(producer, Application) or not isinstance(bindings, Recipe):
             raise TypeError("The Manager expected an evaluated operation")
+        # History and clipboard editors need the complete conversion in one
+        # scope. Keep the exact graph edges, including the first scan binding.
+        operations = [producer.operation]
+        marker = producer.operation.group
+        if marker is not None and marker.size > 1 and marker.index == marker.size - 1:
+            first, setup = producer, bindings
+            while len(operations) < marker.size and isinstance(
+                setup.inputs[0][1], EarlierStep
+            ):
+                parent = earlier.get(first.inputs[0][1])
+                if parent is None:
+                    break
+                prior, previous = parent[0].producer, parent[1]
+                if not isinstance(prior, Application) or not isinstance(
+                    previous, Recipe
+                ):
+                    break
+                operations.append(prior.operation)
+                first, setup = prior, previous
+            operations.reverse()
+            if is_unary_group(operations):
+                producer, bindings = first, setup
+            else:
+                operations = [producer.operation]
         by_slot = dict(bindings.inputs)
         inputs = []
         for name, input_id in producer.inputs:
@@ -730,8 +758,10 @@ class _ManagedOperations:
                 operation=producer.operation,
                 input_bindings={slot: slot for slot, _ in producer.inputs[1:]},
             ),
-            start_label=producer.operation.derivation_label(),
-            active_name=output_name,
+            *(ReplayStep(operation=operation) for operation in operations[1:]),
+            start_label=operations[-1].derivation_label(),
+            # Editing a tuple selection can change the result from corrected to mesh.
+            active_name=operations[-1].preferred_replay_output_name() or output_name,
             script_inputs=inputs,
             primary_input="data",
         )
@@ -846,11 +876,12 @@ class _ManagedOperations:
         )
         # An edited or refreshed step can have no window of its own. Its row
         # needs the recorded inputs while the graph owns the calculated array.
+        earlier = {item[0].revision_id: item for item in update.earlier}
         for revision, bindings in update.earlier:
             key = revision.revision_id
             if key in self.revisions:
                 continue
-            projection = self._legacy_projection(revision, bindings, name)
+            projection = self._legacy_projection(revision, bindings, name, earlier)
             track_revision(key)
             self.revisions.add(
                 revision_id=key,
@@ -869,7 +900,9 @@ class _ManagedOperations:
             elif update.revision.producer is None:
                 spec = None
             else:
-                spec = self._legacy_projection(update.revision, update.recipe, name)
+                spec = self._legacy_projection(
+                    update.revision, update.recipe, name, earlier
+                )
             if node is None:
                 if destination is None:
                     raise RuntimeError("The destination window is no longer available.")

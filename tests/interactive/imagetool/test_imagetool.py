@@ -13078,6 +13078,94 @@ def test_average_dialog_launch_modes_for_standalone(qtbot, monkeypatch) -> None:
     win.close()
 
 
+@pytest.mark.parametrize(
+    "action", ["imageDerivativeAct", "denoiseAct", "removeMeshAct"]
+)
+def test_itool_image_transform_menu(qtbot, accept_dialog, monkeypatch, action) -> None:
+    data = xr.DataArray(
+        np.arange(1.0, 122.0).reshape(11, 11),
+        dims=("alpha", "eV"),
+        coords={"alpha": np.arange(11.0), "eV": np.arange(11.0) / 2},
+        name="scan",
+    )
+    if action == "denoiseAct":
+        from erlab.analysis.image.ml import _denoise
+
+        monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+        monkeypatch.setattr(_denoise, "_predict", lambda _s, image, _tta, **kw: image)
+        expected = erlab.analysis.image.ml.denoise(data, resize=(7, 8), tta=False)
+    elif action == "removeMeshAct":
+        peaks = ((5, 5), (5, 7), (3, 5))
+        expected = erlab.analysis.mesh.remove_mesh(
+            data, first_order_peaks=peaks, order=1, n_pad=0, roi_hw=2
+        )[1]
+    else:
+        expected = erlab.analysis.image.diffn(data, coord="eV", order=1)
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+
+    def configure(dialog):
+        _set_combo_data(dialog.launch_mode_combo, "replace")
+        if action == "denoiseAct":
+            dialog.energy_spin.setValue(7)
+            dialog.angle_spin.setValue(8)
+            dialog.tta_check.setChecked(False)
+        elif action == "removeMeshAct":
+            assert dialog._first_order_peaks[0] == peaks[0]
+            _set_combo_data(dialog.output_combo, "mesh")
+            dialog.peak_spins[1][1].setValue(7)
+            dialog.peak_spins[2][0].setValue(3)
+            dialog.order_spin.setValue(1)
+            dialog.n_pad_spin.setValue(0)
+            dialog.roi_hw_spin.setValue(2)
+            copied = _exec_generated_code(dialog.make_code(), {"data": data})
+            xr.testing.assert_identical(copied["mesh"], expected)
+            return
+        else:
+            _set_combo_data(dialog.dimension_combo, "eV")
+            dialog.order_spin.setValue(1)
+        xr.testing.assert_identical(
+            _exec_data_fragment(data, dialog.make_code()), expected
+        )
+
+    accept_dialog(win.mnb.action_dict[action].trigger, pre_call=configure)
+    xr.testing.assert_identical(win.slicer_area.displayed_data, expected)
+    win.close()
+
+
+@pytest.mark.parametrize(
+    "dialog_type",
+    [
+        imagetool_dialogs._ImageDerivativeDialog,
+        imagetool_dialogs._DenoiseDialog,
+        imagetool_dialogs._RemoveMeshDialog,
+    ],
+)
+def test_itool_image_transform_rejects_invalid_input(qtbot, monkeypatch, dialog_type):
+    # The first axis is too short for the default derivative. Denoising needs
+    # an energy axis. Mesh removal requires two peaks distinct from the center.
+    energy = "y" if dialog_type is imagetool_dialogs._DenoiseDialog else "eV"
+    data = xr.DataArray(np.ones((3, 5)), dims=("alpha", energy))
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = dialog_type(win.slicer_area)
+    qtbot.addWidget(dialog)
+    _set_combo_data(dialog.launch_mode_combo, "replace")
+    messages = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda _parent, _title, text: messages.append(text),
+    )
+    dialog.accept()
+    assert len(messages) == 1
+    assert messages[0]
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert not dialog._handle_process_error(RuntimeError())
+    xr.testing.assert_identical(win.slicer_area.displayed_data, data)
+    win.close()
+
+
 def test_itool_uniform_interpolation_menu(qtbot, accept_dialog) -> None:
     data = xr.DataArray(
         np.arange(12.0).reshape(4, 3),

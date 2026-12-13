@@ -2,6 +2,7 @@ import ast
 import collections.abc
 import copy
 import csv
+import functools
 import itertools
 import json
 import pathlib
@@ -655,6 +656,7 @@ def test_denoise_operation_round_trip_and_public_code(
 ) -> None:
     calls: list[dict[str, typing.Any]] = []
 
+    @functools.wraps(erlab.analysis.image.ml.denoise)
     def fake_denoise(data: xr.DataArray, **kwargs: typing.Any) -> xr.DataArray:
         calls.append(kwargs)
         return data * 2
@@ -710,6 +712,104 @@ def test_denoise_legacy_operation_uses_automatic_provider() -> None:
     assert isinstance(operation, DenoiseOperation)
     assert operation.provider == "auto"
     assert "provider" not in operation.kwargs
+
+
+def test_denoise_checks_model_grid_without_inference() -> None:
+    operation = DenoiseOperation(along="beta", resize=(5, 7))
+    data = xr.DataArray(
+        np.ones((2, 3, 4)),
+        dims=("scan", "beta", "eV"),
+        coords={"beta": [0.2, 0.0, -0.2]},
+    )
+    operation.validate_batch_input(data.chunk({"scan": 1}))
+    with pytest.raises(ValueError, match="uniformly spaced"):
+        operation.validate_batch_input(data.assign_coords(beta=[0.2, 0.0, -0.1]))
+    with pytest.raises(ValueError, match="eV"):
+        operation.validate_batch_input(data.chunk({"eV": 2}))
+    with pytest.raises(TypeError, match="floating-point"):
+        operation.validate_batch_input(data.astype(int))
+    with pytest.raises(ValueError, match="beta"):
+        operation.validate_batch_input(data.rename(beta="alpha"))
+
+
+@pytest.mark.parametrize(
+    ("method", "kwargs"),
+    [
+        ("diffn", {"coord": "|eV|", "order": 3}),
+        ("curvature1d", {"along": "|eV|", "a0": 0.25}),
+        ("curvature", {"a0": 0.25, "factor": -1.5}),
+        ("scaled_laplace", {"factor": 0.5}),
+        ("minimum_gradient", {}),
+    ],
+)
+def test_image_derivative_replays_public_call_on_each_grid(method, kwargs) -> None:
+    operation = parse_tool_provenance_operation(
+        {"op": "image_derivative", "method": method, "kwargs": kwargs}
+    )
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    code = restored.replay_code("data", output_name="result")
+    assert _generated_call_names(code).count(f"era.image.{method}") == 1
+    for scale in (1.0, 1.5):
+        energy = np.linspace(2.0, -0.5, 6) * scale
+        if method in {"diffn", "curvature1d"}:
+            energy[1] += 0.1
+        data = xr.DataArray(
+            np.sin(np.arange(30).reshape(5, 6)),
+            dims=("alpha", "|eV|"),
+            coords={"|eV|": energy},
+            name="scan",
+        )
+        restored.validate_batch_input(data)
+        expected = getattr(erlab.analysis.image, method)(data, **kwargs)
+        copied = _exec_generated_code(code, {"era": erlab.analysis, "data": data})
+        xr.testing.assert_identical(restored.apply(data), expected)
+        xr.testing.assert_identical(copied["result"], expected)
+
+
+def test_image_derivative_checks_grid_for_selected_method() -> None:
+    derivative = ImageDerivativeOperation(
+        method="diffn", kwargs={"coord": "x", "order": 3}
+    )
+    laplace = ImageDerivativeOperation(method="scaled_laplace", kwargs={"factor": 1.0})
+    scan = xr.DataArray(np.ones((6, 4)), dims=("x", "y"))
+    with pytest.raises(ValueError, match="not available"):
+        derivative.validate_batch_input(scan.rename(x="z"))
+    with pytest.raises(ValueError, match="at least 6"):
+        derivative.validate_batch_input(scan[:5])
+    with pytest.raises(ValueError, match="distinct"):
+        derivative.validate_batch_input(scan.assign_coords(x=[1, 2, 2, 4, 5, 6]))
+    with pytest.raises(ValueError, match="uniformly spaced"):
+        laplace.validate_batch_input(scan.assign_coords(y=[0, 1, 3, 4]))
+    with pytest.raises(ValueError, match="two-dimensional"):
+        laplace.validate_batch_input(scan.expand_dims(z=2))
+
+
+@pytest.mark.parametrize("output", ["corrected", "mesh"])
+def test_remove_mesh_replays_selected_output_after_axis_reorder(output) -> None:
+    data = xr.DataArray(
+        np.arange(1.0, 287.0).reshape(13, 2, 11),
+        dims=("eV", "scan", "alpha"),
+        name="scan_data",
+    )
+    peaks = ((5, 6), (5, 11), (5, 1))
+    operation = RemoveMeshOperation(
+        first_order_peaks=peaks, order=1, n_pad=0, roi_hw=2, output=output
+    )
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    restored.validate_batch_input(data)
+    with pytest.raises(ValueError, match="out-of-bounds"):
+        restored.validate_batch_input(data.isel(eV=slice(0, 11)))
+    with pytest.raises(ValueError, match="alpha"):
+        restored.validate_batch_input(data.rename(alpha="beta"))
+    corrected, mesh = erlab.analysis.mesh.remove_mesh(
+        data, first_order_peaks=peaks, order=1, n_pad=0, roi_hw=2
+    )
+    code = restored.replay_code("data", output_name=output)
+    copied = _exec_generated_code(code, {"era": erlab.analysis, "data": data})
+    assert _generated_call_names(code).count("era.mesh.remove_mesh") == 1
+    xr.testing.assert_identical(copied["corrected"], corrected)
+    xr.testing.assert_identical(copied["mesh"], mesh)
+    xr.testing.assert_identical(restored.apply(data), copied[output])
 
 
 @pytest.mark.parametrize(

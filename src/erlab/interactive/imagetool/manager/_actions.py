@@ -17,15 +17,13 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
-from erlab._provenance import Follow
+from erlab._provenance import Follow, _kspace_memory
 from erlab._provenance._graph import DisplayFilter
 from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     compose_display_provenance,
-    compose_full_provenance,
-    public_data,
 )
 from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
@@ -686,8 +684,10 @@ class _ActionsController:
     def _validate_batch_operations(
         self,
         dialog: typing.Any,
-        operations: Iterable[ToolProvenanceOperation],
+        operations: Sequence[ToolProvenanceOperation],
     ) -> None:
+        if not operations:
+            raise ValueError("The dialog did not produce an operation.")
         declared_types = dialog.batch_operation_types
         if declared_types is None:
             declared_types = dialog.operation_types
@@ -710,7 +710,7 @@ class _ActionsController:
         target: int | str | None = None,
         error: BaseException | None = None,
     ) -> None:
-        if isinstance(error, _kspace_conversion.KspaceConversionMemoryError):
+        if isinstance(error, _kspace_memory.KspaceConversionMemoryError):
             details = _kspace_conversion.kspace_conversion_memory_dialog_details(
                 error.estimate
             )
@@ -759,143 +759,27 @@ class _ActionsController:
     ) -> bool:
         try:
             targets = self._selected_batch_targets()
-            operations = dialog.source_operations()
+            output_name = dialog.graph_output_name
         except Exception as exc:
             self._show_batch_error("Batch operation could not be started.", error=exc)
             return False
-        if not operations:
-            self._show_batch_error(
-                "Batch operation could not be started.",
-                error=ValueError("The dialog did not produce an operation."),
-            )
-            return False
-        try:
-            self._validate_batch_operations(dialog, operations)
-            # The graph uses one set of dialog settings for every selected input.
-            shared_spec = (
-                public_data(*operations)
-                if dialog._graph_output_name is not None
-                else None
-            )
-        except Exception as exc:
-            self._show_batch_error("Batch operation could not be started.", error=exc)
+        if not output_name:
+            self._show_batch_error("The transform has no result name.")
             return False
 
-        preflight_plan: list[tuple[typing.Any, ...]] = []
+        # A scan can need its own setup steps, even with the same controls.
+        plan = []
         for target in targets:
             try:
                 node = self._manager._node_for_target(target)
-                slicer_area = self._manager.get_imagetool(target).slicer_area
-                source_data = slicer_area.displayed_data
-                input_name = source_data.name
-                source_spec = shared_spec
-                if source_spec is None:
-                    source_spec = dialog.source_spec_for_data(source_data)
-                    self._validate_batch_operations(dialog, source_spec.operations)
-                for operation in source_spec.operations:
-                    operation.validate_batch_input(source_data)
-                if hasattr(dialog, "preflight_data"):
-                    dialog.preflight_data(source_data)
-                preflight_plan.append(
-                    (
-                        target,
-                        node,
-                        slicer_area,
-                        input_name,
-                        source_data,
-                        source_spec,
-                    )
-                )
-            except Exception as exc:
-                self._show_batch_error(
-                    "Batch operation failed before changing data.",
-                    target=target,
-                    error=exc,
-                )
-                return False
-
-        if shared_spec is not None:
-            try:
-                with (
-                    self._manager._workspace_controller.local_provenance_change(),
-                    self._manager._workspace_ui_refresh_context(),
-                ):
-                    self._submit_batch_transform(
-                        dialog, launch_mode, operations, preflight_plan
-                    )
-            except Exception as exc:
-                self._show_batch_error(
-                    "Could not apply the transform. Check the inputs and settings.",
-                    error=exc,
-                )
-                return False
-            return True
-
-        plan: list[tuple[typing.Any, ...]] = []
-        for (
-            target,
-            node,
-            slicer_area,
-            input_name,
-            source_data,
-            source_spec,
-        ) in preflight_plan:
-            try:
-                processed = self._manager._apply_provenance(
-                    source_spec,
-                    source_data,
-                    reason="apply this batch operation",
-                ).rename(input_name)
-                erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
-                    processed
-                )
-
-                parent_provenance = node.displayed_provenance_spec
-                if parent_provenance is None:
-                    parent_provenance = slicer_area.displayed_provenance_spec()
-                nested_provenance = compose_full_provenance(
-                    parent_provenance,
-                    source_spec,
-                )
-                detached_provenance = dialog._detached_provenance_spec(
-                    parent_provenance,
-                    source_spec,
-                )
-
-                replace_kind = ""
-                replace_provenance = None
-                replay_source_data = node.resolved_replay_source_data()
-                if launch_mode == "replace":
-                    displayed_source = node.displayed_source_spec
-                    if displayed_source is not None:
-                        replace_kind = "source"
-                        replace_provenance = dialog._compose_transform_provenance(
-                            displayed_source,
-                            source_spec,
-                        )
-                    elif node.displayed_provenance_spec is not None:
-                        replace_kind = "detached"
-                        replace_provenance = dialog._compose_transform_provenance(
-                            node.displayed_provenance_spec,
-                            source_spec,
-                        )
-                    else:
-                        replace_kind = "detached"
-                        replace_provenance = detached_provenance
-                plan.append(
-                    (
-                        target,
-                        node,
-                        slicer_area,
-                        processed,
-                        source_spec,
-                        nested_provenance,
-                        detached_provenance,
-                        replace_kind,
-                        replace_provenance,
-                        replay_source_data,
-                    )
-                )
+                area = self._manager.get_imagetool(target).slicer_area
+                data = area.displayed_data
+                spec = dialog.source_spec_for_data(data)
+                self._validate_batch_operations(dialog, spec.operations)
+                for operation in spec.operations:
+                    operation.validate_batch_input(data)
+                dialog.preflight_data(data)
+                plan.append((node, area, data, spec))
             except Exception as exc:
                 self._show_batch_error(
                     "Batch operation failed before changing data.",
@@ -905,73 +789,14 @@ class _ActionsController:
                 return False
 
         try:
-            for (
-                target,
-                node,
-                slicer_area,
-                processed,
-                source_spec,
-                nested_provenance,
-                detached_provenance,
-                replace_kind,
-                replace_provenance,
-                replay_source_data,
-            ) in plan:
-                if launch_mode == "replace":
-                    node.revision_id_for_role("source")
-                    if replace_provenance is not None:
-                        if replace_kind == "source":
-                            node.set_source_binding(
-                                replace_provenance,
-                                auto_update=node.source_auto_update,
-                                state=node.source_state,
-                            )
-                        else:
-                            node.set_detached_provenance(
-                                node.normalize_detached_transform_provenance(
-                                    replace_provenance
-                                ),
-                                replay_source_data=replay_source_data,
-                            )
-                    slicer_area.replace_source_data(processed, emit_edited=True)
-                    node.revision_id_for_role("source")
-                    continue
-
-                itool_kw = dialog._itool_kwargs(processed, slicer_area)
-                tool = typing.cast(
-                    "ImageTool | None",
-                    erlab.interactive.itool(manager=False, **itool_kw),
-                )
-                if tool is None:
-                    self._show_batch_error(
-                        "An error occurred while applying batch data.",
-                        error=RuntimeError("Could not create the ImageTool window."),
-                    )
-                    return False
-
-                if launch_mode == "nest":
-                    tool.set_provenance_spec(nested_provenance)
-                    self._manager.add_imagetool_child(
-                        tool,
-                        target,
-                        source_spec=source_spec,
-                    )
-                else:
-                    detached_provenance = node.normalize_detached_transform_provenance(
-                        detached_provenance
-                    )
-                    tool.set_provenance_spec(detached_provenance)
-                    self._manager.add_imagetool(
-                        tool,
-                        activate=True,
-                        provenance_spec=detached_provenance,
-                        replay_source_data=replay_source_data,
-                    )
-            if launch_mode == "replace":
-                self._manager._sigDataReplaced.emit()
+            with (
+                self._manager._workspace_controller.local_provenance_change(),
+                self._manager._workspace_ui_refresh_context(),
+            ):
+                self._submit_batch_transform(dialog, launch_mode, output_name, plan)
         except Exception as exc:
             self._show_batch_error(
-                "An error occurred while applying batch data.",
+                "Could not apply the transform. Check the inputs and settings.",
                 error=exc,
             )
             return False
@@ -981,19 +806,21 @@ class _ActionsController:
         self,
         dialog: typing.Any,
         launch_mode: typing.Literal["replace", "detach", "nest"],
-        operations: Sequence[ToolProvenanceOperation],
-        preflight_plan: list[tuple[typing.Any, ...]],
+        output_name: str,
+        plan: Sequence[
+            tuple[_ManagedWindowNode, ImageSlicerArea, xr.DataArray, ToolProvenanceSpec]
+        ],
     ) -> None:
         targets = []
         legacy = []
-        tokens = {node.uid: node.snapshot_token for _, node, *_ in preflight_plan}
-        for _, node, area, _, data, spec in preflight_plan:
+        tokens = {node.uid: node.snapshot_token for node, *_ in plan}
+        for node, area, data, spec in plan:
             if launch_mode == "replace" and node.has_source_binding:
                 # This child's live recipe still belongs to its parent. Capture
                 # its display before a selected parent can be replaced.
                 with batch_target(node.display_text):
                     processed = data
-                    for operation in operations:
+                    for operation in spec.operations:
                         processed = operation.apply(processed)
                     erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
                         processed
@@ -1013,6 +840,7 @@ class _ActionsController:
                 continue
             targets.append(
                 OperationTarget(
+                    spec.operations,
                     {"data": Follow(node.uid, "displayed")},
                     None if launch_mode == "detach" else node.uid,
                     functools.partial(dialog._make_transform_window, slicer_area=area),
@@ -1038,13 +866,12 @@ class _ActionsController:
 
         if legacy:
             # A legacy calculation ran before the graph could observe its inputs.
-            for _, node, *_ in preflight_plan:
+            for node, *_ in plan:
                 check_input(node)
         self._manager._operations.submit_many(
-            operations,
             targets,
             placement=launch_mode,
-            output_name=dialog._graph_output_name,
+            output_name=output_name,
             install_peers=install_legacy() if legacy else None,
         )
         # Notify descendants only after both installers have committed. A
@@ -1059,7 +886,7 @@ class _ActionsController:
             else:
                 lineage._propagate_source_state_from_uid(node.uid, node.source_state)
         if launch_mode == "replace":
-            for _, _, area, *_ in preflight_plan:
+            for _, area, *_ in plan:
                 area.sigDataEdited.emit()
             self._manager._sigDataReplaced.emit()
 

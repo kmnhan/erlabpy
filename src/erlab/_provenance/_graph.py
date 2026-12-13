@@ -9,7 +9,7 @@ import threading
 import typing
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -42,14 +42,7 @@ from erlab._provenance._records import (
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
-    from collections.abc import (
-        Collection,
-        Hashable,
-        Iterable,
-        Iterator,
-        Mapping,
-        Sequence,
-    )
+    from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
 
     from erlab._provenance._model import (
         FileReplayCall,
@@ -351,7 +344,7 @@ class _RetainedCalculation:
 
 @dataclass(frozen=True)
 class HistoryChange:
-    """A change to one recorded operation in a Manager entry."""
+    """A change to one recorded operation or complete group in a Manager entry."""
 
     entry_id: str
     revision_id: str
@@ -359,6 +352,18 @@ class HistoryChange:
     operation: ToolProvenanceOperation | None = None
     changed_inputs: dict[str, Follow] = field(default_factory=dict)
     file_load: FileLoad | None = None
+    group_operations: tuple[ToolProvenanceOperation, ...] = ()
+
+
+def is_unary_group(
+    operations: Sequence[ToolProvenanceOperation], *, kind: str | None = None
+) -> bool:
+    """Check that the complete edit group is one chain of unary operations."""
+    from erlab._provenance._model import operation_group_range
+
+    if any(not op.live_applicable or op.input_slots() for op in operations):
+        return False
+    return operation_group_range(operations, 0, kind=kind) == (0, len(operations))
 
 
 @dataclass(frozen=True)
@@ -1182,7 +1187,8 @@ class ProvenanceGraph:
         self,
         requests: Mapping[str, Recipe | FileLoad],
         *,
-        then: Sequence[ToolProvenanceOperation] = (),
+        then: Sequence[ToolProvenanceOperation]
+        | Mapping[str, Sequence[ToolProvenanceOperation]] = (),
         replace_existing: bool = False,
         parents: Mapping[str, str] | None = None,
         auto: bool = False,
@@ -1193,8 +1199,16 @@ class ProvenanceGraph:
         generation = self._write_generation()
         # The later steps introduce no new inputs. Capture them before the
         # first calculation, even if a callback changes the caller's settings.
-        following = copy.deepcopy(tuple(then))
-        if any(op.input_slots() for op in following):
+        if isinstance(then, Mapping):
+            if not then.keys() <= requests.keys():
+                raise ValueError("Later steps require a matching result.")
+            following = copy.deepcopy(
+                {uid: tuple(steps) for uid, steps in then.items()}
+            )
+        else:
+            shared = copy.deepcopy(tuple(then))
+            following = dict.fromkeys(requests, shared) if shared else {}
+        if any(op.input_slots() for steps in following.values() for op in steps):
             raise ValueError("Only the first step can bind additional inputs.")
         execution = ExecutionSettings.capture() if following else None
         recipes: dict[str, Recipe | FileLoad | None] = {}
@@ -1228,14 +1242,14 @@ class ProvenanceGraph:
         for uid, plan in plans.items():
             try:
                 evaluated = self._evaluate(plan, is_cancelled=is_cancelled)
-                if following:
+                if steps := following.get(uid):
                     key, data = evaluated.entries[uid].source
                     self._apply_unary_steps(
                         evaluated,
                         uid,
                         EarlierStep(key),
                         data,
-                        following,
+                        steps,
                         execution=execution,
                         is_cancelled=is_cancelled,
                     )
@@ -1445,6 +1459,77 @@ class ProvenanceGraph:
             )
         return history
 
+    def _operation_groups(
+        self, revision_id: str, steps: Iterable[_OwnedApplication]
+    ) -> Iterator[tuple[_OwnedApplication, ...]]:
+        stored = self._revisions.get(revision_id)
+        if stored is None or not isinstance(stored.record.producer, Application):
+            return
+        marker = getattr(stored.record.producer.operation, "group", None)
+        if marker is None or marker.size == 1:
+            return
+        # Follow the recorded data edge back from the last member. Independent
+        # branches can be interleaved in the topological order or share an ID.
+        owned: dict[EarlierStep, _OwnedApplication] = {}
+        for step in steps:
+            owned[step.key] = step
+            end = getattr(step.applied.operation, "group", None)
+            if end is None or end.id != marker.id or end.index != marker.size - 1:
+                continue
+            chain = [step]
+            while len(chain) < marker.size:
+                parent = chain[-1].earlier.get("data")
+                if parent is None or parent not in owned:
+                    break
+                chain.append(owned[parent])
+            chain.reverse()
+            if (
+                len(chain) == marker.size
+                and chain[marker.index].key.revision_id == revision_id
+                and is_unary_group(tuple(item.applied.operation for item in chain))
+            ):
+                yield tuple(chain)
+
+    def operation_group(self, entry_id: str, revision_id: str) -> tuple[str, ...]:
+        """Find all recorded revision IDs of a complete edit group, in order."""
+        groups = self._operation_groups(revision_id, self._editable_steps(entry_id))
+        return tuple(step.key.revision_id for step in next(groups, ()))
+
+    @staticmethod
+    def _group_edits(
+        group: tuple[_OwnedApplication, ...],
+        replacements: tuple[ToolProvenanceOperation, ...],
+    ) -> dict[EarlierStep, _EditedCalculation]:
+        first, last = group[0], group[-1]
+        marker = first.applied.operation.group
+        if marker is None or not is_unary_group(replacements, kind=marker.kind):
+            raise ValueError(
+                "Replace the complete operation group with one of the same kind."
+            )
+        # The edited setup can have a different length. Give each intermediate
+        # a distinct planning key until evaluation supplies its new revision ID.
+        edits = {}
+        used: Binding = Pin(first.applied.inputs[0][1])
+        future = first.future._captured.inputs[0][1]
+        for index, replacement in enumerate(replacements):
+            operation = copy.deepcopy(replacement)
+            recorded = Recipe._from_snapshot(
+                operation, (("data", used),), execution=last.applied.execution
+            )
+            pending = Recipe._from_snapshot(
+                operation,
+                (("data", future),),
+                execution=last.future._captured.execution,
+            )
+            key = (
+                last.key
+                if index == len(replacements) - 1
+                else EarlierStep(last.key.revision_id, PendingRecipe(pending))
+            )
+            edits[key] = _EditedCalculation(recorded, pending)
+            used = future = key
+        return edits
+
     def edit_application(
         self,
         entry_id: str,
@@ -1508,7 +1593,18 @@ class ProvenanceGraph:
             edited_file = _EditedCalculation(change.file_load, change.file_load)
             if source.revision_id == change.revision_id:
                 return {source: edited_file}
-        for step in self._editable_steps(change.entry_id):
+        steps = tuple(self._editable_steps(change.entry_id))
+        groups = {
+            group[-1].key: group
+            for group in self._operation_groups(change.revision_id, steps)
+        }
+        if change.group_operations and (not groups or change.action != "edit"):
+            raise ValueError("The operation group changed. Reopen the editor.")
+        if change.action == "revert" and any(
+            key.revision_id != change.revision_id for key in groups
+        ):
+            raise ValueError("Revert is available only on the final row of the group.")
+        for step in steps:
             if edited_file is not None:
                 for key in step.earlier.values():
                     if key.revision_id == change.revision_id:
@@ -1516,7 +1612,17 @@ class ProvenanceGraph:
             future, applied = step.future, step.applied
             used = dict(applied.inputs)
             previous = dict(future._captured.inputs)
-            if step.key.revision_id == change.revision_id:
+            if groups and change.action != "revert":
+                if group := groups.get(step.key):
+                    if change.action == "delete":
+                        removed[step.key] = (
+                            Pin(group[0].applied.inputs[0][1]),
+                            group[0].future._captured.inputs[0][1],
+                        )
+                    else:
+                        edits.update(self._group_edits(group, change.group_operations))
+                    continue
+            elif step.key.revision_id == change.revision_id:
                 if change.action == "delete":
                     removed[step.key] = Pin(used["data"]), previous["data"]
                     continue

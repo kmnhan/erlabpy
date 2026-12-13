@@ -103,6 +103,9 @@ _BATCH_OPERATION_CATEGORIES: tuple[tuple[str, tuple[_BatchDialogType, ...]], ...
             imagetool_dialogs.SqueezeDialog,
             imagetool_dialogs.SymmetrizeDialog,
             imagetool_dialogs.SymmetrizeNfoldDialog,
+            imagetool_dialogs._ImageDerivativeDialog,
+            imagetool_dialogs._DenoiseDialog,
+            imagetool_dialogs._RemoveMeshDialog,
         ),
     ),
     (

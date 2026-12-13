@@ -29,7 +29,7 @@ import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._window_layout as window_layout
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.utils
-from erlab._provenance import Follow
+from erlab._provenance import Follow, _kspace_memory
 from erlab._provenance import _model as provenance_model
 from erlab._provenance._code import _FIT_DATASET_MARKER
 from erlab._provenance._files import _LoadSourceDetails
@@ -1228,7 +1228,7 @@ def _select_batch_operation(
 
 
 class _BatchTransformStub:
-    _graph_output_name = None
+    graph_output_name = "updated"
     operation_types = (AssignAttrsOperation,)
     batch_operation_types = None
 
@@ -1237,11 +1237,9 @@ class _BatchTransformStub:
         operations: list[ToolProvenanceOperation] | None = None,
         *,
         source_error: Exception | None = None,
-        public_source: bool = False,
     ) -> None:
         self._operations = operations
         self._source_error = source_error
-        self._public_source = public_source
         self.keep_colors = False
 
     def source_operations(self) -> list[ToolProvenanceOperation]:
@@ -1256,16 +1254,10 @@ class _BatchTransformStub:
         data: xr.DataArray,
     ) -> ToolProvenanceSpec:
         del data
-        builder = public_data if self._public_source else full_data
-        return builder(*self.source_operations())
+        return public_data(*self.source_operations())
 
-    def _detached_provenance_spec(
-        self,
-        parent_provenance: ToolProvenanceSpec | None,
-        source_spec: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        del parent_provenance
-        return source_spec
+    def preflight_data(self, data):
+        pass
 
     def _compose_transform_provenance(
         self,
@@ -1275,13 +1267,10 @@ class _BatchTransformStub:
         del base_spec
         return source_spec
 
-    def _itool_kwargs(
-        self,
-        processed: xr.DataArray,
-        slicer_area=None,
-    ) -> dict[str, typing.Any]:
-        del slicer_area
-        return {"data": processed, "execute": False}
+    _make_transform_window = (
+        imagetool_dialogs.DataTransformDialog._make_transform_window
+    )
+    _itool_kwargs = imagetool_dialogs.DataTransformDialog._itool_kwargs
 
 
 class _BatchFilterStub:
@@ -3755,6 +3744,10 @@ def test_batch_operation_metadata_matches_launcher() -> None:
         InterpolationFromInputOperation not in operations
         for operations in batch_operation_types
     )
+    assert imagetool_dialogs.KspaceConversionDialog in dialog_classes
+    assert imagetool_dialogs._ImageDerivativeDialog in dialog_classes
+    assert imagetool_dialogs._DenoiseDialog in dialog_classes
+    assert imagetool_dialogs._RemoveMeshDialog in dialog_classes
     assert imagetool_dialogs.SqueezeDialog in dialog_classes
     assert imagetool_dialogs._BoxcarFilterDialog in dialog_classes
     assert imagetool_dialogs.EdgeCorrectionDialog not in dialog_classes
@@ -4243,7 +4236,7 @@ def test_batch_action_transform_error_paths(
             replay_source_data=None,
         )
         assert manager.apply_batch_transform_dialog(
-            _BatchTransformStub(public_source=True),
+            _BatchTransformStub(),
             "replace",
         )
 
@@ -4276,13 +4269,13 @@ def test_batch_transform_memory_preflight_runs_before_processing(
     ],
 ) -> None:
     messages = _block_message_dialog(monkeypatch)
-    memory = _kspace_conversion.KspaceMemoryBudget(
+    memory = _kspace_memory.KspaceMemoryBudget(
         total_bytes=4,
         available_bytes=2,
         reserve_bytes=1,
         safe_budget_bytes=1,
     )
-    estimate = _kspace_conversion.KspaceConversionEstimate(
+    estimate = _kspace_memory.KspaceConversionEstimate(
         input_dims=(),
         output_dims=("kx",),
         axis_sizes={"kx": 2},
@@ -4297,7 +4290,7 @@ def test_batch_transform_memory_preflight_runs_before_processing(
 
     class _PreflightStub(_BatchTransformStub):
         def __init__(self) -> None:
-            super().__init__(public_source=True)
+            super().__init__()
             self.source_spec_calls = 0
             self.preflight_calls = 0
 
@@ -4312,7 +4305,7 @@ def test_batch_transform_memory_preflight_runs_before_processing(
             del data
             self.preflight_calls += 1
             if self.preflight_calls == 2:
-                raise _kspace_conversion.KspaceConversionMemoryError(estimate)
+                raise _kspace_memory.KspaceConversionMemoryError(estimate)
 
     with manager_context() as manager:
         manager.show()
@@ -5058,9 +5051,144 @@ def test_batch_coordinate_editor_validates_last_input_before_calculation(
         _assert_preflight_rejection(manager, dialog, first, last, monkeypatch)
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("placement", ["replace", "nest", "detach"])
+def test_momentum_conversion_tracks_each_scan(
+    qtbot, anglemap, manager_context, monkeypatch, batch, placement
+):
+    first = anglemap.isel(eV=slice(0, 3)).rename("scan0")
+    second = first.assign_coords(hv=52.0).rename("scan1")
+    second.attrs.pop("configuration")
+    second.kspace.alpha_scale = 1.125
+    second.kspace.beta_scale = 1.000001
+    scans = [first, second] if batch else [first]
+
+    with manager_context() as manager:
+        manager.show()
+        _add_batch_tools(qtbot, manager, *scans)
+        if batch:
+            select_tools(manager, [0, 1])
+        parents = [manager._node_for_target(i) for i in range(len(scans))]
+        dialog = imagetool_dialogs.KspaceConversionDialog(
+            parents[0].slicer_area, batch_manager=manager if batch else None
+        )
+        qtbot.addWidget(dialog)
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData(placement)
+        )
+        dialog.jacobian_check.setChecked(True)
+        dialog._offset_spins["wf"].setValue(4.63)
+        dialog.resolution_supergroup.setChecked(True)
+        for spin in dialog._resolution_spins.values():
+            spin.setValue(0.04)
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        graph = manager._operations.graph
+
+        def check_result(node, data):
+            prepared = data.assign_attrs(configuration=first.attrs["configuration"])
+            prepared.kspace.analyzer_work_function = 4.63
+            prepared.kspace.set_normal(
+                *dialog.normal_emission, delta=dialog._normal_delta
+            )
+            expected = prepared.kspace.convert(
+                bounds=dialog.bounds, resolution=dialog.resolution, jacobian=True
+            )
+            xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+            namespace = {}
+            checkpoints = []
+
+            def checkpoint(revision, _reserved):
+                checkpoints.append(revision)
+                namespace["scan"] = graph.data(revision)
+                return "scan"
+
+            monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+            code = copy_full_code_for_uid(monkeypatch, manager, node.uid)
+            xr.testing.assert_identical(namespace["scan"], data)
+            replay = _exec_generated_code(code, namespace)
+            xr.testing.assert_identical(replay["converted"], expected)
+            # Setters in copied Python update the independent notebook input.
+            # The graph must still supply the original scan on the next read.
+            (input_id,) = checkpoints
+            xr.testing.assert_identical(graph.data(input_id), data)
+
+        for index, (parent, scan) in enumerate(zip(parents, scans, strict=True)):
+            if placement == "nest":
+                (uid,) = parent._childtool_indices
+                node = manager._child_node(uid)
+            elif placement == "detach":
+                node = manager._node_for_target(index + len(scans))
+            else:
+                node = parent
+            operations = node.provenance_spec.operations
+            assert _kspace_conversion.is_kspace_conversion_group(operations, 1) == (
+                0,
+                len(operations),
+            )
+            assert [step.op for step in operations] == [
+                *(["assign_attrs"] if index else []),
+                "kspace_work_function",
+                "kspace_set_normal",
+                "kspace_convert",
+            ]
+            check_result(node, scan)
+            if placement != "replace":
+                assert graph.followed_entries(node.uid) == {parent.uid}
+                updated = scan.assign_coords(hv=float(scan.hv) + 1.5)
+                parent.slicer_area.replace_source_data(updated)
+                assert graph.is_stale(node.uid)
+                check_result(node, scan)
+                graph.refresh(node.uid)
+                check_result(node, updated)
+
+
+def test_batch_kspace_checks_last_grid_before_conversion(
+    qtbot, anglemap, manager_context, monkeypatch
+):
+    first = anglemap.isel(eV=slice(0, 3)).rename("scan0")
+    last = first.assign_coords(hv=52.0).rename("scan1")
+    with manager_context() as manager:
+        manager.show()
+        _add_batch_tools(qtbot, manager, first, last)
+        select_tools(manager, [0, 1])
+        dialog = imagetool_dialogs.KspaceConversionDialog(
+            manager.get_imagetool(0).slicer_area, batch_manager=manager
+        )
+        qtbot.addWidget(dialog)
+        messages = _block_message_dialog(monkeypatch)
+        estimate = _kspace_memory.estimate_kspace_conversion
+        checked = []
+
+        def check_grid(data, **kwargs):
+            checked.append(float(data.hv))
+            if checked[-1] == 52.0:
+                kwargs["memory"] = _kspace_memory.KspaceMemoryBudget(4, 2, 1, 1)
+            return estimate(data, **kwargs)
+
+        monkeypatch.setattr(_kspace_memory, "estimate_kspace_conversion", check_grid)
+        monkeypatch.setattr(
+            type(first.kspace),
+            "convert",
+            lambda *a, **kw: pytest.fail("Converted before checking both grids"),
+        )
+        graph = manager._operations.graph
+        before = graph.entry_ids, graph.revision_ids
+        assert not manager.apply_batch_transform_dialog(dialog, "replace")
+        assert checked == [float(first.hv), 52.0]
+        ((_, details),) = messages
+        assert "scan1" in details["detailed_text"]
+        assert (graph.entry_ids, graph.revision_ids) == before
+        for index, data in enumerate((first, last)):
+            xr.testing.assert_identical(
+                manager.get_imagetool(index).slicer_area.displayed_data, data
+            )
+
+
 def test_batch_kspace_conversion_replaces_scalar_input_coordinates(
     qtbot,
     anglemap,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -5099,6 +5227,51 @@ def test_batch_kspace_conversion_replaces_scalar_input_coordinates(
                 manager.get_imagetool(index).slicer_area._data.rename(None),
                 expected_data.rename(None),
             )
+
+        nodes = [manager._node_for_target(i) for i in (0, 1)]
+        graph = manager._operations.graph
+        controller = manager._provenance_edit_controller
+        rows = [
+            (
+                node.uid,
+                next(
+                    row
+                    for row in node.derivation_display_rows
+                    if row.application_id == graph.current_revision(node.uid)
+                ),
+            )
+            for node in nodes
+        ]
+        assert controller.can_edit_rows(rows) == (True, "")
+
+        def edit(editor):
+            editor._offset_spins["wf"].setValue(4.2)
+            editor.accept()
+            return editor.result()
+
+        def fail(_title, exc):
+            raise exc
+
+        monkeypatch.setattr(controller, "_show_failed", fail)
+        monkeypatch.setattr(imagetool_dialogs.KspaceConversionDialog, "exec", edit)
+        controller.edit_rows(rows)
+        group_ids = set()
+        for node, source in zip(nodes, (data0, data1), strict=True):
+            operations = node.provenance_spec.operations
+            assert operations[0].group is not None
+            group_ids.add(operations[0].group.id)
+            prepared = source.assign_coords(hv=52.0)
+            prepared.kspace.analyzer_work_function = 4.2
+            prepared.kspace.set_normal(
+                *dialog.normal_emission, delta=dialog._normal_delta
+            )
+            xr.testing.assert_identical(
+                node.slicer_area.displayed_data,
+                prepared.kspace.convert(
+                    bounds=dialog.bounds, resolution=dialog.resolution
+                ),
+            )
+        assert len(group_ids) == 2
 
 
 def test_batch_filter_recomputes_child_after_parent_publication(

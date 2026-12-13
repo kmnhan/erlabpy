@@ -262,6 +262,21 @@ top-level row, or replace the current row.
 - {menuselection}`Edit --> Rotate` applies
   {func}`erlab.analysis.transform.rotate`. A visible rotation guideline supplies the
   initial angle and center.
+- {menuselection}`Edit --> Convert to kspace…` converts emission angles to
+  momentum. Check the input coordinates, normal emission angles and work
+  function. If the output array exceeds available memory, reduce the momentum
+  range or increase the grid spacing.
+- {menuselection}`Edit --> Image Derivative…` applies a derivative, scaled
+  Laplace, curvature or minimum gradient. For a derivative or 1D curvature,
+  choose the dimension along which to differentiate.
+- {menuselection}`Edit --> Denoise…` processes each plane defined by `eV`
+  and the selected angle dimension. Choose the model and grid size.
+  Leave {guilabel}`Restore original grid` checked to keep the input coordinates.
+  For Dask arrays, keep each of these two dimensions in one chunk.
+- {menuselection}`Edit --> Remove Mesh…` takes the center and two first-order
+  peaks of the unpadded Fourier image. Enter indices starting at zero, with
+  `alpha` first and `eV` second. Choose {guilabel}`Corrected Data` to keep
+  all dimensions or {guilabel}`Extracted Mesh` to inspect the mesh pattern.
 - In {menuselection}`Edit --> Select Data…`, choose a method for each dimension.
   ImageTool first selects positions with {meth}`xarray.DataArray.isel`, then
   exact labels or ranges with {meth}`xarray.DataArray.sel`, then points or

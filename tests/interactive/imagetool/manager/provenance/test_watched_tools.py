@@ -1,3 +1,4 @@
+import functools
 import json
 import pathlib
 import threading
@@ -1793,6 +1794,7 @@ def test_manager_dntool_output_provenance_edit_and_copy(
         lambda: tmp_path / "manager.log",
     )
 
+    @functools.wraps(erlab.analysis.image.ml.denoise)
     def denoise(data, resize, **kwargs):
         del kwargs
         return data + resize[0]

@@ -561,6 +561,34 @@ def test_submit_captures_later_steps_before_evaluation(graph) -> None:
     )
 
 
+def test_batch_captures_each_sequence_before_the_first_calculation(graph) -> None:
+    from erlab._provenance._operations import IselOperation
+
+    scan = xr.DataArray([1, 2, 3], dims="x")
+    graph.add_source("scan", scan)
+    selection = IselOperation(kwargs={"x": slice(0, 2)})
+
+    class ChangeLaterSelection(Scale):
+        def apply(self, data):
+            selection.kwargs["x"] = slice(2, 3)
+            return super().apply(data)
+
+    requests = {
+        "whole": Recipe.bind(ChangeLaterSelection(2), Follow("scan")),
+        "cut": Recipe.bind(Scale(3), Follow("scan")),
+    }
+    with pytest.raises(ValueError, match="matching result"):
+        graph.submit(requests, then={"missing": [selection]})
+    with pytest.raises(ValueError, match="additional inputs"):
+        graph.submit(requests, then={"cut": [Add()]})
+    assert graph.entry_ids == ("scan",)
+    graph.submit(requests, then={"cut": [selection]})
+    xr.testing.assert_identical(graph.data(graph.current_revision("whole")), 2 * scan)
+    xr.testing.assert_identical(graph.data(graph.current_revision("cut")), 3 * scan[:2])
+    graph.replace("scan", Recipe.bind(Scale(5), Follow("scan")))
+    xr.testing.assert_identical(graph.data(graph.refresh("cut")), 15 * scan[:2])
+
+
 def test_batch_replace_uses_both_displays_before_auto_refresh() -> None:
     callbacks = []
     graph = ProvenanceGraph(schedule_auto=callbacks.append)
@@ -1320,6 +1348,175 @@ def test_full_code_preserves_a_shared_auxiliary_input(graph):
     exec(full_code(graph, c, source_names={a: "sample"}, output_name="combined"), ns)  # noqa: S102
     xr.testing.assert_identical(ns["combined"], graph.data(c))
     xr.testing.assert_identical(ns["sample"], data)
+
+
+@pytest.mark.parametrize("scales", [{}, {"alpha_scale": 1.0, "beta_scale": 1.000001}])
+def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, monkeypatch, scales):
+    from erlab._provenance import _kspace_memory
+    from erlab._provenance._operations import (
+        KspaceConfigurationOperation,
+        KspaceConvertOperation,
+        KspaceInnerPotentialOperation,
+        KspaceSetNormalOperation,
+        KspaceWorkFunctionOperation,
+    )
+    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+
+    data = xr.DataArray(
+        np.arange(27.0).reshape(3, 3, 3),
+        dims=("alpha", "hv", "eV"),
+        coords={
+            "alpha": [-1.0, 0.0, 1.0],
+            "hv": [20.0, 22.0, 24.0],
+            "eV": [-0.2, 0.0, 0.2],
+            "beta": 0.0,
+            "xi": 0.0,
+        },
+        attrs={"configuration": 2, "alpha_scale": 1.25, "beta_scale": 0.75},
+    )
+    source = graph.add_source("scan", data)
+    normal = {"alpha": 0.1, "beta": -0.1, "delta": 0.5, **scales}
+    options = {
+        "bounds": {"kx": (-0.02, 0.02), "kz": (2.65, 2.69)},
+        "resolution": {"kx": 0.02, "kz": 0.02},
+        "jacobian": True,
+    }
+    with xr.set_options(keep_attrs=True):
+        graph.submit(
+            {
+                "map": Recipe.bind(
+                    KspaceConfigurationOperation(configuration=1), Follow("scan")
+                )
+            },
+            then=(
+                KspaceWorkFunctionOperation(work_function=4.5),
+                KspaceInnerPotentialOperation(inner_potential=10.0),
+                KspaceSetNormalOperation(**normal),
+                KspaceConvertOperation(**options),
+            ),
+        )
+
+    def check_result(input_revision, angles):
+        with xr.set_options(keep_attrs=True):
+            prepared = angles.kspace.as_configuration(1)
+            prepared.kspace.analyzer_work_function = 4.5
+            prepared.kspace.inner_potential = 10.0
+            prepared.kspace.set_normal(**normal)
+            expected = prepared.kspace.convert(**options)
+        result = graph.current_revision("map")
+        xr.testing.assert_identical(graph.data(result), expected)
+        xr.testing.assert_identical(graph.data(input_revision), angles)
+        namespace = {"angles": angles.copy(deep=True)}
+        with xr.set_options(keep_attrs=False):
+            code = full_code(
+                graph,
+                result,
+                source_names={input_revision: "angles"},
+                output_name="momentum",
+            )
+            exec(code, namespace)  # noqa: S102
+        xr.testing.assert_identical(namespace["angles"], angles)
+        xr.testing.assert_identical(namespace["momentum"], expected)
+
+    check_result(source, data)
+    updated = data.copy(data=data.values + 2).assign_attrs(alpha_scale=0.8)
+    graph.adopt_checkpoint("scan", "updated", updated)
+    before = graph.revision_ids
+    previous = graph.current_revision("map")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            _kspace_memory,
+            "system_memory_budget",
+            lambda: _kspace_memory.KspaceMemoryBudget(1000, 100, 50, 50),
+        )
+        with pytest.raises(_kspace_memory.KspaceConversionMemoryError) as err:
+            graph.refresh("map")
+        assert err.value.estimate.axis_sizes == {"kx": 3, "kz": 3}
+        assert graph.revision_ids == before
+        assert graph.current_revision("map") == previous
+        assert graph.is_stale("map")
+    check_result(source, data)
+    graph.refresh("map")
+    check_result("updated", updated)
+
+
+@pytest.mark.parametrize("after", [True, False])
+def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, after):
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._model import stamp_operation_group
+    from erlab._provenance._operations import (
+        IselOperation,
+        RenameOperation,
+        ScriptCodeOperation,
+        ThinOperation,
+    )
+
+    def group(*steps):
+        return stamp_operation_group(steps, kind="selection")
+
+    original = xr.DataArray(np.arange(12), dims="x", name="signal")
+    updated = original + 100
+    start = graph.add_source("scan", original)
+    short = group(
+        IselOperation(kwargs={"x": slice(1, None)}), RenameOperation(name="cut")
+    )
+    long = group(
+        IselOperation(kwargs={"x": slice(2, None)}),
+        ThinOperation(mode="global", factor=2),
+        RenameOperation(name="edited"),
+    )
+    graph.submit(
+        {"cut": Recipe.bind(short[0], Follow("scan"))},
+        then=(
+            *short[1:],
+            *((ThinOperation(mode="global", factor=2),) if after else ()),
+        ),
+    )
+
+    def check(expected, source_id, expected_group):
+        result = graph.current_revision("cut")
+        if after:
+            expected = expected.thin(2)
+            result_step = graph.revision(result).producer.inputs[0][1]
+        else:
+            result_step = result
+        xr.testing.assert_identical(graph.data(result), expected)
+        ids = graph.operation_group("cut", result_step)
+        assert len(ids) == len(expected_group)
+        for key, operation in zip(reversed(ids), reversed(expected_group), strict=True):
+            assert graph.operation_group("cut", key) == ids
+            assert key == result_step
+            applied = graph.revision(key).producer
+            assert applied.operation == operation
+            result_step = applied.inputs[0][1]
+        assert result_step == source_id
+        return ids
+
+    first = check(original[1:].rename("cut"), start, short)[0]
+    graph.adopt_checkpoint("scan", "updated", updated)
+    before = graph.revision_ids
+    with pytest.raises(ValueError, match="final row"):
+        graph.change_history([HistoryChange("cut", first, "revert")])
+    for invalid in (
+        long[:-1],
+        stamp_operation_group(long, kind="other"),
+        group(short[0], ScriptCodeOperation(label="script", code="result = data")),
+    ):
+        with pytest.raises(ValueError, match="complete operation group"):
+            graph.change_history(
+                [HistoryChange("cut", first, "edit", group_operations=invalid)]
+            )
+    assert graph.revision_ids == before
+    graph.change_history([HistoryChange("cut", first, "edit", group_operations=long)])
+    assert graph.is_stale("cut")
+    check(original[2::2].rename("edited"), start, long)
+    graph.refresh("cut")
+    assert not graph.is_stale("cut")
+    ids = check(updated[2::2].rename("edited"), "updated", long)
+    graph.change_history([HistoryChange("cut", ids[1], "edit", group_operations=short)])
+    ids = check(updated[1:].rename("cut"), "updated", short)
+    graph.change_history([HistoryChange("cut", ids[0], "delete")])
+    check(updated, "updated", ())
 
 
 def test_reload_from_memory_keeps_the_source_checkpoint(graph):

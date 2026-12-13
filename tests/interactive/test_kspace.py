@@ -10,6 +10,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui
 
 import erlab
+from erlab._provenance import _kspace_memory
 from erlab._provenance._model import (
     ScriptInput,
     full_data,
@@ -314,9 +315,9 @@ def _memory_budget(
     *,
     total: int = 64 * _GIB,
     available: int = 48 * _GIB,
-) -> _kspace_conversion.KspaceMemoryBudget:
+) -> _kspace_memory.KspaceMemoryBudget:
     reserve = min(max(2 * _GIB, int(0.2 * total)), int(0.5 * available))
-    return _kspace_conversion.KspaceMemoryBudget(
+    return _kspace_memory.KspaceMemoryBudget(
         total_bytes=total,
         available_bytes=available,
         reserve_bytes=reserve,
@@ -329,15 +330,15 @@ def _conversion_estimate_stub(
     safe: bool = True,
     final_bytes: int = 8,
     peak_bytes: int = 8,
-) -> _kspace_conversion.KspaceConversionEstimate:
+) -> _kspace_memory.KspaceConversionEstimate:
     available_bytes = final_bytes if safe else max(0, final_bytes - 1)
-    budget = _kspace_conversion.KspaceMemoryBudget(
+    budget = _kspace_memory.KspaceMemoryBudget(
         total_bytes=max(available_bytes, final_bytes),
         available_bytes=available_bytes,
         reserve_bytes=1,
         safe_budget_bytes=max(0, available_bytes - 1),
     )
-    return _kspace_conversion.KspaceConversionEstimate(
+    return _kspace_memory.KspaceConversionEstimate(
         input_dims=(),
         output_dims=(),
         axis_sizes={},
@@ -1445,7 +1446,7 @@ def test_kspace_conversion_estimate_matches_safe_output(
     kind: str,
 ) -> None:
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(),
     )
@@ -1462,7 +1463,7 @@ def test_kspace_conversion_estimate_matches_safe_output(
         data.kspace.inner_potential = 10.0
     data.kspace.work_function = 4.5
 
-    estimate = _kspace_conversion.estimate_kspace_conversion(data)
+    estimate = _kspace_memory.estimate_kspace_conversion(data)
     converted = data.kspace.convert()
 
     assert estimate.output_sizes == dict(converted.sizes)
@@ -1484,7 +1485,7 @@ def test_kspace_conversion_estimate_hv_maps(
     if len(photon_energies) > 1:
         bounds["kz"] = (2.7, 2.9)
     resolution = dict.fromkeys(bounds, 0.1)
-    estimate = _kspace_conversion.estimate_kspace_conversion(
+    estimate = _kspace_memory.estimate_kspace_conversion(
         data,
         bounds=bounds,
         resolution=resolution,
@@ -1502,12 +1503,12 @@ def test_kspace_conversion_memory_budget_uses_available_physical_memory(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(
-        _kspace_conversion.psutil,
+        _kspace_memory.psutil,
         "virtual_memory",
         lambda: SimpleNamespace(total=64 * _GIB, available=10 * _GIB),
     )
 
-    budget = _kspace_conversion.system_memory_budget()
+    budget = _kspace_memory.system_memory_budget()
 
     assert budget.reserve_bytes == 5 * _GIB
     assert budget.safe_budget_bytes == 5 * _GIB
@@ -1520,13 +1521,13 @@ def test_kspace_conversion_estimate_blocks_unsafe_final_array(
     data = _make_ktool_data(anglemap, AxesConfiguration.Type1, {"xi": 0.0})
     data.kspace.work_function = 4.5
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(total=4, available=2),
     )
 
-    with pytest.raises(_kspace_conversion.KspaceConversionMemoryError) as exc_info:
-        _kspace_conversion.validate_kspace_conversion_memory(
+    with pytest.raises(_kspace_memory.KspaceConversionMemoryError) as exc_info:
+        _kspace_memory.validate_kspace_conversion_memory(
             data,
             bounds={"kx": (-1.0, 1.0), "ky": (-1.0, 1.0)},
             resolution={"kx": 0.0001, "ky": 0.0001},
@@ -1542,12 +1543,12 @@ def test_kspace_conversion_estimate_validates_bounds_and_resolution(
     data = _make_ktool_data(anglemap, AxesConfiguration.Type1, {"xi": 0.0})
     data.kspace.work_function = 4.5
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(),
     )
 
-    assert _kspace_conversion.validate_kspace_conversion_memory(
+    assert _kspace_memory.validate_kspace_conversion_memory(
         data,
         bounds={"kx": (-1.0, 1.0), "ky": (-1.0, 1.0)},
         resolution={"kx": 1.0, "ky": 1.0},
@@ -1576,17 +1577,17 @@ def test_kspace_conversion_estimate_validates_bounds_and_resolution(
     assert "Preview unavailable." in preview_estimate_text
     assert "Available memory:" not in preview_estimate_text
     with pytest.raises(ValueError, match="finite"):
-        _kspace_conversion.estimate_kspace_conversion(
+        _kspace_memory.estimate_kspace_conversion(
             data,
             bounds={"kx": (np.nan, 1.0)},
         )
     with pytest.raises(ValueError, match="increasing"):
-        _kspace_conversion.estimate_kspace_conversion(
+        _kspace_memory.estimate_kspace_conversion(
             data,
             bounds={"kx": (1.0, -1.0)},
         )
     with pytest.raises(ValueError, match="positive"):
-        _kspace_conversion.estimate_kspace_conversion(
+        _kspace_memory.estimate_kspace_conversion(
             data,
             resolution={"kx": 0.0},
         )
@@ -1616,7 +1617,7 @@ def test_kspace_conversion_estimate_uses_explicit_grid_directly(
         _unexpected_estimate_resolution,
     )
 
-    estimate = _kspace_conversion.estimate_kspace_conversion(
+    estimate = _kspace_memory.estimate_kspace_conversion(
         data,
         bounds={"kx": (-1.0, 1.0), "ky": (-2.0, 2.0)},
         resolution={"kx": 1.0, "ky": 2.0},
@@ -1857,12 +1858,12 @@ def test_ktool_unsafe_preview_clears_kspace_image(
         raise AssertionError("unsafe preview conversion should not run")
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _unsafe_estimate,
     )
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: estimate.memory,
     )
@@ -1899,13 +1900,13 @@ def test_ktool_preview_memory_estimate_uses_preview_data_synchronously(
     preview_data = win._preview_angle_data()
     output_data = win._prepared_output_data()
     large_budget = _memory_budget()
-    preview_estimate = _kspace_conversion.estimate_kspace_conversion(
+    preview_estimate = _kspace_memory.estimate_kspace_conversion(
         preview_data,
         bounds=win.bounds,
         resolution=win.resolution,
         memory=large_budget,
     )
-    output_estimate = _kspace_conversion.estimate_kspace_conversion(
+    output_estimate = _kspace_memory.estimate_kspace_conversion(
         output_data,
         bounds=win.bounds,
         resolution=win.resolution,
@@ -1914,19 +1915,19 @@ def test_ktool_preview_memory_estimate_uses_preview_data_synchronously(
     assert output_estimate.total_points > preview_estimate.total_points
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: large_budget,
     )
     estimated_dims: list[tuple[str, ...]] = []
-    original_estimate = _kspace_conversion.estimate_kspace_conversion
+    original_estimate = _kspace_memory.estimate_kspace_conversion
 
     def _record_estimate(data, **kwargs):
         estimated_dims.append(tuple(data.dims))
         return original_estimate(data, **kwargs)
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _record_estimate,
     )
@@ -1964,7 +1965,7 @@ def test_ktool_preview_memory_estimate_runs_before_preview_conversion(
         return original_convert(self, *args, **kwargs)
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _estimate,
     )
@@ -2001,12 +2002,12 @@ def test_ktool_preview_memory_estimate_cached_for_identical_state(
         return _memory_budget()
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _estimate,
     )
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         _budget,
     )
@@ -2047,7 +2048,7 @@ def test_ktool_full_output_unsafe_does_not_block_safe_preview(
         return _conversion_estimate_stub(safe=True, peak_bytes=16)
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _estimate,
     )
@@ -2085,13 +2086,13 @@ def test_ktool_memory_label_uses_full_output_estimate(
     preview_data = win._preview_angle_data()
     output_data = win._assign_params(win.data.copy(deep=False))
     large_budget = _memory_budget()
-    preview_estimate = _kspace_conversion.estimate_kspace_conversion(
+    preview_estimate = _kspace_memory.estimate_kspace_conversion(
         preview_data,
         bounds=win.bounds,
         resolution=win.resolution,
         memory=large_budget,
     )
-    output_estimate = _kspace_conversion.estimate_kspace_conversion(
+    output_estimate = _kspace_memory.estimate_kspace_conversion(
         output_data,
         bounds=win.bounds,
         resolution=win.resolution,
@@ -2100,7 +2101,7 @@ def test_ktool_memory_label_uses_full_output_estimate(
     assert output_estimate.final_bytes > preview_estimate.final_bytes
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: large_budget,
     )
@@ -2158,7 +2159,7 @@ def test_ktool_preview_memory_estimate_recomputed_for_slice_change(
         return _conversion_estimate_stub(safe=True)
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _estimate,
     )
@@ -2210,7 +2211,7 @@ def test_ktool_unsafe_output_shows_blocking_error(
         staticmethod(lambda *args, **kwargs: messages.append((args, kwargs)) or 0),
     )
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(total=4, available=2),
     )
@@ -2494,7 +2495,7 @@ def test_kspace_conversion_dialog_unsafe_accept_shows_error(
         staticmethod(lambda *args, **kwargs: messages.append((args, kwargs)) or 0),
     )
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(total=4, available=2),
     )
@@ -2502,7 +2503,7 @@ def test_kspace_conversion_dialog_unsafe_accept_shows_error(
     for spin in dialog._resolution_spins.values():
         spin.setValue(0.0001)
 
-    with pytest.raises(_kspace_conversion.KspaceConversionMemoryError) as exc_info:
+    with pytest.raises(_kspace_memory.KspaceConversionMemoryError) as exc_info:
         dialog.preflight_data(data)
 
     assert dialog._handle_process_error(exc_info.value)

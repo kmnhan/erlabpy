@@ -916,6 +916,19 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
                     "correctWithEdgeAct": {
                         "text": "Correct With Edge…",
                         "triggered": self._correct_with_edge,
+                        "sep_after": True,
+                    },
+                    "imageDerivativeAct": {
+                        "text": "Image Derivative…",
+                        "triggered": self._image_derivative,
+                    },
+                    "denoiseAct": {
+                        "text": "Denoise…",
+                        "triggered": self._denoise,
+                    },
+                    "removeMeshAct": {
+                        "text": "Remove Mesh…",
+                        "triggered": self._remove_mesh,
                     },
                 },
             },
@@ -1209,6 +1222,18 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
     @QtCore.Slot()
     def _correct_with_edge(self) -> None:
         self.execute_dialog(erlab.interactive.imagetool.dialogs.EdgeCorrectionDialog)
+
+    @QtCore.Slot()
+    def _image_derivative(self) -> None:
+        self.execute_dialog(erlab.interactive.imagetool.dialogs._ImageDerivativeDialog)
+
+    @QtCore.Slot()
+    def _denoise(self) -> None:
+        self.execute_dialog(erlab.interactive.imagetool.dialogs._DenoiseDialog)
+
+    @QtCore.Slot()
+    def _remove_mesh(self) -> None:
+        self.execute_dialog(erlab.interactive.imagetool.dialogs._RemoveMeshDialog)
 
     @QtCore.Slot()
     def _crop_to_view(self) -> None:
