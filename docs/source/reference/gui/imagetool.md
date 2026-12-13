@@ -264,12 +264,16 @@ top-level row, or replace the current row.
   A result in Manager keeps both input tools as dependencies. Refresh the result
   after an input changes. This mode is available for individual tools in Manager.
 - {menuselection}`Edit --> Sort By…` calls {meth}`xarray.DataArray.sortby` with one or
-  more coordinate keys.
+  more coordinate keys. When keys share a dimension, the first selected key
+  in the list has priority. Use {guilabel}`Move Up` and {guilabel}`Move Down`
+  to change the order. Later keys break ties.
 - {menuselection}`Edit --> Leading Edge…` calls
   {func}`erlab.analysis.interpolate.leading_edge` along a selected dimension.
 - {menuselection}`Edit --> Coarsen` provides window, boundary, side, coordinate, and
   reduction controls for {meth}`xarray.DataArray.coarsen`.
-- {menuselection}`Edit --> Thin` calls {meth}`xarray.DataArray.thin`.
+- {menuselection}`Edit --> Thin` calls {meth}`xarray.DataArray.thin`. Apply one
+  factor to all dimensions or set a factor for each selected dimension.
+  A factor of 2 keeps every second point, starting with the first.
 - {menuselection}`Edit --> Symmetrize --> Mirror…` applies reflection or
   antisymmetrization about a selected coordinate.
 - {menuselection}`Edit --> Symmetrize --> Rotational…` applies rotational

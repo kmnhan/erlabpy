@@ -44,12 +44,12 @@ shift,erlab.analysis.transform.shift with the effective captured shift
 shift_from_input,erlab.analysis.transform.shift with the bound offset or its arithmetic negative
 slice_along_path,erlab.analysis.interpolate.slice_along_path
 sort_coord_order,erlab.utils.array.sort_coord_order with the explicit order or imported legacy parent context
-sortby,DataArray.sortby
+sortby,DataArray.sortby with a single coordinate or an ordered list of keys
 source_view,Presentation marker for the selected source view
 squeeze,DataArray.squeeze
 swap_dims,DataArray.swap_dims
 symmetrize,erlab.analysis.transform.symmetrize
 symmetrize_nfold,erlab.analysis.transform.symmetrize_nfold
-thin,DataArray.thin
+thin,DataArray.thin with a global factor or per-dimension factors
 transpose,DataArray.transpose
 uniform_interpolation,Interpolation helper that prepares the source and builds uniform target coordinates

@@ -9290,6 +9290,19 @@ def test_console_pattern_matches_new_replayable_operations() -> None:
     )
 
 
+@pytest.mark.parametrize("dim", ["indexers", "self", "µ", "sample temp", "class", "x"])
+def test_thin_preserves_dimension_names_in_copied_code(dim) -> None:
+    data = _base_data().rename(x=dim).chunk({"y": 2})
+    operation = ThinOperation(mode="per_dim", factors={dim: 2})
+    restored = parse_tool_provenance_operation(operation.model_dump(mode="json"))
+    expected = (data + 1).isel({dim: slice(None, None, 2)})
+    code = f"result = {restored.expression_code('data + 1')}"
+    copied = _exec_generated_code(code, {"data": data.copy()})["result"]
+    for result in (restored.apply(data + 1), copied):
+        assert result.chunks == expected.chunks
+        xr.testing.assert_identical(result, expected)
+
+
 def test_sortby_operation_apply_code_and_console_calls() -> None:
     tuple_key = ("beta", 0)
     data = xr.DataArray(
@@ -9354,6 +9367,14 @@ def test_sortby_operation_apply_code_and_console_calls() -> None:
     namespace = _exec_generated_code(code, {"data": tuple_key_data.copy(deep=True)})
     xr.testing.assert_identical(namespace["derived"], tuple_key_data.sortby(tuple_key))
 
+    positional = ConsoleCall(
+        dataarray_method="sortby",
+        args=(["x", "sample temp"], False),
+        display_code='data.sortby(["x", "sample temp"], False)',
+        has_extra_tracked_inputs=False,
+        receiver_data=data,
+    )
+    assert operation_from_console_call(positional) == multi
     assert (
         operation_from_console_call(
             ConsoleCall(
@@ -9396,6 +9417,7 @@ def test_sortby_operation_apply_code_and_console_calls() -> None:
     for args, kwargs in (
         ((), {"variables": "x", "ascending": "false"}),
         (("x",), {"variables": "y"}),
+        (("x", False), {"ascending": True}),
         ((), {}),
     ):
         assert (
@@ -9738,6 +9760,12 @@ def test_console_operations_match_branch_specific_calls() -> None:
         call(dataarray_method="thin", args=(2,))
     ) == ThinOperation(mode="global", factor=2)
     assert ThinOperation.from_console_call(
+        call(dataarray_method="thin", kwargs={"indexers": 2})
+    ) == ThinOperation(mode="global", factor=2)
+    assert ThinOperation.from_console_call(
+        call(dataarray_method="thin", kwargs={"indexers": {"x": 2}})
+    ) == ThinOperation(mode="per_dim", factors={"x": 2})
+    assert ThinOperation.from_console_call(
         call(dataarray_method="thin", args=(None,), kwargs={"x": 2})
     ) == ThinOperation(mode="per_dim", factors={"x": 2})
     assert ThinOperation.from_console_call(
@@ -9746,6 +9774,7 @@ def test_console_operations_match_branch_specific_calls() -> None:
     for bad_call in (
         call(dataarray_method="thin", args=(1, 2)),
         call(dataarray_method="thin", args=(1,), kwargs={"x": 2}),
+        call(dataarray_method="thin", args=(1,), kwargs={"indexers": 2}),
     ):
         assert ThinOperation.from_console_call(bad_call) is None
 

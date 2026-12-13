@@ -10,7 +10,13 @@ import pydantic
 import xarray as xr
 
 import erlab
-from erlab._provenance._calls import ArrayMethodOperation, AssignmentOperation, SetItem
+from erlab._provenance._calls import (
+    ArrayMethodOperation,
+    AssignmentOperation,
+    Call,
+    CallOperation,
+    SetItem,
+)
 from erlab._provenance._code import _format_selection_expr, _provenance_value_code
 from erlab._provenance._model import (
     _SORT_COORD_ORDER_DERIVATION_LABEL,
@@ -310,7 +316,7 @@ class SortCoordOrderOperation(ToolProvenanceOperation):
         )
 
 
-class SortByOperation(ToolProvenanceOperation):
+class SortByOperation(CallOperation):
     op: typing.Literal["sortby"] = "sortby"
     batch_available: typing.ClassVar[bool] = True
     variables: ProvenanceHashableTuple
@@ -322,11 +328,13 @@ class SortByOperation(ToolProvenanceOperation):
             call.has_extra_tracked_inputs
             or call.dataarray_method != "sortby"
             or call.accessor_path
-            or len(call.args) > 1
+            or len(call.args) > 2
         ):
             return None
         kwargs = dict(call.kwargs)
-        ascending = kwargs.pop("ascending", True)
+        ascending = (
+            call.args[1] if len(call.args) == 2 else kwargs.pop("ascending", True)
+        )
         if not isinstance(ascending, bool):
             return None
         if call.args:
@@ -358,26 +366,20 @@ class SortByOperation(ToolProvenanceOperation):
             raise TypeError("sortby variables must be coordinate names")
         return typing.cast("tuple[Hashable, ...]", values)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
+    def invocation(self) -> Call:
+        # A tuple can name one coordinate. Only a list specifies multiple keys.
         variables: Hashable | list[Hashable] = (
             self.variables[0] if len(self.variables) == 1 else list(self.variables)
         )
-        return data.sortby(variables, ascending=self.ascending)
+        return Call.method(
+            "sortby",
+            args=(variables,),
+            kwargs={} if self.ascending else {"ascending": False},
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"variables": self.variables, "ascending": self.ascending}
         return f"Sort By({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        variables: Hashable | list[Hashable] = (
-            self.variables[0] if len(self.variables) == 1 else list(self.variables)
-        )
-        args = erlab.utils._code._parse_single_arg(variables)
-        if self.ascending:
-            return f"{input_name}.sortby({args})"
-        return f"{input_name}.sortby({args}, ascending=False)"
 
 
 class SelectCoordOperation(ToolProvenanceOperation):

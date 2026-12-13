@@ -58,6 +58,7 @@ from erlab._provenance._operations import (
     RenameOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
+    SortByOperation,
     TransposeOperation,
 )
 from erlab.interactive._figurecomposer import (
@@ -5285,36 +5286,39 @@ def test_batch_transform_preflight_failure_leaves_all_targets_unchanged(
         )
 
 
-def test_batch_sortby_preflight_failure_leaves_all_targets_unchanged(
+@pytest.mark.parametrize("method", ["sortby", "thin"])
+def test_batch_missing_coordinate_leaves_all_targets_unchanged(
     qtbot,
     monkeypatch,
+    method,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
     messages = _block_message_dialog(monkeypatch)
     data0 = _batch_data("scan0").assign_coords(temperature=("x", [20.0, 10.0, 30.0]))
-    data1 = _batch_data("scan1", offset=100.0)
+    data1 = _batch_data("scan1", dims=("other", "y"), offset=100.0)
 
     with manager_context() as manager:
         manager.show()
         _add_batch_tools(qtbot, manager, data0, data1)
         select_tools(manager, [0, 1])
 
-        dialog = imagetool_dialogs.SortByDialog(
-            manager.get_imagetool(0).slicer_area,
-            batch_manager=manager,
-        )
-        for row in range(dialog.key_table.rowCount()):
-            item = dialog.key_table.item(row, 0)
-            if (
-                item is not None
-                and item.data(QtCore.Qt.ItemDataRole.UserRole) == "temperature"
-            ):
-                item.setCheckState(QtCore.Qt.CheckState.Checked)
-
+        area = manager.get_imagetool(0).slicer_area
+        if method == "sortby":
+            dialog = imagetool_dialogs.SortByDialog(area, batch_manager=manager)
+            dialog.restore_transform_operation(
+                SortByOperation(variables=("temperature",))
+            )
+        else:
+            dialog = imagetool_dialogs.ThinDialog(area, batch_manager=manager)
+            dialog.dim_checks["x"].setChecked(True)
+        graph = manager._operations.graph
+        original = graph.entry_ids, graph.revision_ids
         assert not manager.apply_batch_transform_dialog(dialog, "replace")
-        assert messages
+        ((_, details),) = messages
+        assert manager._node_for_target(1).display_text in details["informative_text"]
+        assert (graph.entry_ids, graph.revision_ids) == original
         xarray.testing.assert_identical(
             manager.get_imagetool(0).slicer_area._data.rename(None),
             data0.rename(None),

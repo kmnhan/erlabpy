@@ -8,8 +8,9 @@ those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
-Shift uses the same sign for calculation and Python export. Rotate and both
-symmetry actions use the graph for one window or a batch of selected rows.
+Shift uses the same sign for calculation and Python export. Rotate, both
+symmetry actions, Sort By and Thin use the graph for one window or a batch
+of selected rows.
 
 ## Migration status
 
@@ -24,15 +25,16 @@ selects its inputs and publishes the result?
 | Shift | One call uses the recorded scalar or the signed offset array | With an offset ImageTool, submits both source arrays before display filtering. |
 | Concatenate | One ordered `xr.concat` call | Submits each unfiltered input in order. The destination is independent of that order. |
 | Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The dialog submits each displayed input. A batch publishes together. Replacing a legacy child preserves its parent binding. |
+| Sort By | One `DataArray.sortby` call keeps key order and direction | Submits each displayed input. Refresh sorts the current coordinates. |
+| Thin | One `DataArray.thin` call uses a global factor or a mapping of dimensions to factors | Submits each displayed input. A missing dimension stops the whole batch. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 53 operations and the `source_view` marker. Seventeen use
-the shared call or assignment classes. Six Manager actions use
+lists 53 operations and the `source_view` marker. Nineteen use
+the shared call or assignment classes. Eight Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
-The three rotation and symmetry dialogs share the batch path. A dialog,
-editor or worker can still choose its own inputs after its operation has a
-shared definition.
+Five of these actions share the batch path. A dialog, editor or worker can
+still choose its own inputs after its operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
 migrated paths. The Manager still exports compatibility records and accepts
@@ -120,7 +122,8 @@ opt-in while other single-input dialogs still have different behavior.
 The following counts use `git diff --numstat` against the previous milestone.
 The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `14391ca73`. The single-window transforms are `e4846bc48` and Shift is
-`4a4433ac8`. Documentation counts exclude this plan.
+`4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Documentation
+counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -129,6 +132,7 @@ The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 | Three transforms and common submission | 86 / 82 | 232 / 22 | 6 / 2 |
 | Shift direction | 37 / 57 | 70 / 51 | 0 / 0 |
 | Batch rotation and symmetry | 467 / 152 | 345 / 34 | 5 / 0 |
+| Sort By and Thin | 48 / 49 | 138 / 22 | 14 / 8 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -172,8 +176,8 @@ checks the results before changing windows. If it cannot install the last
 result, it removes the new windows and restores the previous data, history
 and bindings. A child still controlled by its parent joins the same rollback.
 This exception needs its own checkpoints until the graph owns those links.
-Other dialogs still use the previous batch handler. Remove that handler when
-its last caller moves, including operations that choose settings per input.
+Remove the previous batch handler when its last caller moves, including
+operations that choose settings per input.
 
 Tests cover all nine combinations of transform and placement, executed
 Python, one evaluation per input, cancellation, invalid axes, failed window
@@ -182,17 +186,43 @@ interpolation, reopening the workspace and changing its scan while another
 result waits for manual Refresh.
 
 The final PyQt6 selections passed 171 graph and transform tests and 64
-dialog and batch tests. These selections overlap. The [Shift CI run](https://github.com/kmnhan/erlabpy/actions/runs/49087327595)
-passed on both bindings. Check the [PR runs](https://github.com/kmnhan/erlabpy/pull/682/checks)
-for the batch changes.
+dialog and batch tests. These selections overlap. The [Shift](https://github.com/kmnhan/erlabpy/actions/runs/49087327595)
+and [batch transform](https://github.com/kmnhan/erlabpy/actions/runs/49088411901)
+CI runs passed on both bindings.
+
+### 7. Sort By and Thin (complete)
+
+[Sort By](../../src/erlab/_provenance/_operations/_selection.py) and
+[Thin](../../src/erlab/_provenance/_operations/_analysis.py) now define one
+xarray method call each. This removes two separate execution methods and
+two Python emitters. Each [dialog](../../src/erlab/interactive/imagetool/dialogs.py)
+needed only its result name. Both reuse the existing graph, batch rollback,
+workspace storage and Refresh rules. The saved operation fields are unchanged.
+
+Sort By preserves the order of keys that break ties. A tuple can name one
+coordinate. Thin distinguishes a global factor from a factor for one axis.
+For example, `data.thin(indexers=2)` thins every dimension. A dimension
+named `indexers` requires `data.thin({"indexers": 2})`. The same call now
+controls execution and export, including when Python would change the
+spelling of a dimension used as a keyword.
+
+Tests cover both dialogs in all three placements, single and batch actions,
+a missing key on the last input, lazy data and executed console and Manager
+code. After Sort By followed by Thin, reopening a stale result preserves
+the original order until Refresh reads the changed coordinates.
+
+Local PyQt6 runs passed 1,209 graph, provenance and replay tests, 391
+Manager and dialog tests and 48 focused checks. The groups overlap. Ruff,
+import checks, mypy, partition checks and the HTML build passed. See the
+[PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) for both Qt bindings.
 
 ### Next work
 
-1. Move Sort By and Thin through the same single and batch submission paths.
-   Both call xarray methods. Preserve coordinate order, global and per-axis
-   factors and failure on a missing coordinate. Remove their separate
-   execution and export decisions. Check whether either needs new Manager
-   code before adding any.
+1. Move Aggregate and its earlier Average operation to shared `qsel` calls.
+   Keep the selected reducer and dimension order. Check single and batch
+   actions, a result with one remaining dimension and a batch that would
+   leave one row with no displayable dimension. Keep existing Average
+   records editable in the Aggregate dialog.
 2. Keep operations whose settings depend on the selected data separate until
    each target can supply its own validated operation. In particular, retain
    the memory check for momentum conversion before calculating any result.

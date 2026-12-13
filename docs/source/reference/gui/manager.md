@@ -167,12 +167,14 @@ ImageTool transformation dialogs use {guilabel}`Result Placement`:
 - {guilabel}`Replace Current` replaces the data in the active ImageTool and retains
   the earlier data and recorded steps in its history.
 
-For {guilabel}`Rotate`, {guilabel}`Symmetrize` and
-{guilabel}`Rotational Symmetrize`, a child and a top-level result both follow
-the displayed input, including accepted filters. You can refresh either result
-after the source changes.
+For {guilabel}`Rotate`, {guilabel}`Symmetrize`, {guilabel}`Rotational Symmetrize`,
+{guilabel}`Sort By` and {guilabel}`Thin`, child and top-level results both follow
+the displayed input, including accepted filters. Refresh uses the current
+input with the recorded settings. For example, if a scan's temperature
+coordinates change, {guilabel}`Sort By` uses the new temperatures in the
+original sort direction.
 
-To apply one of these three transforms to several rows, select the rows and
+To apply one of these transforms to several rows, select the rows and
 choose {menuselection}`Edit --> Batch Operation…`. Each result uses the data
 shown in its own window when you start the operation. If any calculation or
 window update fails, the Manager keeps all selected rows unchanged.

@@ -4272,6 +4272,7 @@ class SortByDialog(DataTransformDialog):
     title = "Sort By"
     enable_copy = True
     operation_types = (SortByOperation,)
+    _graph_output_name = "sorted_data"
 
     def setup_widgets(self) -> None:
         source_data = self.data
@@ -4730,6 +4731,7 @@ class ThinDialog(DataTransformDialog):
     title = "Thin Data"
     enable_copy = True
     operation_types = (ThinOperation,)
+    _graph_output_name = "thinned"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data

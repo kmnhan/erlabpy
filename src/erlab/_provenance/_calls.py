@@ -156,7 +156,7 @@ class Call:
 
     def expression(self, names: Mapping[str, str]) -> str:
         target = (
-            f"{names['data']}.{self.target}"
+            f"{_expression_receiver_code(names['data'])}.{self.target}"
             if isinstance(self.target, str)
             else _public_name(self.target)
         )

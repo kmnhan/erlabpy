@@ -45,8 +45,10 @@ from erlab._provenance._operations import (
     RenameOperation,
     RotateOperation,
     ScriptCodeOperation,
+    SortByOperation,
     SymmetrizeNfoldOperation,
     SymmetrizeOperation,
+    ThinOperation,
 )
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import (
@@ -58,8 +60,10 @@ from erlab.interactive.imagetool._provenance._trust import (
 )
 from erlab.interactive.imagetool.dialogs import (
     RotationDialog,
+    SortByDialog,
     SymmetrizeDialog,
     SymmetrizeNfoldDialog,
+    ThinDialog,
 )
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as manager_provenance_controller,
@@ -3926,6 +3930,13 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
             ),
             "symmetrized",
         ),
+        (
+            SortByDialog,
+            SortByOperation(variables=("priority", "x"), ascending=False),
+            "sorted_data",
+        ),
+        (ThinDialog, ThinOperation(mode="global", factor=2), "thinned"),
+        (ThinDialog, ThinOperation(mode="per_dim", factors={"y": 3}), "thinned"),
     ],
 )
 def test_transform_submits_displayed_input_once(
@@ -3943,6 +3954,10 @@ def test_transform_submits_displayed_input_once(
     manager, source, second = interpolation_tools
     area = source.slicer_area
     raw = area.displayed_data
+    if isinstance(operation, SortByOperation):
+        # The tie requires the second key. Reversing the keys changes the result.
+        raw = raw.assign_coords(priority=("x", [1, 1, 0]))
+        area.replace_source_data(raw)
     area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
     targets = [(source, raw - raw.min("x"))]
     if batch:
@@ -3957,23 +3972,32 @@ def test_transform_submits_displayed_input_once(
         dialog.launch_mode_combo.findData(placement)
     )
 
-    transform = getattr(erlab.analysis.transform, operation.op)
+    transform = getattr(erlab.analysis.transform, operation.op, operation.op)
+
+    def calculate(data):
+        if isinstance(operation, SortByOperation):
+            return data.sortby(["priority", "x"], ascending=False)
+        if isinstance(operation, ThinOperation):
+            return data.thin(2) if operation.mode == "global" else data.thin(y=3)
+        return transform(data, **operation.kwargs)
+
     evaluate = Call.evaluate
     inputs = []
 
     def record_call(call, operands):
-        if call.target is transform:
+        if call.target == transform:
             inputs.append(operands["data"])
         return evaluate(call, operands)
 
-    monkeypatch.setattr(Call, "evaluate", record_call)
     edits = []
     replacements = Mock()
     manager._sigDataReplaced.connect(replacements)
     for node, displayed in targets:
         xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
         node.slicer_area.sigDataEdited.connect(lambda uid=node.uid: edits.append(uid))
-    dialog.accept()
+    with monkeypatch.context() as patch:
+        patch.setattr(Call, "evaluate", record_call)
+        dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
     assert replacements.call_count == (1 if placement == "replace" else 0)
     assert edits == (
@@ -3998,9 +4022,66 @@ def test_transform_submits_displayed_input_once(
             assert producer.inputs == (("data", graph.current_revision(node.uid)),)
             assert graph.followed_entries(result.uid) == {node.uid}
             xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
-        expected = transform(displayed, **operation.kwargs)
+        expected = calculate(displayed)
         xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
         _assert_transform_copy(manager, result, output_name, expected, monkeypatch)
+        if placement == "detach" and isinstance(
+            operation, (SortByOperation, ThinOperation)
+        ):
+            updated = (displayed + 10).rename(displayed.name)
+            if isinstance(operation, SortByOperation):
+                updated = updated.assign_coords(priority=("x", [0, 1, 1]))
+            node.slicer_area.replace_source_data(updated)
+            assert graph.is_stale(result.uid)
+            xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+            graph.refresh(result.uid)
+            refreshed = calculate(updated)
+            xr.testing.assert_identical(result.slicer_area.displayed_data, refreshed)
+            _assert_transform_copy(manager, result, output_name, refreshed, monkeypatch)
+
+
+def test_sort_then_thin_preserves_stale_inputs_on_reopen(
+    qtbot, interpolation_tools, monkeypatch, tmp_path
+):
+    manager, source, _ = interpolation_tools
+    original = source.slicer_area.displayed_data.assign_coords(rank=("x", [2, 1, 2]))
+    source.slicer_area.replace_source_data(original)
+    sort = SortByDialog(source.slicer_area)
+    qtbot.addWidget(sort)
+    sort.restore_transform_operation(SortByOperation(variables=("rank", "x")))
+    sort.launch_mode_combo.setCurrentIndex(sort.launch_mode_combo.findData("nest"))
+    sort.accept()
+    (uid,) = source._childtool_indices
+    thin = ThinDialog(manager.get_imagetool(uid).slicer_area)
+    qtbot.addWidget(thin)
+    thin.restore_transform_operation(ThinOperation(mode="per_dim", factors={"x": 2}))
+    thin.launch_mode_combo.setCurrentIndex(thin.launch_mode_combo.findData("replace"))
+    thin.accept()
+    assert thin.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+    updated = original.assign_coords(rank=("x", [2, 2, 1]))
+    source.slicer_area.replace_source_data(updated)
+    workspace = tmp_path / "sorted.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(workspace)
+    assert controller.loading._load_workspace_file(
+        workspace, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    area = manager.get_imagetool(uid).slicer_area
+    child = manager._child_node(uid)
+    graph = manager._operations.graph
+    assert graph.followed_entries(uid) == {manager._node_for_target(0).uid}
+
+    def check_result(data):
+        expected = data.sortby(["rank", "x"]).thin(x=2)
+        xr.testing.assert_identical(area.displayed_data, expected)
+        _assert_transform_copy(manager, child, "thinned", expected, monkeypatch)
+
+    assert graph.is_stale(uid)
+    check_result(original)
+    graph.refresh(uid)
+    assert not graph.is_stale(uid)
+    check_result(updated)
 
 
 @pytest.mark.parametrize(

@@ -1453,6 +1453,8 @@ def test_manager_console_helpers_preserve_nested_operands() -> None:
         "(-2.0) ** data",
         "(-np.inf) ** data",
         "(data @ data).clip(min=0)",
+        "data.sortby('x', False).thin(indexers=2)",
+        "data.sortby(['x', 'y']).thin(indexers={'x': 2})",
         "data / (data + 5)",
         "data - (data - 1)",
         "(data > 0) & (data < 3)",

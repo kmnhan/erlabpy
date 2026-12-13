@@ -6,6 +6,7 @@ import contextlib
 import keyword
 import os
 import typing
+import unicodedata
 from collections.abc import Hashable, Mapping, Sequence
 from numbers import Integral
 
@@ -1224,7 +1225,7 @@ class CoarsenOperation(ToolProvenanceOperation):
         return f"{input_name}.coarsen({formatted_kwargs}).{self.reducer}()"
 
 
-class ThinOperation(ToolProvenanceOperation):
+class ThinOperation(CallOperation):
     op: typing.Literal["thin"] = "thin"
     batch_available: typing.ClassVar[bool] = True
     mode: typing.Literal["global", "per_dim"]
@@ -1237,27 +1238,19 @@ class ThinOperation(ToolProvenanceOperation):
             call.has_extra_tracked_inputs
             or call.dataarray_method != "thin"
             or call.accessor_path
+            or len(call.args) > 1
+            or (call.args and "indexers" in call.kwargs)
         ):
             return None
-        if (
-            len(call.args) == 1
-            and not call.kwargs
-            and not isinstance(call.args[0], Mapping)
-        ):
-            with contextlib.suppress(TypeError, ValueError, pydantic.ValidationError):
-                return cls(mode="global", factor=call.args[0])
-            return None
-        if len(call.args) > 1:
-            return None
-        factors: typing.Any = dict(call.kwargs)
-        if call.args:
-            if call.args[0] is None:
-                pass
-            elif isinstance(call.args[0], Mapping):
-                factors = {**call.args[0], **factors}
-            else:
-                return None
+        factors: dict[Hashable, typing.Any] = dict(call.kwargs.items())
+        indexers = call.args[0] if call.args else factors.pop("indexers", None)
         with contextlib.suppress(TypeError, ValueError, pydantic.ValidationError):
+            if isinstance(indexers, Mapping):
+                factors = {**indexers, **factors}
+            elif indexers is not None:
+                if factors:
+                    return None
+                return cls(mode="global", factor=indexers)
             return cls(mode="per_dim", factors=factors)
         return None
 
@@ -1275,22 +1268,24 @@ class ThinOperation(ToolProvenanceOperation):
             return {"mode": self.mode, "factor": int(typing.cast("int", self.factor))}
         return {"mode": self.mode, "factors": self.factors}
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
+    def invocation(self) -> Call:
         if self.mode == "global":
-            return data.thin(int(typing.cast("int", self.factor)))
-        return data.thin(self.factors)
+            return Call.method("thin", args=(self.factor,))
+        # A keyword can bind a method parameter or change spelling when Python
+        # normalizes identifiers. A positional mapping keeps the exact keys.
+        kwargs = {}
+        for dim, factor in self.factors.items():
+            if (
+                not isinstance(dim, str)
+                or dim in {"self", "indexers"}
+                or not unicodedata.is_normalized("NFKC", dim)
+            ):
+                return Call.method("thin", args=(self.factors,))
+            kwargs[dim] = factor
+        return Call.method("thin", kwargs=kwargs)
 
     def derivation_label(self) -> str:
         return f"Thin({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        if self.mode == "global":
-            return f"{input_name}.thin({int(typing.cast('int', self.factor))})"
-        return (
-            f"{input_name}.thin({erlab.utils._code.format_call_kwargs(self.factors)})"
-        )
 
 
 class SymmetrizeOperation(CallOperation):
