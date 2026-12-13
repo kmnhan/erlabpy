@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import inspect
 import types
@@ -5,6 +6,7 @@ import types
 import numpy as np
 import pyqtgraph as pg
 import pytest
+import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
@@ -614,58 +616,50 @@ def test_itool_colorbar_percentile_action_handles_invalid_images_and_menu_reset(
     assert colorbar._percentile_limits_action in new_menu.actions()
 
 
+def _color_test_window():
+    values = np.arange(100.0).reshape(10, 10)
+    values[-1, -1] = 1.0e6
+    data = xr.DataArray(
+        values, dims=("x", "y"), coords={"gain": (("x", "y"), values + 1.0)}
+    )
+    return erlab.interactive.itool(data, manager=False, execute=False)
+
+
+def _open_plot_child(area, use_parent_colormap):
+    if use_parent_colormap:
+        area.main_image.open_in_new_window()
+    else:
+        area.profiles[0].open_associated_coord("gain", displayed_profile=False)
+
+
 @pytest.mark.parametrize("managed", [False, True])
 @pytest.mark.parametrize("use_parent_colormap", [False, True])
 def test_itool_child_inherits_robust_colormap_preference(
-    qtbot, monkeypatch, managed, use_parent_colormap
+    qtbot, manager_context, managed, use_parent_colormap
 ):
-    itool = erlab.interactive.itool
-    window = itool(np.arange(100.0).reshape(10, 10), manager=False, execute=False)
-    qtbot.addWidget(window)
-    area = window.slicer_area
-    area.set_colormap(levels_robust=True)
-    plot = area.main_image
-    children = []
-    manager_children = []
-
-    def create_child(**kwargs):
-        kwargs.setdefault("manager", False)
-        child = itool(**kwargs)
-        qtbot.addWidget(child)
-        children.append(child)
-        return child
-
-    monkeypatch.setattr(erlab.interactive, "itool", create_child)
-    manager = types.SimpleNamespace(
-        target_from_slicer_area=lambda _area: "parent",
-        add_imagetool_child=lambda child, target, *, source_spec: (
-            manager_children.append((child, target, source_spec))
-        ),
-    )
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
-    area._in_manager = managed
-    try:
-        plot._open_data_in_new_window(
-            plot.current_data,
-            plot.make_tool_source_spec(),
-            use_parent_colormap=use_parent_colormap,
-        )
-    finally:
-        area._in_manager = False
-
-    assert len(children) == 1
-    child = children[0]
-    assert child.slicer_area.levels_robust is use_parent_colormap
-    assert not child.slicer_area.undoable
-    assert len(manager_children) == int(managed)
-    if use_parent_colormap:
-        image = child.slicer_area.main_image.slicer_data_items[0]
-        expected = np.array(
-            [np.percentile(image.image, 2), np.percentile(image.image, 98)]
-        )
-        np.testing.assert_array_equal(image.getLevels(), expected)
+    with manager_context() if managed else contextlib.nullcontext() as manager:
+        window = _color_test_window()
+        if managed:
+            manager.add_imagetool(window, show=False)
+        else:
+            qtbot.addWidget(window)
+        area = window.slicer_area
+        area.set_colormap(levels_robust=True)
+        _open_plot_child(area, use_parent_colormap)
+        if managed:
+            parent = manager._node_for_target(0)
+            (uid,) = parent._childtool_indices
+            assert manager._operations.graph.followed_entries(uid) == {parent.uid}
+            child = manager.get_imagetool(uid)
+        else:
+            (child,) = area._associated_tools_list
+        assert child.slicer_area.levels_robust is use_parent_colormap
+        assert not child.slicer_area.undoable
+        if use_parent_colormap:
+            image = child.slicer_area.main_image.slicer_data_items[0]
+            np.testing.assert_array_equal(
+                image.getLevels(), np.percentile(image.image, [2, 98])
+            )
 
 
 @pytest.mark.parametrize("use_parent_colormap", [False, True])
@@ -673,24 +667,17 @@ def test_itool_child_inherits_robust_colormap_preference(
 def test_itool_child_inherits_robust_preference_through_manager_dispatch(
     qtbot, manager_context, use_parent_colormap, locked
 ) -> None:
-    data = np.arange(100.0).reshape(10, 10)
-    data[-1, -1] = 1.0e6
-    window = erlab.interactive.itool(data, manager=False, execute=False)
+    window = _color_test_window()
     qtbot.addWidget(window)
     area = window.slicer_area
+    data = area.displayed_data
     area.set_colormap(
         levels_robust=True,
         levels_locked=locked,
         levels=(10.0, 60.0) if locked else None,
     )
-    plot = area.main_image
-
     with manager_context() as manager:
-        plot._open_data_in_new_window(
-            plot.current_data,
-            plot.make_tool_source_spec(),
-            use_parent_colormap=use_parent_colormap,
-        )
+        _open_plot_child(area, use_parent_colormap)
 
         assert manager.ntools == 1
         child = manager.get_imagetool(0)
@@ -704,7 +691,7 @@ def test_itool_child_inherits_robust_preference_through_manager_dispatch(
             if locked and use_parent_colormap
             else np.percentile(data, [2, 98])
             if use_parent_colormap
-            else (data.min(), data.max())
+            else (data.gain.min(), data.gain.max())
         )
         image = child_area.main_image.slicer_data_items[0]
         qtbot.waitUntil(lambda: image.getLevels() is not None)
