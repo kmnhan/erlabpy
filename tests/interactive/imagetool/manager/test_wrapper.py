@@ -14,6 +14,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui
 
 import erlab
+from erlab._provenance import ProvenanceGraph
 from erlab._provenance._files import (
     _load_code_from_file_details,
     _load_provenance_from_file_details,
@@ -316,17 +317,19 @@ def test_wrapper_remaps_saved_data_references(
 def test_wrapper_parent_refresh_marks_missing_output_unavailable() -> None:
     states: list[str] = []
     node = types.SimpleNamespace(
+        uid="output",
         tool_window=None,
         _output_id="missing-output",
         _source_auto_update=True,
         imagetool=object(),
         source_state="fresh",
         manager=types.SimpleNamespace(
+            _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
             _extensions=types.SimpleNamespace(
                 execution=types.SimpleNamespace(
                     capture_replay_sources=lambda: contextlib.nullcontext()
                 )
-            )
+            ),
         ),
         _resolved_output_payload=lambda: None,
         _set_source_state=states.append,

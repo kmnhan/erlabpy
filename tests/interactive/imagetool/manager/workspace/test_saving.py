@@ -4622,7 +4622,9 @@ def test_manager_opens_schema_5_immutable_generation_workspace(
     ],
 ) -> None:
     fname = tmp_path / "schema-5.itws"
-    data = xr.DataArray(np.arange(9).reshape(3, 3), dims=("x", "y"))
+    data = xr.DataArray(
+        np.arange(9).reshape(3, 3), dims=("x", "y"), coords={"x": np.arange(3)}
+    )
 
     with manager_context() as manager:
         tool = itool(data, manager=False, execute=False)
@@ -4649,10 +4651,7 @@ def test_manager_opens_schema_5_immutable_generation_workspace(
             fname, replace=True, associate=True, mark_dirty=False, select=False
         )
         assert manager.ntools == 1
-        xr.testing.assert_identical(
-            manager._get_imagetool_data(0),
-            data.assign_coords(x=np.arange(3), y=np.arange(3)),
-        )
+        xr.testing.assert_identical(manager._get_imagetool_data(0), data)
 
 
 def test_manager_workspace_import_ignored_while_save_in_progress(
