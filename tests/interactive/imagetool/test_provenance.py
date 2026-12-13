@@ -1712,10 +1712,18 @@ def test_operation_code_preserves_source_expression_grouping(chained: bool) -> N
     )
 
 
-def test_operation_replay_code_preserves_bound_expression_grouping() -> None:
-    data = _base_data()
+@pytest.mark.parametrize("negate", [False, True])
+def test_operation_replay_code_preserves_bound_expression_grouping(negate) -> None:
+    data = _base_data().astype(float).chunk({"x": 1})
     shift = xr.DataArray([0.0, 0.1, 0.2], dims="x", coords={"x": data.x})
-    operation = ShiftFromInputOperation(along="y", negate=True)
+    operation = ShiftFromInputOperation(along="y", negate=negate)
+    offset = shift + 0.1
+    expected = erlab.analysis.transform.shift(
+        data, -offset if negate else offset, along="y"
+    )
+    actual = operation.apply_with_inputs(data, {"shift": offset})
+    assert actual.chunks is not None
+    xr.testing.assert_identical(actual, expected)
     namespace = _exec_generated_code(
         operation.replay_code(
             "data",
@@ -1724,9 +1732,7 @@ def test_operation_replay_code_preserves_bound_expression_grouping() -> None:
         ),
         {"data": data, "shift": shift, "era": erlab.analysis},
     )
-    xr.testing.assert_identical(
-        namespace["result"], operation.apply_with_inputs(data, {"shift": shift + 0.1})
-    )
+    xr.testing.assert_identical(namespace["result"], expected)
 
 
 @pytest.mark.parametrize("dim", ["x", 'sample "temperature"'])
@@ -4685,8 +4691,8 @@ def test_shift_operation_round_trip_apply_and_generated_code() -> None:
     assert "shift_coords" not in code
     assert "keep_dim_order=False" in code
     assert "assume_sorted=True" in code
-    assert 'mode="grid-constant"' in code
-    assert "cval=np.nan" in code
+    assert "mode=" in code
+    assert "cval=" in code
     namespace = _exec_generated_code(
         code,
         {"data": data.copy(deep=True), "era": erlab.analysis, "np": np},
@@ -4695,20 +4701,11 @@ def test_shift_operation_round_trip_apply_and_generated_code() -> None:
 
 
 @pytest.mark.parametrize(
-    ("operation", "included", "omitted"),
+    ("operation", "expected_keywords"),
     [
         (
             ShiftOperation(shift=1.0, along="x"),
-            ('along="x"',),
-            (
-                "shift_coords",
-                "keep_dim_order",
-                "assume_sorted",
-                "order=",
-                "mode=",
-                "cval=",
-                "prefilter",
-            ),
+            {"along": "x"},
         ),
         (
             ShiftOperation(
@@ -4717,8 +4714,7 @@ def test_shift_operation_round_trip_apply_and_generated_code() -> None:
                 mode="constant",
                 cval=-2.0,
             ),
-            ("cval=-2.0",),
-            (),
+            {"along": "x", "cval": -2.0},
         ),
         (
             ShiftOperation(
@@ -4727,23 +4723,27 @@ def test_shift_operation_round_trip_apply_and_generated_code() -> None:
                 mode="grid-constant",
                 cval=0.0,
             ),
-            ('mode="grid-constant"',),
-            ("cval=",),
+            {"along": "x", "mode": "grid-constant"},
         ),
     ],
 )
 def test_shift_operation_generated_code_omits_runtime_defaults(
     operation: ShiftOperation,
-    included: tuple[str, ...],
-    omitted: tuple[str, ...],
+    expected_keywords,
 ) -> None:
     code = operation.expression_code("data")
-
-    assert "era.transform.shift(data," in code
-    for expected in included:
-        assert expected in code
-    for unexpected in omitted:
-        assert unexpected not in code
+    call = ast.parse(code, mode="eval").body
+    assert isinstance(call, ast.Call)
+    assert {
+        kw.arg: ast.literal_eval(kw.value) for kw in call.keywords
+    } == expected_keywords
+    data = _base_data().astype(float)
+    expected = erlab.analysis.transform.shift(data, 1.0, **expected_keywords)
+    xr.testing.assert_identical(operation.apply(data), expected)
+    result = _exec_generated_code(
+        f"result = {code}", {"data": data, "era": erlab.analysis}
+    )
+    xr.testing.assert_identical(result["result"], expected)
 
 
 def test_tool_provenance_roundtrip_correct_with_edge(monkeypatch) -> None:

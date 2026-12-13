@@ -8,8 +8,8 @@ those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate, Rotate and both symmetry
-actions use the graph. The next steps are to unify the Shift sign choice
-and move batch submission for the three transforms.
+actions use the graph. Shift now shares one call for execution and Python
+export. The next step is to submit the three transforms as a batch.
 
 ## Migration status
 
@@ -21,13 +21,13 @@ selects its inputs and publishes the result?
 | Action | Calculation and export | Manager action |
 | --- | --- | --- |
 | Interpolate → From ImageTool | One public `interp_like` call | Submits the displayed scan and target to the graph. |
-| Shift with an offset ImageTool | Separate execution and Python methods still implement the sign choice | Submits both source arrays to the graph. |
+| Shift | One call uses the recorded scalar or the signed offset array | With an offset ImageTool, submits both source arrays before display filtering. |
 | Concatenate | One ordered `xr.concat` call | Submits each unfiltered input in order. The destination is independent of that order. |
 | Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The common dialog submits the displayed input. Replacing a legacy child preserves its existing parent binding. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 53 operations and the `source_view` marker. Fifteen use
+lists 53 operations and the `source_view` marker. Seventeen use
 the shared call or assignment classes. Six production actions use
 [`submit`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
 at two call sites. A dialog, editor or worker can still choose its own inputs
@@ -135,16 +135,26 @@ managed result draws its first image before the controls connect. This avoids
 both a second ownership transfer and an extra update of the controls.
 Hidden windows still defer rendering.
 
+### 5. Shift direction (complete)
+
+Both Shift operations define one call to `erlab.analysis.transform.shift`.
+For an offset ImageTool, the operation selects the offset input or its
+negative once. The call uses the same operand for execution and export,
+including parentheses for a compound offset expression. The checkbox,
+coordinate convention and saved fields are unchanged.
+
+The 125 focused PyQt6 checks include both signs, Dask, a filtered offset,
+and executed Copy Full Code after a source change, Refresh and workspace
+reopen. The prior [rotation and symmetry CI](https://github.com/kmnhan/erlabpy/actions/runs/49086408098)
+also passed.
+
 ### Next work
 
-1. Make the Shift sign choice a single calculation used by execution and
-   Python export. Test both signs with a filtered offset and a changed input,
-   then execute the exported Python before and after Refresh.
-2. Move batch application of the three transforms together. Validate the
+1. Move batch application of the three transforms together. Validate the
    final target before publishing any result. Preserve each target's colors,
    input revision, placement and Auto setting. An invalid last row must leave
    the whole group unchanged.
-3. For the next family, identify the duplicate input or publication logic first.
+2. For the next family, identify the duplicate input or publication logic first.
    Record any remaining consumer and the condition for retiring its handler.
 
 ## Review priorities
@@ -284,7 +294,7 @@ may serve a legacy reader. It must never choose the inputs for a migrated action
 
 | Group | Behavior that establishes completion |
 | --- | --- |
-| Other transforms and batch actions | Retire separate execution and export methods where a shared call applies, including the Shift sign choice. Validate all batch targets before publication. An invalid last target leaves the group unchanged. |
+| Other transforms and batch actions | Retire separate execution and export methods where a shared call applies. Validate all batch targets before publication. An invalid last target leaves the group unchanged. |
 | Selections, filters and metadata | Preserve cursor selection, binning, associated coordinates and dimension order. Record accepted filters separately from source data. A preview leaves the accepted result intact. Restore an editable group from any member. Paste and edit affect only the selected branch. |
 | File, notebook, server and watched inputs | Capture each replacement once with its effective metadata and display filter. Preserve file selections across Dataset, DataTree and sequence loads. A growing acquisition must remain responsive during slicing and publication. |
 | Console | A window handle is live. A calculated result retains its inputs. Editing a `.data` snapshot is independent. Item assignment records an edit. Assigning a plain array creates a checkpoint. Assigning a recorded result preserves its history. Cover `xr`, `era`, repeated operands and `tools.apply`. |

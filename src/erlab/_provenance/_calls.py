@@ -13,6 +13,7 @@ import numpy as np
 import pydantic
 import xarray as xr
 
+from erlab._provenance._code import _expression_receiver_code
 from erlab._provenance._model import ToolProvenanceOperation, _assignment_code
 from erlab._provenance._settings import ExecutionSettings
 
@@ -27,9 +28,18 @@ class InputRef:
     slot: str
 
 
+@dataclass(frozen=True, slots=True)
+class NegatedInput:
+    """The arithmetic negative of a named input, keeping the original binding."""
+
+    slot: str
+
+
 def _argument(value: typing.Any, inputs: Mapping[str, xr.DataArray]) -> typing.Any:
     if isinstance(value, InputRef):
         return inputs[value.slot]
+    if isinstance(value, NegatedInput):
+        return -inputs[value.slot]
     if isinstance(value, list):
         return [_argument(item, inputs) for item in value]
     if isinstance(value, tuple):
@@ -45,6 +55,8 @@ def _argument(value: typing.Any, inputs: Mapping[str, xr.DataArray]) -> typing.A
 def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
     if isinstance(value, InputRef):
         return names[value.slot]
+    if isinstance(value, NegatedInput):
+        return f"-{_expression_receiver_code(names[value.slot])}"
     if isinstance(value, list):
         return "[" + ", ".join(_argument_code(item, names) for item in value) + "]"
     if isinstance(value, tuple):

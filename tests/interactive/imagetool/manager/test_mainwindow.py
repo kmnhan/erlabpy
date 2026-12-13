@@ -10273,10 +10273,12 @@ def test_manager_interpolation_dialog_cancels_and_reports_creation_failure(
         xr.testing.assert_identical(source_tool.slicer_area.displayed_data, data)
 
 
+@pytest.mark.parametrize("negate", [False, True])
 def test_manager_shift_dialog_child_and_manual_reload(
     qtbot,
     monkeypatch,
     tmp_path,
+    negate,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -10305,6 +10307,10 @@ def test_manager_shift_dialog_child_and_manual_reload(
 
         source_node = manager._node_for_target(0)
         shift_node = manager._node_for_target(1)
+        shift_node.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        assert not shift_node.slicer_area.displayed_data.identical(shift)
         dialog = imagetool_dialogs.ShiftDialog(manager.get_imagetool(0).slicer_area)
         qtbot.addWidget(dialog)
         dialog.shift_source_combo.setCurrentIndex(
@@ -10314,9 +10320,12 @@ def test_manager_shift_dialog_child_and_manual_reload(
         )
         assert shift_node.uid in dialog.shift_tool_selector.candidate_uids
         dialog.shift_tool_selector.set_current_uid(shift_node.uid)
+        dialog.negate_check.setChecked(negate)
         assert dialog.launch_mode == "nest"
 
-        expected = erlab.analysis.transform.shift(data, -shift, along="eV")
+        expected = erlab.analysis.transform.shift(
+            data, -shift if negate else shift, along="eV"
+        )
         code = dialog.make_code()
         namespace = _exec_generated_code(code, {"data": data, "shift": shift})
         xr.testing.assert_identical(namespace["shifted"], expected)
@@ -10360,6 +10369,26 @@ def test_manager_shift_dialog_child_and_manual_reload(
         )
         xr.testing.assert_identical(copied_namespace["shifted"], expected)
 
+        def check_copy(result):
+            applied = graph.revision(graph.source_revision(child_uid)).producer
+            used = dict(applied.inputs)
+            names = {used["data"]: "scan", used["shift"]: "edge"}
+            arguments = {}
+            console = ToolsNamespace(manager)
+
+            def name_checkpoint(revision, _reserved):
+                name = names[revision]
+                arguments[name] = console.checkpoint(revision)
+                return name
+
+            monkeypatch.setattr(
+                manager._details_panel, "_checkpoint_name", name_checkpoint
+            )
+            copied = copy_full_code_for_uid(monkeypatch, manager, child_uid)
+            xr.testing.assert_identical(
+                _exec_generated_code(copied, arguments)["shifted"], result
+            )
+
         updated_shift = shift + 0.1
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(1, updated_shift)
@@ -10368,9 +10397,15 @@ def test_manager_shift_dialog_child_and_manual_reload(
             timeout=5000,
         )
         xr.testing.assert_identical(fetch(child_uid), expected)
+        check_copy(expected)
 
+        reloaded = erlab.analysis.transform.shift(
+            data, -updated_shift if negate else updated_shift, along="eV"
+        )
+        manager.refresh_revision_button.click()
+        xr.testing.assert_identical(fetch(child_uid), reloaded)
+        check_copy(reloaded)
         assert child_node.reload_source_data()
-        reloaded = erlab.analysis.transform.shift(data, -updated_shift, along="eV")
         xr.testing.assert_identical(fetch(child_uid), reloaded)
         assert manager.dependency_status_for_uid(child_uid) == "current"
 
@@ -10404,23 +10439,7 @@ def test_manager_shift_dialog_child_and_manual_reload(
         assert manager.dependency_status_for_uid(child_uid) == "current"
         xr.testing.assert_identical(fetch(child_uid), reloaded)
 
-        names = {
-            graph.source_revision(source_node.uid): "scan",
-            graph.source_revision(shift_node.uid): "edge",
-        }
-        arguments = {}
-        console = ToolsNamespace(manager)
-
-        def name_checkpoint(revision, _reserved):
-            name = names[revision]
-            arguments[name] = console.checkpoint(revision)
-            return name
-
-        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
-        copied = copy_full_code_for_uid(monkeypatch, manager, child_uid)
-        xr.testing.assert_identical(
-            _exec_generated_code(copied, arguments)["shifted"], reloaded
-        )
+        check_copy(reloaded)
 
 
 @pytest.mark.parametrize("auto", [False, True], ids=["refresh", "auto"])

@@ -14,7 +14,13 @@ import pydantic
 import xarray as xr
 
 import erlab
-from erlab._provenance._calls import Call, CallOperation, InputRef, TupleOutputOperation
+from erlab._provenance._calls import (
+    Call,
+    CallOperation,
+    InputRef,
+    NegatedInput,
+    TupleOutputOperation,
+)
 from erlab._provenance._code import (
     _DATASET_MARKER,
     _FIT_DATASET_MARKER,
@@ -256,7 +262,7 @@ SHIFT_MODES: tuple[ShiftMode, ...] = (
 )
 
 
-class _BaseShiftOperation(ToolProvenanceOperation):
+class _BaseShiftOperation(CallOperation):
     """Common interpolation options for scalar and bound-input shifts."""
 
     batch_available: typing.ClassVar[bool] = False
@@ -289,8 +295,7 @@ class _BaseShiftOperation(ToolProvenanceOperation):
             "prefilter": self.prefilter,
         }
 
-    @property
-    def code_kwargs(self) -> dict[str, typing.Any]:
+    def _shift_call(self, shift: float | InputRef | NegatedInput) -> Call:
         kwargs: dict[str, typing.Any] = {"along": self.along}
         defaults = {
             "shift_coords": False,
@@ -304,12 +309,17 @@ class _BaseShiftOperation(ToolProvenanceOperation):
             value = getattr(self, name)
             if value != default:
                 kwargs[name] = value
-        if self.mode == "constant":
-            if not np.isnan(self.cval):
-                kwargs["cval"] = f"|{_provenance_value_code(self.cval)}|"
-        elif self.mode == "grid-constant" and (np.isnan(self.cval) or self.cval != 0.0):
-            kwargs["cval"] = f"|{_provenance_value_code(self.cval)}|"
-        return kwargs
+        # The public shift uses NaN for constant mode. SciPy uses zero
+        # for grid-constant mode when no fill value is supplied.
+        if (self.mode == "constant" and not np.isnan(self.cval)) or (
+            self.mode == "grid-constant" and self.cval != 0.0
+        ):
+            kwargs["cval"] = self.cval
+        return Call.function(
+            erlab.analysis.transform.shift,
+            args=(InputRef("data"), shift),
+            kwargs=kwargs,
+        )
 
 
 class ShiftOperation(_BaseShiftOperation):
@@ -322,12 +332,8 @@ class ShiftOperation(_BaseShiftOperation):
     def effective_shift(self) -> float:
         return -self.shift if self.negate else self.shift
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.transform.shift(
-            data,
-            self.effective_shift,
-            **self.kwargs,
-        )
+    def invocation(self) -> Call:
+        return self._shift_call(self.effective_shift)
 
     def derivation_label(self) -> str:
         label_kwargs = {
@@ -336,16 +342,6 @@ class ShiftOperation(_BaseShiftOperation):
             **self.kwargs,
         }
         return f"Shift({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.shift,
-            [f"|{input_name}|", self.effective_shift],
-            self.code_kwargs,
-            module="era.transform",
-        )
 
 
 class ShiftFromInputOperation(_BaseShiftOperation):
@@ -357,41 +353,13 @@ class ShiftFromInputOperation(_BaseShiftOperation):
     def input_slots(self) -> tuple[str, ...]:
         return ("shift",)
 
-    def apply_with_inputs(
-        self,
-        data: xr.DataArray,
-        inputs: Mapping[str, xr.DataArray],
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        del authorization
-        shift = inputs["shift"]
-        return erlab.analysis.transform.shift(
-            data,
-            -shift if self.negate else shift,
-            **self.kwargs,
-        )
+    def invocation(self) -> Call:
+        shift = NegatedInput("shift") if self.negate else InputRef("shift")
+        return self._shift_call(shift)
 
     def derivation_label(self) -> str:
         label_kwargs = {"shift": "input", "negate": self.negate, **self.kwargs}
         return f"Shift({_format_derivation_value(label_kwargs)})"
-
-    def expression_code_with_inputs(
-        self,
-        input_name: str,
-        inputs: Mapping[str, str],
-        *,
-        source_name: str | None = None,
-    ) -> str:
-        del source_name
-        shift_name = inputs["shift"]
-        shift_expression = f"-{shift_name}" if self.negate else shift_name
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.shift,
-            [f"|{input_name}|", f"|{shift_expression}|"],
-            self.code_kwargs,
-            module="era.transform",
-        )
 
 
 def _format_qsel_dims_arg(dims: ProvenanceHashableTuple) -> str:
