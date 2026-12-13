@@ -39,15 +39,20 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AssignAttrsOperation,
     AssignCoordsOperation,
+    CoarsenOperation,
+    DivideByCoordOperation,
     InterpolationOperation,
     IselOperation,
     LeadingEdgeOperation,
     NormalizeOperation,
     QSelAggregationOperation,
+    RenameDimsCoordsOperation,
     RenameOperation,
     RotateOperation,
     ScriptCodeOperation,
     SortByOperation,
+    SqueezeOperation,
+    SwapDimsOperation,
     SymmetrizeNfoldOperation,
     SymmetrizeOperation,
     ThinOperation,
@@ -62,9 +67,15 @@ from erlab.interactive.imagetool._provenance._trust import (
 )
 from erlab.interactive.imagetool.dialogs import (
     AggregateDialog,
+    AssignAttrsDialog,
+    CoarsenDialog,
+    DivideByCoordDialog,
     LeadingEdgeDialog,
+    RenameDimsCoordsDialog,
     RotationDialog,
     SortByDialog,
+    SqueezeDialog,
+    SwapDimsDialog,
     SymmetrizeDialog,
     SymmetrizeNfoldDialog,
     ThinDialog,
@@ -3911,7 +3922,7 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
 @pytest.mark.parametrize(
-    ("dialog_type", "operation", "output_name"),
+    ("dialog_type", "operation", "output_name", "calculate"),
     [
         (
             RotationDialog,
@@ -3919,11 +3930,17 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
                 angle=35, axes=("x", "y"), center=(1, 2), reshape=False, order=3
             ),
             "rotated",
+            lambda data: erlab.analysis.transform.rotate(
+                data, 35, axes=("x", "y"), center=(1, 2), reshape=False, order=3
+            ),
         ),
         (
             SymmetrizeDialog,
             SymmetrizeOperation(dim="y", center=2, average=True, mode="valid"),
             "symmetrized",
+            lambda data: erlab.analysis.transform.symmetrize(
+                data, "y", center=2, average=True, mode="valid"
+            ),
         ),
         (
             SymmetrizeNfoldDialog,
@@ -3931,28 +3948,91 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
                 fold=3, axes=("x", "y"), center={"y": 2, "x": 1}, reshape=False
             ),
             "symmetrized",
+            lambda data: erlab.analysis.transform.symmetrize_nfold(
+                data, 3, axes=("x", "y"), center={"y": 2, "x": 1}, reshape=False
+            ),
         ),
         (
             SortByDialog,
             SortByOperation(variables=("priority", "x"), ascending=False),
             "sorted_data",
+            lambda data: data.sortby(["priority", "x"], ascending=False),
         ),
-        (ThinDialog, ThinOperation(mode="global", factor=2), "thinned"),
-        (ThinDialog, ThinOperation(mode="per_dim", factors={"y": 3}), "thinned"),
+        (
+            ThinDialog,
+            ThinOperation(mode="global", factor=2),
+            "thinned",
+            lambda data: data.thin(2),
+        ),
+        (
+            ThinDialog,
+            ThinOperation(mode="per_dim", factors={"y": 3}),
+            "thinned",
+            lambda data: data.thin(y=3),
+        ),
         (
             AggregateDialog,
             QSelAggregationOperation(dims=("x",), func="mean"),
             "aggregated",
+            lambda data: data.qsel.mean("x"),
         ),
         (
             AggregateDialog,
             QSelAggregationOperation(dims=("x",), func="sum"),
             "aggregated",
+            lambda data: data.qsel.sum("x"),
         ),
         (
             LeadingEdgeDialog,
             LeadingEdgeOperation(dim="y", fraction=0.65, direction="negative"),
             "leading_edge",
+            lambda data: erlab.analysis.interpolate.leading_edge(
+                data, dim="y", fraction=0.65, direction="negative", on_failure="raise"
+            ),
+        ),
+        (
+            CoarsenDialog,
+            CoarsenOperation(
+                dim={"x": 2},
+                boundary="pad",
+                side="right",
+                coord_func="max",
+                reducer="sum",
+            ),
+            "coarsened",
+            lambda data: data.coarsen(
+                x=2, boundary="pad", side="right", coord_func="max"
+            ).sum(),
+        ),
+        (
+            DivideByCoordDialog,
+            DivideByCoordOperation(coord_name="monitor"),
+            "divided",
+            lambda data: (data / data.coords["monitor"]).rename(data.name),
+        ),
+        (
+            SqueezeDialog,
+            SqueezeOperation(dims=("delay",), drop=True),
+            "squeezed",
+            lambda data: data.squeeze("delay", drop=True),
+        ),
+        (
+            SwapDimsDialog,
+            SwapDimsOperation(mapping={"x": "monitor"}, require_coords=True),
+            "swapped",
+            lambda data: data.swap_dims(x="monitor"),
+        ),
+        (
+            RenameDimsCoordsDialog,
+            RenameDimsCoordsOperation(mapping={"x": "angle", "monitor": "current"}),
+            "renamed",
+            lambda data: data.rename(x="angle", monitor="current"),
+        ),
+        (
+            AssignAttrsDialog,
+            AssignAttrsOperation(attrs={"temperature": 21.5, "calibrated": True}),
+            "updated",
+            lambda data: data.assign_attrs(temperature=21.5, calibrated=True),
         ),
     ],
 )
@@ -3965,21 +4045,30 @@ def test_transform_submits_displayed_input_once(
     dialog_type,
     operation,
     output_name,
+    calculate,
 ):
     from erlab._provenance._calls import Call
 
     manager, source, second = interpolation_tools
     area = source.slicer_area
-    raw = area.displayed_data
+    original = area.displayed_data
+    raw = original
     if isinstance(operation, SortByOperation):
         # The tie requires the second key. Reversing the keys changes the result.
         raw = raw.assign_coords(priority=("x", [1, 1, 0]))
-        area.replace_source_data(raw)
     elif isinstance(operation, LeadingEdgeOperation):
         # Each row has a different rising edge even after subtracting the minimum.
         raw = raw.copy(
             data=np.array([[2, 40, 8, 4], [3, 10, 50, 3], [4, 8, 12, 60]], dtype=float)
         )
+    elif isinstance(operation, SqueezeOperation):
+        raw = raw.expand_dims(delay=[0.5], axis=-1)
+    elif isinstance(
+        operation,
+        (DivideByCoordOperation, SwapDimsOperation, RenameDimsCoordsOperation),
+    ):
+        raw = raw.assign_coords(monitor=("x", [2.0, 3.0, 5.0]))
+    if raw is not original:
         area.replace_source_data(raw)
     area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
     targets = [(source, raw - raw.min("x"))]
@@ -3990,6 +4079,11 @@ def test_transform_submits_displayed_input_once(
             other = other.assign_coords(y=[-2.0, -1.5, 0.0, 1.5]).isel(
                 y=slice(None, None, -1)
             )
+        elif "monitor" in other.coords:
+            # Each window must use its own coordinate values.
+            other = other.assign_coords(monitor=("x", [4.0, 6.0, 8.0]))
+        elif isinstance(operation, AssignAttrsOperation):
+            other = other.assign_attrs(detector="reference", temperature=15.0)
         second.slicer_area.replace_source_data(other)
         targets.append((second, other))
         select_tools(manager, [0, 1])
@@ -4005,19 +4099,10 @@ def test_transform_submits_displayed_input_once(
         transform = f"qsel.{operation.func}"
     elif isinstance(operation, LeadingEdgeOperation):
         transform = erlab.analysis.interpolate.leading_edge
-
-    def calculate(data):
-        if isinstance(operation, SortByOperation):
-            return data.sortby(["priority", "x"], ascending=False)
-        if isinstance(operation, ThinOperation):
-            return data.thin(2) if operation.mode == "global" else data.thin(y=3)
-        if isinstance(operation, QSelAggregationOperation):
-            return getattr(data.qsel, operation.func)("x")
-        if isinstance(operation, LeadingEdgeOperation):
-            return transform(
-                data, dim="y", fraction=0.65, direction="negative", on_failure="raise"
-            )
-        return transform(data, **operation.kwargs)
+    elif isinstance(operation, SwapDimsOperation):
+        transform = erlab.analysis.transform.swap_to_coords
+    elif isinstance(operation, RenameDimsCoordsOperation):
+        transform = "rename"
 
     evaluate = Call.evaluate
     inputs = []
@@ -4063,20 +4148,14 @@ def test_transform_submits_displayed_input_once(
         expected = calculate(displayed)
         xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
         _assert_transform_copy(manager, result, output_name, expected, monkeypatch)
-        if placement == "detach" and isinstance(
-            operation,
-            (
-                SortByOperation,
-                ThinOperation,
-                QSelAggregationOperation,
-                LeadingEdgeOperation,
-            ),
-        ):
+        if placement == "detach":
             updated = (displayed + 10).rename(displayed.name)
             if isinstance(operation, SortByOperation):
                 updated = updated.assign_coords(priority=("x", [0, 1, 1]))
             elif isinstance(operation, LeadingEdgeOperation):
                 updated = updated.assign_coords(y=updated.y + 0.25)
+            elif "monitor" in updated.coords:
+                updated = updated.assign_coords(monitor=updated.monitor * 2)
             node.slicer_area.replace_source_data(updated)
             assert graph.is_stale(result.uid)
             xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
@@ -4084,6 +4163,96 @@ def test_transform_submits_displayed_input_once(
             refreshed = calculate(updated)
             xr.testing.assert_identical(result.slicer_area.displayed_data, refreshed)
             _assert_transform_copy(manager, result, output_name, refreshed, monkeypatch)
+
+
+def test_scan_preparation_preserves_stale_result_until_valid_refresh(
+    qtbot, interpolation_tools, monkeypatch, tmp_path
+):
+    manager, source, _ = interpolation_tools
+    scan = source.slicer_area.displayed_data.expand_dims(
+        delay=[0.5], axis=-1
+    ).assign_coords(monitor=("x", [2.0, 3.0, 5.0]), angle=("x", [-1.0, 0.0, 1.0]))
+    source.slicer_area.replace_source_data(scan)
+    steps = (
+        (SqueezeDialog, SqueezeOperation(dims=("delay",))),
+        (DivideByCoordDialog, DivideByCoordOperation(coord_name="monitor")),
+        (
+            SwapDimsDialog,
+            SwapDimsOperation(mapping={"x": "angle"}, require_coords=True),
+        ),
+        (RenameDimsCoordsDialog, RenameDimsCoordsOperation(mapping={"y": "energy"})),
+        (
+            CoarsenDialog,
+            CoarsenOperation(
+                dim={"energy": 2},
+                boundary="exact",
+                side="left",
+                coord_func="mean",
+                reducer="sum",
+            ),
+        ),
+        (AssignAttrsDialog, AssignAttrsOperation(attrs={"units": "counts/mA"})),
+    )
+    node = source
+    for dialog_type, operation in steps:
+        dialog = dialog_type(node.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.restore_transform_operation(operation)
+        placement = "nest" if node is source else "replace"
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData(placement)
+        )
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        (uid,) = source._childtool_indices
+        node = manager._child_node(uid)
+
+    invalid = scan.assign_coords(monitor=("x", [4.0, 0.0, 6.0]))
+    source.slicer_area.replace_source_data(invalid)
+    path = tmp_path / "prepared.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    child = manager._child_node(uid)
+    source = manager._node_for_target(0)
+    assert graph.followed_entries(uid) == {source.uid}
+
+    def check_result(data):
+        squeezed = data.squeeze("delay")
+        expected = (
+            (squeezed / squeezed.monitor)
+            .rename(data.name)
+            .swap_dims(x="angle")
+            .rename(y="energy")
+            .coarsen(energy=2)
+            .sum()
+            .assign_attrs(units="counts/mA")
+        )
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+        _assert_transform_copy(manager, child, "updated", expected, monkeypatch)
+
+    before = graph.current_revision(uid)
+    assert graph.is_stale(uid)
+    with pytest.raises(ValueError, match="zero"):
+        graph.refresh(uid)
+    assert graph.current_revision(uid) == before
+    assert graph.is_stale(uid)
+    check_result(scan)
+
+    source.slicer_area.replace_source_data(scan.drop_vars("angle"))
+    with pytest.raises(ValueError, match="angle"):
+        graph.refresh(uid)
+    assert graph.current_revision(uid) == before
+    assert graph.is_stale(uid)
+
+    updated = scan.assign_coords(monitor=("x", [4.0, 2.0, 6.0]))
+    source.slicer_area.replace_source_data(updated)
+    graph.refresh(uid)
+    assert not graph.is_stale(uid)
+    check_result(updated)
 
 
 def test_sort_then_thin_preserves_stale_inputs_on_reopen(

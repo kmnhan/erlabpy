@@ -1604,16 +1604,7 @@ def test_operation_replay_code_uses_requested_names(
             "source": data.copy(deep=True),
         },
     )
-    result = namespace["result"]
-    expected = operation.apply(data)
-    if isinstance(
-        operation,
-        DivideByCoordOperation,
-    ):
-        result = result.rename(None)
-        expected = expected.rename(None)
-        assert ".rename(" not in code
-    xr.testing.assert_identical(result, expected)
+    xr.testing.assert_identical(namespace["result"], operation.apply(data))
 
 
 def test_operation_replay_code_passes_source_context() -> None:
@@ -2129,18 +2120,16 @@ def test_operations_expression_code_chains_without_relay_assignments() -> None:
     )
 
     code = operations_expression_code(operations, "data")
-    assert code.startswith("(data / data.scale).isel(")
-    assert ".rename(" not in code
+    assert "era.transform.divide_by_coord" in _generated_call_names(code)
+    assert ".isel(" in code
     assert "derived" not in code
 
     namespace = _exec_generated_code(
         f"result = {code}",
-        {"data": data.copy(deep=True)},
+        {"data": data.copy(deep=True), "era": erlab.analysis},
     )
-    expected = operations[1].apply(
-        operations[0].apply(data),
-    )
-    xr.testing.assert_identical(namespace["result"].rename(None), expected.rename(None))
+    expected = (data / data.scale).rename(data.name).isel(x=slice(0, 2))
+    xr.testing.assert_identical(namespace["result"], expected)
 
 
 def test_generated_provenance_code_elides_meaningless_reassignments() -> None:
@@ -3199,17 +3188,11 @@ def test_tool_provenance_nonfinite_coord_and_attr_code() -> None:
         )
     )
     attrs_code = typing.cast("str", attrs_spec.derivation_code())
-    assert "np.nan" in attrs_code
-    assert "np.inf" in attrs_code
-    assert "complex(np.nan, np.inf)" in attrs_code
-    attrs_namespace = _exec_generated_code(
-        attrs_code,
-        {"data": data.copy(deep=True), "np": np},
-    )
-    assert np.isinf(attrs_namespace["derived"].attrs["offset"])
+    attrs_namespace = _exec_generated_code(attrs_code, {"data": data.copy(deep=True)})
+    assert np.isposinf(attrs_namespace["derived"].attrs["offset"])
     assert np.isnan(attrs_namespace["derived"].attrs["bad"])
     assert np.isnan(attrs_namespace["derived"].attrs["complex"].real)
-    assert np.isinf(attrs_namespace["derived"].attrs["complex"].imag)
+    assert np.isposinf(attrs_namespace["derived"].attrs["complex"].imag)
 
     coord_spec = full_data(
         AssignCoord1DOperation(
@@ -3258,15 +3241,70 @@ def test_tool_provenance_assign_1d_coord_operation() -> None:
     )
 
 
+def test_tool_provenance_dimension_names_matching_method_parameters() -> None:
+    data = (
+        _base_data()
+        .isel(z=slice(0, 1))
+        .rename(x="dims_dict", y="new_name_or_name_dict", z="dim")
+    )
+    spec = full_data(
+        SwapDimsOperation(mapping={"dims_dict": "x_alt"}),
+        RenameDimsCoordsOperation(mapping={"new_name_or_name_dict": "k-space"}),
+        SqueezeOperation(dims=("dim",), drop=True),
+    )
+    expected = (
+        data.swap_dims({"dims_dict": "x_alt"})
+        .rename({"new_name_or_name_dict": "k-space"})
+        .squeeze(dim="dim", drop=True)
+    )
+    parsed = parse_tool_provenance_spec(spec.model_dump(mode="json"))
+    assert parsed == spec
+    xr.testing.assert_identical(parsed.apply(data), expected)
+    code = parsed.derivation_code()
+    assert code is not None
+    namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
+    xr.testing.assert_identical(namespace["derived"], expected)
+
+
+def test_swap_dims_requires_coordinates_only_when_recorded() -> None:
+    data = _base_data()
+    mapping = {"x": "x_alt"}
+    missing = data.drop_vars("x_alt")
+    legacy = parse_tool_provenance_operation({"op": "swap_dims", "mapping": mapping})
+    expected = missing.swap_dims(mapping)
+    xr.testing.assert_identical(legacy.apply(missing), expected)
+    legacy_code = legacy.replay_code("data", output_name="result")
+    namespace = _exec_generated_code(legacy_code, {"data": missing})
+    xr.testing.assert_identical(namespace["result"], expected)
+
+    selected = operation_from_console_call(
+        ConsoleCall(
+            func=erlab.analysis.transform.swap_to_coords,
+            args=(mapping,),
+            display_code="era.transform.swap_to_coords(data, {'x': 'x_alt'})",
+            has_extra_tracked_inputs=False,
+            receiver_data=data,
+        )
+    )
+    assert selected == SwapDimsOperation(mapping=mapping, require_coords=True)
+    xr.testing.assert_identical(selected.apply(data), data.swap_dims(mapping))
+    code = selected.replay_code("data", output_name="result")
+    with pytest.raises(ValueError, match="x_alt"):
+        selected.apply(missing)
+    with pytest.raises(ValueError, match="x_alt"):
+        _exec_generated_code(code, {"data": missing, "era": erlab.analysis})
+
+
 def test_tool_provenance_assign_attrs_operation() -> None:
     data = _base_data().assign_attrs(source="old", count=1)
-    attrs = {"source": "new", "flag": True, "meta": {"scan": 1}}
+    attrs = {"source": "new", "flag": True, "meta": {"scan": 1}, "scan range": (1, 5)}
     operation = AssignAttrsOperation(attrs=attrs)
     expected = data.assign_attrs(attrs)
 
     xr.testing.assert_identical(operation.apply(data), expected)
     parsed = parse_tool_provenance_operation(operation.model_dump(mode="json"))
     assert parsed == operation
+    xr.testing.assert_identical(parsed.apply(data), expected)
 
     code = full_data(operation).to_replay_spec().display_code(parent_data=data)
     assert code is not None
@@ -3667,26 +3705,13 @@ def test_tool_provenance_affine_coord_rejects_nonfinite_values(
         )
 
 
-def test_tool_provenance_divide_by_coord_operation() -> None:
-    data = _base_data().assign_coords(mesh_current=("x", [1.0, 2.0, 4.0]))
-
-    spec = full_data(DivideByCoordOperation(coord_name="mesh_current"))
-    expected = (data / data.mesh_current).rename(data.name)
-    xr.testing.assert_identical(spec.apply(data), expected)
-    code = spec.derivation_code()
-    assert code is not None
-    assert ".rename(" not in code
-    namespace = _exec_generated_code(code, {"data": data})
-    xr.testing.assert_identical(namespace["derived"], data / data.mesh_current)
-
-    reparsed = parse_tool_provenance_spec(spec.model_dump(mode="json"))
-    assert reparsed == spec
-    xr.testing.assert_identical(reparsed.apply(data), expected)
-
-
-def test_tool_provenance_divide_by_coord_fallback_code_and_broadcast() -> None:
+@pytest.mark.parametrize(
+    "coord_name", ["mesh_current", "mesh current", "mean", "mesh_map"]
+)
+def test_tool_provenance_divide_by_coord_operation(coord_name: str) -> None:
     data = _base_data().assign_coords(
         {
+            "mesh_current": ("x", [1.0, 2.0, 4.0]),
             "mesh current": ("x", [1.0, 2.0, 4.0]),
             "mesh_map": (
                 ("x", "y"),
@@ -3696,26 +3721,15 @@ def test_tool_provenance_divide_by_coord_fallback_code_and_broadcast() -> None:
         }
     )
 
-    spaced_spec = full_data(DivideByCoordOperation(coord_name="mesh current"))
-    spaced_code = spaced_spec.derivation_code()
-    assert spaced_code is not None
-    assert ".rename(" not in spaced_code
-    namespace = _exec_generated_code(spaced_code, {"data": data})
-    xr.testing.assert_identical(
-        namespace["derived"], data / data.coords["mesh current"]
-    )
-
-    conflict_spec = full_data(DivideByCoordOperation(coord_name="mean"))
-    conflict_code = conflict_spec.derivation_code()
-    assert conflict_code is not None
-    assert ".rename(" not in conflict_code
-    namespace = _exec_generated_code(conflict_code, {"data": data})
-    xr.testing.assert_identical(namespace["derived"], data / data.coords["mean"])
-
-    broadcast_spec = full_data(DivideByCoordOperation(coord_name="mesh_map"))
-    xr.testing.assert_identical(
-        broadcast_spec.apply(data), (data / data.coords["mesh_map"]).rename(data.name)
-    )
+    spec = full_data(DivideByCoordOperation(coord_name=coord_name))
+    expected = (data / data.coords[coord_name]).rename(data.name)
+    reparsed = parse_tool_provenance_spec(spec.model_dump(mode="json"))
+    assert reparsed == spec
+    xr.testing.assert_identical(reparsed.apply(data), expected)
+    code = reparsed.derivation_code()
+    assert code is not None
+    namespace = _exec_generated_code(code, {"data": data, "era": erlab.analysis})
+    xr.testing.assert_identical(namespace["derived"], expected)
 
 
 def test_tool_provenance_divide_by_coord_rejects_zero_values() -> None:
@@ -3724,6 +3738,48 @@ def test_tool_provenance_divide_by_coord_rejects_zero_values() -> None:
 
     with pytest.raises(ValueError, match="zero values"):
         spec.apply(data)
+    code = spec.derivation_code()
+    assert code is not None
+    with pytest.raises(ValueError, match="zero values"):
+        _exec_generated_code(code, {"data": data, "era": erlab.analysis})
+
+
+@pytest.mark.parametrize("boundary", ["exact", "trim", "pad"])
+def test_tool_provenance_coarsen_boundary_and_dimension_names(boundary: str) -> None:
+    data = _base_data().drop_vars("x_alt").rename(x="boundary", y="sample temp")
+    windows = {"boundary": 2, "sample temp": 2}
+    operation = CoarsenOperation(
+        dim=windows, boundary=boundary, side="right", coord_func="max", reducer="sum"
+    )
+    parsed = parse_tool_provenance_operation(operation.model_dump(mode="json"))
+    assert parsed == operation
+    code = parsed.replay_code("data", output_name="result")
+    if boundary == "exact":
+        with pytest.raises(ValueError, match="exact"):
+            parsed.apply(data)
+        with pytest.raises(ValueError, match="exact"):
+            _exec_generated_code(code, {"data": data})
+        data = data.isel(boundary=slice(0, 2))
+    expected = data.coarsen(
+        dim=windows, boundary=boundary, side="right", coord_func="max"
+    ).sum()
+    xr.testing.assert_identical(parsed.apply(data), expected)
+    namespace = _exec_generated_code(code, {"data": data})
+    xr.testing.assert_identical(namespace["result"], expected)
+
+
+def test_tool_provenance_coarsen_rejects_unknown_reducer() -> None:
+    with pytest.raises(ValueError, match="Unsupported coarsen reducer"):
+        parse_tool_provenance_operation(
+            {
+                "op": "coarsen",
+                "dim": {"x": 2},
+                "boundary": "exact",
+                "side": "left",
+                "coord_func": "mean",
+                "reducer": "unsupported",
+            }
+        )
 
 
 def test_tool_provenance_public_data_replays_on_restored_nonuniform_dims() -> None:
@@ -3747,15 +3803,17 @@ def test_tool_provenance_public_data_replays_on_restored_nonuniform_dims() -> No
 
     assert reparsed is not None
     assert reparsed.kind == "public_data"
-    xr.testing.assert_identical(
-        reparsed.apply(public),
-        public.coarsen(x=2, boundary="trim", side="left", coord_func="mean").mean(),
-    )
+    expected = public.coarsen(
+        x=2, boundary="trim", side="left", coord_func="mean"
+    ).mean()
+    xr.testing.assert_identical(reparsed.apply(public), expected)
 
     display_code = reparsed.display_code(parent_data=public)
     assert display_code is not None
-    assert "coarsen(x=2" in display_code
+    assert ".coarsen(" in display_code
     assert "x_idx" not in display_code
+    namespace = _exec_generated_code(display_code, {"data": public})
+    xr.testing.assert_identical(namespace["derived"], expected)
 
 
 def test_tool_provenance_preserves_hashable_dims_and_mapping_keys() -> None:
@@ -9277,6 +9335,15 @@ def test_console_pattern_matches_new_replayable_operations() -> None:
             receiver_data=data,
         )
     )
+    divide_operation = operation_from_console_call(
+        ConsoleCall(
+            func=erlab.analysis.transform.divide_by_coord,
+            args=("eV",),
+            display_code="era.transform.divide_by_coord(data, 'eV')",
+            has_extra_tracked_inputs=False,
+            receiver_data=data,
+        )
+    )
     leading_edge_operation = operation_from_console_call(
         ConsoleCall(
             func=erlab.analysis.interpolate.leading_edge,
@@ -9302,6 +9369,7 @@ def test_console_pattern_matches_new_replayable_operations() -> None:
     )
 
     assert aggregate_operation == QSelAggregationOperation(dims=("x",), func="sum")
+    assert divide_operation == DivideByCoordOperation(coord_name="eV")
     assert leading_edge_operation == LeadingEdgeOperation(
         fraction=0.25,
         dim="eV",
@@ -9777,8 +9845,21 @@ def test_console_operations_match_branch_specific_calls() -> None:
         coord_func="mean",
         reducer="mean",
     )
+    assert CoarsenOperation.from_console_call(
+        call(
+            dataarray_method="coarsen",
+            kwargs={"dim": {"boundary": 2}, "boundary": "pad", "_reducer": "sum"},
+        )
+    ) == CoarsenOperation(
+        dim={"boundary": 2},
+        boundary="pad",
+        side="left",
+        coord_func="mean",
+        reducer="sum",
+    )
     for bad_call in (
         call(dataarray_method="coarsen", kwargs={"x": 2}),
+        call(dataarray_method="coarsen", kwargs={"x": 2, "_reducer": "unsupported"}),
         call(dataarray_method="coarsen", args=(2,), kwargs={"_reducer": "mean"}),
         call(
             dataarray_method="coarsen",

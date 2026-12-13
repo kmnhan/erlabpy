@@ -3854,6 +3854,7 @@ def test_replay_graph_display_normalizes_nested_derived_console_code(
                 np.linspace(1.0, 2.0, 60).reshape(6, 10),
             ),
         },
+        name="counts",
     )
     source.to_netcdf(path)
     processed = compose_full_provenance(
@@ -3937,13 +3938,18 @@ def test_replay_graph_display_normalizes_nested_derived_console_code(
     code = typing.cast("str", ncd.display_code())
     namespace = _exec_generated_code(code)
     processed_data = (
-        (source / source.mesh_current).coarsen(alpha=3, eV=5, boundary="trim").mean()
+        (source / source.mesh_current)
+        .rename(source.name)
+        .coarsen(alpha=3, eV=5, boundary="trim")
+        .mean()
     )
     expected = (
         processed_data.sel(polarization=-1) - processed_data.sel(polarization=1)
     ) / (processed_data.sel(polarization=-1) + processed_data.sel(polarization=1))
 
     assert code.count("xr.load_dataarray") == 1
+    assert code.count("era.transform.divide_by_coord") == 1
+    assert code.count(".coarsen(") == 1
     assert "restore_nonuniform_dims" not in code
     assert len(re.findall(r"^rc =", code, flags=re.MULTILINE)) == 1
     assert len(re.findall(r"^lc =", code, flags=re.MULTILINE)) == 1

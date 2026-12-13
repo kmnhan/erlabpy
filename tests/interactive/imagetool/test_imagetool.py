@@ -12435,7 +12435,7 @@ def _restore_dialog_data() -> xr.DataArray:
         (
             SwapDimsDialog,
             SwapDimsOperation(mapping={"x": "kx"}),
-            SwapDimsOperation(mapping={"x": "kx"}),
+            SwapDimsOperation(mapping={"x": "kx"}, require_coords=True),
         ),
         (
             RenameDimsCoordsDialog,
@@ -14062,15 +14062,12 @@ def test_itool_coarsen(qtbot, accept_dialog) -> None:
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
     accept_dialog(win.mnb._coarsen, pre_call=_set_dialog_params)
+    expected = data.coarsen(
+        x=2, y=4, boundary="trim", side="right", coord_func="min"
+    ).sum()
+    xarray.testing.assert_identical(win.slicer_area._data.rename(None), expected)
     xarray.testing.assert_identical(
-        win.slicer_area._data.rename(None),
-        data.coarsen(x=2, y=4, boundary="trim", side="right", coord_func="min").sum(),
-    )
-
-    assert (
-        pyperclip.paste() == "data.coarsen("
-        'x=2, y=4, boundary="trim", side="right", coord_func="min"'
-        ").sum()"
+        _exec_data_fragment(data, pyperclip.paste()), expected
     )
     win.close()
 
@@ -14096,15 +14093,14 @@ def test_itool_coarsen_nonuniform_public_dims(qtbot, accept_dialog) -> None:
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
     accept_dialog(win.mnb._coarsen, pre_call=_set_dialog_params)
-    xarray.testing.assert_identical(
-        win.slicer_area._data.rename(None),
-        data.coarsen(x=2, boundary="trim", side="left", coord_func="mean").mean(),
-    )
+    expected = data.coarsen(x=2, boundary="trim", side="left", coord_func="mean").mean()
+    xarray.testing.assert_identical(win.slicer_area._data.rename(None), expected)
     assert win.provenance_spec is not None
     display_code = win.provenance_spec.display_code()
     assert display_code is not None
-    assert "coarsen(x=2" in display_code
     assert "x_idx" not in display_code
+    namespace = _exec_generated_code(display_code, {"data": data})
+    xarray.testing.assert_identical(namespace["derived"], expected)
 
     win.close()
 
@@ -15354,8 +15350,9 @@ def test_itool_rename_dims_coords_nonuniform_public_dims(qtbot, accept_dialog) -
     assert win.provenance_spec is not None
     display_code = win.provenance_spec.display_code()
     assert display_code is not None
-    assert ".rename(" in display_code
     assert "x_idx" not in display_code
+    namespace = _exec_generated_code(display_code, {"data": data})
+    xarray.testing.assert_identical(namespace["derived"], data.rename({"x": "kx"}))
 
     win.close()
 
@@ -15449,14 +15446,11 @@ def test_itool_swap_dims_multiple_and_code(qtbot, accept_dialog) -> None:
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
     accept_dialog(win.mnb._swap_dims, pre_call=_set_dialog_params)
+    expected = data.swap_dims({"x": "u", "y": "v"})
+    xarray.testing.assert_identical(win.slicer_area._data.rename(None), expected)
     xarray.testing.assert_identical(
-        win.slicer_area._data.rename(None), data.swap_dims({"x": "u", "y": "v"})
+        _exec_data_fragment(data, pyperclip.paste()), expected
     )
-
-    code = pyperclip.paste()
-    assert code == 'data.swap_dims(x="u", y="v")'
-    assert "z=" not in code
-    assert '"z"' not in code
 
     win.close()
 
@@ -15930,13 +15924,8 @@ def test_itool_divide_by_coord(qtbot, accept_dialog) -> None:
 
     expected = (data / data.mesh_current).rename("scan")
     xarray.testing.assert_identical(win.slicer_area._data, expected)
-    copied_code = pyperclip.paste()
-    assert "data.mesh_current" in copied_code
-    assert ".rename(" not in copied_code
-    namespace: dict[str, typing.Any] = {"data": data.copy(deep=True)}
-    exec(f"result = {copied_code}", {}, namespace)  # noqa: S102
     xarray.testing.assert_identical(
-        namespace["result"].rename(None), expected.rename(None)
+        _exec_data_fragment(data, pyperclip.paste()), expected
     )
 
     win.close()
@@ -15970,13 +15959,9 @@ def test_itool_divide_by_coord_rejects_zero_values(qtbot, monkeypatch) -> None:
 
     dialog.accept()
 
-    assert warnings == [
-        (
-            "Zero Coordinate Values",
-            "The selected coordinate contains zero values and cannot be used as a "
-            "divisor.",
-        )
-    ]
+    ((_, message),) = warnings
+    assert "mesh_current" in message
+    assert "zero" in message
     xarray.testing.assert_identical(win.slicer_area._data, data)
 
     dialog.close()
@@ -15994,6 +15979,7 @@ def test_divide_by_coord_dialog_edge_paths(qtbot, monkeypatch) -> None:
             "scalar_current": 2.0,
             "label": ("x", ["a", "b", "c"]),
             "complex_current": ("x", [1.0 + 0.0j, 2.0 + 0.0j, 4.0 + 0.0j]),
+            "duration": ("x", np.arange(1, 4).astype("timedelta64[s]")),
         },
         name="scan",
     )
@@ -16008,6 +15994,7 @@ def test_divide_by_coord_dialog_edge_paths(qtbot, monkeypatch) -> None:
     }
     assert "label" not in coord_names
     assert "complex_current" not in coord_names
+    assert "duration" not in coord_names
 
     dialog.coord_combo.setCurrentText("scalar_current")
     assert dialog.coord_dims_label.text() == "scalar"
@@ -16073,11 +16060,11 @@ def test_itool_divide_by_coord_nonuniform_generated_code(qtbot, accept_dialog) -
     assert win.provenance_spec is not None
     display_code = win.provenance_spec.display_code()
     assert display_code is not None
-    assert "mesh_current" in display_code
     assert "x_idx" not in display_code
-    namespace = {"data": data.copy(deep=True)}
-    exec(display_code, {}, namespace)  # noqa: S102
-    xarray.testing.assert_identical(namespace["derived"], (data / data.mesh_current))
+    namespace = _exec_generated_code(display_code, {"data": data})
+    xarray.testing.assert_identical(
+        namespace["derived"], (data / data.mesh_current).rename("scan")
+    )
 
     win.close()
 

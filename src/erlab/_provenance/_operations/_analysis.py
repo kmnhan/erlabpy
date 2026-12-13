@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import keyword
 import os
 import typing
 import unicodedata
@@ -20,6 +19,7 @@ from erlab._provenance._calls import (
     CallOperation,
     InputRef,
     NegatedInput,
+    Reduction,
     TupleOutputOperation,
 )
 from erlab._provenance._code import (
@@ -740,41 +740,26 @@ class LeadingEdgeOperation(CallOperation):
         return f"Leading Edge({_format_derivation_value(self.kwargs)})"
 
 
-class DivideByCoordOperation(ToolProvenanceOperation):
+class DivideByCoordOperation(CallOperation):
     op: typing.Literal["divide_by_coord"] = "divide_by_coord"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.divide_by_coord",
+            fields=("coord_name",),
+        ),
+    )
     coord_name: ProvenanceHashable
 
-    @staticmethod
-    def _raise_if_zero(coord: xr.DataArray) -> None:
-        if np.any(np.asarray(coord.values) == 0):
-            raise ValueError("Coordinate contains zero values and cannot be a divisor.")
-
-    def divisor_code(self, data_name: str) -> str:
-        if (
-            isinstance(self.coord_name, str)
-            and self.coord_name.isidentifier()
-            and not keyword.iskeyword(self.coord_name)
-            and not self.coord_name.startswith("_")
-            and not hasattr(xr.DataArray, self.coord_name)
-        ):
-            return f"{data_name}.{self.coord_name}"
-        coord_name = erlab.utils._code._parse_single_arg(self.coord_name)
-        return f"{data_name}.coords[{coord_name}]"
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        coord = data.coords[self.coord_name]
-        self._raise_if_zero(coord)
-        return (data / coord).rename(data.name)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.divide_by_coord,
+            args=(InputRef("data"), self.coord_name),
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"coord_name": self.coord_name}
         return f"Divide by Coordinate({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return f"{input_name} / {self.divisor_code(input_name)}"
 
 
 class GaussianFilterOperation(ToolProvenanceOperation):
@@ -1085,7 +1070,7 @@ class NormalizeOperation(CallOperation):
         return f"Normalize({_format_derivation_value(label_kwargs)})"
 
 
-class CoarsenOperation(ToolProvenanceOperation):
+class CoarsenOperation(CallOperation):
     op: typing.Literal["coarsen"] = "coarsen"
     batch_available: typing.ClassVar[bool] = True
     dim: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
@@ -1093,6 +1078,27 @@ class CoarsenOperation(ToolProvenanceOperation):
     side: str
     coord_func: str
     reducer: str
+
+    reducers: typing.ClassVar[tuple[str, ...]] = (
+        "all",
+        "any",
+        "count",
+        "max",
+        "mean",
+        "median",
+        "min",
+        "prod",
+        "std",
+        "sum",
+        "var",
+    )
+
+    @pydantic.field_validator("reducer")
+    @classmethod
+    def _validate_reducer(cls, value: str) -> str:
+        if value not in cls.reducers:
+            raise ValueError(f"Unsupported coarsen reducer {value!r}")
+        return value
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
@@ -1142,35 +1148,15 @@ class CoarsenOperation(ToolProvenanceOperation):
             "coord_func": self.coord_func,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        coarsened = data.coarsen(**self.coarsen_kwargs)
-        return typing.cast("xr.DataArray", getattr(coarsened, self.reducer)())
-
-    def _code_coarsen_kwargs(self) -> Mapping[typing.Any, typing.Any]:
-        coarsen_kwargs: Mapping[typing.Any, typing.Any]
-        if _is_identifier_string_mapping(self.dim):
-            coarsen_kwargs = {
-                **self.dim,
-                "boundary": self.boundary,
-                "side": self.side,
-                "coord_func": self.coord_func,
-            }
-        else:
-            coarsen_kwargs = self.coarsen_kwargs
-        coarsen_kwargs = erlab.interactive.utils._remove_default_kwargs(
-            xr.DataArray.coarsen, dict(coarsen_kwargs)
+    def invocation(self) -> Reduction:
+        # A dimension can itself be named "boundary", "side" or "coord_func".
+        return Reduction(
+            Call.method("coarsen", kwargs=self.coarsen_kwargs), self.reducer
         )
-        return coarsen_kwargs
 
     def derivation_label(self) -> str:
         label_kwargs = {"coarsen_kwargs": self.coarsen_kwargs, "reducer": self.reducer}
         return f"Coarsen({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        formatted_kwargs = erlab.utils._code.format_kwargs(self._code_coarsen_kwargs())
-        return f"{input_name}.coarsen({formatted_kwargs}).{self.reducer}()"
 
 
 class ThinOperation(CallOperation):

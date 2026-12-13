@@ -170,6 +170,20 @@ class Call:
 
 
 @dataclass(frozen=True, slots=True)
+class Reduction:
+    """Apply a named reduction to the windows produced by a public call."""
+
+    windows: Call
+    reducer: str
+
+    def evaluate(self, inputs: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        return getattr(self.windows.evaluate(inputs), self.reducer)()
+
+    def expression(self, names: Mapping[str, str]) -> str:
+        return f"{self.windows.expression(names)}.{self.reducer}()"
+
+
+@dataclass(frozen=True, slots=True)
 class SetAttribute:
     """Assign a public metadata property on an isolated array wrapper."""
 
@@ -223,9 +237,9 @@ class SetItem:
 
 
 class CallOperation(ToolProvenanceOperation):
-    """A built-in transform defined by one public, read-only Python call."""
+    """A built-in transform defined by a public call and optional reduction."""
 
-    def invocation(self) -> Call:
+    def invocation(self) -> Call | Reduction:
         raise NotImplementedError
 
     def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:

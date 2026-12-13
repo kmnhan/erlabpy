@@ -137,7 +137,11 @@ reduction dialog before ImageTool creates a window.
   rename coordinates and dimensions.
 
 - Use {menuselection}`Edit --> Swap Dimensions` to open the {guilabel}`Swap Dimensions` dialog.
-  This is an interface for {meth}`xarray.DataArray.swap_dims`.
+  Choose a 1D coordinate along each dimension you want to change. For example,
+  replace detector pixels with calibrated angles. The dialog and copied code use
+  {func}`erlab.analysis.transform.swap_to_coords`. If the angle coordinate is
+  missing on Refresh, the previous result stays on screen. Restore the
+  calibration or select another coordinate.
 
 - Dask-backed arrays are fully supported. The dedicated {guilabel}`Dask` menu exposes
   actions to compute the array into memory, rechunk automatically, or choose custom
@@ -274,8 +278,18 @@ top-level row, or replace the current row.
   Set the fraction of the peak intensity. From the peak, {guilabel}`Positive`
   searches toward larger coordinate values and {guilabel}`Negative` searches
   toward smaller values, even if the axis runs in descending order.
-- {menuselection}`Edit --> Coarsen` provides window, boundary, side, coordinate, and
-  reduction controls for {meth}`xarray.DataArray.coarsen`.
+- {menuselection}`Edit --> Divide by Coordinate…` calls
+  {func}`erlab.analysis.transform.divide_by_coord`. For example, divide a scan
+  by the beam current at each point. Choose a real numeric coordinate without
+  zeros. The result keeps the name of the scan.
+- {menuselection}`Edit --> Coarsen` groups adjacent points into windows with
+  {meth}`xarray.DataArray.coarsen`. Select separate functions for the data and
+  coordinate values. With `exact`, each window size must divide the dimension
+  length evenly. Use `trim` to discard a partial window or `pad` to fill it
+  with missing values.
+- {menuselection}`Edit --> Squeeze…` removes selected dimensions of size one.
+  Leave at least one dimension to display. Select {guilabel}`Drop squeezed coordinates`
+  to remove their coordinates. Otherwise, they remain as scalar coordinates.
 - {menuselection}`Edit --> Thin` calls {meth}`xarray.DataArray.thin`. Apply one
   factor to all dimensions or set a factor for each selected dimension.
   A factor of 2 keeps every second point, starting with the first.

@@ -6,12 +6,12 @@ assign_coords,Coordinate helper that preserves coordinate metadata and order whe
 assign_scalar_coord,Coordinate helper that preserves coordinate order when assigning a scalar
 boxcar_filter,erlab.analysis.image.boxcar_filter
 chunk,DataArray.chunk with the recorded sizes and Dask settings
-coarsen,Reduction helper that applies the selected public reducer to DataArray.coarsen with the recorded options
+coarsen,DataArray.coarsen followed by the selected reduction
 compute,DataArray.compute
 concat,xarray.concat with an ordered list of input references including repetitions
 correct_with_edge,erlab.analysis.gold.correct_with_edge with an authorized decoded fit model
 denoise,erlab.analysis.image.ml.denoise
-divide_by_coord,Numerical helper that checks the denominator and restores the array name
+divide_by_coord,erlab.analysis.transform.divide_by_coord
 drop_scalar_coords,Coordinate helper that checks the coordinates are scalar before DataArray.reset_coords
 extension_routine,Versioned erlab.extensions.run_routine with its registered routine and execution settings
 fillna,DataArray.fillna
@@ -46,7 +46,7 @@ sort_coord_order,erlab.utils.array.sort_coord_order with the explicit order or i
 sortby,DataArray.sortby with a single coordinate or an ordered list of keys
 source_view,Presentation marker for the selected source view
 squeeze,DataArray.squeeze
-swap_dims,DataArray.swap_dims
+swap_dims,erlab.analysis.transform.swap_to_coords for selected coordinates or DataArray.swap_dims for unrestricted swaps
 symmetrize,erlab.analysis.transform.symmetrize
 symmetrize_nfold,erlab.analysis.transform.symmetrize_nfold
 thin,DataArray.thin with a global factor or per-dimension factors

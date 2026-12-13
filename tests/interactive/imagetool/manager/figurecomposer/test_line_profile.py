@@ -44,9 +44,7 @@ from erlab.interactive._figurecomposer._sources import ArraySourcePayload
 from erlab.interactive._figurecomposer._ui import (
     _toolbar_dialogs as figurecomposer_toolbar_dialogs,
 )
-from tests.interactive.imagetool.manager.helpers import _exec_generated_code
-
-from ._common import (
+from tests.interactive.imagetool.manager.figurecomposer._common import (
     _activate_combo_text,
     _delete_test_widgets,
     _expected_line_colormap_colors,
@@ -55,6 +53,7 @@ from ._common import (
     _select_operation_rows,
     _selected_operation_rows,
 )
+from tests.interactive.imagetool.manager.helpers import _exec_generated_code
 
 
 def test_figure_composer_line_migrates_single_map_selection_to_source_alias(
@@ -2289,12 +2288,11 @@ def test_figure_composer_profile_reduce_codegen_executes(qtbot) -> None:
 
     code = tool.generated_code()
     assert "if len(target_axes)" not in code
-    assert (
-        'profile_data = data.coarsen(cut=2, boundary="trim").mean().thin(cut=2)' in code
-    )
+    assert "profile_data = data.coarsen(" in code
     assert "profile_data = profile_data." not in code
     namespace: dict[str, typing.Any] = {"data": data}
     exec(code, namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["profile_data"], reduced)
     for index, axis in enumerate(namespace["axs"].flat):
         np.testing.assert_allclose(axis.lines[0].get_xdata(), kx)
         np.testing.assert_allclose(axis.lines[0].get_ydata(), profiles[index].values)

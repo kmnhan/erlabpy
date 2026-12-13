@@ -1725,6 +1725,7 @@ def test_manager_prompt_replay_input_name_accept_cancel_and_invalid(
 def test_manager_nonuniform_transform_children_refresh_from_public_data(
     qtbot,
     accept_dialog,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -1762,25 +1763,32 @@ def test_manager_nonuniform_transform_children_refresh_from_public_data(
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
 
         child_uid = parent._childtool_indices[0]
-        child_node = manager._child_node(child_uid)
         child_tool = manager.get_imagetool(child_uid)
 
-        assert child_node.source_spec is not None
-        assert child_node.source_spec.kind == "public_data"
-        xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            data.coarsen(x=2, boundary="trim", side="left", coord_func="mean")
-            .mean()
-            .rename(None),
-        )
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        expected = data.coarsen(
+            x=2, boundary="trim", side="left", coord_func="mean"
+        ).mean()
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)
         manager._update_info(uid=child_uid)
         derivation = metadata_derivation_texts(manager)
-        assert derivation[0] == "Start from current parent ImageTool data"
-        assert len(derivation) == 2
-        assert "Coarsen" in derivation[1]
+        assert "Use data from ImageTool 0" in derivation
+        assert sum("Coarsen" in row for row in derivation) == 1
+
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel, "_checkpoint_name", lambda *_args: "data"
+        )
+        manager._copy_full_derivation_code()
+        code = copied.pop()
+        assert "x_idx" not in code
+        namespace = _exec_generated_code(code, {"data": data})
+        xr.testing.assert_identical(namespace["coarsened"], expected)
 
         updated = data.copy(deep=True)
         updated.data = np.asarray(updated.data) * 2
@@ -1788,13 +1796,15 @@ def test_manager_nonuniform_transform_children_refresh_from_public_data(
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
+        assert graph.is_stale(child_uid)
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        manager.refresh_revision_button.click()
+        assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            updated.coarsen(x=2, boundary="trim", side="left", coord_func="mean")
-            .mean()
-            .rename(None),
+            child_tool.slicer_area.displayed_data,
+            updated.coarsen(
+                x=2, boundary="trim", side="left", coord_func="mean"
+            ).mean(),
         )
 
 

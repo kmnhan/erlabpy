@@ -55,6 +55,7 @@ from erlab._provenance._operations import (
     InterpolationFromInputOperation,
     IselOperation,
     NormalizeOperation,
+    RenameDimsCoordsOperation,
     RenameOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
@@ -3743,6 +3744,7 @@ def test_batch_operation_metadata_matches_launcher() -> None:
     ]
     assert dialog_classes
     assert imagetool_dialogs.AggregateDialog in dialog_classes
+    assert imagetool_dialogs.SqueezeDialog in dialog_classes
     assert imagetool_dialogs.EdgeCorrectionDialog not in dialog_classes
     assert imagetool_dialogs.ROIPathDialog not in dialog_classes
     assert imagetool_dialogs.ROIMaskDialog not in dialog_classes
@@ -5346,6 +5348,85 @@ def test_batch_leading_edge_checks_each_coordinate_before_calculation(
         ((_, details),) = messages
         assert manager._node_for_target(1).display_text in details["informative_text"]
         assert reason in details["informative_text"]
+        assert (graph.entry_ids, graph.revision_ids) == before
+        for index, data in enumerate((first, last)):
+            xr.testing.assert_identical(
+                manager.get_imagetool(index).slicer_area.displayed_data, data
+            )
+
+
+@pytest.mark.parametrize(
+    ("dialog_type", "case"),
+    [
+        (imagetool_dialogs.CoarsenDialog, "exact"),
+        (imagetool_dialogs.CoarsenDialog, "trim"),
+        (imagetool_dialogs.DivideByCoordDialog, "missing"),
+        (imagetool_dialogs.DivideByCoordDialog, "nonnumeric"),
+        (imagetool_dialogs.DivideByCoordDialog, "zero"),
+        (imagetool_dialogs.SqueezeDialog, "nonsingleton"),
+        (imagetool_dialogs.SwapDimsDialog, "missing"),
+        (imagetool_dialogs.SwapDimsDialog, "wrong-axis"),
+        (imagetool_dialogs.RenameDimsCoordsDialog, "missing"),
+        (imagetool_dialogs.RenameDimsCoordsDialog, "collision"),
+    ],
+)
+def test_batch_transform_validates_last_input_before_calculation(
+    qtbot, monkeypatch, manager_context, dialog_type, case
+) -> None:
+    messages = _block_message_dialog(monkeypatch)
+    # The first scan has four y samples and one z sample. The last has three
+    # y samples and four z samples.
+    first = (
+        _batch_data("scan0")
+        .expand_dims(z=[0.0])
+        .assign_coords(flux=("x", [1.0, 2.0, 3.0]))
+    )
+    last = _batch_volume("scan1", offset=100.0)
+    if case == "zero":
+        last = last.assign_coords(flux=("x", [1.0, 0.0, 3.0]))
+    elif case == "nonnumeric":
+        last = last.assign_coords(flux=("x", ["a", "b", "c"]))
+    elif case == "wrong-axis":
+        last = last.assign_coords(flux=("y", [1.0, 2.0, 3.0]))
+    elif case == "collision":
+        last = last.assign_coords(angle=1.0)
+
+    with manager_context() as manager:
+        manager.show()
+        _add_batch_tools(qtbot, manager, first, last)
+        select_tools(manager, [0, 1])
+        dialog = dialog_type(
+            manager.get_imagetool(0).slicer_area, batch_manager=manager
+        )
+        qtbot.addWidget(dialog)
+        if isinstance(dialog, imagetool_dialogs.CoarsenDialog):
+            dialog.dim_checks["y"].setChecked(True)
+            dialog.window_spins["y"].setValue(2 if case == "exact" else 4)
+            dialog.boundary_combo.setCurrentText(case)
+        elif isinstance(dialog, imagetool_dialogs.DivideByCoordDialog):
+            dialog.coord_combo.setCurrentText("flux")
+        elif isinstance(dialog, imagetool_dialogs.SwapDimsDialog):
+            dialog.target_combos["x"].setCurrentText("flux")
+        elif isinstance(dialog, imagetool_dialogs.RenameDimsCoordsDialog):
+            source = "flux" if case == "missing" else "x"
+            dialog.restore_transform_operation(
+                RenameDimsCoordsOperation(mapping={source: "angle"})
+            )
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("replace")
+        )
+        graph = manager._operations.graph
+        before = graph.entry_ids, graph.revision_ids
+        monkeypatch.setattr(
+            type(dialog.source_transform_operation()),
+            "evaluate",
+            lambda *_args, **_kwargs: pytest.fail("Calculated before input validation"),
+        )
+        dialog.accept()
+
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+        ((_, details),) = messages
+        assert manager._node_for_target(1).display_text in details["informative_text"]
         assert (graph.entry_ids, graph.revision_ids) == before
         for index, data in enumerate((first, last)):
             xr.testing.assert_identical(

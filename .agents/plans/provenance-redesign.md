@@ -8,10 +8,10 @@ those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
-Shift uses the same sign for calculation and Python export. Rotate, both
-symmetry actions, Sort By, Thin, Aggregate and Leading Edge use the graph for
-one window or a batch of selected rows. Saved averages open in Aggregate with
-Mean selected.
+Shift uses the same sign for calculation and Python export. Thirteen
+transforms now use the graph for one window or a batch of selected rows.
+For example, a scan can use its own beam current and angle calibration.
+If either becomes unusable, Refresh keeps the last successful result.
 
 ## Migration status
 
@@ -30,13 +30,19 @@ selects its inputs and publishes the result?
 | Thin | One `DataArray.thin` call uses a global factor or a mapping of dimensions to factors | Submits each displayed input. A missing dimension stops the whole batch. |
 | Aggregate | One `qsel` call uses the selected dimensions and reducer | Submits each displayed input. Each result must have at least one dimension. |
 | Leading Edge | One `era.interpolate.leading_edge` call keeps the dimension, fraction and direction | Checks each scan's coordinate before calculating a batch. Refresh uses the current grid. |
+| Coarsen | `DataArray.coarsen` with a dimension mapping followed by the selected reduction | Checks window sizes and boundary rules on every scan. |
+| Divide by Coordinate | `era.transform.divide_by_coord` checks the divisor and keeps the array name | Each scan supplies its own real, nonzero coordinate. |
+| Squeeze | `DataArray.squeeze` records the dimensions and whether to drop their coordinates | Batch Operation now offers Squeeze. Each chosen dimension must have size one. At least one axis must remain. |
+| Swap Dimensions | `era.transform.swap_to_coords` requires the selected coordinates. Older records retain `DataArray.swap_dims`. | A missing calibration stops the batch or Refresh. |
+| Rename Coordinates and Dimensions | `DataArray.rename` uses a mapping | Checks that each source exists and all final names are unique per scan. |
+| Attribute Editor | `DataArray.assign_attrs` records the changed keys and values | Each scan keeps its other attributes. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-21 use the shared call or assignment classes. Ten Manager actions use
+27 use the shared call or assignment classes. Sixteen Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
-Seven of these actions share the batch path. A dialog, editor or worker can
+Thirteen of these actions share the batch path. A dialog, editor or worker can
 still choose its own inputs after its operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
@@ -126,7 +132,8 @@ The following counts use `git diff --numstat` against the previous milestone.
 The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `14391ca73`. The single-window transforms are `e4846bc48` and Shift is
 `4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
-are `6f1fc796f`. Aggregate is `33172aace`. Documentation counts exclude this plan.
+are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
+Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -138,6 +145,7 @@ are `6f1fc796f`. Aggregate is `33172aace`. Documentation counts exclude this pla
 | Sort By and Thin | 48 / 49 | 138 / 22 | 14 / 8 |
 | Aggregate and saved averages | 58 / 110 | 622 / 469 | 10 / 6 |
 | Leading Edge | 60 / 75 | 147 / 32 | 14 / 9 |
+| Phase 1, six single-input transforms | 236 / 203 | 556 / 207 | 35 / 9 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -287,20 +295,73 @@ and exported Python preserve the chunks on the remaining axis.
 Local PyQt6 runs passed 1,283 analysis, graph, provenance and replay checks
 and 118 focused UI checks. All six Leading Edge placement cases passed again
 with the changed grids. Ruff, import checks, mypy, partition checks and the
-HTML build passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
-cover both Qt bindings.
+HTML build passed. [Leading Edge CI](https://github.com/kmnhan/erlabpy/actions/runs/49092278108)
+passed on both Qt bindings.
+
+### 10. Phase 1, six single-input transforms (complete)
+
+The six [dialogs](../../src/erlab/interactive/imagetool/dialogs.py) submit
+the displayed input, including accepted filters. They use the existing
+placement, history and batch rules. A batch checks the settings against
+each row before calculating any results. An invalid last row identifies
+the affected scan and leaves the entire selection unchanged.
+
+Three cases needed changes to preserve the selected calculation.
+
+- Coarsen could lose a window size when a dimension was named `boundary`.
+  A [reduction](../../src/erlab/_provenance/_calls.py) applies the recorded
+  reducer to the same window definition in both paths. The mapping keeps
+  dimension names separate from options. Figure Composer uses it too.
+- Division in copied Python could lose the scan name and skip the zero
+  check. The [public function](../../src/erlab/analysis/transform.py)
+  checks the coordinate and keeps the name. Dask spectra remain lazy.
+- The dialog offers existing coordinates for Swap Dimensions. A direct
+  xarray swap can also create a dimension without a coordinate. A new
+  dialog selection records `require_coords=True` so a missing calibration
+  stops Refresh and copied Python. An older record or a direct xarray call
+  still has its original meaning.
+
+The [placement tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+cover each operation alone and in a batch, in all three placements. One
+workflow squeezes a scan, divides by the monitor reading, uses calibrated
+angles, renames the energy axis, coarsens it and sets the units. It reopens
+a stale workspace. A zero divisor and a missing angle coordinate each
+leave the previous revision in place. After correction, Refresh and
+executed Copy Full Code agree.
+
+Squeeze uses xarray's own dimension handling. In the tested version, names
+that conflict with `isel` arguments, such as `drop`, can raise an error.
+Rename the axis before squeezing it. Recheck this when updating xarray.
+
+Local PyQt6 runs passed 1,352 analysis, graph, provenance and replay tests,
+579 Manager provenance tests and 51 focused ImageTool tests. The final
+102 checks covered all 90 placement cases, ten invalid batches, the
+reopened workflow and Figure Composer. These groups overlap. Ruff, import
+checks, mypy, test partition, plan links and the HTML build passed.
+The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover both
+Qt bindings.
 
 ### Next work
 
-1. Move Coarsen to a shared definition of `DataArray.coarsen` followed by
-   its reducer. Keep window sizes, boundary, side and coordinate function.
-   Use an explicit dimension mapping when an axis name matches an option
-   such as `boundary`. Before calculating a batch, check that each target
-   supports the requested windows. Cover a partial block with `exact`,
-   `trim` and `pad`, including a final input that would lose all blocks.
-2. Keep operations whose settings depend on the selected data separate until
-   each target can supply its own validated operation. In particular, retain
-   the memory check for momentum conversion before calculating any result.
+Group the remaining dialog migrations by the decisions they share. Use
+one verification cycle and one PR update per group.
+
+- **Phase 2. Coordinate Editor.** Migrate the five operations together. Reuse
+  `AffineCoordOperation` for scale and offset. Share the definitions for
+  replacing values, adding scalar or 1D coordinates and removing scalar
+  coordinates. Preserve coordinate order and metadata. Check lengths,
+  name conflicts and scalar offsets on each input.
+- **Phase 3. Select Data, Crop and Crop to View.** Capture ordered `isel`, `sel`
+  and `qsel` steps together. One selection can require several steps.
+  Verify nonuniform grids, cursor ranges and binning.
+- **Phase 4. Display filters.** Move Normalize, Gaussian Filter and Boxcar Filter
+  together. Keep preview, acceptance, replacement and reset separate.
+- **Phase 5. Custom and uniform interpolation.** Validate each source grid and
+  reproduce the target coordinates. Keep the two-input binding for
+  Interpolate → From ImageTool.
+- **Phase 6. Specialized transforms.** Resolve settings that depend on each scan
+  before publication. Keep the memory check for momentum conversion and
+  approval checks for recorded fits and code.
 
 ## Review priorities
 
@@ -406,9 +467,10 @@ verified.
 
 ### Defining a calculation
 
-Use [one public call](../../src/erlab/_provenance/_calls.py) or assignment
-for execution and notebook export. For example, the ordered slots below
-produce `xr.concat([a, b, a], ...)` when the same revision occupies two slots.
+Use [one public call](../../src/erlab/_provenance/_calls.py), a call with a
+reduction or an assignment for execution and notebook export. The ordered
+slots below produce `xr.concat([a, b, a], ...)` when the same revision
+occupies two slots.
 
 ```python
 def invocation(self) -> Call:

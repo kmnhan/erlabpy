@@ -36,7 +36,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
 
-class SwapDimsOperation(ToolProvenanceOperation):
+class SwapDimsOperation(CallOperation):
     op: typing.Literal["swap_dims"] = "swap_dims"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -45,25 +45,31 @@ class SwapDimsOperation(ToolProvenanceOperation):
             kwargs_field="mapping",
             mapping_kwarg="dims_dict",
         ),
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.swap_to_coords",
+            fields=("mapping",),
+            defaults={"require_coords": True},
+        ),
     )
     mapping: ProvenanceHashableMapping = pydantic.Field(default_factory=dict)
+    # Older records and explicit xarray calls can create an unlabelled dimension.
+    require_coords: bool = pydantic.Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.swap_dims(self.mapping)
+    def invocation(self) -> Call:
+        if self.require_coords:
+            return Call.function(
+                erlab.analysis.transform.swap_to_coords,
+                args=(InputRef("data"), self.mapping),
+            )
+        return Call.method("swap_dims", args=(self.mapping,))
 
     def derivation_label(self) -> str:
         return f"Swap Dimensions({_format_derivation_value(self.mapping)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return (
-            f"{input_name}.swap_dims("
-            f"{erlab.utils._code.format_call_kwargs(self.mapping)})"
-        )
 
-
-class RenameDimsCoordsOperation(ToolProvenanceOperation):
+class RenameDimsCoordsOperation(CallOperation):
     op: typing.Literal["rename_dims_coords"] = "rename_dims_coords"
     batch_available: typing.ClassVar[bool] = True
     mapping: ProvenanceHashableMapping = pydantic.Field(default_factory=dict)
@@ -88,18 +94,11 @@ class RenameDimsCoordsOperation(ToolProvenanceOperation):
             return cls(mapping=mapping)
         return None
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.rename(self.mapping)
+    def invocation(self) -> Call:
+        return Call.method("rename", args=(self.mapping,))
 
     def derivation_label(self) -> str:
         return f"Rename({_format_derivation_value(self.mapping)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return (
-            f"{input_name}.rename({erlab.utils._code.format_call_kwargs(self.mapping)})"
-        )
 
 
 class AffineCoordOperation(CallOperation):
@@ -390,7 +389,7 @@ class AssignCoord1DOperation(ToolProvenanceOperation):
         )
 
 
-class AssignAttrsOperation(ToolProvenanceOperation):
+class AssignAttrsOperation(CallOperation):
     op: typing.Literal["assign_attrs"] = "assign_attrs"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -398,14 +397,8 @@ class AssignAttrsOperation(ToolProvenanceOperation):
     )
     attrs: ProvenanceMapping = pydantic.Field(default_factory=dict)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.assign_attrs(self.attrs)
+    def invocation(self) -> Call:
+        return Call.method("assign_attrs", args=(self.attrs,))
 
     def derivation_label(self) -> str:
         return f"Assign Attributes({_format_derivation_value(self.attrs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        attrs_code = _provenance_value_code(self.attrs)
-        return f"{input_name}.assign_attrs({attrs_code})"

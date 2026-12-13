@@ -99,6 +99,7 @@ _BATCH_OPERATION_CATEGORIES: tuple[tuple[str, tuple[_BatchDialogType, ...]], ...
             imagetool_dialogs.DivideByCoordDialog,
             imagetool_dialogs.CoarsenDialog,
             imagetool_dialogs.ThinDialog,
+            imagetool_dialogs.SqueezeDialog,
             imagetool_dialogs.SymmetrizeDialog,
             imagetool_dialogs.SymmetrizeNfoldDialog,
         ),

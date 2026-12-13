@@ -2,11 +2,13 @@
 
 __all__ = [
     "affine_coord",
+    "divide_by_coord",
     "normalize",
     "rotate",
     "rotateinplane",
     "rotatestackinplane",
     "shift",
+    "swap_to_coords",
     "symmetrize",
     "symmetrize_nfold",
 ]
@@ -1371,6 +1373,56 @@ def affine_coord(
         keys=data.coords.keys(),
         dims_first=False,
     )
+
+
+def _validate_swap_coords(
+    data: xr.DataArray, mapping: Mapping[Hashable, Hashable]
+) -> None:
+    for dim, target in mapping.items():
+        if target not in data.coords or data.coords[target].dims != (dim,):
+            raise ValueError(
+                f"Cannot swap {dim!r} with {target!r}. "
+                f"Choose a 1D coordinate along {dim!r} in every input."
+            )
+
+
+def swap_to_coords(
+    data: xr.DataArray, mapping: Mapping[Hashable, Hashable]
+) -> xr.DataArray:
+    """Use existing 1D coordinates as dimensions.
+
+    Each key in `mapping` is a dimension and its value is the name of a
+    coordinate along that dimension. For example, ``{"pixel": "angle"}``
+    uses the measured angles as the axis. If the calibration is missing,
+    raise :class:`ValueError` before :meth:`xarray.DataArray.swap_dims` can
+    create a dimension without coordinate values.
+    """
+    _validate_swap_coords(data, mapping)
+    return data.swap_dims(mapping)
+
+
+def _division_coord(data: xr.DataArray, coord_name: Hashable) -> xr.DataArray:
+    if coord_name not in data.coords:
+        raise ValueError(f"Coordinate {coord_name!r} is not available.")
+    coord = data.coords[coord_name]
+    if coord.dtype.kind not in "iuf":
+        raise ValueError(f"Coordinate {coord_name!r} must contain real numbers.")
+    if np.any(coord.data == 0):
+        raise ValueError(
+            f"Coordinate {coord_name!r} contains zero values and cannot be a divisor."
+        )
+    return coord
+
+
+def divide_by_coord(data: xr.DataArray, coord_name: Hashable) -> xr.DataArray:
+    """Divide data by a coordinate and keep the array name.
+
+    The coordinate must contain real numbers and no zeros. For example, a
+    beam current recorded for each scan can scale every spectrum in that scan.
+    The coordinate broadcasts over the other dimensions by name.
+    """
+    coord = _division_coord(data, coord_name)
+    return (data / coord).rename(data.name)
 
 
 def _safe_denominator(

@@ -505,7 +505,7 @@ class TransposeOperation(ArrayMethodOperation):
         return "transpose()"
 
 
-class SqueezeOperation(ToolProvenanceOperation):
+class SqueezeOperation(CallOperation):
     op: typing.Literal["squeeze"] = "squeeze"
     batch_available: typing.ClassVar[bool] = True
     dims: NullableProvenanceHashableTuple = None
@@ -545,32 +545,19 @@ class SqueezeOperation(ToolProvenanceOperation):
             )
         return None
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        if self.dims is None:
-            return data.squeeze(drop=self.drop)
-        return data.squeeze(dim=tuple(self.dims), drop=self.drop)
-
-    def derivation_label(self) -> str:
-        label_kwargs: dict[str, typing.Any] = {}
-        if self.dims is not None:
-            label_kwargs["dim"] = tuple(self.dims)
-        if self.drop:
-            label_kwargs["drop"] = self.drop
-        if label_kwargs:
-            return f"squeeze({_format_derivation_value(label_kwargs)})"
-        return "squeeze()"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
+    def invocation(self) -> Call:
         kwargs: dict[str, typing.Any] = {}
         if self.dims is not None:
-            kwargs["dim"] = tuple(self.dims)
+            kwargs["dim"] = self.dims
         if self.drop:
-            kwargs["drop"] = self.drop
-        if not kwargs:
-            return f"{input_name}.squeeze()"
-        return f"{input_name}.squeeze({erlab.utils._code.format_kwargs(kwargs)})"
+            kwargs["drop"] = True
+        return Call.method("squeeze", kwargs=kwargs)
+
+    def derivation_label(self) -> str:
+        kwargs = self.invocation().kwargs
+        if kwargs:
+            return f"squeeze({_format_derivation_value(kwargs)})"
+        return "squeeze()"
 
 
 class RenameOperation(ArrayMethodOperation):

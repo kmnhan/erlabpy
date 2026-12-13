@@ -56,6 +56,7 @@ from erlab.interactive.imagetool._provenance._execution import (
 )
 from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
 from erlab.interactive.imagetool.manager import replace_data
+from erlab.interactive.imagetool.manager._console import ToolsNamespace
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
@@ -3848,17 +3849,15 @@ def test_manager_divide_by_coord_child_refresh_and_code(
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
         child_uid = parent._childtool_indices[0]
-        child_node = manager._child_node(child_uid)
         child_tool = manager.get_imagetool(child_uid)
 
         expected = (data / data.mesh_current).rename("scan")
-        xr.testing.assert_identical(child_tool.slicer_area._data, expected)
-        assert child_node.source_spec is not None
-        operations = [
-            op for op in child_node.source_spec.operations if op.op == "divide_by_coord"
-        ]
-        assert len(operations) == 1
-        assert operations[0].coord_name == "mesh_current"
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        assert graph.entry(child_uid).recipe.operation == DivideByCoordOperation(
+            coord_name="mesh_current"
+        )
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)
@@ -3867,37 +3866,32 @@ def test_manager_divide_by_coord_child_refresh_and_code(
         assert any("Divide by Coordinate" in line for line in derivation)
 
         copied: list[str] = []
-        monkeypatch.setattr(
-            erlab.interactive.utils,
-            "copy_to_clipboard",
-            lambda text: copied.append(text) or text,
-        )
-        monkeypatch.setattr(
-            manager,
-            "_prompt_replay_input_name",
-            lambda _node: "source_data",
-        )
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["source_data"] = ToolsNamespace(manager).checkpoint(key)
+            return "source_data"
+
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
         trigger_menu_action(menu, manager._metadata_copy_full_action)
 
-        namespace = _exec_generated_code(
-            copied[-1], {"source_data": data.copy(deep=True)}
-        )
-        xr.testing.assert_identical(
-            namespace["derived"].rename(None), expected.rename(None)
-        )
+        namespace = _exec_generated_code(copied.pop(), inputs)
+        xr.testing.assert_identical(namespace["divided"], expected)
 
-        updated = data.copy(deep=True)
-        updated.data = np.asarray(updated.data) * 2
+        updated = (data * 2).assign_coords(mesh_current=("x", [4.0, 2.0, 1.0]))
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
+        assert graph.is_stale(child_uid)
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        manager.refresh_revision_button.click()
+        assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            (updated / updated.mesh_current).rename(None),
+            child_tool.slicer_area.displayed_data,
+            (updated / updated.mesh_current).rename("scan"),
         )
 
 
@@ -4011,26 +4005,25 @@ def test_manager_assign_attrs_child_refreshes_from_operation(
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
         child_uid = parent._childtool_indices[0]
-        child_node = manager._child_node(child_uid)
         child_tool = manager.get_imagetool(child_uid)
 
-        operation = AssignAttrsOperation(attrs={"source": "new", "flag": True})
-        expected = operation.apply(data).rename("scan")
-        xr.testing.assert_identical(child_tool.slicer_area._data, expected)
-
-        assert child_node.source_spec is not None
-        operations = [
-            op for op in child_node.source_spec.operations if op.op == "assign_attrs"
-        ]
-        assert operations == [operation]
+        attrs = {"source": "new", "flag": True}
+        expected = data.assign_attrs(attrs)
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        assert graph.entry(child_uid).recipe.operation == AssignAttrsOperation(
+            attrs=attrs
+        )
 
         updated = data.assign_attrs(source="updated", count=2)
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
+        assert graph.is_stale(child_uid)
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        graph.refresh(child_uid)
+        assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            operation.apply(updated).rename(None),
+            child_tool.slicer_area.displayed_data, updated.assign_attrs(attrs)
         )

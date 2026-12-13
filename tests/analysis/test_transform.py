@@ -9,6 +9,7 @@ import xarray.testing
 import erlab.analysis.transform
 from erlab.analysis.transform import (
     _validate_shift_inputs,
+    divide_by_coord,
     rotate,
     shift,
     symmetrize,
@@ -51,6 +52,29 @@ def _symmetrize_nfold_reference(
             ],
             dim="rotation",
         ).mean("rotation", skipna=True)
+
+
+def test_divide_by_coord_keeps_lazy_spectra_and_broadcasts_by_name() -> None:
+    spectra = xr.DataArray(
+        [[2.0, 4.0, 6.0], [4.0, 12.0, 20.0]],
+        dims=("scan", "energy"),
+        coords={"current": ("scan", [2.0, 4.0])},
+        name="intensity",
+    ).chunk({"scan": 1, "energy": 2})
+    result = divide_by_coord(spectra, "current")
+    assert result.chunks == spectra.chunks
+    expected = spectra.compute().copy(data=np.array([[1.0, 2.0, 3.0], [1.0, 3.0, 5.0]]))
+    xr.testing.assert_identical(result.compute(), expected)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [(0.0, "zero"), (1j, "real numbers"), (np.timedelta64(1, "s"), "real numbers")],
+)
+def test_divide_by_coord_rejects_invalid_divisors(value, message) -> None:
+    data = xr.DataArray([1.0, 2.0], dims="x", coords={"current": value})
+    with pytest.raises(ValueError, match=message):
+        divide_by_coord(data, "current")
 
 
 @pytest.mark.parametrize("use_dask", [False, True], ids=["no_dask", "dask"])

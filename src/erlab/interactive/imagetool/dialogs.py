@@ -4549,24 +4549,9 @@ class CoarsenDialog(DataTransformDialog):
     title = "Coarsen"
     enable_copy = True
     operation_types = (CoarsenOperation,)
-
-    _REDUCERS: tuple[str, ...] = (
-        "all",
-        "any",
-        "count",
-        "max",
-        "mean",
-        "median",
-        "min",
-        "prod",
-        "std",
-        "sum",
-        "var",
-    )
+    _graph_output_name = "coarsened"
 
     def setup_widgets(self) -> None:
-        self._source_data = self.data
-
         dim_group = QtWidgets.QGroupBox("Dimensions")
         dim_layout = QtWidgets.QGridLayout()
         dim_group.setLayout(dim_layout)
@@ -4577,7 +4562,7 @@ class CoarsenDialog(DataTransformDialog):
         self.dim_checks: dict[Hashable, QtWidgets.QCheckBox] = {}
         self.window_spins: dict[Hashable, QtWidgets.QSpinBox] = {}
 
-        for row, dim in enumerate(self._source_data.dims, start=1):
+        for row, dim in enumerate(self.data.dims, start=1):
             check = QtWidgets.QCheckBox(str(dim))
             spin = QtWidgets.QSpinBox()
             spin.setRange(1, 2_147_483_647)
@@ -4612,7 +4597,7 @@ class CoarsenDialog(DataTransformDialog):
         options_layout.addRow("Coordinate Function", self.coord_func_combo)
 
         self.reducer_combo = QtWidgets.QComboBox()
-        self.reducer_combo.addItems(list(self._REDUCERS))
+        self.reducer_combo.addItems(list(CoarsenOperation.reducers))
         self.reducer_combo.setCurrentText("mean")
         options_layout.addRow("Reducer", self.reducer_combo)
 
@@ -4673,6 +4658,41 @@ class CoarsenDialog(DataTransformDialog):
             if not _set_combo_text(combo, value):
                 raise ValueError(f"Option {value!r} is not available")
 
+    def _window_error(self, data: xr.DataArray) -> tuple[str, str] | None:
+        windows = self._selected_windows
+        missing = [dim for dim in windows if dim not in data.dims]
+        if missing:
+            return (
+                "Missing Dimensions",
+                f"Missing dimensions {missing!r}. "
+                "Select dimensions available in all inputs.",
+            )
+        if self.boundary_combo.currentText() == "exact":
+            invalid = [
+                str(dim) for dim, size in windows.items() if data.sizes[dim] % size
+            ]
+            if invalid:
+                return (
+                    "Incompatible Window Size",
+                    "Window sizes must evenly divide the selected dimensions when "
+                    "boundary is exact: "
+                    f"{', '.join(invalid)}. Try trim or pad instead.",
+                )
+        if self.boundary_combo.currentText() == "trim":
+            empty = [
+                str(dim) for dim, size in windows.items() if data.sizes[dim] < size
+            ]
+            if empty:
+                return (
+                    "No Output Blocks",
+                    f"Trim boundary would remove all data along: {', '.join(empty)}.",
+                )
+        return None
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if self.is_batch_mode and (error := self._window_error(data)) is not None:
+            raise ValueError(error[1])
+
     @QtCore.Slot()
     def accept(self) -> None:
         if not self._selected_windows:
@@ -4683,37 +4703,12 @@ class CoarsenDialog(DataTransformDialog):
             )
             return
 
-        if self.boundary_combo.currentText() == "exact":
-            invalid_dims = [
-                str(dim)
-                for dim, window in self._selected_windows.items()
-                if self._source_data.sizes[dim] % window != 0
-            ]
-            if invalid_dims:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "Incompatible Window Size",
-                    "Window sizes must evenly divide the selected dimensions when "
-                    "boundary is exact: "
-                    f"{', '.join(invalid_dims)}. Try trim or pad instead.",
-                )
-                return
-
-        if self.boundary_combo.currentText() == "trim":
-            empty_dims = [
-                str(dim)
-                for dim, window in self._selected_windows.items()
-                if self._source_data.sizes[dim] // window == 0
-            ]
-            if empty_dims:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "No Output Blocks",
-                    "Trim boundary would remove all data along: "
-                    f"{', '.join(empty_dims)}.",
-                )
-                return
-
+        if (
+            not self.is_batch_mode
+            and (error := self._window_error(self.data)) is not None
+        ):
+            QtWidgets.QMessageBox.warning(self, *error)
+            return
         super().accept()
 
 
@@ -4869,6 +4864,7 @@ class SqueezeDialog(DataTransformDialog):
     title = "Squeeze Dimensions"
     enable_copy = True
     operation_types = (SqueezeOperation,)
+    _graph_output_name = "squeezed"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
@@ -4924,7 +4920,10 @@ class SqueezeDialog(DataTransformDialog):
                 "Choose at least one dimension to squeeze.",
             )
             return
-        if len(self._selected_dims) >= self._source_data.ndim:
+        if (
+            not self.is_batch_mode
+            and len(self._selected_dims) >= self._source_data.ndim
+        ):
             QtWidgets.QMessageBox.warning(
                 self,
                 "No Displayable Dimensions",
@@ -5915,20 +5914,15 @@ class DivideByCoordDialog(DataTransformDialog):
     title = "Divide by Coordinate"
     enable_copy = True
     operation_types = (DivideByCoordOperation,)
+    _graph_output_name = "divided"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
         self.coord_combo = QtWidgets.QComboBox()
         self.coord_dims_label = QtWidgets.QLabel()
 
-        data_dims = set(self._source_data.dims)
         for name, coord in self._source_data.coords.items():
-            coord_dims = tuple(coord.dims)
-            if (
-                set(coord_dims).issubset(data_dims)
-                and np.issubdtype(coord.dtype, np.number)
-                and not np.issubdtype(coord.dtype, np.complexfloating)
-            ):
+            if coord.dtype.kind in "iuf":
                 self.coord_combo.addItem(str(name), userData=name)
 
         self.coord_combo.currentIndexChanged.connect(self._update_coord_dims_label)
@@ -5977,18 +5971,19 @@ class DivideByCoordDialog(DataTransformDialog):
                 "Choose a coordinate to divide by.",
             )
             return
-        coord = self._source_data.coords[coord_name]
-        try:
-            DivideByCoordOperation._raise_if_zero(coord)
-        except ValueError:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Zero Coordinate Values",
-                "The selected coordinate contains zero values and cannot be used as a "
-                "divisor.",
-            )
-            return
+        if not self.is_batch_mode:
+            try:
+                erlab.analysis.transform._division_coord(self.data, coord_name)
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(
+                    self, "Invalid Divisor", f"{exc} Choose a different coordinate."
+                )
+                return
         super().accept()
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if self.is_batch_mode:
+            erlab.analysis.transform._division_coord(data, self._selected_coord_name)
 
     def source_transform_operation(
         self,
@@ -6313,6 +6308,7 @@ class SwapDimsDialog(DataTransformDialog):
     title = "Swap Dimensions"
     enable_copy = True
     operation_types = (SwapDimsOperation,)
+    _graph_output_name = "swapped"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
@@ -6394,12 +6390,16 @@ class SwapDimsDialog(DataTransformDialog):
             return
         super().accept()
 
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if self.is_batch_mode:
+            erlab.analysis.transform._validate_swap_coords(data, self._swap_mapping)
+
     def source_transform_operation(
         self,
     ) -> ToolProvenanceOperation:
         if not self._swap_mapping:
             raise ValueError("No dimensions changed")
-        return SwapDimsOperation(mapping=self._swap_mapping)
+        return SwapDimsOperation(mapping=self._swap_mapping, require_coords=True)
 
     def restore_transform_operation(
         self,
@@ -6425,16 +6425,11 @@ class RenameDimsCoordsDialog(DataTransformDialog):
     title = "Rename Coordinates and Dimensions"
     enable_copy = True
     operation_types = (RenameDimsCoordsOperation,)
+    _graph_output_name = "renamed"
 
     def setup_widgets(self) -> None:
-        self._source_data = self.data
-
-        self._rename_sources: list[Hashable] = [*self._source_data.dims]
-        self._rename_sources.extend(
-            name
-            for name in self._source_data.coords
-            if name not in self._source_data.dims
-        )
+        data = self.data
+        self._rename_sources = list(dict.fromkeys((*data.dims, *data.coords)))
 
         self.table = QtWidgets.QTableWidget()
         self.table.setColumnCount(2)
@@ -6482,19 +6477,29 @@ class RenameDimsCoordsDialog(DataTransformDialog):
                 mapping[name] = new_name
         return mapping
 
-    @property
-    def _final_names(self) -> tuple[Hashable, ...]:
+    def _name_error(self, data: xr.DataArray) -> str | None:
         mapping = self._rename_mapping
-        return tuple(mapping.get(name, name) for name in self._rename_sources)
-
-    def _duplicate_final_names(self) -> list[Hashable]:
+        sources = dict.fromkeys((*data.dims, *data.coords))
+        missing = [name for name in mapping if name not in sources]
+        if missing:
+            return (
+                f"Names {missing!r} are missing. Select names available in all inputs."
+            )
         seen: set[Hashable] = set()
         duplicates: list[Hashable] = []
-        for name in self._final_names:
+        for source in sources:
+            name = mapping.get(source, source)
             if name in seen and name not in duplicates:
                 duplicates.append(name)
             seen.add(name)
-        return duplicates
+        if duplicates:
+            duplicate_text = ", ".join(str(name) for name in duplicates)
+            return f"Names must be unique after renaming: {duplicate_text}."
+        return None
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if self.is_batch_mode and (error := self._name_error(data)) is not None:
+            raise ValueError(error)
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -6507,10 +6512,7 @@ class RenameDimsCoordsDialog(DataTransformDialog):
             )
             return
 
-        empty_names = [
-            str(name) for name, new_name in mapping.items() if new_name == ""
-        ]
-        if empty_names:
+        if "" in mapping.values():
             QtWidgets.QMessageBox.warning(
                 self,
                 "Empty Name",
@@ -6518,14 +6520,11 @@ class RenameDimsCoordsDialog(DataTransformDialog):
             )
             return
 
-        duplicates = self._duplicate_final_names()
-        if duplicates:
-            duplicate_text = ", ".join(str(name) for name in duplicates)
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Duplicate Names",
-                f"Names must be unique after renaming: {duplicate_text}.",
-            )
+        if (
+            not self.is_batch_mode
+            and (error := self._name_error(self.data)) is not None
+        ):
+            QtWidgets.QMessageBox.warning(self, "Duplicate Names", error)
             return
 
         super().accept()
@@ -7053,6 +7052,7 @@ def _attr_values_equal(left: typing.Any, right: typing.Any) -> bool:
 class AssignAttrsDialog(DataTransformDialog):
     title = "Attribute Editor"
     operation_types = (AssignAttrsOperation,)
+    _graph_output_name = "updated"
 
     def setup_widgets(self) -> None:
         self._original_attrs = dict(self.data.attrs)

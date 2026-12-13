@@ -167,10 +167,17 @@ ImageTool transformation dialogs use {guilabel}`Result Placement`:
 - {guilabel}`Replace Current` replaces the data in the active ImageTool and retains
   the earlier data and recorded steps in its history.
 
-For {guilabel}`Rotate`, {guilabel}`Symmetrize`, {guilabel}`Rotational Symmetrize`,
-{guilabel}`Sort By`, {guilabel}`Thin`, {guilabel}`Aggregate` and {guilabel}`Leading Edge`,
-child and top-level results both follow the displayed input, including accepted
-filters. Refresh uses the current input with the recorded settings. For example,
+For the following operations, child and top-level results both follow the
+displayed input, including accepted filters.
+
+- {guilabel}`Rotate`, {guilabel}`Symmetrize` and {guilabel}`Rotational Symmetrize`
+- {guilabel}`Sort By`, {guilabel}`Thin`, {guilabel}`Aggregate`, {guilabel}`Leading Edge`
+  and {guilabel}`Coarsen`
+- {guilabel}`Divide by Coordinate`, {guilabel}`Squeeze Dimensions` and
+  {guilabel}`Swap Dimensions`
+- {guilabel}`Rename Coordinates and Dimensions` and {guilabel}`Attribute Editor`
+
+Refresh uses the current input with the recorded settings. For example,
 if a scan's temperature coordinates change, {guilabel}`Sort By` uses the new
 temperatures in the original sort direction.
 
@@ -180,8 +187,13 @@ shown in its own window when you start the operation. For {guilabel}`Aggregate`
 and {guilabel}`Leading Edge`, select dimensions that all inputs have in common.
 Leave at least one dimension in each result. For {guilabel}`Leading Edge`,
 each scan can have its own coordinate grid. The coordinate values must be
-real, finite and unique within each scan. If any calculation or window update
-fails, the Manager keeps all selected rows unchanged.
+real, finite and unique within each scan.
+
+The Manager checks the settings against each selected row. For example,
+{guilabel}`Divide by Coordinate` uses each scan's own coordinate values.
+If a scan has a zero divisor, the error identifies that scan. Choose a different
+coordinate or remove the scan from the selection. If a check, calculation or
+window update fails, the Manager keeps all selected rows unchanged.
 
 (imagetool-manager-workspace-properties)=
 
