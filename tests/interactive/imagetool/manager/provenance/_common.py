@@ -22,10 +22,12 @@ from erlab._provenance._model import (
     FileReplayCall,
     ReplayStep,
     ScriptInput,
+    ScriptInputDataRole,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     file_load,
     full_data,
+    recipe,
 )
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive._fit2d import Fit2DTool
@@ -57,6 +59,32 @@ def _authorize_local_edit(
 ):
     del edited_entries
     yield _authorize_execution(entries)
+
+
+def _legacy_two_input_spec(
+    manager,
+    targets: Sequence[int | str],
+    operation: ToolProvenanceOperation,
+    *,
+    active_name: str,
+    input_names: tuple[str, str],
+    detached_input_uid: str | None = None,
+    data_role: ScriptInputDataRole = "displayed",
+) -> ToolProvenanceSpec:
+    """Construct a saved Shift or interpolation from before graph submission."""
+    (slot,) = operation.input_slots()
+    return recipe(
+        ReplayStep(operation=operation, input_bindings={slot: input_names[1]}),
+        start_label=operation.derivation_label(),
+        active_name=active_name,
+        script_inputs=manager._lineage_controller._multi_input_script_inputs(
+            targets,
+            detached_input_uid=detached_input_uid,
+            data_role=data_role,
+            input_names=input_names,
+        ),
+        primary_input=input_names[0],
+    )
 
 
 def _manager_provenance_file_spec(path: pathlib.Path):

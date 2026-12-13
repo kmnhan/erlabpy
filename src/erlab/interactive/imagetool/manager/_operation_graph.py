@@ -31,6 +31,7 @@ from erlab._provenance._files import (
     _load_provenance_from_file_details,
 )
 from erlab._provenance._model import (
+    FileDataSelection,
     FileLoadSource,
     FileReplayCall,
     ReplayStep,
@@ -227,6 +228,30 @@ class _ManagedOperations:
                 self.manager._node_for_target(entry_ids[entry.entry_id])
             )
 
+    def _legacy_file_load(self, node: _ManagedWindowNode) -> FileLoad | None:
+        """Use a plain file record for Reload without claiming a verified version."""
+        spec = node.provenance_spec
+        if spec is None or spec.kind != "file" or spec.steps or node.has_source_binding:
+            return None
+        source = spec.file_load_source
+        if source is None or (call := source.replay_call) is None:
+            return None
+        target = call.target.replace(":", ".")
+        if call.kind != "callable" or target not in _SUPPORTED_CALLABLE_LOADERS:
+            return None
+        if call.selection.kind == "parsed_index":
+            # Only a one-array loader has an unambiguous index without reading
+            # the file again. A Dataset needs its original variable name.
+            if (
+                target not in {"xarray.load_dataarray", "xarray.open_dataarray"}
+                or call.selection.value != 0
+            ):
+                return None
+            call = call.model_copy(
+                update={"selection": FileDataSelection(kind="dataarray")}
+            )
+        return FileLoad(self.graph.file_source(source.path), call)
+
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
     ) -> None:
@@ -276,7 +301,13 @@ class _ManagedOperations:
                 display=display,
             )
         else:
-            self.graph.adopt_checkpoint(uid, source_key, source_data, display=display)
+            self.graph.adopt_checkpoint(
+                uid,
+                source_key,
+                source_data,
+                file_load=self._legacy_file_load(node),
+                display=display,
+            )
             self.graph.set_checkpoint_stale(uid, stale=node.source_state != "fresh")
         if display is not None:
             self._retain_host_revision(source_key, uid)

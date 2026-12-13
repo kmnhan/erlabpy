@@ -47,6 +47,7 @@ from tests.interactive.imagetool.manager.helpers import (
 )
 from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_local_edit,
+    _legacy_two_input_spec,
     _manager_replay_file_spec,
 )
 
@@ -1332,16 +1333,14 @@ def test_manager_repeated_shift_restores_primary_checkpoints_after_sources_close
         normalized_spec = node.provenance_spec
         for _ in range(2):
             current = node.data_for_role("source")
-            spec = manager._multi_input_operation_provenance(
+            spec = _legacy_two_input_spec(
+                manager,
                 (target, auxiliary),
-                operation=ShiftFromInputOperation(along="eV", negate=False),
+                ShiftFromInputOperation(along="eV", negate=False),
                 active_name="shifted",
-                start_label="Shift ImageTool data",
                 detached_input_uid=node.uid,
                 data_role="source",
                 input_names=("data", "shift"),
-                primary_input="data",
-                input_bindings={"shift": "shift"},
             )
             shifted = erlab.analysis.transform.shift(current, correction, along="eV")
             node.replace_with_detached_data(shifted, spec, replay_source_data=current)
@@ -1415,16 +1414,14 @@ def test_manager_recorded_input_edit_uses_captured_data_and_open_input_is_indepe
             show=False,
         )
         node = manager._node_for_target(target)
-        spec = manager._multi_input_operation_provenance(
+        spec = _legacy_two_input_spec(
+            manager,
             (target, auxiliary),
-            operation=ShiftFromInputOperation(along="eV", negate=False),
+            ShiftFromInputOperation(along="eV", negate=False),
             active_name="shifted",
-            start_label="Shift ImageTool data",
             detached_input_uid=node.uid,
             data_role="source",
             input_names=("data", "shift"),
-            primary_input="data",
-            input_bindings={"shift": "shift"},
         )
         expected = erlab.analysis.transform.shift(data, correction, along="eV")
         node.replace_with_detached_data(expected, spec, replay_source_data=data)

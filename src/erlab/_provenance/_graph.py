@@ -2132,6 +2132,13 @@ class ProvenanceGraph:
             uid: self._sources(recipe, staged=result.revisions)
             for uid, recipe in recipes.items()
         }
+        if self._closed:
+            # A Reload can turn a closed file input into an owned earlier step.
+            for uid, staged in result.entries.items():
+                if uid not in sources and uid not in result.retained_recipes:
+                    effective = result.revisions[staged.source[0]].recipe
+                    if effective is not self._entries[uid].recipe:
+                        sources[uid] = self._sources(effective, staged=result.revisions)
         source_changes = set()
         display_changes = set()
         for target, value in result.entries.items():
@@ -2253,6 +2260,23 @@ class ProvenanceGraph:
             historical |= self._pending_application_changed(stored.recipe, applied)
         return historical
 
+    def _reload_binding(self, binding: Binding) -> Binding:
+        """Reload a closed file without reopening its window or changing siblings."""
+        if not isinstance(binding, Follow) or binding.entry_id not in self._closed:
+            return binding
+        stored = self._closed[binding.entry_id][binding.role]
+        step = stored.recipe
+        # Include casts and filters owned by this file. A closed calculation
+        # that followed other windows keeps the value last shown.
+        while isinstance(step, Recipe) and len(step._captured.inputs) == 1:
+            source = step._captured.inputs[0][1]
+            if not isinstance(source, EarlierStep):
+                break
+            step = self._earlier_recipe(source)
+        if isinstance(step, FileLoad):
+            return EarlierStep(stored.record.revision_id)
+        return binding
+
     def _plan_input(
         self, binding: Binding, *, mode: _Mode, reloaded_uids: Collection[str]
     ) -> _Action:
@@ -2332,6 +2356,13 @@ class ProvenanceGraph:
                 if binding in requested
                 else self._plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
             )
+            if mode == "reload" and self._closed and isinstance(step, Recipe):
+                inputs_for_reload = tuple(
+                    (slot, self._reload_binding(source))
+                    for slot, source in step._captured.inputs
+                )
+                if inputs_for_reload != step._captured.inputs:
+                    step = step._with_inputs(inputs_for_reload)
             if mode == "refresh" and isinstance(step, FileLoad):
                 # Refresh can evaluate derived steps at the file version already loaded.
                 revision = (

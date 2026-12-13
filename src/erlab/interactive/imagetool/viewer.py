@@ -349,6 +349,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         plotdata_cls=None,
         options_model: AppOptions | None = None,
         _in_manager: bool = False,
+        _defer_initial_update: bool = True,
         _defer_state_refresh: bool = False,
         _defer_secondary_plots: bool = False,
         _workspace_load_profiler: typing.Any = None,
@@ -374,7 +375,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.initialize_actions()
 
         self._in_manager: bool = _in_manager  #: Internal flag for tools inside manager
-        self._update_delayed: bool = _in_manager  #: Internal flag for delayed updates
+        # Visible results can render before the controls connect. Hidden windows
+        # defer this work until the Manager needs a preview or shows the window.
+        self._update_delayed = _in_manager and _defer_initial_update
         self._defer_dask_point_value_readout: bool = False
         self._workspace_dask_refresh_scheduled = False
         self._workspace_pending_dask_refresh: (

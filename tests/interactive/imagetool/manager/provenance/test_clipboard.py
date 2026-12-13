@@ -75,6 +75,7 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_local_edit,
     _fake_edit_controller,
     _fake_edit_node,
+    _legacy_two_input_spec,
     _manager_replay_file_spec,
     _provenance_paste_test_data,
     _set_provenance_steps_clipboard,
@@ -1743,15 +1744,13 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         source_index = manager.add_imagetool(source_tool, show=False)
         shift_index = manager.add_imagetool(shift_tool, show=False)
         shift_node = manager._node_for_target(shift_index)
-        bound_spec = manager._multi_input_operation_provenance(
+        bound_spec = _legacy_two_input_spec(
+            manager,
             (source_index, shift_index),
-            operation=operation,
+            operation,
             active_name="shifted",
-            start_label="Shift ImageTool data",
             data_role="source",
             input_names=("data", shift_name),
-            primary_input="data",
-            input_bindings={"shift": shift_name},
         )
         source_expected = erlab.analysis.transform.shift(
             source_data, -shift_data, along="eV"
@@ -1897,14 +1896,12 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         ]
         target_node = manager._node_for_target(indices[1])
         destination_node = manager._node_for_target(indices[2])
-        spec = manager._multi_input_operation_provenance(
+        spec = _legacy_two_input_spec(
+            manager,
             indices[:2],
-            operation=operation,
+            operation,
             active_name="interpolated",
-            start_label="Interpolate ImageTool data",
             input_names=("data", "target"),
-            primary_input="data",
-            input_bindings={"target": "target"},
         )
         child_uid = manager.add_imagetool_child(
             erlab.interactive.imagetool.ImageTool(
@@ -2136,15 +2133,13 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             provenance_spec=auxiliary_spec,
         )
         auxiliary_node = manager._node_for_target(auxiliary)
-        bound_spec = manager._multi_input_operation_provenance(
+        bound_spec = _legacy_two_input_spec(
+            manager,
             (primary, auxiliary),
-            operation=ShiftFromInputOperation(along="eV", negate=False),
+            ShiftFromInputOperation(along="eV", negate=False),
             active_name="shifted",
-            start_label="Shift sample data",
             data_role="source",
             input_names=("prepared", "correction"),
-            primary_input="prepared",
-            input_bindings={"shift": "correction"},
         )
         captured_revision = auxiliary_node.current_revision_id
         assert captured_revision is not None

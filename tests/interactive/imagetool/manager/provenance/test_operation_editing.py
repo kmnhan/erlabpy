@@ -95,6 +95,7 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_local_edit,
     _fake_edit_controller,
     _fake_edit_node,
+    _legacy_two_input_spec,
     _manager_provenance_file_spec,
     _manager_replay_file_spec,
     _set_aggregate,
@@ -569,7 +570,7 @@ def test_manager_edit_concat_preserves_bound_inputs(
                 xr.testing.assert_identical(node.current_source_data(), expected)
                 code = current.display_code()
                 namespace = _exec_generated_code(
-                    code, {"data_0": inputs[0], "data_1": inputs[1]}
+                    code, {"data": inputs[0], "other_0": inputs[1]}
                 )
                 xr.testing.assert_identical(namespace["derived"], expected)
         for index, data in enumerate(inputs):
@@ -1334,15 +1335,13 @@ def test_manager_edit_interpolation_modes_and_target_binding(
         source = manager._node_for_target(indices[0])
         target = manager._node_for_target(indices[2])
         if source_kind == "bound":
-            spec = manager._multi_input_operation_provenance(
+            spec = _legacy_two_input_spec(
+                manager,
                 indices[:2],
-                operation=initial,
+                initial,
                 active_name="interpolated",
-                start_label="Interpolate ImageTool data",
                 detached_input_uid=source.uid,
                 input_names=("data", "target"),
-                primary_input="data",
-                input_bindings={"target": "target"},
             )
             transformed = initial.apply_with_inputs(data, {"target": targets[0]})
         else:
@@ -1488,15 +1487,13 @@ def test_manager_edit_interpolation_retains_recorded_target(
             for value in (data, target_data)
         ]
         source = manager._node_for_target(indices[0])
-        spec = manager._multi_input_operation_provenance(
+        spec = _legacy_two_input_spec(
+            manager,
             indices,
-            operation=operation,
+            operation,
             active_name="interpolated",
-            start_label="Interpolate ImageTool data",
             detached_input_uid=source.uid,
             input_names=("data", "target"),
-            primary_input="data",
-            input_bindings={"target": "target"},
         )
         spec = spec.with_replay_inputs(
             tuple(
@@ -1653,15 +1650,13 @@ def test_manager_interpolation_edit_keeps_other_steps_target_binding(
         ]
         source = manager._node_for_target(indices[0])
         second_node = manager._node_for_target(indices[2])
-        spec = manager._multi_input_operation_provenance(
+        spec = _legacy_two_input_spec(
+            manager,
             indices[:2],
-            operation=operation,
+            operation,
             active_name="interpolated",
-            start_label="Interpolate ImageTool data",
             detached_input_uid=source.uid,
             input_names=("data", "target"),
-            primary_input="data",
-            input_bindings={"target": "target"},
         )
         if script_consumer:
             spec = spec.append_operations(

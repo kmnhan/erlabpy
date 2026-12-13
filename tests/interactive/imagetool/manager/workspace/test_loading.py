@@ -372,7 +372,10 @@ def test_workspace_uid_reservation_includes_failed_requirement_nodes() -> None:
     loader._manager = types.SimpleNamespace(
         _tool_graph=types.SimpleNamespace(
             nodes={"loaded": object(), "failed": object()}
-        )
+        ),
+        _lineage_controller=types.SimpleNamespace(
+            _provenance_source_uids=lambda nodes: set()
+        ),
     )
     manifest = {
         "nodes": [
@@ -417,7 +420,10 @@ def test_workspace_reserved_uid_metadata_keeps_saved_target_mapping() -> None:
 def test_workspace_uid_reservation_validates_manifest_and_requirement_uids() -> None:
     loader = object.__new__(workspace_loading._WorkspaceLoader)
     loader._manager = types.SimpleNamespace(
-        _tool_graph=types.SimpleNamespace(nodes={"used": object()})
+        _tool_graph=types.SimpleNamespace(nodes={"used": object()}),
+        _lineage_controller=types.SimpleNamespace(
+            _provenance_source_uids=lambda nodes: set()
+        ),
     )
     requirement = _WorkspaceScriptRequirement(
         script_name="analysis.py",
@@ -6250,12 +6256,14 @@ def test_workspace_import_keeps_closed_sources_detached(
         manager.remove_imagetool(source_index)
         manager._workspace_controller.saving._save_workspace_document(path)
 
+    unrelated = tmp_path / "unrelated.itws"
     with manager_context() as manager:
         unrelated_index = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data + 100, _in_manager=True),
             show=False,
             uid=source_uid,
         )
+        manager._workspace_controller.saving._save_workspace_document(unrelated)
         assert manager._workspace_controller.loading._load_workspace_file(
             path, replace=False, associate=False, mark_dirty=True, select=False
         )
@@ -6274,3 +6282,16 @@ def test_workspace_import_keeps_closed_sources_detached(
         xr.testing.assert_identical(
             manager._node_for_target(unrelated_index).current_source_data(), data + 100
         )
+
+    # Reversing the import order must leave the original source closed, too.
+    with manager_context() as manager:
+        load = manager._workspace_controller.loading._load_workspace_file
+        assert load(path, replace=True, associate=False, mark_dirty=False, select=False)
+        derived = manager._node_for_target(1)
+        assert derived.provenance_spec.script_inputs[0].node_uid == source_uid
+        assert load(
+            unrelated, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        assert source_uid not in manager._tool_graph.nodes
+        assert manager._lineage_controller._reload_script_derived_target(1)
+        xr.testing.assert_identical(derived.current_source_data(), data + 1)

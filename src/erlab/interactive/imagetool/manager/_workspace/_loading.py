@@ -1547,7 +1547,12 @@ class _WorkspaceLoader:
                         manifest_uids.add(uid)
                         incoming_uids.append(uid)
 
-        used = set(self._manager._tool_graph.nodes)
+        nodes = self._manager._tool_graph.nodes
+        used = set(nodes)
+        # Imported windows must not become live inputs of the open document.
+        used.update(
+            self._manager._lineage_controller._provenance_source_uids(nodes.values())
+        )
         reserved: dict[str, str] = {}
         for saved_uid in incoming_uids:
             candidate = saved_uid
@@ -2040,19 +2045,21 @@ class _WorkspaceLoader:
         self,
         manifest: Mapping[str, typing.Any] | None,
         targets: Mapping[str, int | str],
+        *,
+        replace: bool,
     ) -> None:
         operations = self._manager._operations
         lineage = self._manager._lineage_controller
         payload = None if manifest is None else manifest.get("operation_graph")
         if payload is None:
-            lineage._rebase_loaded_workspace_dependency_refs(targets)
+            lineage._rebase_loaded_workspace_dependency_refs(targets, replace=replace)
             return
         from erlab._provenance._document import GraphDocument
 
         document = GraphDocument.model_validate(payload)
         collisions = document.revisions.keys() & operations.graph.revision_ids
         uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
-            targets, fork_revisions=collisions
+            targets, replace=replace, fork_revisions=collisions
         )
         # Some virtual graph revisions have no legacy metadata to rebase.
         ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}
@@ -2345,7 +2352,9 @@ class _WorkspaceLoader:
             if loaded_count == 0 and self._skipped_workspace_nodes:
                 self._raise_no_workspace_windows_loaded()
             with profiler.stage("link/layout restore"):
-                self._restore_workspace_dependencies(manifest, loaded_targets_by_uid)
+                self._restore_workspace_dependencies(
+                    manifest, loaded_targets_by_uid, replace=replace
+                )
                 self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
             if replace:
                 with profiler.stage("link/layout restore"):
@@ -2576,7 +2585,7 @@ class _WorkspaceLoader:
                     self._raise_no_workspace_windows_loaded()
                 with profiler.stage("link/layout restore"):
                     self._restore_workspace_dependencies(
-                        manifest, loaded_targets_by_uid
+                        manifest, loaded_targets_by_uid, replace=replace
                     )
                     self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
                 if replace:

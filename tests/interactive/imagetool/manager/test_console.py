@@ -2943,8 +2943,8 @@ def test_manager_concat_records_dependencies_and_handles_removed_inputs(
         provenance = concat_wrapper.provenance_spec
         assert provenance is not None
         assert [source.name for source in provenance.script_inputs] == [
-            "data_0",
-            "data_1",
+            "data",
+            "other_0",
         ]
         assert [source.node_uid for source in provenance.script_inputs] == [
             manager._tool_graph.root_wrappers[0].uid,
@@ -2955,12 +2955,12 @@ def test_manager_concat_records_dependencies_and_handles_removed_inputs(
             manager._tool_graph.root_wrappers[1].snapshot_token,
         ]
         assert isinstance(provenance.operations[-1], ConcatOperation)
-        assert provenance.primary_input == "data_0"
-        assert provenance.steps[-1].input_bindings == {"other_0": "data_1"}
+        assert provenance.primary_input == "data"
+        assert provenance.steps[-1].input_bindings == {"other_0": "other_0"}
         assert provenance_code_trust_entries(provenance, location_prefix="concat") == ()
         code = provenance.display_code()
         assert code is not None
-        namespace = _exec_generated_code(code, {"data_0": data0, "data_1": data1})
+        namespace = _exec_generated_code(code, {"data": data0, "other_0": data1})
         xr.testing.assert_identical(namespace["derived"], expected_raw)
         assert manager.dependency_status_for_uid(concat_wrapper.uid) == "current"
 
@@ -3007,7 +3007,7 @@ def test_manager_concat_records_dependencies_and_handles_removed_inputs(
 
 @pytest.mark.parametrize("replace", [False, True])
 def test_manager_concat_preserves_three_input_order(
-    qtbot, accept_dialog, manager_context, replace
+    qtbot, accept_dialog, manager_context, monkeypatch, tmp_path, replace
 ) -> None:
     inputs = [
         xr.DataArray(
@@ -3030,6 +3030,11 @@ def test_manager_concat_preserves_three_input_order(
             manager.add_imagetool(
                 erlab.interactive.imagetool.ImageTool(data), show=False
             )
+        area = manager.get_imagetool(0).slicer_area
+        area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+        )
+        assert not area.displayed_data.identical(inputs[0])
         select_tools(manager, [0, 1, 2])
 
         def configure(dialog: _ConcatDialog) -> None:
@@ -3046,20 +3051,44 @@ def test_manager_concat_preserves_three_input_order(
         target = 1 if replace else 3
         node = manager._node_for_target(target)
         xr.testing.assert_identical(node.current_source_data(), expected)
-        provenance = node.provenance_spec
-        assert provenance is not None
-        assert provenance.primary_input == "data_0"
-        assert provenance.steps[0].input_bindings == {
-            "other_0": "data_1",
-            "other_1": "data_2",
-        }
-        assert provenance_code_trust_entries(provenance, location_prefix="concat") == ()
-        code = provenance.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(
-            code, dict(zip(("data_0", "data_1", "data_2"), inputs, strict=True))
+        uid = node.uid
+        graph = manager._operations.graph
+        recorded = graph.revision(graph.source_revision(uid)).producer
+        assert isinstance(recorded.operation, ConcatOperation)
+        assert [name for name, _ in recorded.inputs] == ["data", "other_0", "other_1"]
+        for (_, key), data in zip(recorded.inputs, inputs, strict=True):
+            xr.testing.assert_identical(graph.data(key), data)
+
+        area.replace_source_data(inputs[0] + 10)
+        qtbot.wait_until(lambda: graph.is_stale(uid))
+        manager.remove_imagetool(2)
+        workspace = tmp_path / "concat.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
         )
-        xr.testing.assert_identical(namespace["derived"], expected)
+        manager.get_imagetool(uid)
+        node = manager._node_for_target(uid)
+        manager._set_metadata_node(node)
+        xr.testing.assert_identical(node.current_source_data(), expected)
+        namespace = {}
+
+        def checkpoint_name(key, reserved):
+            name = f"input_{len(namespace)}"
+            namespace[name] = manager_console.ToolsNamespace(manager).checkpoint(key)
+            return name
+
+        copied = []
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint_name)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._metadata_copy_full_action.trigger()
+        replayed = _exec_generated_code(copied.pop(), namespace)
+        xr.testing.assert_identical(replayed["derived"], expected)
+
+        manager.refresh_revision_button.click()
+        refreshed = xr.concat([inputs[0] + 10, *inputs[1:]], dim="scan")
+        xr.testing.assert_identical(node.current_source_data(), refreshed)
 
 
 def test_manager_concat_cancel_preserves_sources(qtbot, accept_dialog, manager_context):
@@ -3080,9 +3109,9 @@ def test_manager_concat_cancel_preserves_sources(qtbot, accept_dialog, manager_c
         ] == before
 
 
-@pytest.mark.parametrize("replace", [False, True])
-def test_manager_concat_invalid_options_preserve_sources(
-    accept_dialog, manager_context, monkeypatch, replace
+@pytest.mark.parametrize("failure", ["options", "replace_options", "open"])
+def test_manager_concat_failure_preserves_sources(
+    accept_dialog, manager_context, monkeypatch, failure
 ) -> None:
     data = xr.DataArray(np.ones((2, 3)), dims=("y", "x"))
     errors = []
@@ -3099,12 +3128,20 @@ def test_manager_concat_invalid_options_preserve_sources(
         select_tools(manager, [0, 1])
         before = [manager._node_for_target(index).snapshot_token for index in (0, 1)]
 
+        def fail_open(*args, **kwargs):
+            raise RuntimeError("Could not open the new ImageTool")
+
+        if failure == "open":
+            monkeypatch.setattr(manager, "add_imagetool", fail_open)
+
         def configure(dialog: _ConcatDialog) -> None:
-            dialog._coords_combo.setCurrentText("different")
+            dialog._dim_line.setText("scan")
+            if failure != "open":
+                dialog._coords_combo.setCurrentText("different")
             dialog._sources_combo.setCurrentIndex(
                 dialog._sources_combo.findData(_ConcatDialog._SOURCES_REMOVE)
             )
-            if replace:
+            if failure == "replace_options":
                 dialog._result_combo.setCurrentIndex(
                     dialog._result_combo.findData(_ConcatDialog._RESULT_REPLACE)
                 )
@@ -3112,6 +3149,7 @@ def test_manager_concat_invalid_options_preserve_sources(
         accept_dialog(manager.concat_action.trigger, pre_call=configure)
         assert len(errors) == 1
         assert manager.ntools == 2
+        assert not manager._operations.graph.entry_ids
         assert [
             manager._node_for_target(index).snapshot_token for index in (0, 1)
         ] == before
@@ -3242,10 +3280,10 @@ def test_manager_concat_can_replace_source_tool_and_preserve_children(
             None,
             manager._tool_graph.root_wrappers[1].snapshot_token,
         ]
-        assert replacement_provenance.script_inputs[
-            0
-        ].parsed_provenance_spec() == to_replay_provenance_spec(old_root_provenance)
         captured = replacement_provenance.script_inputs[0]
+        assert manager._provenance_revisions.input_producer(
+            captured
+        ) == to_replay_provenance_spec(old_root_provenance)
         assert captured.revision_id is not None
         assert not captured.follow_source
         assert replacement_wrapper.replay_source_data is None
@@ -3357,6 +3395,47 @@ def test_manager_concat_replace_can_remove_unpreserved_sources(
             manager.get_imagetool(child_uid).slicer_area.data,
             expected,
         )
+
+
+def test_manager_concat_remove_preserves_replacement_branch(
+    accept_dialog, manager_context
+):
+    def window(offset):
+        data = xr.DataArray(
+            np.full((2, 3), offset, dtype=float),
+            dims=("y", "x"),
+            coords={"y": [0, 1], "x": [0, 1, 2], "scan": float(offset)},
+        )
+        return erlab.interactive.imagetool.ImageTool(data, _in_manager=True)
+
+    with manager_context() as manager:
+        manager.add_imagetool(window(0), show=False)
+        manager.add_imagetool(window(1), show=False)
+        replacement = manager.add_imagetool_child(window(2), 0, show=False)
+        child = manager.add_imagetool_child(window(3), replacement, show=False)
+        select_tools(manager, [0, 1])
+        select_child_tool(manager, replacement)
+        select_child_tool(manager, child)
+
+        def configure(dialog):
+            dialog._dim_line.setText("scan")
+            dialog._result_combo.setCurrentIndex(
+                dialog._result_combo.findData(_ConcatDialog._RESULT_REPLACE)
+            )
+            dialog._replace_target_combo.setCurrentIndex(
+                dialog._replace_target_combo.findData(replacement)
+            )
+            dialog._sources_combo.setCurrentIndex(
+                dialog._sources_combo.findData(_ConcatDialog._SOURCES_REMOVE)
+            )
+
+        accept_dialog(manager.concat_action.trigger, pre_call=configure)
+        assert list(manager._tool_graph.root_wrappers) == [0]
+        parent = manager._node_for_target(0)
+        assert parent._childtool_indices == [replacement]
+        node = manager._node_for_target(replacement)
+        assert node._childtool_indices == [child]
+        assert node.current_source_data().sizes["scan"] == 4
 
 
 def test_manager_concat_uses_unfiltered_source_data(

@@ -7,13 +7,13 @@ contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all views
-that a graph Reload would replace. Next, submit Concatenate through the graph,
-then move a family of ordinary transforms together. Review what code these
-changes remove before expanding the framework again.
+that a graph Reload would replace. Concatenate uses graph submission. Next,
+move a family of ordinary transforms together and compare the cost of the
+two migrations.
 
-## Starting point
+## Migration status
 
-At `0a6490f4a` the Qt-free graph, shared call definitions and Manager commands
+The Qt-free graph, shared call definitions and Manager commands
 are in use. Migration is partial. Track two decisions separately for each
 action. What defines the calculation for execution and Python export? Who
 selects its inputs and publishes the result?
@@ -22,12 +22,12 @@ selects its inputs and publishes the result?
 | --- | --- | --- |
 | Interpolate → From ImageTool | One public `interp_like` call | Submits the displayed scan and target to the graph. |
 | Shift with an offset ImageTool | Separate execution and Python methods still implement the sign choice | Submits both source arrays to the graph. |
-| Concatenate | One ordered `xr.concat` call | The dialog still gathers arrays, computes the result and builds a legacy record. |
+| Concatenate | One ordered `xr.concat` call | Submits each unfiltered input in order. The destination is independent of that order. |
 | Ordinary transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 53 operations and the `source_view` marker at this revision. Twelve use
-the shared call or assignment classes. Two production dialogs call
+lists 53 operations and the `source_view` marker. Twelve use
+the shared call or assignment classes. Three production actions use
 [`submit`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
 directly. Track adoption separately at each level. A dialog, editor or worker
 can still choose its own inputs after its operation has a shared definition.
@@ -60,31 +60,34 @@ The tests cover the file window, the upstream scan, the result grid, the
 menu and the Changed badge. They also check that a new file window can
 reload again. A legacy prerequisite can still publish separately.
 
-### 2. Submit Concatenate through the graph
+### 2. Concatenate (complete)
 
-[`ConcatOperation`](../../src/erlab/_provenance/_operations/_analysis.py)
-already describes the calculation. Change
 [`_ConcatDialog.accept`](../../src/erlab/interactive/imagetool/manager/_dialogs.py)
-to submit ordered source bindings and a separate destination. Remove its
-precomputation, notebook naming, provenance assembly and duplicate publication
-paths. Preserve the existing options and code approvals.
+submits ordered source bindings to [`ConcatOperation`](../../src/erlab/_provenance/_operations/_analysis.py).
+The graph evaluates and publishes once. The dialog retains option validation,
+the choice of destination and removal of sources after success. It protects
+the replacement, its descendants and its ancestors. It no longer assembles
+a second recipe, names notebook variables or publishes each placement itself.
 
-- Select three distinct rows with a filter that makes source and display
-  differ. Open a new result, then repeat with **Replace Source Tool** on the
-  second row. Compare both with one independent `xr.concat` expectation in
-  selection order. Check repeated inputs A, B, A at the binding level.
-- Exercise **Keep Source Tools** and **Remove Source Tools**. Only remove
-  sources after success. Protect the replacement, its descendants and any
-  ancestor needed to keep it. Failure or cancellation must leave inputs intact.
-- Check the recorded operands, executed Copy Full Code and the next update
-  after reopen. Include a retained input after its window closes.
+- Tests compare three ordered, filtered inputs with an independent
+  `xr.concat`, including replacement of the second row. They cover source
+  removal, repeated operands, cancellation, invalid options, failure to open a
+  result, executed Python and Refresh after closing an input and reopening.
+- Refresh uses the last accepted values of closed inputs. Reload can read a
+  closed file once and keep its new revision with the requesting branch.
+  Pins and other results retain their data. A plain, replayable older xarray
+  record without a file version still needs a checkpoint for Python export.
+  A closed calculation that depends on other live windows retains its last
+  displayed result.
+- Reopening an isolated workspace preserves closed input IDs so a signed
+  script keeps its approved revisions. Imports reserve IDs already in use.
+  The trust rules are unchanged.
 
-Replace test fixtures that still call `_multi_input_operation_provenance`.
-Remove the builder from
-[`_lineage.py`](../../src/erlab/interactive/imagetool/manager/_lineage.py)
-and its [main window delegate](../../src/erlab/interactive/imagetool/manager/_mainwindow.py).
-Keep `_show_multi_input_result` while scripts use it. Search for remaining
-callers before removing a helper.
+The old `_multi_input_operation_provenance` builder and its main window
+delegate are gone. Only tests that exercise old records construct those
+fixtures. Retain `_multi_input_script_inputs` and `_show_multi_input_result`
+in [`_lineage.py`](../../src/erlab/interactive/imagetool/manager/_lineage.py)
+until console scripts submit their own inputs through the graph.
 
 ### 3. Move one family through the common dialog
 

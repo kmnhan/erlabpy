@@ -78,9 +78,6 @@ from tests.interactive.imagetool.manager.helpers import (
     make_fit2d_child,
     select_tools,
 )
-from tests.interactive.imagetool.manager.provenance._common import (
-    _manager_replay_file_spec,
-)
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
@@ -2945,7 +2942,11 @@ def test_unsigned_structured_concat_preserves_input_code_trust(
         target.revision_id_for_role("source")
         provenance = target.provenance_spec
         assert provenance is not None
-        entries = provenance_code_trust_entries(provenance, location_prefix="runtime")
+        entries = provenance_code_trust_entries(
+            provenance,
+            location_prefix="runtime",
+            input_provenance_resolver=manager._provenance_revisions.input_producer,
+        )
         assert bool(entries) is upstream_code
         assert all(entry.code == source_code for entry in entries)
         assert [operation.op for operation in provenance.operations] == ["concat"]
@@ -2969,7 +2970,9 @@ def test_unsigned_structured_concat_preserves_input_code_trust(
         )
         if upstream_code:
             entries = provenance_code_trust_entries(
-                target.provenance_spec, location_prefix="runtime"
+                target.provenance_spec,
+                location_prefix="runtime",
+                input_provenance_resolver=manager._provenance_revisions.input_producer,
             )
             assert entries
             assert target.slicer_area._stored_code_authorizer(entries) is None
@@ -2977,7 +2980,7 @@ def test_unsigned_structured_concat_preserves_input_code_trust(
             assert manager.code_trust_banner.isHidden()
             updated = (data + 10).assign_coords(beta=0)
             manager.get_imagetool(0).slicer_area.replace_source_data(updated)
-            assert manager._lineage_controller._reload_script_derived_target(2)
+            assert target.reload_source_data()
             expected = xr.concat(
                 [updated, (data + 1).assign_coords(beta=1)],
                 dim="beta",
@@ -3081,6 +3084,7 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         "typed-child-capture",
         "concat-cached",
         "concat-new",
+        "concat-replace",
         "console-code",
         "console-named-code",
         "console-copy",
@@ -3157,11 +3161,19 @@ def test_saved_concat_keeps_trust_after_owned_change(
                 ]
             manager.tree_view.clearSelection()
             select_tools(manager, sources)
-            target = manager.ntools
-            accept_dialog(
-                manager.concat_action.trigger,
-                pre_call=lambda dialog: dialog._dim_line.setText("gamma"),
-            )
+            target = 1 if capture == "concat-replace" else manager.ntools
+
+            def configure(dialog):
+                dialog._dim_line.setText("gamma")
+                if capture == "concat-replace":
+                    dialog._result_combo.setCurrentIndex(
+                        dialog._result_combo.findData(dialog._RESULT_REPLACE)
+                    )
+                    dialog._replace_target_combo.setCurrentIndex(
+                        dialog._replace_target_combo.findData(target)
+                    )
+
+            accept_dialog(manager.concat_action.trigger, pre_call=configure)
             expected = manager._node_for_target(target).current_source_data()
         elif capture.startswith("console-"):
             from erlab.interactive.imagetool.manager._console import ToolsNamespace
@@ -3217,7 +3229,9 @@ def test_saved_concat_keeps_trust_after_owned_change(
         node = manager._node_for_target(target)
         xr.testing.assert_identical(node.current_source_data(), expected)
         runtime = provenance_code_trust_entries(
-            node.provenance_spec, location_prefix="runtime"
+            node.provenance_spec,
+            location_prefix="runtime",
+            input_provenance_resolver=manager._provenance_revisions.input_producer,
         )
         assert bool(runtime) is (capture != "concat-new")
         assert node.slicer_area._stored_code_authorizer(runtime) is not None
@@ -3227,6 +3241,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
             entries = provenance_code_trust_entries(
                 record.provenance_spec,
                 location_prefix=f"revisions/{revision_id}/provenance",
+                input_provenance_resolver=manager._provenance_revisions.input_producer,
             )
             assert entries
             assert (
@@ -3235,10 +3250,16 @@ def test_saved_concat_keeps_trust_after_owned_change(
             )
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
 def test_saved_missing_concat_reload_keeps_trust(
-    qtbot, accept_dialog, tmp_path, manager_context, nested
+    qtbot, accept_dialog, tmp_path, manager_context, nested, legacy
 ) -> None:
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+    from tests.interactive.imagetool.manager.provenance._common import (
+        _manager_replay_file_spec,
+    )
+
     data = xr.DataArray(
         np.arange(12.0).reshape(3, 4),
         dims=("y", "x"),
@@ -3250,17 +3271,28 @@ def test_saved_missing_concat_reload_keeps_trust(
     with manager_context() as manager:
         for path, value in zip(paths, inputs, strict=True):
             value.to_netcdf(path, engine="h5netcdf")
-            manager.add_imagetool(
-                ImageTool(value, _in_manager=True),
-                provenance_spec=_manager_replay_file_spec(path),
-                show=False,
+            if legacy:
+                manager.add_imagetool(
+                    ImageTool(value, _in_manager=True),
+                    provenance_spec=_manager_replay_file_spec(path),
+                    show=False,
+                )
+                continue
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
             )
+            with qtbot.waitSignal(handler.sigFinished):
+                handler.start()
         select_tools(manager, [0, 1])
         accept_dialog(
             manager.concat_action.trigger,
             pre_call=lambda dialog: dialog._dim_line.setText("beta"),
         )
         target = 2
+        graph = manager._operations.graph
+        for index in (0, 1):
+            source = graph.source_revision(manager._node_for_target(index).uid)
+            assert (graph.revision(source).backing is None) is legacy
         if nested:
             from erlab.interactive.imagetool.manager._console import ToolsNamespace
 

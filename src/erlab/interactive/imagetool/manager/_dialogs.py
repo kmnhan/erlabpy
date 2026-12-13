@@ -14,15 +14,14 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
+from erlab._provenance import Follow
 from erlab._provenance._operations import ConcatOperation
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     import xarray
 
-    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 from erlab.interactive.imagetool.manager._spreadsheet_metadata import (
@@ -539,110 +538,49 @@ class _ConcatDialog(QtWidgets.QDialog):
         manager._remove_imagetools(to_remove)
 
     def accept(self) -> None:
+        def make_window(data: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
+            return erlab.interactive.imagetool.ImageTool(
+                data, _in_manager=True, _defer_initial_update=False, auto_compute=False
+            )
+
         manager = self._manager()
         if manager is not None:  # pragma: no branch
             try:
                 selected = list(self._selected_targets)
-                to_concat = [
-                    manager.get_imagetool(idx)
-                    .slicer_area.persistence_data_and_state()[0]
-                    .copy(deep=False)
-                    for idx in selected
-                ]
                 operation = ConcatOperation(
                     input_count=len(selected), **self.concat_kwargs()
                 )
-                slots = operation.input_slots()
-                result_data = operation.apply_with_inputs(
-                    to_concat[0], dict(zip(slots, to_concat[1:], strict=True))
+                slots = ("data", *operation.input_slots())
+                replacement = self.replacement_target()
+                manager._operations.submit(
+                    operation,
+                    {
+                        slot: Follow(manager._node_for_target(target).uid, "source")
+                        for slot, target in zip(slots, selected, strict=True)
+                    },
+                    placement="detach" if replacement is None else "replace",
+                    destination=(
+                        None
+                        if replacement is None
+                        else manager._node_for_target(replacement).uid
+                    ),
+                    make_window=make_window,
+                    output_name="derived",
                 )
-                input_names = tuple(
-                    manager._script_input_name_for_node(
-                        manager._node_for_target(target)
-                    )
-                    for target in selected
-                )
-                replacement_target = self.replacement_target()
-                replacement_node = (
-                    None
-                    if replacement_target is None
-                    else manager._node_for_target(replacement_target)
-                )
-
-                def provenance() -> ToolProvenanceSpec:
-                    return manager._multi_input_operation_provenance(
-                        selected,
-                        operation=operation,
-                        active_name="derived",
-                        start_label="Concatenate selected ImageTools",
-                        detached_input_uid=(
-                            None if replacement_node is None else replacement_node.uid
-                        ),
-                        data_role="source",
-                        input_names=input_names,
-                        primary_input=input_names[0],
-                        input_bindings=dict(zip(slots, input_names[1:], strict=True)),
-                    )
-
-                if replacement_node is None:
-                    created_index = (
-                        manager._lineage_controller._show_multi_input_result(
-                            result_data,
-                            selected,
-                            provenance=provenance,
-                        )
-                    )
-                else:
-                    controller = manager._workspace_controller
-                    source_uids = tuple(
-                        manager._node_for_target(target).uid for target in selected
-                    )
-                    with controller.local_provenance_change(
-                        edited_entries=lambda: (
-                            controller._locate_imagetool_code_trust_entries(
-                                provenance_code_trust_entries(
-                                    replacement_node.provenance_spec,
-                                    location_prefix="runtime",
-                                    include_inputs=False,
-                                ),
-                                node_getter=lambda: replacement_node,
-                            )
-                        ),
-                        source_owners={replacement_node.uid: source_uids},
-                    ):
-                        replacement_node.replace_with_detached_data(
-                            result_data,
-                            provenance(),
-                            propagate_descendants=True,
-                            preserve_filter=False,
-                            replay_source_data=to_concat[
-                                selected.index(
-                                    typing.cast("int | str", replacement_target)
-                                )
-                            ],
-                        )
-                    manager.tree_view.refresh(replacement_node.uid)
-                    manager._sigDataReplaced.emit()
-                    created_index = replacement_target
             except Exception:
                 erlab.interactive.utils.MessageDialog.critical(
                     self,
-                    "Error",
-                    "An error occurred while concatenating data.",
+                    "Concatenate Selected Tools",
+                    "Could not concatenate the selected data.",
+                    informative_text=(
+                        "The source tools were kept. Check the input dimensions and "
+                        "concatenation options, then try again."
+                    ),
                 )
             else:
-                if created_index is None:
-                    erlab.interactive.utils.MessageDialog.critical(
-                        self,
-                        "Error",
-                        "An error occurred while concatenating data.",
-                    )
-                else:
-                    self._remove_source_targets(
-                        manager,
-                        selected,
-                        preserved_target=replacement_target,
-                    )
+                self._remove_source_targets(
+                    manager, selected, preserved_target=replacement
+                )
         super().accept()
 
 

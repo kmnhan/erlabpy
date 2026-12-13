@@ -17,16 +17,13 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 from erlab._provenance._model import (
-    ReplayStep,
     ScriptInput,
     ScriptInputDataRole,
     ScriptInputDependencyRef,
-    ToolProvenanceOperation,
     ToolProvenanceSpec,
     has_file_load_source,
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
-    recipe,
     script,
     to_replay_provenance_spec,
 )
@@ -537,35 +534,6 @@ class _LineageController:
                 data_role=data_role,
             )
             for target, name in zip(input_targets, names, strict=True)
-        )
-
-    def _multi_input_operation_provenance(
-        self,
-        input_targets: Iterable[int | str],
-        *,
-        operation: ToolProvenanceOperation,
-        active_name: str,
-        start_label: str,
-        detached_input_uid: str | None = None,
-        data_role: ScriptInputDataRole = "displayed",
-        input_names: Sequence[str] | None = None,
-        primary_input: str,
-        input_bindings: Mapping[str, str] | None = None,
-    ) -> ToolProvenanceSpec:
-        return recipe(
-            ReplayStep(
-                operation=operation,
-                input_bindings=dict(input_bindings or {}),
-            ),
-            start_label=start_label,
-            active_name=active_name,
-            script_inputs=self._multi_input_script_inputs(
-                input_targets,
-                detached_input_uid=detached_input_uid,
-                data_role=data_role,
-                input_names=input_names,
-            ),
-            primary_input=primary_input,
         )
 
     def _show_multi_input_script_result(
@@ -1470,33 +1438,51 @@ class _LineageController:
             return False
         return not execute or self._reload_script_derived_target(target)
 
-    def _rebase_loaded_workspace_dependency_refs(
-        self,
-        loaded_targets_by_uid: Mapping[str, int | str],
-        *,
-        fork_revisions: Collection[str] = (),
-    ) -> tuple[dict[str, str], Mapping[str, str]]:
-        uid_map: dict[str, str] = {}
+    def _provenance_source_uids(self, nodes: Iterable[_ManagedWindowNode]) -> set[str]:
+        """Find source windows, including closed windows in a recorded input."""
         pending: list[ScriptInput] = []
-        for saved_uid, target in loaded_targets_by_uid.items():
-            try:
-                node = self._manager._node_for_target(target)
-            except KeyError:
-                continue
-            if node.uid != saved_uid:
-                uid_map[saved_uid] = node.uid
+        sources: set[str] = set()
+        graph = self._manager._operations.graph
+        for node in nodes:
+            if graph.has_recipe(node.uid):
+                sources.update(graph.followed_entries(node.uid))
             pending.extend(node.tool_script_inputs)
             if node.provenance_spec is not None:
                 pending.extend(node.provenance_spec.replay_inputs)
         for item, _ in self._manager._provenance_revisions.walk_input_producers(
             pending
         ):
-            if item.node_uid is not None and item.node_uid not in loaded_targets_by_uid:
-                # A closed source belongs to this document, even when another
-                # document has an open tool with the same saved UID.
-                uid_map.setdefault(item.node_uid, uuid.uuid4().hex)
-        if not uid_map and not fork_revisions:
-            return {}, {}
+            if item.node_uid is not None:
+                sources.add(item.node_uid)
+        return sources
+
+    def _rebase_loaded_workspace_dependency_refs(
+        self,
+        loaded_targets_by_uid: Mapping[str, int | str],
+        *,
+        replace: bool = False,
+        fork_revisions: Collection[str] = (),
+    ) -> tuple[dict[str, str], Mapping[str, str]]:
+        uid_map: dict[str, str] = {}
+        nodes = []
+        for saved_uid, target in loaded_targets_by_uid.items():
+            try:
+                node = self._manager._node_for_target(target)
+            except KeyError:
+                continue
+            nodes.append(node)
+            if node.uid != saved_uid:
+                uid_map[saved_uid] = node.uid
+        closed = self._provenance_source_uids(nodes) - loaded_targets_by_uid.keys()
+        for uid in closed:
+            if replace and uid not in self._manager._tool_graph.nodes:
+                # Preserve signed revision locations when reopening the same document.
+                self._manager._tool_graph.consume_uid(uid)
+                uid_map[uid] = uid
+            else:
+                uid_map[uid] = uuid.uuid4().hex
+        if not fork_revisions and all(old == new for old, new in uid_map.items()):
+            return uid_map, {}
         revision_ids = self._rebase_node_dependency_refs(
             loaded_targets_by_uid.values(), uid_map, fork_revisions=fork_revisions
         )

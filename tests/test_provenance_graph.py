@@ -699,6 +699,37 @@ def test_reload_shares_live_producer_and_preserves_pinned_file_revision(file_gra
     assert len(reads) == 3
 
 
+def test_reload_closed_file_keeps_sibling_and_pin_at_recorded_version(file_graph):
+    from erlab._provenance import Pin
+
+    graph, path, load, reads = file_graph
+    original = graph.derive("scan", load)
+    graph.derive(
+        "sum", Recipe.bind(Add(), Follow("scan", "source"), other=Follow("scan"))
+    )
+    graph.derive("sibling", Recipe.bind(Add(), Follow("scan"), other=Pin(original)))
+    graph.remove_entry("scan")
+    xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
+    assert graph.plan_update("sum", command="refresh").file_loads == ()
+    plan = graph.plan_update("sum", command="reload")
+    assert plan.entries == ("sum",)
+    assert plan.file_loads == (load,)
+    xr.testing.assert_identical(graph.data(graph.reload("sum")), xr.DataArray([20, 40]))
+    assert graph.followed_entries("sum") == set()
+    assert graph.followed_entries("sibling") == {"scan"}
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("sibling")), xr.DataArray([2, 4])
+    )
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("sum")), xr.DataArray([20, 40])
+    )
+    assert reads == [str(path)] * 2
+    xr.testing.assert_identical(
+        graph.data(graph.reload("sibling")), xr.DataArray([11, 22])
+    )
+    assert not graph.has_followers("scan")
+
+
 def test_missing_file_leaves_recorded_result_available(file_graph):
     from erlab._provenance import MissingFileSource
 

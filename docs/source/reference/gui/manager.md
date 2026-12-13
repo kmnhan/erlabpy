@@ -102,8 +102,11 @@ The toolbar and row context menu provide these actions:
 - {guilabel}`Offload to Workspace` replaces in-memory data with a Dask-backed array from
   the saved workspace. {menuselection}`Dask --> Load Into Memory` in ImageTool reverses
   this operation.
-- {guilabel}`Concatenate` calls {func}`xarray.concat` for selected ImageTool data and
-  opens the result.
+- {guilabel}`Concatenate` passes the selected source arrays to {func}`xarray.concat`
+  in the order shown in the dialog. Display filters do not change these inputs.
+  {guilabel}`Replace Source Tool` selects the destination and keeps the input order.
+  {guilabel}`Remove Source Tools` closes the other sources after success. It keeps
+  the replacement, its children and any ancestor needed to keep it open.
 - {guilabel}`Open in ftool…` opens a weighted fit from two selected ImageTool rows.
   The dialog assigns one row to {guilabel}`Data` and one to
   {guilabel}`Standard uncertainty`; use {guilabel}`Swap` to exchange them. The data

@@ -79,7 +79,12 @@ windows unchanged. Choose {guilabel}`Replace and Reset View` to update the
 windows and reset only the incompatible views. {guilabel}`Cancel` discards
 the update.
 
-For a concatenation or console expression made from several ImageTools:
+For a concatenation, choose {guilabel}`Refresh` to use the current source
+arrays without reading the files again. If you closed a file window,
+{guilabel}`Reload Data` can read its recorded file for this result. Other
+results that used the closed window keep their original data.
+
+To reload a concatenation or console expression made from several ImageTools:
 
 1. Confirm whether the badge is {guilabel}`Changed` or {guilabel}`Missing`.
 2. Check whether a closed input has recorded data or an available source file.

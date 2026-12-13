@@ -11950,11 +11950,6 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
         source = add(spectrum)
         target = add(grid)
         graph = manager._operations.graph
-        # Contradict the previous input chooser before the user submits the command.
-        from unittest.mock import Mock
-
-        old_chooser = Mock(return_value=full_data(RenameOperation(name="wrong")))
-        monkeypatch.setattr(manager, "_multi_input_operation_provenance", old_chooser)
         dialog = imagetool_dialogs.InterpolationDialog(source.slicer_area)
         qtbot.addWidget(dialog)
         dialog.target_tabs.setCurrentIndex(1)
@@ -11964,7 +11959,6 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
         )
         dialog.accept()
         assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
-        old_chooser.assert_not_called()
         if placement == "nest":
             uid = source._childtool_indices[0]
         elif placement == "detach":
