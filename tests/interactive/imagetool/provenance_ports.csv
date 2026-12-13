@@ -9,7 +9,7 @@ chunk,DataArray.chunk with recorded Dask settings when any dimension uses auto
 coarsen,DataArray.coarsen followed by the selected reduction
 compute,DataArray.compute
 concat,xarray.concat with an ordered list of input references including repetitions
-correct_with_edge,erlab.analysis.gold.correct_with_edge with an authorized decoded fit model
+correct_with_edge,erlab.analysis.gold.correct_with_edge with fitted coefficients or a reviewed fit dataset
 denoise,erlab.analysis.image.ml.denoise
 divide_by_coord,erlab.analysis.transform.divide_by_coord
 drop_scalar_coords,erlab.analysis.transform.drop_scalar_coords
@@ -27,7 +27,7 @@ kspace_set_normal,DataArray.kspace.set_normal on an independent array with the s
 kspace_work_function,Public kspace.analyzer_work_function setter on the isolated result
 leading_edge,erlab.analysis.interpolate.leading_edge
 mask_with_polygon,erlab.analysis.mask.mask_with_polygon
-model_fit,Fit helper that preserves optional uncertainty and authorized expressions and selects the named output with its validity mask
+model_fit,erlab.analysis.fit.fit_parameter with selected uncertainties and approved parameter expressions
 normalize,erlab.analysis.transform.normalize
 qsel,DataArray.qsel with the recorded coordinates and bin widths
 qsel_aggregate,DataArray.qsel reducer with the selected dimensions including saved averages

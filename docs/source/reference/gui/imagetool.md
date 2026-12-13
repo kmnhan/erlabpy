@@ -366,9 +366,14 @@ top-level row, or replace the current row.
   compatible ImageTool in the same Manager. A managed ImageTool source is recorded as
   a second input to the result. The operation uses
   {func}`erlab.analysis.transform.shift`.
-- {menuselection}`Edit --> Correct With Edge…` loads a saved fit with
-  {func}`xarray_lmfit.load_fit` and applies
-  {func}`erlab.analysis.gold.correct_with_edge`.
+- {menuselection}`Edit --> Correct With Edge…` applies a saved fit with
+  {func}`erlab.analysis.gold.correct_with_edge`. If ImageTool asks to run
+  code in a fit file, approve it only if you trust its source.
+  For a single ERLab polynomial edge, the Manager records the fitted
+  coefficients. Refresh evaluates the polynomial at the current angles.
+  Copy Full Code includes the coefficients, so you can run the correction
+  without the fit file. A result that requires a serialized model cannot
+  provide this code.
 - {menuselection}`View --> Normalize…` applies a reversible display filter with area,
   min-max, and baseline options.
 - {menuselection}`View --> Gaussian Filter…` applies a reversible, coordinate-aware

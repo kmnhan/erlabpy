@@ -27,7 +27,6 @@ from erlab._provenance._code import (
     _DATASET_MARKER,
     _FIT_DATASET_MARKER,
     _MAPPING_MARKER,
-    _provenance_value_code,
 )
 from erlab._provenance._model import (
     ConsoleCall,
@@ -49,6 +48,7 @@ from erlab._provenance._model import (
     decode_provenance_value,
     encode_provenance_value,
 )
+from erlab._provenance._operations._core import _FitOperation
 
 
 def _require_integer_mapping(value: typing.Any, *, field_name: str) -> typing.Any:
@@ -1305,7 +1305,7 @@ class SymmetrizeNfoldOperation(CallOperation):
         return f"Rotational Symmetrize({_format_derivation_value(self.kwargs)})"
 
 
-class CorrectWithEdgeOperation(ToolProvenanceOperation):
+class CorrectWithEdgeOperation(_FitOperation):
     op: typing.Literal["correct_with_edge"] = "correct_with_edge"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -1318,16 +1318,40 @@ class CorrectWithEdgeOperation(ToolProvenanceOperation):
     edge_fit: typing.Any
     shift_coords: bool = True
 
+    @classmethod
+    def from_fit(cls, fit: xr.Dataset, *, shift_coords: bool) -> typing.Self:
+        """Record a single installed polynomial by its fitted coefficients."""
+        if "modelfit_results" in fit and fit.modelfit_results.ndim == 0:
+            from erlab.analysis.fit._serialization import _builtin_name
+
+            result = fit.modelfit_results.item()
+            model = result.model
+            # xarray-lmfit can restore an installed polynomial as a generic Model.
+            if _builtin_name(model) == "PolynomialModel" and not model.prefix:
+                coefficients = tuple(
+                    result.params[f"c{i}"].value for i in range(model.func.degree + 1)
+                )
+                return cls(edge_fit=coefficients, shift_coords=shift_coords)
+            if type(model) is erlab.analysis.fit.models.FermiEdge2dModel:
+                coefficients = tuple(
+                    result.best_values[f"c{i}"]
+                    for i in range(model.func.poly.degree + 1)
+                )
+                return cls(edge_fit=coefficients, shift_coords=shift_coords)
+        return cls(edge_fit=fit, shift_coords=shift_coords)
+
     @pydantic.field_validator("edge_fit", mode="before")
     @classmethod
     def _validate_edge_fit(cls, value: typing.Any) -> typing.Any:
+        if isinstance(value, (tuple, list)) and value:
+            return _ensure_float_tuple(value)
         if isinstance(value, Mapping) and (
             _DATASET_MARKER in value or _FIT_DATASET_MARKER in value
         ):
             return value
         return cls._validate_encoded_field(
             value,
-            error="correct_with_edge edge_fit must be an xarray.Dataset",
+            error="edge_fit must be an xarray.Dataset or polynomial coefficients",
             predicate=lambda encoded: (
                 isinstance(encoded, Mapping)
                 and (_DATASET_MARKER in encoded or _FIT_DATASET_MARKER in encoded)
@@ -1335,39 +1359,41 @@ class CorrectWithEdgeOperation(ToolProvenanceOperation):
         )
 
     @property
-    def decoded_edge_fit(self) -> xr.Dataset:
+    def decoded_edge_fit(self) -> xr.Dataset | tuple[float, ...]:
         return self._decode_edge_fit()
+
+    @property
+    def serialized_result(self) -> bool:
+        return (
+            isinstance(self.edge_fit, Mapping) and _FIT_DATASET_MARKER in self.edge_fit
+        )
 
     def _decode_edge_fit(
         self,
         authorization: object | None = None,
-    ) -> xr.Dataset:
-        from erlab.interactive._code_trust import execution_capability_allows
-        from erlab.interactive.imagetool._provenance._trust import (
-            provenance_operation_code_trust_entries,
-        )
-
-        entries = provenance_operation_code_trust_entries(
-            self,
-            location_prefix="operation",
-        )
-        if not execution_capability_allows(authorization, entries):
-            raise PermissionError("The serialized lmfit result is not authorized")
+    ) -> xr.Dataset | tuple[float, ...]:
+        if isinstance(self.edge_fit, tuple):
+            return self.edge_fit
+        if self.serialized_result:
+            self._require_approval(
+                authorization, "The serialized lmfit result is not authorized"
+            )
         return typing.cast(
             "xr.Dataset",
-            decode_provenance_value(self.edge_fit, allow_code_payload=True),
+            decode_provenance_value(
+                self.edge_fit, allow_code_payload=self.serialized_result
+            ),
         )
 
-    def apply(
-        self,
-        data: xr.DataArray,
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        return erlab.analysis.gold.correct_with_edge(
-            data,
-            self._decode_edge_fit(authorization),
-            shift_coords=self.shift_coords,
+    def invocation(self, *, authorization: object | None = None) -> Call:
+        return self.correction_call(self._decode_edge_fit(authorization))
+
+    def correction_call(self, fit: xr.Dataset | tuple[float, ...]) -> Call:
+        """Apply the same correction to a reviewed file or a recorded result."""
+        return Call.function(
+            erlab.analysis.gold.correct_with_edge,
+            args=(InputRef("data"), fit),
+            kwargs={"shift_coords": self.shift_coords},
         )
 
     def derivation_label(self) -> str:
@@ -1378,24 +1404,15 @@ class CorrectWithEdgeOperation(ToolProvenanceOperation):
         return f"Edge Correction({_format_derivation_value(label_kwargs)})"
 
     def derivation_entry(self) -> DerivationEntry:
-        if isinstance(self.edge_fit, Mapping) and _FIT_DATASET_MARKER in self.edge_fit:
+        if self.serialized_result:
             return DerivationEntry(self.derivation_label(), None, False)
         return super().derivation_entry()
 
     def expression_code(
         self, input_name: str, *, source_name: str | None = None
     ) -> str:
-        if isinstance(self.edge_fit, Mapping) and _FIT_DATASET_MARKER in self.edge_fit:
+        if self.serialized_result:
             raise NotImplementedError(
                 "Copied code cannot represent a serialized lmfit result cleanly"
             )
-        edge_fit_expr = "xr.Dataset.from_dict({})".format(
-            _provenance_value_code(self.decoded_edge_fit.to_dict(data="list"))
-        )
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.gold.correct_with_edge,
-            [f"|{input_name}|", f"|{edge_fit_expr}|"],
-            {"shift_coords": self.shift_coords},
-            module="era.gold",
-            name="correct_with_edge",
-        )
+        return super().expression_code(input_name, source_name=source_name)

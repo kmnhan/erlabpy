@@ -44,6 +44,7 @@ from erlab._provenance._operations import (
     AssignScalarCoordOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
+    CorrectWithEdgeOperation,
     DenoiseOperation,
     DivideByCoordOperation,
     DropScalarCoordsOperation,
@@ -85,6 +86,7 @@ from erlab.interactive.imagetool.dialogs import (
     CropDialog,
     CropToViewDialog,
     DivideByCoordDialog,
+    EdgeCorrectionDialog,
     GaussianFilterDialog,
     InterpolationDialog,
     LeadingEdgeDialog,
@@ -3941,6 +3943,90 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     exec(code, namespace)  # noqa: S102
     xr.testing.assert_identical(namespace[name], expected)
     return namespace[name]
+
+
+@pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
+@pytest.mark.parametrize("shift", [True, False])
+def test_edge_correction_uses_fitted_polynomial(
+    qtbot, manager_context, monkeypatch, tmp_path, gold_fit_res, placement, shift
+):
+    scan = xr.DataArray(
+        np.arange(84.0).reshape(7, 12) ** 2 + 10,
+        coords={"alpha": np.linspace(-11, 11, 7), "eV": np.linspace(-0.2, 0.2, 12)},
+        dims=("alpha", "eV"),
+        name="scan",
+        attrs={"sample": "A"},
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        source.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("alpha",), mode="min")
+        )
+        displayed = source.slicer_area.displayed_data
+        expected = erlab.analysis.gold.correct_with_edge(
+            displayed, gold_fit_res, shift_coords=shift
+        )
+        dialog = EdgeCorrectionDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        with pytest.raises(RuntimeError, match="not been loaded"):
+            dialog.source_transform_operation()
+        monkeypatch.setattr(erlab.interactive.utils, "load_fit_ui", lambda **_: None)
+        assert dialog._validate() == QtWidgets.QDialog.DialogCode.Rejected
+        monkeypatch.setattr(
+            erlab.interactive.utils, "load_fit_ui", lambda **_: gold_fit_res
+        )
+        assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
+        dialog.shift_coord_check.setChecked(shift)
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData(placement)
+        )
+        monkeypatch.setattr(
+            dialog, "process_data", lambda *_: pytest.fail("Bypassed the graph")
+        )
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        if placement == "nest":
+            result = manager._child_node(source._childtool_indices[0])
+        elif placement == "detach":
+            result = manager._node_for_target(1)
+        else:
+            result = source
+        graph = manager._operations.graph
+        uid = result.uid
+        recorded = graph.revision(graph.source_revision(uid)).producer
+        assert isinstance(recorded.operation, CorrectWithEdgeOperation)
+        assert isinstance(recorded.operation.edge_fit, tuple)
+        xr.testing.assert_identical(graph.data(recorded.inputs[0][1]), displayed)
+        xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+        _assert_transform_copy(manager, result, "corrected", expected, monkeypatch)
+        if placement != "nest":
+            return
+
+        updated = (
+            (scan * 2).assign_coords(alpha=np.linspace(-8, 8, 7)).rename(scan.name)
+        )
+        source.slicer_area.replace_source_data(updated)
+        manager._flush_idle_work(force=True)
+        assert graph.is_stale(uid)
+        _assert_transform_copy(manager, result, "corrected", expected, monkeypatch)
+        workspace = tmp_path / "edge.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        result = manager._child_node(uid)
+        assert graph.is_stale(uid)
+        _assert_transform_copy(manager, result, "corrected", expected, monkeypatch)
+        graph.refresh(uid)
+        current = manager._node_for_target(0).slicer_area.displayed_data
+        refreshed = erlab.analysis.gold.correct_with_edge(
+            current, gold_fit_res, shift_coords=shift
+        )
+        xr.testing.assert_identical(result.slicer_area.displayed_data, refreshed)
+        _assert_transform_copy(manager, result, "corrected", refreshed, monkeypatch)
 
 
 def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tmp_path):

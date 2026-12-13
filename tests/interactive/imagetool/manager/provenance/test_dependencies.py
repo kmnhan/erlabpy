@@ -5957,59 +5957,26 @@ def test_manager_fit2d_output_itools_use_distinct_output_ids(
         assert includes_parent_offset(second_values_code)
         assert includes_parent_offset(stderr_code)
 
-        for code, active_name in (
-            (values_code, "parameter_values"),
-            (second_values_code, "parameter_values"),
-            (stderr_code, "parameter_stderr"),
+        # The saved parent expression adds one to each sample before fitting.
+        fitted = (fit_input + 1).xlm.modelfit(
+            "t", model=model, params=model.make_params()
+        )
+        for code, name, suffix, values in (
+            (values_code, first_param_name, "values", fitted.modelfit_coefficients),
+            (
+                second_values_code,
+                second_param_name,
+                "values",
+                fitted.modelfit_coefficients,
+            ),
+            (stderr_code, first_param_name, "stderr", fitted.modelfit_stderr),
         ):
             namespace = _exec_generated_code(
-                code,
-                {"decay_data": fit_input.copy(deep=True)},
+                code, {"decay_data": fit_input.copy(deep=True)}
             )
-            generated = namespace[active_name]
-            assert isinstance(generated, xr.DataArray)
-            assert generated.dims == ("y",)
-
-        def selected_fit_output(code: str) -> tuple[str, str]:
-            for call in (
-                node for node in ast.walk(ast.parse(code)) if isinstance(node, ast.Call)
-            ):
-                if (
-                    not isinstance(call.func, ast.Attribute)
-                    or call.func.attr != "sel"
-                    or not isinstance(call.func.value, ast.Attribute)
-                    or call.func.value.attr
-                    not in {"modelfit_coefficients", "modelfit_stderr"}
-                ):
-                    continue
-                param_keyword = next(
-                    (
-                        keyword
-                        for keyword in call.keywords
-                        if keyword.arg == "param"
-                        and isinstance(keyword.value, ast.Constant)
-                        and isinstance(keyword.value.value, str)
-                    ),
-                    None,
-                )
-                if param_keyword is not None:
-                    return call.func.value.attr, typing.cast(
-                        "str", param_keyword.value.value
-                    )
-            raise AssertionError("generated fit code does not select a parameter")
-
-        assert selected_fit_output(values_code) == (
-            "modelfit_coefficients",
-            first_param_name,
-        )
-        assert selected_fit_output(second_values_code) == (
-            "modelfit_coefficients",
-            second_param_name,
-        )
-        assert selected_fit_output(stderr_code) == (
-            "modelfit_stderr",
-            first_param_name,
-        )
+            generated = namespace[f"parameter_{suffix}"]
+            assert generated.name == f"{name}_{suffix}"
+            xr.testing.assert_allclose(generated, values.sel(param=name, drop=True))
 
 
 def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(

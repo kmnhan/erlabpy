@@ -6569,22 +6569,19 @@ def test_replay_graph_raises_typed_errors_for_unsupported_script() -> None:
 
 
 def test_replay_graph_emits_correct_with_edge_operation_code(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    tmp_path, gold_fit_res, gold
+):
     path = tmp_path / "scan.nc"
-    data = xr.DataArray([1.0, 2.0], dims=("x",), coords={"x": [0.0, 1.0]})
-    data.to_netcdf(path)
-    edge_fit = xr.Dataset({"center": ("x", [0.0, 1.0])})
-
-    def correct_with_edge(data_arg, edge_fit_arg, *, shift_coords=True):
-        xr.testing.assert_identical(edge_fit_arg, edge_fit)
-        return data_arg.assign_attrs(shift_coords=shift_coords)
-
-    monkeypatch.setattr(erlab.analysis.gold, "correct_with_edge", correct_with_edge)
+    gold.to_netcdf(path)
+    data = xr.load_dataarray(path)
+    expected = erlab.analysis.gold.correct_with_edge(
+        data, gold_fit_res, shift_coords=False
+    )
+    operation = CorrectWithEdgeOperation.from_fit(gold_fit_res, shift_coords=False)
+    assert isinstance(operation.edge_fit, tuple)
     spec = compose_full_provenance(
         _file_spec(path),
-        full_data(CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False)),
+        full_data(operation),
     )
     assert spec is not None
 
@@ -6592,8 +6589,8 @@ def test_replay_graph_emits_correct_with_edge_operation_code(
     code = emit_replay_code(graph, output_name="derived")
     namespace = _exec_generated_code(code)
 
-    assert namespace["derived"].attrs["shift_coords"] is False
-    assert execute_replay_graph(graph).attrs["shift_coords"] is False
+    xr.testing.assert_identical(namespace["derived"], expected)
+    xr.testing.assert_identical(execute_replay_graph(graph), expected)
 
 
 def test_replay_graph_execution_matches_emitted_code(tmp_path: pathlib.Path) -> None:

@@ -5211,7 +5211,8 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert weighted_fit_values_spec.active_name == "parameter_values"
     assert isinstance(values_spec.operations[-1], ModelFitOperation)
     assert isinstance(stderr_spec.operations[-1], ModelFitOperation)
-    assert isinstance(weighted_fit_values_spec.operations[-1], ScriptCodeOperation)
+    assert isinstance(weighted_fit_values_spec.operations[-1], ModelFitOperation)
+    assert weighted_fit_values_spec.operations[-1].output == "value_valid_stderr"
 
     values_code = values_spec.display_code()
     stderr_code = stderr_spec.display_code()
@@ -5219,10 +5220,10 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert values_code is not None
     assert stderr_code is not None
     assert weighted_fit_values_code is not None
-    assert ".modelfit_coefficients.sel(" in values_code
-    assert ".modelfit_stderr.sel(" in stderr_code
-    assert "param='p0_center'" in values_code
-    assert "param='p0_center'" in stderr_code
+    assert "era.fit.fit_parameter(" in values_code
+    assert "output='stderr'" in stderr_code
+    assert "parameter='p0_center'" in values_code
+    assert "parameter='p0_center'" in stderr_code
     assert "fit_data = " in values_code
     assert "fit_data = " in stderr_code
     assert "_itool_replay_" not in values_code
@@ -5269,8 +5270,8 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert bound_values_spec is not None
     bound_values_code = bound_values_spec.display_code()
     assert bound_values_code is not None
-    assert "param='p0_center'" in bound_values_code
-    assert "param='p0_width'" not in bound_values_code
+    assert "parameter='p0_center'" in bound_values_code
+    assert "parameter='p0_width'" not in bound_values_code
 
     win._set_uncertainty(xr.ones_like(win._data_full))
     assert win.output_imagetool_provenance(values_output_id, values) is None

@@ -1854,11 +1854,70 @@ def save_fit_ui(
         )
 
 
+def _review_external_code(
+    parent: QtWidgets.QWidget,
+    manifest: CodeTrustManifest,
+    *,
+    document_name: str,
+    object_name: str,
+    window_title: str,
+) -> object | None:
+    """Review one external candidate without changing the open document."""
+    candidate_trust = approve_document_trust(
+        external_document_trust(manifest), manifest
+    )
+    _trust, capability = issue_execution_capability(candidate_trust, manifest.entries)
+    if not confirm_code_trust(
+        parent,
+        manifest,
+        document_name=document_name,
+        object_name=object_name,
+        window_title=window_title,
+    ):
+        return None
+    return capability
+
+
+def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset | None:
+    from erlab.interactive._fit_code_trust import lmfit_result_code_entry
+
+    # Read once so replacing the file during review cannot change what runs.
+    payload = path.read_bytes()
+    try:
+        saved = xr.open_dataset(io.BytesIO(payload), engine="h5netcdf")
+    except (OSError, ValueError):
+        # Convert older NetCDF files before inspecting any serialized result.
+        with xr.open_dataset(io.BytesIO(payload)) as legacy:
+            payload = _fit_dataset_to_blob(legacy).tobytes()
+        saved = xr.open_dataset(io.BytesIO(payload), engine="h5netcdf")
+    with saved:
+        if not any(str(name).endswith("modelfit_results") for name in saved.data_vars):
+            return saved.load()
+
+    entry = lmfit_result_code_entry(
+        payload, feature="erlab.provenance.lmfit-result", location="fit-result"
+    )
+    if entry is not None:
+        capability = _review_external_code(
+            parent,
+            create_manifest("erlab.fit-result-file", 1, (entry,)),
+            document_name="lmfit result file",
+            object_name="fit_result_file_code_trust_review_dialog",
+            window_title="Review lmfit Result File",
+        )
+        if not execution_capability_allows(capability, (entry,)):
+            return None
+    return _deserialize_fit_dataset_blob(np.frombuffer(payload, dtype=np.uint8))
+
+
 def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None:
     """Load a fit result from a file.
 
-    When called, a file dialog is opened to select the file to load. The fit result is
-    loaded from the selected file using :func:`xarray_lmfit.load_fit`.
+    Select a file saved with :func:`xarray_lmfit.save_fit`.
+
+    .. versionchanged:: 3.31.0
+       The dialog asks for approval before loading a fit that contains stored
+       Python code. Approve the file only if you trust its source.
 
     Parameters
     ----------
@@ -1868,8 +1927,8 @@ def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None
     Returns
     -------
     result : xr.Dataset or None
-        The loaded fit result. Returns None if no file was selected or if the file could
-        not be loaded.
+        The loaded fit result. Returns None if you cancel either dialog or if the
+        file cannot be loaded.
 
     """
     dialog = QtWidgets.QFileDialog(parent)
@@ -1881,14 +1940,8 @@ def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None
     if dialog.exec():
         file_name: str = dialog.selectedFiles()[0]
 
-        import xarray_lmfit
-
         try:
-            try:
-                return xarray_lmfit.load_fit(file_name, engine="h5netcdf")
-            except Exception:
-                return xarray_lmfit.load_fit(file_name)
-
+            return _load_fit_file(dialog, pathlib.Path(file_name))
         except Exception:
             erlab.interactive.utils.MessageDialog.critical(
                 None,
@@ -6914,21 +6967,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._CODE_TRUST_POLICY_VERSION,
             resolved_entries,
         )
-        candidate_trust = approve_document_trust(
-            external_document_trust(manifest), manifest
-        )
-        _trust, capability = issue_execution_capability(
-            candidate_trust, resolved_entries
-        )
-        if not confirm_code_trust(
+        return _review_external_code(
             self,
             manifest,
             document_name=document_name,
             object_name=object_name,
             window_title=window_title,
-        ):
-            return None
-        return capability
+        )
 
     def _issue_code_execution_capability(
         self,

@@ -155,6 +155,13 @@ When working in ImageTool Manager, open the parameter values in `ftool` to fit t
 using their standard errors. The weighted fit omits points without a finite, positive
 standard error. If no valid points remain, `ftool` does not open.
 
+For supported models, {guilabel}`Copy Full Code` on a parameter output uses
+{func}`erlab.analysis.fit.fit_parameter`. It repeats the fit and selects the
+recorded parameter. The `output` argument distinguishes standard errors
+from the values used for a subsequent weighted fit. Use
+`output="value_valid_stderr"` to keep only finite values with finite,
+positive standard errors.
+
 :::::{tab-set}
 
 ::::{tab-item} Setup

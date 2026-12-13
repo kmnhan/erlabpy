@@ -14731,7 +14731,12 @@ def test_itool_assoc_coords(qtbot, accept_dialog) -> None:
 
 
 @pytest.mark.parametrize("shift_coords", [True, False], ids=["shift", "no_shift"])
-def test_itool_edgecorr(qtbot, accept_dialog, gold, gold_fit_res, shift_coords) -> None:
+def test_itool_edgecorr(
+    qtbot, accept_dialog, gold, gold_fit_res, shift_coords, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        erlab.interactive.utils, "confirm_code_trust", lambda *a, **kw: True
+    )
     win = itool(gold, execute=False)
     qtbot.addWidget(win)
 
@@ -14763,6 +14768,41 @@ def test_itool_edgecorr(qtbot, accept_dialog, gold, gold_fit_res, shift_coords) 
                 gold, gold_fit_res, shift_coords=shift_coords
             ),
         )
+
+
+def test_edge_correction_uses_reviewed_custom_fit_once(qtbot, monkeypatch) -> None:
+    import lmfit
+
+    x = np.arange(6.0)
+    scan = xr.DataArray(
+        np.arange(48.0).reshape(6, 8),
+        coords={"alpha": x, "eV": np.linspace(-0.2, 0.2, 8)},
+        dims=("alpha", "eV"),
+    )
+    # Coefficient names alone do not identify a polynomial.
+    model = lmfit.models.ExpressionModel("c0 + c1 * sin(x)")
+    edge = xr.DataArray(0.02 + 0.03 * np.sin(x), coords={"x": x})
+    fit = edge.xlm.modelfit("x", model=model, params={"c0": 0.01, "c1": 0.02})
+    expected = erlab.analysis.gold.correct_with_edge(scan, fit, shift_coords=False)
+    window = itool(scan, manager=False, execute=False)
+    qtbot.addWidget(window)
+    dialog = EdgeCorrectionDialog(window.slicer_area)
+    qtbot.addWidget(dialog)
+    monkeypatch.setattr(erlab.interactive.utils, "load_fit_ui", lambda **_: fit)
+    assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
+    monkeypatch.setattr(
+        erlab.interactive.utils,
+        "_deserialize_fit_dataset_blob",
+        lambda *_: pytest.fail("Decoded the fit twice"),
+    )
+    assert dialog.graph_output_name is None
+    dialog.shift_coord_check.setChecked(False)
+    operation = dialog.source_transform_operation()
+    assert operation.serialized_result
+    assert not operation.derivation_entry().copyable
+    with pytest.raises(PermissionError, match="not authorized"):
+        operation.apply(scan)
+    xr.testing.assert_identical(dialog.process_data(scan), expected)
 
 
 def test_itool_shift_dialog_scalar_and_restore(qtbot, monkeypatch) -> None:

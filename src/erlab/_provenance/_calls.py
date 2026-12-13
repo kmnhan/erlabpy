@@ -5,6 +5,7 @@ from __future__ import annotations
 import keyword
 import operator
 import sys
+import textwrap
 import typing
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -14,7 +15,7 @@ import numpy as np
 import pydantic
 import xarray as xr
 
-from erlab._provenance._code import _expression_receiver_code
+from erlab._provenance._code import _expression_receiver_code, _provenance_value_code
 from erlab._provenance._model import ToolProvenanceOperation, _assignment_code
 from erlab._provenance._settings import ExecutionSettings
 
@@ -24,9 +25,10 @@ if typing.TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class InputRef:
-    """An operand supplied by a named input slot."""
+    """An operand supplied by a named slot, with any recorded selections."""
 
     slot: str
+    selections: tuple[Call, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +40,14 @@ class NegatedInput:
 
 def _argument(value: typing.Any, inputs: Mapping[str, xr.DataArray]) -> typing.Any:
     if isinstance(value, InputRef):
-        return inputs[value.slot]
+        data = inputs[value.slot]
+        for selection in value.selections:
+            data = selection.evaluate({"data": data})
+        return data
+    if isinstance(value, Call):
+        return value.evaluate(inputs)
+    if isinstance(value, xr.Dataset):
+        return value
     if isinstance(value, NegatedInput):
         return -inputs[value.slot]
     if isinstance(value, list):
@@ -84,7 +93,15 @@ def _dataarray_payload(value: xr.DataArray) -> dict[str, typing.Any]:
 
 def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
     if isinstance(value, InputRef):
-        return names[value.slot]
+        expression = names[value.slot]
+        for selection in value.selections:
+            expression = selection.expression({"data": expression})
+        return expression
+    if isinstance(value, Call):
+        return value.expression(names)
+    if isinstance(value, xr.Dataset):
+        payload = _provenance_value_code(value.to_dict(data="list"))
+        return f"xr.Dataset.from_dict({payload})"
     if isinstance(value, NegatedInput):
         return f"-{_expression_receiver_code(names[value.slot])}"
     if isinstance(value, list):
@@ -219,7 +236,7 @@ class Call:
             **{key: _argument(value, inputs) for key, value in self.kwargs.items()},
         )
 
-    def expression(self, names: Mapping[str, str]) -> str:
+    def expression(self, names: Mapping[str, str], *, multiline: bool = False) -> str:
         target = (
             f"{_expression_receiver_code(names['data'])}.{self.target}"
             if isinstance(self.target, str)
@@ -228,9 +245,23 @@ class Call:
         args = [_argument_code(arg, names) for arg in self.args]
         for key, value in self.kwargs.items():
             if key.isidentifier() and not keyword.iskeyword(key):
-                args.append(f"{key}={_argument_code(value, names)}")
+                code = _argument_code(value, names)
+                if multiline and len(code) + len(key) > 76:
+                    if isinstance(value, Call):
+                        code = value.expression(names, multiline=True)
+                    elif isinstance(value, dict):
+                        entries = [
+                            f"    {_argument_code(k, names)}: "
+                            f"{_argument_code(v, names)},"
+                            for k, v in value.items()
+                        ]
+                        code = "\n".join(("{", *entries, "}"))
+                args.append(f"{key}={code}")
             else:
                 args.append(f"**{_argument_code({key: value}, names)}")
+        if multiline:
+            lines = [textwrap.indent(f"{arg},", "    ") for arg in args]
+            return "\n".join((f"{target}(", *lines, ")"))
         return f"{target}({', '.join(args)})"
 
 

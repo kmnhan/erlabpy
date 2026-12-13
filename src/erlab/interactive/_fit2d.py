@@ -4299,8 +4299,6 @@ class Fit2DTool(Fit1DTool):
             if not self._uncertainty_is_script_input():
                 return None
             weighting = "uncertainty"
-        elif for_weighted_fit:
-            return None
         model_choice = self._infer_model_choice(self._model)
         if model_choice not in ModelFitOperation.supported_models:
             return None

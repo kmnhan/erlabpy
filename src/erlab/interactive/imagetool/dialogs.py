@@ -84,6 +84,9 @@ from erlab.interactive.imagetool._dialog_widgets import (
     KspaceInputCoordinatesControl,
     prompt_kspace_input_coordinates,
 )
+from erlab.interactive.imagetool._provenance._trust import (
+    provenance_operation_requires_code_trust,
+)
 from erlab.interactive.imagetool.viewer_state import _child_colormap_kwargs
 
 __all__ = [
@@ -1067,7 +1070,9 @@ class DataTransformDialog(_DataManipulationDialog):
                         source_spec.kind == "public_data"
                         and operations
                         and all(
-                            op.live_applicable and not op.input_slots()
+                            op.live_applicable
+                            and not op.input_slots()
+                            and not provenance_operation_requires_code_trust(op)
                             for op in operations
                         )
                     ):
@@ -5216,31 +5221,36 @@ class EdgeCorrectionDialog(DataTransformDialog):
     enable_copy = False
 
     def setup_widgets(self) -> None:
+        self._recorded_fit: CorrectWithEdgeOperation | None = None
         self.shift_coord_check = QtWidgets.QCheckBox("Shift Coordinates")
         self.shift_coord_check.setChecked(True)
 
         self.layout_.addRow(self.shift_coord_check)
 
-    def source_transform_operation(
-        self,
-    ) -> ToolProvenanceOperation:
-        edge_fit = getattr(self, "_edge_fit", None)
-        if edge_fit is None:
+    def source_transform_operation(self) -> CorrectWithEdgeOperation:
+        if getattr(self, "_edge_fit", None) is None:
             raise RuntimeError("Edge correction fit data has not been loaded.")
-        return CorrectWithEdgeOperation(
-            edge_fit=edge_fit,
-            shift_coords=self.shift_coord_check.isChecked(),
+        if self._recorded_fit is None:
+            self._recorded_fit = CorrectWithEdgeOperation.from_fit(
+                self._edge_fit, shift_coords=True
+            )
+        return self._recorded_fit.model_copy(
+            update={"shift_coords": self.shift_coord_check.isChecked()}
         )
 
+    @property
+    def graph_output_name(self) -> str | None:
+        # A saved model still needs the document owner's approval on replay.
+        if self.source_transform_operation().serialized_result:
+            return None
+        return "corrected"
+
     def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        edge_fit = getattr(self, "_edge_fit", None)
-        if edge_fit is None:
-            raise RuntimeError("Edge correction fit data has not been loaded.")
-        return erlab.analysis.gold.correct_with_edge(
-            data,
-            edge_fit,
-            shift_coords=self.shift_coord_check.isChecked(),
-        )
+        operation = self.source_transform_operation()
+        if operation.serialized_result:
+            # File review covered the loaded object only. Do not deserialize it again.
+            return operation.correction_call(self._edge_fit).evaluate({"data": data})
+        return operation.apply(data)
 
     def _validate(self) -> QtWidgets.QDialog.DialogCode:
         if "eV" not in self.data.dims:
@@ -5251,10 +5261,12 @@ class EdgeCorrectionDialog(DataTransformDialog):
             )
             return QtWidgets.QDialog.DialogCode.Rejected
 
-        self._edge_fit: xr.Dataset | None = erlab.interactive.utils.load_fit_ui()
-        if self._edge_fit is None:
+        fit = erlab.interactive.utils.load_fit_ui(parent=self)
+        if fit is None:
             # User canceled the fit dialog
             return QtWidgets.QDialog.DialogCode.Rejected
+        self._edge_fit = fit
+        self._recorded_fit = None
         return super()._validate()
 
 

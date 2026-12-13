@@ -21,6 +21,9 @@ ImageTool then applies the accepted display filter.
 DerivativeTool records each accepted calculation. With Auto off, changing
 the smoothing leaves a previous output and its copied code intact until
 the user updates that output.
+Fit2D records the selected parameter and the uncertainty data used for
+each fit. For a single ERLab polynomial edge, the Manager can reproduce
+the correction from the coefficients without reading the fit file again.
 
 ## Migration status
 
@@ -62,15 +65,18 @@ selects its inputs and publishes the result?
 | Chunk and Auto Chunk | One call records explicit sizes, automatic sizes or a mix of both. | Refresh and copied Python reuse the recorded Dask settings for automatic sizes. |
 | Load Into Memory | Computes the source without modifying the previous revision. | The result stays in memory after Refresh. A stale result keeps its original inputs until Refresh. |
 | DerivativeTool | The preview records missing value replacement with `DataArray.fillna`, interpolation, each smoothing pass and the derivative as needed. | Open in ImageTool follows the accepted preview and restores the plot axis order. |
-| Other transforms | Four operation types remain outside the shared call and assignment classes. | These cover fitted edge correction, model fits, scripts and legacy coordinate order. |
+| Fit2D parameter output | `era.fit.fit_parameter` returns a value, a standard error or a value with a valid standard error. | Fit2D still owns the fit sequence and publishes the parameter output. The operation binds the uncertainty separately when supplied. |
+| Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
+| Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-48 use the shared call or assignment classes. Thirty-one Manager actions use
+50 use the shared call or assignment classes. Thirty-two Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
-Convert to kspace each count as one action. The count includes the first
-ToolWindow output from DerivativeTool. Three more actions use
+Convert to kspace each count as one action. The count includes the
+DerivativeTool result and Correct With Edge for reproducible polynomial
+fits. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
 The three Dask menu actions use
@@ -171,7 +177,8 @@ Phase 1 is `cf618823b`, Phase 2 is `da07b1e27` and Phase 3 is `1fd9de7e0`.
 Phase 4 is `99b885ccb`, Phase 5 is `23c7efbe5` and Phase 6 is `0df64fa9c`.
 The two ROI actions are `1de85f707`. The plot actions are `afc89aca3` and
 their color test update is `57e9bcdc2`. The Dask menu is `5e7bc8e6e` and
-its replacement test update is `a3375ee93`. Documentation counts exclude
+its replacement test update is `a3375ee93`. DerivativeTool is `f25eceb13`
+and its Manager test update is `2b48d3a4e`. Documentation counts exclude
 this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
@@ -196,6 +203,8 @@ this plan.
 | Dask menu | 170 / 34 | 473 / 5 | 13 / 3 |
 | Dask replacement test | 0 / 0 | 2 / 1 | 0 / 0 |
 | DerivativeTool | 440 / 128 | 398 / 40 | 19 / 6 |
+| DerivativeTool Manager tests | 0 / 0 | 17 / 10 | 0 / 0 |
+| Model fits and fitted edges | 484 / 471 | 508 / 114 | 15 / 3 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -793,15 +802,63 @@ tests and 275 workspace array and format tests. GUI tests used PyQt6.
 The tests cover stale and current results after reopen, failed publication,
 Auto, repeated smoothing, missing values and replay after the editor closes.
 Ruff, import checks, mypy, the test partition, plan links and the HTML build
-passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
-cover both Qt bindings.
+passed. [DerivativeTool CI](https://github.com/kmnhan/erlabpy/actions/runs/49108098664)
+found three outdated tests. They now supply the checkpoint name, provide
+a graph on the test Manager and check both labeled and unlabeled axes.
+All 390 affected cases passed locally with PyQt6.
+
+### 20. Model fits and fitted edge correction (operation definitions complete)
+
+Previously, the fit operation and its generated Python each implemented
+normalization, weights and output masks. One Fit2D output still used a
+script for a supported fit. The edge dialog calculated the correction
+separately and could load a stored model before asking for approval.
+
+- [ModelFitOperation](../../src/erlab/_provenance/_operations/_core.py)
+  now calls [`era.fit.fit_parameter`](../../src/erlab/analysis/fit/_parameter.py).
+  The call records the model, initial values, constraints, method and
+  evaluation limit. A weighted fit applies the recorded selections to
+  the uncertainty input. If the curve is normalized, the uncertainty
+  scales by the absolute value of the same factor. The output for a
+  subsequent weighted fit excludes nonfinite values and nonpositive or
+  nonfinite errors. This also works when the first fit was unweighted.
+- [CorrectWithEdgeOperation](../../src/erlab/_provenance/_operations/_analysis.py)
+  uses one public call for the dialog, Refresh and copied Python.
+  [Correct With Edge](../../src/erlab/interactive/imagetool/dialogs.py)
+  records the coefficients of a single recognized ERLab polynomial or
+  2D Fermi edge. Refresh evaluates them at the new angles. With Shift
+  Coordinates off, the correction keeps the original energy grid.
+- [File review](../../src/erlab/interactive/utils.py) checks the selected
+  bytes before model decoding. Replacing the file during review cannot
+  change the model that runs. Approval applies only to that load.
+  Both recorded operations check the owner's permission before evaluating
+  stored expressions or decoding a serialized model. Copy Full Code
+  leaves serialized models unavailable. A custom model can use the same
+  parameter names as a polynomial, so those names cannot establish its type.
+
+[Fit2D](../../src/erlab/interactive/_fit2d.py) still owns job completion
+and output publication. Custom models, direct weights and fits with
+different ranges can still require script replay. Previously saved
+serialized edge fits retain their existing approval and replay rules.
+
+Local checks passed for 1,332 graph, provenance, replay and module tests,
+111 analysis tests, 257 Fit2D tests, 101 utility and Fit1D tests and
+196 ImageTool and Manager tests. GUI tests used PyQt6. The tests execute
+copied Python, change the uncertainty input and check all three placements
+with both coordinate settings. They also reopen a stale correction before
+Refresh and reject approval for changed content. Ruff, import checks,
+mypy, the test partition, plan links and the HTML build passed.
+The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
+both Qt bindings.
 
 ### Next work
 
-Migrate `ModelFitOperation` and `CorrectWithEdgeOperation` together. Use
-one path to check approval before decoding the recorded model. Compare
-the fit, uncertainties, masks and corrected data with executed Copy Full
-Code. Keep script execution and the old coordinate order reader separate.
+Move Fit2D parameter output publication to the graph. Bind each completed
+fit to the submitted scan, uncertainty and settings. Reject a late result
+after any of these changes. Verify that values, errors and values for a
+weighted fit keep their own identities through Refresh and workspace
+reopen. Keep `ScriptCodeOperation` behind explicit code approval and
+`SortCoordOrderOperation` with the schema-v2 reader.
 
 ## Review priorities
 

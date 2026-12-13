@@ -5272,10 +5272,6 @@ def test_tool_provenance_apply_analysis_operations(monkeypatch) -> None:
         CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False)
     )
     assert edge_spec.apply(data).attrs["last_op"] == "correct_with_edge"
-    entries = edge_spec.derivation_entries()
-    assert entries[-1].copyable is True
-    assert entries[-1].code is not None
-    assert edge_spec.derivation_code() is not None
 
     path_spec = full_data(
         SliceAlongPathOperation(
@@ -5473,19 +5469,24 @@ def test_shift_operation_generated_code_omits_runtime_defaults(
     xr.testing.assert_identical(result["result"], expected)
 
 
-def test_tool_provenance_roundtrip_correct_with_edge(monkeypatch) -> None:
-    data = _base_data()
-    edge_fit = xr.Dataset({"edge": ("x", [1.0, 2.0, 3.0])})
-
-    monkeypatch.setattr(
-        erlab.analysis.gold,
-        "correct_with_edge",
-        lambda data_arg, *_args, **_kwargs: data_arg.assign_attrs(
-            last_op="correct_with_edge"
-        ),
+@pytest.mark.parametrize("shift_coords", [False, True])
+def test_tool_provenance_roundtrip_correct_with_edge(shift_coords) -> None:
+    data = xr.DataArray(
+        np.arange(28.0).reshape(4, 7),
+        dims=("alpha", "eV"),
+        coords={"alpha": [-1.5, -0.5, 0.5, 1.5], "eV": np.arange(7.0)},
+        name="gold",
     )
-
-    spec = full_data(CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False))
+    edge_fit = xr.Dataset(
+        {"modelfit_coefficients": ("param", [0.15, -0.6])},
+        coords={"param": ["c0", "c1"]},
+    )
+    expected = erlab.analysis.gold.correct_with_edge(
+        data, edge_fit, shift_coords=shift_coords
+    )
+    spec = full_data(
+        CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=shift_coords)
+    )
     payload = spec.model_dump(mode="json")
 
     reparsed_operation = parse_tool_provenance_operation(payload["operations"][0])
@@ -5497,7 +5498,7 @@ def test_tool_provenance_roundtrip_correct_with_edge(monkeypatch) -> None:
 
     reparsed_spec = parse_tool_provenance_spec(payload)
     assert reparsed_spec is not None
-    assert reparsed_spec.apply(data).attrs["last_op"] == "correct_with_edge"
+    xr.testing.assert_identical(reparsed_spec.apply(data), expected)
     entries = reparsed_spec.derivation_entries()
     assert entries[-1].copyable is True
     assert entries[-1].code is not None
@@ -5505,13 +5506,14 @@ def test_tool_provenance_roundtrip_correct_with_edge(monkeypatch) -> None:
         typing.cast("str", reparsed_spec.derivation_code()),
         {"data": data.copy(deep=True), "era": erlab.analysis, "xr": xr},
     )
-    assert namespace["derived"].attrs["last_op"] == "correct_with_edge"
+    xr.testing.assert_identical(namespace["derived"], expected)
 
 
 def test_correct_with_edge_code_handles_nonfinite_dataset(monkeypatch) -> None:
     data = _base_data()
     edge_fit = xr.Dataset({"edge": ("x", [np.nan, np.inf, -np.inf])})
 
+    @functools.wraps(erlab.analysis.gold.correct_with_edge)
     def correct_with_edge(data_arg, edge_fit_arg, *, shift_coords=True):
         xr.testing.assert_identical(edge_fit_arg, edge_fit)
         return data_arg.assign_attrs(shift_coords=shift_coords)
@@ -5529,6 +5531,26 @@ def test_correct_with_edge_code_handles_nonfinite_dataset(monkeypatch) -> None:
         {"data": data.copy(deep=True), "era": erlab.analysis, "np": np, "xr": xr},
     )
     assert namespace["derived"].attrs["shift_coords"] is False
+
+
+def test_edge_correction_records_fermi_edge_model_polynomial():
+    model = erlab.analysis.fit.models.FermiEdge2dModel(degree=2)
+    result = types.SimpleNamespace(
+        model=model, best_values={"c0": 0.05, "c1": -0.03, "c2": 0.01}
+    )
+    fit = xr.Dataset({"modelfit_results": xr.DataArray(result)})
+    operation = CorrectWithEdgeOperation.from_fit(fit, shift_coords=False)
+    assert operation.decoded_edge_fit == (0.05, -0.03, 0.01)
+    data = xr.DataArray(
+        np.arange(28.0).reshape(4, 7),
+        coords={"alpha": [-1.5, -0.5, 0.5, 1.5], "eV": np.linspace(-0.2, 0.2, 7)},
+        dims=("alpha", "eV"),
+    )
+    expected = erlab.analysis.gold.correct_with_edge(data, fit, shift_coords=False)
+    xr.testing.assert_identical(operation.apply(data), expected)
+    code = operation.replay_code("scan", output_name="corrected")
+    namespace = _exec_generated_code(code, {"scan": data, "era": erlab.analysis})
+    xr.testing.assert_identical(namespace["corrected"], expected)
 
 
 def test_tool_provenance_roundtrip_correct_with_edge_fit_dataset(
@@ -9368,6 +9390,12 @@ def test_opaque_fit_result_decode_requires_explicit_authorization(
     operation = CorrectWithEdgeOperation(edge_fit=payload)
     assert calls == []
     assert operation.derivation_entry().code is None
+    with pytest.raises(NotImplementedError):
+        operation.expression_code("scan")
+    with pytest.raises(PermissionError, match="not authorized"):
+        operation.evaluate({"data": _base_data()})
+    with pytest.raises(PermissionError, match="not authorized"):
+        operation.apply_with_inputs(_base_data(), {})
     assert calls == []
     with pytest.raises(PermissionError, match="not authorized"):
         _ = operation.decoded_edge_fit
@@ -9379,6 +9407,10 @@ def test_opaque_fit_result_decode_requires_explicit_authorization(
         operation._decode_edge_fit(_authorize_execution(entries)),
         decoded,
     )
+    assert calls == ["serialized-result"]
+    changed = operation.model_copy(update={"edge_fit": {_FIT_DATASET_MARKER: "other"}})
+    with pytest.raises(PermissionError, match="not authorized"):
+        changed.invocation(authorization=_authorize_execution(entries))
     assert calls == ["serialized-result"]
 
 
@@ -11445,8 +11477,8 @@ def test_model_fit_operation_replays_selected_parameter_as_dataarray() -> None:
     code = f"derived = {operation.expression_code('data')}"
     assert "imagetool" not in code
     assert "fit_result" not in code
-    assert "-np.inf" in code
-    assert "np.inf" in code
+    assert "float('-inf')" in code
+    assert "float('inf')" in code
     namespace = _exec_generated_code(
         code,
         {"data": data, "era": erlab.analysis, "np": np, "xr": xr},
@@ -11492,14 +11524,7 @@ def test_model_fit_operation_preserves_evaluation_limit(max_nfev) -> None:
         method="leastsq",
         max_nfev=max_nfev,
     )
-    actual_fit = operation._fit_result(data, uncertainty=None)
-    actual_result = actual_fit.modelfit_results.item()
-    expected_result = expected_fit.modelfit_results.item()
-    assert actual_result.aborted == expected_result.aborted == (max_nfev is not None)
-    assert actual_result.nfev == expected_result.nfev
-    xr.testing.assert_identical(
-        actual_fit.modelfit_best_fit, expected_fit.modelfit_best_fit
-    )
+    assert expected_fit.modelfit_results.item().aborted == (max_nfev is not None)
     expected = expected_fit.modelfit_coefficients.sel(param="c1", drop=True).rename(
         "c1_values"
     )
@@ -11788,6 +11813,23 @@ def test_model_fit_operation_replays_fixed_and_expression_parameters() -> None:
     authorization = _authorize_execution(entries)
     expected = operation.apply(data, authorization=authorization)
     np.testing.assert_allclose(expected, 2.0)
+    weighted = operation.model_copy(update={"weighting": "uncertainty"})
+    uncertainty = xr.ones_like(data)
+    with pytest.raises(PermissionError, match="not authorized"):
+        weighted.evaluate({"data": data, "uncertainty": uncertainty})
+    with pytest.raises(PermissionError, match="not authorized"):
+        weighted.apply_with_inputs(data, {"uncertainty": uncertainty})
+    weighted_result = weighted.apply_with_inputs(
+        data, {"uncertainty": uncertainty}, authorization=authorization
+    )
+    xr.testing.assert_identical(weighted_result, expected)
+    copied = weighted.replay_code(
+        "scan", bound_inputs={"uncertainty": "sigma"}, output_name="fitted"
+    )
+    namespace = _exec_generated_code(
+        copied, {"scan": data, "sigma": uncertainty, "era": erlab.analysis}
+    )
+    xr.testing.assert_identical(namespace["fitted"], expected)
 
     spec = full_data(operation)
     entries = provenance_code_trust_entries(

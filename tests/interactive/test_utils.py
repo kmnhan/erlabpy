@@ -6,7 +6,6 @@ import io
 import json
 import logging
 import sys
-import tempfile
 import types
 import typing
 import warnings
@@ -2103,24 +2102,114 @@ def fit_result_ds():
     return test_data.xlm.modelfit("x", model=model, params={"a": 2, "b": 0})
 
 
-def test_save_fit_ui(qtbot, accept_dialog, fit_result_ds):
-    tmp_dir = tempfile.TemporaryDirectory()
-    filename = f"{tmp_dir.name}/fit_save.h5"
+def test_save_fit_ui(accept_dialog, fit_result_ds, tmp_path):
+    path = tmp_path / "fit_save.h5"
 
     def _go_to_file(dialog: QtWidgets.QFileDialog):
-        dialog.setDirectory(tmp_dir.name)
-        dialog.selectFile(filename)
+        dialog.setDirectory(str(tmp_path))
+        dialog.selectFile(str(path))
         focused = dialog.focusWidget()
         if isinstance(focused, QtWidgets.QLineEdit):
-            focused.setText("fit_save.h5")
+            focused.setText(path.name)
 
-    # Save fit
+    def _approve_file(dialog: QtWidgets.QMessageBox):
+        # A file change while the user reviews the model must not affect the result.
+        path.write_bytes(b"replaced")
+        (approve,) = (
+            button
+            for button in dialog.buttons()
+            if dialog.buttonRole(button) == QtWidgets.QMessageBox.ButtonRole.AcceptRole
+        )
+        approve.click()
+
     accept_dialog(lambda: save_fit_ui(fit_result_ds), pre_call=_go_to_file)
+    loaded = []
+    accept_dialog(
+        lambda: loaded.append(load_fit_ui()),
+        chained_dialogs=2,
+        pre_call=_go_to_file,
+        accept_call=[None, _approve_file],
+    )
+    (result,) = loaded
+    xr.testing.assert_identical(
+        result.drop_vars("modelfit_results"),
+        fit_result_ds.drop_vars("modelfit_results"),
+    )
+    np.testing.assert_allclose(
+        result.modelfit_results.item().eval(),
+        fit_result_ds.modelfit_results.item().eval(),
+    )
 
-    # Load fit
-    accept_dialog(lambda: load_fit_ui(), pre_call=_go_to_file)
 
-    tmp_dir.cleanup()
+@pytest.mark.parametrize("outcome", ["cancel", "deny", "changed", "invalid"])
+def test_load_fit_ui_requires_approval_before_decode(monkeypatch, tmp_path, outcome):
+    import xarray_lmfit
+
+    utils = erlab.interactive.utils
+    path = tmp_path / "selected.h5"
+    if outcome == "invalid":
+        path.write_bytes(b"invalid file")
+    else:
+        data = _fit_dataset_with_hint("expression").drop_vars("sample temperature")
+        xarray_lmfit.save_fit(data, path, engine="h5netcdf")
+    events = []
+
+    def review(_parent, manifest, **_kwargs):
+        events.append("review")
+        if outcome == "changed":
+            manifest.entries[0].context["changed"] = True
+        return outcome != "deny"
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda _: outcome != "cancel")
+    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda _: [str(path)])
+    monkeypatch.setattr(utils, "confirm_code_trust", review)
+    monkeypatch.setattr(
+        utils,
+        "_deserialize_fit_dataset_blob",
+        lambda _: pytest.fail("Unexpected decode"),
+    )
+    monkeypatch.setattr(MessageDialog, "critical", lambda *_: events.append("error"))
+    assert load_fit_ui() is None
+    assert events == {"cancel": [], "invalid": ["error"]}.get(outcome, ["review"])
+
+
+@pytest.mark.parametrize("kind", ["builtin", "erlab", "netcdf3", "coefficients"])
+def test_load_fit_ui_safe_inputs_need_no_review(monkeypatch, tmp_path, kind):
+    import xarray_lmfit
+
+    utils = erlab.interactive.utils
+    path = tmp_path / "selected.nc"
+    if kind == "erlab":
+        data = _fit_dataset_with_hint("erlab")
+        path.write_bytes(utils._serialize_fit_dataset_blob(data).tobytes())
+    elif kind == "coefficients":
+        data = xr.Dataset(
+            {"modelfit_coefficients": ("param", [0.1, 0.2])},
+            coords={"param": ["c0", "c1"]},
+        )
+        data.to_netcdf(path, engine="h5netcdf")
+    else:
+        data = _fit_dataset_with_hint("builtin").drop_vars("sample temperature")
+        xarray_lmfit.save_fit(
+            data, path, engine="scipy" if kind == "netcdf3" else "h5netcdf"
+        )
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda _: True)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda _: [str(path)])
+    monkeypatch.setattr(
+        utils, "confirm_code_trust", lambda *_a, **_k: pytest.fail("Unexpected review")
+    )
+    monkeypatch.setattr(
+        MessageDialog, "critical", lambda *_: pytest.fail("Load failed")
+    )
+    result = load_fit_ui()
+    xr.testing.assert_identical(
+        result.modelfit_coefficients, data.modelfit_coefficients
+    )
+    if kind != "coefficients":
+        np.testing.assert_allclose(
+            result.modelfit_results.item().eval(), data.modelfit_results.item().eval()
+        )
 
 
 def test_fit_dataset_private_coord_data_name_edge_cases() -> None:

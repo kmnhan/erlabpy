@@ -358,6 +358,62 @@ def test_checkpoints_and_nested_operation_settings_are_owned(graph) -> None:
     )
 
 
+def test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(graph):
+    import erlab.analysis as era
+    from erlab._provenance._operations import ModelFitOperation
+
+    x = np.linspace(-1.0, 1.0, 15)
+    data = xr.DataArray(2.0 + 3 * x + 0.5 * x**2, coords={"x": x})
+    sigma = xr.ones_like(data)
+    source = graph.add_source("curve", data)
+    errors = graph.add_source("errors", sigma)
+    operation = ModelFitOperation(
+        fit_dim="x",
+        model="PolynomialModel",
+        model_kwargs={"degree": 1},
+        parameters={"c0": {"value": 1.0}, "c1": {"value": 1.0}},
+        method="leastsq",
+        parameter="c1",
+        output="value_valid_stderr",
+        weighting="uncertainty",
+        scale_covar=False,
+    )
+    first = graph.derive(
+        "slope", Recipe.bind(operation, Follow("curve"), uncertainty=Follow("errors"))
+    )
+    changed = sigma + data.x / 2
+    graph.adopt_checkpoint("errors", "changed", changed)
+    assert graph.is_stale("slope")
+
+    def check(revision, error_id, error_data):
+        application = graph.revision(revision).producer
+        assert application.inputs == (("data", source), ("uncertainty", error_id))
+        code = application.code(
+            {source: "curve", error_id: "sigma"}, output_name="slope"
+        )
+        namespace = {"curve": data, "sigma": error_data, "era": era, "xr": xr}
+        exec(code, namespace)  # noqa: S102
+        expected = (
+            data.xlm.modelfit(
+                "x",
+                model=era.fit.models.PolynomialModel(degree=1),
+                params={"c0": 1.0, "c1": 1.0},
+                weights=1 / error_data,
+                method="leastsq",
+                scale_covar=False,
+            )
+            .modelfit_coefficients.sel(param="c1", drop=True)
+            .rename("c1_values")
+        )
+        xr.testing.assert_identical(graph.data(revision), expected)
+        xr.testing.assert_identical(namespace["slope"], expected)
+        return expected.item()
+
+    old = check(first, errors, sigma)
+    new = check(graph.refresh("slope"), "changed", changed)
+    assert not np.isclose(old, new)
+
+
 def test_acceptance_path_imports_no_qt_or_manager() -> None:
     code = textwrap.dedent("""
         import runpy
@@ -375,6 +431,7 @@ def test_acceptance_path_imports_no_qt_or_manager() -> None:
         suite["test_replace_preserves_recorded_input_until_refresh"](suite["ProvenanceGraph"]())
         suite["test_reload_from_memory_keeps_the_source_checkpoint"](suite["ProvenanceGraph"]())
         suite["test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites"]()
+        suite["test_fit_refresh_keeps_the_recorded_uncertainty_until_requested"](suite["ProvenanceGraph"]())
         assert "erlab.interactive.imagetool.manager" not in sys.modules
     """)
     subprocess.run([sys.executable, "-c", code, __file__], check=True)

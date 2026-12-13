@@ -566,6 +566,121 @@ def test_polynomial_model() -> None:
     assert np.allclose(result.best_fit, y)
 
 
+@pytest.mark.parametrize("max_nfev", [None, 2])
+def test_fit_parameter_uses_per_curve_bounds_and_limit(max_nfev) -> None:
+    x = np.linspace(-1.0, 1.0, 21)
+    data = xr.DataArray(
+        np.stack([1 + 2 * x, 2 + 3 * x]) + 0.05 * np.sin(4 * x),
+        coords={"angle": [5, 1], "x": x},
+    )
+    model = models.PolynomialModel(degree=1)
+    params = {"c0": [0.5, 1.5], "c1": {"value": 0.5, "min": (0.0, 4.0)}}
+    result = erlab.analysis.fit.fit_parameter(
+        data,
+        "x",
+        model=model,
+        params=params,
+        parameter="c1",
+        broadcast_dim="angle",
+        max_nfev=max_nfev,
+    )
+    expected = data.xlm.modelfit(
+        "x",
+        model=model,
+        params={
+            "c0": xr.DataArray([0.5, 1.5], coords=[data.angle]),
+            "c1": {"value": 0.5, "min": xr.DataArray([0.0, 4.0], coords=[data.angle])},
+        },
+        method="leastsq",
+        max_nfev=max_nfev,
+    )
+    assert all(
+        fit.aborted == (max_nfev is not None)
+        for fit in expected.modelfit_results.values
+    )
+    xr.testing.assert_identical(
+        result,
+        expected.modelfit_coefficients.sel(param="c1", drop=True).rename("c1_values"),
+    )
+    assert params == {"c0": [0.5, 1.5], "c1": {"value": 0.5, "min": (0.0, 4.0)}}
+
+
+def test_fit_parameter_masks_fixed_parameter_without_standard_error() -> None:
+    x = np.arange(5.0)
+    data = xr.DataArray(1 + 2 * x, coords={"x": x})
+    model = models.PolynomialModel(degree=1)
+    params = model.make_params(c0=1.0, c1=0.0)
+    params["c0"].set(vary=False)
+    for output in ("value", "stderr", "value_valid_stderr"):
+        result = erlab.analysis.fit.fit_parameter(
+            data, "x", model=model, params=params, parameter="c0", output=output
+        )
+        if output == "value":
+            assert result.item() == 1.0
+        else:
+            assert np.isnan(result.item())
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_fit_parameter_nonstring_dimension(weighted) -> None:
+    x = np.arange(8.0)
+    data = xr.DataArray(
+        np.stack([1 + 2 * x, -1 - 3 * x]) + 0.01 * np.sin(x),
+        dims=("fit_dim", 1),
+        coords={"fit_dim": [2, 4]},
+    )
+    uncertainty = xr.DataArray(0.1 + 0.02 * x, dims=[1]) if weighted else None
+    model = models.PolynomialModel(degree=1)
+    params = {"c0": 0.0, "c1": 1.0}
+    result = erlab.analysis.fit.fit_parameter(
+        data,
+        1,
+        model=model,
+        params=params,
+        parameter="c1",
+        normalize=True,
+        uncertainty=uncertainty,
+        output="stderr",
+        scale_covar=False,
+    )
+    labeled = data.rename({1: "x"})
+    factor = labeled.mean("x")
+    expected = (labeled / factor).xlm.modelfit(
+        "x",
+        model=model,
+        params=params,
+        method="leastsq",
+        scale_covar=False,
+        weights=None
+        if uncertainty is None
+        else 1 / (uncertainty.rename({1: "x"}) / abs(factor)),
+    )
+    xr.testing.assert_identical(
+        result, expected.modelfit_stderr.sel(param="c1", drop=True).rename("c1_stderr")
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"output": "unknown"}, "Unknown fit parameter output"),
+        ({"max_nfev": 0}, "max_nfev"),
+        ({"broadcast_dim": "x"}, "dimensions must differ"),
+        ({}, "require a broadcast dimension"),
+    ],
+)
+def test_fit_parameter_invalid_options(options, error) -> None:
+    with pytest.raises(ValueError, match=error):
+        erlab.analysis.fit.fit_parameter(
+            xr.DataArray(np.ones((2, 4)), dims=("y", "x")),
+            "x",
+            model=models.PolynomialModel(degree=1),
+            params={"c0": [1.0, 2.0], "c1": 0.0},
+            parameter="c1",
+            **options,
+        )
+
+
 def test_step_edge_model() -> None:
     # Create a test input DataArray
     x = np.linspace(-10, 10, 100)
