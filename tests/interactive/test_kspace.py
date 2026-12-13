@@ -748,6 +748,7 @@ def test_kspace_conversion_dialog_assigns_missing_scalar_angle_coordinates(
 
     expected = dialog.process_data(data.copy(deep=True))
     code = dialog.make_code()
+    assert code.count("import erlab.analysis as era") == 1
     namespace = _exec_generated_code(code, data=data.copy(deep=True))
 
     xr.testing.assert_allclose(namespace["data_kconv"], expected)

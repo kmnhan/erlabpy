@@ -115,16 +115,24 @@ reduction dialog before ImageTool creates a window.
 
 - Non-uniform coordinates are converted with a `_idx` suffix for plotting. Their true values are displayed in the cursor readouts.
 
-- Use {menuselection}`Edit --> Edit Coordinates` to open the {guilabel}`Coordinate
-  Editor` dialog. This dialog is an interface for
-  {meth}`xarray.DataArray.assign_coords`. Use the dialog to do these actions:
+- Open {menuselection}`Edit --> Edit Coordinates` to change the coordinates
+  without changing the measured intensities.
 
-  - Set the start and end values.
-  - Edit individual values.
-  - Scale and offset a numeric scalar or 1D coordinate with
-    `new = scale * old + offset`.
-  - Add a scalar coordinate.
-  - Add a 1D associated coordinate along an existing dimension.
+  - In {guilabel}`Edit Existing`, enter values or set the range. The editor
+    uses {func}`erlab.analysis.transform.replace_coord` to keep the coordinate
+    attributes and order.
+  - Use {guilabel}`Scale/Offset` for a numeric scalar or 1D coordinate.
+    {func}`erlab.analysis.transform.affine_coord` scales the original values
+    and adds the offset. You can add or subtract a scalar coordinate as
+    part of the offset.
+  - In {guilabel}`Add Coordinate`, give the new coordinate a unique name.
+    Supply a scalar or one value per point along a dimension. For text labels,
+    select {guilabel}`Python Literal` and enter a list such as
+    `["LH", "LV"]` for two points. The editor uses
+    {func}`erlab.analysis.transform.assign_coord`.
+  - In {guilabel}`Remove Coordinates`, select one or more scalar coordinates.
+    {func}`erlab.analysis.transform.drop_scalar_coords` checks that each
+    selected coordinate is still scalar before removal.
 
 - Use {menuselection}`Edit --> Edit Attributes` to open the {guilabel}`Attribute Editor`
   dialog. This is a GUI for {meth}`xarray.DataArray.assign_attrs` that lets you change

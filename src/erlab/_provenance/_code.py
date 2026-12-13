@@ -18,6 +18,24 @@ import erlab.utils.misc
 if typing.TYPE_CHECKING:
     import types
 
+_REPLAY_ALIASES = {
+    "era": "erlab.analysis",
+    "eri": "erlab.interactive",
+    "eplt": "erlab.plotting",
+}
+_REPLAY_FRAMEWORK_IMPORTS = {
+    "erlab": "import erlab",
+    "np": "import numpy as np",
+    "numpy": "import numpy",
+    "pathlib": "import pathlib",
+    "xr": "import xarray as xr",
+    "xarray": "import xarray",
+    **{
+        alias: f"import {target} as {alias}"
+        for alias, target in _REPLAY_ALIASES.items()
+    },
+}
+
 _LEGACY_NONUNIFORM_RESTORE_PATHS = {
     (
         "erlab",
@@ -129,18 +147,6 @@ def _provenance_value_code(value: typing.Any) -> str:
             + "}"
         )
     raise TypeError(f"Cannot generate replay code for {type(value).__name__!r}")
-
-
-def _provenance_numeric_array_code(values: typing.Any) -> str:
-    values = np.asarray(values)
-    if (
-        values.ndim == 1
-        and np.issubdtype(values.dtype, np.number)
-        and not np.issubdtype(values.dtype, np.complexfloating)
-        and np.all(np.isfinite(values.astype(np.float64, copy=False)))
-    ):
-        return erlab.utils._code.format_1d_numeric_array_code(values)
-    return _provenance_value_code(values)
 
 
 def _format_selection_expr(

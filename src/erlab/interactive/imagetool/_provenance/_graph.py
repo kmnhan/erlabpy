@@ -25,6 +25,8 @@ from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 
 from erlab._provenance._code import (
+    _REPLAY_ALIASES,
+    _REPLAY_FRAMEWORK_IMPORTS,
     _SCRIPT_REPLAY_ALLOWED_BUILTINS,
     _BindingState,
     _code_stores_name,
@@ -244,23 +246,6 @@ class ResolvedReplayInput(typing.NamedTuple):
 
 
 LiveInputResolver = Callable[[ScriptInput], ResolvedReplayInput | None]
-_REPLAY_ALIASES = {
-    "era": "erlab.analysis",
-    "eri": "erlab.interactive",
-    "eplt": "erlab.plotting",
-}
-_REPLAY_FRAMEWORK_IMPORTS = {
-    "erlab": "import erlab",
-    "np": "import numpy as np",
-    "numpy": "import numpy",
-    "pathlib": "import pathlib",
-    "xr": "import xarray as xr",
-    "xarray": "import xarray",
-    **{
-        alias: f"import {target} as {alias}"
-        for alias, target in _REPLAY_ALIASES.items()
-    },
-}
 _REPLAY_PROTECTED_NAMES = {
     "__builtins__",
     "lmfit",

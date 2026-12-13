@@ -37,10 +37,14 @@ from erlab._provenance._model import (
     stamp_operation_group,
 )
 from erlab._provenance._operations import (
+    AffineCoordOperation,
     AssignAttrsOperation,
+    AssignCoord1DOperation,
     AssignCoordsOperation,
+    AssignScalarCoordOperation,
     CoarsenOperation,
     DivideByCoordOperation,
+    DropScalarCoordsOperation,
     InterpolationOperation,
     IselOperation,
     LeadingEdgeOperation,
@@ -68,6 +72,7 @@ from erlab.interactive.imagetool._provenance._trust import (
 from erlab.interactive.imagetool.dialogs import (
     AggregateDialog,
     AssignAttrsDialog,
+    AssignCoordsDialog,
     CoarsenDialog,
     DivideByCoordDialog,
     LeadingEdgeDialog,
@@ -3917,6 +3922,7 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     (code,) = copied
     exec(code, namespace)  # noqa: S102
     xr.testing.assert_identical(namespace[name], expected)
+    return namespace[name]
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -4034,6 +4040,51 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
             "updated",
             lambda data: data.assign_attrs(temperature=21.5, calibrated=True),
         ),
+        (
+            AssignCoordsDialog,
+            AffineCoordOperation(
+                coord_name="x",
+                scale=2.0,
+                offset=4.5,
+                offset_coord="hv",
+                offset_coord_sign=-1,
+            ),
+            "edited",
+            lambda data: data.assign_coords(
+                x=data.x.copy(data=2.0 * data.x.values + (4.5 - data.hv.item()))
+            ),
+        ),
+        (
+            AssignCoordsDialog,
+            AssignCoordsOperation(coord_name="x", values=[-1.0, 0.0, 1.0]),
+            "edited",
+            lambda data: data.assign_coords(x=data.x.copy(data=[-1.0, 0.0, 1.0])),
+        ),
+        (
+            AssignCoordsDialog,
+            AssignScalarCoordOperation(
+                coord_name="temperature", value=21.5, add_only=True
+            ),
+            "edited",
+            lambda data: data.assign_coords(temperature=21.5),
+        ),
+        (
+            AssignCoordsDialog,
+            AssignCoord1DOperation(
+                coord_name="polarization",
+                dim="x",
+                values=["LH", "LV", "LH"],
+                add_only=True,
+            ),
+            "edited",
+            lambda data: data.assign_coords(polarization=("x", ["LH", "LV", "LH"])),
+        ),
+        (
+            AssignCoordsDialog,
+            DropScalarCoordsOperation(names=("hv", "delay")),
+            "edited",
+            lambda data: data.reset_coords(["hv", "delay"], drop=True),
+        ),
     ],
 )
 def test_transform_submits_displayed_input_once(
@@ -4063,6 +4114,9 @@ def test_transform_submits_displayed_input_once(
         )
     elif isinstance(operation, SqueezeOperation):
         raw = raw.expand_dims(delay=[0.5], axis=-1)
+    elif dialog_type is AssignCoordsDialog:
+        raw = raw.assign_coords(hv=21.25, delay=0.5, temperature_setpoint=20.0)
+        raw.coords["x"].attrs = {"units": "eV", "calibration": "sample"}
     elif isinstance(
         operation,
         (DivideByCoordOperation, SwapDimsOperation, RenameDimsCoordsOperation),
@@ -4084,6 +4138,9 @@ def test_transform_submits_displayed_input_once(
             other = other.assign_coords(monitor=("x", [4.0, 6.0, 8.0]))
         elif isinstance(operation, AssignAttrsOperation):
             other = other.assign_attrs(detector="reference", temperature=15.0)
+        elif dialog_type is AssignCoordsDialog:
+            other = other.assign_coords(hv=40.5, delay=1.0)
+            other.coords["x"].attrs = {"units": "eV", "calibration": "reference"}
         second.slicer_area.replace_source_data(other)
         targets.append((second, other))
         select_tools(manager, [0, 1])
@@ -4103,6 +4160,10 @@ def test_transform_submits_displayed_input_once(
         transform = erlab.analysis.transform.swap_to_coords
     elif isinstance(operation, RenameDimsCoordsOperation):
         transform = "rename"
+    elif isinstance(operation, AssignCoordsOperation):
+        transform = erlab.analysis.transform.replace_coord
+    elif isinstance(operation, (AssignScalarCoordOperation, AssignCoord1DOperation)):
+        transform = erlab.analysis.transform.assign_coord
 
     evaluate = Call.evaluate
     inputs = []
@@ -4127,6 +4188,20 @@ def test_transform_submits_displayed_input_once(
         [node.uid for node, _ in targets] if placement == "replace" else []
     )
     graph = manager._operations.graph
+
+    def check_result(result, data):
+        expected = calculate(data)
+        shown = result.slicer_area.displayed_data
+        xr.testing.assert_identical(shown, expected)
+        copied = _assert_transform_copy(
+            manager, result, output_name, expected, monkeypatch
+        )
+        if dialog_type is AssignCoordsDialog:
+            # xarray's identity check ignores coordinate order.
+            retained = [name for name in data.coords if name in expected.coords]
+            added = [name for name in expected.coords if name not in data.coords]
+            assert tuple(shown.coords) == tuple(copied.coords) == (*retained, *added)
+
     for index, ((node, displayed), evaluated) in enumerate(
         zip(targets, inputs, strict=True), start=2
     ):
@@ -4145,9 +4220,7 @@ def test_transform_submits_displayed_input_once(
             assert producer.inputs == (("data", graph.current_revision(node.uid)),)
             assert graph.followed_entries(result.uid) == {node.uid}
             xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
-        expected = calculate(displayed)
-        xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
-        _assert_transform_copy(manager, result, output_name, expected, monkeypatch)
+        check_result(result, displayed)
         if placement == "detach":
             updated = (displayed + 10).rename(displayed.name)
             if isinstance(operation, SortByOperation):
@@ -4156,13 +4229,73 @@ def test_transform_submits_displayed_input_once(
                 updated = updated.assign_coords(y=updated.y + 0.25)
             elif "monitor" in updated.coords:
                 updated = updated.assign_coords(monitor=updated.monitor * 2)
+            elif dialog_type is AssignCoordsDialog:
+                updated = updated.assign_coords(hv=updated.hv.item() + 1.5)
+                updated.coords["x"].attrs = {"units": "eV", "calibration": "updated"}
             node.slicer_area.replace_source_data(updated)
             assert graph.is_stale(result.uid)
-            xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+            check_result(result, displayed)
             graph.refresh(result.uid)
-            refreshed = calculate(updated)
-            xr.testing.assert_identical(result.slicer_area.displayed_data, refreshed)
-            _assert_transform_copy(manager, result, output_name, refreshed, monkeypatch)
+            check_result(result, updated)
+
+
+def test_coordinate_editor_reopen_keeps_original_result_on_name_conflict(
+    qtbot, interpolation_tools, monkeypatch, tmp_path
+):
+    manager, source, _ = interpolation_tools
+    original = source.slicer_area.displayed_data.assign_coords(hv=21.25)
+    source.slicer_area.replace_source_data(original)
+    dialog = AssignCoordsDialog(source.slicer_area)
+    qtbot.addWidget(dialog)
+    dialog.restore_transform_operation(
+        AffineCoordOperation(
+            coord_name="x",
+            scale=1.0,
+            offset=0.5,
+            offset_coord="hv",
+            offset_coord_sign=-1,
+        )
+    )
+    dialog.launch_mode_combo.setCurrentIndex(dialog.launch_mode_combo.findData("nest"))
+    dialog.accept()
+    (uid,) = source._childtool_indices
+    add = AssignCoordsDialog(manager.get_imagetool(uid).slicer_area)
+    qtbot.addWidget(add)
+    add.restore_transform_operation(
+        AssignScalarCoordOperation(coord_name="temperature", value=15.0, add_only=True)
+    )
+    add.launch_mode_combo.setCurrentIndex(add.launch_mode_combo.findData("replace"))
+    add.accept()
+    assert add.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+    updated = original.assign_coords(hv=40.0)
+    source.slicer_area.replace_source_data(updated.assign_coords(temperature=30.0))
+    path = tmp_path / "calibration.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    child = manager._child_node(uid)
+    graph = manager._operations.graph
+    before = graph.current_revision(uid)
+    with pytest.raises(ValueError, match="temperature"):
+        graph.refresh(uid)
+    assert graph.current_revision(uid) == before
+    assert graph.is_stale(uid)
+
+    def check(data):
+        expected = data.assign_coords(
+            x=data.x + (0.5 - data.hv.item()), temperature=15.0
+        )
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+        _assert_transform_copy(manager, child, "edited", expected, monkeypatch)
+
+    check(original)
+    manager.get_imagetool(0).slicer_area.replace_source_data(updated)
+    graph.refresh(uid)
+    assert not graph.is_stale(uid)
+    check(updated)
 
 
 def test_scan_preparation_preserves_stale_result_until_valid_refresh(

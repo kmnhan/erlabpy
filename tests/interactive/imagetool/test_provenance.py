@@ -3021,9 +3021,11 @@ def test_tool_provenance_leading_edge_operation_round_trip_and_code(
 @pytest.mark.parametrize(
     ("values", "expected_call"),
     [
-        (np.array([100.0, 101.0, 102.0, 103.0]), "np.arange"),
+        (np.arange(100, 104), "np.arange"),
+        (np.array([100.0, 101.0, 102.0, 103.0]), "np.linspace"),
         (np.linspace(0.25, 1.0, 4), "np.linspace"),
         (np.ones(4), "np.linspace"),
+        (np.array([1.0, 2.0, 3.0 + 1e-13, 4.0]), "np.array"),
         (np.array([0.0, 0.5, 2.0, 3.0]), "np.array"),
     ],
 )
@@ -3031,23 +3033,26 @@ def test_tool_provenance_assign_coords_replay_display_code(
     values: np.ndarray, expected_call: str
 ) -> None:
     data = _base_data()
-
-    spec = full_data(
-        AssignCoordsOperation(coord_name="y", values=values)
-    ).to_replay_spec()
+    data.y.attrs["units"] = "eV"
+    original = data.copy(deep=True)
+    operation = AssignCoordsOperation(coord_name="y", values=values)
+    spec = full_data(operation).to_replay_spec()
 
     code = spec.display_code(parent_data=data)
     assert code is not None
     call_names = _generated_call_names(code)
-    assert any(call.endswith(".assign_coords") for call in call_names)
-    assert "erlab.utils.array.sort_coord_order" not in call_names
+    assert "era.transform.replace_coord" in call_names
     assert expected_call in call_names
 
-    namespace = _exec_generated_code(code, {"data": data.copy(deep=True), "np": np})
-    xr.testing.assert_allclose(
-        namespace["derived"],
-        data.assign_coords({"y": data["y"].copy(data=values)}),
+    namespace = _exec_generated_code(
+        code, {"data": data, "np": np, "era": erlab.analysis}
     )
+    expected = data.assign_coords(y=data.y.copy(data=values))
+    for result in (operation.apply(data), namespace["derived"]):
+        xr.testing.assert_identical(result, expected)
+        assert tuple(result.coords) == tuple(original.coords)
+        assert result.y.dtype == values.dtype
+    xr.testing.assert_identical(data, original)
 
 
 def test_tool_provenance_assign_coords_single_value_uses_linspace() -> None:
@@ -3067,21 +3072,44 @@ def test_tool_provenance_assign_coords_single_value_uses_linspace() -> None:
     assert code is not None
     call_names = _generated_call_names(code)
     assert "np.linspace" in call_names
-    namespace = _exec_generated_code(code, {"data": data.copy(deep=True), "np": np})
-    xr.testing.assert_allclose(
+    namespace = _exec_generated_code(
+        code, {"data": data.copy(deep=True), "np": np, "era": erlab.analysis}
+    )
+    xr.testing.assert_identical(
         namespace["derived"],
         data.assign_coords({"x": data["x"].copy(data=values)}),
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "values"),
+    [
+        ("x", np.array([10, 12, 14], dtype="int16")),
+        ("hv", np.array(21.2, dtype="float32")),
+    ],
+)
+def test_coordinate_replacement_keeps_recorded_dtype_and_shape(name, values) -> None:
+    data = _base_data().assign_coords(hv=25.0)
+    data.coords[name].attrs["units"] = "eV"
+    operation = AssignCoordsOperation(coord_name=name, values=values)
+    parsed = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    code = parsed.replay_code("data", output_name="result")
+    namespace = _exec_generated_code(
+        code, {"data": data, "era": erlab.analysis, "np": np}
+    )
+    expected = data.assign_coords({name: data.coords[name].copy(data=values)})
+    for result in (parsed.apply(data), namespace["result"]):
+        xr.testing.assert_identical(result, expected)
+        assert result.coords[name].dtype == values.dtype
+        assert tuple(result.coords) == tuple(data.coords)
+
+
 def test_tool_provenance_assign_scalar_coord_operation() -> None:
     data = _base_data()
-    operation = AssignScalarCoordOperation(coord_name="temperature", value=21.5)
-    expected = erlab.utils.array.sort_coord_order(
-        data.assign_coords({"temperature": 21.5}),
-        keys=data.coords.keys(),
-        dims_first=False,
+    operation = AssignScalarCoordOperation(
+        coord_name="temperature", value=21.5, add_only=True
     )
+    expected = data.assign_coords(temperature=21.5)
 
     xr.testing.assert_identical(operation.apply(data), expected)
     parsed = parse_tool_provenance_operation(operation.model_dump(mode="json"))
@@ -3089,11 +3117,10 @@ def test_tool_provenance_assign_scalar_coord_operation() -> None:
 
     code = full_data(operation).to_replay_spec().display_code(parent_data=data)
     assert code is not None
-    assert any(call.endswith(".assign_coords") for call in _generated_call_names(code))
-    namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
-    xr.testing.assert_identical(
-        namespace["derived"], data.assign_coords(temperature=21.5)
+    namespace = _exec_generated_code(
+        code, {"data": data.copy(deep=True), "era": erlab.analysis}
     )
+    xr.testing.assert_identical(namespace["derived"], expected)
 
 
 @pytest.mark.parametrize(
@@ -3134,13 +3161,14 @@ def test_tool_provenance_drop_scalar_coords_operation(names) -> None:
     entry = operation.derivation_entry()
     assert entry.copyable
     assert entry.code is not None
-    namespace = _exec_generated_code(entry.code, {"derived": data})
+    namespace = _exec_generated_code(
+        entry.code, {"derived": data, "era": erlab.analysis}
+    )
     xr.testing.assert_identical(namespace["derived"], expected)
 
     code = spec.to_replay_spec().display_code(parent_data=data)
     assert code is not None
-    assert any(call.endswith(".reset_coords") for call in _generated_call_names(code))
-    namespace = _exec_generated_code(code, {"data": data})
+    namespace = _exec_generated_code(code, {"data": data, "era": erlab.analysis})
     xr.testing.assert_identical(namespace["derived"], expected)
     xr.testing.assert_identical(data, original)
 
@@ -3156,6 +3184,9 @@ def test_tool_provenance_drop_scalar_coords_rejects_invalid_coordinates(name) ->
 
     with pytest.raises(ValueError, match=r"not present|must be scalar"):
         operation.apply(data)
+    code = operation.replay_code("data", output_name="result")
+    with pytest.raises(ValueError, match=r"not present|must be scalar"):
+        _exec_generated_code(code, {"data": data, "era": erlab.analysis})
     xr.testing.assert_identical(data, original)
 
 
@@ -3171,10 +3202,9 @@ def test_tool_provenance_nonfinite_coord_and_attr_code() -> None:
         AssignScalarCoordOperation(coord_name="temperature", value=np.nan)
     )
     scalar_code = typing.cast("str", scalar_spec.derivation_code())
-    assert "np.nan" in scalar_code
     scalar_namespace = _exec_generated_code(
         scalar_code,
-        {"data": data.copy(deep=True), "np": np},
+        {"data": data.copy(deep=True), "np": np, "era": erlab.analysis},
     )
     assert np.isnan(scalar_namespace["derived"].coords["temperature"].item())
 
@@ -3202,11 +3232,9 @@ def test_tool_provenance_nonfinite_coord_and_attr_code() -> None:
         )
     )
     coord_code = typing.cast("str", coord_spec.derivation_code())
-    assert "np.nan" in coord_code
-    assert "np.inf" in coord_code
     coord_namespace = _exec_generated_code(
         coord_code,
-        {"data": data.copy(deep=True), "np": np},
+        {"data": data.copy(deep=True), "np": np, "era": erlab.analysis},
     )
     np.testing.assert_equal(
         coord_namespace["derived"].coords["temperature"].values,
@@ -3221,12 +3249,9 @@ def test_tool_provenance_assign_1d_coord_operation() -> None:
         coord_name="label",
         dim="x",
         values=values,
+        add_only=True,
     )
-    expected = erlab.utils.array.sort_coord_order(
-        data.assign_coords({"label": ("x", values)}),
-        keys=data.coords.keys(),
-        dims_first=False,
-    )
+    expected = data.assign_coords(label=("x", values))
 
     xr.testing.assert_identical(operation.apply(data), expected)
     parsed = parse_tool_provenance_operation(operation.model_dump(mode="json"))
@@ -3234,11 +3259,152 @@ def test_tool_provenance_assign_1d_coord_operation() -> None:
 
     code = full_data(operation).to_replay_spec().display_code(parent_data=data)
     assert code is not None
-    assert any(call.endswith(".assign_coords") for call in _generated_call_names(code))
-    namespace = _exec_generated_code(code, {"data": data.copy(deep=True), "np": np})
-    xr.testing.assert_identical(
-        namespace["derived"], data.assign_coords(label=("x", values))
+    namespace = _exec_generated_code(
+        code, {"data": data.copy(deep=True), "np": np, "era": erlab.analysis}
     )
+    xr.testing.assert_identical(namespace["derived"], expected)
+
+
+@pytest.mark.parametrize(
+    ("payload", "coordinate"),
+    [
+        ({"op": "assign_scalar_coord", "value": 15.0}, 15.0),
+        ({"op": "assign_coord_1d", "dim": "x", "values": [1, 2, 3]}, ("x", [1, 2, 3])),
+    ],
+)
+def test_add_coordinate_checks_for_collisions_only_when_recorded(
+    payload, coordinate
+) -> None:
+    data = _base_data().assign_coords(temperature=10.0)
+    original = data.copy(deep=True)
+    record = {**payload, "coord_name": "temperature"}
+    legacy = parse_tool_provenance_operation(record)
+    expected = data.assign_coords(temperature=coordinate)
+    code = legacy.replay_code("data", output_name="result")
+    namespace = _exec_generated_code(
+        code, {"data": data, "era": erlab.analysis, "np": np}
+    )
+    for result in (legacy.apply(data), namespace["result"]):
+        xr.testing.assert_identical(result, expected)
+        assert tuple(result.coords) == tuple(data.coords)
+
+    add = parse_tool_provenance_operation({**record, "add_only": True})
+    code = add.replay_code("data", output_name="result")
+    with pytest.raises(ValueError, match="temperature"):
+        add.apply(data)
+    with pytest.raises(ValueError, match="temperature"):
+        _exec_generated_code(code, {"data": data, "era": erlab.analysis, "np": np})
+    xr.testing.assert_identical(data, original)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        AssignCoordsOperation(coord_name="missing", values=[1, 2, 3]),
+        AssignCoordsOperation(coord_name="x", values=[1, 2]),
+        AssignCoord1DOperation(coord_name="angle", dim="missing", values=[1, 2, 3]),
+        AssignCoord1DOperation(coord_name="angle", dim="x", values=[1, 2]),
+    ],
+)
+def test_coordinate_edit_replay_rejects_incompatible_scan(operation) -> None:
+    data = _base_data()
+    code = operation.replay_code("data", output_name="result")
+    axis = getattr(operation, "dim", operation.coord_name)
+    with pytest.raises(ValueError, match=axis) as original:
+        operation.apply(data)
+    with pytest.raises(ValueError, match=axis) as copied:
+        _exec_generated_code(code, {"data": data, "era": erlab.analysis, "np": np})
+    assert str(copied.value) == str(original.value)
+
+
+@pytest.mark.parametrize(
+    ("operation_type", "function", "args", "kwargs"),
+    [
+        (AssignCoordsOperation, "replace_coord", ("x", [1, 2, 3]), {}),
+        (
+            AffineCoordOperation,
+            "affine_coord",
+            ("x",),
+            {
+                "scale": 2.0,
+                "offset": 0.5,
+                "offset_coord": "hv",
+                "offset_coord_sign": -1,
+            },
+        ),
+        (
+            AssignScalarCoordOperation,
+            "assign_coord",
+            ("temperature", 12.5),
+            {"add_only": True},
+        ),
+        (
+            AssignCoord1DOperation,
+            "assign_coord",
+            ("label", ["a", "b", "c"]),
+            {"dim": "x", "add_only": True},
+        ),
+        (DropScalarCoordsOperation, "drop_scalar_coords", (("hv",),), {}),
+        (DropScalarCoordsOperation, "drop_scalar_coords", ("hv",), {}),
+    ],
+)
+def test_console_recognizes_coordinate_editor_calls(
+    operation_type, function, args, kwargs
+) -> None:
+    data = _base_data().assign_coords(hv=21.2)
+    func = getattr(erlab.analysis.transform, function)
+    captured = operation_from_console_call(
+        ConsoleCall(
+            func=func,
+            args=args,
+            kwargs=kwargs,
+            display_code=f"era.transform.{function}(data, *args, **kwargs)",
+            has_extra_tracked_inputs=False,
+            receiver_data=data,
+        )
+    )
+    assert isinstance(captured, operation_type)
+    assert captured.invocation().target is func
+    if "add_only" in kwargs:
+        assert captured.add_only
+    xr.testing.assert_identical(captured.apply(data), func(data, *args, **kwargs))
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "operation_type"),
+    [
+        ("temperature", np.float32(10.25), AssignScalarCoordOperation),
+        ("temperature", np.array(12, dtype="int16"), AssignScalarCoordOperation),
+        ("z", [2.0, 3.0], AssignCoord1DOperation),
+        ("z", np.array([2.0, 3.0], dtype="float32"), AssignCoord1DOperation),
+    ],
+)
+def test_console_assign_coords_preserves_xarray_behavior(
+    name, value, operation_type
+) -> None:
+    data = _base_data()
+    # Raw xarray replacements may lose attributes and change coordinate order.
+    data.z.attrs["units"] = "degrees"
+    captured = operation_from_console_call(
+        ConsoleCall(
+            dataarray_method="assign_coords",
+            kwargs={name: value},
+            display_code=f"data.assign_coords({name}=value)",
+            has_extra_tracked_inputs=False,
+            receiver_data=data,
+        )
+    )
+    assert isinstance(captured, operation_type)
+    parsed = parse_tool_provenance_operation(json.loads(captured.model_dump_json()))
+    code = parsed.replay_code("data", output_name="result")
+    namespace = _exec_generated_code(
+        code, {"data": data, "era": erlab.analysis, "np": np}
+    )
+    expected = data.assign_coords({name: value})
+    for result in (parsed.apply(data), namespace["result"]):
+        xr.testing.assert_identical(result, expected)
+        assert tuple(result.coords) == tuple(expected.coords)
+        assert result.coords[name].dtype == expected.coords[name].dtype
 
 
 def test_tool_provenance_dimension_names_matching_method_parameters() -> None:
@@ -3611,12 +3777,17 @@ def test_tool_provenance_affine_coord_uses_scalar_coordinate_offset() -> None:
 def test_tool_provenance_affine_coord_lazy_scalar_offset_code() -> None:
     import dask.array as da
 
-    data = _base_data().assign_coords(
-        hv=xr.DataArray(da.from_array(np.array(40.0), chunks=()))
+    data = (
+        _base_data()
+        .chunk({"x": 2})
+        .assign_coords(
+            hv=xr.DataArray(da.from_array(np.array(40.0), chunks=())),
+            angle=("x", da.from_array([0.0, 4.0, 5.0], chunks=2), {"units": "deg"}),
+        )
     )
     operation = AffineCoordOperation(
-        coord_name="y",
-        scale=1.0,
+        coord_name="angle",
+        scale=1.5,
         offset=0.5,
         offset_coord="hv",
         offset_coord_sign=-1,
@@ -3625,12 +3796,14 @@ def test_tool_provenance_affine_coord_lazy_scalar_offset_code() -> None:
     code = full_data(operation).to_replay_spec().display_code(parent_data=data)
     assert code is not None
     namespace = _exec_generated_code(code, {"era": erlab.analysis, "data": data})
-    xr.testing.assert_identical(
-        namespace["derived"],
-        data.assign_coords(
-            {"y": data.y.copy(data=data.y.values + 0.5 - data.hv.values.item())}
-        ),
+    expected = data.compute().assign_coords(
+        angle=("x", [-39.5, -33.5, -32.0], {"units": "deg"})
     )
+    for result in (operation.apply(data), namespace["derived"]):
+        assert result.chunks == data.chunks
+        assert result.angle.chunks == data.angle.chunks
+        assert tuple(result.coords) == tuple(data.coords)
+        xr.testing.assert_identical(result.compute(), expected)
 
 
 @pytest.mark.parametrize(
@@ -3662,6 +3835,9 @@ def test_tool_provenance_affine_coord_rejects_invalid_scalar_coordinate_offset(
     )
     with pytest.raises(ValueError, match=error):
         operation.apply(data)
+    code = operation.replay_code("data", output_name="result")
+    with pytest.raises(ValueError, match=error):
+        _exec_generated_code(code, {"data": data, "era": erlab.analysis})
 
 
 @pytest.mark.parametrize(
@@ -4505,7 +4681,13 @@ def test_tool_provenance_remaining_operation_and_display_branches() -> None:
         coord_name="x", values=np.array([2.0, 1.0, 0.0])
     ).derivation_entry()
     assert assign_entry.copyable is True
-    assert "assign_coords" in typing.cast("str", assign_entry.code)
+    assert assign_entry.code is not None
+    namespace = _exec_generated_code(
+        assign_entry.code, {"derived": data, "era": erlab.analysis, "np": np}
+    )
+    xr.testing.assert_identical(
+        namespace["derived"], data.assign_coords(x=[2.0, 1.0, 0.0])
+    )
 
     ambiguous = full_data(
         SelOperation(kwargs={"missing": 0}),
@@ -9906,10 +10088,10 @@ def test_console_operations_match_branch_specific_calls() -> None:
         is None
     )
 
-    assigned = AssignCoordsOperation.from_console_call(
+    assigned = AssignCoord1DOperation.from_console_call(
         call(dataarray_method="assign_coords", kwargs={"x": np.array([2.0, 3.0])})
     )
-    assert isinstance(assigned, AssignCoordsOperation)
+    assert isinstance(assigned, AssignCoord1DOperation)
     np.testing.assert_allclose(assigned.decoded_values, [2.0, 3.0])
     assert AssignScalarCoordOperation.from_console_call(
         call(dataarray_method="assign_coords", kwargs={"temperature": 21.5})

@@ -20,7 +20,11 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 from erlab._provenance import Follow
-from erlab._provenance._code import _provenance_value_code
+from erlab._provenance._code import (
+    _REPLAY_FRAMEWORK_IMPORTS,
+    _CodeAnalyzer,
+    _provenance_value_code,
+)
 from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
@@ -384,14 +388,6 @@ class _DataManipulationDialog(QtWidgets.QDialog):
         | None
     ] = None
     """Operation classes accepted from this dialog during batch processing."""
-
-    batch_coordinate_replacement_types: typing.ClassVar[
-        tuple[
-            type[ToolProvenanceOperation],
-            ...,
-        ]
-    ] = ()
-    """Coordinate assignments that can replace existing batch target coordinates."""
 
     _sigCodeCopied = QtCore.Signal(str)
 
@@ -895,7 +891,10 @@ class DataTransformDialog(_DataManipulationDialog):
                     output_name=output_name,
                 )
 
-        if not erlab.utils.misc._is_valid_identifier(input_name):
+        if (
+            input_name in _REPLAY_FRAMEWORK_IMPORTS
+            or not erlab.utils.misc._is_valid_identifier(input_name)
+        ):
             input_name = "data"
         output_name = f"{input_name}{self.copy_output_suffix}"
         current_name = input_name
@@ -913,7 +912,15 @@ class DataTransformDialog(_DataManipulationDialog):
                 )
             )
             current_name = output_name
-        return "\n".join(lines)
+        code = "\n".join(lines)
+        if len(operations) == 1:
+            return code
+        # A conversion can include coordinate assignments before a metadata edit.
+        required = _CodeAnalyzer()(code).incoming_reads
+        imports = [
+            line for name, line in _REPLAY_FRAMEWORK_IMPORTS.items() if name in required
+        ]
+        return "\n".join([*imports, code])
 
     def make_code(self) -> str:
         try:
@@ -1410,7 +1417,6 @@ class KspaceConversionDialog(DataTransformDialog):
         AssignAttrsOperation,
         AssignScalarCoordOperation,
     )
-    batch_coordinate_replacement_types = (AssignScalarCoordOperation,)
 
     _OFFSET_LABELS: typing.ClassVar[dict[str, str]] = {"V0": "V₀", "wf": "𝜙"}
     _OFFSET_UNITS: typing.ClassVar[dict[str, str]] = {"V0": " eV", "wf": " eV"}
@@ -6560,6 +6566,7 @@ class RenameDimsCoordsDialog(DataTransformDialog):
 
 class AssignCoordsDialog(DataTransformDialog):
     title = "Coordinate Editor"
+    _graph_output_name = "edited"
     operation_types = (
         AffineCoordOperation,
         AssignCoordsOperation,
@@ -6890,11 +6897,13 @@ class AssignCoordsDialog(DataTransformDialog):
                 return AssignScalarCoordOperation(
                     coord_name=name,
                     value=values,
+                    add_only=True,
                 )
             return AssignCoord1DOperation(
                 coord_name=name,
                 dim=dim,
                 values=values,
+                add_only=True,
             )
         if self.coord_widget.use_affine_transform:
             return AffineCoordOperation(
@@ -6984,9 +6993,14 @@ class AssignCoordsDialog(DataTransformDialog):
             self._add_kind_combo.setCurrentText("1D Along Coordinate")
             if not _set_combo_data(self._add_ref_combo, operation.dim):
                 raise ValueError(f"Dimension {operation.dim!r} is not available")
-            self._add_value_mode_combo.setCurrentText("Numeric Values")
-            self._add_reference_changed()
-            self._add_coord_widget._set_table_values(operation.decoded_values)
+            values = operation.decoded_values
+            if values.dtype.kind == "f":
+                self._add_value_mode_combo.setCurrentText("Numeric Values")
+                self._add_reference_changed()
+                self._add_coord_widget._set_table_values(values)
+            else:
+                self._add_value_mode_combo.setCurrentText("Python Literal")
+                self._add_literal_edit.setText(repr(values.tolist()))
             self._sync_add_widgets()
 
 

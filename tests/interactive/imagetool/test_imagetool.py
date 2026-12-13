@@ -12455,7 +12455,9 @@ def _restore_dialog_data() -> xr.DataArray:
         (
             AssignCoordsDialog,
             AssignScalarCoordOperation(coord_name="sample_temp", value=20.0),
-            AssignScalarCoordOperation(coord_name="sample_temp", value=20.0),
+            AssignScalarCoordOperation(
+                coord_name="sample_temp", value=20.0, add_only=True
+            ),
         ),
         (
             AssignCoordsDialog,
@@ -12468,6 +12470,7 @@ def _restore_dialog_data() -> xr.DataArray:
                 coord_name="kx_new",
                 dim="x",
                 values=[0.0, 0.1, 0.2, 0.3],
+                add_only=True,
             ),
         ),
         (
@@ -12513,6 +12516,27 @@ def test_aggregate_edit_preserves_recorded_dimension_order(qtbot) -> None:
     assert dialog.source_transform_operation() == QSelAggregationOperation(
         dims=("y",), func="sum"
     )
+
+
+@pytest.mark.parametrize("name", ["hv", "pixels"])
+def test_coordinate_editor_keeps_fractional_replacements_on_integer_inputs(
+    qtbot, name
+) -> None:
+    data = _restore_dialog_data().assign_coords(hv=21, pixels=("x", [1, 2, 3, 4]))
+    data.coords[name].attrs["units"] = "eV"
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = AssignCoordsDialog(win.slicer_area)
+    qtbot.addWidget(dialog)
+    values = data.coords[name].values + 0.25
+    operation = AssignCoordsOperation(coord_name=name, values=values)
+    dialog.restore_transform_operation(operation)
+    restored = dialog.source_transform_operation()
+    assert restored == operation
+    expected = data.assign_coords({name: data.coords[name].copy(data=values)})
+    for result in (restored.apply(data), _exec_data_fragment(data, dialog.make_code())):
+        xr.testing.assert_identical(result, expected)
+        assert tuple(result.coords) == tuple(data.coords)
 
 
 def test_assign_coords_restore_scalar_offset_requires_coordinate(qtbot) -> None:

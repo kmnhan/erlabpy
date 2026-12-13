@@ -8,7 +8,7 @@ those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
-Shift uses the same sign for calculation and Python export. Thirteen
+Shift uses the same sign for calculation and Python export. Fourteen
 transforms now use the graph for one window or a batch of selected rows.
 For example, a scan can use its own beam current and angle calibration.
 If either becomes unusable, Refresh keeps the last successful result.
@@ -36,14 +36,16 @@ selects its inputs and publishes the result?
 | Swap Dimensions | `era.transform.swap_to_coords` requires the selected coordinates. Older records retain `DataArray.swap_dims`. | A missing calibration stops the batch or Refresh. |
 | Rename Coordinates and Dimensions | `DataArray.rename` uses a mapping | Checks that each source exists and all final names are unique per scan. |
 | Attribute Editor | `DataArray.assign_attrs` records the changed keys and values | Each scan keeps its other attributes. |
+| Coordinate Editor | Five operations share four public calls for replacement, scale and offset, scalar and 1D addition, and scalar removal. | Each scan supplies its own calibration for a formula. The Manager checks names, shapes and scalar offsets before a batch. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-27 use the shared call or assignment classes. Sixteen Manager actions use
+31 use the shared call or assignment classes. Seventeen Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
-Thirteen of these actions share the batch path. A dialog, editor or worker can
-still choose its own inputs after its operation has a shared definition.
+Fourteen of these actions share the batch path. Coordinate Editor counts
+as one action with five operations. A dialog, editor or worker can still
+choose its own inputs after its operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
 migrated paths. The Manager still exports compatibility records and accepts
@@ -133,7 +135,7 @@ The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `14391ca73`. The single-window transforms are `e4846bc48` and Shift is
 `4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
 are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
-Documentation counts exclude this plan.
+Phase 1 is `cf618823b`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -146,6 +148,7 @@ Documentation counts exclude this plan.
 | Aggregate and saved averages | 58 / 110 | 622 / 469 | 10 / 6 |
 | Leading Edge | 60 / 75 | 147 / 32 | 14 / 9 |
 | Phase 1, six single-input transforms | 236 / 203 | 556 / 207 | 35 / 9 |
+| Phase 2, Coordinate Editor | 383 / 241 | 657 / 181 | 28 / 11 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -338,6 +341,50 @@ Local PyQt6 runs passed 1,352 analysis, graph, provenance and replay tests,
 102 checks covered all 90 placement cases, ten invalid batches, the
 reopened workflow and Figure Composer. These groups overlap. Ruff, import
 checks, mypy, test partition, plan links and the HTML build passed.
+[Phase 1 CI](https://github.com/kmnhan/erlabpy/actions/runs/49093616119)
+passed on both Qt bindings.
+
+### 11. Phase 2, Coordinate Editor (complete)
+
+The [editor](../../src/erlab/interactive/imagetool/dialogs.py) submits the
+displayed scan, including accepted filters, for all five operations. The
+[operation definitions](../../src/erlab/_provenance/_operations/_coordinates.py)
+use the same [public functions](../../src/erlab/analysis/transform.py) for
+calculation, Refresh and Python export. Scale/Offset already had a shared
+call. The other four operations now use that framework too.
+
+- **Edit Existing** records the supplied values. **Scale/Offset** records
+  the formula. For example, subtracting `hv` uses each scan's current photon
+  energy. Both edits keep coordinate order and attributes. Fractional
+  edits to an integer coordinate retain the fractional part.
+- **Add Coordinate** records a scalar or the displayed 1D values, including
+  text labels. A 1D addition must fit the chosen dimension on each scan.
+  The editor records `add_only=True` so a new name cannot overwrite an
+  existing coordinate or dimension. Older assignments, metadata edits
+  and momentum conversion can still replace values.
+- **Remove Coordinates** checks that every selected name still identifies
+  a scalar coordinate. A coordinate that now varies along an axis stops
+  the operation.
+
+Each operation checks the selected scans before the Manager calculates
+any result. The same checks run in the public functions when the inputs
+change. A direct console call to `DataArray.assign_coords` keeps xarray's
+ordering and attribute rules. Export uses a compact grid expression only
+when it reproduces the recorded values exactly.
+
+The [placement tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+add 30 cases for the five operations, three placements and single or
+batch use. Fourteen invalid batches identify the last scan before any
+calculation. In a reopened workspace, a new name conflict leaves the
+previous revision and its Copy Full Code intact. After the user removes
+the conflict, Refresh reads the new photon energy.
+
+Local PyQt6 runs passed 1,375 analysis, graph, provenance and replay tests,
+610 Manager provenance tests, 107 batch, metadata and acquisition tests,
+53 editor and dialog tests and 41 momentum conversion tests. A final run
+passed all 45 placement, invalid batch and workspace cases for Coordinate
+Editor. These selections overlap. Ruff,
+import checks, mypy, test partition, plan links and the HTML build passed.
 The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover both
 Qt bindings.
 
@@ -346,14 +393,10 @@ Qt bindings.
 Group the remaining dialog migrations by the decisions they share. Use
 one verification cycle and one PR update per group.
 
-- **Phase 2. Coordinate Editor.** Migrate the five operations together. Reuse
-  `AffineCoordOperation` for scale and offset. Share the definitions for
-  replacing values, adding scalar or 1D coordinates and removing scalar
-  coordinates. Preserve coordinate order and metadata. Check lengths,
-  name conflicts and scalar offsets on each input.
 - **Phase 3. Select Data, Crop and Crop to View.** Capture ordered `isel`, `sel`
-  and `qsel` steps together. One selection can require several steps.
-  Verify nonuniform grids, cursor ranges and binning.
+  and `qsel` steps together. Bind the displayed input once and publish
+  one result for the complete sequence. Verify the order of the steps on
+  nonuniform grids, with cursor ranges and binning.
 - **Phase 4. Display filters.** Move Normalize, Gaussian Filter and Boxcar Filter
   together. Keep preview, acceptance, replacement and reset separate.
 - **Phase 5. Custom and uniform interpolation.** Validate each source grid and

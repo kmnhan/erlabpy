@@ -175,7 +175,8 @@ displayed input, including accepted filters.
   and {guilabel}`Coarsen`
 - {guilabel}`Divide by Coordinate`, {guilabel}`Squeeze Dimensions` and
   {guilabel}`Swap Dimensions`
-- {guilabel}`Rename Coordinates and Dimensions` and {guilabel}`Attribute Editor`
+- {guilabel}`Rename Coordinates and Dimensions`, {guilabel}`Coordinate Editor`
+  and {guilabel}`Attribute Editor`
 
 Refresh uses the current input with the recorded settings. For example,
 if a scan's temperature coordinates change, {guilabel}`Sort By` uses the new
@@ -188,6 +189,14 @@ and {guilabel}`Leading Edge`, select dimensions that all inputs have in common.
 Leave at least one dimension in each result. For {guilabel}`Leading Edge`,
 each scan can have its own coordinate grid. The coordinate values must be
 real, finite and unique within each scan.
+
+In {guilabel}`Coordinate Editor`, choose {guilabel}`Edit Existing` and
+{guilabel}`Scale/Offset` to apply a formula to each scan. For example,
+if you subtract the scalar coordinate `hv`, each scan uses its own photon
+energy. Refresh reads the current value of `hv`. Entering replacement values
+or adding a 1D coordinate instead records the displayed values. All selected
+scans must fit those values. A new coordinate name must be unused in each
+scan, including when you refresh the result.
 
 The Manager checks the settings against each selected row. For example,
 {guilabel}`Divide by Coordinate` uses each scan's own coordinate values.

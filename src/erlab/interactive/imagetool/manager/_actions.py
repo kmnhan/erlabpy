@@ -27,11 +27,6 @@ from erlab._provenance._model import (
     compose_full_provenance,
     public_data,
 )
-from erlab._provenance._operations import (
-    AssignCoord1DOperation,
-    AssignScalarCoordOperation,
-    ImageToolSelectionSourceBinding,
-)
 from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
 from erlab.interactive.imagetool import _kspace_conversion
@@ -67,6 +62,7 @@ if typing.TYPE_CHECKING:
     import datetime
     from collections.abc import Iterable, Iterator, Mapping
 
+    from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
 
@@ -654,29 +650,6 @@ class _ActionsController:
                     f"{type(operation).__name__} is not available for batch use."
                 )
 
-    def _validate_batch_target_operations(
-        self,
-        dialog: typing.Any,
-        operations: Iterable[ToolProvenanceOperation],
-        data: xr.DataArray,
-    ) -> None:
-        replacement_types = tuple(dialog.batch_coordinate_replacement_types)
-        for operation in operations:
-            if not isinstance(
-                operation,
-                (
-                    AssignScalarCoordOperation,
-                    AssignCoord1DOperation,
-                ),
-            ):
-                continue
-            if replacement_types and isinstance(operation, replacement_types):
-                continue
-            if operation.coord_name in data.dims or operation.coord_name in data.coords:
-                raise ValueError(
-                    f"Coordinate or dimension {operation.coord_name!r} already exists."
-                )
-
     def _show_batch_error(
         self,
         text: str,
@@ -766,11 +739,8 @@ class _ActionsController:
                 if source_spec is None:
                     source_spec = dialog.source_spec_for_data(source_data)
                     self._validate_batch_operations(dialog, source_spec.operations)
-                self._validate_batch_target_operations(
-                    dialog,
-                    source_spec.operations,
-                    source_data,
-                )
+                for operation in source_spec.operations:
+                    operation.validate_batch_input(source_data)
                 if hasattr(dialog, "preflight_data"):
                     dialog.preflight_data(source_data)
                 preflight_plan.append(

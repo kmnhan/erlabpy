@@ -9,7 +9,11 @@ import xarray.testing
 import erlab.analysis.transform
 from erlab.analysis.transform import (
     _validate_shift_inputs,
+    affine_coord,
+    assign_coord,
     divide_by_coord,
+    drop_scalar_coords,
+    replace_coord,
     rotate,
     shift,
     symmetrize,
@@ -52,6 +56,42 @@ def _symmetrize_nfold_reference(
             ],
             dim="rotation",
         ).mean("rotation", skipna=True)
+
+
+def test_coordinate_edits_keep_lazy_spectra_and_associated_coordinates() -> None:
+    data = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("scan", "pixel"),
+        coords={"angle": ("scan", [1.0, 2.0, 3.0], {"units": "deg"})},
+    ).chunk({"scan": 1})
+    tasks = []
+    with dask.callbacks.Callback(pretask=lambda key, *_: tasks.append(key)):
+        calibrated = affine_coord(data, "angle", scale=2.0, offset=0.5)
+        result = replace_coord(calibrated, "pixel", [0.0, 0.1, 0.3, 0.6])
+        result = assign_coord(result, "label", ["a", "b", "c"], dim="scan")
+        result = assign_coord(result, "hv", 21.25, add_only=True)
+        result = drop_scalar_coords(result, "hv")
+    assert not tasks
+    assert result.chunks == data.chunks
+    assert result.angle.chunks == data.angle.chunks
+    assert tuple(result.coords) == ("angle", "pixel", "label")
+    expected = data.compute().assign_coords(
+        angle=("scan", [2.5, 4.5, 6.5], {"units": "deg"}),
+        pixel=[0.0, 0.1, 0.3, 0.6],
+        label=("scan", ["a", "b", "c"]),
+    )
+    xr.testing.assert_identical(result.compute(), expected)
+    assert tuple(data.coords) == ("angle",)
+
+
+def test_assign_coord_requires_one_value_per_point() -> None:
+    data = xr.DataArray(np.ones(3), dims="scan")
+    with pytest.raises(ValueError, match="dimension"):
+        assign_coord(data, "temperature", [1, 2, 3])
+    with pytest.raises(ValueError, match="one-dimensional"):
+        assign_coord(data, "temperature", [[1, 2, 3]], dim="scan")
+    with pytest.raises(ValueError, match="already exists"):
+        assign_coord(data, "scan", [1, 2, 3], dim="scan", add_only=True)
 
 
 def test_divide_by_coord_keeps_lazy_spectra_and_broadcasts_by_name() -> None:

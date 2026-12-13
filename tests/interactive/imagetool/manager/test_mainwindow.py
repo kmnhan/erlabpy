@@ -46,6 +46,7 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AffineCoordOperation,
     AssignAttrsOperation,
+    AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
     DropScalarCoordsOperation,
@@ -1225,7 +1226,6 @@ class _BatchTransformStub:
     _graph_output_name = None
     operation_types = (AssignAttrsOperation,)
     batch_operation_types = None
-    batch_coordinate_replacement_types: tuple[type[ToolProvenanceOperation], ...] = ()
 
     def __init__(
         self,
@@ -4912,6 +4912,7 @@ def test_batch_affine_coord_offset_uses_each_scalar_coordinate(
             manager.get_imagetool(0).slicer_area,
             batch_manager=manager,
         )
+        qtbot.addWidget(dialog)
         dialog._coord_combo.setCurrentText("eV")
         dialog.coord_widget.edit_mode_tabs.setCurrentIndex(1)
         dialog.coord_widget.offset_coord_combo.setCurrentIndex(
@@ -4929,10 +4930,16 @@ def test_batch_affine_coord_offset_uses_each_scalar_coordinate(
             offset_coord="hv",
             offset_coord_sign=-1,
         )
+        graph = manager._operations.graph
         for index, data in enumerate((data0, data1)):
-            xarray.testing.assert_identical(
-                manager.get_imagetool(index).slicer_area._data.rename(None),
-                operation.apply(data).rename(None),
+            node = manager._node_for_target(index)
+            assert (
+                graph.revision(graph.source_revision(node.uid)).producer.operation
+                == operation
+            )
+            xr.testing.assert_identical(
+                node.slicer_area.displayed_data,
+                data.assign_coords(eV=kinetic_energy - data.hv.item()),
             )
 
 
@@ -4961,55 +4968,96 @@ def test_batch_remove_scalar_coords(
 
         assert manager.apply_batch_transform_dialog(dialog, "replace")
         assert manager.ntools == 2
+        graph = manager._operations.graph
         for index, data in enumerate((data0, data1)):
-            win = manager.get_imagetool(index)
-            xarray.testing.assert_identical(
-                win.slicer_area._data,
+            node = manager._node_for_target(index)
+            assert (
+                graph.revision(graph.source_revision(node.uid)).producer.operation
+                == operation
+            )
+            xr.testing.assert_identical(
+                node.slicer_area.displayed_data,
                 data.reset_coords(list(operation.names), drop=True),
             )
-            assert win.provenance_spec is not None
-            assert [
-                item
-                for item in win.provenance_spec.operations
-                if isinstance(item, DropScalarCoordsOperation)
-            ] == [operation]
 
 
-@pytest.mark.parametrize("nonscalar", [False, True])
-def test_batch_remove_scalar_coords_invalid_target_aborts_all_unchanged(
-    qtbot,
-    monkeypatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
+@pytest.mark.parametrize(
+    ("edit", "problem"),
+    [
+        ("scale", "missing"),
+        ("scale", "nonnumeric"),
+        ("offset", "missing"),
+        ("offset", "nonscalar"),
+        ("offset", "text"),
+        ("offset", "nonfinite"),
+        ("replace", "missing"),
+        ("replace", "short"),
+        ("scalar", "duplicate"),
+        ("1d", "duplicate"),
+        ("1d", "short"),
+        ("1d", "missing-dimension"),
+        ("remove", "missing"),
+        ("remove", "nonscalar"),
     ],
-    nonscalar: bool,
+)
+def test_batch_coordinate_editor_validates_last_input_before_calculation(
+    qtbot, monkeypatch, manager_context, edit, problem
 ) -> None:
-    messages = _block_message_dialog(monkeypatch)
-    data0 = _batch_data("scan0").assign_coords(hv=21.2, label="scan0")
-    data1 = _batch_data("scan1", offset=100.0).assign_coords(label="scan1")
-    if nonscalar:
-        data1 = data1.assign_coords(hv=("x", [21.2, 40.0, 50.0]))
+    first = _batch_data("scan0").assign_coords(
+        hv=21.2, label="scan0", monitor=("x", [3.0, 5.0, 7.0])
+    )
+    last = _batch_data("scan1", offset=100.0).assign_coords(label="scan1")
+    if problem == "nonnumeric":
+        last = last.assign_coords(monitor=("x", ["a", "b", "c"]))
+    elif problem == "nonscalar":
+        last = last.assign_coords(hv=("x", [21.2, 40.0, 50.0]))
+    elif problem == "text":
+        last = last.assign_coords(hv="unknown")
+    elif problem == "nonfinite":
+        last = last.assign_coords(hv=np.nan)
+    elif problem == "duplicate":
+        last = last.assign_coords(temperature=20.0)
+    elif problem == "missing-dimension":
+        last = last.rename(x="other")
+    elif problem == "short":
+        last = last.isel(x=slice(2))
+
+    values = [1.0, 2.0, 3.0]
+    if edit == "scale":
+        operation = AffineCoordOperation(coord_name="monitor", scale=2.0, offset=0.0)
+    elif edit == "offset":
+        operation = AffineCoordOperation(
+            coord_name="x",
+            scale=1.0,
+            offset=0.0,
+            offset_coord="hv",
+            offset_coord_sign=-1,
+        )
+    elif edit == "replace":
+        if problem == "short":
+            last = last.assign_coords(monitor=("x", [3.0, 5.0]))
+        operation = AssignCoordsOperation(coord_name="monitor", values=values)
+    elif edit == "scalar":
+        operation = AssignScalarCoordOperation(
+            coord_name="temperature", value=10.0, add_only=True
+        )
+    elif edit == "1d":
+        operation = AssignCoord1DOperation(
+            coord_name="temperature", dim="x", values=values, add_only=True
+        )
+    else:
+        operation = DropScalarCoordsOperation(names=("hv", "label"))
 
     with manager_context() as manager:
         manager.show()
-        _add_batch_tools(qtbot, manager, data0, data1)
+        _add_batch_tools(qtbot, manager, first, last)
         select_tools(manager, [0, 1])
         dialog = imagetool_dialogs.AssignCoordsDialog(
-            manager.get_imagetool(0).slicer_area,
-            batch_manager=manager,
+            manager.get_imagetool(0).slicer_area, batch_manager=manager
         )
         qtbot.addWidget(dialog)
-        dialog.restore_transform_operation(
-            DropScalarCoordsOperation(names=("hv", "label"))
-        )
-
-        assert not manager.apply_batch_transform_dialog(dialog, "replace")
-        assert messages
-        for index, data in enumerate((data0, data1)):
-            xarray.testing.assert_identical(
-                manager.get_imagetool(index).slicer_area._data,
-                data,
-            )
+        dialog.restore_transform_operation(operation)
+        _assert_invalid_last_input(manager, dialog, first, last, monkeypatch)
 
 
 def test_batch_kspace_conversion_replaces_scalar_input_coordinates(
@@ -5373,7 +5421,6 @@ def test_batch_leading_edge_checks_each_coordinate_before_calculation(
 def test_batch_transform_validates_last_input_before_calculation(
     qtbot, monkeypatch, manager_context, dialog_type, case
 ) -> None:
-    messages = _block_message_dialog(monkeypatch)
     # The first scan has four y samples and one z sample. The last has three
     # y samples and four z samples.
     first = (
@@ -5412,26 +5459,30 @@ def test_batch_transform_validates_last_input_before_calculation(
             dialog.restore_transform_operation(
                 RenameDimsCoordsOperation(mapping={source: "angle"})
             )
-        dialog.launch_mode_combo.setCurrentIndex(
-            dialog.launch_mode_combo.findData("replace")
-        )
-        graph = manager._operations.graph
-        before = graph.entry_ids, graph.revision_ids
-        monkeypatch.setattr(
-            type(dialog.source_transform_operation()),
-            "evaluate",
-            lambda *_args, **_kwargs: pytest.fail("Calculated before input validation"),
-        )
-        dialog.accept()
+        _assert_invalid_last_input(manager, dialog, first, last, monkeypatch)
 
-        assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
-        ((_, details),) = messages
-        assert manager._node_for_target(1).display_text in details["informative_text"]
-        assert (graph.entry_ids, graph.revision_ids) == before
-        for index, data in enumerate((first, last)):
-            xr.testing.assert_identical(
-                manager.get_imagetool(index).slicer_area.displayed_data, data
-            )
+
+def _assert_invalid_last_input(manager, dialog, first, last, monkeypatch):
+    messages = _block_message_dialog(monkeypatch)
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData("replace")
+    )
+    graph = manager._operations.graph
+    before = graph.entry_ids, graph.revision_ids
+    monkeypatch.setattr(
+        type(dialog.source_transform_operation()),
+        "evaluate",
+        lambda *_args, **_kwargs: pytest.fail("Calculated before input validation"),
+    )
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    ((_, details),) = messages
+    assert manager._node_for_target(1).display_text in details["informative_text"]
+    assert (graph.entry_ids, graph.revision_ids) == before
+    for index, data in enumerate((first, last)):
+        xr.testing.assert_identical(
+            manager.get_imagetool(index).slicer_area.displayed_data, data
+        )
 
 
 @pytest.mark.parametrize("method", ["sortby", "thin"])
@@ -5467,41 +5518,6 @@ def test_batch_missing_coordinate_leaves_all_targets_unchanged(
         ((_, details),) = messages
         assert manager._node_for_target(1).display_text in details["informative_text"]
         assert (graph.entry_ids, graph.revision_ids) == original
-        xarray.testing.assert_identical(
-            manager.get_imagetool(0).slicer_area._data.rename(None),
-            data0.rename(None),
-        )
-        xarray.testing.assert_identical(
-            manager.get_imagetool(1).slicer_area._data.rename(None),
-            data1.rename(None),
-        )
-
-
-def test_batch_add_coord_duplicate_target_aborts_all_unchanged(
-    qtbot,
-    monkeypatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    messages = _block_message_dialog(monkeypatch)
-    data0 = _batch_data("scan0")
-    data1 = _batch_data("scan1", offset=100.0).assign_coords(foo=5.0)
-
-    with manager_context() as manager:
-        manager.show()
-        _add_batch_tools(qtbot, manager, data0, data1)
-        select_tools(manager, [0, 1])
-
-        dialog = imagetool_dialogs.AssignCoordsDialog(
-            manager.get_imagetool(0).slicer_area,
-            batch_manager=manager,
-        )
-        dialog._mode_tabs.setCurrentIndex(1)
-        dialog._add_name_edit.setText("foo")
-
-        assert not manager.apply_batch_transform_dialog(dialog, "replace")
-        assert messages
         xarray.testing.assert_identical(
             manager.get_imagetool(0).slicer_area._data.rename(None),
             data0.rename(None),
@@ -12366,6 +12382,9 @@ def test_copy_full_code_preserves_cancelling_float32_coordinate_offsets(
         manager._update_info(uid=node.uid)
         copied = []
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel, "_checkpoint_name", lambda *_args: "sample"
+        )
         manager._copy_full_derivation_code()
         namespace = _exec_generated_code(copied[0], {"sample": source.copy(deep=True)})
         replayed = [
@@ -12374,6 +12393,7 @@ def test_copy_full_code_preserves_cancelling_float32_coordinate_offsets(
             if name != "sample" and isinstance(array, xr.DataArray)
         ]
         assert len(replayed) == 1
+        assert replayed[0] is namespace["edited"]
         assert replayed[0].y.dtype == np.float32
         xr.testing.assert_identical(replayed[0], published)
 

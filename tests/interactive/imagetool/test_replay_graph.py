@@ -49,10 +49,15 @@ from erlab._provenance._model import (
     selection,
 )
 from erlab._provenance._operations import (
+    AffineCoordOperation,
+    AssignCoord1DOperation,
+    AssignCoordsOperation,
+    AssignScalarCoordOperation,
     CoarsenOperation,
     ConcatOperation,
     CorrectWithEdgeOperation,
     DivideByCoordOperation,
+    DropScalarCoordsOperation,
     ExtensionRoutineOperation,
     GaussianFilterOperation,
     ImageDerivativeOperation,
@@ -1290,6 +1295,66 @@ def test_replay_graph_omits_trivial_imports_for_one_framework_step() -> None:
     assert "import xarray" not in code
     assert "result = data" not in code
     xr.testing.assert_identical(namespace["result"], data)
+
+
+def test_replay_coordinate_edits_preserve_order_and_calibration() -> None:
+    source = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("angle", "eV"),
+        coords={
+            "sample": "A",
+            "eV": ("eV", [0.0, 1.0, 2.0], {"units": "eV"}),
+            "angle": [1, 2],
+            "hv": 21.5,
+        },
+        name="intensity",
+    )
+    original = source.copy(deep=True)
+    spec = script(
+        AssignCoordsOperation(coord_name="eV", values=[20.0, 20.5, 21.25]),
+        AffineCoordOperation(
+            coord_name="eV",
+            scale=1.0,
+            offset=0.25,
+            offset_coord="hv",
+            offset_coord_sign=-1,
+        ),
+        AssignScalarCoordOperation(coord_name="temperature", value=12.5, add_only=True),
+        AssignCoord1DOperation(
+            coord_name="channel", dim="angle", values=[2, 4], add_only=True
+        ),
+        DropScalarCoordsOperation(names=("hv",)),
+        start_label="Calibrate scan",
+        active_name="edited",
+        script_inputs=(ScriptInput(name="scan"),),
+        primary_input="scan",
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    assert restored == spec
+    graph = compile_replay_graph(restored, external_inputs={"scan": source})
+    result = execute_replay_graph(graph)
+    code = emit_replay_code(
+        compile_replay_graph(restored, display=True), output_name="edited"
+    )
+    namespace = _exec_generated_code(code, {"scan": source})
+    assert code.count("import erlab.analysis as era") == 1
+    expected = xr.DataArray(
+        original.values,
+        dims=original.dims,
+        coords={
+            "sample": "A",
+            "eV": ("eV", [-1.25, -0.75, 0.0], {"units": "eV"}),
+            "angle": [1, 2],
+            "temperature": 12.5,
+            "channel": ("angle", [2, 4]),
+        },
+        name=original.name,
+    )
+    for array in (result, namespace["edited"]):
+        xr.testing.assert_identical(array, expected)
+        assert tuple(array.coords) == tuple(expected.coords)
+        assert array.channel.dtype == expected.channel.dtype
+    xr.testing.assert_identical(source, original)
 
 
 def test_replay_graph_imports_framework_once_for_composed_display_code() -> None:

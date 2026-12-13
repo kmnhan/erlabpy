@@ -1151,6 +1151,9 @@ class ToolProvenanceOperation(pydantic.BaseModel):
             for key, item in decoded.items()
         }
 
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        """Check one input against the recorded settings before a batch starts."""
+
     def apply(self, data: xr.DataArray) -> xr.DataArray:
         """Apply this operation to the current derived array.
 
@@ -1725,6 +1728,8 @@ def _single_assign_coord(call: ConsoleCall) -> tuple[typing.Any, typing.Any] | N
 
 
 def _scalar_coord_value(value: typing.Any) -> bool:
+    if isinstance(value, np.ndarray):
+        return value.ndim == 0
     encoded = encode_provenance_value(value)
     decoded = decode_provenance_value(encoded)
     return not isinstance(decoded, (Mapping, Sequence)) or isinstance(decoded, str)

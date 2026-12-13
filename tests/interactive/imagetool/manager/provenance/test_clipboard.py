@@ -3898,6 +3898,7 @@ def test_manager_divide_by_coord_child_refresh_and_code(
 def test_manager_affine_coord_child_refreshes_from_formula(
     qtbot,
     accept_dialog,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -3905,7 +3906,7 @@ def test_manager_affine_coord_child_refreshes_from_formula(
     data = xr.DataArray(
         np.arange(12, dtype=float).reshape((3, 4)),
         dims=["x", "y"],
-        coords={"x": np.arange(3), "y": np.arange(4)},
+        coords={"x": np.arange(3), "y": ("y", [0.0, 0.2, 1.0, 3.0], {"units": "eV"})},
         name="scan",
     )
 
@@ -3917,6 +3918,7 @@ def test_manager_affine_coord_child_refreshes_from_formula(
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         parent_tool = manager.get_imagetool(0)
+        assert parent_tool.slicer_area.data.dims == ("x", "y_idx")
 
         def _nest_affine(dialog) -> None:
             set_transform_launch_mode(dialog, "nest")
@@ -3931,33 +3933,42 @@ def test_manager_affine_coord_child_refreshes_from_formula(
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
         child_uid = parent._childtool_indices[0]
         child_node = manager._child_node(child_uid)
-        child_tool = manager.get_imagetool(child_uid)
-
-        operation = AffineCoordOperation(
-            coord_name="y",
-            scale=2.0,
-            offset=0.5,
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        assert graph.entry(child_uid).recipe.operation == AffineCoordOperation(
+            coord_name="y", scale=2.0, offset=0.5
         )
-        expected = operation.apply(data).rename("scan")
-        xr.testing.assert_identical(child_tool.slicer_area._data, expected)
 
-        assert child_node.source_spec is not None
-        operations = [
-            op for op in child_node.source_spec.operations if op.op == "affine_coord"
-        ]
-        assert len(operations) == 1
-        assert operations[0] == operation
+        copied = []
+        namespace = {}
 
-        updated = data.assign_coords(y=np.arange(4, dtype=float) + 10.0)
+        def checkpoint(key, _reserved):
+            namespace["source_data"] = ToolsNamespace(manager).checkpoint(key)
+            return "source_data"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._set_metadata_node(child_node)
+
+        def check_result(scan):
+            expected = scan.assign_coords(y=scan.y.copy(data=2.0 * scan.y.values + 0.5))
+            xr.testing.assert_identical(child_node.slicer_area.displayed_data, expected)
+            manager._copy_full_derivation_code()
+            code = copied.pop()
+            assert "y_idx" not in code
+            replayed = _exec_generated_code(code, namespace)["edited"]
+            xr.testing.assert_identical(replayed, expected)
+
+        check_result(data)
+        updated = data.assign_coords(y=data.y.copy(data=data.y.values + 10.0))
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
-        xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            operation.apply(updated).rename(None),
-        )
+        assert graph.is_stale(child_uid)
+        check_result(data)
+        manager.refresh_revision_button.click()
+        assert not graph.is_stale(child_uid)
+        check_result(updated)
 
 
 def test_manager_assign_attrs_child_refreshes_from_operation(

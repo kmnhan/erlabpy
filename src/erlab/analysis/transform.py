@@ -2,8 +2,11 @@
 
 __all__ = [
     "affine_coord",
+    "assign_coord",
     "divide_by_coord",
+    "drop_scalar_coords",
     "normalize",
+    "replace_coord",
     "rotate",
     "rotateinplane",
     "rotatestackinplane",
@@ -16,11 +19,12 @@ __all__ = [
 import threading
 import typing
 import warnings
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 
 import numba
 import numpy as np
+import numpy.typing as npt
 import scipy
 import xarray as xr
 
@@ -1329,6 +1333,112 @@ def rotatestackinplane(data: xr.DataArray, rotate, **interp_kwargs):  # pragma: 
     return data.interp({d0: x, d1: y}, **interp_kwargs)
 
 
+def _assign_ordered_coord(
+    data: xr.DataArray, coord_name: Hashable, value: typing.Any
+) -> xr.DataArray:
+    return erlab.utils.array.sort_coord_order(
+        data.assign_coords({coord_name: value}),
+        keys=data.coords.keys(),
+        dims_first=False,
+    )
+
+
+def _validate_coord_assignment(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    value: typing.Any,
+    *,
+    dim: Hashable | None,
+    add_only: bool,
+) -> None:
+    if add_only and (coord_name in data.dims or coord_name in data.coords):
+        raise ValueError(
+            f"Coordinate or dimension {coord_name!r} already exists. "
+            "Choose another name or edit the existing coordinate."
+        )
+    if dim is None:
+        if np.ndim(value) != 0:
+            raise ValueError("Specify a dimension for a 1D coordinate.")
+        return
+    if np.ndim(value) != 1:
+        raise ValueError("1D coordinate values must be one-dimensional.")
+    if dim not in data.sizes:
+        raise ValueError(f"Dimension {dim!r} is not present in the data.")
+    if len(value) != data.sizes[dim]:
+        raise ValueError(
+            f"Coordinate {coord_name!r} has length {len(value)}, expected "
+            f"{data.sizes[dim]} for dimension {dim!r}."
+        )
+
+
+def assign_coord(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    value: typing.Any,
+    *,
+    dim: Hashable | None = None,
+    add_only: bool = False,
+) -> xr.DataArray:
+    """Assign a scalar or 1D coordinate and keep the existing coordinate order.
+
+    Supply ``dim`` for a 1D coordinate with one value per point along that
+    dimension. A new coordinate follows the existing coordinates. Set
+    ``add_only=True`` to reject an existing coordinate or dimension name.
+    To keep the attributes of a coordinate when changing its values, use
+    :func:`replace_coord`.
+    """
+    _validate_coord_assignment(data, coord_name, value, dim=dim, add_only=add_only)
+    if dim is not None:
+        value = ((dim,), np.asarray(value))
+    return _assign_ordered_coord(data, coord_name, value)
+
+
+def _replacement_coord(
+    data: xr.DataArray, coord_name: Hashable, values: npt.ArrayLike
+) -> xr.DataArray:
+    if coord_name not in data.coords and coord_name not in data.dims:
+        raise ValueError(f"Coordinate {coord_name!r} is not present in the data.")
+    coord = data[coord_name]
+    if np.shape(values) != coord.shape:
+        raise ValueError(
+            f"Coordinate {coord_name!r} has shape {coord.shape}. "
+            f"Supply values with this shape instead of {np.shape(values)}."
+        )
+    return coord
+
+
+def replace_coord(
+    data: xr.DataArray, coord_name: Hashable, values: npt.ArrayLike
+) -> xr.DataArray:
+    """Replace the values of a coordinate without changing its attributes or order.
+
+    The values must have the same shape as the coordinate. For a dimension
+    without explicit coordinates, supply one value per point on that axis.
+    """
+    coord = _replacement_coord(data, coord_name, values)
+    return _assign_ordered_coord(data, coord_name, coord.copy(data=np.asarray(values)))
+
+
+def _validate_scalar_coords(data: xr.DataArray, names: Sequence[Hashable]) -> None:
+    for name in names:
+        if name not in data.coords:
+            raise ValueError(f"Coordinate {name!r} is not present in the data.")
+        if data.coords[name].ndim != 0:
+            raise ValueError(f"Coordinate {name!r} must be scalar.")
+
+
+def drop_scalar_coords(data: xr.DataArray, names: Sequence[Hashable]) -> xr.DataArray:
+    """Remove the listed coordinates only if each exists and is scalar.
+
+    Pass a list of names, for example ``["temperature", "pressure"]``.
+    This check protects coordinates that vary along an axis in another scan.
+    """
+    if isinstance(names, str):
+        names = [names]
+    _validate_scalar_coords(data, names)
+    return data.reset_coords(list(names), drop=True)
+
+
 def _coordinate_offset(
     data: xr.DataArray, offset: float, offset_coord: str | None, offset_coord_sign: int
 ) -> float:
@@ -1352,6 +1462,23 @@ def _coordinate_offset(
     return offset + offset_coord_sign * value
 
 
+def _affine_coord_inputs(
+    data: xr.DataArray,
+    coord_name: str,
+    offset: float,
+    offset_coord: str | None,
+    offset_coord_sign: int,
+) -> tuple[xr.DataArray, float]:
+    if coord_name not in data.coords and coord_name not in data.dims:
+        raise ValueError(f"Coordinate {coord_name!r} is not present in the data.")
+    coord = data[coord_name]
+    if coord.ndim > 1 or coord.dtype.kind not in "iuf":
+        raise ValueError(
+            f"Coordinate {coord_name!r} must be a real numeric scalar or 1D coordinate."
+        )
+    return coord, _coordinate_offset(data, offset, offset_coord, offset_coord_sign)
+
+
 def affine_coord(
     data: xr.DataArray,
     coord_name: str,
@@ -1366,12 +1493,11 @@ def affine_coord(
     The offsets are combined before adding them to the scaled coordinate. The
     result retains the coordinate attributes and the original coordinate order.
     """
-    coord = data.coords[coord_name]
-    shift = _coordinate_offset(data, offset, offset_coord, offset_coord_sign)
-    return erlab.utils.array.sort_coord_order(
-        data.assign_coords({coord_name: coord.copy(data=scale * coord.values + shift)}),
-        keys=data.coords.keys(),
-        dims_first=False,
+    coord, shift = _affine_coord_inputs(
+        data, coord_name, offset, offset_coord, offset_coord_sign
+    )
+    return _assign_ordered_coord(
+        data, coord_name, coord.copy(data=scale * coord.data + shift)
     )
 
 

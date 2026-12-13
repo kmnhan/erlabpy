@@ -52,6 +52,26 @@ def _argument(value: typing.Any, inputs: Mapping[str, xr.DataArray]) -> typing.A
     return value
 
 
+def _grid_code(values: np.ndarray) -> str | None:
+    """Shorten a uniform grid only if the expression recreates every bit."""
+    if values.ndim != 1 or not values.size:
+        return None
+    if values.dtype == np.float64 and np.isfinite(values).all():
+        start, stop = float(values[0]), float(values[-1])
+        with np.errstate(over="ignore", invalid="ignore"):
+            grid = np.linspace(start, stop, values.size)
+        if np.array_equal(grid.view(np.uint64), values.view(np.uint64)):
+            return f"np.linspace({start!r}, {stop!r}, {values.size})"
+    if values.dtype == np.int64 and values.size > 1:
+        first, last = int(values[0]), int(values[-1])
+        step, remainder = divmod(last - first, values.size - 1)
+        if step and not remainder and abs(step) <= np.iinfo(np.int64).max:
+            grid = np.arange(first, last + step, step, dtype=np.int64)
+            if np.array_equal(grid, values):
+                return f"np.arange({first}, {last + step}, {step}, dtype=np.int64)"
+    return None
+
+
 def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
     if isinstance(value, InputRef):
         return names[value.slot]
@@ -72,6 +92,8 @@ def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
         items = (value.start, value.stop, value.step)
         return "slice(" + ", ".join(_argument_code(item, names) for item in items) + ")"
     if isinstance(value, np.ndarray | np.generic):
+        if isinstance(value, np.ndarray) and (grid := _grid_code(value)) is not None:
+            return grid
         dtype = value.dtype
         dtype_spec = dtype.descr if dtype.fields else dtype.str
         # Preserve the storage unit of timestamps and durations.

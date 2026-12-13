@@ -11,11 +11,7 @@ import pydantic
 
 import erlab
 from erlab._provenance._calls import Call, CallOperation, InputRef
-from erlab._provenance._code import (
-    _TUPLE_MARKER,
-    _provenance_numeric_array_code,
-    _provenance_value_code,
-)
+from erlab._provenance._code import _TUPLE_MARKER
 from erlab._provenance._model import (
     ConsoleCall,
     ConsoleOperationPattern,
@@ -103,6 +99,18 @@ class RenameDimsCoordsOperation(CallOperation):
 
 class AffineCoordOperation(CallOperation):
     op: typing.Literal["affine_coord"] = "affine_coord"
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.affine_coord",
+            fields=("coord_name",),
+            defaults={
+                "scale": 1.0,
+                "offset": 0.0,
+                "offset_coord": None,
+                "offset_coord_sign": 1,
+            },
+        ),
+    )
     batch_available: typing.ClassVar[bool] = True
     coord_name: str
     scale: float
@@ -133,6 +141,15 @@ class AffineCoordOperation(CallOperation):
             )
         return self
 
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.transform._affine_coord_inputs(
+            data,
+            self.coord_name,
+            self.offset,
+            self.offset_coord,
+            self.offset_coord_sign,
+        )
+
     def invocation(self) -> Call:
         kwargs: dict[str, typing.Any] = {"scale": self.scale, "offset": self.offset}
         if self.offset_coord is not None:
@@ -157,91 +174,90 @@ class AffineCoordOperation(CallOperation):
         return f"Scale/Offset Coordinate({_format_derivation_value(label_kwargs)})"
 
 
-class AssignCoordsOperation(ToolProvenanceOperation):
-    op: typing.Literal["assign_coords"] = "assign_coords"
-    batch_available: typing.ClassVar[bool] = True
-    coord_name: str
-    values: typing.Any
+class _CoordinateDataOperation(CallOperation):
+    """Keep list-based records readable and retain the dtype of typed arrays."""
 
+    batch_available: typing.ClassVar[bool] = True
+    dtype: str | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @pydantic.model_validator(mode="before")
     @classmethod
-    def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
-        coord = _single_assign_coord(call)
-        if coord is None or call.receiver_data is None:
-            return None
-        coord_name, values = coord
-        if (
-            not isinstance(coord_name, str)
-            or coord_name not in call.receiver_data.coords
-        ):
-            return None
-        if (
-            isinstance(values, Sequence)
-            and not isinstance(values, str)
-            and len(values) == 2
-            and isinstance(values[0], Hashable)
-        ):
-            return None
-        if _scalar_coord_value(values):
-            return None
-        with contextlib.suppress(TypeError, ValueError, pydantic.ValidationError):
-            return cls(coord_name=coord_name, values=values)
-        return None
+    def _store_array(cls, fields: typing.Any) -> typing.Any:
+        if not isinstance(fields, Mapping):
+            return fields
+        key = "values" if "values" in fields else "value"
+        if isinstance(values := fields.get(key), np.ndarray | np.generic):
+            items = values.tolist()
+            fields = {**fields, key: items}
+            if np.asarray(items).dtype != values.dtype:
+                fields["dtype"] = values.dtype.str
+        return fields
+
+
+class _CoordinateValuesOperation(_CoordinateDataOperation):
+    values: typing.Any
 
     @pydantic.field_validator("values", mode="before")
     @classmethod
     def _validate_values(cls, value: typing.Any) -> typing.Any:
-        return cls._validate_encoded_field(
-            value,
-            error="assign_coords values must be array-like",
-            predicate=lambda encoded: (
-                isinstance(encoded, list)
-                or (isinstance(encoded, Mapping) and _TUPLE_MARKER in encoded)
-            ),
-        )
+        if isinstance(value, Mapping) and _TUPLE_MARKER in value:
+            return value
+        if not isinstance(value, (list, tuple)) and not np.isscalar(value):
+            raise TypeError("Coordinate values must be array-like")
+        return encode_provenance_value(value)
 
     @property
     def decoded_values(self) -> np.ndarray:
-        return np.asarray(self._decode_stored_field(self.values))
+        return np.asarray(self._decode_stored_field(self.values), dtype=self.dtype)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.utils.array.sort_coord_order(
-            data.assign_coords(
-                {self.coord_name: data[self.coord_name].copy(data=self.decoded_values)}
-            ),
-            keys=data.coords.keys(),
-            dims_first=False,
+
+class AssignCoordsOperation(_CoordinateValuesOperation):
+    op: typing.Literal["assign_coords"] = "assign_coords"
+    coord_name: str
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.replace_coord",
+            fields=("coord_name", "values"),
+        ),
+    )
+
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.transform._replacement_coord(
+            data, self.coord_name, self.decoded_values
+        )
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.replace_coord,
+            args=(InputRef("data"), self.coord_name, self.decoded_values),
         )
 
     def derivation_label(self) -> str:
-        label_kwargs = {
-            "coord_name": self.coord_name,
-            "values": self.values,
-        }
+        label_kwargs = {"coord_name": self.coord_name, "values": self.values}
         return f"Assign Coordinates({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        coord_name_code = repr(self.coord_name)
-        values = self.decoded_values
-        values_code = _provenance_numeric_array_code(values)
-        return (
-            f"{input_name}.assign_coords({{{coord_name_code}: "
-            f"{input_name}[{coord_name_code}].copy(data={values_code})}})"
-        )
 
-
-class AssignScalarCoordOperation(ToolProvenanceOperation):
+class AssignScalarCoordOperation(_CoordinateDataOperation):
     op: typing.Literal["assign_scalar_coord"] = "assign_scalar_coord"
-    batch_available: typing.ClassVar[bool] = True
     coord_name: ProvenanceHashable
     value: typing.Any
+    add_only: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.assign_coord",
+            fields=("coord_name", "value"),
+            defaults={"add_only": False},
+            ignored_defaults={"dim": None},
+        ),
+    )
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
         coord = _single_assign_coord(call)
         if coord is None:
-            return None
+            return super().from_console_call(call)
         coord_name, value = coord
         if not _scalar_coord_value(value):
             return None
@@ -260,113 +276,119 @@ class AssignScalarCoordOperation(ToolProvenanceOperation):
 
     @property
     def decoded_value(self) -> typing.Any:
-        return self._decode_stored_field(self.value)
+        value = self._decode_stored_field(self.value)
+        return value if self.dtype is None else np.asarray(value, dtype=self.dtype)[()]
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.utils.array.sort_coord_order(
-            data.assign_coords({self.coord_name: self.decoded_value}),
-            keys=data.coords.keys(),
-            dims_first=False,
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.transform._validate_coord_assignment(
+            data, self.coord_name, self.decoded_value, dim=None, add_only=self.add_only
+        )
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.assign_coord,
+            args=(InputRef("data"), self.coord_name, self.decoded_value),
+            kwargs={"add_only": True} if self.add_only else {},
         )
 
     def derivation_label(self) -> str:
-        label_kwargs = {
-            "coord_name": self.coord_name,
-            "value": self.value,
-        }
+        label_kwargs = {"coord_name": self.coord_name, "value": self.value}
         return f"Assign Scalar Coordinate({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        coord_name_code = erlab.utils._code._parse_single_arg(self.coord_name)
-        value_code = _provenance_value_code(self.decoded_value)
-        return f"{input_name}.assign_coords({{{coord_name_code}: {value_code}}})"
 
-
-class DropScalarCoordsOperation(ToolProvenanceOperation):
+class DropScalarCoordsOperation(CallOperation):
     op: typing.Literal["drop_scalar_coords"] = "drop_scalar_coords"
     batch_available: typing.ClassVar[bool] = True
     names: ProvenanceHashableTuple = pydantic.Field(min_length=1)
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.drop_scalar_coords", fields=("names",)
+        ),
+    )
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        for name in self.names:
-            if name not in data.coords:
-                raise ValueError(f"Coordinate {name!r} is not present in the data.")
-            if data.coords[name].ndim != 0:
-                raise ValueError(f"Coordinate {name!r} must be scalar.")
-        return data.reset_coords(list(self.names), drop=True)
+    @pydantic.field_validator("names", mode="before")
+    @classmethod
+    def _normalize_names(cls, value: typing.Any) -> typing.Any:
+        return (value,) if isinstance(value, str) else value
+
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.transform._validate_scalar_coords(data, self.names)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.drop_scalar_coords,
+            args=(InputRef("data"), self.names),
+        )
 
     def derivation_label(self) -> str:
         return f"Remove Scalar Coordinates({_format_derivation_value(self.names)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        names_code = _provenance_value_code(list(self.names))
-        return f"{input_name}.reset_coords({names_code}, drop=True)"
 
-
-class AssignCoord1DOperation(ToolProvenanceOperation):
+class AssignCoord1DOperation(_CoordinateValuesOperation):
     op: typing.Literal["assign_coord_1d"] = "assign_coord_1d"
-    batch_available: typing.ClassVar[bool] = True
     coord_name: ProvenanceHashable
     dim: ProvenanceHashable
-    values: typing.Any
+    add_only: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
+    preserve_order: bool = pydantic.Field(default=True, exclude_if=lambda value: value)
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.assign_coord",
+            fields=("coord_name", "values", "dim"),
+            field_aliases={"value": "values"},
+            defaults={"add_only": False},
+        ),
+    )
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
         coord = _single_assign_coord(call)
         if coord is None:
-            return None
+            return super().from_console_call(call)
         coord_name, value = coord
-        if not isinstance(value, Sequence) or isinstance(value, str) or len(value) != 2:
-            return None
-        dim, values = value
-        if not isinstance(dim, Hashable) or (
-            isinstance(dim, Sequence) and not isinstance(dim, str)
-        ):
-            return None
-        try:
-            if np.asarray(values).ndim != 1:
+        if isinstance(value, tuple) and len(value) == 2:
+            dim, values = value
+            if not isinstance(dim, Hashable) or (
+                isinstance(dim, Sequence) and not isinstance(dim, str)
+            ):
                 return None
-        except (TypeError, ValueError):
+        elif call.receiver_data is not None and coord_name in call.receiver_data.dims:
+            dim, values = coord_name, value
+        else:
             return None
+        # A raw xarray dimension assignment drops the old coordinate metadata
+        # and can move the dimension coordinate to the end.
         with contextlib.suppress(TypeError, ValueError, pydantic.ValidationError):
-            return cls(coord_name=coord_name, dim=dim, values=values)
+            if isinstance(values, (np.ndarray, list, tuple)) and np.ndim(values) == 1:
+                return cls(
+                    coord_name=coord_name,
+                    dim=dim,
+                    values=values,
+                    preserve_order=dim != coord_name,
+                )
         return None
 
-    @pydantic.field_validator("values", mode="before")
-    @classmethod
-    def _validate_values(cls, value: typing.Any) -> typing.Any:
-        return cls._validate_encoded_field(
-            value,
-            error="1D coordinate values must be array-like",
-            predicate=lambda encoded: (
-                isinstance(encoded, list)
-                or (isinstance(encoded, Mapping) and _TUPLE_MARKER in encoded)
-            ),
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.transform._validate_coord_assignment(
+            data,
+            self.coord_name,
+            self.decoded_values,
+            dim=self.dim,
+            add_only=self.add_only,
         )
 
-    @property
-    def decoded_values(self) -> np.ndarray:
-        return np.asarray(self._decode_stored_field(self.values))
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        values = self.decoded_values
-        if values.ndim != 1:
-            raise ValueError("1D coordinate values must be one-dimensional.")
-        if self.dim not in data.sizes:
-            raise ValueError(f"Dimension {self.dim!r} is not present in the data.")
-        if values.size != data.sizes[self.dim]:
-            raise ValueError(
-                f"Coordinate {self.coord_name!r} has length {values.size}, expected "
-                f"{data.sizes[self.dim]} for dimension {self.dim!r}."
+    def invocation(self) -> Call:
+        if not self.preserve_order and not self.add_only:
+            return Call.method(
+                "assign_coords",
+                args=({self.coord_name: (self.dim, self.decoded_values)},),
             )
-        return erlab.utils.array.sort_coord_order(
-            data.assign_coords({self.coord_name: (self.dim, values)}),
-            keys=data.coords.keys(),
-            dims_first=False,
+        kwargs: dict[str, typing.Any] = {"dim": self.dim}
+        if self.add_only:
+            kwargs["add_only"] = True
+        return Call.function(
+            erlab.analysis.transform.assign_coord,
+            args=(InputRef("data"), self.coord_name, self.decoded_values),
+            kwargs=kwargs,
         )
 
     def derivation_label(self) -> str:
@@ -376,17 +398,6 @@ class AssignCoord1DOperation(ToolProvenanceOperation):
             "values": self.values,
         }
         return f"Assign 1D Coordinate({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        coord_name_code = erlab.utils._code._parse_single_arg(self.coord_name)
-        dim_code = erlab.utils._code._parse_single_arg(self.dim)
-        values_code = _provenance_numeric_array_code(self.decoded_values)
-        return (
-            f"{input_name}.assign_coords({{{coord_name_code}: "
-            f"({dim_code}, {values_code})}})"
-        )
 
 
 class AssignAttrsOperation(CallOperation):

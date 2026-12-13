@@ -1,9 +1,9 @@
 operation,porting route
-affine_coord,Coordinate helper that resolves the offset before scaling and adding and restores coordinate order
+affine_coord,erlab.analysis.transform.affine_coord
 assign_attrs,DataArray.assign_attrs
-assign_coord_1d,Coordinate helper that validates the dimension and length and preserves coordinate order
-assign_coords,Coordinate helper that preserves coordinate metadata and order when replacing values
-assign_scalar_coord,Coordinate helper that preserves coordinate order when assigning a scalar
+assign_coord_1d,erlab.analysis.transform.assign_coord with dim or DataArray.assign_coords for a direct xarray dimension assignment
+assign_coords,erlab.analysis.transform.replace_coord
+assign_scalar_coord,erlab.analysis.transform.assign_coord
 boxcar_filter,erlab.analysis.image.boxcar_filter
 chunk,DataArray.chunk with the recorded sizes and Dask settings
 coarsen,DataArray.coarsen followed by the selected reduction
@@ -12,7 +12,7 @@ concat,xarray.concat with an ordered list of input references including repetiti
 correct_with_edge,erlab.analysis.gold.correct_with_edge with an authorized decoded fit model
 denoise,erlab.analysis.image.ml.denoise
 divide_by_coord,erlab.analysis.transform.divide_by_coord
-drop_scalar_coords,Coordinate helper that checks the coordinates are scalar before DataArray.reset_coords
+drop_scalar_coords,erlab.analysis.transform.drop_scalar_coords
 extension_routine,Versioned erlab.extensions.run_routine with its registered routine and execution settings
 fillna,DataArray.fillna
 gaussian_filter,erlab.analysis.image.gaussian_filter
