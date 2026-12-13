@@ -6431,7 +6431,8 @@ def test_manager_open_in_new_window_nests_image_tool_children(
 
         assert child_node.is_imagetool
         assert child_node.parent_uid == parent.uid
-        assert child_node.source_spec is not None
+        assert not child_node.has_source_binding
+        assert manager._operations.graph.followed_entries(child_uid) == {parent.uid}
         xr.testing.assert_identical(fetch(child_uid), child_tool.slicer_area._data)
 
         manager.tree_view.clearSelection()
@@ -6467,6 +6468,7 @@ def test_manager_open_in_new_window_nests_image_tool_children(
             "_prompt_replay_input_name",
             lambda _node: pytest.fail("file-backed replay should not prompt"),
         )
+        copied.clear()
         trigger_menu_action(menu, manager._metadata_copy_full_action)
         assert copied
         namespace = _exec_generated_code(copied[-1], {})
@@ -6725,8 +6727,8 @@ def test_manager_promote_selected_cancel_keeps_nested_imagetool(
         manager.promote_action.trigger()
 
         assert captured["text"] == "Promote selected ImageTool to a top-level window?"
-        assert "live update linkage" in captured["info"].lower()
-        assert "detached history" in captured["info"].lower()
+        assert "keep its inputs" in captured["info"]
+        assert manager._operations.graph.followed_entries(child_uid) == {parent.uid}
         assert manager.ntools == 1
         assert parent._childtool_indices == [child_uid]
         assert manager._child_node(child_uid).parent_uid == parent.uid

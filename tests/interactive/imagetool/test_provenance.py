@@ -4918,7 +4918,9 @@ def test_select_coord_operation_round_trips_and_applies() -> None:
     entry = operation.derivation_entry()
     assert entry.copyable is True
     assert entry.code is not None
-    namespace = _exec_generated_code(entry.code, {"derived": data.copy(deep=True)})
+    namespace = _exec_generated_code(
+        entry.code, {"derived": data.copy(deep=True), "era": erlab.analysis}
+    )
     xr.testing.assert_identical(namespace["derived"], data.coords["temp"])
 
     parsed = parse_tool_provenance_operation(operation.model_dump(mode="json"))
@@ -4927,6 +4929,56 @@ def test_select_coord_operation_round_trips_and_applies() -> None:
     spec = public_data(operation)
     assert require_live_source_spec(spec) == spec
     xr.testing.assert_identical(spec.apply(data), data.coords["temp"])
+
+
+@pytest.mark.parametrize(
+    "name", ["|signal + 1|", "quoted'\\nlabel", 7, ("a", ("b", 1))]
+)
+def test_select_coord_keeps_literal_names_and_lazy_axes(name) -> None:
+    from dask.callbacks import Callback
+
+    scan = _base_data().assign_coords(
+        {name: (("x", "y"), np.arange(12.0).reshape(3, 4), {"units": "K"})}
+    )
+    data = scan.chunk({"x": 1}).transpose("z", "y", "x")
+    operation = SelectCoordOperation(coord_name=name, associated_dims=("x", "y"))
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    assert restored == operation
+    with Callback(pretask=lambda *_: pytest.fail("Loaded data during selection")):
+        result = restored.apply(data)
+        code = restored.replay_code("data", output_name="coordinate")
+        copied = _exec_generated_code(code, {"data": data, "era": erlab.analysis})[
+            "coordinate"
+        ]
+    for selected in (result, copied):
+        assert selected.chunks == data.coords[name].chunks
+        xr.testing.assert_identical(selected.compute(), scan.coords[name].transpose())
+    result.attrs["units"] = "changed"
+    assert data.coords[name].attrs["units"] == "K"
+
+
+def test_select_coord_checks_axes_only_for_recorded_associated_coordinates() -> None:
+    data = _base_data().assign_coords(temp=("x", [1, 2, 3]))
+    operation = SelectCoordOperation(coord_name="temp", associated_dims=("x",))
+    for updated in (
+        data.drop_vars("temp"),
+        data.assign_coords(temp=1.0),
+        data.assign_coords(temp=("z", [1.0, 2.0])),
+        data.assign_coords(temp=("x", ["a", "b", "c"])),
+        data.assign_coords(temp=("x", [1j, 2j, 3j])),
+    ):
+        with pytest.raises(ValueError, match="temp"):
+            operation.apply(updated)
+
+    # A nonuniform axis can itself be the plotted coordinate. Once its labels
+    # disappear, xarray returns a positional range for the same name.
+    operation = SelectCoordOperation(coord_name="x", associated_dims=("x",))
+    xr.testing.assert_identical(operation.apply(data), data.coords["x"])
+    unlabelled = data.drop_vars("x")
+    with pytest.raises(ValueError, match="missing"):
+        operation.apply(unlabelled)
+    legacy = parse_tool_provenance_operation({"op": "select_coord", "coord_name": "x"})
+    xr.testing.assert_identical(legacy.apply(unlabelled), unlabelled.coords["x"])
 
 
 def test_tool_provenance_remaining_operation_and_display_branches() -> None:

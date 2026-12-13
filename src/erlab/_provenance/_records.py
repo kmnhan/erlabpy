@@ -234,13 +234,16 @@ class Application:
 
     def apply(self, values: Mapping[str, xr.DataArray]) -> xr.DataArray:
         from erlab._provenance._calls import CallOperation, MetadataSetterOperation
+        from erlab._provenance._model import _SourceViewOperation
 
         (_, primary), *others = self.inputs
         with self.local_execution.scope():
             if isinstance(self.operation, CallOperation):
                 operands = {slot: values[node] for slot, node in self.inputs}
                 result = self.operation.evaluate(operands)
-            elif isinstance(self.operation, MetadataSetterOperation):
+            elif isinstance(
+                self.operation, (MetadataSetterOperation, _SourceViewOperation)
+            ):
                 result = self.operation.apply(values[primary])
             else:
                 # Legacy callbacks can write into any operand. Repeated uses of the

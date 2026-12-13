@@ -158,8 +158,13 @@ reduction dialog before ImageTool creates a window.
 - Overlay plots of numeric non-dimensional coordinates, such as temperature, on profile
   plots from {menuselection}`View --> Plot Associated Coordinates`. Multi-dimensional
   coordinates are sliced with the active cursor and averaged over binned hidden
-  dimensions. Right-click a profile plot to open associated coordinates in a new
-  ImageTool window.
+  dimensions. Right-click a profile plot and select {guilabel}`Open Associated
+  Coordinate`. A one-dimensional coordinate opens directly in a new ImageTool.
+  For a coordinate with more dimensions, choose {guilabel}`Displayed Profile`
+  to use the current slice and bins. Choose {guilabel}`Full Coordinate` to open
+  the entire coordinate, regardless of the cursor, bins, or plot limits.
+  Copied Python uses {func}`erlab.analysis.transform.select_coord` to check
+  the axes and match the precision of the plotted values.
 
 - Use {menuselection}`View --> Set Cursor Colors by Coordinate…` to color cursors by a
   dimension coordinate or numeric associated coordinate value at each cursor position.
@@ -210,6 +215,18 @@ For a procedure that synchronizes slices and bins across windows, see
 - Right-click on an image plot or line plot to open a useful context menu. Common
   options include copying the slicing code, locking the aspect ratio on image plots,
   exporting the current selection, and opening tools.
+
+  Choose {guilabel}`New Window` to open the selected data with the current
+  filters and color settings. Hold {kbd}`Option` on macOS or {kbd}`Alt` on
+  other platforms when you choose {guilabel}`New Window` or
+  {guilabel}`Displayed Profile` to crop the result to the visible range.
+
+  In the Manager, these windows keep the selection you made when you opened
+  them. Moving the cursor does not change the selection. After the parent
+  data changes, use {guilabel}`Refresh` to apply the saved selection to the
+  updated data. If an associated coordinate is missing or its dimensions
+  have changed, the previous result stays visible. Restore the coordinate
+  and refresh again, or open a different coordinate.
 
   On image plots, the context menu can launch {ref}`goldtool <guide-goldtool>`,
   {ref}`restool <guide-restool>`, {ref}`dtool <guide-dtool>`, {ref}`dntool

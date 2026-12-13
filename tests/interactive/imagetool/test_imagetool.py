@@ -40,7 +40,6 @@ from erlab._provenance._model import (
     ReplayStage,
     ScriptInput,
     ToolProvenanceOperation,
-    ToolProvenanceSpec,
     compose_display_provenance,
     file_load,
     full_data,
@@ -3826,18 +3825,14 @@ def test_profile_menu_opens_associated_coord_targets(
     profile = win.slicer_area.profiles[0]
     win.slicer_area.array_slicer.twin_coord_names = {"plane", "temp"}
 
-    captured: list[
-        tuple[
-            xr.DataArray,
-            ToolProvenanceSpec,
-            bool,
-        ]
-    ] = []
-
-    def _capture_open(data, source_spec, *, use_parent_colormap):
-        captured.append((data, source_spec, use_parent_colormap))
-
-    monkeypatch.setattr(profile, "_open_data_in_new_window", _capture_open)
+    def check_window(expected):
+        child = win.slicer_area._associated_tools_list[-1]
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+        assert child.provenance_spec is not None
+        code = child.provenance_spec.display_code()
+        namespace = _exec_generated_code(code, {"data": data})
+        xr.testing.assert_identical(namespace["derived"], expected)
+        child.close()
 
     profile._refresh_associated_coord_menu()
     assert profile._associated_coord_menu is not None
@@ -3856,11 +3851,7 @@ def test_profile_menu_opens_associated_coord_targets(
     )
     assert temp_action.menu() is None
     temp_action.trigger()
-    temp_data, temp_spec, use_parent_colormap = captured[-1]
-    xr.testing.assert_identical(temp_data, data.coords["temp"])
-    assert temp_spec.kind == "public_data"
-    assert temp_spec.operations[-1].op == "select_coord"
-    assert use_parent_colormap is False
+    check_window(data.coords["temp"])
 
     coord_menu = _menu_action_by_data(
         profile._associated_coord_menu, ("associated_coord", "plane")
@@ -3868,18 +3859,29 @@ def test_profile_menu_opens_associated_coord_targets(
     assert coord_menu is not None
 
     _menu_action_by_data(coord_menu, ("associated_coord_full", "plane")).trigger()
-    full_data, full_spec, use_parent_colormap = captured[-1]
-    xr.testing.assert_identical(full_data, data.coords["plane"])
-    assert full_spec.kind == "public_data"
-    assert full_spec.operations[-1].op == "select_coord"
-    assert use_parent_colormap is False
+    check_window(data.coords["plane"])
 
     _menu_action_by_data(coord_menu, ("associated_coord_profile", "plane")).trigger()
-    profile_data, profile_spec, use_parent_colormap = captured[-1]
-    xr.testing.assert_identical(profile_data, data.isel(y=1, z=0).coords["plane"])
-    assert profile_spec.kind == "selection"
-    assert profile_spec.operations[-1].op == "select_coord"
-    assert use_parent_colormap is False
+    check_window(data.isel(y=1, z=0).coords["plane"])
+
+    # The scan can change while the context menu is open.
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *args: warnings.append(args[2])
+    )
+    win.slicer_area.replace_source_data(data.drop_vars("plane"))
+    for displayed in (False, True):
+        profile.open_associated_coord("plane", displayed_profile=displayed)
+    assert len(warnings) == 2
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *args: warnings.append(args[2]),
+    )
+    win.slicer_area.replace_source_data(data.assign_coords(plane=("y", y)))
+    profile.open_associated_coord("plane", displayed_profile=True)
+    assert "plane" in warnings[-1]
+    assert "numeric" in warnings[-1]
     win.close()
 
 

@@ -10,6 +10,7 @@ __all__ = [
     "rotate",
     "rotateinplane",
     "rotatestackinplane",
+    "select_coord",
     "shift",
     "swap_to_coords",
     "symmetrize",
@@ -1525,6 +1526,47 @@ def swap_to_coords(
     """
     _validate_swap_coords(data, mapping)
     return data.swap_dims(mapping)
+
+
+def select_coord(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    *,
+    plot_dims: Sequence[Hashable] | None = None,
+) -> xr.DataArray:
+    """Select a coordinate, optionally for a plot with known dimensions.
+
+    With no `plot_dims`, use the same lookup as ``data.coords[coord_name]``.
+    Supply the dimensions of a profile or image to require an explicit
+    real numeric coordinate on those axes. The order can change when the
+    data is transposed. The result keeps the current order and uses the
+    ImageTool display precision. Float32 values keep their precision and
+    all other real values use float64.
+    """
+    if plot_dims is None:
+        return data.coords[coord_name].copy(deep=False)
+
+    # xarray can supply positional indices for an unlabelled dimension.
+    if coord_name not in data.coords:
+        raise ValueError(
+            f"Coordinate {coord_name!r} is missing. Restore the coordinate "
+            "or open a different associated coordinate."
+        )
+    coord = data.coords[coord_name]
+    dims = tuple(plot_dims)
+    if (
+        not dims
+        or len(dims) != coord.ndim
+        or set(coord.dims) != set(dims)
+        or coord.dtype.kind not in "iuf"
+    ):
+        raise ValueError(
+            f"Coordinate {coord_name!r} must have real numeric values on "
+            f"{dims!r}. Restore the original axes and values or open a new result."
+        )
+    if coord.dtype not in (np.float32, np.float64):
+        return coord.astype(np.float64)
+    return coord.copy(deep=False)
 
 
 def _division_coord(data: xr.DataArray, coord_name: Hashable) -> xr.DataArray:

@@ -1561,6 +1561,11 @@ def _compile_spec(
                     previous_input_policy = step.input_policy
                     continue
                 if getattr(operation, "op", None) == "source_view":
+                    # A whole plot can be the only step from a named input to
+                    # a different output name. Keep that name when hiding the view.
+                    if index == len(operations) - 1:
+                        ensure_script_current_key()
+                        current_name = active_name
                     previous_input_policy = step.input_policy
                     continue
 

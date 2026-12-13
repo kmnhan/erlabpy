@@ -15,6 +15,7 @@ from erlab._provenance._calls import (
     AssignmentOperation,
     Call,
     CallOperation,
+    InputRef,
     SetItem,
 )
 from erlab._provenance._code import _provenance_value_code
@@ -351,22 +352,28 @@ class SortByOperation(CallOperation):
         return f"Sort By({_format_derivation_value(label_kwargs)})"
 
 
-class SelectCoordOperation(ToolProvenanceOperation):
+class SelectCoordOperation(CallOperation):
     op: typing.Literal["select_coord"] = "select_coord"
     coord_name: ProvenanceHashable
+    # Older records only specified a name, with xarray's usual lookup rules.
+    associated_dims: NullableProvenanceHashableTuple = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.coords[self.coord_name].copy(deep=False)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.select_coord,
+            args=(InputRef("data"), self.coord_name),
+            kwargs=(
+                {}
+                if self.associated_dims is None
+                else {"plot_dims": self.associated_dims}
+            ),
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"coord_name": self.coord_name}
         return f"Select Coordinate({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        coord_name_code = erlab.utils._code._parse_single_arg(self.coord_name)
-        return f"{input_name}.coords[{coord_name_code}]"
 
 
 class ComputeOperation(ArrayMethodOperation):

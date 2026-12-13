@@ -15,12 +15,15 @@ from erlab._provenance._files import (
     _registered_local_callable_loader,
     _resolve_load_func,
 )
-from erlab._provenance._model import FileLoadSource
+from erlab._provenance._model import FileLoadSource, script
+from erlab._provenance._operations import ScriptCodeOperation
 from erlab.interactive.imagetool._provenance._graph import (
     ReplayGraph,
     ReplayGraphError,
     _add_file_load_node,
+    _compile_spec,
     _file_seed_code_parts,
+    _memoized_input_provenance_resolver,
     _validate_external_input_name,
     emit_replay_code,
 )
@@ -30,6 +33,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from erlab._provenance import DataRevision, ProvenanceGraph
+    from erlab._provenance._model import ToolProvenanceSpec
 
 
 def _add_recorded_file(
@@ -76,6 +80,37 @@ def _add_recorded_file(
     )
 
 
+def _add_watched_source(
+    replay: ReplayGraph, key: str, spec: ToolProvenanceSpec
+) -> None:
+    # A live watch supplies the original array, before the ImageTool cast and
+    # rename. Mark the locally generated seed so Full Code imports NumPy if needed.
+    if not spec.start_label or not spec.seed_code:
+        raise ReplayGraphError("The watched input has no replay code.")
+    seed = ScriptCodeOperation(
+        label=spec.start_label,
+        code=spec.seed_code,
+        uses_implicit_framework_imports=True,
+    )
+    source_key = _compile_spec(
+        replay,
+        script(
+            seed,
+            *spec.operations,
+            start_label=spec.start_label,
+            active_name=spec.active_name,
+        ),
+        display=True,
+        trusted_user_code=False,
+        structured_file_replay=False,
+        external_inputs=None,
+        live_input_resolver=None,
+        allow_unresolved_inputs=False,
+        input_provenance_resolver=_memoized_input_provenance_resolver(),
+    )
+    replay.add_node(key, "relay", parents=(source_key,))
+
+
 def _notebook_name(name: str) -> str:
     if not _is_valid_identifier(name):
         raise ValueError(f"Expected a Python identifier, got {name!r}")
@@ -116,6 +151,7 @@ def _emit_recorded_lineage(
     output_name: str,
     source_names: Mapping[str, str] | None,
     verify_file: Callable[[DataRevision], bool] | None,
+    watched_sources: Mapping[str, ToolProvenanceSpec] | None = None,
 ) -> str:
     revision_id = lineage[-1].revision_id
     output_name = _notebook_name(output_name)
@@ -144,6 +180,8 @@ def _emit_recorded_lineage(
                     else f"{output_name} = {names[key]}"
                 )
             replay.add_node(key, "external_input", payload={"name": names[key]})
+        elif producer is None and watched_sources and key in watched_sources:
+            _add_watched_source(replay, key, watched_sources[key])
         elif isinstance(producer, Application):
             (_, primary), *others = producer.inputs
             # The code emitter takes both the receiver and its source context.

@@ -9924,7 +9924,7 @@ def test_manager_full_data_childtool_updates_follow_transposed_view(
         xarray.testing.assert_identical(child.tool_data, parent_tool.slicer_area.data)
 
 
-def test_manager_selection_child_replays_stable_source_spec_after_coordinate_shift(
+def test_manager_legacy_selection_child_keeps_source_spec_after_coordinate_shift(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -9947,7 +9947,12 @@ def test_manager_selection_child_replays_stable_source_spec_after_coordinate_shi
         parent_tool = manager.get_imagetool(0)
         parent_tool.slicer_area.set_value(axis=2, value=1.0, cursor=0)
         parent_tool.array_slicer.set_bin(0, axis=2, value=3, update=True)
-        parent_tool.slicer_area.images[0].open_in_new_window()
+        # Older workspaces stored a child source spec and sometimes also a
+        # conflicting binding. New Window now creates a graph recipe instead.
+        spec = parent_tool.slicer_area.images[0].make_tool_source_spec()
+        manager.add_imagetool_child(
+            itool(spec.apply(data), manager=False, execute=False), 0, source_spec=spec
+        )
 
         root = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(root._childtool_indices) == 1, timeout=5000)

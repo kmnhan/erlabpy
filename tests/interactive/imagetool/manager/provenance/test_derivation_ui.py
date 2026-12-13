@@ -3943,6 +3943,227 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     return namespace[name]
 
 
+@pytest.mark.parametrize("ndim", [1, 2])
+def test_whole_plot_follows_displayed_revision(manager_context, monkeypatch, ndim):
+    scan = xr.DataArray(
+        np.arange(4**ndim, dtype=float).reshape((4,) * ndim),
+        dims=("x", "y")[:ndim],
+        name="scan",
+        attrs={"sample": "A"},
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        area = parent.slicer_area
+        area.set_colormap(gamma=1.75)
+        area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        expected = scan - scan.min("x")
+        expected.attrs = scan.attrs
+        plot = area.profiles[0] if ndim == 1 else area.main_image
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                type(plot),
+                "current_data",
+                property(lambda _: pytest.fail("Read the plot renderer")),
+            )
+            plot.open_in_new_window()
+        (uid,) = parent._childtool_indices
+        child = manager._child_node(uid)
+        graph = manager._operations.graph
+        producer = graph.revision(graph.source_revision(uid)).producer
+        assert producer.operation.op == "source_view"
+        assert producer.inputs == (("data", graph.current_revision(parent.uid)),)
+        assert child.slicer_area.colormap_properties["gamma"] == 1.75
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+        _assert_transform_copy(manager, child, "selected", expected, monkeypatch)
+        area.apply_filter_operation(None)
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+        graph.refresh(uid)
+        xr.testing.assert_identical(child.slicer_area.displayed_data, scan)
+        _assert_transform_copy(manager, child, "selected", scan, monkeypatch)
+
+
+def test_plot_opens_integer_coordinate_as_a_profile(manager_context, monkeypatch):
+    scan = xr.DataArray(
+        np.ones((4, 3)),
+        dims=("x", "y"),
+        coords={"counts": ("x", np.arange(4, dtype=np.int16))},
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        area = parent.slicer_area
+        area.array_slicer.twin_coord_names = {"counts"}
+        plot = area.profiles[0]
+        plot._refresh_associated_coord_menu()
+        (action,) = plot._associated_coord_menu.actions()
+        action.trigger()
+        (uid,) = parent._childtool_indices
+        graph = manager._operations.graph
+        child = manager._child_node(uid)
+
+        def check(expected):
+            displayed = child.slicer_area.displayed_data
+            recorded = graph.data(graph.current_revision(uid))
+            copied = _assert_transform_copy(
+                manager, child, "coordinate", expected, monkeypatch
+            )
+            for result in (displayed, recorded, copied):
+                assert result.dtype == expected.dtype
+                xr.testing.assert_identical(result, expected)
+
+        check(scan.counts.astype(np.float64))
+        updated = scan.assign_coords(counts=scan.counts.astype(np.float32))
+        area.replace_source_data(updated)
+        graph.refresh(uid)
+        check(updated.counts)
+
+
+def test_plot_profile_keeps_physical_bin_and_index_crop(manager_context, monkeypatch):
+    scan = xr.DataArray(
+        np.arange(25.0).reshape(5, 5),
+        dims=("x", "y"),
+        coords={
+            "x": [0.0, 0.5, 2.0, 3.0, 5.0],
+            "y": np.arange(5.0),
+            "gain": (("x", "y"), np.arange(25.0).reshape(5, 5) ** 2),
+        },
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        area = parent.slicer_area
+        area.set_index(axis=1, value=2)
+        area.set_bin(axis=1, value=3)
+        area.set_manual_limits({"x_idx": [0.75, 3.1]})
+        plot = area.profiles[0]
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                QtWidgets.QApplication,
+                "queryKeyboardModifiers",
+                lambda: QtCore.Qt.KeyboardModifier.AltModifier,
+            )
+            plot.open_in_new_window()
+            plot.open_associated_coord("gain", displayed_profile=True)
+            plot.open_associated_coord("gain", displayed_profile=False)
+        selected, profile, full = parent._childtool_indices
+        area.set_manual_limits({})
+        shifted = scan.assign_coords(x=scan.x + 10, y=scan.y + 1)
+        for data in (scan, shifted):
+            if data is shifted:
+                area.replace_source_data(data)
+            cut = data.qsel(y=2.0, y_width=3.0).isel(x=slice(1, 4))
+            for uid, expected in (
+                (selected, cut),
+                (profile, cut.gain),
+                (full, data.gain),
+            ):
+                if data is shifted:
+                    manager._operations.graph.refresh(uid)
+                child = manager._child_node(uid)
+                xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+                _assert_transform_copy(
+                    manager,
+                    child,
+                    "selected" if uid == selected else "coordinate",
+                    expected,
+                    monkeypatch,
+                )
+
+
+def test_plot_children_reopen_with_recorded_bins_and_coordinate(
+    manager_context, monkeypatch, tmp_path
+):
+    x, y = np.arange(4.0), np.arange(5.0)
+    scan = xr.DataArray(
+        np.arange(60.0).reshape(4, 5, 3) ** 2,
+        dims=("x", "y", "z"),
+        coords={
+            "x": x,
+            "y": y,
+            "z": [0.0, 0.25, 1.0],
+            "gain": (("x", "y"), x[:, None] * 10 + y[None, :] ** 2),
+        },
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        area = parent.slicer_area
+        area.set_index(axis=1, value=2)
+        area.set_bin(axis=1, value=3)
+        area.set_index(axis=2, value=1)
+        area.array_slicer.twin_coord_names = {"gain"}
+        plot = area.profiles[0]
+        plot._refresh_associated_coord_menu()
+        plot._new_window_action.trigger()
+        (gain_menu,) = plot._associated_coord_menu.actions()
+        menu = gain_menu.menu()
+        actions = {action.data(): action for action in menu.actions()}
+        actions["associated_coord_full", "gain"].trigger()
+        actions["associated_coord_profile", "gain"].trigger()
+        selected, full, profile = parent._childtool_indices
+
+        # Moving the cursor and changing its bin must not change these selections.
+        area.set_bin(axis=1, value=1)
+        area.set_index(axis=1, value=0)
+        area.set_index(axis=2, value=2)
+        updated = (scan + 50.0).assign_coords(gain=scan.gain * 2.0, z=[0.0, 0.8, 1.0])
+        area.replace_source_data(updated.drop_vars("gain"))
+        workspace = tmp_path / "plot-children.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+
+        def check(uid, data):
+            # A nonuniform hidden axis records indices. Only the two profile
+            # actions reduce the three samples around the original cursor.
+            expected = (
+                data if uid == full else data.isel(y=slice(1, 4), z=1).qsel.mean("y")
+            )
+            if uid != selected:
+                expected = expected.coords["gain"]
+            child = manager._child_node(uid)
+            xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+            _assert_transform_copy(
+                manager,
+                child,
+                "selected" if uid == selected else "coordinate",
+                expected,
+                monkeypatch,
+            )
+
+        for uid in (selected, full, profile):
+            assert graph.followed_entries(uid) == {manager._node_for_target(0).uid}
+            assert graph.is_stale(uid)
+            check(uid, scan)
+        graph.refresh(selected)
+        assert not graph.is_stale(selected)
+        check(selected, updated.drop_vars("gain"))
+        for uid in (full, profile):
+            before = graph.current_revision(uid), graph.revision_ids
+            with pytest.raises(ValueError, match="gain"):
+                graph.refresh(uid)
+            assert (graph.current_revision(uid), graph.revision_ids) == before
+            assert graph.is_stale(uid)
+            check(uid, scan)
+
+        manager.get_imagetool(0).slicer_area.replace_source_data(updated)
+        graph.refresh(full)
+        assert not graph.is_stale(full)
+        check(full, updated)
+        assert graph.is_stale(profile)
+        check(profile, scan)
+        graph.refresh(profile)
+        assert not graph.is_stale(profile)
+        check(profile, updated)
+
+
 @pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
 @pytest.mark.parametrize("action", ["path", "mask"])
 def test_roi_submits_filtered_scan_and_edits_saved_vertices(

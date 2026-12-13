@@ -15,6 +15,7 @@ from erlab.analysis.transform import (
     drop_scalar_coords,
     replace_coord,
     rotate,
+    select_coord,
     shift,
     symmetrize,
     symmetrize_nfold,
@@ -92,6 +93,24 @@ def test_assign_coord_requires_one_value_per_point() -> None:
         assign_coord(data, "temperature", [[1, 2, 3]], dim="scan")
     with pytest.raises(ValueError, match="already exists"):
         assign_coord(data, "scan", [1, 2, 3], dim="scan", add_only=True)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int16])
+def test_select_coord_preserves_labels_and_uses_plot_precision(dtype) -> None:
+    scan = xr.DataArray(
+        np.ones(4),
+        dims="x",
+        coords={"temp": ("x", np.arange(4, dtype=dtype), {"units": "K"})},
+    ).chunk(x=2)
+    with dask.callbacks.Callback(pretask=lambda *_: pytest.fail("Loaded an array")):
+        raw = select_coord(scan, "temp")
+        profile = select_coord(scan, "temp", plot_dims=("x",))
+    assert raw.dtype == dtype
+    assert profile.dtype == (np.float32 if dtype is np.float32 else np.float64)
+    assert profile.chunks == raw.chunks
+    xr.testing.assert_identical(profile, scan.temp.astype(profile.dtype))
+    with pytest.raises(ValueError, match="temp"):
+        select_coord(scan, "temp", plot_dims=("x", "x"))
 
 
 def test_divide_by_coord_keeps_lazy_spectra_and_broadcasts_by_name() -> None:

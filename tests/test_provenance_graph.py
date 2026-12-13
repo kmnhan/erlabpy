@@ -2724,6 +2724,20 @@ def test_numeric_checkpoint_shares_its_own_read_only_slices(layout):
         repeated.values.setflags(write=True)
 
 
+def test_whole_plot_shares_protected_values_with_the_source():
+    from erlab._provenance import Application
+    from erlab._provenance._checkpoint import checkpoint_data
+    from erlab._provenance._model import ReplayStep, selection
+
+    source = checkpoint_data(xr.DataArray(np.arange(20.0), dims="x"))
+    (view,) = ReplayStep.from_source_spec(selection())
+    application = Application(view.operation, (("data", "scan"),))
+    result = application.apply({"scan": source})
+    assert result is not source
+    assert np.shares_memory(result.values, source.values)
+    assert not result.values.flags.writeable
+
+
 def test_foreign_capsule_and_pickled_checkpoint_remain_independent():
     import pickle
 

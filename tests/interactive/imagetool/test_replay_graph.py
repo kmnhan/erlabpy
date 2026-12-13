@@ -4454,6 +4454,25 @@ def test_replay_graph_display_keeps_helpers_from_raw_seed_inputs() -> None:
     xr.testing.assert_identical(namespace["result"], (raw_data / raw_data.max()).mean())
 
 
+def test_display_graph_keeps_named_output_of_whole_plot(tmp_path: pathlib.Path) -> None:
+    source = xr.DataArray([1.0, 2.0], dims="x", name="scan")
+    path = tmp_path / "scan.nc"
+    source.to_netcdf(path)
+    (view,) = ReplayStep.from_source_spec(selection())
+    spec = script(
+        view.operation,
+        start_label="New Window",
+        primary_input="data",
+        active_name="selected",
+        script_inputs=(ScriptInput(name="data", provenance_spec=_file_spec(path)),),
+    )
+
+    code = emit_replay_code(
+        compile_replay_graph(spec, display=True), output_name="selected"
+    )
+    xr.testing.assert_identical(_exec_generated_code(code)["selected"], source)
+
+
 def test_replay_graph_display_hides_internal_source_view_restore_only(
     tmp_path: pathlib.Path,
 ) -> None:

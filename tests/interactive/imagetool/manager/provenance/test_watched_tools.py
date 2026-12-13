@@ -755,10 +755,13 @@ def test_manager_watched_root_child_imagetool_copy_code_uses_variable_name(
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
     with manager_context() as manager:
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
+        test_data = test_data.rename("original")
         manager._data_ingress.receive_data(
             [test_data], {}, watched_var=("my_data", "kernel-0")
         )
@@ -772,14 +775,79 @@ def test_manager_watched_root_child_imagetool_copy_code_uses_variable_name(
         )
 
         child_uid = manager._tool_graph.root_wrappers[0]._childtool_indices[0]
-        copied = copy_full_code_for_uid(monkeypatch, manager, child_uid)
-        namespace = _exec_generated_code(
-            copied,
-            {"my_data": test_data.copy(deep=True)},
+        child = manager._node_for_target(child_uid)
+        graph = manager._operations.graph
+        initial = graph.current_revision(child_uid)
+        key = graph.recorded_lineage(initial)[0].revision_id
+        prompts = []
+        copied = []
+        monkeypatch.setattr(
+            manager_details_panel.QtWidgets.QInputDialog,
+            "getText",
+            lambda *args, **kwargs: prompts.append(kwargs["text"]) or ("saved", True),
         )
-        derived = namespace["derived"]
-        assert isinstance(derived, xr.DataArray)
-        xr.testing.assert_identical(derived, fetch(child_uid))
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+
+        def check_copy(**inputs):
+            manager._set_metadata_node(child)
+            manager._metadata_copy_full_action.trigger()
+            exec(copied.pop(), inputs)  # noqa: S102
+            selected = inputs["selected"]
+            expected = fetch(child_uid)
+            xr.testing.assert_identical(selected, expected)
+            assert selected.dtype == expected.dtype
+
+        check_copy(my_data=test_data)
+        assert not prompts
+
+        updated = test_data.astype(np.float32) + 1
+        manager._data_watched_update("my_data", "kernel-0", updated)
+        assert graph.is_stale(child_uid)
+        check_copy(my_data=updated, saved=ToolsNamespace(manager).checkpoint(key))
+        assert prompts == [f"source_{key[:8]}"]
+
+        prompts.clear()
+        graph.refresh(child_uid)
+        check_copy(my_data=updated)
+        assert not prompts
+
+        # Rebinding the root can leave the same data revision installed.
+        root = manager._tool_graph.root_wrappers[0]
+        key = graph.recorded_lineage(graph.current_revision(child_uid))[0].revision_id
+        saved = ToolsNamespace(manager).checkpoint(key)
+        root.set_watched_binding("my_data", "kernel-0", connected=False)
+        check_copy(saved=saved)
+        root.set_watched_binding("other", "kernel-0")
+        check_copy(saved=saved)
+        assert prompts == [f"source_{key[:8]}"] * 2
+
+
+@pytest.mark.parametrize("name", ["derived", "selected", "np", "other.value"])
+def test_manager_watched_child_prompts_for_unsafe_name(
+    name, manager_context, monkeypatch, test_data
+):
+    with manager_context() as manager:
+        manager._data_ingress.receive_data(
+            [test_data], {}, watched_var=(name, "kernel-0"), show=False
+        )
+        root = manager._tool_graph.root_wrappers[0]
+        root.slicer_area.images[0].open_in_new_window()
+        (child_uid,) = root._childtool_indices
+        prompts = []
+        monkeypatch.setattr(
+            manager_details_panel.QtWidgets.QInputDialog,
+            "getText",
+            lambda *args, **kwargs: prompts.append(kwargs["text"]) or ("", False),
+        )
+        monkeypatch.setattr(
+            erlab.interactive.utils,
+            "copy_to_clipboard",
+            lambda _code: pytest.fail("Cancel must leave the clipboard unchanged"),
+        )
+        manager._set_metadata_node(manager._node_for_target(child_uid))
+        manager._metadata_copy_full_action.trigger()
+        assert len(prompts) == 1
+        assert prompts[0] != name
 
 
 def test_manager_watched_root_ftool_copy_code_1d_omits_duplicate_seed_and_noop_squeeze(

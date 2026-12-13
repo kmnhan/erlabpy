@@ -1770,13 +1770,38 @@ class _DetailsPanelController:
         )
         dialog.exec()
 
-    def _checkpoint_name(self, key: str, reserved: set[str]) -> str | None:
+    def _checkpoint_origin(
+        self, key: str
+    ) -> tuple[_ManagedWindowNode | None, ToolProvenanceSpec | None]:
         record = self._manager._provenance_revisions.get(key)
-        source = (
-            self._manager._tool_graph.nodes.get(record.source_owner_uid)
-            if record is not None and record.source_owner_uid is not None
-            else None
-        )
+        if record is None or record.source_owner_uid is None:
+            return None, None
+        owner = self._manager._tool_graph.nodes.get(record.source_owner_uid)
+        return owner, record.provenance_spec
+
+    def _watched_checkpoint(self, key: str) -> tuple[str, ToolProvenanceSpec] | None:
+        source, recorded = self._checkpoint_origin(key)
+        if (
+            not isinstance(source, _ImageToolWrapper)
+            or not source._watched_connected
+            or source._watched_varname is None
+            or source.current_revision_id != key
+        ):
+            return None
+        name = source._watched_varname
+        try:
+            if _notebook_name(name) != name:
+                return None
+        except (ValueError, ReplayGraphError):
+            return None
+        # Build the input from the live binding. Never emit saved script text.
+        spec = source._watched_root_provenance_spec()
+        if spec is None or spec != recorded or name == spec.active_name:
+            return None
+        return name, spec
+
+    def _checkpoint_name(self, key: str, reserved: set[str]) -> str | None:
+        source, _ = self._checkpoint_origin(key)
 
         def available_name(value: str) -> str | None:
             try:
@@ -1786,6 +1811,8 @@ class _DetailsPanelController:
             return normalized if normalized not in reserved else None
 
         suggested = available_name(source.name) if source is not None else None
+        if isinstance(source, _ImageToolWrapper) and source.watched:
+            suggested = None
         if suggested is None:
             suggested = f"source_{key[:8]}"
         while True:
@@ -1821,6 +1848,7 @@ class _DetailsPanelController:
             with native.retain(key):
                 lineage = native.recorded_lineage(key)
                 names = {}
+                watched_sources = {}
                 reserved = {output_name, "era", "xr", "np"}
                 for revision in lineage:
                     if isinstance(revision.producer, Application):
@@ -1836,6 +1864,12 @@ class _DetailsPanelController:
                             )
                             return
                         continue
+                    if revision.producer is None:
+                        watched = self._watched_checkpoint(revision.revision_id)
+                        if watched is not None and watched[0] not in reserved:
+                            watched_sources[revision.revision_id] = watched
+                            reserved.add(watched[0])
+                            continue
                     checkpoint_name = self._checkpoint_name(
                         revision.revision_id, reserved
                     )
@@ -1843,11 +1877,27 @@ class _DetailsPanelController:
                         return
                     names[revision.revision_id] = checkpoint_name
                     reserved.add(checkpoint_name)
+                # A prompt for another input can process a watch update.
+                if names and any(
+                    self._watched_checkpoint(revision_id) != binding
+                    for revision_id, binding in watched_sources.items()
+                ):
+                    QtWidgets.QMessageBox.warning(
+                        self._manager,
+                        "Copy Full Code",
+                        "The watched data changed. Copy Full Code again to "
+                        "select the recorded input.",
+                    )
+                    return
                 try:
                     code = _emit_recorded_lineage(
                         lineage,
                         output_name=output_name,
                         source_names=names,
+                        watched_sources={
+                            revision_id: spec
+                            for revision_id, (_, spec) in watched_sources.items()
+                        },
                         verify_file=lambda revision: revision.backing is not None,
                     )
                 except ReplayGraphError as exc:

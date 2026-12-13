@@ -37,7 +37,7 @@ rename_dims_coords,DataArray.rename with the name mapping
 rotate,erlab.analysis.transform.rotate
 script_code,Recorded program or display-only step for a label without code
 sel,DataArray.sel with coordinate labels or slices
-select_coord,Coordinate selection helper returning a shallow copy of the named coordinate
+select_coord,era.transform.select_coord with recorded axes for associated coordinates
 set_item,DataArray item assignment on an independent copy
 shift,erlab.analysis.transform.shift with the effective captured shift
 shift_from_input,erlab.analysis.transform.shift with the bound offset or its arithmetic negative
