@@ -471,9 +471,18 @@ def _sanitize_workspace_attr_names(ds: xr.Dataset) -> xr.Dataset:
     return sanitized
 
 
+def _restore_unlabeled_dims(ds: xr.Dataset) -> xr.Dataset:
+    """Remove HDF5 dimension scales that were absent from the original array."""
+    raw = ds.attrs.get("manager_node_unlabeled_dims")
+    if raw is None:
+        return ds
+    dims = [dim for dim in json.loads(raw) if dim in ds.dims and dim in ds.coords]
+    return ds.drop_vars(dims) if dims else ds
+
+
 def _restore_workspace_dataset_attrs(ds: xr.Dataset) -> xr.Dataset:
     restored = ds.copy(deep=False)
     restored.attrs = _restore_workspace_serialized_attrs(restored.attrs)
     for variable in restored.variables.values():
         variable.attrs = _restore_workspace_serialized_attrs(variable.attrs)
-    return _serialization.restore_private_coords(restored)
+    return _restore_unlabeled_dims(_serialization.restore_private_coords(restored))

@@ -732,6 +732,31 @@ def test_denoise_checks_model_grid_without_inference() -> None:
         operation.validate_batch_input(data.rename(beta="alpha"))
 
 
+@pytest.mark.parametrize(("fields", "value"), [({}, 0.0), ({"value": -2.5}, -2.5)])
+def test_fillna_replays_saved_scalar_on_lazy_input(fields, value) -> None:
+    import dask
+
+    operation = parse_tool_provenance_operation({"op": "fillna", **fields})
+    assert operation.invocation() == Call.method("fillna", args=(value,))
+    scan = xr.DataArray(
+        [[np.nan, 3.0], [0.0, np.nan]],
+        dims=("angle", "eV"),
+        coords={"eV": [-1.0, 0.5]},
+        name="scan",
+        attrs={"sample": "Au"},
+    )
+    lazy = scan.chunk({"angle": 1})
+    expected = (scan * 2).fillna(value)
+    code = operation.replay_code("scan * 2", output_name="filled")
+    with dask.callbacks.Callback(pretask=lambda *_: pytest.fail("Computed a chunk")):
+        applied = operation.apply(lazy * 2)
+        copied = _exec_generated_code(code, {"scan": lazy})["filled"]
+    for result in (applied, copied):
+        assert result.chunks == lazy.chunks
+        xr.testing.assert_identical(result.compute(), expected)
+    xr.testing.assert_identical(lazy.compute(), scan)
+
+
 @pytest.mark.parametrize(
     ("method", "kwargs"),
     [

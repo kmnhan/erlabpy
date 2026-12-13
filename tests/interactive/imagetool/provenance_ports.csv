@@ -14,7 +14,7 @@ denoise,erlab.analysis.image.ml.denoise
 divide_by_coord,erlab.analysis.transform.divide_by_coord
 drop_scalar_coords,erlab.analysis.transform.drop_scalar_coords
 extension_routine,Versioned erlab.extensions.run_routine with its registered routine and execution settings
-fillna,DataArray.fillna
+fillna,DataArray.fillna with the recorded finite scalar
 gaussian_filter,erlab.analysis.image.gaussian_filter
 image_derivative,Validated public function from erlab.analysis.image
 interpolate,erlab.analysis.interpolate.interp

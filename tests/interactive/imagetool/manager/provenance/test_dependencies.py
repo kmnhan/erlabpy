@@ -6365,16 +6365,13 @@ def test_manager_open_in_new_window_nests_image_tool_children(
         file_path = file_dir / "scan_with_a_long_name.h5"
         test_data.to_netcdf(file_path, engine="h5netcdf")
 
-        itool(
-            test_data,
-            manager=True,
-            file_path=file_path,
-            load_func=(
-                xr.load_dataarray,
-                {"engine": "h5netcdf"},
-                FileDataSelection(kind="dataarray"),
-            ),
+        # Copy Full Code needs the version read by the Manager, including
+        # when a second tool consumes this plot.
+        handler = _MultiFileHandler(
+            manager, [file_path], xr.load_dataarray, {"engine": "h5netcdf"}
         )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         parent = manager._tool_graph.root_wrappers[0]
@@ -6490,9 +6487,9 @@ def test_manager_open_in_new_window_nests_image_tool_children(
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
         monkeypatch.setattr(
-            manager,
-            "_prompt_replay_input_name",
-            lambda _node: pytest.fail("file-backed replay should not prompt"),
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("file-backed replay should not prompt"),
         )
         copied.clear()
         trigger_menu_action(menu, manager._metadata_copy_full_action)

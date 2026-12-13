@@ -18,6 +18,9 @@ New Window and Open Associated Coordinate keep the choices made on the
 plot. Moving the cursor later leaves the saved selection unchanged.
 The Dask menu records chunk sizes or a load into memory on the source.
 ImageTool then applies the accepted display filter.
+DerivativeTool records each accepted calculation. With Auto off, changing
+the smoothing leaves a previous output and its copied code intact until
+the user updates that output.
 
 ## Migration status
 
@@ -58,14 +61,16 @@ selects its inputs and publishes the result?
 | Open Associated Coordinate | `era.transform.select_coord` checks the plot axes and selects a real numeric coordinate. | Full Coordinate uses the entire coordinate. Displayed Profile applies the saved selection first. |
 | Chunk and Auto Chunk | One call records explicit sizes, automatic sizes or a mix of both. | Refresh and copied Python reuse the recorded Dask settings for automatic sizes. |
 | Load Into Memory | Computes the source without modifying the previous revision. | The result stays in memory after Refresh. A stale result keeps its original inputs until Refresh. |
-| Other transforms | Five operation types remain outside the shared call and assignment classes. | These cover missing values, fitted edge correction, model fits, scripts and legacy coordinate order. |
+| DerivativeTool | The preview records missing value replacement with `DataArray.fillna`, interpolation, each smoothing pass and the derivative as needed. | Open in ImageTool follows the accepted preview and restores the plot axis order. |
+| Other transforms | Four operation types remain outside the shared call and assignment classes. | These cover fitted edge correction, model fits, scripts and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-47 use the shared call or assignment classes. Thirty Manager actions use
+48 use the shared call or assignment classes. Thirty-one Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
-Convert to kspace each count as one action. Three more actions use
+Convert to kspace each count as one action. The count includes the first
+ToolWindow output from DerivativeTool. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
 The three Dask menu actions use
@@ -165,7 +170,9 @@ are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
 Phase 1 is `cf618823b`, Phase 2 is `da07b1e27` and Phase 3 is `1fd9de7e0`.
 Phase 4 is `99b885ccb`, Phase 5 is `23c7efbe5` and Phase 6 is `0df64fa9c`.
 The two ROI actions are `1de85f707`. The plot actions are `afc89aca3` and
-their color test update is `57e9bcdc2`. Documentation counts exclude this plan.
+their color test update is `57e9bcdc2`. The Dask menu is `5e7bc8e6e` and
+its replacement test update is `a3375ee93`. Documentation counts exclude
+this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -187,6 +194,8 @@ their color test update is `57e9bcdc2`. Documentation counts exclude this plan.
 | Plot windows and associated coordinates | 234 / 54 | 444 / 42 | 19 / 2 |
 | Plot window color tests | 0 / 0 | 46 / 59 | 0 / 0 |
 | Dask menu | 170 / 34 | 473 / 5 | 13 / 3 |
+| Dask replacement test | 0 / 0 | 2 / 1 | 0 / 0 |
+| DerivativeTool | 440 / 128 | 398 / 40 | 19 / 6 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -747,16 +756,52 @@ rejects the new file. Reload then records the new version.
 Local checks passed for 1,326 graph, provenance, replay and module tests,
 41 ImageTool tests and 101 Manager tests. GUI tests used PyQt6. Ruff,
 import checks, mypy, the test partition, plan links and the HTML build
+passed. [Dask menu CI](https://github.com/kmnhan/erlabpy/actions/runs/49105619820)
+found a replacement test double that rejected the `auto_compute` argument.
+The test now checks the argument and passes locally.
+
+### 19. DerivativeTool and missing values (complete)
+
+Previously, [DerivativeTool](../../src/erlab/interactive/derivative.py)
+could replace missing values before it recorded the input. The preview
+and its exported calculation also used separate implementations.
+
+The tool keeps the original input. When the input contains missing values,
+[`FillNaOperation`](../../src/erlab/_provenance/_operations/_analysis.py)
+calls `DataArray.fillna(0.0)` before interpolation or smoothing. Refresh
+checks the new input again. The tool reuses the preprocessed data when
+only the derivative changes. A successful calculation records the steps
+and xarray settings together. A failure leaves the last result intact.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+records the selection and accepted preview without repeating the calculation.
+Open in ImageTool follows that preview and transposes it back to plot order.
+Copy Full Code on the tool reproduces the preview. On an output it reproduces
+the displayed result, even if the input or smoothing has since changed.
+Connected notebook variables and verified file loads can supply the input.
+If the input cannot be verified, the user supplies a name for the recorded
+array. Workspaces preserve axes that had no coordinate labels.
+
+The Manager still updates the tool's named input. The graph records the
+accepted result and controls its ImageTool output. Other ToolWindows and
+the separate plot context menu retain their existing behavior. A later
+step must check when restoring previous settings can clear a stale state.
+
+Local checks passed for 1,329 graph, provenance, replay and module tests,
+96 DerivativeTool and ImageTool tests, six ToolWindow tests, 55 Manager
+tests and 275 workspace array and format tests. GUI tests used PyQt6.
+The tests cover stale and current results after reopen, failed publication,
+Auto, repeated smoothing, missing values and replay after the editor closes.
+Ruff, import checks, mypy, the test partition, plan links and the HTML build
 passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
 cover both Qt bindings.
 
 ### Next work
 
-Use [DerivativeTool](../../src/erlab/interactive/derivative.py) as the first
-ToolWindow output to migrate. Move missing value replacement to a shared
-call. Use the same steps for the preview, the published result and copied
-Python. Check the output transpose, stale inputs, Refresh and workspace
-reopen. Keep fitted edge correction with the fit and code approval work.
+Migrate `ModelFitOperation` and `CorrectWithEdgeOperation` together. Use
+one path to check approval before decoding the recorded model. Compare
+the fit, uncertainties, masks and corrected data with executed Copy Full
+Code. Keep script execution and the old coordinate order reader separate.
 
 ## Review priorities
 
@@ -903,7 +948,7 @@ may serve a legacy reader. It must never choose the inputs for a migrated action
 
 | Group | Behavior that establishes completion |
 | --- | --- |
-| Other transforms | Migrate missing value replacement with DerivativeTool. Keep coordinate order cleanup with the schema-v2 reader until its retirement. |
+| Other transforms | Keep coordinate order cleanup with the schema-v2 reader until its retirement. |
 | Selections, filters and metadata | Preserve cursor selection, binning, associated coordinates and dimension order. Record accepted filters separately from source data. A preview leaves the accepted result intact. Restore an editable group from any member. Paste and edit affect only the selected branch. |
 | File, notebook, server and watched inputs | Capture each replacement once with its effective metadata and display filter. Preserve file selections across Dataset, DataTree and sequence loads. A growing acquisition must remain responsive during slicing and publication. |
 | Console | A window handle is live. A calculated result retains its inputs. Editing a `.data` snapshot is independent. Item assignment records an edit. Assigning a plain array creates a checkpoint. Assigning a recorded result preserves its history. Cover `xr`, `era`, repeated operands and `tools.apply`. |

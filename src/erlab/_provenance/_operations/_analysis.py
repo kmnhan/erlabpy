@@ -14,6 +14,7 @@ import xarray as xr
 
 import erlab
 from erlab._provenance._calls import (
+    ArrayMethodOperation,
     Call,
     CallOperation,
     InputRef,
@@ -785,10 +786,11 @@ class BoxcarFilterOperation(CallOperation):
         return f"Boxcar Filter({_format_derivation_value(self.kwargs)})"
 
 
-class FillNaOperation(ToolProvenanceOperation):
+class FillNaOperation(ArrayMethodOperation):
     """Replace missing values with a scalar through the public xarray API."""
 
     op: typing.Literal["fillna"] = "fillna"
+    method: typing.ClassVar[str] = "fillna"
     value: float = 0.0
 
     @pydantic.field_validator("value")
@@ -798,16 +800,11 @@ class FillNaOperation(ToolProvenanceOperation):
             raise ValueError("fill value must be finite")
         return value
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.fillna(self.value)
+    def arguments(self) -> tuple[float]:
+        return (self.value,)
 
     def derivation_label(self) -> str:
         return f"Fill missing values with {_format_derivation_value(self.value)}"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return f"{input_name}.fillna({_provenance_value_code(self.value)})"
 
 
 _IMAGE_DERIVATIVE_KWARGS: dict[str, frozenset[str]] = {

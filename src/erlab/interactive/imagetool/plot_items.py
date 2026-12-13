@@ -1721,14 +1721,17 @@ class ItoolPlotItem(pg.PlotItem):
     @QtCore.Slot()
     def open_in_dtool(self) -> None:
         if self.is_image:  # pragma: no branch
+            # Use the same selection as Refresh. A rendered image can have
+            # index coordinates that are absent from the measured data.
+            source = self.make_tool_source_spec()
+            selected = source.apply(self.slicer_area._tool_source_parent_data())
+            transpose = TransposeOperation(dims=selected.dims[::-1])
             tool = erlab.interactive.dtool(
-                self.current_data.T,
+                transpose.apply(selected),
                 data_name=self.get_selection_code(),
                 execute=False,
             )
-            self._bind_tool_source_input(
-                tool, self.make_tool_source_spec(transpose=True)
-            )
+            self._bind_tool_source_input(tool, source.append_operations(transpose))
             self.slicer_area.add_tool_window(tool)
 
     @QtCore.Slot()

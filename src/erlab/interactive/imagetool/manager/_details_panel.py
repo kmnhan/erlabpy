@@ -1785,7 +1785,6 @@ class _DetailsPanelController:
             not isinstance(source, _ImageToolWrapper)
             or not source._watched_connected
             or source._watched_varname is None
-            or (current := source.current_revision_id) is None
         ):
             return None
         name = source._watched_varname
@@ -1795,9 +1794,13 @@ class _DetailsPanelController:
         except (ValueError, ReplayGraphError):
             return None
         # Build the input from the live binding. Never emit saved script text.
-        if current == key:
+        current = source.current_revision_id
+        if key in source.active_revision_ids():
             spec = source._watched_root_provenance_spec()
-        elif self._manager._operations.layout_origin(current) == key:
+        elif (
+            current is not None
+            and self._manager._operations.layout_origin(current) == key
+        ):
             spec = source._watched_input_provenance_spec()
         else:
             return None
@@ -1847,6 +1850,8 @@ class _DetailsPanelController:
         if node is None or not self._manager._metadata_full_code_available:
             return
         native = self._manager._operations.graph
+        if node.tool_window is not None and node.uid not in native:
+            self._manager._operations.observe_preview(node)
         if native.has_recorded_derivation(node.uid):
             key = native.current_revision(node.uid)
             output_name = self._manager._operations.output_name(node.uid)

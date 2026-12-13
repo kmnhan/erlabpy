@@ -11775,15 +11775,20 @@ def test_manager_dtool_output_itool_nests_under_tool(
         manager.tree_view.clearSelection()
         select_child_tool(manager, output_uid)
         manager._update_info(uid=output_uid)
-        assert isinstance(
-            output_node.provenance_spec.operations[-2],
-            ImageDerivativeOperation,
-        )
-        assert isinstance(
-            output_node.provenance_spec.operations[-1],
-            TransposeOperation,
-        )
+        graph = manager._operations.graph
+        assert graph.followed_entries(output_uid) == {child_uid}
+        history = graph.recorded_lineage(graph.current_revision(output_uid))
+        assert isinstance(history[-2].producer.operation, ImageDerivativeOperation)
+        assert isinstance(history[-1].producer.operation, TransposeOperation)
+        assert history[-2].revision_id == graph.current_revision(child_uid)
+        # A script seed is not proof of the current notebook value.
+        from unittest.mock import Mock
+
+        checkpoint = Mock(return_value="source_data")
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
         copied = copy_full_code_for_uid(monkeypatch, manager, output_uid)
+        checkpoint.assert_called_once()
+        assert checkpoint.call_args.args[0] == history[0].revision_id
         namespace = _exec_generated_code(
             copied,
             {"source_data": parent_tool.slicer_area.data.copy(deep=True)},

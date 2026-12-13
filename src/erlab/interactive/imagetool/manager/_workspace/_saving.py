@@ -571,6 +571,17 @@ class _WorkspaceSaver:
     ) -> xr.Dataset:
         ds.attrs["manager_node_uid"] = node.uid
         ds.attrs["manager_node_kind"] = kind
+        # HDF5 dimension scales can add integer labels to an unlabeled axis.
+        # A tool that shares this input must see the original coordinates.
+        data_name = (
+            _persistence_constants.ITOOL_DATA_NAME
+            if kind == "imagetool"
+            else _persistence_constants.SAVED_TOOL_DATA_NAME
+        )
+        if data_name in ds and ds[data_name].size:
+            unlabeled = [dim for dim in ds[data_name].dims if dim not in ds.coords]
+            if unlabeled:
+                ds.attrs["manager_node_unlabeled_dims"] = json.dumps(unlabeled)
         ds.attrs["manager_node_snapshot_token"] = node.snapshot_token
         ds.attrs["manager_node_source_snapshot_token"] = node.source_snapshot_token
         ds.attrs["manager_node_added_at"] = node.added_time_iso

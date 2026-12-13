@@ -3943,6 +3943,194 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     return namespace[name]
 
 
+def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tmp_path):
+    from erlab.interactive.derivative import DerivativeTool
+
+    scan = xr.DataArray(
+        np.arange(48.0).reshape(6, 8) ** 2 + 1,
+        dims=("x", "y"),
+        attrs={"sample": "A"},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        parent.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        parent.slicer_area.main_image.open_in_dtool()
+        (editor_id,) = parent._childtool_indices
+        editor = manager.get_childtool(editor_id)
+        assert isinstance(editor, DerivativeTool)
+        with xr.set_options(keep_attrs=False):
+            editor.tab_widget.setCurrentIndex(4)
+        expected = editor.result.T.copy(deep=True)
+        # Changing the parent before the first output must not rebind the preview.
+        parent.slicer_area.replace_source_data(scan * 2)
+        manager._flush_idle_work(force=True)
+        assert editor.source_state == "stale"
+        monkeypatch.setattr(
+            editor,
+            "output_imagetool_provenance",
+            lambda *_: pytest.fail("Used the legacy output description"),
+        )
+        with xr.set_options(keep_attrs=True):
+            editor.open_itool()
+            (uid,) = manager._child_node(editor_id)._childtool_indices
+            output = manager._child_node(uid)
+            graph = manager._operations.graph
+            assert graph.is_stale(uid)
+            xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
+            _assert_transform_copy(manager, output, "result", expected, monkeypatch)
+        graph.refresh(uid)
+        assert output.source_state == "fresh"
+        expected = editor.result.T.copy(deep=True)
+        _assert_transform_copy(manager, output, "result", expected, monkeypatch)
+        key = graph.current_revision(uid)
+        editor.lo_spin.setValue(0.5)
+        assert not graph.is_stale(uid)
+        assert graph.current_revision(uid) == key
+        editor.hide()
+        controller = manager._workspace_controller
+        workspace = tmp_path / "fresh.itws"
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager.get_childtool(editor_id)
+        xr.testing.assert_identical(restored.result.T, expected)
+        assert manager._child_node(uid).source_state == "fresh"
+
+
+def test_derivative_output_install_failure(manager_context, monkeypatch):
+    from erlab.interactive.derivative import DerivativeTool
+
+    scan = xr.DataArray(np.arange(48.0).reshape(6, 8), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        editor = DerivativeTool(scan)
+        editor.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        editor_id = manager._actions_controller._register_childtool(
+            editor, 0, show=False
+        )
+        errors = Mock()
+        monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                manager,
+                "add_imagetool_child",
+                Mock(side_effect=RuntimeError("No window")),
+            )
+            editor.open_itool()
+        errors.assert_called_once()
+        assert "No window" in errors.call_args.args[2]
+        assert not manager._child_node(editor_id)._childtool_indices
+        assert editor._output_imagetool_target(editor.Output.RESULT) is None
+        editor.open_itool()
+        (uid,) = manager._child_node(editor_id)._childtool_indices
+        output = manager._child_node(uid)
+        _assert_transform_copy(manager, output, "result", editor.result.T, monkeypatch)
+
+
+def test_derivative_output_refresh_and_reopen(manager_context, monkeypatch, tmp_path):
+    scan = xr.DataArray(
+        np.arange(48.0).reshape(6, 8) ** 3,
+        coords={"x": np.arange(6.0), "y": np.arange(8.0)},
+        dims=("x", "y"),
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        parent.slicer_area.main_image.open_in_dtool()
+        (editor_id,) = parent._childtool_indices
+        editor = manager.get_childtool(editor_id)
+        editor.interp_group.setChecked(True)
+        editor.nx_spin.setValue(9)
+        editor.smooth_group.setChecked(True)
+        editor.sn_spin.setValue(2)
+        original = editor.result.copy(deep=True)
+        editor.open_itool()
+        (uid,) = manager._child_node(editor_id)._childtool_indices
+
+        def check(expected, *, stale):
+            graph = manager._operations.graph
+            node = manager._child_node(uid)
+            assert node.output_id == "dtool.result"
+            assert graph.followed_entries(uid) == {editor_id}
+            assert graph.is_stale(uid) == stale
+            assert (node.source_state == "stale") == stale
+            xr.testing.assert_identical(node.slicer_area.displayed_data, expected.T)
+            _assert_transform_copy(manager, node, "result", expected.T, monkeypatch)
+            history = graph.recorded_lineage(graph.current_revision(uid))
+            return [revision.producer.operation.op for revision in history[1:]]
+
+        steps = check(original, stale=False)
+        assert steps[-5:] == [
+            "uniform_interpolation",
+            "gaussian_filter",
+            "gaussian_filter",
+            "image_derivative",
+            "transpose",
+        ]
+        _assert_transform_copy(
+            manager, manager._child_node(editor_id), "result", original, monkeypatch
+        )
+        editor.sn_spin.setValue(1)
+        assert check(original, stale=True) == steps
+        updated = editor.result.copy(deep=True)
+        workspace = tmp_path / "derivative.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert check(original, stale=True) == steps
+        graph = manager._operations.graph
+        graph.refresh(uid)
+        assert check(updated, stale=False).count("gaussian_filter") == 1
+
+        # New missing values change the preview recipe during this Refresh.
+        revised = scan.copy(deep=True)
+        revised.values[2, 3] = np.nan
+        manager._node_for_target(0).slicer_area.replace_source_data(revised)
+        manager._flush_idle_work(force=True)
+        check(updated, stale=True)
+        graph.refresh(uid)
+        editor = manager.get_childtool(editor_id)
+        assert editor.data_has_nan
+        assert bool(editor.tool_data.isnull().any())
+        assert check(editor.result, stale=False).count("fillna") == 1
+        assert not bool(graph.data(graph.current_revision(uid)).isnull().any())
+
+        editor.smooth_group.setChecked(False)
+        before = graph.current_revision(uid)
+        monkeypatch.setattr(
+            editor, "_prompt_existing_output_imagetool", lambda: "cancel"
+        )
+        editor.open_itool()
+        assert graph.current_revision(uid) == before
+        monkeypatch.setattr(
+            editor, "_prompt_existing_output_imagetool", lambda: "update"
+        )
+        editor.open_itool()
+        assert manager._child_node(editor_id)._childtool_indices == [uid]
+        assert "gaussian_filter" not in check(editor.result, stale=False)
+        monkeypatch.setattr(editor, "_prompt_existing_output_imagetool", lambda: "new")
+        editor.open_itool()
+        first, second = manager._child_node(editor_id)._childtool_indices
+        assert first == uid
+        assert graph.followed_entries(second) == {editor_id}
+        assert graph.current_revision(second) != graph.current_revision(uid)
+        first_output = manager._child_node(first)
+        token = first_output.snapshot_token
+        first_output.slicer_area._set_chunks({"x": 2})
+        assert first_output.snapshot_token == token
+        assert check(editor.result, stale=False)[-1] == "chunk"
+        assert manager._child_node(second).slicer_area.displayed_data.chunks is None
+
+
 @pytest.mark.parametrize("derived", [False, True], ids=["source", "child"])
 @pytest.mark.parametrize("action", ["chunk", "auto", "compute"])
 def test_dask_menu_applies_to_raw_input_before_filter(

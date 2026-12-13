@@ -735,6 +735,11 @@ def test_manager_watched_root_child_tool_copy_code_uses_variable_name(
         )
 
         child_uid = manager._tool_graph.root_wrappers[0]._childtool_indices[0]
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("The watched variable supplies the recorded input"),
+        )
         copied = copy_full_code_for_uid(monkeypatch, manager, child_uid)
         namespace = _exec_generated_code(
             copied,
@@ -745,6 +750,11 @@ def test_manager_watched_root_child_tool_copy_code_uses_variable_name(
         child_tool = manager.get_childtool(child_uid)
         assert isinstance(child_tool, DerivativeTool)
         xr.testing.assert_identical(result, child_tool.result)
+        child_tool.open_itool()
+        (uid,) = manager._child_node(child_uid)._childtool_indices
+        copied = copy_full_code_for_uid(monkeypatch, manager, uid)
+        namespace = _exec_generated_code(copied, {"my_data": test_data.copy(deep=True)})
+        xr.testing.assert_identical(namespace["result"], child_tool.result.T)
 
 
 def test_manager_watched_root_child_imagetool_copy_code_uses_variable_name(

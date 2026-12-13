@@ -3061,6 +3061,37 @@ def test_historical_edit_keeps_the_closed_inputs_last_revision_for_refresh(graph
     assert not graph.is_stale("B")
 
 
+def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
+    from erlab._provenance._operations import FillNaOperation, TransposeOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    raw = xr.DataArray([[np.nan, 1.0]], dims=("x", "y"))
+    source = graph.add_source("raw", raw)
+    transpose = TransposeOperation(dims=("y", "x"))
+
+    def accept(key, value):
+        graph.adopt_tool_preview(
+            "editor",
+            source_id=source,
+            source=None,
+            operations=(FillNaOperation(value=value),),
+            execution=ExecutionSettings.capture(),
+            preview=(key, raw.fillna(value)),
+            stale=False,
+        )
+
+    accept("first", 0.0)
+    output = graph.derive("output", Recipe.bind(transpose, Follow("editor")))
+    accept("second", 2.0)
+    assert graph.is_stale("output")
+    graph.remove_entry("editor")
+    assert graph.is_virtual("first")
+    xr.testing.assert_identical(graph.data("first"), raw.fillna(0.0))
+    xr.testing.assert_identical(graph.data(output), raw.fillna(0.0).T)
+    xr.testing.assert_identical(graph.data(graph.refresh("output")), raw.fillna(2.0).T)
+    xr.testing.assert_identical(graph.data(source), raw)
+
+
 def test_checkpoint_notifications_and_editor_errors_preserve_current_data(graph):
     from erlab._provenance._operations import RenameOperation
 

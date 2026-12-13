@@ -123,6 +123,7 @@ class OperationTarget:
     inputs: Mapping[str, Follow]
     destination: str | None
     make_window: Callable[[xr.DataArray], ImageTool]
+    output_id: str | None = None
 
     def create(self, update: EvaluatedEntry) -> ImageTool:
         return self.make_window(protected_data(update.data))
@@ -134,6 +135,7 @@ class _Placement:
     make_window: Callable[[EvaluatedEntry], ImageTool]
     output_name: str
     batch_label: str | None = None
+    output_id: str | None = None
 
 
 @contextmanager
@@ -242,8 +244,9 @@ class _ManagedOperations:
 
     def _bind_graph_entry(self, node: _ManagedWindowNode) -> None:
         uid = node.uid
-        node.bind_graph_source(self.graph.source_revision(uid))
-        node.bind_displayed_revision(self.graph.current_revision(uid))
+        if node.is_imagetool:
+            node.bind_graph_source(self.graph.source_revision(uid))
+            node.bind_displayed_revision(self.graph.current_revision(uid))
         self._tokens[uid] = node.snapshot_token
 
     def observe_file(self, node: _ManagedWindowNode) -> None:
@@ -296,12 +299,75 @@ class _ManagedOperations:
             )
         return FileLoad(self.graph.file_source(source.path), call)
 
+    def observe_preview(self, node: _ManagedWindowNode) -> bool:
+        """Capture an accepted tool result on first use or after a calculation."""
+        tool = node.tool_window
+        if tool is None or (preview := tool._graph_preview()) is None:
+            return False
+        if self._tokens.get(node.uid) == node.snapshot_token:
+            return True
+        result, settings = preview
+        # A refresh can notify listeners before the tool invalidates the old
+        # cached description. Read the operations of the accepted preview.
+        spec = tool.current_provenance_spec()
+        if spec is None or not spec.operations:
+            raise ValueError("The tool has no recorded preview calculation.")
+        steps = spec.operations
+        item = next(
+            (i for i in spec.script_inputs if i.name == tool.primary_input), None
+        )
+        source_id = None if item is None else item.revision_id
+        with ExitStack() as rollback:
+            if (
+                source_id is not None
+                and item is not None
+                and (
+                    self.graph.has_revision(source_id)
+                    or self.revisions.has_data(source_id)
+                )
+            ):
+                selection = item.parsed_source_spec()
+                if selection is not None:
+                    steps = (*selection.operations, *steps)
+            else:
+                # Older saved tools can lack a revision for their named input.
+                source_id = self.revisions.add(
+                    tool.tool_data, source_owner_uid=node.uid, graph_owned=True
+                )
+                rollback.callback(self.revisions.discard_unpublished, source_id)
+            source = (
+                None
+                if self.graph.has_revision(source_id)
+                else self.revisions._captured_data(source_id)
+            )
+            key = self.revisions.add(
+                result, spec, source_owner_uid=node.uid, graph_owned=True
+            )
+            rollback.callback(self.revisions.discard_unpublished, key)
+            self.graph.adopt_tool_preview(
+                node.uid,
+                source_id=source_id,
+                source=source,
+                operations=steps,
+                execution=settings,
+                preview=(key, self.revisions._captured_data(key)),
+                stale=tool.source_state != "fresh",
+            )
+            rollback.pop_all()
+        if source is not None and self.revisions.is_graph_owned(source_id):
+            self._retain_host_revision(source_id, node.uid)
+        self._retain_host_revision(key, node.uid)
+        self._tokens[node.uid] = node.snapshot_token
+        return True
+
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
     ) -> None:
         """Bind a legacy displayed value once to its captured revision."""
         uid = node.uid
         if uid in self._installing or self._tokens.get(uid) == node.snapshot_token:
+            return
+        if not node.is_imagetool and self.observe_preview(node):
             return
         revision = node.revision_id_for_role(
             "displayed", graph_owned=True, displayed_data=displayed_data
@@ -652,6 +718,45 @@ class _ManagedOperations:
             self.graph.remove_entry(uid)
             self._release_unused_inputs(sources)
 
+    def submit_tool_output(
+        self,
+        parent: str,
+        output_id: str,
+        step: ToolProvenanceOperation,
+        existing: str | None,
+    ) -> str:
+        """Follow the tool's accepted preview, including when the input is stale."""
+
+        def make_window(data: xr.DataArray) -> ImageTool:
+            tool = erlab.interactive.itool(data, manager=False, execute=False)
+            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
+                raise TypeError("Could not create the ImageTool output.")
+            return tool
+
+        self.observe(self.manager._node_for_target(parent))
+        if (
+            existing is not None
+            and self.graph.has_recipe(existing)
+            and self.graph.followed_entries(existing) == {parent}
+            and not self.graph.is_stale(parent)
+        ):
+            self.graph.refresh(existing)
+            return existing
+        (uid,) = self.submit_many(
+            [
+                OperationTarget(
+                    (step,),
+                    {"data": Follow(parent)},
+                    existing or parent,
+                    make_window,
+                    output_id,
+                )
+            ],
+            placement="nest" if existing is None else "replace",
+            output_name=self.output_name(parent),
+        )
+        return uid
+
     def submit(
         self,
         operation: ToolProvenanceOperation,
@@ -716,7 +821,7 @@ class _ManagedOperations:
                 primary = target.inputs["data"].entry_id
                 label = self.manager._node_for_target(primary).display_text
             placements[uid] = _Placement(
-                parents.get(uid), target.create, output_name, label
+                parents.get(uid), target.create, output_name, label, target.output_id
             )
 
         observed = []
@@ -985,6 +1090,7 @@ class _ManagedOperations:
                             uid=uid,
                             activate=True,
                             provenance_spec=spec,
+                            output_id=destination.output_id,
                         )
                 except Exception:
                     # The installer can only roll back rows registered with the Manager.
@@ -1006,6 +1112,21 @@ class _ManagedOperations:
                         update.data, restore_filter=False
                     )
                     node.set_displayed_provenance(spec, advance_snapshot=False)
+                self.manager.tree_view.refresh(uid)
+            elif node.output_id is not None and (
+                (destination is not None and destination.output_id == node.output_id)
+                or (
+                    destination is None
+                    and node.parent_uid in self.graph.followed_entries(uid)
+                )
+            ):
+                node._replace_imagetool_data(
+                    protected_data(update.data),
+                    spec,
+                    propagate_descendants=False,
+                    restored_revision_id=update.revision.revision_id,
+                    materialize=False,
+                )
                 self.manager.tree_view.refresh(uid)
             else:
                 node.replace_with_detached_data(

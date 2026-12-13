@@ -2777,8 +2777,13 @@ class _ManagedWindowNode(QtCore.QObject):
         self._replay_source_data = None
         self._source_auto_update = bool(auto_update)
         self._output_id = output_id
+        graph = self.manager._operations.graph
+        if graph.has_recipe(self.uid):
+            graph.set_auto(self.uid, enabled=auto_update)
         if provenance_spec is not None:
-            self.set_displayed_provenance(provenance_spec)
+            self.set_displayed_provenance(
+                provenance_spec, advance_snapshot=not graph.has_recipe(self.uid)
+            )
         self._set_source_state(state)
         self.manager._mark_node_state_dirty(self.uid)
 
@@ -3496,6 +3501,11 @@ class _ManagedWindowNode(QtCore.QObject):
         return True
 
     def handle_parent_source_replaced(self, parent_data: xr.DataArray) -> bool:
+        if self._output_id is not None and self.manager._operations.graph.has_recipe(
+            self.uid
+        ):
+            # The graph already followed the accepted tool preview.
+            return False
         if self.tool_window is not None:
             # The dependency tracker owns every ToolWindow input edge. The tree
             # parent controls placement only.

@@ -794,6 +794,47 @@ class ProvenanceGraph:
             parents,
         )
 
+    def adopt_tool_preview(
+        self,
+        entry_id: str,
+        *,
+        source_id: str,
+        source: xr.DataArray | None,
+        operations: Sequence[ToolProvenanceOperation],
+        execution: ExecutionSettings,
+        preview: tuple[str, xr.DataArray],
+        stale: bool,
+    ) -> None:
+        """Record an accepted preview once. The host still updates its live inputs."""
+        self._write_generation()
+        check_id(entry_id)
+        check_id(source_id)
+        key, data = preview
+        if not operations or key in self._revisions or key == source_id:
+            raise ValueError("A tool preview needs a new revision and a calculation")
+        stored = self._revisions.get(source_id)
+        staged = []
+        if stored is None:
+            if source is None:
+                raise ValueError("The recorded tool input is missing")
+            stored = _StoredRevision(
+                DataRevision(source_id, None, True), source_id, None, source, ()
+            )
+            staged.append(stored)
+        binding: Pin | EarlierStep = Pin(source_id)
+        for i, operation in enumerate(operations):
+            target = key if i == len(operations) - 1 else uuid.uuid4().hex
+            stored = self._record_unary(
+                stored, target, operation, binding, execution=execution
+            )
+            if target != key:
+                staged.append(stored)
+                binding = EarlierStep(target)
+        # Followers consume the accepted result. Replaying the recorded
+        # applications must never rerun the editor or change its settings.
+        stored.recipe = None
+        self._publish_adopted(entry_id, stored, data, ancestors=staged, stale=stale)
+
     def adopt_file_view(
         self,
         entry_id: str,

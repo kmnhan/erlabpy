@@ -39,6 +39,7 @@ else:
     h5py = _lazy.load("h5py")
 
 from erlab.interactive.imagetool.manager._workspace._format import (
+    _restore_unlabeled_dims,
     _restore_workspace_serialized_attrs,
     _sanitize_workspace_attr_names,
     _workspace_file_is_workspace,
@@ -1667,7 +1668,7 @@ def _read_workspace_dataset_group_h5py(
                     )
                     ds = cached.copy(deep=False)
                     ds.attrs = _h5py_attrs_to_dict(group.attrs)
-                    return ds
+                    return _restore_unlabeled_dims(ds)
         datasets: dict[str, h5py.Dataset] = {}
         for name, obj in group.items():
             if not isinstance(
@@ -1897,7 +1898,7 @@ def _read_workspace_dataset_group_h5py(
             image_backup.backing_versions[(pathlib.Path(fname), group_path)] = (
                 shared_key[0]
             )
-        return ds
+        return _restore_unlabeled_dims(ds)
 
 
 def _workspace_h5py_data_name(ds: xr.Dataset) -> typing.Hashable | None:

@@ -106,6 +106,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
+    from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._code_trust._core import (
         CodeTrustEntry,
@@ -4583,6 +4584,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         del data, source
         return self.current_provenance_spec()
 
+    def _graph_preview(self) -> tuple[xr.DataArray, ExecutionSettings] | None:
+        """Return the accepted result described by current_provenance_spec."""
+        return None
+
+    def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation | None:
+        """Return the operation that maps the preview to a managed output."""
+        return None
+
     def _copy_provenance_code(
         self,
         spec: ToolProvenanceSpec | None,
@@ -4638,7 +4647,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _launch_output_imagetool(
         self,
-        data: xr.DataArray,
+        data: xr.DataArray | None = None,
         *,
         output_id: str | enum.Enum,
     ) -> erlab.interactive.imagetool.ImageTool | None:
@@ -4648,9 +4657,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return self._open_output_imagetool(
             data,
             output_id=normalized_output_id,
-            provenance_spec=self.output_imagetool_provenance(
-                normalized_output_id, data
-            ),
+            provenance_spec=None
+            if data is None
+            else self.output_imagetool_provenance(normalized_output_id, data),
             prompt_on_reuse=True,
         )
 
@@ -4677,13 +4686,22 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _open_output_imagetool(
         self,
-        data: xr.DataArray,
+        data: xr.DataArray | None,
         *,
         output_id: str | None,
         provenance_spec: (ToolProvenanceSpec | None),
         prompt_on_reuse: bool,
     ) -> erlab.interactive.imagetool.ImageTool | None:
         manager, parent_uid = self._managed_output_imagetool_parent()
+        if data is None:
+            if output_id is None:
+                raise ValueError("A detached ImageTool needs an array.")
+            if manager is not None and parent_uid is not None:
+                return self._open_graph_output(manager, parent_uid, output_id)
+            data = self.output_imagetool_data(output_id)
+            if data is None:
+                return None
+            provenance_spec = self.output_imagetool_provenance(output_id, data)
         provenance_trust: _DocumentTrust | None = None
         if manager is None or parent_uid is None:
             manifest = self._current_code_trust_manifest()
@@ -4744,7 +4762,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             return tool
 
         if isinstance(existing_target, str):
-            node = manager._child_node(existing_target)
             action = (
                 self._prompt_existing_output_imagetool()
                 if prompt_on_reuse
@@ -4753,6 +4770,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             if action == "cancel":
                 return None
             if action == "update":
+                node = manager._child_node(existing_target)
                 node.revision_id_for_role("source")
                 with node._suspend_snapshot_updates():
                     node.set_output_binding(
@@ -4773,7 +4791,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
             return None
         tool.set_provenance_spec(provenance_spec)
-
         child_uid = manager.add_imagetool_child(
             tool,
             parent_uid,
@@ -4784,13 +4801,57 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             source_state=output_source_state,
             output_id=output_id,
         )
+        self._track_managed_output(tool, output_id, child_uid)
+        return tool
+
+    def _open_graph_output(
+        self,
+        manager: erlab.interactive.imagetool.manager.ImageToolManager,
+        parent_uid: str,
+        output_id: str,
+    ) -> erlab.interactive.imagetool.ImageTool | None:
+        step = self._graph_output_step(output_id)
+        if step is None:
+            raise ValueError("The tool output has no calculation.")
+        target = self._output_imagetool_target(output_id)
+        existing = None
+        if isinstance(target, str):
+            action = self._prompt_existing_output_imagetool()
+            if action == "cancel":
+                return None
+            if action == "update":
+                existing = target
+        try:
+            uid = manager._operations.submit_tool_output(
+                parent_uid, output_id, step, existing
+            )
+        except Exception as exc:
+            MessageDialog.critical(
+                self,
+                "Cannot Open Result",
+                str(exc),
+                "Check the tool input and calculation settings, then try again.",
+            )
+            return None
+        tool = manager.get_imagetool(uid)
+        if existing is None:
+            self._track_managed_output(tool, output_id, uid)
+        else:
+            manager.show_childtool(uid)
+        return tool
+
+    def _track_managed_output(
+        self,
+        tool: erlab.interactive.imagetool.ImageTool,
+        output_id: str,
+        child_uid: str,
+    ) -> None:
         self._register_output_imagetool_target(output_id, child_uid)
         tool.destroyed.connect(
             lambda _=None, target_output_id=output_id, uid=child_uid: (
                 self._clear_output_imagetool_target_if_matches(target_output_id, uid)
             )
         )
-        return tool
 
     @property
     def tool_status(self) -> M:
