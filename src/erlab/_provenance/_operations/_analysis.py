@@ -20,11 +20,12 @@ from erlab._provenance._calls import (
     NegatedInput,
     Reduction,
     TupleOutputOperation,
+    _dataarray_payload,
 )
 from erlab._provenance._code import (
     _DATASET_MARKER,
     _FIT_DATASET_MARKER,
-    _expression_receiver_code,
+    _MAPPING_MARKER,
     _provenance_value_code,
 )
 from erlab._provenance._model import (
@@ -44,11 +45,9 @@ from erlab._provenance._model import (
     _console_values_equal,
     _ensure_float_tuple,
     _format_derivation_value,
-    _is_identifier_string_mapping,
     decode_provenance_value,
     encode_provenance_value,
 )
-from erlab.utils._code import format_1d_numeric_array_code
 
 
 def _require_integer_mapping(value: typing.Any, *, field_name: str) -> typing.Any:
@@ -415,31 +414,16 @@ class QSelAggregationOperation(CallOperation):
         return f"Aggregate({_format_derivation_value(label_kwargs)})"
 
 
-def _interpolation_expression_code(
-    input_name: str,
-    coords: Mapping[Hashable, str],
-    method: str,
-) -> str:
-    input_name = _expression_receiver_code(input_name)
-    reserved = {"coords", "method", "assume_sorted", "kwargs"}
-    if _is_identifier_string_mapping(coords) and not reserved.intersection(coords):
-        coords_code = ", ".join(f"{dim}={value}" for dim, value in coords.items())
-    else:
-        coords_code = (
-            "{"
-            + ", ".join(
-                f"{erlab.utils._code._parse_single_arg(dim)}: {value}"
-                for dim, value in coords.items()
-            )
-            + "}"
-        )
-    method_code = erlab.utils._code._parse_single_arg(method)
-    return f"{input_name}.interp({coords_code}, method={method_code})"
-
-
-class InterpolationOperation(ToolProvenanceOperation):
+class InterpolationOperation(CallOperation):
     op: typing.Literal["interpolate"] = "interpolate"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.interpolate.interp",
+            fields=("coords",),
+            defaults={"method": "linear"},
+        ),
+    )
     coords: ProvenanceMapping
     method: typing.Literal["linear", "nearest"] = "linear"
 
@@ -459,11 +443,9 @@ class InterpolationOperation(ToolProvenanceOperation):
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
-        if (
-            call.has_extra_tracked_inputs
-            or call.dataarray_method != "interp"
-            or call.accessor_path
-        ):
+        if call.dataarray_method != "interp":
+            return super().from_console_call(call)
+        if call.has_extra_tracked_inputs or call.accessor_path:
             return None
         kwargs = dict(call.kwargs)
         method = kwargs.pop("method", "linear")
@@ -482,6 +464,36 @@ class InterpolationOperation(ToolProvenanceOperation):
             return cls(coords=coords, method=method)
         return None
 
+    @pydantic.field_validator("coords", mode="before")
+    @classmethod
+    def _preserve_sequence_precision(cls, value: typing.Any) -> typing.Any:
+        # Preserve NumPy scalar types before ProvenanceMapping unwraps them.
+        if not isinstance(value, Mapping) or _MAPPING_MARKER in value:
+            return value
+        return {
+            dim: np.asarray(coord) if isinstance(coord, (list, tuple)) else coord
+            for dim, coord in value.items()
+        }
+
+    @staticmethod
+    def _decode_indexer(value: typing.Any) -> np.ndarray | xr.DataArray:
+        indexer = decode_provenance_value(value)
+        if isinstance(indexer, Mapping) and set(indexer) == {"labeled"}:
+            payload = indexer["labeled"]
+            for variable in (payload, *payload["coords"].values()):
+                variable["data"] = np.asarray(variable["data"], dtype=variable["dtype"])
+            return xr.DataArray.from_dict(payload)
+        if isinstance(indexer, Mapping) and set(indexer) == {"values", "dtype"}:
+            dtype = np.dtype(indexer["dtype"])
+            if dtype.kind not in "iuf":
+                raise TypeError("Interpolation values must be real numeric values.")
+            return np.asarray(indexer["values"], dtype=dtype)
+        return (
+            indexer.copy(deep=True)
+            if isinstance(indexer, xr.DataArray)
+            else np.asarray(indexer)
+        )
+
     @pydantic.field_validator("coords")
     @classmethod
     def _validate_coords(
@@ -489,40 +501,35 @@ class InterpolationOperation(ToolProvenanceOperation):
     ) -> dict[Hashable, typing.Any]:
         if not value:
             raise ValueError("Interpolation requires at least one coordinate.")
-        result = {}
+        result: dict[Hashable, typing.Any] = {}
         for dim, coord in value.items():
-            indexer = cls._decode_stored_field(coord)
+            indexer = cls._decode_indexer(coord)
             values = np.asarray(indexer)
-            if values.ndim != 1:
-                raise ValueError("Interpolation values must be one-dimensional.")
-            if not np.issubdtype(values.dtype, np.number) or np.issubdtype(
-                values.dtype, np.complexfloating
-            ):
-                raise TypeError("Interpolation values must be real numeric values.")
-            if values.size == 0 or not np.all(np.isfinite(values)):
-                raise ValueError("Interpolation values must be nonempty and finite.")
-            result[dim] = (
-                encode_provenance_value(indexer.copy(deep=True))
-                if isinstance(indexer, xr.DataArray)
-                else values.tolist()
+            erlab.analysis.interpolate._validate_interpolation_coordinate(
+                values, dim, "target"
             )
+            if isinstance(indexer, xr.DataArray):
+                # Keep path labels and auxiliary coordinates, including time units.
+                payload = _dataarray_payload(indexer)
+                for variable in (payload, *payload["coords"].values()):
+                    array = np.asarray(variable["data"])
+                    variable["dtype"] = array.dtype.str
+                    if array.dtype.kind in "mM":
+                        array = array.astype(np.int64)
+                    variable["data"] = array.tolist()
+                result[dim] = {"labeled": payload}
+            else:
+                items = values.tolist()
+                result[dim] = (
+                    items
+                    if np.asarray(items).dtype == values.dtype
+                    else {"values": items, "dtype": values.dtype.str}
+                )
         return result
 
     @property
     def decoded_coords(self) -> dict[Hashable, np.ndarray | xr.DataArray]:
-        coords = {}
-        for dim, value in self.coords.items():
-            indexer = (
-                self._decode_stored_field(value)
-                if isinstance(value, Mapping)
-                else value
-            )
-            coords[dim] = (
-                indexer.copy(deep=True)
-                if isinstance(indexer, xr.DataArray)
-                else np.asarray(indexer)
-            )
-        return coords
+        return {dim: self._decode_indexer(value) for dim, value in self.coords.items()}
 
     @property
     def dim(self) -> Hashable:
@@ -536,39 +543,21 @@ class InterpolationOperation(ToolProvenanceOperation):
 
     @property
     def decoded_values(self) -> np.ndarray:
-        return np.asarray(self._decode_stored_field(self.values))
+        return np.asarray(self._decode_indexer(self.values))
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        coords = self.decoded_coords
-        return erlab.analysis.interpolate._prepare_interpolation_source(
-            data, coords
-        ).interp(
-            coords,
-            method=self.method,
-            assume_sorted=True,
-        )
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.interpolate._validate_interpolation_source(data, self.coords)
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return _interpolation_expression_code(
-            input_name,
-            {
-                dim: (
-                    "xr.DataArray.from_dict("
-                    + _provenance_value_code(values.to_dict(data="list"))
-                    + ")"
-                    if isinstance(values, xr.DataArray)
-                    else format_1d_numeric_array_code(values)
-                )
-                for dim, values in self.decoded_coords.items()
-            },
-            self.method,
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.interpolate.interp,
+            args=(InputRef("data"), self.decoded_coords),
+            kwargs={"method": self.method},
         )
 
     def derivation_label(self) -> str:
         label_kwargs = {
-            "coords": self.coords,
+            "coords": self.decoded_coords,
             "method": self.method,
         }
         return f"Interpolate({_format_derivation_value(label_kwargs)})"
@@ -616,11 +605,19 @@ class InterpolationFromInputOperation(CallOperation):
         return f"Interpolate Like({_format_derivation_value(label_kwargs)})"
 
 
-class UniformInterpolationOperation(ToolProvenanceOperation):
+class UniformInterpolationOperation(CallOperation):
     """Interpolate dimensions over their current coordinate bounds."""
 
     op: typing.Literal["uniform_interpolation"] = "uniform_interpolation"
+    replay_intermediate_name: typing.ClassVar[str] = "processed_data"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.interpolate.interp_uniform",
+            fields=("sizes",),
+            defaults={"method": "linear"},
+        ),
+    )
     sizes: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
     method: typing.Literal["linear", "nearest"] = "linear"
 
@@ -637,58 +634,14 @@ class UniformInterpolationOperation(ToolProvenanceOperation):
             raise ValueError("uniform interpolation sizes must be positive integers")
         return self
 
-    @staticmethod
-    def _target_values(data: xr.DataArray, dim: Hashable, size: int) -> np.ndarray:
-        coord = np.asarray(data[dim].values)
-        if coord.ndim != 1 or coord.size == 0:
-            raise ValueError(
-                "uniform interpolation requires a nonempty 1D dimension coordinate"
-            )
-        if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
-            coord.dtype, np.complexfloating
-        ):
-            raise ValueError(
-                "uniform interpolation requires a real numeric dimension coordinate"
-            )
-        endpoints = coord.astype(np.float64, copy=False)[[0, -1]]
-        if not np.all(np.isfinite(endpoints)):
-            raise ValueError("uniform interpolation bounds must be finite")
-        return np.linspace(float(endpoints[0]), float(endpoints[1]), size)
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.interpolate._validate_interpolation_source(data, self.sizes)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.interpolate._prepare_interpolation_source(
-            data, self.sizes
-        ).interp(
-            {
-                dim: self._target_values(data, dim, size)
-                for dim, size in self.sizes.items()
-            },
-            method=self.method,
-            assume_sorted=True,
-        )
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        target_lines = [
-            (
-                f"        {erlab.utils._code._parse_single_arg(dim)}: "
-                f"np.linspace(*{input_name}["
-                f"{erlab.utils._code._parse_single_arg(dim)}"
-                f"].values[[0, -1]], {size}),"
-            )
-            for dim, size in self.sizes.items()
-        ]
-        method_code = erlab.utils._code._parse_single_arg(self.method)
-        return "\n".join(
-            (
-                f"{input_name}.interp(",
-                "    {",
-                *target_lines,
-                "    },",
-                f"    method={method_code},",
-                ")",
-            )
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.interpolate.interp_uniform,
+            args=(InputRef("data"), self.sizes),
+            kwargs={"method": self.method},
         )
 
     def derivation_label(self) -> str:
@@ -697,9 +650,6 @@ class UniformInterpolationOperation(ToolProvenanceOperation):
             "method": self.method,
         }
         return f"Interpolate Uniform Grid({_format_derivation_value(label_kwargs)})"
-
-    def preferred_replay_output_name(self) -> str:
-        return "processed_data"
 
 
 class LeadingEdgeOperation(CallOperation):

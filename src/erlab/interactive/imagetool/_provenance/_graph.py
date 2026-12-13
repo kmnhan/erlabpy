@@ -600,7 +600,9 @@ def _validate_script_provenance(
             )
         has_replay_step = True
         available_names.add(current_name)
-        preferred_name = operation.preferred_replay_output_name()
+        preferred_name = operation.replay_step_output_name(
+            final=index == len(spec.operations) - 1
+        )
         if preferred_name is not None:
             current_name = preferred_name
             available_names.add(preferred_name)
@@ -1562,7 +1564,9 @@ def _compile_spec(
                     previous_input_policy = step.input_policy
                     continue
 
-            preferred_name = operation.preferred_replay_output_name()
+            preferred_name = operation.replay_step_output_name(
+                final=index == len(operations) - 1
+            )
             if pending_codes and (
                 preferred_name is not None
                 or getattr(operation, "op", None) == "extension_routine"
@@ -1815,7 +1819,9 @@ def _node_names(
     for node in graph.nodes:
         if node.kind != "operation":
             continue
-        preferred_output_name = node.payload["operation"].preferred_replay_output_name()
+        preferred_output_name = node.payload["operation"].replay_step_output_name(
+            final=node.key == graph.output_key
+        )
         if preferred_output_name is not None:
             preferred_names[node.key] = preferred_output_name
     if output_name is not None:

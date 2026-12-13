@@ -875,6 +875,10 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
                         "text": "Interpolate…",
                         "triggered": self._interpolate,
                     },
+                    "uniformInterpolateAct": {
+                        "text": "Interpolate Uniform Grid…",
+                        "triggered": self._interpolate_uniform,
+                    },
                     "sortByAct": {
                         "text": "Sort By…",
                         "triggered": self._sort_by,
@@ -1159,6 +1163,12 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
     @QtCore.Slot()
     def _interpolate(self) -> None:
         self.execute_dialog(erlab.interactive.imagetool.dialogs.InterpolationDialog)
+
+    @QtCore.Slot()
+    def _interpolate_uniform(self) -> None:
+        self.execute_dialog(
+            erlab.interactive.imagetool.dialogs._UniformInterpolationDialog
+        )
 
     @QtCore.Slot()
     def _sort_by(self) -> None:

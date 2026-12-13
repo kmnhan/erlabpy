@@ -13078,6 +13078,49 @@ def test_average_dialog_launch_modes_for_standalone(qtbot, monkeypatch) -> None:
     win.close()
 
 
+def test_itool_uniform_interpolation_menu(qtbot, accept_dialog) -> None:
+    data = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("energy", "y"),
+        coords={"energy": np.array([3.1, 2.5, 1.75, 0.2], dtype=np.float32)},
+    )
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    expected = data.interp(
+        energy=np.linspace(*data.energy.values[[0, -1]].astype(float), 7)
+    )
+
+    def configure(dialog):
+        dialog.dim_checks["energy"].setChecked(True)
+        dialog.size_spins["energy"].setValue(7)
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("replace")
+        )
+        xr.testing.assert_identical(
+            _exec_data_fragment(data, dialog.make_code()), expected
+        )
+
+    accept_dialog(
+        win.mnb.action_dict["uniformInterpolateAct"].trigger, pre_call=configure
+    )
+    xr.testing.assert_identical(win.slicer_area.displayed_data, expected)
+    win.close()
+
+
+def test_interpolation_method_edit_keeps_grid_dtype(qtbot) -> None:
+    data = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"))
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = InterpolationDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(dialog)
+    grid = np.array([0.1, 2.7], dtype=np.float32)
+    dialog.restore_transform_operation(InterpolationOperation(coords={"x": grid}))
+    dialog.method_combo.setCurrentText("nearest")
+    result = dialog.source_transform_operation().apply(data)
+    assert result.x.dtype == grid.dtype
+    xr.testing.assert_identical(result, data.interp(x=grid, method="nearest"))
+
+
 def test_itool_interpolate(qtbot, accept_dialog) -> None:
     data = xr.DataArray(
         np.arange(6).reshape((3, 2)).astype(float),

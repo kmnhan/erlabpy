@@ -73,6 +73,15 @@ def _grid_code(values: np.ndarray) -> str | None:
     return None
 
 
+def _dataarray_payload(value: xr.DataArray) -> dict[str, typing.Any]:
+    # xarray.to_dict converts time coordinates to microseconds, even in array
+    # mode. Keep the original precision in saved calls and copied Python.
+    payload = value.to_dict(data="array")
+    for name, coord in value.coords.items():
+        payload["coords"][name]["data"] = coord.values
+    return payload
+
+
 def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
     if isinstance(value, InputRef):
         return names[value.slot]
@@ -94,6 +103,10 @@ def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
         if value.step is None:
             items = items[:2]
         return "slice(" + ", ".join(_argument_code(item, names) for item in items) + ")"
+    if isinstance(value, xr.DataArray):
+        # Labeled interpolation indexers can share a path and auxiliary coordinates.
+        payload = _argument_code(_dataarray_payload(value), names)
+        return f"xr.DataArray.from_dict({payload})"
     if isinstance(value, np.ndarray | np.generic):
         if isinstance(value, np.ndarray) and (grid := _grid_code(value)) is not None:
             return grid

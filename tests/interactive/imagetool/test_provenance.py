@@ -365,6 +365,8 @@ def test_console_operation_lookup_loads_catalog_independently() -> None:
         "))\n"
         "assert operation is not None\n"
         "assert operation.op == 'isel'\n"
+        "from erlab._provenance._operations import UniformInterpolationOperation\n"
+        "assert UniformInterpolationOperation(sizes={'x': 3}).derivation_label()\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
 
@@ -846,7 +848,7 @@ def test_uniform_interpolation_uses_current_coordinate_bounds() -> None:
     )
     namespace = _exec_generated_code(
         operation.replay_code("data", output_name="derived"),
-        {"data": data, "np": np},
+        {"data": data, "era": erlab.analysis},
     )
     generated = namespace["derived"]
     assert isinstance(generated, xr.DataArray)
@@ -2593,10 +2595,10 @@ def test_tool_provenance_interpolation_operation_round_trip_and_code() -> None:
     assert entry.copyable is True
     assert entry.code is not None
     assert "Interpolate" in entry.label
-    assert '.interp({"k-space": np.linspace' in entry.code
+    assert "np.linspace" in _generated_call_names(entry.code)
     namespace = _exec_generated_code(
         entry.code,
-        {"derived": data.copy(deep=True), "np": np},
+        {"derived": data.copy(deep=True), "np": np, "era": erlab.analysis},
     )
     xr.testing.assert_identical(namespace["derived"], expected)
 
@@ -2605,7 +2607,7 @@ def test_tool_provenance_interpolation_operation_round_trip_and_code() -> None:
     assert any(call.endswith(".interp") for call in _generated_call_names(code))
     namespace = _exec_generated_code(
         code,
-        {"data": data.copy(deep=True), "np": np},
+        {"data": data.copy(deep=True), "np": np, "era": erlab.analysis},
     )
     xr.testing.assert_identical(namespace["derived"], expected)
 
@@ -2639,10 +2641,12 @@ def test_interpolation_coordinates_round_trip_and_safe_code(dim) -> None:
     assert set(operation.decoded_coords) == set(coords)
     xr.testing.assert_identical(restored.apply(data), expected)
     code = operation.replay_code("data", output_name="result")
-    namespace = _exec_generated_code(code, {"data": data, "np": np})
+    namespace = _exec_generated_code(
+        code, {"era": erlab.analysis, "data": data, "np": np}
+    )
     xr.testing.assert_identical(namespace["result"], expected)
     if dim == "eV":
-        assert "eV=np.linspace" in code
+        assert "np.linspace" in _generated_call_names(code)
     with pytest.raises(ValueError, match="more than one"):
         _ = operation.dim
 
@@ -2695,6 +2699,16 @@ def test_interpolation_preserves_dataarray_indexer_metadata(method, indexers) ->
     )
     assert isinstance(operation, InterpolationOperation)
     xr.testing.assert_identical(operation.apply(data), expected)
+    # Earlier workspaces stored each labeled indexer as an xarray dictionary.
+    legacy = encode_provenance_value(
+        {dim: encode_provenance_value(target) for dim, target in coords.items()}
+    )
+    assert (
+        parse_tool_provenance_operation(
+            {"op": "interpolate", "coords": legacy, "method": method}
+        )
+        == operation
+    )
     if indexers == "paired":
         assert operation.apply(data).dims == ("path", "z")
     restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
@@ -2709,7 +2723,7 @@ def test_interpolation_preserves_dataarray_indexer_metadata(method, indexers) ->
             np.testing.assert_array_equal(decoded, original)
     namespace = _exec_generated_code(
         restored.replay_code("data", output_name="result"),
-        {"data": data, "np": np, "xr": xr},
+        {"era": erlab.analysis, "data": data, "np": np, "xr": xr},
     )
     xr.testing.assert_identical(namespace["result"], expected)
     spec = recipe(
@@ -2725,7 +2739,9 @@ def test_interpolation_preserves_dataarray_indexer_metadata(method, indexers) ->
     )
     code = full_data(restored).to_replay_spec().display_code(parent_data=data)
     assert code is not None
-    namespace = _exec_generated_code(code, {"data": data, "np": np, "xr": xr})
+    namespace = _exec_generated_code(
+        code, {"era": erlab.analysis, "data": data, "np": np, "xr": xr}
+    )
     xr.testing.assert_identical(namespace["derived"], expected)
 
     # Indexer values and nested attrs are snapshots, including decoded accessors.
@@ -2736,6 +2752,68 @@ def test_interpolation_preserves_dataarray_indexer_metadata(method, indexers) ->
     decoded_x.attrs["metadata"]["labels"][0] = "changed again"
     xr.testing.assert_identical(operation.apply(data), expected)
     assert operation.decoded_coords["x"].attrs["metadata"]["labels"][0] == "first"
+
+
+@pytest.mark.parametrize("target", ["uniform", "custom", "sequence", "labeled"])
+def test_interpolation_console_calls_preserve_grid_precision(target) -> None:
+    data = xr.DataArray(
+        [3.0, 5.0, 10.0],
+        dims="|eV|",
+        coords={"|eV|": np.array([2.1, 1.0, 0.1], dtype=np.float32)},
+    )
+    values = np.array([1.8, 0.25], dtype=np.float32)
+    if target == "sequence":
+        values = list(values)
+    if target == "labeled":
+        values = xr.DataArray(
+            values,
+            dims="path",
+            coords={
+                "path": np.array([10, 20], dtype="datetime64[s]"),
+                "scan": ("path", np.array([1, 2], dtype=np.int16)),
+            },
+        )
+    if target == "uniform":
+        function = erlab.analysis.interpolate.interp_uniform
+        settings = {"|eV|": 6}
+        expected = data.interp(
+            {"|eV|": np.linspace(*data["|eV|"].values[[0, -1]].astype(float), 6)},
+            method="nearest",
+        )
+    else:
+        function = erlab.analysis.interpolate.interp
+        settings = {"|eV|": values}
+        expected = data.interp(settings, method="nearest")
+    operation = operation_from_console_call(
+        ConsoleCall(
+            func=function,
+            args=(settings,),
+            kwargs={"method": "nearest"},
+            display_code=f"{function.__name__}(data, grid, method='nearest')",
+            has_extra_tracked_inputs=False,
+            receiver_data=data,
+        )
+    )
+    assert isinstance(
+        operation,
+        UniformInterpolationOperation
+        if target == "uniform"
+        else InterpolationOperation,
+    )
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    assert restored == operation
+    code = restored.replay_code("data", output_name="interpolated")
+    copied = _exec_generated_code(
+        code, {"data": data, "era": erlab.analysis, "np": np, "xr": xr}
+    )
+    for result in (
+        function(data, settings, method="nearest"),
+        restored.apply(data),
+        copied["interpolated"],
+    ):
+        xr.testing.assert_identical(result, expected)
+        for name, coord in expected.coords.items():
+            assert result[name].dtype == coord.dtype
 
 
 def test_interpolation_legacy_single_coordinate_payload() -> None:
@@ -2951,7 +3029,8 @@ def test_interpolation_expression_preserves_input_grouping(dimensions) -> None:
     )
     custom = InterpolationOperation(coords={"eV": [0.25, 1.75]})
     namespace = _exec_generated_code(
-        f"result = {custom.expression_code('data + 1')}", {"data": data, "np": np}
+        f"result = {custom.expression_code('data + 1')}",
+        {"data": data, "np": np, "era": erlab.analysis},
     )
     xr.testing.assert_identical(namespace["result"], custom.apply(data + 1))
 

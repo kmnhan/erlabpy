@@ -17,8 +17,8 @@ extension_routine,Versioned erlab.extensions.run_routine with its registered rou
 fillna,DataArray.fillna
 gaussian_filter,erlab.analysis.image.gaussian_filter
 image_derivative,Validated public function from erlab.analysis.image
-interpolate,Interpolation helper that sorts the source as needed before DataArray.interp
-interpolate_from_input,Interpolation helper that validates both grids and uses interp_like or the selected target coordinates
+interpolate,erlab.analysis.interpolate.interp
+interpolate_from_input,erlab.analysis.interpolate.interp_like
 isel,DataArray.isel with positional indexers
 kspace_configuration,DataArray.kspace.as_configuration
 kspace_convert,DataArray.kspace.convert
@@ -51,4 +51,4 @@ symmetrize,erlab.analysis.transform.symmetrize
 symmetrize_nfold,erlab.analysis.transform.symmetrize_nfold
 thin,DataArray.thin with a global factor or per-dimension factors
 transpose,DataArray.transpose
-uniform_interpolation,Interpolation helper that prepares the source and builds uniform target coordinates
+uniform_interpolation,erlab.analysis.interpolate.interp_uniform

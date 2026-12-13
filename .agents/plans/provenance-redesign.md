@@ -8,7 +8,7 @@ those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
-Shift uses the same sign for calculation and Python export. Seventeen
+Shift uses the same sign for calculation and Python export. Nineteen
 transforms and three display filters use the graph for one window or a
 batch of selected rows. For example, accepting a filter changes the
 input for the next Select Data update. Shift with an offset ImageTool
@@ -24,6 +24,8 @@ selects its inputs and publishes the result?
 | Action | Calculation and export | Manager action |
 | --- | --- | --- |
 | Interpolate → From ImageTool | One public `interp_like` call | Submits the displayed scan and target to the graph. |
+| Interpolate → Custom Grid | `era.interpolate.interp` keeps the target values and their order. | Submits each displayed scan. Refresh uses the same target grid. |
+| Interpolate Uniform Grid | `era.interpolate.interp_uniform` keeps the point count for each axis. | Refresh uses the first and last coordinates of each current scan. |
 | Shift | One call uses the recorded scalar or the signed offset array | With an offset ImageTool, submits both source arrays before display filtering. |
 | Concatenate | One ordered `xr.concat` call | Submits each unfiltered input in order. The destination is independent of that order. |
 | Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The dialog submits each displayed input. A batch publishes together. Replacing a legacy child preserves its parent binding. |
@@ -45,9 +47,9 @@ selects its inputs and publishes the result?
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-36 use the shared call or assignment classes. Twenty Manager actions use
+38 use the shared call or assignment classes. Twenty-two Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
-Seventeen of these actions share the batch path. Coordinate Editor counts
+Nineteen of these actions share the batch path. Coordinate Editor counts
 as one action with five operations. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
@@ -143,7 +145,7 @@ The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
 are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
 Phase 1 is `cf618823b`, Phase 2 is `da07b1e27` and Phase 3 is `1fd9de7e0`.
-Documentation counts exclude this plan.
+Phase 4 is `99b885ccb`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -159,6 +161,7 @@ Documentation counts exclude this plan.
 | Phase 2, Coordinate Editor | 383 / 241 | 657 / 181 | 28 / 11 |
 | Phase 3, Select Data and both crops | 186 / 186 | 576 / 70 | 19 / 3 |
 | Phase 4, display filters | 406 / 292 | 666 / 53 | 26 / 6 |
+| Phase 5, custom and uniform interpolation | 285 / 201 | 429 / 20 | 16 / 0 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -494,20 +497,54 @@ provenance tests, 108 console tests and 13 workspace tests. GUI tests
 used PyQt6. The workspace checks include hidden windows, Dask data and
 the execution settings at acceptance. Ruff, import checks, mypy, test
 partition, plan links and the HTML build passed.
+[Phase 4 CI](https://github.com/kmnhan/erlabpy/actions/runs/49097864617)
+passed on both Qt bindings.
+
+### 14. Phase 5, custom and uniform interpolation (complete)
+
+Use **Interpolate → Custom Grid** to compare scans at the same energies.
+The operation records the target values in order. If a new scan covers a
+smaller range, points outside that range have missing values. Use
+**Interpolate Uniform Grid** to keep a point count on each scan. Refresh
+uses its current first and last coordinates, even when they are not the
+minimum and maximum. A descending scan keeps its direction.
+
+Both actions use the displayed scan, including accepted filters. The
+Manager checks every requested axis on every selected row before it
+interpolates the first scan. Each axis must exist and have real, finite,
+unique coordinates. **From ImageTool** remains a single-window choice.
+It follows both the displayed scan and the displayed target.
+
+The [analysis functions](../../src/erlab/analysis/interpolate.py) and
+[operation definitions](../../src/erlab/_provenance/_operations/_analysis.py)
+serve the dialogs, console, Refresh and Python export. Labeled targets can
+trace a path through several dimensions. Editing the method keeps the
+target precision. DerivativeTool uses the same uniform grid for calculation
+and export. A saved script can still use `processed_data` for an intermediate
+grid. A Manager result uses `interpolated`.
+
+The [placement tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+cover both grids, three destinations and single or batch submission.
+The [batch tests](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+check the last scan for an invalid second axis. The
+[workspace tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+reopen a stale result with duplicate source coordinates. A failed Refresh
+leaves the display and executed Copy Full Code in agreement. After a
+correction, both use the new scan and the recorded grid rule.
+
+Local checks passed for 1,283 graph, provenance, replay and module tests,
+80 analysis tests, 149 ImageTool and DerivativeTool tests, 211 Manager
+provenance tests and 233 batch and console tests. The checks include
+12 placement cases and 10 invalid batches. GUI tests used PyQt6. Ruff,
+import checks, mypy, test partition, plan links and the HTML build passed.
 The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
 both Qt bindings.
 
 ### Next work
 
-Group the remaining dialog migrations by the decisions they share. Use
-one verification cycle and one PR update per group.
-
-- **Phase 5. Custom and uniform interpolation.** Validate each source grid and
-  reproduce the target coordinates. Keep the two-input binding for
-  Interpolate → From ImageTool.
-- **Phase 6. Specialized transforms.** Resolve settings that depend on each scan
-  before publication. Keep the memory check for momentum conversion and
-  approval checks for recorded fits and code.
+**Phase 6. Specialized transforms.** Resolve settings that depend on each
+scan before publication. Keep the memory check for momentum conversion
+and approval checks for recorded fits and code.
 
 ## Review priorities
 

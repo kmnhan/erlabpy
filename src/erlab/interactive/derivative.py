@@ -366,20 +366,16 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         self._result = value
         self.update_image()
 
+    def _interpolation_operation(self) -> UniformInterpolationOperation:
+        return UniformInterpolationOperation(
+            sizes={self.xdim: self.nx_spin.value(), self.ydim: self.ny_spin.value()}
+        )
+
     @functools.cached_property
     def processed_data(self) -> xr.DataArray:
         out = self.data
         if self.interp_group.isChecked():
-            out = self.data.interp(
-                {
-                    self.xdim: np.linspace(  # type: ignore[call-overload]
-                        *self.data[self.xdim].values[[0, -1]], self.nx_spin.value()
-                    ),
-                    self.ydim: np.linspace(  # type: ignore[call-overload]
-                        *self.data[self.ydim].values[[0, -1]], self.ny_spin.value()
-                    ),
-                }
-            )
+            out = self._interpolation_operation().apply(out)
         if self.smooth_group.isChecked():
             match self.smooth_combo.currentIndex():
                 case 0:
@@ -527,14 +523,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         if self.data_has_nan:
             operations.append(FillNaOperation(value=0.0))
         if self.interp_group.isChecked():
-            operations.append(
-                UniformInterpolationOperation(
-                    sizes={
-                        self.xdim: self.nx_spin.value(),
-                        self.ydim: self.ny_spin.value(),
-                    }
-                )
-            )
+            operations.append(self._interpolation_operation())
         if self.smooth_group.isChecked():
             smooth_args = self.smooth_args
             if self.smooth_combo.currentIndex() == 0:

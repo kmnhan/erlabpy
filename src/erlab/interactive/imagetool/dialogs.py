@@ -2996,9 +2996,7 @@ class SelectionDialog(DataTransformDialog):
 def _source_coordinate_error(coord: npt.NDArray) -> str | None:
     if coord.ndim != 1:
         return "The selected dimension coordinate must be one-dimensional."
-    if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
-        coord.dtype, np.complexfloating
-    ):
+    if coord.dtype.kind not in "iuf":
         return "The selected dimension coordinate must contain real numbers."
     numeric = coord.astype(np.float64, copy=False)
     if not np.all(np.isfinite(numeric)):
@@ -3012,6 +3010,8 @@ class InterpolationDialog(DataTransformDialog):
     title = "Interpolate"
     enable_copy = True
     operation_types = (InterpolationOperation, InterpolationFromInputOperation)
+    batch_operation_types = (InterpolationOperation,)
+    _graph_output_name = "interpolated"
 
     def __init__(
         self,
@@ -3036,7 +3036,7 @@ class InterpolationDialog(DataTransformDialog):
     def setup_widgets(self) -> None:
         self._source_data = self.data
         self._custom_grids: dict[Hashable, CoordinateGridWidget] = {}
-        self._custom_coord_templates: dict[Hashable, xr.DataArray] = {}
+        self._custom_coord_templates: dict[Hashable, npt.NDArray | xr.DataArray] = {}
         self._target_uid: str | None = None
         self._target_dimensions: tuple[Hashable, ...] | None = None
         self._recorded_target: xr.DataArray | None = None
@@ -3109,6 +3109,11 @@ class InterpolationDialog(DataTransformDialog):
         )
         self.target_tool_selector.setEnabled(self._manager_targets_available)
         self.target_tabs.addTab(target_page, "From ImageTool")
+        if self.is_batch_mode:
+            self.target_tabs.setTabEnabled(1, False)
+            self.target_tabs.setTabToolTip(
+                1, "Open Interpolate from one ImageTool to use another scan's grid."
+            )
         self.target_tool_selector.selectionChanged.connect(self._refresh_target)
         self.target_tool_selector.refreshed.connect(self._refresh_target)
         self.target_tabs.currentChanged.connect(self._target_tab_changed)
@@ -3161,6 +3166,9 @@ class InterpolationDialog(DataTransformDialog):
         return np.asarray(self._source_data.coords[dim].values)
 
     def _source_coord_error(self, dim: Hashable) -> str | None:
+        if self.is_batch_mode:
+            # The Manager checks all selected scans and identifies the invalid row.
+            return None
         return _source_coordinate_error(self._source_coord_values(dim))
 
     @QtCore.Slot()
@@ -3173,7 +3181,7 @@ class InterpolationDialog(DataTransformDialog):
             self._grid_stack.setCurrentWidget(self._custom_grids[dim])
             return
         template = self._custom_coord_templates.get(dim)
-        if template is not None:
+        if isinstance(template, xr.DataArray):
             self.coord_widget.set_reference_coord(template.values)
             self._restore_grid_values(self.coord_widget, template)
             return
@@ -3485,7 +3493,12 @@ class InterpolationDialog(DataTransformDialog):
         self, dim: Hashable, values: npt.NDArray
     ) -> npt.NDArray | xr.DataArray:
         template = self._custom_coord_templates.get(dim)
-        return values if template is None else template.copy(data=values)
+        # Editing the method alone must not change the precision of a saved grid.
+        if template is not None and np.array_equal(values, np.asarray(template)):
+            return template
+        return (
+            template.copy(data=values) if isinstance(template, xr.DataArray) else values
+        )
 
     def source_transform_operation(
         self,
@@ -3548,11 +3561,7 @@ class InterpolationDialog(DataTransformDialog):
                 self.dim_combo.addItem(str(dim), userData=dim)
         self.custom_summary.hide()
         coords = operation.decoded_coords
-        self._custom_coord_templates = {
-            dim: values.copy(deep=True)
-            for dim, values in coords.items()
-            if isinstance(values, xr.DataArray)
-        }
+        self._custom_coord_templates = coords
         if len(coords) > 1:
             with QtCore.QSignalBlocker(self.dim_combo):
                 self.dim_combo.clear()
@@ -3611,7 +3620,7 @@ class InterpolationDialog(DataTransformDialog):
                 )
             else:
                 grid.spin1.setValue(float(values[-1]))
-        grid._set_table_values(values)
+        grid._set_table_values(values.astype(np.float64, copy=False))
 
     def restore_manager_target(
         self,
@@ -3715,11 +3724,12 @@ class InterpolationDialog(DataTransformDialog):
 
 
 class _UniformInterpolationDialog(DataTransformDialog):
-    """Parameter editor for interpolation over current coordinate bounds."""
+    """Set the point count for each selected dimension of the current grid."""
 
     title = "Interpolate Uniform Grid"
     enable_copy = True
     operation_types = (UniformInterpolationOperation,)
+    _graph_output_name = "interpolated"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
@@ -3765,6 +3775,30 @@ class _UniformInterpolationDialog(DataTransformDialog):
                 self.method_combo.currentText(),
             ),
         )
+
+    @QtCore.Slot()
+    def accept(self) -> None:
+        sizes = self._sizes
+        if not sizes:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "No Dimensions Selected",
+                "Choose at least one dimension to interpolate.",
+            )
+            return
+        if not self.is_batch_mode:
+            for dim in sizes:
+                error = _source_coordinate_error(
+                    np.asarray(self._source_data[dim].values)
+                )
+                if error is not None:
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "Invalid Source Coordinate",
+                        f"{error} Check the coordinate for {dim!r}.",
+                    )
+                    return
+        super().accept()
 
     def restore_transform_operation(
         self,

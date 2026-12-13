@@ -76,6 +76,7 @@ from erlab._provenance._operations import (
     SortCoordOrderOperation,
     SqueezeOperation,
     TransposeOperation,
+    UniformInterpolationOperation,
 )
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive.imagetool._provenance import _execution, _graph
@@ -1383,6 +1384,42 @@ def test_replay_selection_keeps_order_and_exact_bounds() -> None:
     for array in (result, copied):
         xr.testing.assert_identical(array, expected)
         assert tuple(array.coords) == tuple(expected.coords)
+
+
+@pytest.mark.parametrize("continued", [False, True])
+def test_uniform_interpolation_respects_script_output_and_intermediate(
+    continued,
+) -> None:
+    data = xr.DataArray([1.0, 5.0, 2.0], dims="x", coords={"x": [3.0, 0.0, 1.0]})
+    expected = data.interp(x=np.linspace(3, 1, 5))
+    operations = [UniformInterpolationOperation(sizes={"x": 5})]
+    if continued:
+        operations.append(
+            ScriptCodeOperation(
+                label="Offset", code="interpolated = processed_data + 1"
+            )
+        )
+        expected = expected + 1
+    spec = script(
+        *operations,
+        start_label="Interpolate",
+        active_name="interpolated",
+        script_inputs=(ScriptInput(name="scan"),),
+        primary_input="scan",
+    )
+    saved = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    graph = compile_replay_graph(saved, external_inputs={"scan": data})
+    if continued:
+        with pytest.raises(ReplayGraphError, match="not trusted"):
+            execute_replay_graph(graph)
+    xr.testing.assert_identical(
+        execute_replay_graph(graph, authorize=_authorize_execution), expected
+    )
+    code = emit_replay_code(
+        compile_replay_graph(saved, display=True), output_name="interpolated"
+    )
+    copied = _exec_generated_code(code, {"scan": data, "era": erlab.analysis})
+    xr.testing.assert_identical(copied["interpolated"], expected)
 
 
 def test_replay_coordinate_edits_preserve_order_and_calibration() -> None:

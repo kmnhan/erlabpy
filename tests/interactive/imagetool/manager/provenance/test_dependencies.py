@@ -12,6 +12,7 @@ import pydantic
 import pytest
 import xarray
 import xarray as xr
+from pandas.errors import InvalidIndexError
 from qtpy import QtCore, QtWidgets
 
 import erlab
@@ -37,10 +38,12 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AssignAttrsOperation,
     GaussianFilterOperation,
+    InterpolationOperation,
     IselOperation,
     QSelAggregationOperation,
     QSelOperation,
     ScriptCodeOperation,
+    UniformInterpolationOperation,
 )
 from erlab.interactive import _persistence_constants
 from erlab.interactive._fit2d import Fit2DTool
@@ -48,7 +51,11 @@ from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
-from erlab.interactive.imagetool.dialogs import InterpolationDialog, SelectionDialog
+from erlab.interactive.imagetool.dialogs import (
+    InterpolationDialog,
+    SelectionDialog,
+    _UniformInterpolationDialog,
+)
 from erlab.interactive.imagetool.manager import fetch, replace_data
 from erlab.interactive.imagetool.manager._dialogs import _RenameDialog
 from erlab.interactive.imagetool.manager._io import _MultiFileHandler
@@ -5394,6 +5401,82 @@ def test_manager_mixed_selection_reopen_preserves_result_if_last_step_fails(
         graph.refresh(uid)
         assert not graph.is_stale(uid)
         check_result(updated)
+
+
+@pytest.mark.parametrize("grid", ["custom", "uniform"])
+def test_interpolation_reopens_stale_and_recovers_on_a_changed_grid(
+    qtbot, manager_context, tmp_path, monkeypatch, grid
+) -> None:
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(5, 4),
+        dims=("eV", "angle"),
+        coords={"eV": [0.0, 0.25, 1.0, 2.0, 3.0], "angle": np.arange(4.0)},
+        name="scan",
+    )
+    custom = [0.5, 1.0, 2.5]
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        if grid == "custom":
+            dialog = InterpolationDialog(parent.slicer_area)
+            operation = InterpolationOperation(coords={"eV": custom})
+        else:
+            dialog = _UniformInterpolationDialog(parent.slicer_area)
+            operation = UniformInterpolationOperation(sizes={"eV": 4})
+        qtbot.addWidget(dialog)
+        dialog.restore_transform_operation(operation)
+        set_transform_launch_mode(dialog, "nest")
+        dialog.accept()
+        (uid,) = parent._childtool_indices
+        original = manager._operations.graph.current_revision(uid)
+
+        parent.slicer_area.replace_source_data(
+            scan.assign_coords(eV=[0.0, 0.25, 1.0, 1.0, 3.0])
+        )
+        path = tmp_path / "interpolation.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert graph.is_stale(uid)
+        revisions = graph.revision_ids
+        with pytest.raises(InvalidIndexError):
+            graph.refresh(uid)
+        assert graph.is_stale(uid)
+        assert graph.current_revision(uid) == original
+        assert graph.revision_ids == revisions
+
+        def check_result(source, bounds):
+            target = custom if grid == "custom" else np.linspace(*bounds, 4)
+            expected = source.interp(eV=target)
+            child = manager._child_node(uid)
+            xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+            producer = graph.revision(graph.current_revision(uid)).producer
+            assert producer.operation == operation
+            ((slot, key),) = producer.inputs
+            assert slot == "data"
+            xr.testing.assert_identical(graph.data(key), source)
+            namespace = {}
+
+            def checkpoint(revision, _reserved):
+                namespace["scan"] = graph.data(revision)
+                return "scan"
+
+            monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+            code = copy_full_code_for_uid(monkeypatch, manager, uid)
+            xr.testing.assert_identical(namespace["scan"], source)
+            result = _exec_generated_code(code, namespace)
+            xr.testing.assert_identical(result["interpolated"], expected)
+
+        check_result(scan, (0.0, 3.0))
+        # The bounds are the first and last samples, even on an unordered grid.
+        updated = (scan + 10.0).assign_coords(eV=[2.5, 4.0, 2.0, -1.0, 0.25])
+        manager._node_for_target(0).slicer_area.replace_source_data(updated)
+        graph.refresh(uid)
+        assert not graph.is_stale(uid)
+        check_result(updated, (2.5, 0.25))
 
 
 def test_manager_batch_selection_replace_qsel_remains_editable(

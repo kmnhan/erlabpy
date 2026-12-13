@@ -275,12 +275,18 @@ top-level row, or replace the current row.
   the result keeps the mean energy as a coordinate.
 - {menuselection}`Edit --> Interpolate…` interpolates with `linear` or `nearest`.
   In {guilabel}`Custom Grid`, set the target coordinate values for a dimension.
+  {func}`erlab.analysis.interpolate.interp` keeps these values on Refresh.
+  Points outside the new range have missing values.
   In {guilabel}`From ImageTool`, select another ImageTool from the Manager tree.
   Leave all matching coordinates checked to use {meth}`xarray.DataArray.interp_like`,
   or check only the coordinates to match with {meth}`xarray.DataArray.interp`.
   The list shows the input and target point counts and the target coordinate range.
   A result in Manager keeps both input tools as dependencies. Refresh the result
   after an input changes. This mode is available for individual tools in Manager.
+- {menuselection}`Edit --> Interpolate Uniform Grid…` sets the number of points
+  for each selected dimension. {func}`erlab.analysis.interpolate.interp_uniform`
+  spaces these points evenly from the first coordinate to the last. A
+  descending axis stays descending. Refresh uses the current endpoints.
 - {menuselection}`Edit --> Sort By…` calls {meth}`xarray.DataArray.sortby` with one or
   more coordinate keys. When keys share a dimension, the first selected key
   in the list has priority. Use {guilabel}`Move Up` and {guilabel}`Move Down`

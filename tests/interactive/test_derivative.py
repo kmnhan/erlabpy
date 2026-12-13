@@ -283,11 +283,15 @@ def test_dtool_smoothing_copy_code_uses_readable_steps(qtbot) -> None:
 
 def test_dtool_interpolation_and_repeated_smoothing_use_semantic_names(qtbot) -> None:
     data = xr.DataArray(
-        np.arange(25).reshape((5, 5)), dims=["x", "y"], name="data"
+        np.arange(25).reshape((5, 5)),
+        dims=["x", "y"],
+        name="data",
+        coords={"x": np.linspace(0.1, 2.3, 5, dtype=np.float32)},
     ).astype(np.float64)
     win: DerivativeTool = dtool(data, execute=False)
     qtbot.addWidget(win)
     win.interp_group.setChecked(True)
+    win.ny_spin.setValue(7)
     win.smooth_group.setChecked(True)
     win.sn_spin.setValue(2)
 

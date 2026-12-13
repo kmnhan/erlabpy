@@ -55,6 +55,7 @@ from erlab._provenance._operations import (
     ImageDerivativeOperation,
     ImageToolSelectionSourceBinding,
     InterpolationFromInputOperation,
+    InterpolationOperation,
     IselOperation,
     NormalizeOperation,
     QSelOperation,
@@ -65,6 +66,7 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     SortByOperation,
     TransposeOperation,
+    UniformInterpolationOperation,
 )
 from erlab.interactive._figurecomposer import (
     FigureAxesSelectionState,
@@ -3747,6 +3749,12 @@ def test_batch_operation_metadata_matches_launcher() -> None:
     ]
     assert dialog_classes
     assert imagetool_dialogs.AggregateDialog in dialog_classes
+    assert imagetool_dialogs.InterpolationDialog in dialog_classes
+    assert imagetool_dialogs._UniformInterpolationDialog in dialog_classes
+    assert all(
+        InterpolationFromInputOperation not in operations
+        for operations in batch_operation_types
+    )
     assert imagetool_dialogs.SqueezeDialog in dialog_classes
     assert imagetool_dialogs._BoxcarFilterDialog in dialog_classes
     assert imagetool_dialogs.EdgeCorrectionDialog not in dialog_classes
@@ -5548,6 +5556,55 @@ def test_batch_leading_edge_checks_each_coordinate_before_calculation(
             xr.testing.assert_identical(
                 manager.get_imagetool(index).slicer_area.displayed_data, data
             )
+
+
+@pytest.mark.parametrize(
+    ("dialog_type", "operation"),
+    [
+        (
+            imagetool_dialogs.InterpolationDialog,
+            InterpolationOperation(coords={"x": [0.5, 1.5], "y": [0.0, 1.5, 3.0]}),
+        ),
+        (
+            imagetool_dialogs._UniformInterpolationDialog,
+            UniformInterpolationOperation(sizes={"x": 2, "y": 3}),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "last_y",
+    [
+        None,
+        [0.0, 1.0, 1.0, 3.0],
+        [0.0, 1.0, np.nan, 3.0],
+        ["0", "1", "3", "8"],
+        np.arange(4).astype("timedelta64[s]"),
+    ],
+    ids=["missing-axis", "duplicate", "nonfinite", "nonnumeric", "duration"],
+)
+def test_batch_interpolation_checks_each_axis_before_calculation(
+    qtbot, monkeypatch, manager_context, dialog_type, operation, last_y
+) -> None:
+    # Only the second requested axis of the last scan is invalid.
+    first = _batch_data("scan0")
+    last = _batch_data("scan1", offset=100.0)
+    last = last.rename(y="other") if last_y is None else last.assign_coords(y=last_y)
+
+    with manager_context() as manager:
+        manager.show()
+        _add_batch_tools(qtbot, manager, first, last)
+        select_tools(manager, [0, 1])
+        areas = [manager.get_imagetool(i).slicer_area for i in (0, 1)]
+        dialog = dialog_type(areas[0], batch_manager=manager)
+        qtbot.addWidget(dialog)
+        dialog.restore_transform_operation(operation)
+        if isinstance(dialog, imagetool_dialogs.InterpolationDialog):
+            assert not dialog.uses_manager_target
+            assert not dialog.target_tool_selector.isEnabled()
+        histories = [area.history_states() for area in areas]
+        _assert_preflight_rejection(manager, dialog, first, last, monkeypatch)
+        assert manager.ntools == 2
+        assert [area.history_states() for area in areas] == histories
 
 
 @pytest.mark.parametrize(

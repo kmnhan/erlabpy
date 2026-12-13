@@ -179,6 +179,8 @@ displayed input, including accepted filters.
   and {guilabel}`Attribute Editor`
 - {guilabel}`Select Data`, {guilabel}`Crop Between Cursors` and
   {guilabel}`Crop to View`
+- {guilabel}`Interpolate` with {guilabel}`Custom Grid` and
+  {guilabel}`Interpolate Uniform Grid`
 
 Refresh uses the current input with the recorded settings. For example,
 if a scan's temperature coordinates change, {guilabel}`Sort By` uses the new
@@ -191,6 +193,14 @@ and {guilabel}`Leading Edge`, select dimensions that all inputs have in common.
 Leave at least one dimension in each result. For {guilabel}`Leading Edge`,
 each scan can have its own coordinate grid. The coordinate values must be
 real, finite and unique within each scan.
+
+To compare scans at the same energies, use {guilabel}`Custom Grid`.
+Every scan uses the specified energies, including after Refresh.
+To keep each scan's energy range, use {guilabel}`Interpolate Uniform Grid`
+and specify a point count. Each selected source axis must have distinct,
+finite, real coordinates. If a scan fails this check, the Manager identifies
+it before interpolating any scan. To follow the grid of another ImageTool,
+open {guilabel}`Interpolate` on a single scan and select {guilabel}`From ImageTool`.
 
 The {guilabel}`Filters` group in {guilabel}`Batch Operation` includes
 {guilabel}`Normalize`, {guilabel}`Gaussian Filter` and {guilabel}`Boxcar Filter`.

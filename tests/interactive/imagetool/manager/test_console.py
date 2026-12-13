@@ -2531,6 +2531,43 @@ def test_manager_reload_script_input_uses_public_nested_1d_child_data(
         )
 
 
+def test_manager_console_replays_custom_and_uniform_interpolation(
+    qtbot, manager_context
+):
+    source = xr.DataArray(
+        np.arange(12.0).reshape(3, 4), dims=("x", "y"), coords={"x": [2.0, 1.25, 0.0]}
+    )
+    with manager_context() as manager:
+        manager.show()
+        manager.toggle_console()
+        qtbot.wait_until(manager.console.isVisible, timeout=5000)
+        itool(source, manager=True)
+        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        console = manager.console._console_widget
+        console.execute(
+            "grid = era.interpolate.interp_uniform("
+            "era.interpolate.interp(tools[0], {'y': [0.5, 1.5]}), "
+            "{'x': 5}, method='nearest')"
+        )
+        console.execute("itool(grid, manager=True, execute=False)")
+        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        spec = manager._node_for_target(1).provenance_spec
+        assert spec is not None
+        assert [step.op for step in spec.operations] == [
+            "interpolate",
+            "uniform_interpolation",
+        ]
+        expected = source.interp(y=[0.5, 1.5]).interp(
+            x=np.linspace(2, 0, 5), method="nearest"
+        )
+        xr.testing.assert_identical(
+            manager.get_imagetool(1).slicer_area.displayed_data, expected
+        )
+        xr.testing.assert_identical(
+            replay_script_provenance(spec, {"data_0": source}), expected
+        )
+
+
 def test_manager_console_structures_erlab_and_xarray_calls(
     qtbot,
     manager_context: Callable[

@@ -64,6 +64,7 @@ from erlab._provenance._operations import (
     SymmetrizeNfoldOperation,
     SymmetrizeOperation,
     ThinOperation,
+    UniformInterpolationOperation,
 )
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import (
@@ -82,6 +83,7 @@ from erlab.interactive.imagetool.dialogs import (
     CropToViewDialog,
     DivideByCoordDialog,
     GaussianFilterDialog,
+    InterpolationDialog,
     LeadingEdgeDialog,
     NormalizeDialog,
     RenameDimsCoordsDialog,
@@ -95,6 +97,7 @@ from erlab.interactive.imagetool.dialogs import (
     SymmetrizeNfoldDialog,
     ThinDialog,
     _BoxcarFilterDialog,
+    _UniformInterpolationDialog,
 )
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as manager_provenance_controller,
@@ -3806,8 +3809,6 @@ def interpolation_tools(manager_context):
 
 
 def _managed_interpolation_dialog(qtbot, source, target, placement="nest"):
-    from erlab.interactive.imagetool.dialogs import InterpolationDialog
-
     dialog = InterpolationDialog(source.slicer_area)
     qtbot.addWidget(dialog)
     dialog.target_tabs.setCurrentIndex(1)
@@ -3937,6 +3938,10 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
 
 
 def _transform_call_target(operation):
+    if isinstance(operation, InterpolationOperation):
+        return erlab.analysis.interpolate.interp
+    if isinstance(operation, UniformInterpolationOperation):
+        return erlab.analysis.interpolate.interp_uniform
     if isinstance(operation, QSelAggregationOperation):
         return f"qsel.{operation.func}"
     if isinstance(operation, LeadingEdgeOperation):
@@ -4136,6 +4141,22 @@ def _transform_call_target(operation):
             )
             for crop in (CropDialog, CropToViewDialog)
         ],
+        (
+            InterpolationDialog,
+            InterpolationOperation(coords={"x": [1.75, 0.375], "y": [0.25, 0.5, 2.5]}),
+            "interpolated",
+            lambda data: data.interp(x=[1.75, 0.375], y=[0.25, 0.5, 2.5]),
+        ),
+        (
+            _UniformInterpolationDialog,
+            UniformInterpolationOperation(sizes={"x": 5, "y": 6}, method="nearest"),
+            "interpolated",
+            lambda data: data.interp(
+                x=np.linspace(*data.x.values[[0, -1]], 5),
+                y=np.linspace(*data.y.values[[0, -1]], 6),
+                method="nearest",
+            ),
+        ),
     ],
 )
 def test_transform_submits_displayed_input_once(
@@ -4157,6 +4178,7 @@ def test_transform_submits_displayed_input_once(
     raw = original
     operations = operation if isinstance(operation, tuple) else (operation,)
     is_selection = dialog_type in (SelectionDialog, CropDialog, CropToViewDialog)
+    is_interpolation = dialog_type in (InterpolationDialog, _UniformInterpolationDialog)
     if isinstance(operation, SortByOperation):
         # The tie requires the second key. Reversing the keys changes the result.
         raw = raw.assign_coords(priority=("x", [1, 1, 0]))
@@ -4167,6 +4189,8 @@ def test_transform_submits_displayed_input_once(
         )
     elif isinstance(operation, SqueezeOperation):
         raw = raw.expand_dims(delay=[0.5], axis=-1)
+    elif is_interpolation:
+        raw = (raw**2).assign_coords(x=[0.0, 0.75, 2.0])
     elif dialog_type is AssignCoordsDialog:
         raw = raw.assign_coords(hv=21.25, delay=0.5, temperature_setpoint=20.0)
         raw.coords["x"].attrs = {"units": "eV", "calibration": "sample"}
@@ -4201,6 +4225,9 @@ def test_transform_submits_displayed_input_once(
             other.coords["x"].attrs = {"units": "eV", "calibration": "reference"}
         elif is_selection:
             other = other.assign_coords(x=other.x * 2, y=other.y + 0.5)
+        elif is_interpolation:
+            # Sorting the input must not change the first and last target points.
+            other = other.assign_coords(x=[3.0, 1.25, -1.0], y=[2.75, 4.25, -0.75, 0.0])
         second.slicer_area.replace_source_data(other)
         targets.append((second, other))
         select_tools(manager, [0, 1])
@@ -4308,6 +4335,8 @@ def test_transform_submits_displayed_input_once(
                 updated.coords["x"].attrs = {"units": "eV", "calibration": "updated"}
             elif is_selection:
                 updated = updated.assign_coords(x=updated.x + 2, y=updated.y - 0.25)
+            elif is_interpolation:
+                updated = updated.assign_coords(x=updated.x + 0.25, y=updated.y * 1.5)
             node.slicer_area.replace_source_data(updated)
             assert graph.is_stale(result.uid)
             check_result(result, displayed)
@@ -5823,8 +5852,6 @@ def test_authored_edit_of_filtered_stale_interpolation(
 def test_edit_recorded_interpolation_after_transpose(
     qtbot, interpolation_tools, monkeypatch, tmp_path, reopen
 ):
-    from erlab.interactive.imagetool.dialogs import InterpolationDialog
-
     manager, source, target = interpolation_tools
     raw = source.slicer_area.displayed_data.copy(deep=True)
     grid = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
@@ -5973,8 +6000,6 @@ def test_remove_transpose_preserves_the_interpolation(
 def test_shared_history_edit_keeps_each_live_interpolation(
     qtbot, interpolation_tools, monkeypatch, mode
 ):
-    from erlab.interactive.imagetool.dialogs import InterpolationDialog
-
     manager, source, grid = interpolation_tools
     editor = manager._provenance_edit_controller
     graph = manager._operations.graph

@@ -107,6 +107,7 @@ from erlab._provenance._code import (
     _validate_active_name,
 )
 from erlab.extensions._models import _script_name_key, _validate_source_hash
+from erlab.utils._code import format_kwargs
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterator
@@ -583,7 +584,7 @@ def _redact_opaque_fit_results(value: typing.Any) -> typing.Any:
 def _format_derivation_value(value: typing.Any) -> str:
     decoded = decode_provenance_value(_redact_opaque_fit_results(value))
     if isinstance(decoded, Mapping):
-        return erlab.utils._code.format_kwargs(dict(decoded))
+        return format_kwargs(dict(decoded))
     if isinstance(decoded, (tuple, list)):
         return repr(tuple(decoded))
     return repr(decoded)
@@ -1068,6 +1069,7 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     batch_available: typing.ClassVar[bool] = False
     console_applies_to_receiver: typing.ClassVar[bool] = False
     statement_mutates_input: typing.ClassVar[bool] = False
+    replay_intermediate_name: typing.ClassVar[str | None] = None
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = ()
     group: OperationGroupMarker | None = pydantic.Field(
         default=None,
@@ -1472,6 +1474,12 @@ class ToolProvenanceOperation(pydantic.BaseModel):
         active output.
         """
         return None
+
+    def replay_step_output_name(self, *, final: bool) -> str | None:
+        """Keep required result names distinct from names used only between steps."""
+        return self.preferred_replay_output_name() or (
+            None if final else self.replay_intermediate_name
+        )
 
     def preferred_replay_input_name(self) -> str | None:
         """Return a semantic name for an input reused by generated code.
@@ -3846,7 +3854,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                             current_name=current_name,
                         )
                     continue
-                if preferred_name := operation.preferred_replay_output_name():
+                if preferred_name := operation.replay_step_output_name(final=False):
                     current_name = preferred_name
             if current_name is not None:
                 updates["active_name"] = current_name
