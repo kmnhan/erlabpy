@@ -848,9 +848,6 @@ class ArraySlicer(QtCore.QObject):
             self.set_values(i, values, update=False)
             self.set_bins(i, bins, update=False)
 
-            # We call set_array below so use update=False
-
-        self.twin_coord_names = set(state.get("twin_coord_names", set()))
         cursor_color_params = state.get("cursor_color_params", None)
         if cursor_color_params is not None:
             coord_dims, coord_name, cmap, reverse, vmin, vmax = cursor_color_params
@@ -869,11 +866,10 @@ class ArraySlicer(QtCore.QObject):
         else:
             self._cursor_color_params = None
 
+        # Rebuild the layout and normalize saved bin widths before sigTwinChanged
+        # triggers a read of the current selection.
         self.set_array(self._obj, validate=False)
-        # Not sure why the last line is needed but the cursor is not fully restored
-        # without it, and requires a transpose before the cursor position and the
-        # dimension label is correct. Must be a bug in the order of operations or
-        # something... reproduce by archiving a 3D array with one non-uniform axis.
+        self.twin_coord_names = set(state.get("twin_coord_names", set()))
 
     @staticmethod
     def validate_array(data: xr.DataArray, copy_values: bool = True) -> xr.DataArray:
@@ -1022,6 +1018,9 @@ class ArraySlicer(QtCore.QObject):
         """Refresh the cached binned-state tuple after mutating bin widths."""
         self._binned[cursor] = tuple(b != 1 for b in self._bins[cursor])
 
+    def _bounded_bin_width(self, axis: int, width: int) -> int:
+        return min(self._obj.shape[axis], max(1, width))
+
     def _normalize_cursor_axis_state(self) -> None:
         center_indices = _center_indices_for_shape(self._obj.shape)
         if not self._bins:
@@ -1047,7 +1046,9 @@ class ArraySlicer(QtCore.QObject):
             normalized_indices: list[int] = []
             normalized_values: list[np.floating] = []
             for axis in self._all_axes:
-                normalized_bins.append(int(bins[axis]) if axis < len(bins) else 1)
+                # Older linked windows could save widths outside the control range.
+                width = int(bins[axis]) if axis < len(bins) else 1
+                normalized_bins.append(self._bounded_bin_width(axis, width))
                 index_missing = axis >= len(indices)
                 index = center_indices[axis] if index_missing else int(indices[axis])
                 normalized_index = _normalized_axis_index(index, self._obj.shape[axis])

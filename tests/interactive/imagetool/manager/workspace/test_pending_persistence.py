@@ -151,12 +151,11 @@ def test_manager_save_updates_pending_linked_partner_state(
     with manager_context() as manager:
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-        coords = {"x": np.linspace(-1.0, 1.0, 5), "y": np.linspace(0.0, 0.4, 5)}
-        for offset in (0, 100):
+        for offset, y_step in ((0, 0.1), (100, -0.05)):
             data = xr.DataArray(
                 np.arange(offset, offset + 25, dtype=np.float64).reshape((5, 5)),
                 dims=["x", "y"],
-                coords=coords,
+                coords={"x": np.linspace(-1.0, 1.0, 5), "y": y_step * np.arange(5)},
             )
             root = itool(data, manager=False, execute=False)
             assert isinstance(root, erlab.interactive.imagetool.ImageTool)
@@ -210,6 +209,7 @@ def test_manager_save_updates_pending_linked_partner_state(
             lambda: wrappers[1].uid in manager._workspace_state.dirty_state,
             timeout=5000,
         )
+        loaded.set_bin(axis=1, value=2)
 
         assert materialized_calls == 1
         assert read_calls == 1
@@ -225,6 +225,7 @@ def test_manager_save_updates_pending_linked_partner_state(
             _current_workspace_payload_attrs(fname, "1")["itool_state"]
         )
         assert saved_state["slice"]["indices"][0][0] == 3
+        assert saved_state["slice"]["bins"][0] == [1, 4]
 
         manager.get_imagetool(1)
         assert wrappers[1]._pending_workspace_link_slicer_cache is None
@@ -238,6 +239,7 @@ def test_manager_save_updates_pending_linked_partner_state(
         )
         reloaded_partner = manager.get_imagetool(1).slicer_area
         assert reloaded_partner.array_slicer.get_index(0, 0) == 3
+        assert reloaded_partner.array_slicer.get_bins(0) == [1, 4]
 
 
 def test_pending_linked_splitter_sizes_follow_undo_redo(
