@@ -17,7 +17,7 @@ from erlab._provenance._calls import (
     CallOperation,
     SetItem,
 )
-from erlab._provenance._code import _format_selection_expr, _provenance_value_code
+from erlab._provenance._code import _provenance_value_code
 from erlab._provenance._model import (
     _SORT_COORD_ORDER_DERIVATION_LABEL,
     ConsoleCall,
@@ -180,90 +180,59 @@ class SetItemOperation(AssignmentOperation):
         return f"Set item {key}"
 
 
-class QSelOperation(ToolProvenanceOperation):
-    op: typing.Literal["qsel"] = "qsel"
+class _SelectionOperation(CallOperation):
     batch_available: typing.ClassVar[bool] = True
-    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
-        ConsoleOperationPattern(
-            accessor_path=("qsel",),
-            kwargs_field="kwargs",
-            mapping_kwarg="indexers",
-        ),
-    )
+    method: typing.ClassVar[str]
     kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
 
     @property
     def decoded_kwargs(self) -> dict[Hashable, typing.Any]:
         return dict(self.kwargs)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.qsel(self.decoded_kwargs)
+    def invocation(self) -> Call:
+        return Call.indexed_method(self.method, self.kwargs)
 
     def derivation_label(self) -> str:
-        return f"qsel({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return _format_selection_expr(input_name, "qsel", self.decoded_kwargs)
+        return f"{self.method}({_format_derivation_value(self.kwargs)})"
 
 
-class IselOperation(ToolProvenanceOperation):
-    op: typing.Literal["isel"] = "isel"
-    batch_available: typing.ClassVar[bool] = True
+class QSelOperation(_SelectionOperation):
+    op: typing.Literal["qsel"] = "qsel"
+    method: typing.ClassVar[str] = "qsel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
-            dataarray_method="isel",
+            accessor_path=(method,),
+            kwargs_field="kwargs",
+            mapping_kwarg="indexers",
+            ignored_defaults={"func": "mean"},
+        ),
+    )
+
+
+class IselOperation(_SelectionOperation):
+    op: typing.Literal["isel"] = "isel"
+    method: typing.ClassVar[str] = "isel"
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            dataarray_method=method,
             kwargs_field="kwargs",
             mapping_kwarg="indexers",
             ignored_defaults={"drop": False, "missing_dims": "raise"},
         ),
     )
-    kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
-
-    @property
-    def decoded_kwargs(self) -> dict[Hashable, typing.Any]:
-        return dict(self.kwargs)
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.isel(self.decoded_kwargs)
-
-    def derivation_label(self) -> str:
-        return f"isel({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return _format_selection_expr(input_name, "isel", self.decoded_kwargs)
 
 
-class SelOperation(ToolProvenanceOperation):
+class SelOperation(_SelectionOperation):
     op: typing.Literal["sel"] = "sel"
-    batch_available: typing.ClassVar[bool] = True
+    method: typing.ClassVar[str] = "sel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
-            dataarray_method="sel",
+            dataarray_method=method,
             kwargs_field="kwargs",
             mapping_kwarg="indexers",
             ignored_defaults={"method": None, "tolerance": None, "drop": False},
         ),
     )
-    kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
-
-    @property
-    def decoded_kwargs(self) -> dict[Hashable, typing.Any]:
-        return dict(self.kwargs)
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.sel(self.decoded_kwargs)
-
-    def derivation_label(self) -> str:
-        return f"sel({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return _format_selection_expr(input_name, "sel", self.decoded_kwargs)
 
 
 class SortCoordOrderOperation(ToolProvenanceOperation):

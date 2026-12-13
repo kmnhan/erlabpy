@@ -5263,7 +5263,7 @@ def test_manager_meshtool_output_itools_use_distinct_output_ids(
         xr.testing.assert_identical(fetch(mesh_uid), child._mesh)
 
 
-def test_manager_selection_dialog_opens_child_with_source_spec(
+def test_manager_selection_dialog_opens_child_at_cursor(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -5291,6 +5291,7 @@ def test_manager_selection_dialog_opens_child_with_source_spec(
         parent_tool = manager.get_imagetool(0)
         parent_tool.slicer_area.set_index(3, 2)
         dialog = SelectionDialog(parent_tool.slicer_area)
+        qtbot.addWidget(dialog)
         assert (
             dialog.launch_mode_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
             == "replace"
@@ -5302,19 +5303,97 @@ def test_manager_selection_dialog_opens_child_with_source_spec(
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
         child_uid = parent._childtool_indices[0]
-        child_node = manager._child_node(child_uid)
-        child_tool = child_node.imagetool
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        result = graph.revision(graph.current_revision(child_uid))
+        assert result.producer.inputs == (("data", graph.current_revision(parent.uid)),)
+        assert result.producer.operation == QSelOperation(kwargs={"hv": 40.0})
         expected = data.qsel(hv=40.0)
+        xr.testing.assert_identical(
+            manager._child_node(child_uid).slicer_area.displayed_data, expected
+        )
 
-        assert child_tool is not None
-        assert child_node.source_spec is not None
-        assert [op.op for op in child_node.source_spec.operations] == ["qsel"]
-        xarray.testing.assert_identical(
-            child_node.source_spec.apply(parent_tool.slicer_area.data), expected
+
+def test_manager_mixed_selection_reopen_preserves_result_if_last_step_fails(
+    qtbot, manager_context, tmp_path, monkeypatch
+) -> None:
+    data = xr.DataArray(
+        np.arange(4 * 5 * 6, dtype=float).reshape(4, 5, 6),
+        dims=("angle", "eV", "hv"),
+        coords={
+            "angle": [0.0, 0.1, 0.4, 1.2],
+            "eV": np.arange(5.0),
+            "hv": np.arange(20.0, 26.0),
+        },
+        name="scan",
+    )
+
+    with manager_context() as manager:
+        tool = itool(data, manager=False, execute=False)
+        manager.add_imagetool(tool, show=False)
+        parent = manager._node_for_target(0)
+        dialog = SelectionDialog(parent.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.restore_transform_operation(IselOperation(kwargs={"angle": slice(1, 4)}))
+        _set_selection_range(dialog, dim="eV", method="sel", start=1.0, stop=3.0)
+        _set_selection_point(dialog, dim="hv", method="qsel", value=22.0)
+        dialog.rows[2].width_check.setChecked(True)
+        dialog.rows[2].width_spin.setValue(2.0)
+        set_transform_launch_mode(dialog, "nest")
+        dialog.accept()
+        (uid,) = parent._childtool_indices
+
+        updated = (data + 100.0).assign_coords(hv=data.hv + 1.0)
+        parent.slicer_area.replace_source_data(updated.rename(hv="other"))
+        path = tmp_path / "selection.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
         )
-        xarray.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None), expected.rename(None)
-        )
+        child = manager._child_node(uid)
+        graph = manager._operations.graph
+        before = graph.current_revision(uid), graph.revision_ids
+        with pytest.raises(ValueError, match="hv"):
+            graph.refresh(uid)
+        assert graph.is_stale(uid)
+        assert (graph.current_revision(uid), graph.revision_ids) == before
+
+        copied = []
+        inputs = {}
+
+        def name_checkpoint(key, _reserved):
+            inputs["scan"] = graph.data(key)
+            return "scan"
+
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+
+        def check_result(scan):
+            expected = (
+                scan.isel(angle=slice(1, 4))
+                .sel(eV=slice(1.0, 3.0))
+                .qsel(hv=22.0, hv_width=2.0)
+            )
+            xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+            _, *steps = graph.recorded_lineage(graph.current_revision(uid))
+            assert [step.producer.operation.op for step in steps] == [
+                "isel",
+                "sel",
+                "qsel",
+            ]
+            manager._set_metadata_node(child)
+            inputs.clear()
+            manager._metadata_copy_full_action.trigger()
+            xr.testing.assert_identical(inputs["scan"], scan)
+            result = _exec_generated_code(copied.pop(), inputs)
+            xr.testing.assert_identical(result["selected"], expected)
+
+        check_result(data)
+        manager._node_for_target(0).slicer_area.replace_source_data(updated)
+        graph.refresh(uid)
+        assert not graph.is_stale(uid)
+        check_result(updated)
 
 
 def test_manager_batch_selection_replace_qsel_remains_editable(
@@ -5378,7 +5457,9 @@ def test_manager_batch_selection_replace_qsel_remains_editable(
         manager.tree_view.clearSelection()
         select_tools(manager, [0])
         manager._update_info()
-        select_metadata_rows(manager, [1])
+        # The graph also shows the saved input above the two selection steps.
+        history = manager.metadata_derivation_list
+        select_metadata_rows(manager, [history.conceptual_count() - 2])
         selected_row = manager._selected_derivation_row()
         assert selected_row is not None
         assert manager._provenance_edit_controller.can_edit_row(selected_row) == (
@@ -5398,7 +5479,7 @@ def test_manager_batch_selection_replace_qsel_remains_editable(
         )
 
         manager._update_info()
-        select_metadata_rows(manager, [2])
+        select_metadata_rows(manager, [history.conceptual_count() - 1])
         selected_row = manager._selected_derivation_row()
         assert selected_row is not None
         assert manager._provenance_edit_controller.can_edit_row(selected_row) == (

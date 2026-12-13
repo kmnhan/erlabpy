@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import os
 import typing
-import unicodedata
 from collections.abc import Hashable, Mapping, Sequence
 from numbers import Integral
 
@@ -1205,18 +1204,7 @@ class ThinOperation(CallOperation):
     def invocation(self) -> Call:
         if self.mode == "global":
             return Call.method("thin", args=(self.factor,))
-        # A keyword can bind a method parameter or change spelling when Python
-        # normalizes identifiers. A positional mapping keeps the exact keys.
-        kwargs = {}
-        for dim, factor in self.factors.items():
-            if (
-                not isinstance(dim, str)
-                or dim in {"self", "indexers"}
-                or not unicodedata.is_normalized("NFKC", dim)
-            ):
-                return Call.method("thin", args=(self.factors,))
-            kwargs[dim] = factor
-        return Call.method("thin", kwargs=kwargs)
+        return Call.indexed_method("thin", self.factors)
 
     def derivation_label(self) -> str:
         return f"Thin({_format_derivation_value(self.kwargs)})"

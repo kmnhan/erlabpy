@@ -262,9 +262,13 @@ top-level row, or replace the current row.
 - {menuselection}`Edit --> Rotate` applies
   {func}`erlab.analysis.transform.rotate`. A visible rotation guideline supplies the
   initial angle and center.
-- {menuselection}`Edit --> Select Data…` builds selections with
-  {meth}`xarray.DataArray.qsel`, {meth}`xarray.DataArray.sel`, or
-  {meth}`xarray.DataArray.isel`.
+- In {menuselection}`Edit --> Select Data…`, choose a method for each dimension.
+  ImageTool first selects positions with {meth}`xarray.DataArray.isel`, then
+  exact labels or ranges with {meth}`xarray.DataArray.sel`, then points or
+  ranges with {meth}`xarray.DataArray.qsel`. For a point, `qsel` selects the
+  nearest coordinate. Set {guilabel}`Width` to average over a bin centered
+  on the point. A point or bin removes one dimension. Leave two to four
+  dimensions in the result.
 - {menuselection}`Edit --> Aggregate…` reduces selected dimensions with mean, minimum,
   maximum, or sum. Numeric coordinates that depend on these dimensions always
   use the mean. For example, if you sum the intensity over an energy range,
@@ -308,6 +312,8 @@ top-level row, or replace the current row.
   count.
 - {menuselection}`Edit --> Crop` selects data between cursors.
   {menuselection}`Edit --> Crop to View` selects the visible coordinate range.
+  Both include the endpoints. On a nonuniform axis, ImageTool records
+  the corresponding range of indices along the original dimension.
 - {menuselection}`Edit --> Shift…` shifts data along one dimension with a scalar or a
   compatible ImageTool in the same Manager. A managed ImageTool source is recorded as
   a second input to the result. The operation uses

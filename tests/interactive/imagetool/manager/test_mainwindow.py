@@ -56,9 +56,11 @@ from erlab._provenance._operations import (
     InterpolationFromInputOperation,
     IselOperation,
     NormalizeOperation,
+    QSelOperation,
     RenameDimsCoordsOperation,
     RenameOperation,
     ScriptCodeOperation,
+    SelOperation,
     ShiftFromInputOperation,
     SortByOperation,
     TransposeOperation,
@@ -5057,7 +5059,7 @@ def test_batch_coordinate_editor_validates_last_input_before_calculation(
         )
         qtbot.addWidget(dialog)
         dialog.restore_transform_operation(operation)
-        _assert_invalid_last_input(manager, dialog, first, last, monkeypatch)
+        _assert_preflight_rejection(manager, dialog, first, last, monkeypatch)
 
 
 def test_batch_kspace_conversion_replaces_scalar_input_coordinates(
@@ -5459,21 +5461,99 @@ def test_batch_transform_validates_last_input_before_calculation(
             dialog.restore_transform_operation(
                 RenameDimsCoordsOperation(mapping={source: "angle"})
             )
-        _assert_invalid_last_input(manager, dialog, first, last, monkeypatch)
+        _assert_preflight_rejection(manager, dialog, first, last, monkeypatch)
 
 
-def _assert_invalid_last_input(manager, dialog, first, last, monkeypatch):
+@pytest.mark.parametrize(
+    ("operation", "problem"),
+    [
+        (IselOperation(kwargs={"x": 2}), "short"),
+        (SelOperation(kwargs={"x": 1.0}), "missing-point"),
+        (QSelOperation(kwargs={"x": 1.0}), "one-dimensional"),
+        (QSelOperation(kwargs={"x": slice(1.0, 2.0)}), "empty"),
+        (QSelOperation(kwargs={"x": 1.0, "x_width": 2.0}), "missing-axis"),
+    ],
+)
+def test_batch_selection_rejects_invalid_last_scan(
+    qtbot, monkeypatch, manager_context, operation, problem
+) -> None:
+    first = _batch_volume("scan0")
+    last = _batch_volume("scan1", offset=100.0)
+    if problem == "short":
+        last = last.isel(x=slice(2))
+    elif problem == "missing-point":
+        last = last.assign_coords(x=[0.0, 2.0, 4.0])
+    elif problem == "one-dimensional":
+        last = _batch_data("scan1", offset=100.0)
+    elif problem == "empty":
+        last = last.assign_coords(x=[5.0, 6.0, 7.0])
+    else:
+        last = last.rename(x="other")
+
+    with manager_context() as manager:
+        manager.show()
+        _add_batch_tools(qtbot, manager, first, last)
+        select_tools(manager, [0, 1])
+        dialog = imagetool_dialogs.SelectionDialog(
+            manager.get_imagetool(0).slicer_area, batch_manager=manager
+        )
+        qtbot.addWidget(dialog)
+        dialog.restore_transform_operation(operation)
+        _assert_rejected_last_input(manager, dialog, first, last, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "dialog_type", [imagetool_dialogs.CropDialog, imagetool_dialogs.CropToViewDialog]
+)
+@pytest.mark.parametrize("problem", ["missing-axis", "empty-sel", "empty-isel"])
+def test_batch_mixed_crop_rejects_invalid_last_scan(
+    qtbot, monkeypatch, manager_context, dialog_type, problem
+) -> None:
+    first = _batch_volume("scan0").assign_coords(z=[0.0, 1.0, 4.0, 9.0])
+    last = (first + 100.0).rename("scan1")
+    if problem == "missing-axis":
+        last = last.rename(z="other")
+    elif problem == "empty-sel":
+        last = last.assign_coords(y=[5.0, 6.0, 7.0])
+    else:
+        last = last.isel(z=slice(2))
+
+    with manager_context() as manager:
+        manager.show()
+        _add_batch_tools(qtbot, manager, first, last)
+        select_tools(manager, [0, 1])
+        area = manager.get_imagetool(0).slicer_area
+        if dialog_type is imagetool_dialogs.CropDialog:
+            area.add_cursor()
+            for cursor in (0, 1):
+                area.set_index(axis=1, value=cursor, cursor=cursor)
+                area.set_index(axis=2, value=cursor + 2, cursor=cursor)
+        else:
+            area.set_manual_limits({"y": [0.0, 1.0], "z_idx": [2.0, 3.0]})
+        dialog = dialog_type(area, batch_manager=manager)
+        qtbot.addWidget(dialog)
+        dialog.dim_checks["y"].setChecked(True)
+        dialog.dim_checks["z"].setChecked(True)
+        assert [op.op for op in dialog.source_operations()] == ["sel", "isel"]
+        _assert_rejected_last_input(manager, dialog, first, last, monkeypatch)
+
+
+def _assert_preflight_rejection(manager, dialog, first, last, monkeypatch):
+    monkeypatch.setattr(
+        type(dialog.source_transform_operation()),
+        "evaluate",
+        lambda *_args, **_kwargs: pytest.fail("Calculated before input validation"),
+    )
+    _assert_rejected_last_input(manager, dialog, first, last, monkeypatch)
+
+
+def _assert_rejected_last_input(manager, dialog, first, last, monkeypatch):
     messages = _block_message_dialog(monkeypatch)
     dialog.launch_mode_combo.setCurrentIndex(
         dialog.launch_mode_combo.findData("replace")
     )
     graph = manager._operations.graph
     before = graph.entry_ids, graph.revision_ids
-    monkeypatch.setattr(
-        type(dialog.source_transform_operation()),
-        "evaluate",
-        lambda *_args, **_kwargs: pytest.fail("Calculated before input validation"),
-    )
     dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
     ((_, details),) = messages

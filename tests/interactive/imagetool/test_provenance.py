@@ -29,7 +29,6 @@ from erlab._provenance._code import (
     _SCRIPT_REPLAY_ALLOWED_BUILTINS,
     _TUPLE_MARKER,
     _expression_receiver_code,
-    _format_selection_step,
     _migrate_legacy_nonuniform_restore_code,
     _provenance_value_code,
     _replace_code_identifiers,
@@ -1542,7 +1541,7 @@ def test_registered_provenance_define_operation_code_api() -> None:
     assert [
         operation_type
         for operation_type in structured_operation_types
-        if "derivation_label" not in operation_type.__dict__
+        if operation_type.derivation_label is ToolProvenanceOperation.derivation_label
     ] == []
     generic_code_operation_types = [
         operation_type
@@ -4498,7 +4497,6 @@ def test_tool_provenance_validation_helpers_and_error_branches() -> None:
     base_operation = ToolProvenanceOperation()
 
     assert _format_derivation_value([1, 2]) == "(1, 2)"
-    assert _format_selection_step("isel", {}) == "derived = derived.isel()"
     assert _simplify_display_code("if") == "if"
     assert _simplify_display_code("") == ""
     assert (
@@ -8287,7 +8285,6 @@ def test_low_level_provenance_replay_helper_branches() -> None:
     for value in (1, "abc"):
         with pytest.raises(TypeError, match="array-like sequence"):
             _coerce_float_sequence(value)
-    assert _format_selection_step("sel", {}) == "derived = derived.sel()"
     assert _validate_active_name(None) is None
     for value, error in ((1, TypeError), ("class", ValueError)):
         with pytest.raises(error):
@@ -9575,6 +9572,80 @@ def test_console_pattern_matches_new_replayable_operations() -> None:
             average=True,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("operation_cls", "dim"),
+    [
+        (IselOperation, "drop"),
+        (IselOperation, "missing_dims"),
+        (IselOperation, "indexers"),
+        (IselOperation, "__debug__"),
+        (SelOperation, "method"),
+        (SelOperation, "tolerance"),
+        (SelOperation, "µ"),
+        (SelOperation, "self"),
+        (QSelOperation, "func"),
+        (QSelOperation, "sample temp"),
+        (QSelOperation, "class"),
+        (QSelOperation, "x"),
+    ],
+)
+def test_selection_preserves_dimension_names_in_copied_code(operation_cls, dim) -> None:
+    data = _base_data().rename(x=dim).chunk({"y": 2})
+    operation = operation_cls(kwargs={dim: 1})
+    restored = parse_tool_provenance_operation(operation.model_dump(mode="json"))
+    expected = (data + 1).isel({dim: 1})
+    code = f"selected = {restored.expression_code('data + 1')}"
+    copied = _exec_generated_code(code, {"data": data})["selected"]
+    for result in (restored.apply(data + 1), copied):
+        assert result.chunks == expected.chunks
+        xr.testing.assert_identical(result, expected)
+
+
+def test_selection_preserves_literal_labels_and_hashable_dimensions() -> None:
+    data = xr.DataArray(
+        np.arange(12).reshape(3, 4),
+        dims=("pol", ("beta", 0)),
+        coords={"pol": ["|LH|", "LV", "RH"]},
+    )
+    spec = full_data(
+        IselOperation(kwargs={("beta", 0): slice(None, None, -1)}),
+        SelOperation(kwargs={"pol": "|LH|"}),
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    expected = data.isel({("beta", 0): slice(None, None, -1)}).sel(pol="|LH|")
+    xr.testing.assert_identical(restored.apply(data), expected)
+    code = restored.display_code(parent_data=data)
+    assert code is not None
+    copied = _exec_generated_code(code, {"data": data})["derived"]
+    xr.testing.assert_identical(copied, expected)
+
+
+def test_console_qsel_distinguishes_reducer_from_dimension() -> None:
+    data = _base_data().rename(y="func")
+    indexers = {"func": 11.0, "func_width": 2.0}
+
+    def capture(func: str) -> ToolProvenanceOperation | None:
+        return operation_from_console_call(
+            ConsoleCall(
+                accessor_path=("qsel",),
+                args=(indexers,),
+                kwargs={"func": func},
+                display_code=f"data.qsel({indexers!r}, func={func!r})",
+                has_extra_tracked_inputs=False,
+                receiver_data=data,
+            )
+        )
+
+    operation = capture("mean")
+    assert operation == QSelOperation(kwargs=indexers)
+    expected = data.qsel(indexers, func="mean")
+    xr.testing.assert_identical(operation.apply(data), expected)
+    code = operation.replay_code("data", output_name="selected")
+    copied = _exec_generated_code(code, {"data": data})["selected"]
+    xr.testing.assert_identical(copied, expected)
+    assert capture("sum") is None
 
 
 @pytest.mark.parametrize("dim", ["indexers", "self", "µ", "sample temp", "class", "x"])
@@ -11019,7 +11090,10 @@ def test_model_fit_operation_replays_unweighted_valid_values() -> None:
     assert all(namespace[name] is sentinel for name in reserved_names)
 
 
-def test_model_fit_operation_replays_bound_uncertainty_and_valid_values() -> None:
+@pytest.mark.parametrize("option_names", [False, True])
+def test_model_fit_operation_replays_bound_uncertainty_and_valid_values(
+    option_names,
+) -> None:
     x = np.linspace(-1.0, 1.0, 21)
     y = np.arange(3)
     data = xr.DataArray(
@@ -11040,6 +11114,12 @@ def test_model_fit_operation_replays_bound_uncertainty_and_valid_values() -> Non
     x_slice = slice(-0.8, 0.8)
     y_slice = slice(0, 2)
     fit_data = data.sel(x=x_slice).isel(y=y_slice)
+    sel = {"x": x_slice}
+    isel = {"y": y_slice}
+    if option_names:
+        uncertainty = uncertainty.expand_dims(method=[1, 2], drop=[0, 1])
+        sel["method"] = 1
+        isel["drop"] = 0
     operation = ModelFitOperation(
         fit_dim="x",
         model="PolynomialModel",
@@ -11054,8 +11134,8 @@ def test_model_fit_operation_replays_bound_uncertainty_and_valid_values() -> Non
         broadcast_dim="y",
         weighting="uncertainty",
         scale_covar=False,
-        uncertainty_sel={"x": x_slice},
-        uncertainty_isel={"y": y_slice},
+        uncertainty_sel=sel,
+        uncertainty_isel=isel,
     )
 
     expected = operation.apply_with_inputs(

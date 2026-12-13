@@ -508,6 +508,7 @@ class _ManagedOperations:
         operation: ToolProvenanceOperation,
         inputs: Mapping[str, Follow],
         *,
+        then: Sequence[ToolProvenanceOperation] = (),
         placement: typing.Literal["nest", "detach", "replace"],
         destination: str | None = None,
         make_window: Callable[[xr.DataArray], ImageTool],
@@ -515,7 +516,7 @@ class _ManagedOperations:
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
         (uid,) = self.submit_many(
-            operation,
+            (operation, *then),
             [OperationTarget(inputs, destination, make_window)],
             placement=placement,
             output_name=output_name,
@@ -526,7 +527,7 @@ class _ManagedOperations:
 
     def submit_many(
         self,
-        operation: ToolProvenanceOperation,
+        operations: Sequence[ToolProvenanceOperation],
         targets: Sequence[OperationTarget],
         *,
         placement: typing.Literal["nest", "detach", "replace"],
@@ -534,6 +535,7 @@ class _ManagedOperations:
         install_peers: AbstractContextManager[None] | None = None,
     ) -> tuple[str, ...]:
         """Prepare all inputs and window placements for a single publication."""
+        operation, *following = operations
         sources: set[str] = set()
         recipes = {}
         parents = {}
@@ -579,6 +581,7 @@ class _ManagedOperations:
             self._placements.update(placements)
             self.graph.submit(
                 recipes,
+                then=following,
                 replace_existing=placement == "replace",
                 parents=parents,
                 install_peers=install_peers,

@@ -177,6 +177,8 @@ displayed input, including accepted filters.
   {guilabel}`Swap Dimensions`
 - {guilabel}`Rename Coordinates and Dimensions`, {guilabel}`Coordinate Editor`
   and {guilabel}`Attribute Editor`
+- {guilabel}`Select Data`, {guilabel}`Crop Between Cursors` and
+  {guilabel}`Crop to View`
 
 Refresh uses the current input with the recorded settings. For example,
 if a scan's temperature coordinates change, {guilabel}`Sort By` uses the new
@@ -197,6 +199,14 @@ energy. Refresh reads the current value of `hv`. Entering replacement values
 or adding a 1D coordinate instead records the displayed values. All selected
 scans must fit those values. A new coordinate name must be unused in each
 scan, including when you refresh the result.
+
+For a batch crop, set the cursors or zoom in the first selected window.
+The Manager reuses those bounds for every scan and on Refresh. On a
+uniform axis, each scan contributes the points in the recorded coordinate
+range. On a nonuniform axis, the same indices can correspond to different
+coordinates in each scan. Use {guilabel}`Select Data` with `sel` to specify
+a coordinate range on a monotonic nonuniform axis. A selection can have
+several steps in the history. The Manager displays only the final result.
 
 The Manager checks the settings against each selected row. For example,
 {guilabel}`Divide by Coordinate` uses each scan's own coordinate values.

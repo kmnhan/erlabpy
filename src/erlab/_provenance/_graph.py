@@ -1151,14 +1151,21 @@ class ProvenanceGraph:
         self,
         requests: Mapping[str, Recipe | FileLoad],
         *,
+        then: Sequence[ToolProvenanceOperation] = (),
         replace_existing: bool = False,
         parents: Mapping[str, str] | None = None,
         auto: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
         install_peers: AbstractContextManager[None] | None = None,
     ) -> None:
-        """Bind all displayed inputs before computing or publishing any result."""
+        """Bind all inputs and publish the final result of each sequence together."""
         generation = self._write_generation()
+        # The later steps introduce no new inputs. Capture them before the
+        # first calculation, even if a callback changes the caller's settings.
+        following = copy.deepcopy(tuple(then))
+        if any(op.input_slots() for op in following):
+            raise ValueError("Only the first step can bind additional inputs.")
+        execution = ExecutionSettings.capture() if following else None
         recipes: dict[str, Recipe | FileLoad | None] = {}
         for uid, request in requests.items():
             if not isinstance(request, Recipe | FileLoad):
@@ -1190,6 +1197,17 @@ class ProvenanceGraph:
         for uid, plan in plans.items():
             try:
                 evaluated = self._evaluate(plan, is_cancelled=is_cancelled)
+                if following:
+                    key, data = evaluated.entries[uid].source
+                    self._apply_unary_steps(
+                        evaluated,
+                        uid,
+                        EarlierStep(key),
+                        data,
+                        following,
+                        execution=execution,
+                        is_cancelled=is_cancelled,
+                    )
             except (CancelledError, _SupersededEvaluation):
                 raise
             except Exception as exc:
@@ -1210,6 +1228,35 @@ class ProvenanceGraph:
             parents=parents,
         )
 
+    def _apply_unary_steps(
+        self,
+        result: _Evaluation,
+        entry_id: str,
+        binding: Pin | EarlierStep,
+        data: xr.DataArray,
+        operations: Sequence[ToolProvenanceOperation],
+        *,
+        execution: ExecutionSettings | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Keep intermediate revisions in history and publish only the last step."""
+        stored = (
+            result.revisions.get(binding.revision_id)
+            or self._revisions[binding.revision_id]
+        )
+        for operation in operations:
+            _check_cancelled(is_cancelled)
+            key = uuid.uuid4().hex
+            stored = self._record_unary(
+                stored, key, operation, binding, execution=execution
+            )
+            application = typing.cast("Application", stored.record.producer)
+            data = protected_data(application.apply({binding.revision_id: data}))
+            result.revisions[key] = stored
+            binding = EarlierStep(key)
+        raw = stored.record.revision_id, data
+        result.entries[entry_id] = _EntryResult(raw, raw)
+
     def append_operations(
         self,
         entry_id: str,
@@ -1225,21 +1272,16 @@ class ProvenanceGraph:
         plan.observed[entry_id] = entry, self.is_stale(entry_id)
         result = self._evaluate(plan)
         _, data = result.values[plan.root]
-        stored = self._revisions[binding.revision_id]
-        execution = ExecutionSettings.capture()
-        for operation in operations:
-            key = uuid.uuid4().hex
-            stored = self._record_unary(
-                stored, key, operation, binding, execution=execution
-            )
-            application = typing.cast("Application", stored.record.producer)
-            data = protected_data(application.apply({binding.revision_id: data}))
-            result.revisions[key] = stored
-            binding = EarlierStep(key)
-        if not result.revisions:
+        if not operations:
             return
-        raw = stored.record.revision_id, data
-        result.entries[entry_id] = _EntryResult(raw, raw)
+        self._apply_unary_steps(
+            result,
+            entry_id,
+            binding,
+            data,
+            operations,
+            execution=ExecutionSettings.capture(),
+        )
         if input_role == "source":
             self._restore_history_display(
                 result, entry_id, self._revisions[entry.revision_id].display_filter

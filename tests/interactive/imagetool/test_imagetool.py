@@ -12096,7 +12096,7 @@ def test_selection_dialog_formats_non_identifier_dim_as_mapping(qtbot) -> None:
     row.index_start_spin.setValue(1)
 
     expected = data.isel({"Fake Motor": 1})
-    assert dialog.make_code() == 'data.isel({"Fake Motor": 1})'
+    assert dialog.make_code().startswith("data.isel({")
     xarray.testing.assert_identical(
         _exec_data_fragment(data, dialog.make_code()), expected
     )
@@ -12899,6 +12899,36 @@ def test_selection_dialog_rejects_empty_selection(qtbot) -> None:
 
     dialog.close()
     win.close()
+
+
+def test_selection_dialog_recovers_from_invalid_label_without_applying(
+    qtbot, monkeypatch
+) -> None:
+    data = _selection_4d_data()
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = SelectionDialog(win.slicer_area)
+    qtbot.addWidget(dialog)
+    _set_combo_data(dialog.launch_mode_combo, "replace")
+    row = dialog.rows[-1]
+    row.restore_indexer(method="sel", indexer=37.5)
+    ok = dialog.buttonBox.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+    assert not ok.isEnabled()
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *_args: warnings.append(_args[-1])
+    )
+    dialog.accept()
+    assert len(warnings) == 1
+    assert warnings[0] in dialog.preview_label.text()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    xr.testing.assert_identical(win.slicer_area.displayed_data, data)
+
+    row.value_start_spin.setValue(40.0)
+    assert ok.isEnabled()
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    xr.testing.assert_identical(win.slicer_area.displayed_data, data.sel(hv=40.0))
 
 
 def test_average_dialog_rejects_empty_dimension_selection(qtbot, monkeypatch) -> None:

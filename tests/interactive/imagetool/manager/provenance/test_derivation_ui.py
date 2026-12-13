@@ -50,10 +50,12 @@ from erlab._provenance._operations import (
     LeadingEdgeOperation,
     NormalizeOperation,
     QSelAggregationOperation,
+    QSelOperation,
     RenameDimsCoordsOperation,
     RenameOperation,
     RotateOperation,
     ScriptCodeOperation,
+    SelOperation,
     SortByOperation,
     SqueezeOperation,
     SwapDimsOperation,
@@ -74,10 +76,13 @@ from erlab.interactive.imagetool.dialogs import (
     AssignAttrsDialog,
     AssignCoordsDialog,
     CoarsenDialog,
+    CropDialog,
+    CropToViewDialog,
     DivideByCoordDialog,
     LeadingEdgeDialog,
     RenameDimsCoordsDialog,
     RotationDialog,
+    SelectionDialog,
     SortByDialog,
     SqueezeDialog,
     SwapDimsDialog,
@@ -3925,6 +3930,22 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     return namespace[name]
 
 
+def _transform_call_target(operation):
+    if isinstance(operation, QSelAggregationOperation):
+        return f"qsel.{operation.func}"
+    if isinstance(operation, LeadingEdgeOperation):
+        return erlab.analysis.interpolate.leading_edge
+    if isinstance(operation, SwapDimsOperation):
+        return erlab.analysis.transform.swap_to_coords
+    if isinstance(operation, RenameDimsCoordsOperation):
+        return "rename"
+    if isinstance(operation, AssignCoordsOperation):
+        return erlab.analysis.transform.replace_coord
+    if isinstance(operation, (AssignScalarCoordOperation, AssignCoord1DOperation)):
+        return erlab.analysis.transform.assign_coord
+    return getattr(erlab.analysis.transform, operation.op, operation.op)
+
+
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
 @pytest.mark.parametrize(
@@ -4085,6 +4106,30 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
             "edited",
             lambda data: data.reset_coords(["hv", "delay"], drop=True),
         ),
+        (
+            SelectionDialog,
+            (
+                IselOperation(kwargs={"x": slice(1, 3)}),
+                SelOperation(kwargs={"y": slice(3.0, 1.0)}),
+                QSelOperation(kwargs={"z": 2.0, "z_width": 3.0}),
+            ),
+            "selected",
+            lambda data: (
+                data.isel(x=slice(1, 3)).sel(y=slice(3.0, 1.0)).qsel(z=2.0, z_width=3.0)
+            ),
+        ),
+        *[
+            (
+                crop,
+                (
+                    SelOperation(kwargs={"y": slice(3.0, 1.0)}),
+                    IselOperation(kwargs={"x": slice(1, 3)}),
+                ),
+                "cropped",
+                lambda data: data.sel(y=slice(3.0, 1.0)).isel(x=slice(1, 3)),
+            )
+            for crop in (CropDialog, CropToViewDialog)
+        ],
     ],
 )
 def test_transform_submits_displayed_input_once(
@@ -4104,6 +4149,8 @@ def test_transform_submits_displayed_input_once(
     area = source.slicer_area
     original = area.displayed_data
     raw = original
+    operations = operation if isinstance(operation, tuple) else (operation,)
+    is_selection = dialog_type in (SelectionDialog, CropDialog, CropToViewDialog)
     if isinstance(operation, SortByOperation):
         # The tie requires the second key. Reversing the keys changes the result.
         raw = raw.assign_coords(priority=("x", [1, 1, 0]))
@@ -4117,6 +4164,11 @@ def test_transform_submits_displayed_input_once(
     elif dialog_type is AssignCoordsDialog:
         raw = raw.assign_coords(hv=21.25, delay=0.5, temperature_setpoint=20.0)
         raw.coords["x"].attrs = {"units": "eV", "calibration": "sample"}
+    elif is_selection:
+        # The nonuniform axis needs indices and the descending axis needs labels.
+        raw = (_provenance_paste_test_data("scan") ** 3).assign_coords(
+            x=[0.0, 0.2, 2.0], y=[3.0, 2.0, 1.0, 0.0], z=np.arange(5.0)
+        )
     elif isinstance(
         operation,
         (DivideByCoordOperation, SwapDimsOperation, RenameDimsCoordsOperation),
@@ -4141,35 +4193,46 @@ def test_transform_submits_displayed_input_once(
         elif dialog_type is AssignCoordsDialog:
             other = other.assign_coords(hv=40.5, delay=1.0)
             other.coords["x"].attrs = {"units": "eV", "calibration": "reference"}
+        elif is_selection:
+            other = other.assign_coords(x=other.x * 2, y=other.y + 0.5)
         second.slicer_area.replace_source_data(other)
         targets.append((second, other))
         select_tools(manager, [0, 1])
+    if dialog_type is SelectionDialog:
+        area.set_index(axis=2, value=2)
+        area.set_bin(axis=2, value=3)
+    elif dialog_type is CropDialog:
+        area.add_cursor()
+        for cursor, (x, y) in enumerate(((2, 0), (1, 2))):
+            area.set_index(axis=0, value=x, cursor=cursor)
+            area.set_index(axis=1, value=y, cursor=cursor)
+    elif dialog_type is CropToViewDialog:
+        area.set_manual_limits({"x_idx": [0.75, 2.0], "y": [1.0, 3.0]})
     dialog = dialog_type(area, batch_manager=manager if batch else None)
     qtbot.addWidget(dialog)
-    dialog.restore_transform_operation(operation)
+    if dialog_type is SelectionDialog:
+        x, y, z = dialog.rows
+        x.restore_indexer(method="isel", indexer=slice(1, 3))
+        y.restore_indexer(method="sel", indexer=slice(3.0, 1.0))
+        z.use_check.setChecked(True)
+    elif dialog_type in (CropDialog, CropToViewDialog):
+        dialog.dim_checks["x"].setChecked(True)
+        dialog.dim_checks["y"].setChecked(True)
+    else:
+        dialog.restore_transform_operation(operation)
     dialog.launch_mode_combo.setCurrentIndex(
         dialog.launch_mode_combo.findData(placement)
     )
 
-    transform = getattr(erlab.analysis.transform, operation.op, operation.op)
-    if isinstance(operation, QSelAggregationOperation):
-        transform = f"qsel.{operation.func}"
-    elif isinstance(operation, LeadingEdgeOperation):
-        transform = erlab.analysis.interpolate.leading_edge
-    elif isinstance(operation, SwapDimsOperation):
-        transform = erlab.analysis.transform.swap_to_coords
-    elif isinstance(operation, RenameDimsCoordsOperation):
-        transform = "rename"
-    elif isinstance(operation, AssignCoordsOperation):
-        transform = erlab.analysis.transform.replace_coord
-    elif isinstance(operation, (AssignScalarCoordOperation, AssignCoord1DOperation)):
-        transform = erlab.analysis.transform.assign_coord
-
+    transforms = [_transform_call_target(op) for op in operations]
     evaluate = Call.evaluate
+    calls = []
     inputs = []
 
     def record_call(call, operands):
-        if call.target == transform:
+        if call.target in transforms:
+            calls.append(call.target)
+        if call.target == transforms[0]:
             inputs.append(operands["data"])
         return evaluate(call, operands)
 
@@ -4183,6 +4246,7 @@ def test_transform_submits_displayed_input_once(
         patch.setattr(Call, "evaluate", record_call)
         dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert calls == transforms * len(targets)
     assert replacements.call_count == (1 if placement == "replace" else 0)
     assert edits == (
         [node.uid for node, _ in targets] if placement == "replace" else []
@@ -4214,10 +4278,14 @@ def test_transform_submits_displayed_input_once(
             result = manager._child_node(child_uid)
         else:
             result = manager._node_for_target(index)
-        producer = graph.revision(graph.source_revision(result.uid)).producer
-        assert producer.operation == operation
+        revision = graph.source_revision(result.uid)
+        for step in reversed(operations):
+            producer = graph.revision(revision).producer
+            assert producer.operation == step
+            ((slot, revision),) = producer.inputs
+            assert slot == "data"
         if placement != "replace":
-            assert producer.inputs == (("data", graph.current_revision(node.uid)),)
+            assert revision == graph.current_revision(node.uid)
             assert graph.followed_entries(result.uid) == {node.uid}
             xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
         check_result(result, displayed)
@@ -4232,6 +4300,8 @@ def test_transform_submits_displayed_input_once(
             elif dialog_type is AssignCoordsDialog:
                 updated = updated.assign_coords(hv=updated.hv.item() + 1.5)
                 updated.coords["x"].attrs = {"units": "eV", "calibration": "updated"}
+            elif is_selection:
+                updated = updated.assign_coords(x=updated.x + 2, y=updated.y - 0.25)
             node.slicer_area.replace_source_data(updated)
             assert graph.is_stale(result.uid)
             check_result(result, displayed)
@@ -4607,8 +4677,59 @@ def test_rotate_replace_preserves_a_legacy_live_child(
     qtbot.wait_until(lambda: child.slicer_area.displayed_data.identical(expected))
 
 
+def test_edit_profile_crop_keeps_the_physical_axis(
+    qtbot, manager_context, accept_dialog, monkeypatch
+):
+    data = xr.DataArray(
+        np.arange(5.0), dims="x", coords={"x": [0.0, 0.1, 0.4, 0.9, 1.6]}, name="scan"
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        source.slicer_area.set_manual_limits({"x_idx": [1.0, 3.0]})
+        dialog = CropToViewDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("nest")
+        )
+        dialog.accept()
+        (uid,) = source._childtool_indices
+        child = manager._child_node(uid)
+        xr.testing.assert_identical(
+            child.slicer_area.displayed_data, data.isel(x=slice(1, 4))
+        )
+        manager._set_metadata_node(child)
+        editor = manager._provenance_edit_controller
+        revision = manager._operations.graph.current_revision(uid)
+        row = next(
+            row
+            for row in child.derivation_display_rows
+            if row.application_id == revision
+        )
+        assert editor.can_edit_row(row) == (True, "")
+
+        def change_range(selection):
+            (axis,) = selection.rows
+            ok = selection.buttonBox.button(
+                QtWidgets.QDialogButtonBox.StandardButton.Ok
+            )
+            assert ok.isEnabled()
+            axis.restore_indexer(method="isel", indexer=1)
+            assert not ok.isEnabled()
+            axis.restore_indexer(method="isel", indexer=slice(2, 5))
+            assert ok.isEnabled()
+
+        accept_dialog(lambda: editor.edit_row(row), pre_call=change_range)
+        expected = data.isel(x=slice(2, 5))
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+        _assert_transform_copy(manager, child, "cropped", expected, monkeypatch)
+
+
 @pytest.mark.parametrize("auto", [False, True])
-def test_batch_rotate_parent_and_live_child(qtbot, interpolation_tools, auto):
+@pytest.mark.parametrize("dialog_type", [RotationDialog, SelectionDialog])
+def test_batch_replace_parent_and_live_child(
+    qtbot, interpolation_tools, auto, dialog_type
+):
     manager, parent, _ = interpolation_tools
     original = parent.slicer_area.displayed_data
     uid = manager.add_imagetool_child(
@@ -4622,22 +4743,32 @@ def test_batch_rotate_parent_and_live_child(qtbot, interpolation_tools, auto):
     manager.tree_view.clearSelection()
     select_tools(manager, [parent.index])
     select_child_tool(manager, uid)
-    dialog = RotationDialog(parent.slicer_area, batch_manager=manager)
+    dialog = dialog_type(parent.slicer_area, batch_manager=manager)
     qtbot.addWidget(dialog)
-    operation = RotateOperation(angle=35, axes=("x", "y"), center=(1, 2), reshape=False)
-    dialog.restore_transform_operation(operation)
+    if dialog_type is SelectionDialog:
+        x, y = dialog.rows
+        x.restore_indexer(method="isel", indexer=slice(1, None))
+        y.restore_indexer(method="sel", indexer=slice(0.0, 2.0))
+
+        def transform(data):
+            return data.isel(x=slice(1, None)).sel(y=slice(0.0, 2.0))
+    else:
+        operation = RotateOperation(
+            angle=35, axes=("x", "y"), center=(1, 2), reshape=False
+        )
+        dialog.restore_transform_operation(operation)
+
+        def transform(data):
+            return erlab.analysis.transform.rotate(data, **operation.kwargs)
+
     dialog.launch_mode_combo.setCurrentIndex(
         dialog.launch_mode_combo.findData("replace")
     )
     dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
-    rotated = erlab.analysis.transform.rotate(original, **operation.kwargs)
-    xr.testing.assert_identical(parent.slicer_area.displayed_data, rotated)
-    expected = (
-        erlab.analysis.transform.rotate(rotated, **operation.kwargs)
-        if auto
-        else rotated
-    )
+    transformed = transform(original)
+    xr.testing.assert_identical(parent.slicer_area.displayed_data, transformed)
+    expected = transform(transformed) if auto else transformed
     xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
     assert child.source_state == ("fresh" if auto else "stale")
     assert child.source_auto_update == auto

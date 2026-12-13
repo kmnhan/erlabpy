@@ -8,7 +8,7 @@ those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
-Shift uses the same sign for calculation and Python export. Fourteen
+Shift uses the same sign for calculation and Python export. Seventeen
 transforms now use the graph for one window or a batch of selected rows.
 For example, a scan can use its own beam current and angle calibration.
 If either becomes unusable, Refresh keeps the last successful result.
@@ -37,13 +37,15 @@ selects its inputs and publishes the result?
 | Rename Coordinates and Dimensions | `DataArray.rename` uses a mapping | Checks that each source exists and all final names are unique per scan. |
 | Attribute Editor | `DataArray.assign_attrs` records the changed keys and values | Each scan keeps its other attributes. |
 | Coordinate Editor | Five operations share four public calls for replacement, scale and offset, scalar and 1D addition, and scalar removal. | Each scan supplies its own calibration for a formula. The Manager checks names, shapes and scalar offsets before a batch. |
+| Select Data | Applies `isel`, `sel` and `qsel` in that order, skipping unused methods. | Records the bin center and width. Checks that every selected scan retains two to four dimensions. |
+| Crop and Crop to View | Use `sel` for uniform axes and `isel` for nonuniform axes. | Record the cursor or view bounds once. Publish one result per scan and keep each step in history. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-31 use the shared call or assignment classes. Seventeen Manager actions use
+34 use the shared call or assignment classes. Twenty Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
-Fourteen of these actions share the batch path. Coordinate Editor counts
+Seventeen of these actions share the batch path. Coordinate Editor counts
 as one action with five operations. A dialog, editor or worker can still
 choose its own inputs after its operation has a shared definition.
 
@@ -135,7 +137,8 @@ The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `14391ca73`. The single-window transforms are `e4846bc48` and Shift is
 `4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
 are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
-Phase 1 is `cf618823b`. Documentation counts exclude this plan.
+Phase 1 is `cf618823b` and Phase 2 is `da07b1e27`. Documentation counts
+exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -149,6 +152,7 @@ Phase 1 is `cf618823b`. Documentation counts exclude this plan.
 | Leading Edge | 60 / 75 | 147 / 32 | 14 / 9 |
 | Phase 1, six single-input transforms | 236 / 203 | 556 / 207 | 35 / 9 |
 | Phase 2, Coordinate Editor | 383 / 241 | 657 / 181 | 28 / 11 |
+| Phase 3, Select Data and both crops | 186 / 186 | 576 / 70 | 19 / 3 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -383,8 +387,63 @@ Local PyQt6 runs passed 1,375 analysis, graph, provenance and replay tests,
 610 Manager provenance tests, 107 batch, metadata and acquisition tests,
 53 editor and dialog tests and 41 momentum conversion tests. A final run
 passed all 45 placement, invalid batch and workspace cases for Coordinate
-Editor. These selections overlap. Ruff,
-import checks, mypy, test partition, plan links and the HTML build passed.
+Editor. These selections overlap. Ruff, import checks, mypy, test partition,
+plan links and the HTML build passed.
+[Phase 2 CI](https://github.com/kmnhan/erlabpy/actions/runs/49094789812)
+passed on both Qt bindings.
+
+### 12. Phase 3, Select Data, Crop and Crop to View (complete)
+
+A selection can require several calculations. The
+[dialogs](../../src/erlab/interactive/imagetool/dialogs.py) now use the
+recorded operations for preview and execution. The
+[Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+binds the displayed input once, including any accepted filter. The
+[graph](../../src/erlab/_provenance/_graph.py) captures the remaining
+steps before it starts. Each step takes the preceding result as its only
+input. Each has a revision and an editable history row. Only the final
+result gets a window. A failed step leaves all selected windows unchanged.
+
+- **Select Data** applies index selections first, then exact labels or
+  ranges, then nearest points, ranges or bins. Each submitted scan must
+  retain two to four dimensions. The dialog no longer calculates a bin
+  again to validate acceptance. Refresh uses the recorded center and
+  width with the current coordinates. The public `qsel` rules still apply.
+  A bin with no samples can produce missing values.
+- **Crop** uses two cursor positions. **Crop to View** uses the manual
+  limits. The first selected window supplies the bounds for a batch.
+  The [slicer](../../src/erlab/interactive/imagetool/slicer.py) converts
+  nonuniform display axes to indices on the original dimensions. Reusing
+  indices on another scan can select different physical coordinates.
+  To keep a coordinate range on a monotonic axis, use Select Data with
+  `sel`. When editing a crop of a 1D profile in history, keep a nonempty
+  range on its physical axis. The editor hides the extra display axis.
+
+The [three selection operations](../../src/erlab/_provenance/_operations/_selection.py)
+share a [call definition](../../src/erlab/_provenance/_calls.py) with Thin
+and with the selections on uncertainty arrays for weighted fits. A
+dimension named `method` could bind an xarray option in copied Python and
+leave the array unsliced. Calls now pass a mapping when a keyword could
+change the meaning or spelling of a dimension name.
+
+The [placement tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+add 18 cases for single and batch use across the three placements.
+They check the order and number of calls, reversed cursors, fractional
+view limits, descending coordinates and binning. Eleven invalid batches
+identify the last scan and keep every result intact. A
+[workspace test](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+reopens a stale selection with a missing photon energy axis. The last
+step fails. Executed Copy Full Code reproduces the previous result.
+After recovery, Refresh and copied Python agree on the new grid.
+
+Local PyQt6 runs passed 1,260 graph, provenance, replay and module tests,
+134 ImageTool and slicer tests and 118 batch, metadata and acquisition
+tests. Of 877 Manager provenance tests, 876 passed initially. The remaining
+test passed after restoring the compact two-argument form of `slice` in
+copied Python. Focused checks also passed for edits after Refresh, parent
+and child replacement with Auto on and off, Figure Composer, the console
+and weighted fits. Ruff, import checks, mypy, test partition, plan links
+and the HTML build passed.
 The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover both
 Qt bindings.
 
@@ -393,12 +452,11 @@ Qt bindings.
 Group the remaining dialog migrations by the decisions they share. Use
 one verification cycle and one PR update per group.
 
-- **Phase 3. Select Data, Crop and Crop to View.** Capture ordered `isel`, `sel`
-  and `qsel` steps together. Bind the displayed input once and publish
-  one result for the complete sequence. Verify the order of the steps on
-  nonuniform grids, with cursor ranges and binning.
 - **Phase 4. Display filters.** Move Normalize, Gaussian Filter and Boxcar Filter
   together. Keep preview, acceptance, replacement and reset separate.
+  Check that a preview leaves existing selections unchanged. After
+  acceptance, verify which results follow the display and which use the
+  source, including after workspace reopen.
 - **Phase 5. Custom and uniform interpolation.** Validate each source grid and
   reproduce the target coordinates. Keep the two-input binding for
   Interpolate → From ImageTool.

@@ -496,6 +496,71 @@ def test_superseded_calculation_cannot_publish(graph) -> None:
     )
 
 
+def test_submit_keeps_selection_steps_editable_after_refresh(graph) -> None:
+    from erlab._provenance._operations import IselOperation, QSelOperation, SelOperation
+
+    def expected(data, bounds):
+        return data.isel(x=slice(1, 3)).sel(y=bounds).qsel(z=2.0, z_width=2.0)
+
+    scan = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5),
+        dims=("x", "y", "z"),
+        coords={"x": [0.0, 0.2, 1.0], "y": [3.0, 2.0, 1.0, 0.0], "z": np.arange(5.0)},
+    )
+    graph.add_source("scan", scan)
+    graph.submit(
+        {"cut": Recipe.bind(IselOperation(kwargs={"x": slice(1, 3)}), Follow("scan"))},
+        then=(
+            SelOperation(kwargs={"y": slice(3.0, 1.0)}),
+            QSelOperation(kwargs={"z": 2.0, "z_width": 2.0}),
+        ),
+    )
+    original = graph.current_revision("cut")
+    graph.replace("scan", Recipe.bind(Scale(2), Follow("scan")))
+    assert graph.is_stale("cut")
+    assert graph.current_revision("cut") == original
+    xr.testing.assert_identical(graph.data(original), expected(scan, slice(3.0, 1.0)))
+    refreshed = graph.refresh("cut")
+    xr.testing.assert_identical(
+        graph.data(refreshed), expected(2 * scan, slice(3.0, 1.0))
+    )
+    first, middle, last = graph.editable_history("cut")
+    assert last == refreshed
+    assert graph.is_virtual(first)
+    assert graph.is_virtual(middle)
+    edited = graph.edit_application(
+        "cut", middle, SelOperation(kwargs={"y": slice(2.0, 0.0)})
+    )
+
+    xr.testing.assert_identical(graph.data(edited), expected(2 * scan, slice(2.0, 0.0)))
+    graph.replace("scan", Recipe.bind(Scale(3), Follow("scan")))
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("cut")), expected(6 * scan, slice(2.0, 0.0))
+    )
+
+
+def test_submit_captures_later_steps_before_evaluation(graph) -> None:
+    from erlab._provenance._operations import IselOperation
+
+    following = [IselOperation(kwargs={"x": slice(0, 2)})]
+
+    class ChangeSelection(Scale):
+        def apply(self, data):
+            following[0].kwargs["x"] = slice(2, 3)
+            return super().apply(data)
+
+    scan = xr.DataArray([1, 2, 3], dims="x")
+    graph.add_source("scan", scan)
+    request = {"cut": Recipe.bind(ChangeSelection(2), Follow("scan"))}
+    with pytest.raises(ValueError, match="additional inputs"):
+        graph.submit(request, then=[Add()])
+    assert graph.entry_ids == ("scan",)
+    graph.submit(request, then=following)
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("cut")), 2 * scan.isel(x=slice(0, 2))
+    )
+
+
 def test_batch_replace_uses_both_displays_before_auto_refresh() -> None:
     callbacks = []
     graph = ProvenanceGraph(schedule_auto=callbacks.append)
@@ -1386,14 +1451,14 @@ def test_array_indexer_sharing_depends_on_the_captured_snapshot(
         )
 
     calls = 0
-    apply = IselOperation.apply
+    evaluate = IselOperation.evaluate
 
-    def count_apply(self, data):
+    def count_evaluation(self, operands):
         nonlocal calls
         calls += 1
-        return apply(self, data)
+        return evaluate(self, operands)
 
-    monkeypatch.setattr(IselOperation, "apply", count_apply)
+    monkeypatch.setattr(IselOperation, "evaluate", count_evaluation)
     c = graph.reload("C")
     (_, followed), (_, earlier) = graph.revision(c).producer.inputs
     separate = submission in {"independent", "edited"}
@@ -3045,13 +3110,13 @@ def test_repeated_producer_compares_nested_coordinate_selections(
     graph.derive("sum", Recipe.bind(Add(), Follow("selected"), other=EarlierStep(old)))
     graph.set_recipe("selected", selection(1.5 if edited else 2.5))
     calls = []
-    apply = SelOperation.apply
+    evaluate = SelOperation.evaluate
 
-    def count_apply(operation, data):
+    def count_evaluation(operation, operands):
         calls.append(operation.kwargs["x"].stop)
-        return apply(operation, data)
+        return evaluate(operation, operands)
 
-    monkeypatch.setattr(SelOperation, "apply", count_apply)
+    monkeypatch.setattr(SelOperation, "evaluate", count_evaluation)
     refreshed = graph.reload("sum")
     expected = np.array([[0, 4], [6, 10], [12, 16]])
     if edited:

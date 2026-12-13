@@ -6,6 +6,7 @@ import keyword
 import operator
 import sys
 import typing
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
@@ -18,7 +19,7 @@ from erlab._provenance._model import ToolProvenanceOperation, _assignment_code
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Hashable, Sequence
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +91,8 @@ def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
         return "{" + ", ".join(items) + "}"
     if isinstance(value, slice):
         items = (value.start, value.stop, value.step)
+        if value.step is None:
+            items = items[:2]
         return "slice(" + ", ".join(_argument_code(item, names) for item in items) + ")"
     if isinstance(value, np.ndarray | np.generic):
         if isinstance(value, np.ndarray) and (grid := _grid_code(value)) is not None:
@@ -166,6 +169,33 @@ class Call:
         kwargs: Mapping[str, typing.Any] | None = None,
     ) -> Call:
         return cls(name, args, {} if kwargs is None else kwargs)
+
+    @classmethod
+    def indexed_method(cls, name: str, indexers: Mapping[Hashable, typing.Any]) -> Call:
+        """Use keywords only when they retain the exact dimension names."""
+        # These names can bind method options in isel, sel, qsel or thin.
+        reserved = {
+            "self",
+            "indexers",
+            "drop",
+            "method",
+            "tolerance",
+            "missing_dims",
+            "func",
+        }
+        kwargs = {}
+        for dim, indexer in indexers.items():
+            if (
+                not isinstance(dim, str)
+                or dim in reserved
+                or dim == "__debug__"
+                or not dim.isidentifier()
+                or keyword.iskeyword(dim)
+                or not unicodedata.is_normalized("NFKC", dim)
+            ):
+                return cls.method(name, args=(indexers,))
+            kwargs[dim] = indexer
+        return cls.method(name, kwargs=kwargs)
 
     def evaluate(self, inputs: Mapping[str, xr.DataArray]) -> typing.Any:
         target = self.target

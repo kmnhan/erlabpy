@@ -8,11 +8,10 @@ import math
 import symtable
 import typing
 from collections import Counter
-from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 import numpy as np
 
-import erlab.utils._code
 import erlab.utils.misc
 
 if typing.TYPE_CHECKING:
@@ -147,19 +146,6 @@ def _provenance_value_code(value: typing.Any) -> str:
             + "}"
         )
     raise TypeError(f"Cannot generate replay code for {type(value).__name__!r}")
-
-
-def _format_selection_expr(
-    input_name: str, method: str, kwargs: Mapping[Hashable, typing.Any]
-) -> str:
-    if not kwargs:
-        return f"{input_name}.{method}()"
-    args = erlab.utils._code.format_kwargs(dict(kwargs))
-    return f"{input_name}.{method}({args})"
-
-
-def _format_selection_step(method: str, kwargs: Mapping[Hashable, typing.Any]) -> str:
-    return f"derived = {_format_selection_expr('derived', method, kwargs)}"
 
 
 def _validate_active_name(value: typing.Any) -> str | None:

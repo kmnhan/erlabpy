@@ -60,7 +60,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
 
 if typing.TYPE_CHECKING:
     import datetime
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -763,13 +763,12 @@ class _ActionsController:
 
         if shared_spec is not None:
             try:
-                (operation,) = operations
                 with (
                     self._manager._workspace_controller.local_provenance_change(),
                     self._manager._workspace_ui_refresh_context(),
                 ):
                     self._submit_batch_transform(
-                        dialog, launch_mode, operation, preflight_plan
+                        dialog, launch_mode, operations, preflight_plan
                     )
             except Exception as exc:
                 self._show_batch_error(
@@ -929,7 +928,7 @@ class _ActionsController:
         self,
         dialog: typing.Any,
         launch_mode: typing.Literal["replace", "detach", "nest"],
-        operation: ToolProvenanceOperation,
+        operations: Sequence[ToolProvenanceOperation],
         preflight_plan: list[tuple[typing.Any, ...]],
     ) -> None:
         targets = []
@@ -940,7 +939,9 @@ class _ActionsController:
                 # This child's live recipe still belongs to its parent. Capture
                 # its display before a selected parent can be replaced.
                 with batch_target(node.display_text):
-                    processed = operation.apply(data)
+                    processed = data
+                    for operation in operations:
+                        processed = operation.apply(processed)
                     erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
                         processed
                     )
@@ -987,7 +988,7 @@ class _ActionsController:
             for _, node, *_ in preflight_plan:
                 check_input(node)
         self._manager._operations.submit_many(
-            operation,
+            operations,
             targets,
             placement=launch_mode,
             output_name=dialog._graph_output_name,

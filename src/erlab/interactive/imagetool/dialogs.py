@@ -849,14 +849,10 @@ class DataTransformDialog(_DataManipulationDialog):
         if hasattr(window, "set_provenance_spec"):
             typing.cast("typing.Any", window).set_provenance_spec(provenance_spec)
 
-    def _apply_source_transform(self, data: xr.DataArray) -> xr.DataArray:
-        operation = self.source_transform_operation()
-        if operation is None:
-            return data
-        return operation.apply(data)
-
     def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        return self._apply_source_transform(data)
+        for operation in self.source_operations():
+            data = operation.apply(data)
+        return data
 
     def preflight_data(self, data: xr.DataArray) -> None:
         """Validate a target before processing it."""
@@ -1000,7 +996,7 @@ class DataTransformDialog(_DataManipulationDialog):
         self,
         manager: ImageToolManager,
         operation: ToolProvenanceOperation,
-        *,
+        *following: ToolProvenanceOperation,
         data: Follow,
         output_name: str,
         **inputs: Follow,
@@ -1008,6 +1004,7 @@ class DataTransformDialog(_DataManipulationDialog):
         manager._operations.submit(
             operation,
             {"data": data, **inputs},
+            then=following,
             placement=self.launch_mode,
             destination=None if self.launch_mode == "detach" else data.entry_id,
             make_window=self._make_transform_window,
@@ -1046,10 +1043,9 @@ class DataTransformDialog(_DataManipulationDialog):
                 if self._graph_output_name is not None and not (
                     replacing and node.has_source_binding
                 ):
-                    (operation,) = self.source_operations()
                     self._submit_transform(
                         manager,
-                        operation,
+                        *self.source_operations(),
                         data=Follow(node.uid, "displayed"),
                         output_name=self._graph_output_name,
                     )
@@ -2785,6 +2781,7 @@ class _SelectionRow:
 
 class SelectionDialog(DataTransformDialog):
     title = "Select Data"
+    _graph_output_name = "selected"
     enable_copy = True
     operation_types = (
         IselOperation,
@@ -2949,15 +2946,19 @@ class SelectionDialog(DataTransformDialog):
             operations.append(QSelOperation(kwargs=qsel_kwargs))
         return operations
 
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        isel_kwargs, sel_kwargs, qsel_kwargs = self._selection_kwargs()
-        if isel_kwargs:
-            data = data.isel(isel_kwargs)
-        if sel_kwargs:
-            data = data.sel(sel_kwargs)
-        if qsel_kwargs:
-            data = data.qsel(qsel_kwargs)
-        return data
+    def preflight_data(self, data: xr.DataArray) -> None:
+        # Point selections remove one dimension each, including a binned point.
+        # Check the target's dimensions without averaging its signal a second time.
+        remaining = set(data.dims)
+        for row in self.rows:
+            if not row.use_check.isChecked():
+                continue
+            if row.dim not in remaining:
+                raise ValueError(f"Dimension {row.dim!r} is not available.")
+            if row.kind == "point":
+                remaining.remove(row.dim)
+        if not 2 <= len(remaining) <= 4:
+            raise ValueError("Select a range or leave 2 to 4 dimensions in the result.")
 
     def restore_transform_operation(
         self,
@@ -3001,54 +3002,39 @@ class SelectionDialog(DataTransformDialog):
     @QtCore.Slot(bool)
     @QtCore.Slot(object)
     def update_preview(self, *args) -> None:
+        self._selection_error = ""
         try:
             selected = self.process_data(self.public_data)
         except Exception as exc:
-            self.preview_label.setText(f"Invalid selection: {exc}")
-            self.code_preview.setPlainText(self.make_code())
-            ok_button = self.buttonBox.button(
-                QtWidgets.QDialogButtonBox.StandardButton.Ok
-            )
-            if ok_button is not None:
-                ok_button.setEnabled(False)
-            return
-
-        shape = " × ".join(str(size) for size in selected.shape)
-        dims = ", ".join(str(dim) for dim in selected.dims)
-        self.preview_label.setText(f"{selected.ndim}D ({shape}) [{dims}]")
+            self._selection_error = f"Invalid selection: {exc}"
+            self.preview_label.setText(self._selection_error)
+        else:
+            shape = " × ".join(str(size) for size in selected.shape)
+            dims = ", ".join(str(dim) for dim in selected.dims)
+            description = f"{selected.ndim}D ({shape}) [{dims}]"
+            if not any(row.use_check.isChecked() for row in self.rows):
+                self._selection_error = "Select at least one dimension before applying."
+            elif self.is_provenance_edit_mode and self.public_data.ndim == 1:
+                # The history editor also restores crops of one-dimensional profiles.
+                if selected.ndim != 1 or not selected.size:
+                    self._selection_error = "Select a nonempty range on the profile."
+            elif not 2 <= selected.ndim <= 4 or not selected.size:
+                self._selection_error = (
+                    "Select a nonempty range with 2 to 4 dimensions."
+                )
+            if self._selection_error:
+                description += f"\n{self._selection_error}"
+            self.preview_label.setText(description)
         self.code_preview.setPlainText(self.make_code())
         ok_button = self.buttonBox.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
         if ok_button is not None:
-            ok_button.setEnabled(
-                bool(self.source_operations())
-                and 2 <= selected.ndim <= 4
-                and selected.size > 0
-            )
+            ok_button.setEnabled(not self._selection_error)
 
     @QtCore.Slot()
     def accept(self) -> None:
-        if not self.source_operations():
+        if self._selection_error:
             QtWidgets.QMessageBox.warning(
-                self,
-                "No Selection",
-                "Select at least one dimension before applying.",
-            )
-            return
-
-        try:
-            selected = self.process_data(self.public_data)
-        except Exception:
-            erlab.interactive.utils.MessageDialog.critical(
-                self, "Error", "An error occurred while selecting data."
-            )
-            return
-
-        if not (2 <= selected.ndim <= 4) or selected.size == 0:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Invalid Selection",
-                "Selected data must have 2 to 4 dimensions and contain at least "
-                "one value.",
+                self, "Invalid Selection", self._selection_error
             )
             return
 
@@ -5660,6 +5646,7 @@ class ShiftDialog(DataTransformDialog):
 
 class _BaseCropDialog(DataTransformDialog):
     enable_copy = True
+    _graph_output_name = "cropped"
     operation_types = (
         SelOperation,
         IselOperation,
@@ -5673,11 +5660,6 @@ class _BaseCropDialog(DataTransformDialog):
         self,
     ) -> list[ToolProvenanceOperation]:
         return list(self.array_slicer.crop_selection(self._slice_kwargs))
-
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        for operation in self.source_operations():
-            data = operation.apply(data)
-        return data
 
 
 class CropToViewDialog(_BaseCropDialog):

@@ -9,7 +9,8 @@ import pydantic
 import xarray as xr
 
 import erlab
-from erlab._provenance._code import _format_selection_expr, _provenance_value_code
+from erlab._provenance._calls import Call
+from erlab._provenance._code import _provenance_value_code
 from erlab._provenance._model import (
     DerivationEntry,
     NullableProvenanceHashable,
@@ -366,6 +367,16 @@ class ModelFitOperation(ToolProvenanceOperation):
     def preferred_replay_input_name(self) -> str:
         return "fit_data"
 
+    def _uncertainty_selections(self) -> list[Call]:
+        return [
+            Call.indexed_method(method, indexers)
+            for method, indexers in (
+                ("sel", self.uncertainty_sel),
+                ("isel", self.uncertainty_isel),
+            )
+            if indexers
+        ]
+
     def _fit_result(
         self,
         data: xr.DataArray,
@@ -387,10 +398,8 @@ class ModelFitOperation(ToolProvenanceOperation):
         fit_data = data if normalization is None else data / normalization
         weights: xr.DataArray | None = None
         if uncertainty is not None:
-            if self.uncertainty_sel:
-                uncertainty = uncertainty.sel(self.uncertainty_sel)
-            if self.uncertainty_isel:
-                uncertainty = uncertainty.isel(self.uncertainty_isel)
+            for selection in self._uncertainty_selections():
+                uncertainty = selection.evaluate({"data": uncertainty})
             uncertainty = uncertainty.broadcast_like(data)
             if normalization is not None:
                 uncertainty = uncertainty / abs(normalization)
@@ -487,18 +496,8 @@ class ModelFitOperation(ToolProvenanceOperation):
         uncertainty_name: str,
     ) -> str:
         expression = uncertainty_name
-        if self.uncertainty_sel:
-            expression = _format_selection_expr(
-                expression,
-                "sel",
-                self.uncertainty_sel,
-            )
-        if self.uncertainty_isel:
-            expression = _format_selection_expr(
-                expression,
-                "isel",
-                self.uncertainty_isel,
-            )
+        for selection in self._uncertainty_selections():
+            expression = selection.expression({"data": expression})
         expression += f".broadcast_like({input_name})"
         if self.normalize:
             normalization = self._normalization_expression_code(input_name)

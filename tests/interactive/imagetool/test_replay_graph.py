@@ -1297,6 +1297,45 @@ def test_replay_graph_omits_trivial_imports_for_one_framework_step() -> None:
     xr.testing.assert_identical(namespace["result"], data)
 
 
+def test_replay_selection_keeps_order_and_exact_bounds() -> None:
+    stop = float(np.nextafter(0.3, 0.0))
+    source = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5),
+        dims=("angle", "energy", "hv"),
+        coords={
+            "angle": [1.0, 2.5, 4.0],
+            "energy": [0.0, 0.1, stop, 0.3],
+            "hv": [24.0, 23.0, 22.0, 21.0, 20.0],
+            "monitor": ("hv", [1.0, 2.0, 3.0, 4.0, 5.0]),
+        },
+        name="intensity",
+        attrs={"units": "counts"},
+    )
+    spec = script(
+        IselOperation(kwargs={"angle": slice(None, None, -1)}),
+        SelOperation(kwargs={"energy": slice(0.1, stop)}),
+        QSelOperation(kwargs={"hv": 23.0, "hv_width": 2.0}),
+        start_label="Select Data",
+        active_name="selected",
+        script_inputs=(ScriptInput(name="scan"),),
+        primary_input="scan",
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    graph = compile_replay_graph(restored, external_inputs={"scan": source})
+    result = execute_replay_graph(graph)
+    code = emit_replay_code(
+        compile_replay_graph(restored, display=True), output_name="selected"
+    )
+    copied = _exec_generated_code(code, {"scan": source})["selected"]
+    assert code.index(".isel(") < code.index(".sel(") < code.index(".qsel(")
+    expected = source.isel(
+        angle=slice(None, None, -1), energy=slice(1, 3), hv=slice(0, 3)
+    ).qsel.mean("hv")
+    for array in (result, copied):
+        xr.testing.assert_identical(array, expected)
+        assert tuple(array.coords) == tuple(expected.coords)
+
+
 def test_replay_coordinate_edits_preserve_order_and_calibration() -> None:
     source = xr.DataArray(
         np.arange(6.0).reshape(2, 3),
