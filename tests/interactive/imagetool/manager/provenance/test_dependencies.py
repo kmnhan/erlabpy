@@ -3517,7 +3517,8 @@ def test_failed_detached_replacement_preserves_source_binding(
             node.uid
         )
 
-        def fail_replacement(_data: xr.DataArray) -> None:
+        def fail_replacement(_data: xr.DataArray, *, auto_compute: bool) -> None:
+            assert auto_compute
             raise RuntimeError("replacement failed")
 
         monkeypatch.setattr(
