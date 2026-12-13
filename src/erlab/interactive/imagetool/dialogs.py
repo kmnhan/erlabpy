@@ -7217,97 +7217,194 @@ class AssignAttrsDialog(DataTransformDialog):
                 value_item.setText(value_text)
 
 
-class ROIPathDialog(DataTransformDialog):
-    title = "Slice Along ROI Path"
+class _ROIDialog(DataTransformDialog):
+    """Use physical vertices from the plot or from an earlier calculation."""
+
     enable_copy = True
 
-    def __init__(self, roi: ItoolPolyLineROI) -> None:
-        self.roi = roi
-        super().__init__(self.roi.plot_item.slicer_area)
-
-    def setup_widgets(self) -> None:
-        group = QtWidgets.QGroupBox()
-        layout = QtWidgets.QFormLayout()
-        group.setLayout(layout)
-
-        decimals = max(
-            self.array_slicer.get_significant(ax, uniform=False)
-            for ax in self.roi.plot_item.display_axis
+    def __init__(
+        self,
+        roi: ItoolPolyLineROI | ImageSlicerArea,
+        *,
+        provenance_edit_mode: bool = False,
+        dialog_parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        if isinstance(roi, erlab.interactive.imagetool.viewer.ImageSlicerArea):
+            # History provides the recorded input, even if the ROI no longer exists.
+            self.roi = None
+            area = roi
+        else:
+            self.roi = roi
+            area = roi.slicer_area
+            self._plot_vertices = roi._get_vertices()
+            self._required_coords = tuple(
+                dim for dim in self._plot_vertices if dim in area.displayed_data.coords
+            )
+        self._vertex_table: QtWidgets.QTableWidget | None = None
+        super().__init__(
+            area,
+            provenance_edit_mode=provenance_edit_mode,
+            dialog_parent=dialog_parent,
         )
-        default_step = min(
-            self.roi.slicer_area.array_slicer.incs[ax]
-            for ax in self.roi.plot_item.display_axis
-        )  # Reasonable default step size
 
-        # TODO: add vertice customization
-
-        self._step_spin = pg.SpinBox()
-        self._step_spin.setDecimals(decimals)
-        self._step_spin.setSingleStep(10 ** (-decimals))
-        self._step_spin.setMinimum(10 ** (-decimals - 1))
-        self._step_spin.setOpts(compactHeight=False)
-        self._step_spin.setValue(round(default_step, decimals))
-
-        layout.addRow("Step Size", self._step_spin)
-
-        self._dim_name_line = QtWidgets.QLineEdit()
-        self._dim_name_line.setText("path")
-        layout.addRow("New Dim Name", self._dim_name_line)
-
-        self.layout_.addRow(group)
-
-    @property
-    def _params(self) -> dict[str, typing.Any]:
-        vert_dict = self.roi._get_vertices()
-
-        if self.roi.closed:
-            for k, v in dict(vert_dict).items():
-                vert_dict[k] = [*v, v[0]]  # Close the path
-
-        return {
-            "vertices": vert_dict,
-            "step_size": self._step_spin.value(),
-            "dim_name": self._dim_name_line.text().strip(),
-        }
-
-    def source_transform_operation(
+    def _restore_vertices(
         self,
-    ) -> ToolProvenanceOperation:
-        return SliceAlongPathOperation(**self._params)
+        dims: tuple[Hashable, ...],
+        points: npt.NDArray,
+        required_coords: tuple[Hashable, ...],
+    ) -> None:
+        # On a nonuniform axis the plot editor uses display indices. History
+        # already has physical coordinates and must never map them a second time.
+        self._dims = dims
+        self._required_coords = required_coords
+        if self._vertex_table is None:
+            self._vertex_table = QtWidgets.QTableWidget()
+            self.layout_.insertRow(
+                0, "Vertices in axis coordinates", self._vertex_table
+            )
+        self._vertex_table.setRowCount(len(points))
+        self._vertex_table.setColumnCount(len(dims))
+        self._vertex_table.setHorizontalHeaderLabels([str(dim) for dim in dims])
+        for i, point in enumerate(points):
+            for j, value in enumerate(point):
+                self._vertex_table.setItem(
+                    i, j, QtWidgets.QTableWidgetItem(str(float(value)))
+                )
+
+    def _vertices(self) -> dict[Hashable, list[float]]:
+        if self._vertex_table is None:
+            if self.roi is None:
+                raise ValueError("Select an ROI operation to edit.")
+            return {dim: list(points) for dim, points in self._plot_vertices.items()}
+
+        vertices: dict[Hashable, list[float]] = {dim: [] for dim in self._dims}
+        for i in range(self._vertex_table.rowCount()):
+            for j, dim in enumerate(self._dims):
+                item = self._vertex_table.item(i, j)
+                try:
+                    vertices[dim].append(float(item.text() if item else ""))
+                except ValueError:
+                    raise ValueError(
+                        f"Enter a number for {dim} at vertex {i + 1}."
+                    ) from None
+        return vertices
+
+    def _valid_roi(self) -> bool:
+        try:
+            self.source_transform_operation()
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, "Invalid ROI", str(exc))
+            return False
+        return True
+
+    @QtCore.Slot()
+    def accept(self) -> None:
+        if self._valid_roi():
+            super().accept()
+
+    @QtCore.Slot()
+    def _copy(self) -> None:
+        if self._valid_roi():
+            super()._copy()
 
 
-class ROIMaskDialog(DataTransformDialog):
-    title = "Mask with ROI"
-    enable_copy = True
-
-    def __init__(self, roi: ItoolPolyLineROI) -> None:
-        self.roi = roi
-        super().__init__(self.roi.plot_item.slicer_area)
+class ROIPathDialog(_ROIDialog):
+    title = "Slice Along ROI Path"
+    operation_types = (SliceAlongPathOperation,)
+    _graph_output_name = "path_slice"
 
     def setup_widgets(self) -> None:
-        group = QtWidgets.QGroupBox()
-        layout = QtWidgets.QFormLayout()
-        group.setLayout(layout)
+        self._step_spin = erlab.interactive.utils.BetterSpinBox(
+            compact=False, exact_float=True
+        )
+        self._closed_check = QtWidgets.QCheckBox("Close Path")
+        if self.roi is not None:
+            axes = self.roi.plot_item.display_axis
+            decimals = max(self.array_slicer.get_significant(ax) for ax in axes)
+            default_step = min(abs(self.array_slicer.incs[ax]) for ax in axes)
+            self._step_spin.setSingleStep(10 ** (-decimals))
+            self._step_spin.setValue(round(default_step, decimals))
+            self._closed_check.setChecked(self.roi.closed)
+        self._dim_name_line = QtWidgets.QLineEdit("path")
+        self.layout_.addRow("Step Size", self._step_spin)
+        self.layout_.addRow("New Dim Name", self._dim_name_line)
+        self.layout_.addRow(self._closed_check)
 
+    def source_transform_operation(self) -> SliceAlongPathOperation:
+        vertices = self._vertices()
+        if self._closed_check.isChecked():
+            for values in vertices.values():
+                if values:
+                    values.append(values[0])
+        operation = SliceAlongPathOperation(
+            vertices=vertices,
+            required_coords=self._required_coords,
+            step_size=self._step_spin.value(),
+            dim_name=self._dim_name_line.text().strip(),
+        )
+        operation.validate_input(self.data)
+        # A segment with no samples loses a vertex in the interpolated path.
+        counts = erlab.analysis.interpolate._path_segment_counts(
+            np.column_stack(tuple(vertices.values())), operation.step_size
+        )
+        if min(counts) < 1:
+            raise ValueError(
+                "The step size skips a path vertex. Reduce Step Size or move "
+                "the vertices farther apart."
+            )
+        return operation
+
+    def restore_transform_operation(self, operation: ToolProvenanceOperation) -> None:
+        if not isinstance(operation, SliceAlongPathOperation):
+            return
+        operation.validate_input(self.data)
+        points = np.column_stack(tuple(operation.vertices.values()))
+        closed = np.array_equal(points[0], points[-1])
+        self._restore_vertices(
+            tuple(operation.vertices),
+            points[:-1] if closed else points,
+            operation.required_coords,
+        )
+        self._closed_check.setChecked(closed)
+        self._step_spin.setValue(operation.step_size)
+        self._dim_name_line.setText(operation.dim_name)
+
+
+class ROIMaskDialog(_ROIDialog):
+    title = "Mask with ROI"
+    operation_types = (MaskWithPolygonOperation,)
+    _graph_output_name = "masked"
+
+    def setup_widgets(self) -> None:
         self._invert_check = QtWidgets.QCheckBox("Invert Mask")
-        layout.addRow(self._invert_check)
-
+        self.layout_.addRow(self._invert_check)
         self._drop_check = QtWidgets.QCheckBox("Drop Masked Values")
-        layout.addRow(self._drop_check)
+        self.layout_.addRow(self._drop_check)
 
-        self.layout_.addRow(group)
+    def source_transform_operation(self) -> MaskWithPolygonOperation:
+        vertices = self._vertices()
+        x, y = vertices
+        points = list(zip(vertices[x], vertices[y], strict=True))
+        if self._vertex_table is None and len(set(points)) < 3:
+            raise ValueError(
+                "A polygon needs three distinct vertices. Click a segment to add a "
+                "vertex or move a handle."
+            )
+        operation = MaskWithPolygonOperation(
+            vertices=points,
+            dims=(x, y),
+            required_coords=self._required_coords,
+            invert=self._invert_check.isChecked(),
+            drop=self._drop_check.isChecked(),
+        )
+        operation.validate_input(self.data)
+        return operation
 
-    @property
-    def _params(self) -> dict[str, typing.Any]:
-        vert_dict = self.roi._get_vertices()
-        return {
-            "vertices": np.column_stack(tuple(vert_dict.values())),
-            "dims": tuple(vert_dict.keys()),
-            "invert": self._invert_check.isChecked(),
-            "drop": self._drop_check.isChecked(),
-        }
-
-    def source_transform_operation(
-        self,
-    ) -> ToolProvenanceOperation:
-        return MaskWithPolygonOperation(**self._params)
+    def restore_transform_operation(self, operation: ToolProvenanceOperation) -> None:
+        if not isinstance(operation, MaskWithPolygonOperation):
+            return
+        self._restore_vertices(
+            operation.dims, np.asarray(operation.vertices), operation.required_coords
+        )
+        self._invert_check.setChecked(operation.invert)
+        self._drop_check.setChecked(operation.drop)

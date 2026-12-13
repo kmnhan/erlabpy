@@ -53,6 +53,8 @@ from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
 from erlab.interactive.imagetool.dialogs import (
     InterpolationDialog,
+    ROIMaskDialog,
+    ROIPathDialog,
     SelectionDialog,
     _UniformInterpolationDialog,
 )
@@ -5477,6 +5479,109 @@ def test_interpolation_reopens_stale_and_recovers_on_a_changed_grid(
         graph.refresh(uid)
         assert not graph.is_stale(uid)
         check_result(updated, (2.5, 0.25))
+
+
+@pytest.mark.filterwarnings(
+    "ignore:Dimension.*not uniform, falling back to scipy:RuntimeWarning"
+)
+@pytest.mark.parametrize("missing", ["dimension", "coordinate"])
+def test_roi_results_reopen_and_refresh_with_recorded_physical_vertices(
+    qtbot, manager_context, tmp_path, monkeypatch, missing
+) -> None:
+    scan = xr.DataArray(
+        np.arange(108.0).reshape(6, 6, 3),
+        dims=("angle", "eV", "hv"),
+        coords={
+            "angle": [0.0, 0.5, 1.0, 2.0, 3.0, 4.0],
+            "eV": np.arange(6.0),
+            "hv": [20.0, 21.0, 22.0],
+        },
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        plot = parent.slicer_area.main_image
+        plot.add_roi()
+        (roi,) = plot._roi_list
+        # Display indices 1.5 and 4 map to angles 0.75 and 3 on this grid.
+        roi.setPoints([(0.5, 0.5), (3.0, 0.5), (3.0, 4.5)], closed=True)
+        roi.setPos(1.0, 0.0)
+        path = ROIPathDialog(roi)
+        path._step_spin.setValue(0.25)
+        path._dim_name_line.setText("distance")
+        mask = ROIMaskDialog(roi)
+        mask._drop_check.setChecked(True)
+        for dialog in (path, mask):
+            qtbot.addWidget(dialog)
+            set_transform_launch_mode(dialog, "nest")
+            dialog.accept()
+        path_uid, mask_uid = parent._childtool_indices
+        plot.remove_roi(roi)
+        parent.slicer_area.replace_source_data(
+            scan.rename(angle="other")
+            if missing == "dimension"
+            else scan.drop_vars("angle")
+        )
+        workspace = tmp_path / "roi.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        for uid in (path_uid, mask_uid):
+            assert graph.is_stale(uid)
+            before = graph.current_revision(uid), graph.revision_ids
+            with pytest.raises(ValueError, match="angle"):
+                graph.refresh(uid)
+            assert graph.is_stale(uid)
+            assert (graph.current_revision(uid), graph.revision_ids) == before
+
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["scan"] = graph.data(key)
+            return "scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+
+        def check_results(source):
+            vertices = np.array([[0.75, 0.5], [3.0, 0.5], [3.0, 4.5]])
+            profile = erlab.analysis.interpolate.slice_along_path(
+                source,
+                vertices={"angle": [0.75, 3.0, 3.0, 0.75], "eV": [0.5, 0.5, 4.5, 0.5]},
+                step_size=0.25,
+                dim_name="distance",
+            )
+            masked = erlab.analysis.mask.mask_with_polygon(
+                source, vertices, dims=("angle", "eV"), drop=True
+            )
+            for uid, name, expected in (
+                (path_uid, "path_slice", profile),
+                (mask_uid, "masked", masked),
+            ):
+                child = manager._child_node(uid)
+                xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+                inputs.clear()
+                code = copy_full_code_for_uid(monkeypatch, manager, uid)
+                xr.testing.assert_identical(inputs["scan"], source)
+                result = _exec_generated_code(code, inputs)
+                xr.testing.assert_identical(result[name], expected)
+
+        check_results(scan)
+        updated = (
+            (scan + 100.0)
+            .assign_coords(angle=[0.0, 1.0, 1.5, 2.5, 3.5, 4.0], eV=scan.eV + 0.25)
+            .transpose("hv", "eV", "angle")
+        )
+        manager._node_for_target(0).slicer_area.replace_source_data(updated)
+        graph.refresh(path_uid)
+        assert not graph.is_stale(path_uid)
+        assert graph.is_stale(mask_uid)
+        graph.refresh(mask_uid)
+        assert not graph.is_stale(mask_uid)
+        check_results(updated)
 
 
 def test_manager_batch_selection_replace_qsel_remains_editable(

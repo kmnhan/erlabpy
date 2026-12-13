@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import typing
-from collections.abc import Mapping
 
 import numpy as np
 import pydantic
@@ -12,20 +11,22 @@ import erlab
 from erlab._provenance._calls import (
     Call,
     CallOperation,
+    InputRef,
     MetadataMethod,
     MetadataSetterOperation,
     SetAttribute,
 )
-from erlab._provenance._code import _TUPLE_MARKER
 from erlab._provenance._model import (
     ConsoleOperationPattern,
     ProvenanceFloatSequenceMapping,
+    ProvenanceHashablePair,
     ProvenanceHashableTuple,
-    ToolProvenanceOperation,
     _format_derivation_value,
 )
 
 if typing.TYPE_CHECKING:
+    from collections.abc import Hashable, Iterable, Mapping
+
     import xarray as xr
 
 
@@ -173,7 +174,26 @@ class KspaceConvertOperation(CallOperation):
         return f"Convert to momentum({_format_derivation_value(self.kwargs)})"
 
 
-class SliceAlongPathOperation(ToolProvenanceOperation):
+def _validate_roi_dimensions(
+    data: xr.DataArray, dims: Iterable[Hashable], required_coords: tuple[Hashable, ...]
+) -> None:
+    for dim in dims:
+        if dim not in data.dims:
+            raise ValueError(
+                f"ROI dimension {dim!r} is missing. Restore the dimension "
+                "or draw a new ROI on the available axes."
+            )
+    # xarray supplies positional indices when an explicit coordinate disappears.
+    # Keep those indices usable for ROIs drawn on axes without labels.
+    for dim in required_coords:
+        if dim not in data.coords or data.coords[dim].dims != (dim,):
+            raise ValueError(
+                f"Restore the {dim!r} coordinate before applying this ROI "
+                "or draw a new ROI on the current axes."
+            )
+
+
+class SliceAlongPathOperation(CallOperation):
     op: typing.Literal["slice_along_path"] = "slice_along_path"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -186,6 +206,9 @@ class SliceAlongPathOperation(ToolProvenanceOperation):
     vertices: ProvenanceFloatSequenceMapping = pydantic.Field(default_factory=dict)
     step_size: float
     dim_name: str
+    required_coords: ProvenanceHashableTuple = pydantic.Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @property
     def kwargs(self) -> dict[str, typing.Any]:
@@ -195,24 +218,39 @@ class SliceAlongPathOperation(ToolProvenanceOperation):
             "dim_name": self.dim_name,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.interpolate.slice_along_path(data, **self.kwargs)
+    def validate_input(self, data: xr.DataArray) -> None:
+        _validate_roi_dimensions(data, self.vertices, self.required_coords)
+        if not np.isfinite(self.step_size) or self.step_size <= 0:
+            raise ValueError("Enter a positive, finite step size for the path.")
+        if not self.dim_name.strip():
+            raise ValueError("Enter a name for the path dimension.")
+        if self.dim_name in data.dims or self.dim_name in data.coords:
+            raise ValueError(
+                f"The name {self.dim_name!r} is already in use. "
+                "Choose a new name for the path dimension."
+            )
+        lengths = {len(values) for values in self.vertices.values()}
+        if len(lengths) != 1 or min(lengths) < 2:
+            raise ValueError("Specify at least two path vertices on every ROI axis.")
+        if not all(np.isfinite(values).all() for values in self.vertices.values()):
+            raise ValueError("Use finite coordinates for the path vertices.")
+
+    def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        self.validate_input(operands["data"])
+        return super().evaluate(operands)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.interpolate.slice_along_path,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Slice Along ROI Path({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.interpolate.slice_along_path,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.interpolate",
-        )
 
-
-class MaskWithPolygonOperation(ToolProvenanceOperation):
+class MaskWithPolygonOperation(CallOperation):
     op: typing.Literal["mask_with_polygon"] = "mask_with_polygon"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -221,44 +259,49 @@ class MaskWithPolygonOperation(ToolProvenanceOperation):
             defaults={"invert": False, "drop": False},
         ),
     )
-    vertices: typing.Any
-    dims: ProvenanceHashableTuple
+    vertices: list[tuple[float, float]]
+    dims: ProvenanceHashablePair
     invert: bool = False
     drop: bool = False
+    required_coords: ProvenanceHashableTuple = pydantic.Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @pydantic.field_validator("vertices", mode="before")
     @classmethod
-    def _validate_vertices(cls, value: typing.Any) -> typing.Any:
-        return cls._validate_encoded_field(
-            value,
-            error="mask_with_polygon vertices must be array-like",
-            predicate=lambda encoded: (
-                isinstance(encoded, list)
-                or (isinstance(encoded, Mapping) and _TUPLE_MARKER in encoded)
-            ),
-        )
+    def _decode_vertices(cls, value: typing.Any) -> typing.Any:
+        # Earlier records can encode the entire polygon or individual pairs as tuples.
+        return cls._decode_stored_field(value)
 
     @property
     def kwargs(self) -> dict[str, typing.Any]:
         return {
-            "vertices": np.asarray(self._decode_stored_field(self.vertices)),
+            "vertices": np.asarray(self.vertices),
             "dims": self.dims,
             "invert": self.invert,
             "drop": self.drop,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.mask.mask_with_polygon(data, **self.kwargs)
+    def validate_input(self, data: xr.DataArray) -> None:
+        _validate_roi_dimensions(data, self.dims, self.required_coords)
+        if self.dims[0] == self.dims[1]:
+            raise ValueError("Use two different ROI dimensions for the polygon.")
+        # Older ROI dialogs also used two points to select a line.
+        if len(set(self.vertices)) < 2:
+            raise ValueError("Specify at least two distinct vertices for the mask.")
+        if not np.isfinite(self.vertices).all():
+            raise ValueError("Use finite coordinates for the polygon vertices.")
+
+    def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        self.validate_input(operands["data"])
+        return super().evaluate(operands)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.mask.mask_with_polygon,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Mask with ROI({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.mask.mask_with_polygon,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.mask",
-        )

@@ -546,6 +546,14 @@ def _check_even(arr) -> bool:
     return np.allclose(dif, dif[0])
 
 
+def _path_segment_counts(points: npt.NDArray, step_size: float) -> list[int]:
+    """Count the samples on each segment, excluding the final endpoint."""
+    return [
+        round(np.linalg.norm(p2 - p1) / step_size) - 1
+        for p1, p2 in itertools.pairwise(points)
+    ]
+
+
 def slice_along_path(
     darr: xr.DataArray,
     vertices: Mapping[Hashable, Sequence[float]],
@@ -648,11 +656,7 @@ def slice_along_path(
 
     points: npt.NDArray[np.floating] = np.array(list(vertex_arrays.values())).T
 
-    # Calculate number of points for each segment
-    num_points = [
-        round(np.linalg.norm(p2 - p1) / step_size) - 1
-        for p1, p2 in itertools.pairwise(points)
-    ]
+    num_points = _path_segment_counts(points, step_size)
     # Generate points for each segment
     segments = [
         np.linspace(points[i], points[i + 1], num, axis=-1, endpoint=False)

@@ -12,7 +12,8 @@ Shift uses the same sign for calculation and Python export. Twenty-three
 transforms and three display filters use the graph for one window or a
 batch of selected rows. For example, accepting a filter changes the
 input for the next Select Data update. Shift with an offset ImageTool
-still uses the original values.
+still uses the original values. A slice or mask from a region of interest
+(ROI) keeps the recorded vertices in axis coordinates when a grid changes.
 
 ## Migration status
 
@@ -47,11 +48,13 @@ selects its inputs and publishes the result?
 | Denoise | Uses `era.image.ml.denoise` with the selected model, grid and execution provider. | Checks each energy and angle plane and its chunks before inference. |
 | Remove Mesh | Uses `era.mesh.remove_mesh` and selects the corrected data or extracted mesh. | Checks the Fourier indices on each scan. Editing the output also changes the variable in copied Python. |
 | Convert to kspace | Applies coordinate assignments, geometry, calibration and conversion in order. | Resolves each scan separately. Keeps the steps together for editing and checks available memory before conversion. |
-| Other transforms | Nine operations still have separate definitions for execution and export. | Some actions, such as ROI selection and fitted edge correction, still compute first and compose history afterward. |
+| Slice Along ROI Path | `era.interpolate.slice_along_path` uses the recorded vertices, step size and path dimension. | Uses the displayed data. A closed path returns to the first vertex. |
+| Mask Data with ROI | `era.mask.mask_with_polygon` keeps the axis order, vertices, inversion and trimming options. | Applies the same polygon to the current grid on Refresh. |
+| Other transforms | Seven operation types remain outside the shared call and assignment classes. | Opening an associated coordinate and fitted edge correction still calculate first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-43 use the shared call or assignment classes. Twenty-six Manager actions use
+45 use the shared call or assignment classes. Twenty-eight Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
 Convert to kspace each count as one action. Three more actions use
@@ -149,8 +152,8 @@ The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
 are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
 Phase 1 is `cf618823b`, Phase 2 is `da07b1e27` and Phase 3 is `1fd9de7e0`.
-Phase 4 is `99b885ccb` and Phase 5 is `23c7efbe5`. Documentation counts
-exclude this plan.
+Phase 4 is `99b885ccb`, Phase 5 is `23c7efbe5` and Phase 6 is `0df64fa9c`.
+Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -168,6 +171,7 @@ exclude this plan.
 | Phase 4, display filters | 406 / 292 | 666 / 53 | 26 / 6 |
 | Phase 5, custom and uniform interpolation | 285 / 201 | 429 / 20 | 16 / 0 |
 | Phase 6, specialized transforms | 758 / 654 | 1003 / 66 | 29 / 0 |
+| ROI paths and polygon masks | 261 / 117 | 488 / 82 | 18 / 3 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -599,16 +603,61 @@ Local checks passed for 1,297 graph, provenance, replay and module tests,
 and five CUDA tests were skipped because CUDA was unavailable. GUI tests
 used PyQt6. The new Denoise dialog tests substitute the inference step.
 Ruff, import checks, mypy, test partition, plan links and the HTML build
-passed. The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
-cover both Qt bindings.
+passed. [Phase 6 CI](https://github.com/kmnhan/erlabpy/actions/runs/49101335684)
+passed on both Qt bindings.
+
+### 16. ROI paths and polygon masks (complete)
+
+The [ROI dialogs](../../src/erlab/interactive/imagetool/dialogs.py) capture
+the named axes and physical vertices when they open. On a nonuniform axis,
+the [plot](../../src/erlab/interactive/imagetool/plot_items.py) converts
+each handle position to an axis value, including any translation of the
+ROI. Both actions submit the displayed scan to the graph for a child,
+top-level window or replacement. They stay on the ROI menu because each
+uses a particular drawing. Moving or deleting it leaves the result intact.
+
+The [recorded operations](../../src/erlab/_provenance/_operations/_kspace.py)
+use one public call each for calculation and Python export. The history
+editor reads the saved vertices directly. A closed path stores its first
+vertex again at the end. Editing that vertex also updates the endpoint.
+The polygon keeps its column order even if the scan is transposed.
+
+- A descending axis now supplies a positive default step. The path dialog
+  checks the [sample counts](../../src/erlab/analysis/interpolate.py)
+  before accepting or copying a path. Reduce the step if it would skip
+  a vertex. The new dimension name must be unused.
+- A new polygon needs three distinct vertices. Earlier two-point masks
+  can still select a line. Older records with tuple vertices also replay.
+- Each new result records which axes had explicit coordinates. If a
+  calibration disappears, Refresh keeps the last result until the user
+  restores the coordinate. Axes that originally used positions still work.
+  Older records lack this information and retain their original behavior.
+
+The [placement tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+exercise both menu actions with an accepted filter. They cover cancellation,
+all three placements, executed Copy Full Code and edits on a stale result.
+The [workspace tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+remove the drawing and reopen both results with a missing dimension or
+coordinate. After recovery, each result refreshes independently on a
+transposed scan with a new nonuniform grid. The
+[operation tests](../../tests/interactive/imagetool/test_provenance.py)
+also compare execution and copied Python on NumPy and Dask arrays.
+
+Local checks passed for 1,314 graph, provenance, replay and module tests,
+99 analysis tests, 33 ImageTool tests and 83 Manager tests. GUI tests used
+PyQt6. Ruff, import checks, mypy, the test partition, plan links and the
+HTML build passed.
+The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
+both Qt bindings.
 
 ### Next work
 
-The six dialog phases are complete. Next, migrate the two ROI actions
-together. Record the path or polygon in physical coordinates and check
-the result after axis changes, Refresh and workspace reopen. Keep fitted
-edge correction with the fit and code approval work. The remaining
-callers and the conditions for retiring compatibility code are listed below.
+The six dialog phases and the ROI actions are complete. Next, migrate
+**New Window** and **Open Associated Coordinate** together. They share
+[one window launcher](../../src/erlab/interactive/imagetool/plot_items.py).
+Keep the distinction between a full coordinate and the displayed profile.
+Check cursor selection, binning, filters, Refresh and workspace reopen.
+Keep fitted edge correction with the fit and code approval work.
 
 ## Review priorities
 
@@ -755,7 +804,7 @@ may serve a legacy reader. It must never choose the inputs for a migrated action
 
 | Group | Behavior that establishes completion |
 | --- | --- |
-| Other transforms | Migrate ROI paths and masks, coordinate selection and ordering, missing value replacement and chunking. Retire separate execution and export methods where a shared call applies. |
+| Other transforms | Migrate plot selections and associated coordinates, missing value replacement and chunking. Keep coordinate order cleanup with the schema-v2 reader until its retirement. |
 | Selections, filters and metadata | Preserve cursor selection, binning, associated coordinates and dimension order. Record accepted filters separately from source data. A preview leaves the accepted result intact. Restore an editable group from any member. Paste and edit affect only the selected branch. |
 | File, notebook, server and watched inputs | Capture each replacement once with its effective metadata and display filter. Preserve file selections across Dataset, DataTree and sequence loads. A growing acquisition must remain responsive during slicing and publication. |
 | Console | A window handle is live. A calculated result retains its inputs. Editing a `.data` snapshot is independent. Item assignment records an edit. Assigning a plain array creates a checkpoint. Assigning a recorded result preserves its history. Cover `xr`, `era`, repeated operands and `tools.apply`. |

@@ -3943,6 +3943,130 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     return namespace[name]
 
 
+@pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
+@pytest.mark.parametrize("action", ["path", "mask"])
+def test_roi_submits_filtered_scan_and_edits_saved_vertices(
+    interpolation_tools, monkeypatch, accept_dialog, placement, action
+):
+    manager, source, _ = interpolation_tools
+    area = source.slicer_area
+    raw = (area.displayed_data**2).assign_coords(x=[0.0, 0.5, 2.0])
+    area.replace_source_data(raw)
+    area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+    displayed = raw - raw.min("x")
+    graph = manager._operations.graph
+    before = graph.entry_ids, graph.revision_ids
+    plot = area.main_image
+    plot.add_roi()
+    (roi,) = plot._roi_list
+    # The first handle maps from display index 1 to x = 0.5.
+    roi.setPoints([(1, 0), (2, 0), (2, 3)], closed=True)
+    menu = roi.getMenu()
+    trigger = (
+        menu.slice_path_act.trigger if action == "path" else menu.mask_roi_act.trigger
+    )
+    name = "path_slice" if action == "path" else "masked"
+
+    def configure(dialog):
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData(placement)
+        )
+        if action == "path":
+            dialog._step_spin.setValue(0.125)
+            dialog._dim_name_line.setText("distance")
+        else:
+            dialog._drop_check.setChecked(True)
+
+    accept_dialog(
+        trigger, pre_call=configure, accept_call=lambda dialog: dialog.reject()
+    )
+    assert (graph.entry_ids, graph.revision_ids) == before
+    assert not source._childtool_indices
+    xr.testing.assert_identical(area.displayed_data, displayed)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "erlab.interactive.imagetool.dialogs.DataTransformDialog.process_data",
+            lambda *_: pytest.fail("Applied ROI outside the graph"),
+        )
+        accept_dialog(trigger, pre_call=configure)
+    if placement == "replace":
+        result = source
+        assert area._accepted_filter_provenance_operation is None
+    else:
+        result = (
+            manager._child_node(source._childtool_indices[0])
+            if placement == "nest"
+            else manager._node_for_target(2)
+        )
+        assert graph.followed_entries(result.uid) == {source.uid}
+        plot.clear_rois()
+
+    ((slot, recorded),) = graph.revision(
+        graph.source_revision(result.uid)
+    ).producer.inputs
+    assert slot == "data"
+    xr.testing.assert_identical(graph.data(recorded), displayed)
+    if placement != "replace":
+        assert graph.current_revision(source.uid) == recorded
+
+    def check(first, input_id, scan, *, edited=False):
+        producer = graph.revision(graph.source_revision(result.uid)).producer
+        assert producer.inputs == (("data", input_id),)
+        assert producer.operation.required_coords == ("x", "y")
+        if action == "path":
+            expected = erlab.analysis.interpolate.slice_along_path(
+                scan,
+                {"x": [first, 2, 2, first], "y": [0, 0, 3, 0]},
+                step_size=0.125,
+                dim_name="distance",
+            )
+        else:
+            expected = erlab.analysis.mask.mask_with_polygon(
+                scan,
+                np.array([[first, 0], [2, 0], [2, 3]]),
+                dims=("x", "y"),
+                drop=True,
+                invert=edited,
+            )
+        xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+        _assert_transform_copy(manager, result, name, expected, monkeypatch)
+
+    check(0.5, recorded, displayed)
+    if placement != "nest":
+        return
+
+    # Change the live grid after removing the drawn ROI. Editing must use the
+    # original input and leave this newer grid pending for Refresh.
+    area.replace_source_data(raw.assign_coords(x=[0.0, 1.0, 2.0]))
+    assert graph.is_stale(result.uid)
+    manager._set_metadata_node(result)
+    row = next(
+        row
+        for row in result.derivation_display_rows
+        if row.application_id == graph.source_revision(result.uid)
+    )
+
+    def edit(dialog):
+        assert dialog._vertex_table.rowCount() == 3
+        assert float(dialog._vertex_table.item(0, 0).text()) == 0.5
+        dialog._vertex_table.item(0, 0).setText("0")
+        if action == "mask":
+            assert dialog._drop_check.isChecked()
+            dialog._invert_check.setChecked(True)
+        else:
+            assert dialog._closed_check.isChecked()
+
+    editor = manager._provenance_edit_controller
+    assert editor.can_edit_row(row) == (True, "")
+    accept_dialog(lambda: editor.edit_row(row), pre_call=edit)
+    check(0.0, recorded, displayed, edited=True)
+    assert graph.is_stale(result.uid)
+    assert graph.followed_entries(result.uid) == {source.uid}
+    graph.refresh(result.uid)
+    assert not graph.is_stale(result.uid)
+    check(0.0, graph.current_revision(source.uid), area.displayed_data, edited=True)
+
+
 def _transform_call_target(operation):
     if isinstance(operation, ImageDerivativeOperation):
         return getattr(erlab.analysis.image, operation.method)

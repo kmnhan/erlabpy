@@ -10790,103 +10790,147 @@ def test_itool_roi_lifecycle(qtbot) -> None:
 
 def test_itool_roi_dialogs(qtbot, monkeypatch) -> None:
     data = xr.DataArray(
-        np.arange(25).reshape((5, 5)).astype(float),
-        dims=["x", "y"],
-        coords={
-            "x": np.array([0.1, 0.4, 0.55, 0.65, 0.95]),
-            "y": np.linspace(-1.0, 1.0, 5),
-        },
+        np.arange(25.0).reshape(5, 5),
+        dims=("x", "y"),
+        coords={"x": [0.1, 0.4, 0.55, 0.65, 0.95], "y": np.linspace(1.0, 0.6, 5)},
+        name="scan",
     )
     win = itool(data, execute=False)
     qtbot.addWidget(win)
+    plot = win.slicer_area.main_image
+    plot.add_roi()
+    (roi,) = plot._roi_list
+    roi.setPoints([(0, 1.0), (2, 0.8), (4, 0.7)], closed=True)
 
-    plot_item = win.slicer_area.main_image
-    plot_item.add_roi()
-    roi = plot_item._roi_list[0]
-
-    array_slicer = win.slicer_area.array_slicer
-    x_axis, y_axis = plot_item.display_axis
-    roi_points = [
-        (
-            float(array_slicer.coords_uniform[x_axis][idx]),
-            float(array_slicer.coords_uniform[y_axis][idy]),
-        )
-        for idx, idy in [(0, 0), (2, 2), (4, 3)]
-    ]
-    roi.setPoints(roi_points, closed=True)
-    assert roi.closed
-
-    vertices = roi._get_vertices()
-
-    path_dialog = ROIPathDialog(roi)
-    qtbot.addWidget(path_dialog)
-    path_dialog._dim_name_line.setText("trace_dim")
-
-    path_calls: dict[str, object] = {}
-
-    def fake_slice(data_arg, **kwargs):
-        path_calls["data"] = data_arg
-        path_calls["params"] = kwargs
-        return data_arg
-
-    fake_slice.__name__ = "slice_along_path"
-
-    monkeypatch.setattr(
-        erlab.analysis.interpolate, "slice_along_path", fake_slice, raising=False
+    path = ROIPathDialog(roi)
+    qtbot.addWidget(path)
+    assert path._step_spin.value() == pytest.approx(0.1)
+    path._dim_name_line.setText("trace_dim")
+    expected_path = erlab.analysis.interpolate.slice_along_path(
+        data,
+        vertices={"x": [0.1, 0.55, 0.95, 0.1], "y": [1.0, 0.8, 0.7, 1.0]},
+        step_size=0.1,
+        dim_name="trace_dim",
     )
+    mask = ROIMaskDialog(roi)
+    qtbot.addWidget(mask)
+    mask._invert_check.setChecked(True)
+    mask._drop_check.setChecked(True)
+    expected_mask = erlab.analysis.mask.mask_with_polygon(
+        data,
+        np.array([[0.1, 1.0], [0.55, 0.8], [0.95, 0.7]]),
+        dims=("x", "y"),
+        invert=True,
+        drop=True,
+    )
+    copied = []
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    for dialog, expected in ((path, expected_path), (mask, expected_mask)):
+        xr.testing.assert_identical(dialog.process_data(data), expected)
+        dialog.copy_button.click()
+        xr.testing.assert_identical(_exec_data_fragment(data, copied.pop()), expected)
+    win.close()
 
-    result = path_dialog.process_data(win.slicer_area.data)
-    assert result is win.slicer_area.data
 
-    expected_vertices = {
-        dim: [*list(values), values[0]] for dim, values in vertices.items()
+def test_invalid_roi_keeps_data_and_clipboard(qtbot, monkeypatch) -> None:
+    data = xr.DataArray(np.arange(25.0).reshape(5, 5), dims=("x", "y"))
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    plot = win.slicer_area.main_image
+    plot.add_roi()
+    (roi,) = plot._roi_list
+    roi.setPoints([(0, 0), (3, 2)], closed=False)
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *args: warnings.append(args[2])
+    )
+    copied = []
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    mask = ROIMaskDialog(roi)
+    path = ROIPathDialog(roi)
+    for dialog in (mask, path):
+        qtbot.addWidget(dialog)
+        _set_combo_data(dialog.launch_mode_combo, "replace")
+    for dialog, name in ((mask, None), (path, ""), (path, "x")):
+        if name is not None:
+            path._dim_name_line.setText(name)
+        dialog.copy_button.click()
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+        assert len(warnings) == 2
+        warnings.clear()
+        assert not copied
+        xr.testing.assert_identical(win.slicer_area.displayed_data, data)
+    path._dim_name_line.setText("distance")
+    path._step_spin.setValue(3.0)
+    path.accept()
+    assert path.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert len(warnings) == 1
+    path._step_spin.setValue(0.25)
+    expected = erlab.analysis.interpolate.slice_along_path(
+        data, {"x": [0, 3], "y": [0, 2]}, step_size=0.25, dim_name="distance"
+    )
+    path.accept()
+    assert path.result() == QtWidgets.QDialog.DialogCode.Accepted
+    xr.testing.assert_identical(win.slicer_area.displayed_data, expected)
+    win.close()
+
+
+def test_roi_history_edits_exact_physical_vertices(qtbot, monkeypatch) -> None:
+    data = xr.DataArray(
+        np.arange(25.0).reshape(5, 5),
+        dims=("x", "y"),
+        coords={"x": [0.0, 0.1, 0.3, 0.8, 1.5], "y": np.arange(5)},
+    )
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    plot = win.slicer_area.main_image
+    plot.add_roi()
+    (roi,) = plot._roi_list
+    roi.setPoints([(0, 0), (2, 1), (4, 3)], closed=False)
+    path = ROIPathDialog(roi)
+    qtbot.addWidget(path)
+    path._step_spin.setValue(np.nextafter(0.125, 1.0))
+    saved = path.source_transform_operation()
+    plot.clear_rois()
+    editor = ROIPathDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(editor)
+    editor.restore_transform_operation(saved)
+    assert editor.source_transform_operation() == saved
+    assert not editor._closed_check.isChecked()
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *args: warnings.append(args[2])
+    )
+    editor._vertex_table.item(1, 0).setText("invalid")
+    editor.accept()
+    assert editor.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert len(warnings) == 1
+    editor._vertex_table.item(1, 0).setText("0.2")
+    editor._closed_check.setChecked(True)
+    editor.accept()
+    assert editor.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert editor.source_transform_operation().vertices == {
+        "x": [0.0, 0.2, 1.5, 0.0],
+        "y": [0.0, 1.0, 3.0, 0.0],
     }
+    win.close()
 
-    assert path_calls["data"] is win.slicer_area.data
-    assert path_calls["params"]["dim_name"] == "trace_dim"
-    assert np.isclose(path_calls["params"]["step_size"], path_dialog._step_spin.value())
-    assert path_calls["params"]["vertices"] == expected_vertices
-    for dim in expected_vertices:
-        assert path_calls["params"]["vertices"][dim][-1] == expected_vertices[dim][0]
 
-    path_code = path_dialog.make_code()
-    assert "era.interpolate.slice_along_path" in path_code
-    assert 'dim_name="trace_dim"' in path_code
-
-    mask_dialog = ROIMaskDialog(roi)
-    qtbot.addWidget(mask_dialog)
-    mask_dialog._invert_check.setChecked(True)
-    mask_dialog._drop_check.setChecked(True)
-
-    mask_calls: dict[str, object] = {}
-
-    def fake_mask(data_arg, **kwargs):
-        mask_calls["data"] = data_arg
-        mask_calls["params"] = kwargs
-        return data_arg
-
-    fake_mask.__name__ = "mask_with_polygon"
-
-    monkeypatch.setattr(
-        erlab.analysis.mask, "mask_with_polygon", fake_mask, raising=False
+def test_roi_history_keeps_legacy_two_point_mask(qtbot) -> None:
+    data = _restore_dialog_data()
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    saved = parse_tool_provenance_operation(
+        {"op": "mask_with_polygon", "dims": ["y", "x"], "vertices": [[0, 0], [3, 3]]}
     )
-
-    mask_dialog.process_data(win.slicer_area.data)
-
-    expected_vertices_array = np.column_stack(tuple(vertices.values()))
-    np.testing.assert_allclose(
-        mask_calls["params"]["vertices"], expected_vertices_array
+    editor = ROIMaskDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(editor)
+    editor.restore_transform_operation(saved)
+    assert editor.source_transform_operation() == saved
+    xr.testing.assert_identical(
+        _exec_data_fragment(data, editor.make_code()), saved.apply(data)
     )
-    assert mask_calls["params"]["dims"] == tuple(vertices.keys())
-    assert mask_calls["params"]["invert"] is True
-    assert mask_calls["params"]["drop"] is True
-
-    mask_code = mask_dialog.make_code()
-    assert "era.mask.mask_with_polygon" in mask_code
-    assert "vertices=np.array(" in mask_code
-    assert "invert=True" in mask_code
-    assert "drop=True" in mask_code
-
     win.close()
 
 
@@ -12719,6 +12763,8 @@ def test_restore_transform_operation_ignores_unrelated_operations(qtbot) -> None
     qtbot.addWidget(win)
     dialogs = [
         imagetool_dialogs.DataTransformDialog(win.slicer_area),
+        ROIMaskDialog(win.slicer_area, provenance_edit_mode=True),
+        ROIPathDialog(win.slicer_area, provenance_edit_mode=True),
         RotationDialog(win.slicer_area),
         AggregateDialog(win.slicer_area),
         InterpolationDialog(win.slicer_area),

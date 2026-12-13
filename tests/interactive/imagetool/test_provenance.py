@@ -2213,6 +2213,137 @@ def test_roi_operation_derivation_labels() -> None:
     assert mask_operation.derivation_label().startswith("Mask with ROI(")
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Dimension.*not uniform, falling back to scipy:RuntimeWarning"
+)
+@pytest.mark.parametrize("action", ["path", "mask"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_roi_calls_preserve_physical_vertices_on_new_axes(action, lazy) -> None:
+    data = xr.DataArray(
+        np.arange(60.0).reshape(2, 5, 6),
+        dims=("scan", "angle", "|eV|"),
+        coords={"angle": [-1.5, -0.3, 0.1, 1.3, 2.0], "|eV|": [5, 4, 3, 2, 1, 0]},
+        name="spectrum",
+    )
+    if lazy:
+        data = data.chunk({"scan": 1})
+    # Column order follows the displayed axes. The first vertex lies just above 1.
+    vertices = np.array(
+        [[np.nextafter(1.0, 2.0), -1.5], [4.0, -1.5], [4.0, 2.0], [1.0, 2.0]]
+    )
+    dims = ("|eV|", "angle")
+    if action == "path":
+        function = erlab.analysis.interpolate.slice_along_path
+        params = {
+            "vertices": dict(zip(dims, vertices.T.tolist(), strict=True)),
+            "step_size": 0.3,
+            "dim_name": "distance",
+        }
+    else:
+        function = erlab.analysis.mask.mask_with_polygon
+        params = {"vertices": vertices, "dims": dims, "invert": True, "drop": True}
+    operation = operation_from_console_call(
+        ConsoleCall(
+            func=function,
+            kwargs=params,
+            display_code=f"{function.__name__}(data, **params)",
+            has_extra_tracked_inputs=False,
+            receiver_data=data,
+        )
+    )
+    assert operation is not None
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    code = restored.replay_code("data", output_name="result")
+    for scan in (data, data.transpose().assign_coords(angle=data.angle * 1.2)):
+        expected = function(scan, **params)
+        copied = _exec_generated_code(
+            code, {"era": erlab.analysis, "np": np, "data": scan}
+        )
+        xr.testing.assert_identical(restored.apply(scan), expected)
+        xr.testing.assert_identical(copied["result"], expected)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        SliceAlongPathOperation(
+            vertices={"x": [0, 2], "y": [0, 2]},
+            step_size=0.25,
+            dim_name="distance",
+            required_coords=("x",),
+        ),
+        MaskWithPolygonOperation(
+            vertices=[(0, 0), (2, 0), (0, 2)], dims=("x", "y"), required_coords=("x",)
+        ),
+    ],
+)
+def test_roi_requires_only_original_dimension_coordinates(operation) -> None:
+    data = _base_data().drop_vars("y")
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    copied = _exec_generated_code(
+        restored.replay_code("data", output_name="result"),
+        {"era": erlab.analysis, "np": np, "data": data},
+    )
+    xr.testing.assert_identical(restored.apply(data), copied["result"])
+    with pytest.raises(ValueError, match="'x' coordinate"):
+        restored.apply(data.drop_vars("x"))
+    # The old dimension remains as an auxiliary coordinate after a swap.
+    with pytest.raises(ValueError, match="dimension 'x'"):
+        restored.apply(data.swap_dims({"x": "x_alt"}))
+
+
+@pytest.mark.parametrize("container", [tuple, list])
+def test_roi_legacy_mask_replays_encoded_vertex_pairs(container) -> None:
+    data = _base_data().drop_vars(["x", "y"])
+    points = container([(0.0, 0.0), (2.0, 2.0)])
+    operation = parse_tool_provenance_operation(
+        {
+            "op": "mask_with_polygon",
+            "vertices": encode_provenance_value(points),
+            "dims": encode_provenance_value(("x", "y")),
+        }
+    )
+    expected = erlab.analysis.mask.mask_with_polygon(
+        data, np.asarray(points), dims=("x", "y")
+    )
+    xr.testing.assert_identical(operation.apply(data), expected)
+
+
+@pytest.mark.parametrize("name", [" ", "x", "z", "x_alt"])
+def test_roi_path_requires_a_new_dimension_name(name) -> None:
+    operation = SliceAlongPathOperation(
+        vertices={"x": [0, 2], "y": [10, 12]}, step_size=0.25, dim_name=name
+    )
+    with pytest.raises(ValueError, match="path dimension"):
+        operation.apply(_base_data())
+
+
+@pytest.mark.parametrize("step", [np.nan, np.inf, 0.0, -0.25])
+def test_roi_path_requires_a_positive_finite_step(step) -> None:
+    operation = SliceAlongPathOperation(
+        vertices={"x": [0, 2], "y": [10, 12]}, step_size=step, dim_name="s"
+    )
+    with pytest.raises(ValueError, match="step size"):
+        operation.apply(_base_data())
+
+
+def test_roi_rejects_invalid_vertices() -> None:
+    data = _base_data()
+    for vertices in ({}, {"x": [0]}, {"x": [0, 1], "y": [0]}, {"x": [0, np.inf]}):
+        operation = SliceAlongPathOperation(
+            vertices=vertices, step_size=0.25, dim_name="s"
+        )
+        with pytest.raises(ValueError, match="vertices"):
+            operation.apply(data)
+    for pairs in ([], [(0, 0), (0, 0)], [(0, 0), (1, np.nan)]):
+        with pytest.raises(ValueError, match="vertices"):
+            MaskWithPolygonOperation(vertices=pairs, dims=("x", "y")).apply(data)
+    with pytest.raises(ValidationError):
+        MaskWithPolygonOperation(vertices=[(0, 0), (1,)], dims=("x", "y"))
+    with pytest.raises(ValueError, match="different"):
+        MaskWithPolygonOperation(vertices=[(0, 0), (1, 1)], dims=("x", "x")).apply(data)
+
+
 def test_operations_expression_code_chains_without_relay_assignments() -> None:
     data = _base_data().assign_coords(scale=("x", [1.0, 2.0, 3.0]))
     operations = (
