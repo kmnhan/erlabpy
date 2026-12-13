@@ -181,7 +181,7 @@ class DenoiseOperation(ToolProvenanceOperation):
         )
 
 
-class RotateOperation(ToolProvenanceOperation):
+class RotateOperation(CallOperation):
     op: typing.Literal["rotate"] = "rotate"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -223,21 +223,15 @@ class RotateOperation(ToolProvenanceOperation):
             "order": self.order,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.transform.rotate(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.rotate,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Rotate({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.rotate,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.transform",
-        )
 
 
 ShiftMode = typing.Literal[
@@ -1331,7 +1325,7 @@ class ThinOperation(ToolProvenanceOperation):
         )
 
 
-class SymmetrizeOperation(ToolProvenanceOperation):
+class SymmetrizeOperation(CallOperation):
     op: typing.Literal["symmetrize"] = "symmetrize"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -1366,24 +1360,18 @@ class SymmetrizeOperation(ToolProvenanceOperation):
             "part": self.part,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.transform.symmetrize(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.symmetrize,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Symmetrize({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.symmetrize,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.transform",
-        )
 
-
-class SymmetrizeNfoldOperation(ToolProvenanceOperation):
+class SymmetrizeNfoldOperation(CallOperation):
     op: typing.Literal["symmetrize_nfold"] = "symmetrize_nfold"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -1429,21 +1417,15 @@ class SymmetrizeNfoldOperation(ToolProvenanceOperation):
             "order": self.order,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.transform.symmetrize_nfold(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.symmetrize_nfold,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Rotational Symmetrize({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.symmetrize_nfold,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.transform",
-        )
 
 
 class CorrectWithEdgeOperation(ToolProvenanceOperation):

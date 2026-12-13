@@ -4348,7 +4348,7 @@ def test_select_coord_operation_round_trips_and_applies() -> None:
     xr.testing.assert_identical(spec.apply(data), data.coords["temp"])
 
 
-def test_tool_provenance_remaining_operation_and_display_branches(monkeypatch) -> None:
+def test_tool_provenance_remaining_operation_and_display_branches() -> None:
     data = _base_data()
 
     xr.testing.assert_identical(
@@ -4388,27 +4388,15 @@ def test_tool_provenance_remaining_operation_and_display_branches(monkeypatch) -
         "derived = derived.thin(2)"
     )
 
-    monkeypatch.setattr(
-        erlab.interactive.utils,
-        "generate_code",
-        lambda *_args, assign=None, **_kwargs: (
-            "generated()" if assign is None else f"{assign} = generated()"
-        ),
-    )
-    assert (
-        RotateOperation(angle=45.0, axes=("x", "y"), center=(0.0, 0.0))
-        .derivation_entry()
-        .code
-        == "derived = generated()"
-    )
-    assert (
-        SymmetrizeOperation(dim="x", center=0.0).derivation_entry().code
-        == "derived = generated()"
-    )
-    assert (
-        SymmetrizeNfoldOperation(fold=4, axes=("x", "y")).derivation_entry().code
-        == "derived = generated()"
-    )
+    for operation in (
+        RotateOperation(angle=45.0, axes=("y", "x"), center=(11.0, 1.0)),
+        SymmetrizeOperation(dim="x", center=1.0),
+        SymmetrizeNfoldOperation(fold=4, axes=("y", "x"), center={"x": 1.0, "y": 11.0}),
+    ):
+        code = operation.derivation_entry().code
+        assert code is not None
+        namespace = _exec_generated_code(code, {"derived": data, "era": erlab.analysis})
+        xr.testing.assert_identical(namespace["derived"], operation.apply(data))
     symmetrize_nfold_payload = SymmetrizeNfoldOperation(
         fold=4, axes=("x", "y"), center=(0.0, 0.0)
     ).model_dump(mode="json")

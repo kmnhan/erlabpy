@@ -970,6 +970,39 @@ class DataTransformDialog(_DataManipulationDialog):
             )
         return manager, target
 
+    # Single-input dialogs opt into graph submission with their output name.
+    _graph_output_name: typing.ClassVar[str | None] = None
+
+    def _submit_transform(
+        self,
+        manager: ImageToolManager,
+        operation: ToolProvenanceOperation,
+        *,
+        data: Follow,
+        output_name: str,
+        **inputs: Follow,
+    ) -> None:
+        def make_window(result: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
+            tool = erlab.interactive.itool(
+                manager=False,
+                _in_manager=True,
+                _defer_initial_update=False,
+                auto_compute=False,
+                **self._itool_kwargs(result),
+            )
+            if tool is None:
+                raise RuntimeError("Could not create the transformed ImageTool.")
+            return typing.cast("erlab.interactive.imagetool.ImageTool", tool)
+
+        manager._operations.submit(
+            operation,
+            {"data": data, **inputs},
+            placement=self.launch_mode,
+            destination=None if self.launch_mode == "detach" else data.entry_id,
+            make_window=make_window,
+            output_name=output_name,
+        )
+
     @QtCore.Slot()
     def accept(self) -> None:
         if self.is_provenance_edit_mode:
@@ -994,14 +1027,27 @@ class DataTransformDialog(_DataManipulationDialog):
             self.preflight_data(input_data)
             manager, target = self._manager_target()
             source_spec = None
-            if (
-                manager is not None
-                and target is not None
-                and self.launch_mode == "replace"
-            ):
+            if manager is not None and target is not None:
                 node = manager._node_for_target(target)
-                graph = manager._operations.graph
-                if graph.has_recipe(node.uid):
+                replacing = self.launch_mode == "replace"
+                # Replacing a legacy live child must extend its parent binding.
+                # The graph currently sees only a checkpoint for that child.
+                if self._graph_output_name is not None and not (
+                    replacing and node.has_source_binding
+                ):
+                    (operation,) = self.source_operations()
+                    self._submit_transform(
+                        manager,
+                        operation,
+                        data=Follow(node.uid, "displayed"),
+                        output_name=self._graph_output_name,
+                    )
+                    if replacing:
+                        self.slicer_area.sigDataEdited.emit()
+                    super().accept()
+                    return
+
+                if replacing and manager._operations.graph.has_recipe(node.uid):
                     source_spec = self.source_spec_for_data(input_data)
                     operations = source_spec.operations
                     if (
@@ -1012,7 +1058,7 @@ class DataTransformDialog(_DataManipulationDialog):
                             for op in operations
                         )
                     ):
-                        graph.append_operations(
+                        manager._operations.graph.append_operations(
                             node.uid, operations, input_role="displayed"
                         )
                         self.slicer_area.sigDataEdited.emit()
@@ -2225,6 +2271,7 @@ class KspaceConversionDialog(DataTransformDialog):
 class RotationDialog(DataTransformDialog):
     enable_copy = True
     operation_types = (RotateOperation,)
+    _graph_output_name = "rotated"
 
     @property
     def _rotate_params(self) -> dict[str, typing.Any]:
@@ -3665,23 +3712,11 @@ class InterpolationDialog(DataTransformDialog):
                 "top-level result."
             )
 
-        def make_window(data: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
-            tool = erlab.interactive.itool(
-                manager=False, auto_compute=False, **self._itool_kwargs(data)
-            )
-            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
-                raise TypeError("Expected an interpolated ImageTool.")
-            return tool
-
-        manager._operations.submit(
+        self._submit_transform(
+            manager,
             operation,
-            {
-                "data": Follow(current_node.uid, "displayed"),
-                "target": Follow(uid, "displayed"),
-            },
-            placement=self.launch_mode,
-            destination=None if self.launch_mode == "detach" else current_node.uid,
-            make_window=make_window,
+            data=Follow(current_node.uid, "displayed"),
+            target=Follow(uid, "displayed"),
             output_name="interpolated",
         )
 
@@ -4947,6 +4982,7 @@ class SymmetrizeDialog(DataTransformDialog):
     title = "Symmetrize"
     enable_copy = True
     operation_types = (SymmetrizeOperation,)
+    _graph_output_name = "symmetrized"
 
     def setup_widgets(self) -> None:
         dim_group = QtWidgets.QGroupBox("Mirror plane")
@@ -5071,6 +5107,7 @@ class SymmetrizeNfoldDialog(DataTransformDialog):
     title = "Rotational Symmetrize"
     enable_copy = True
     operation_types = (SymmetrizeNfoldOperation,)
+    _graph_output_name = "symmetrized"
 
     @property
     def _params(self) -> dict[str, typing.Any]:
@@ -5578,17 +5615,6 @@ class ShiftDialog(DataTransformDialog):
             super().accept()
             return
 
-        def make_window(data: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
-            tool = typing.cast(
-                "erlab.interactive.imagetool.ImageTool | None",
-                erlab.interactive.itool(
-                    manager=False, auto_compute=False, **self._itool_kwargs(data)
-                ),
-            )
-            if tool is None:
-                raise RuntimeError("Could not create the shifted ImageTool.")
-            return tool
-
         try:
             manager, current_node = self._current_manager_context()
             selected_uid = self.shift_tool_selector.current_uid
@@ -5610,15 +5636,11 @@ class ShiftDialog(DataTransformDialog):
                 )
                 return
 
-            manager._operations.submit(
+            self._submit_transform(
+                manager,
                 self._bound_shift_operation(),
-                {
-                    "data": Follow(current_node.uid, "source"),
-                    "shift": Follow(selected_uid, "source"),
-                },
-                placement=self.launch_mode,
-                destination=None if self.launch_mode == "detach" else current_node.uid,
-                make_window=make_window,
+                data=Follow(current_node.uid, "source"),
+                shift=Follow(selected_uid, "source"),
                 output_name="shifted",
             )
         except (KeyError, TypeError, ValueError) as exc:

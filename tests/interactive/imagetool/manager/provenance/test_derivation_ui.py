@@ -43,7 +43,10 @@ from erlab._provenance._operations import (
     NormalizeOperation,
     QSelAggregationOperation,
     RenameOperation,
+    RotateOperation,
     ScriptCodeOperation,
+    SymmetrizeNfoldOperation,
+    SymmetrizeOperation,
 )
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import (
@@ -52,6 +55,11 @@ from erlab.interactive.imagetool._provenance._execution import (
 )
 from erlab.interactive.imagetool._provenance._trust import (
     script_replay_source_input_names,
+)
+from erlab.interactive.imagetool.dialogs import (
+    RotationDialog,
+    SymmetrizeDialog,
+    SymmetrizeNfoldDialog,
 )
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as manager_provenance_controller,
@@ -3872,6 +3880,220 @@ def test_aggregate_replace_keeps_live_interpolation(qtbot, manager_context):
         xr.testing.assert_identical(
             result.data_for_role("displayed"), updated.interp_like(grid).qsel.mean("x")
         )
+
+
+def _assert_transform_copy(manager, result, name, expected, monkeypatch):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    manager._set_metadata_node(result)
+    namespace = {}
+    copied = []
+
+    def checkpoint(key, _reserved):
+        variable = f"input_{len(namespace)}"
+        namespace[variable] = ToolsNamespace(manager).checkpoint(key)
+        return variable
+
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    manager._metadata_copy_full_action.trigger()
+    (code,) = copied
+    exec(code, namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace[name], expected)
+
+
+@pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
+@pytest.mark.parametrize(
+    ("dialog_type", "operation", "output_name"),
+    [
+        (
+            RotationDialog,
+            RotateOperation(
+                angle=35, axes=("x", "y"), center=(1, 2), reshape=False, order=3
+            ),
+            "rotated",
+        ),
+        (
+            SymmetrizeDialog,
+            SymmetrizeOperation(dim="y", center=2, average=True, mode="valid"),
+            "symmetrized",
+        ),
+        (
+            SymmetrizeNfoldDialog,
+            SymmetrizeNfoldOperation(
+                fold=3, axes=("x", "y"), center={"y": 2, "x": 1}, reshape=False
+            ),
+            "symmetrized",
+        ),
+    ],
+)
+def test_transform_submits_displayed_input_once(
+    qtbot,
+    interpolation_tools,
+    monkeypatch,
+    placement,
+    dialog_type,
+    operation,
+    output_name,
+):
+    from erlab._provenance._calls import Call
+
+    manager, source, _ = interpolation_tools
+    area = source.slicer_area
+    raw = area.displayed_data
+    area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+    displayed = raw - raw.min("x")
+    xr.testing.assert_identical(area.displayed_data, displayed)
+    dialog = dialog_type(area)
+    qtbot.addWidget(dialog)
+    dialog.restore_transform_operation(operation)
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData(placement)
+    )
+
+    transform = getattr(erlab.analysis.transform, operation.op)
+    expected = transform(displayed, **operation.kwargs)
+    evaluate = Call.evaluate
+    inputs = []
+
+    def record_call(call, operands):
+        if call.target is transform:
+            inputs.append(operands["data"])
+        return evaluate(call, operands)
+
+    monkeypatch.setattr(Call, "evaluate", record_call)
+    edits = []
+    area.sigDataEdited.connect(lambda: edits.append(True))
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert edits == ([True] if placement == "replace" else [])
+    (evaluated,) = inputs
+    xr.testing.assert_identical(evaluated, displayed)
+    if placement == "replace":
+        result = source
+        assert area._accepted_filter_provenance_operation is None
+    elif placement == "nest":
+        (child_uid,) = source._childtool_indices
+        result = manager._child_node(child_uid)
+    else:
+        result = manager._node_for_target(2)
+    graph = manager._operations.graph
+    producer = graph.revision(graph.source_revision(result.uid)).producer
+    assert producer.operation == operation
+    if placement != "replace":
+        assert producer.inputs == (("data", graph.current_revision(source.uid)),)
+        xr.testing.assert_identical(area.displayed_data, displayed)
+    xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+    _assert_transform_copy(manager, result, output_name, expected, monkeypatch)
+
+
+def test_rotate_replace_preserves_a_legacy_live_child(qtbot, interpolation_tools):
+    manager, source, _ = interpolation_tools
+    original = source.slicer_area.displayed_data
+    uid = manager.add_imagetool_child(
+        itool(original.copy(), manager=False, execute=False),
+        source.index,
+        show=False,
+        source_spec=full_data(),
+        source_auto_update=True,
+    )
+    child = manager._child_node(uid)
+    child.slicer_area.apply_filter_operation(
+        NormalizeOperation(dims=("y",), mode="min")
+    )
+    dialog = RotationDialog(child.slicer_area)
+    qtbot.addWidget(dialog)
+    operation = RotateOperation(angle=35, axes=("x", "y"), center=(1, 2), reshape=False)
+    dialog.restore_transform_operation(operation)
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData("replace")
+    )
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert child.source_auto_update
+    updated = (original**2).rename(original.name)
+    expected = erlab.analysis.transform.rotate(
+        updated - updated.min("y"), **operation.kwargs
+    )
+    source.slicer_area.replace_source_data(updated)
+    qtbot.wait_until(lambda: child.slicer_area.displayed_data.identical(expected))
+
+
+def test_rotational_symmetrize_replace_keeps_filtered_recipe_and_auto(
+    qtbot, accept_dialog, interpolation_tools, monkeypatch, tmp_path
+):
+    manager, source, target = interpolation_tools
+    raw = source.slicer_area.displayed_data
+    grid = raw.assign_coords(x=[0.0, 0.75, 1.5]).rename("grid")
+    target.slicer_area.replace_source_data(grid)
+    _managed_interpolation_dialog(qtbot, source, target).accept()
+    (uid,) = source._childtool_indices
+    child = manager._child_node(uid)
+    graph = manager._operations.graph
+    graph.set_auto(uid, enabled=True)
+    child.slicer_area.apply_filter_operation(
+        NormalizeOperation(dims=("y",), mode="min")
+    )
+    filtered = graph.current_revision(uid)
+    operation = SymmetrizeNfoldOperation(
+        fold=3, axes=("x", "y"), center={"y": 2, "x": 1}, reshape=False
+    )
+    dialog = SymmetrizeNfoldDialog(child.slicer_area)
+    qtbot.addWidget(dialog)
+    dialog.restore_transform_operation(operation)
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData("replace")
+    )
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert graph.followed_entries(uid) == {source.uid, target.uid}
+    assert graph.entry(uid).auto
+    revision = graph.source_revision(uid)
+    assert graph.revision(revision).producer.inputs == (("data", filtered),)
+
+    def expected(data, fold):
+        scan = data.interp_like(grid)
+        return erlab.analysis.transform.symmetrize_nfold(
+            scan - scan.min("y"),
+            fold,
+            axes=("x", "y"),
+            center={"y": 2, "x": 1},
+            reshape=False,
+        )
+
+    xr.testing.assert_identical(child.slicer_area.displayed_data, expected(raw, 3))
+    manager._set_metadata_node(child)
+    editor = manager._provenance_edit_controller
+    row = next(
+        row for row in child.derivation_display_rows if row.application_id == revision
+    )
+    assert editor.can_edit_row(row) == (True, "")
+    accept_dialog(
+        lambda: editor.edit_row(row),
+        pre_call=lambda dialog: dialog.fold_spin.setValue(4),
+    )
+    xr.testing.assert_identical(child.slicer_area.displayed_data, expected(raw, 4))
+
+    workspace = tmp_path / "symmetrized.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(workspace)
+    assert controller.loading._load_workspace_file(
+        workspace, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    source, target = (manager._node_for_target(index) for index in (0, 1))
+    child = manager._child_node(uid)
+    manager.get_imagetool(uid)
+    graph = manager._operations.graph
+    assert graph.followed_entries(uid) == {source.uid, target.uid}
+    assert graph.entry(uid).auto
+    revision = graph.current_revision(uid)
+    updated = (raw**2).rename(raw.name)
+    manager.get_imagetool(source.uid).slicer_area.replace_source_data(updated)
+    qtbot.wait_until(lambda: graph.current_revision(uid) != revision)
+    xr.testing.assert_identical(child.slicer_area.displayed_data, expected(updated, 4))
+    _assert_transform_copy(
+        manager, child, "symmetrized", expected(updated, 4), monkeypatch
+    )
 
 
 def test_next_inputs_identifies_stale_prerequisites_and_replaced_steps(

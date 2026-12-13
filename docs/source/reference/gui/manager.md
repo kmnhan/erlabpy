@@ -163,10 +163,14 @@ data. Compatible source changes can mark the child as stale or update it automat
 ImageTool transformation dialogs use {guilabel}`Result Placement`:
 
 - {guilabel}`Open Child Window` preserves the source and records a child result.
-- {guilabel}`Open Top-Level Window` preserves the source but creates an independent
-  top-level row.
+- {guilabel}`Open Top-Level Window` preserves the source and creates a top-level row.
 - {guilabel}`Replace Current` replaces the data in the active ImageTool and retains
   the earlier data and recorded steps in its history.
+
+For {guilabel}`Rotate`, {guilabel}`Symmetrize` and
+{guilabel}`Rotational Symmetrize`, a child and a top-level result both follow
+the displayed input, including accepted filters. You can refresh either result
+after the source changes.
 
 (imagetool-manager-workspace-properties)=
 

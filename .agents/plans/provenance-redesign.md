@@ -6,10 +6,10 @@ The Manager must show these answers even after a workspace is reopened. A
 contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
-[PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all views
-that a graph Reload would replace. Concatenate uses graph submission. Next,
-move a family of ordinary transforms together and compare the cost of the
-two migrations.
+[PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
+views affected by a graph Reload. Concatenate, Rotate and both symmetry
+actions use the graph. The next steps are to unify the Shift sign choice
+and move batch submission for the three transforms.
 
 ## Migration status
 
@@ -23,14 +23,15 @@ selects its inputs and publishes the result?
 | Interpolate → From ImageTool | One public `interp_like` call | Submits the displayed scan and target to the graph. |
 | Shift with an offset ImageTool | Separate execution and Python methods still implement the sign choice | Submits both source arrays to the graph. |
 | Concatenate | One ordered `xr.concat` call | Submits each unfiltered input in order. The destination is independent of that order. |
-| Ordinary transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
+| Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The common dialog submits the displayed input. Replacing a legacy child preserves its existing parent binding. |
+| Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 53 operations and the `source_view` marker. Twelve use
-the shared call or assignment classes. Three production actions use
+lists 53 operations and the `source_view` marker. Fifteen use
+the shared call or assignment classes. Six production actions use
 [`submit`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
-directly. Track adoption separately at each level. A dialog, editor or worker
-can still choose its own inputs after its operation has a shared definition.
+at two call sites. A dialog, editor or worker can still choose its own inputs
+after its operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
 migrated paths. The Manager still exports compatibility records and accepts
@@ -49,14 +50,14 @@ before publication. The Manager applies the existing
 [cursor compatibility rule](../../src/erlab/interactive/imagetool/slicer.py)
 to each view. One prompt names the affected views and explains each reset.
 
-- **Replace and Reset View** publishes the approved changes together. Preserve
-  compatible cursors and reset only the incompatible views.
-- **Open as New** opens the requested result with its new inputs. Preserve all
-  original windows, bindings and cursors, including with Auto enabled.
+- **Replace and Reset View** publishes the approved changes together and
+  resets only the incompatible views.
+- **Open as New** opens the requested result with its new inputs. All original
+  windows, bindings and cursors stay intact, including with Auto enabled.
 - **Cancel** leaves the graph and views unchanged. A compatible update needs
   no prompt.
 
-The tests cover the file window, the upstream scan, the result grid, the
+The PyQt6 tests cover the file window, the upstream scan, the result grid, the
 menu and the Changed badge. They also check that a new file window can
 reload again. A legacy prerequisite can still publish separately.
 
@@ -69,10 +70,11 @@ the choice of destination and removal of sources after success. It protects
 the replacement, its descendants and its ancestors. It no longer assembles
 a second recipe, names notebook variables or publishes each placement itself.
 
-- Tests compare three ordered, filtered inputs with an independent
-  `xr.concat`, including replacement of the second row. They cover source
-  removal, repeated operands, cancellation, invalid options, failure to open a
-  result, executed Python and Refresh after closing an input and reopening.
+- Tests compare the result with an independent `xr.concat` on three source
+  arrays. One input has a display filter. The tests cover replacement of
+  the second row, source removal, repeated operands, cancellation, invalid
+  options, failure to open a result, executed Python and Refresh after
+  closing an input and reopening the workspace.
 - Refresh uses the last accepted values of closed inputs. Reload can read a
   closed file once and keep its new revision with the requesting branch.
   Pins and other results retain their data. A plain, replayable older xarray
@@ -89,46 +91,61 @@ fixtures. Retain `_multi_input_script_inputs` and `_show_multi_input_result`
 in [`_lineage.py`](../../src/erlab/interactive/imagetool/manager/_lineage.py)
 until console scripts submit their own inputs through the graph.
 
-### 3. Move one family through the common dialog
+### 3. Rotate and symmetry operations (complete)
 
-Start with **Rotate**, **Symmetrize** and **Rotational Symmetrize**. Each
-already has typed options, one public transform and the same
-[`DataTransformDialog.accept`](../../src/erlab/interactive/imagetool/dialogs.py)
-path. Replace each `apply` and `expression_code` pair with one call definition.
-For managed single-window actions, bind the displayed input once and use the
-same submission path for child, top-level and replacement results.
+Rotate, Symmetrize and Rotational Symmetrize each supply one public call for
+execution and Python export. Their managed dialogs bind the displayed input
+once, including accepted filters. They share
+[`DataTransformDialog._submit_transform`](../../src/erlab/interactive/imagetool/dialogs.py)
+with bound Interpolate and Shift. The latter two still specify their own input
+roles and validation.
 
-Keep validation, names, color settings, axis order and center coordinates,
-including a center supplied by dimension name. Preserve console recognition,
-batch availability and standalone behavior. Leave batch execution and grouped
-edits with their existing handlers until their own migrations.
+All three placements use the same operation. Tests cover one evaluation per
+result, settings, history edits, workspace reopen, Auto and executed Python.
+Replacing a filtered interpolation with Rotational Symmetrize retains the
+interpolation and its input bindings. For a legacy child whose parent still
+controls its data, a unary replacement uses the previous handler to preserve
+that live link. Remove this exception when the graph owns that binding.
+Batch execution, grouped editing and standalone windows keep their handlers.
 
-Use a filtered input and a derived input with Auto enabled. Check one
-evaluation per requested result, the displayed array, executed notebook
-Python and the next Refresh after a history edit and workspace reopen.
-Verify that Replace Current retains the earlier producer and Auto.
+The third transform needed one dialog declaration for the Python output name
+in addition to its call and tests. It needed no special case for placement,
+history, traversal, Refresh, Reload, storage or export. Keep this explicit
+opt-in while other single-input dialogs still have different behavior.
 
-Once the common path works, adding Rotational Symmetrize should require
-only its operation definition and fixtures. It must add
-no operation-specific branch to submission, graph traversal, placement,
-Refresh, Reload, history, workspace storage or export.
+### 4. Cost of the ports
 
-### 4. Review the cost of the ports
+The following counts use `git diff --numstat` against the previous milestone.
+The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
+`14391ca73`. Documentation counts exclude this plan.
 
-At `0a6490f4a` the branch has added 11,123 lines and removed 2,351 lines in
-`src/` since `9b62b1e34`. This includes the graph and new capabilities.
-Compare each port with the commit immediately before it to isolate its cost.
-Use `git diff --stat <before>..<after> -- src` and inspect the actual callers.
-In the PR, name the decisions that disappeared, the shared code added, and
-any remaining duplicate path with its consumer and removal condition. Count
-tests and documentation separately. A smaller diff alone cannot establish
-simpler behavior.
+| Change | Source added / removed | Tests added / removed | User guides added / removed |
+| --- | ---: | ---: | ---: |
+| Reload | 58 / 46 | 151 / 6 | 9 / 0 |
+| Concatenate, closed files and workspace IDs | 143 / 171 | 266 / 94 | 11 / 3 |
+| Three transforms and common submission | 86 / 82 | 232 / 22 | 6 / 2 |
 
-Continue by family if the last transform reuses the same path and the old
-decision is gone. If either port needs a new operation-specific branch in
-shared code, isolate the missing behavior with a concrete example. Revise
-the smallest interface that owns it and retry the same port. Moving the
-old decision into a new adapter leaves the port incomplete.
+The Concatenate dialog no longer chooses input revisions or constructs a
+parallel recipe. Graph planning now handles a closed file without changing
+its other consumers. Workspace restore reserves closed IDs. The transform
+family replaces three independent Python emitters with shared calls and
+combines two window factories.
+The common dialog still handles input roles, colors and placement. A new
+managed result draws its first image before the controls connect. This avoids
+both a second ownership transfer and an extra update of the controls.
+Hidden windows still defer rendering.
+
+### Next work
+
+1. Make the Shift sign choice a single calculation used by execution and
+   Python export. Test both signs with a filtered offset and a changed input,
+   then execute the exported Python before and after Refresh.
+2. Move batch application of the three transforms together. Validate the
+   final target before publishing any result. Preserve each target's colors,
+   input revision, placement and Auto setting. An invalid last row must leave
+   the whole group unchanged.
+3. For the next family, identify the duplicate input or publication logic first.
+   Record any remaining consumer and the condition for retiring its handler.
 
 ## Review priorities
 
@@ -158,9 +175,11 @@ Track these findings separately from the remaining ports.
   due to automatic chunk selection, integer conversion above 2⁵³ or small
   filter rounding from a change in the operation, input or explicit settings.
   Escalate a reproducible scientific error with a representative example.
-- **Mixed paths.** Revisit lost bindings on Paste of a bound Shift and grouped
-  Reload through a legacy slice when migrating those callers. Cover the
-  transition from legacy inputs to graph results explicitly.
+- **Mixed paths.** Check replacement of a legacy live child with bound
+  Interpolate or Shift. It can detach the earlier parent binding. Include
+  Paste of a bound Shift and grouped Reload through a legacy slice when
+  migrating those callers. Cover the transition from legacy inputs to graph
+  results explicitly.
 
 ## Behavior to preserve
 
@@ -340,6 +359,47 @@ keeps that workload open. Measure new behavior by scaling and work performed.
 | Live updates | Grow both grids with filtering and Auto on and off. Report throughput, median, tail and worst cursor gaps. Coalesce superseded work and bound queued data. |
 | Persistence and release | Repeat save, reopen, refresh, cancel, failure and close in one process. Count unique buffers, reachable payloads, compacted file size, jobs and handles. Check peak and settled memory across processes. Retained resources must stabilize and release with the last owner. |
 | Registered extensions | Measure cold startup, warm reuse, active footprint and release separately. Start the worker on demand. Reuse it while settings match. Release it after five idle seconds or when its last owner closes. |
+
+### Verification of the three milestones
+
+The local PyQt6 runs passed 1,291 tests in the broader selection, 412 in the
+workspace and update selection and 133 in the final window and dialog
+selection. These groups overlap. Ruff, package and test import checks, mypy,
+test partition and the HTML build passed. [CI on the Reload commit](https://github.com/kmnhan/erlabpy/actions/runs/49084638073)
+passed. Use the [current PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks)
+for both bindings at the latest revision.
+
+### New top-level results
+
+On macOS with Python 3.14 and PyQt6 offscreen, the table shows the median
+time in milliseconds from accepting the dialog through processing pending
+Qt events. Parentheses give the range of process medians. Compare main
+(`9b62b1e34`) with the transform milestone in this PR. The middle column is
+a separate control from the branch before these changes (`94bb5bbab`).
+
+| Action | Main | Before these ports | After these ports |
+| --- | ---: | ---: | ---: |
+| Concatenate | 152.6 (139.4–153.2) | 146.6 (145.2–152.4) | 150.7 (136.7–151.7) |
+| Rotate | 138.4 (131.4–142.8) | 134.8 (133.5–136.0) | 133.3 (123.0–140.9) |
+| Symmetrize | 139.2 (135.9–149.6) | 138.9 (136.3–141.1) | 137.5 (124.9–144.1) |
+| Rotational Symmetrize | 138.8 (134.1–145.2) | 134.9 (133.8–139.6) | 136.8 (124.1–140.6) |
+
+Use `QT_API=pyqt6 QT_QPA_PLATFORM=offscreen OPENBLAS_NUM_THREADS=1 NUMBA_NUM_THREADS=2`.
+Open three 256 × 256 float32 ramps with offsets of 0, 1,000 and 2,000 and
+both axes from −1 to 1. Concatenate all three. For each transform, use the
+first row. Rotate by 24°, use a fold of three and keep other defaults.
+Time `dialog.accept()` and three Qt event processing passes. Check each
+array against the public calculation and close the result. Warm up each
+action once, then repeat six times per process. Alternate main and the
+candidate in both orders for four processes each. The earlier control used
+three processes.
+
+The timing ranges overlap. All 96 measured result buffers per side were
+released after close and collection. Peak resident memory above warm-up
+varied by 26.0–45.7 MiB on main and 43.9–45.4 MiB after the ports. Settled
+growth was 15.9–45.7 MiB and 43.9–45.4 MiB respectively. These short runs
+do not establish a memory plateau or a speedup. Keep long sessions, large
+lazy arrays and batch updates in the performance work above.
 
 ### Earlier evidence
 
