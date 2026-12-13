@@ -30,6 +30,7 @@ from erlab._provenance._files import (
     _load_file_source_data,
     _load_provenance_from_file_details,
 )
+from erlab._provenance._graph import BatchCalculationError
 from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
@@ -42,7 +43,8 @@ from erlab._provenance._operations import RenameOperation, TransposeOperation
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     import xarray as xr
 
@@ -97,10 +99,34 @@ def _read_file(
 
 
 @dataclass(frozen=True)
+class OperationTarget:
+    """Inputs and destination for one result in a Manager command."""
+
+    inputs: Mapping[str, Follow]
+    destination: str | None
+    make_window: Callable[[xr.DataArray], ImageTool]
+
+    def create(self, update: EvaluatedEntry) -> ImageTool:
+        return self.make_window(protected_data(update.data))
+
+
+@dataclass(frozen=True)
 class _Placement:
     parent: str | None
     make_window: Callable[[EvaluatedEntry], ImageTool]
     output_name: str
+    batch_label: str | None = None
+
+
+@contextmanager
+def batch_target(label: str | None) -> Iterator[None]:
+    """Identify the selected window even if its new result has no row yet."""
+    try:
+        yield
+    except Exception as exc:
+        if label is None:
+            raise
+        raise ValueError(f"Target: {label}\n{exc}") from exc
 
 
 class _ManagedOperations:
@@ -488,38 +514,91 @@ class _ManagedOperations:
         output_name: str,
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
-        bound = Recipe.bind(operation, **inputs)
-        uids = {binding.entry_id for binding in inputs.values()}
-        if placement == "detach":
-            if destination is not None:
-                raise ValueError("A top-level result has no destination window.")
-        elif destination is None:
-            raise ValueError("A child or replacement needs a destination window.")
-        else:
-            uids.add(destination)
-        uid = (
-            typing.cast("str", destination)
-            if placement == "replace"
-            else self.manager._next_node_uid()
+        (uid,) = self.submit_many(
+            operation,
+            [OperationTarget(inputs, destination, make_window)],
+            placement=placement,
+            output_name=output_name,
         )
-        parent = destination if placement == "nest" else None
-        try:
-            for target in uids:
-                self.observe(self.manager._node_for_target(target))
-            self._placements[uid] = _Placement(
-                parent,
-                lambda update: make_window(protected_data(update.data)),
-                output_name,
-            )
-            if placement == "replace":
-                self.graph.replace(uid, bound)
-                self.manager._sigDataReplaced.emit()
-            else:
-                self.graph.derive(uid, bound, parent_id=parent)
-        finally:
-            self._placements.pop(uid, None)
-            self._release_unused_inputs(uids)
+        if placement == "replace":
+            self.manager._sigDataReplaced.emit()
         return uid
+
+    def submit_many(
+        self,
+        operation: ToolProvenanceOperation,
+        targets: Sequence[OperationTarget],
+        *,
+        placement: typing.Literal["nest", "detach", "replace"],
+        output_name: str,
+        install_peers: AbstractContextManager[None] | None = None,
+    ) -> tuple[str, ...]:
+        """Prepare all inputs and window placements for a single publication."""
+        sources: set[str] = set()
+        recipes = {}
+        parents = {}
+        placements = {}
+        batch = len(targets) > 1 or install_peers is not None
+        for target in targets:
+            sources.update(binding.entry_id for binding in target.inputs.values())
+            destination = target.destination
+            if placement == "detach":
+                if destination is not None:
+                    raise ValueError("A top-level result has no destination window.")
+            elif destination is None:
+                raise ValueError("A child or replacement needs a destination window.")
+            else:
+                sources.add(destination)
+            uid = (
+                typing.cast("str", destination)
+                if placement == "replace"
+                else self.manager._next_node_uid()
+            )
+            if uid in recipes:
+                raise ValueError("Select each replacement window only once.")
+            if placement == "nest" and destination is not None:
+                parents[uid] = destination
+            recipes[uid] = Recipe.bind(operation, **target.inputs)
+            label = None
+            if batch:
+                primary = target.inputs["data"].entry_id
+                label = self.manager._node_for_target(primary).display_text
+            placements[uid] = _Placement(
+                parents.get(uid), target.create, output_name, label
+            )
+
+        observed = []
+        try:
+            for source in sources:
+                node = self.manager._node_for_target(source)
+                if batch and source not in self.graph:
+                    observed.append(
+                        (node, node.snapshot_token, node.snapshot_revision_bindings())
+                    )
+                self.observe(node)
+            self._placements.update(placements)
+            self.graph.submit(
+                recipes,
+                replace_existing=placement == "replace",
+                parents=parents,
+                install_peers=install_peers,
+            )
+            observed.clear()
+        except BatchCalculationError as exc:
+            label = placements[exc.entry_id].batch_label
+            raise ValueError(f"Target: {label}\n{exc}") from exc
+        finally:
+            # Release inputs first captured by a failed batch. Preserve any
+            # newer data or follower published while the calculation ran.
+            for node, token, previous in observed:
+                if node.snapshot_token == token and not self.graph.has_followers(
+                    node.uid
+                ):
+                    node.restore_revision_bindings(previous)
+            for uid in placements:
+                self._placements.pop(uid, None)
+            self._release_unused_inputs(sources)
+        return tuple(recipes)
 
     def _legacy_projection(
         self,
@@ -576,6 +655,13 @@ class _ManagedOperations:
     @contextmanager
     def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[None]:
         """Restore every affected view if installation or the graph commit fails."""
+        for update in updates:
+            placement = self._placements.get(update.entry_id)
+            if placement is not None and placement.batch_label is not None:
+                with batch_target(placement.batch_label):
+                    erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
+                        update.data
+                    )
         published: set[str] = set()
         with ExitStack() as rollback:
             # Restore the windows before discarding the revisions they may still use.
@@ -603,7 +689,10 @@ class _ManagedOperations:
                     self._installing.add(update.entry_id)
                     notifications.callback(self._installing.discard, update.entry_id)
                 try:
-                    self._install_rows(updates, track_revision)
+                    for update in updates:
+                        placement = self._placements.get(update.entry_id)
+                        with batch_target(placement.batch_label if placement else None):
+                            self._install_row(update, placement, track_revision)
                     yield
                 except BaseException:
                     rollback.close()
@@ -658,50 +747,50 @@ class _ManagedOperations:
         self.manager.tree_view.refresh(node.uid)
         return spec
 
-    def _install_rows(
-        self, updates: tuple[EvaluatedEntry, ...], track_revision: Callable[[str], None]
+    def _install_row(
+        self,
+        update: EvaluatedEntry,
+        destination: _Placement | None,
+        track_revision: Callable[[str], None],
     ) -> None:
-        for update in updates:
-            uid = update.entry_id
-            destination = self._placements.get(uid)
-            node = self.manager._tool_graph.nodes.get(uid)
-            name = (
-                destination.output_name
-                if destination is not None
-                else self.output_name(uid)
+        uid = update.entry_id
+        node = self.manager._tool_graph.nodes.get(uid)
+        name = (
+            destination.output_name
+            if destination is not None
+            else self.output_name(uid)
+        )
+        # An edited or refreshed step can have no window of its own. Its row
+        # needs the recorded inputs while the graph owns the calculated array.
+        for revision, bindings in update.earlier:
+            key = revision.revision_id
+            if key in self.revisions:
+                continue
+            projection = self._legacy_projection(revision, bindings, name)
+            track_revision(key)
+            self.revisions.add(
+                revision_id=key,
+                spec=projection,
+                source_owner_uid=uid,
+                graph_owned=True,
             )
-            # An edited or refreshed step can have no window of its own. Its row
-            # needs the recorded inputs while the graph owns the calculated array.
-            for revision, bindings in update.earlier:
-                key = revision.revision_id
-                if key in self.revisions:
-                    continue
-                projection = self._legacy_projection(revision, bindings, name)
-                track_revision(key)
-                self.revisions.add(
-                    revision_id=key,
-                    spec=projection,
-                    source_owner_uid=uid,
-                    graph_owned=True,
-                )
-            if not update.source_changed and node is not None:
-                spec = node.provenance_spec
-            elif node is not None and isinstance(update.revision.producer, FileLoad):
-                spec = self._install_file(node, update, update.revision.producer)
+        if not update.source_changed and node is not None:
+            spec = node.provenance_spec
+        elif node is not None and isinstance(update.revision.producer, FileLoad):
+            spec = self._install_file(node, update, update.revision.producer)
+        else:
+            existing = self.revisions.get(update.revision.revision_id)
+            if existing is not None:
+                spec = existing.provenance_spec
+            elif update.revision.producer is None:
+                spec = None
             else:
-                existing = self.revisions.get(update.revision.revision_id)
-                if existing is not None:
-                    spec = existing.provenance_spec
-                elif update.revision.producer is None:
-                    spec = None
-                else:
-                    spec = self._legacy_projection(update.revision, update.recipe, name)
-                if node is None:
-                    if destination is None:
-                        raise RuntimeError(
-                            "The destination window is no longer available."
-                        )
-                    tool = destination.make_window(update)
+                spec = self._legacy_projection(update.revision, update.recipe, name)
+            if node is None:
+                if destination is None:
+                    raise RuntimeError("The destination window is no longer available.")
+                tool = destination.make_window(update)
+                try:
                     if destination.parent is None:
                         self.manager.add_imagetool(
                             tool, uid=uid, activate=True, provenance_spec=spec
@@ -714,27 +803,33 @@ class _ManagedOperations:
                             activate=True,
                             provenance_spec=spec,
                         )
-                    node = self.manager._node_for_target(uid)
-                else:
-                    node.replace_with_detached_data(
-                        protected_data(update.data),
-                        spec,
-                        propagate_descendants=False,
-                        preserve_filter=False,
-                        replay_source_data=None,
-                        restored_revision_id=update.revision.revision_id,
-                        materialize=False,
-                    )
-                    self.manager.tree_view.refresh(uid)
-            if update.revision.revision_id not in self.revisions:
-                self.revisions.adopt_result(
-                    update.revision.revision_id, update.data, spec, uid
+                except Exception:
+                    # The installer can only roll back rows registered with the Manager.
+                    if uid not in self.manager._tool_graph.nodes:
+                        tool.close()
+                        tool.deleteLater()
+                    raise
+                node = self.manager._node_for_target(uid)
+            else:
+                node.replace_with_detached_data(
+                    protected_data(update.data),
+                    spec,
+                    propagate_descendants=False,
+                    preserve_filter=False,
+                    replay_source_data=None,
+                    restored_revision_id=update.revision.revision_id,
+                    materialize=False,
                 )
-            if update.source_changed:
-                node.restore_current_revision_id(update.revision.revision_id)
-            if update.display is not None or not update.source_changed:
-                self._install_display(node, update, spec)
-            self._tokens[uid] = node.snapshot_token
+                self.manager.tree_view.refresh(uid)
+        if update.revision.revision_id not in self.revisions:
+            self.revisions.adopt_result(
+                update.revision.revision_id, update.data, spec, uid
+            )
+        if update.source_changed:
+            node.restore_current_revision_id(update.revision.revision_id)
+        if update.display is not None or not update.source_changed:
+            self._install_display(node, update, spec)
+        self._tokens[uid] = node.snapshot_token
 
     def _install_display(
         self,

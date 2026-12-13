@@ -3902,6 +3902,7 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     xr.testing.assert_identical(namespace[name], expected)
 
 
+@pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
 @pytest.mark.parametrize(
     ("dialog_type", "operation", "output_name"),
@@ -3931,6 +3932,7 @@ def test_transform_submits_displayed_input_once(
     qtbot,
     interpolation_tools,
     monkeypatch,
+    batch,
     placement,
     dialog_type,
     operation,
@@ -3938,13 +3940,17 @@ def test_transform_submits_displayed_input_once(
 ):
     from erlab._provenance._calls import Call
 
-    manager, source, _ = interpolation_tools
+    manager, source, second = interpolation_tools
     area = source.slicer_area
     raw = area.displayed_data
     area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
-    displayed = raw - raw.min("x")
-    xr.testing.assert_identical(area.displayed_data, displayed)
-    dialog = dialog_type(area)
+    targets = [(source, raw - raw.min("x"))]
+    if batch:
+        other = (raw**2 + 10).rename("reference")
+        second.slicer_area.replace_source_data(other)
+        targets.append((second, other))
+        select_tools(manager, [0, 1])
+    dialog = dialog_type(area, batch_manager=manager if batch else None)
     qtbot.addWidget(dialog)
     dialog.restore_transform_operation(operation)
     dialog.launch_mode_combo.setCurrentIndex(
@@ -3952,7 +3958,6 @@ def test_transform_submits_displayed_input_once(
     )
 
     transform = getattr(erlab.analysis.transform, operation.op)
-    expected = transform(displayed, **operation.kwargs)
     evaluate = Call.evaluate
     inputs = []
 
@@ -3963,32 +3968,134 @@ def test_transform_submits_displayed_input_once(
 
     monkeypatch.setattr(Call, "evaluate", record_call)
     edits = []
-    area.sigDataEdited.connect(lambda: edits.append(True))
+    replacements = Mock()
+    manager._sigDataReplaced.connect(replacements)
+    for node, displayed in targets:
+        xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
+        node.slicer_area.sigDataEdited.connect(lambda uid=node.uid: edits.append(uid))
     dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
-    assert edits == ([True] if placement == "replace" else [])
-    (evaluated,) = inputs
-    xr.testing.assert_identical(evaluated, displayed)
-    if placement == "replace":
-        result = source
-        assert area._accepted_filter_provenance_operation is None
-    elif placement == "nest":
-        (child_uid,) = source._childtool_indices
-        result = manager._child_node(child_uid)
-    else:
-        result = manager._node_for_target(2)
+    assert replacements.call_count == (1 if placement == "replace" else 0)
+    assert edits == (
+        [node.uid for node, _ in targets] if placement == "replace" else []
+    )
     graph = manager._operations.graph
-    producer = graph.revision(graph.source_revision(result.uid)).producer
-    assert producer.operation == operation
-    if placement != "replace":
-        assert producer.inputs == (("data", graph.current_revision(source.uid)),)
-        xr.testing.assert_identical(area.displayed_data, displayed)
-    xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
-    _assert_transform_copy(manager, result, output_name, expected, monkeypatch)
+    for index, ((node, displayed), evaluated) in enumerate(
+        zip(targets, inputs, strict=True), start=2
+    ):
+        xr.testing.assert_identical(evaluated, displayed)
+        if placement == "replace":
+            result = node
+            assert node.slicer_area._accepted_filter_provenance_operation is None
+        elif placement == "nest":
+            (child_uid,) = node._childtool_indices
+            result = manager._child_node(child_uid)
+        else:
+            result = manager._node_for_target(index)
+        producer = graph.revision(graph.source_revision(result.uid)).producer
+        assert producer.operation == operation
+        if placement != "replace":
+            assert producer.inputs == (("data", graph.current_revision(node.uid)),)
+            assert graph.followed_entries(result.uid) == {node.uid}
+            xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
+        expected = transform(displayed, **operation.kwargs)
+        xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+        _assert_transform_copy(manager, result, output_name, expected, monkeypatch)
 
 
-def test_rotate_replace_preserves_a_legacy_live_child(qtbot, interpolation_tools):
-    manager, source, _ = interpolation_tools
+@pytest.mark.parametrize(
+    ("placement", "failure"),
+    [
+        ("replace", "axes"),
+        ("replace", "install"),
+        ("nest", "install"),
+        ("nest", "registration"),
+        ("detach", "install"),
+    ],
+)
+def test_batch_rotate_failure_keeps_every_window(
+    qtbot, interpolation_tools, monkeypatch, placement, failure
+):
+    manager, first, last = interpolation_tools
+    _managed_interpolation_dialog(qtbot, first, last).accept()
+    (child_uid,) = first._childtool_indices
+    graph = manager._operations.graph
+    if failure == "axes":
+        other = last.slicer_area.displayed_data.rename(y="other")
+        last.slicer_area.replace_source_data(other)
+    first.slicer_area.apply_filter_operation(
+        NormalizeOperation(dims=("x",), mode="min")
+    )
+    manager.tree_view.clearSelection()
+    select_tools(manager, [0, 1])
+    dialog = RotationDialog(first.slicer_area, batch_manager=manager)
+    qtbot.addWidget(dialog)
+    dialog.angle_spin.setValue(30)
+    dialog.reshape_check.setChecked(False)
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData(placement)
+    )
+    original = {
+        uid: (node.snapshot_token, node.slicer_area.displayed_data.copy())
+        for uid, node in manager._tool_graph.nodes.items()
+    }
+    revisions = graph.revision_ids
+    current = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
+    store = manager._provenance_revisions
+    saved = store.revision_ids
+    adopt = store.adopt_result
+    installed = []
+    unregistered = []
+    add_child = manager.add_imagetool_child
+
+    def fail_registration(tool, parent, **kwargs):
+        if parent == last.uid:
+            unregistered.append(tool)
+            raise OSError("Could not register the second window")
+        return add_child(tool, parent, **kwargs)
+
+    def fail_second(revision_id, data, spec, owner):
+        installed.append(owner)
+        if len(installed) == 2:
+            raise OSError("Could not save the second result")
+        adopt(revision_id, data, spec, owner)
+
+    errors = Mock()
+    changed = Mock()
+    manager._sigDataReplaced.connect(changed)
+    for node in (first, last):
+        node.slicer_area.sigDataEdited.connect(changed)
+    if failure == "registration":
+        monkeypatch.setattr(manager, "add_imagetool_child", fail_registration)
+    else:
+        monkeypatch.setattr(store, "adopt_result", fail_second)
+    monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    errors.assert_called_once()
+    assert last.display_text in errors.call_args.kwargs["informative_text"]
+    if failure == "registration":
+        (window,) = unregistered
+        assert not window.isVisible()
+    changed.assert_not_called()
+    assert len(installed) == (2 if failure == "install" else 0)
+    assert manager._tool_graph.nodes.keys() == original.keys()
+    assert list(first._childtool_indices) == [child_uid]
+    assert not last._childtool_indices
+    assert store.revision_ids == saved
+    assert graph.revision_ids == revisions
+    assert {uid: graph.current_revision(uid) for uid in graph.entry_ids} == current
+    for uid, (token, expected) in original.items():
+        node = manager._node_for_target(uid)
+        assert node.snapshot_token == token
+        xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+
+
+@pytest.mark.parametrize("mode", ["single", "batch", "rollback"])
+def test_rotate_replace_preserves_a_legacy_live_child(
+    qtbot, interpolation_tools, monkeypatch, mode
+):
+    manager, source, second = interpolation_tools
     original = source.slicer_area.displayed_data
     uid = manager.add_imagetool_child(
         itool(original.copy(), manager=False, execute=False),
@@ -4001,7 +4108,92 @@ def test_rotate_replace_preserves_a_legacy_live_child(qtbot, interpolation_tools
     child.slicer_area.apply_filter_operation(
         NormalizeOperation(dims=("y",), mode="min")
     )
-    dialog = RotationDialog(child.slicer_area)
+    other = second.slicer_area.displayed_data.copy()
+    if mode != "single":
+        manager.tree_view.clearSelection()
+        select_tools(manager, [1])
+        select_child_tool(manager, uid)
+    dialog = RotationDialog(
+        child.slicer_area, batch_manager=manager if mode != "single" else None
+    )
+    qtbot.addWidget(dialog)
+    operation = RotateOperation(angle=35, axes=("x", "y"), center=(1, 2), reshape=False)
+    dialog.restore_transform_operation(operation)
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData("replace")
+    )
+    rotated = erlab.analysis.transform.rotate(other, **operation.kwargs)
+    errors = Mock()
+    monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
+    store = manager._provenance_revisions
+    if mode == "rollback":
+        graph = manager._operations.graph
+        entries, revisions = graph.entry_ids, graph.revision_ids
+        saved = store.revision_ids
+        previous = child.snapshot_token
+        changed = Mock()
+        manager._sigDataReplaced.connect(changed)
+        add = store.add
+        installed = []
+
+        def fail_checkpoint(*args, **kwargs):
+            if (
+                kwargs.get("source_owner_uid") == uid
+                and child.snapshot_token != previous
+            ):
+                installed.append(second.slicer_area.displayed_data.copy())
+                raise OSError("Could not save the child checkpoint")
+            return add(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "add", fail_checkpoint)
+            dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+        errors.assert_called_once()
+        changed.assert_not_called()
+        xr.testing.assert_identical(installed[0], rotated)
+        assert (graph.entry_ids, graph.revision_ids) == (entries, revisions)
+        assert store.revision_ids == saved
+        assert child.snapshot_token == previous
+        xr.testing.assert_identical(second.slicer_area.displayed_data, other)
+        xr.testing.assert_identical(
+            child.slicer_area.displayed_data, original - original.min("y")
+        )
+    else:
+        dialog.accept()
+        errors.assert_not_called()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        if mode == "batch":
+            xr.testing.assert_identical(second.slicer_area.displayed_data, rotated)
+            record = store.get(child.current_revision_id)
+            xr.testing.assert_identical(
+                store.resolve_data(record.primary_revision_id), original
+            )
+    assert child.source_auto_update
+    updated = (original**2).rename(original.name)
+    expected = updated - updated.min("y")
+    if mode != "rollback":
+        expected = erlab.analysis.transform.rotate(expected, **operation.kwargs)
+    source.slicer_area.replace_source_data(updated)
+    qtbot.wait_until(lambda: child.slicer_area.displayed_data.identical(expected))
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_batch_rotate_parent_and_live_child(qtbot, interpolation_tools, auto):
+    manager, parent, _ = interpolation_tools
+    original = parent.slicer_area.displayed_data
+    uid = manager.add_imagetool_child(
+        itool(original.copy(), manager=False, execute=False),
+        parent.index,
+        show=False,
+        source_spec=full_data(),
+        source_auto_update=auto,
+    )
+    child = manager._child_node(uid)
+    manager.tree_view.clearSelection()
+    select_tools(manager, [parent.index])
+    select_child_tool(manager, uid)
+    dialog = RotationDialog(parent.slicer_area, batch_manager=manager)
     qtbot.addWidget(dialog)
     operation = RotateOperation(angle=35, axes=("x", "y"), center=(1, 2), reshape=False)
     dialog.restore_transform_operation(operation)
@@ -4010,17 +4202,21 @@ def test_rotate_replace_preserves_a_legacy_live_child(qtbot, interpolation_tools
     )
     dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
-    assert child.source_auto_update
-    updated = (original**2).rename(original.name)
-    expected = erlab.analysis.transform.rotate(
-        updated - updated.min("y"), **operation.kwargs
+    rotated = erlab.analysis.transform.rotate(original, **operation.kwargs)
+    xr.testing.assert_identical(parent.slicer_area.displayed_data, rotated)
+    expected = (
+        erlab.analysis.transform.rotate(rotated, **operation.kwargs)
+        if auto
+        else rotated
     )
-    source.slicer_area.replace_source_data(updated)
-    qtbot.wait_until(lambda: child.slicer_area.displayed_data.identical(expected))
+    xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+    assert child.source_state == ("fresh" if auto else "stale")
+    assert child.source_auto_update == auto
 
 
+@pytest.mark.parametrize("batch", [False, True])
 def test_rotational_symmetrize_replace_keeps_filtered_recipe_and_auto(
-    qtbot, accept_dialog, interpolation_tools, monkeypatch, tmp_path
+    qtbot, accept_dialog, interpolation_tools, monkeypatch, tmp_path, batch
 ):
     manager, source, target = interpolation_tools
     raw = source.slicer_area.displayed_data
@@ -4038,7 +4234,14 @@ def test_rotational_symmetrize_replace_keeps_filtered_recipe_and_auto(
     operation = SymmetrizeNfoldOperation(
         fold=3, axes=("x", "y"), center={"y": 2, "x": 1}, reshape=False
     )
-    dialog = SymmetrizeNfoldDialog(child.slicer_area)
+    if batch:
+        _managed_interpolation_dialog(qtbot, source, target, "detach").accept()
+        manager.tree_view.clearSelection()
+        select_tools(manager, [2])
+        select_child_tool(manager, uid)
+    dialog = SymmetrizeNfoldDialog(
+        child.slicer_area, batch_manager=manager if batch else None
+    )
     qtbot.addWidget(dialog)
     dialog.restore_transform_operation(operation)
     dialog.launch_mode_combo.setCurrentIndex(
@@ -4050,6 +4253,7 @@ def test_rotational_symmetrize_replace_keeps_filtered_recipe_and_auto(
     assert graph.entry(uid).auto
     revision = graph.source_revision(uid)
     assert graph.revision(revision).producer.inputs == (("data", filtered),)
+    manager.tree_view.clearSelection()
 
     def expected(data, fold):
         scan = data.interp_like(grid)
@@ -4094,6 +4298,24 @@ def test_rotational_symmetrize_replace_keeps_filtered_recipe_and_auto(
     _assert_transform_copy(
         manager, child, "symmetrized", expected(updated, 4), monkeypatch
     )
+    if batch:
+        # The unfiltered top-level result kept its own fold and manual updates.
+        other = manager._node_for_target(2)
+        area = manager.get_imagetool(2).slicer_area
+        assert not graph.entry(other.uid).auto
+        assert graph.is_stale(other.uid)
+        xr.testing.assert_identical(
+            area.displayed_data,
+            erlab.analysis.transform.symmetrize_nfold(
+                raw.interp_like(grid), **operation.kwargs
+            ),
+        )
+        graph.refresh(other.uid)
+        refreshed = erlab.analysis.transform.symmetrize_nfold(
+            updated.interp_like(grid), **operation.kwargs
+        )
+        xr.testing.assert_identical(area.displayed_data, refreshed)
+        _assert_transform_copy(manager, other, "symmetrized", refreshed, monkeypatch)
 
 
 def test_next_inputs_identifies_stale_prerequisites_and_replaced_steps(

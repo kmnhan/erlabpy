@@ -1220,6 +1220,7 @@ def _select_batch_operation(
 
 
 class _BatchTransformStub:
+    _graph_output_name = None
     operation_types = (AssignAttrsOperation,)
     batch_operation_types = None
     batch_coordinate_replacement_types: tuple[type[ToolProvenanceOperation], ...] = ()

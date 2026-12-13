@@ -7,9 +7,9 @@ contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
-views affected by a graph Reload. Concatenate, Rotate and both symmetry
-actions use the graph. Shift now shares one call for execution and Python
-export. The next step is to submit the three transforms as a batch.
+views affected by a graph Reload. Concatenate keeps the selected input order.
+Shift uses the same sign for calculation and Python export. Rotate and both
+symmetry actions use the graph for one window or a batch of selected rows.
 
 ## Migration status
 
@@ -23,15 +23,16 @@ selects its inputs and publishes the result?
 | Interpolate → From ImageTool | One public `interp_like` call | Submits the displayed scan and target to the graph. |
 | Shift | One call uses the recorded scalar or the signed offset array | With an offset ImageTool, submits both source arrays before display filtering. |
 | Concatenate | One ordered `xr.concat` call | Submits each unfiltered input in order. The destination is independent of that order. |
-| Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The common dialog submits the displayed input. Replacing a legacy child preserves its existing parent binding. |
+| Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The dialog submits each displayed input. A batch publishes together. Replacing a legacy child preserves its parent binding. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 53 operations and the `source_view` marker. Seventeen use
-the shared call or assignment classes. Six production actions use
-[`submit`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
-at two call sites. A dialog, editor or worker can still choose its own inputs
-after its operation has a shared definition.
+the shared call or assignment classes. Six Manager actions use
+[`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
+The three rotation and symmetry dialogs share the batch path. A dialog,
+editor or worker can still choose its own inputs after its operation has a
+shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
 migrated paths. The Manager still exports compatibility records and accepts
@@ -106,7 +107,8 @@ Replacing a filtered interpolation with Rotational Symmetrize retains the
 interpolation and its input bindings. For a legacy child whose parent still
 controls its data, a unary replacement uses the previous handler to preserve
 that live link. Remove this exception when the graph owns that binding.
-Batch execution, grouped editing and standalone windows keep their handlers.
+Milestone 6 covers batches. Grouped edits and standalone windows retain
+their handlers.
 
 The third transform needed one dialog declaration for the Python output name
 in addition to its call and tests. It needed no special case for placement,
@@ -117,13 +119,16 @@ opt-in while other single-input dialogs still have different behavior.
 
 The following counts use `git diff --numstat` against the previous milestone.
 The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
-`14391ca73`. Documentation counts exclude this plan.
+`14391ca73`. The single-window transforms are `e4846bc48` and Shift is
+`4a4433ac8`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
 | Reload | 58 / 46 | 151 / 6 | 9 / 0 |
 | Concatenate, closed files and workspace IDs | 143 / 171 | 266 / 94 | 11 / 3 |
 | Three transforms and common submission | 86 / 82 | 232 / 22 | 6 / 2 |
+| Shift direction | 37 / 57 | 70 / 51 | 0 / 0 |
+| Batch rotation and symmetry | 467 / 152 | 345 / 34 | 5 / 0 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -148,14 +153,49 @@ and executed Copy Full Code after a source change, Refresh and workspace
 reopen. The prior [rotation and symmetry CI](https://github.com/kmnhan/erlabpy/actions/runs/49086408098)
 also passed.
 
+### 6. Batch rotation and symmetry (complete)
+
+Previously, a late installation failure could leave some windows changed.
+Replacing a derived result could also lose its live inputs. Rotate, Symmetrize
+and Rotational Symmetrize now submit all targets together. Each result uses
+the input displayed at the start of the command, including accepted filters.
+Each new window uses its own source's color settings.
+
+The [graph](../../src/erlab/_provenance/_graph.py) checks the proposed
+dependencies together, captures the inputs before calculation and publishes
+once. A selected child can therefore use its previous display even when its
+parent is also selected. After publication, Auto determines whether that
+child follows the changed parent immediately or waits for Refresh.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_actions.py)
+checks the results before changing windows. If it cannot install the last
+result, it removes the new windows and restores the previous data, history
+and bindings. A child still controlled by its parent joins the same rollback.
+This exception needs its own checkpoints until the graph owns those links.
+Other dialogs still use the previous batch handler. Remove that handler when
+its last caller moves, including operations that choose settings per input.
+
+Tests cover all nine combinations of transform and placement, executed
+Python, one evaluation per input, cancellation, invalid axes, failed window
+registration and checkpoint failures. They also cover editing one filtered
+interpolation, reopening the workspace and changing its scan while another
+result waits for manual Refresh.
+
+The final PyQt6 selections passed 171 graph and transform tests and 64
+dialog and batch tests. These selections overlap. The [Shift CI run](https://github.com/kmnhan/erlabpy/actions/runs/49087327595)
+passed on both bindings. Check the [PR runs](https://github.com/kmnhan/erlabpy/pull/682/checks)
+for the batch changes.
+
 ### Next work
 
-1. Move batch application of the three transforms together. Validate the
-   final target before publishing any result. Preserve each target's colors,
-   input revision, placement and Auto setting. An invalid last row must leave
-   the whole group unchanged.
-2. For the next family, identify the duplicate input or publication logic first.
-   Record any remaining consumer and the condition for retiring its handler.
+1. Move Sort By and Thin through the same single and batch submission paths.
+   Both call xarray methods. Preserve coordinate order, global and per-axis
+   factors and failure on a missing coordinate. Remove their separate
+   execution and export decisions. Check whether either needs new Manager
+   code before adding any.
+2. Keep operations whose settings depend on the selected data separate until
+   each target can supply its own validated operation. In particular, retain
+   the memory check for momentum conversion before calculating any result.
 
 ## Review priorities
 
@@ -370,7 +410,7 @@ keeps that workload open. Measure new behavior by scaling and work performed.
 | Persistence and release | Repeat save, reopen, refresh, cancel, failure and close in one process. Count unique buffers, reachable payloads, compacted file size, jobs and handles. Check peak and settled memory across processes. Retained resources must stabilize and release with the last owner. |
 | Registered extensions | Measure cold startup, warm reuse, active footprint and release separately. Start the worker on demand. Reuse it while settings match. Release it after five idle seconds or when its last owner closes. |
 
-### Verification of the three milestones
+### Verification of the first three milestones
 
 The local PyQt6 runs passed 1,291 tests in the broader selection, 412 in the
 workspace and update selection and 133 in the final window and dialog

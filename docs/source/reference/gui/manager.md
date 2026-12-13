@@ -172,6 +172,11 @@ For {guilabel}`Rotate`, {guilabel}`Symmetrize` and
 the displayed input, including accepted filters. You can refresh either result
 after the source changes.
 
+To apply one of these three transforms to several rows, select the rows and
+choose {menuselection}`Edit --> Batch Operation…`. Each result uses the data
+shown in its own window when you start the operation. If any calculation or
+window update fails, the Manager keeps all selected rows unchanged.
+
 (imagetool-manager-workspace-properties)=
 
 ## Workspace properties

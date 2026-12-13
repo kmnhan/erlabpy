@@ -973,6 +973,23 @@ class DataTransformDialog(_DataManipulationDialog):
     # Single-input dialogs opt into graph submission with their output name.
     _graph_output_name: typing.ClassVar[str | None] = None
 
+    def _make_transform_window(
+        self,
+        result: xr.DataArray,
+        *,
+        slicer_area: ImageSlicerArea | None = None,
+    ) -> erlab.interactive.imagetool.ImageTool:
+        tool = erlab.interactive.itool(
+            manager=False,
+            _in_manager=True,
+            _defer_initial_update=False,
+            auto_compute=False,
+            **self._itool_kwargs(result, slicer_area),
+        )
+        if tool is None:
+            raise RuntimeError("Could not create the transformed ImageTool.")
+        return typing.cast("erlab.interactive.imagetool.ImageTool", tool)
+
     def _submit_transform(
         self,
         manager: ImageToolManager,
@@ -982,24 +999,12 @@ class DataTransformDialog(_DataManipulationDialog):
         output_name: str,
         **inputs: Follow,
     ) -> None:
-        def make_window(result: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
-            tool = erlab.interactive.itool(
-                manager=False,
-                _in_manager=True,
-                _defer_initial_update=False,
-                auto_compute=False,
-                **self._itool_kwargs(result),
-            )
-            if tool is None:
-                raise RuntimeError("Could not create the transformed ImageTool.")
-            return typing.cast("erlab.interactive.imagetool.ImageTool", tool)
-
         manager._operations.submit(
             operation,
             {"data": data, **inputs},
             placement=self.launch_mode,
             destination=None if self.launch_mode == "detach" else data.entry_id,
-            make_window=make_window,
+            make_window=self._make_transform_window,
             output_name=output_name,
         )
 

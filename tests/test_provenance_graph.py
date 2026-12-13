@@ -464,6 +464,94 @@ def test_superseded_calculation_cannot_publish(graph) -> None:
     )
 
 
+def test_batch_replace_uses_both_displays_before_auto_refresh() -> None:
+    callbacks = []
+    graph = ProvenanceGraph(schedule_auto=callbacks.append)
+    a0 = graph.add_source("A", xr.DataArray(2))
+    b0 = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), parent_id="A", auto=True)
+    graph.submit(
+        {
+            "A": Recipe.bind(Scale(2), Follow("A")),
+            "B": Recipe.bind(Scale(5), Follow("B")),
+        },
+        replace_existing=True,
+    )
+    a1 = graph.entry("A").revision_id
+    b1 = graph.entry("B").revision_id
+    assert graph.revision(a1).producer.inputs == (("data", a0),)
+    assert graph.revision(b1).producer.inputs == (("data", b0),)
+    xr.testing.assert_identical(graph.data(b1), xr.DataArray(30))
+    assert graph.entry("B").parent_id == "A"
+    assert graph.entry("B").auto
+    assert graph.is_stale("B")
+    assert len(callbacks) == 1
+    callbacks.pop()()
+    assert not graph.is_stale("B")
+    xr.testing.assert_identical(
+        graph.data(graph.entry("B").revision_id), xr.DataArray(60)
+    )
+
+
+def test_batch_rejects_a_change_to_a_later_input_during_calculation(graph) -> None:
+    graph.add_source("A", xr.DataArray(1))
+    graph.add_source("B", xr.DataArray(2))
+
+    class ReplaceLaterInput(Scale):
+        def apply(self, data):
+            graph.replace("B", Recipe.bind(Scale(10), Follow("B")))
+            return super().apply(data)
+
+    with pytest.raises(RuntimeError, match="changed during evaluation"):
+        graph.submit(
+            {
+                "C": Recipe.bind(ReplaceLaterInput(2), Follow("A")),
+                "D": Recipe.bind(Scale(3), Follow("B")),
+            },
+            parents={"C": "A", "D": "B"},
+        )
+    assert graph.entry_ids == ("A", "B")
+    xr.testing.assert_identical(
+        graph.data(graph.entry("B").revision_id), xr.DataArray(20)
+    )
+
+
+def test_batch_rejects_a_cycle_between_replacements(graph) -> None:
+    a = graph.add_source("A", xr.DataArray(1))
+    b = graph.add_source("B", xr.DataArray(2))
+    with pytest.raises(ValueError, match="cycle"):
+        graph.submit(
+            {
+                "A": Recipe.bind(Scale(2), Follow("B")),
+                "B": Recipe.bind(Scale(3), Follow("A")),
+            },
+            replace_existing=True,
+        )
+    assert graph.entry("A").revision_id == a
+    assert graph.entry("B").revision_id == b
+
+
+def test_batch_cancellation_preserves_all_displayed_inputs(graph) -> None:
+    from concurrent.futures import CancelledError
+
+    class Cancel(Scale):
+        def apply(self, data):
+            raise CancelledError
+
+    a = graph.add_source("A", xr.DataArray(1))
+    b = graph.add_source("B", xr.DataArray(2))
+    first = Recipe.bind(Scale(2), Follow("A"))
+    with pytest.raises(TypeError, match="Expected an operation recipe"):
+        graph.submit({"A": first, "B": None}, replace_existing=True)
+    with pytest.raises(CancelledError):
+        graph.submit(
+            {"A": first, "B": Recipe.bind(Cancel(2), Follow("B"))},
+            replace_existing=True,
+        )
+    assert graph.revision_ids == {a, b}
+    assert graph.entry("A").revision_id == a
+    assert graph.entry("B").revision_id == b
+
+
 def test_only_owner_can_publish(graph) -> None:
     from concurrent.futures import ThreadPoolExecutor
 

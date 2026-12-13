@@ -2207,6 +2207,7 @@ class _ManagedWindowNode(QtCore.QObject):
         primary_checkpoint_required: bool = True,
         graph_owned: bool = False,
         displayed_data: xr.DataArray | None = None,
+        rollback: contextlib.ExitStack | None = None,
     ) -> str:
         """Capture an exact input independently of this window's lifetime."""
         token = self.snapshot_token_for_role(data_role)
@@ -2239,7 +2240,7 @@ class _ManagedWindowNode(QtCore.QObject):
             )
             if requires_legacy_replay_source(base_spec) and not watched_source:
                 normalized = self._normalize_provenance(
-                    base_spec, self.resolved_replay_source_data()
+                    base_spec, self.resolved_replay_source_data(), rollback=rollback
                 )
                 if normalized != base_spec:
                     self.set_displayed_provenance(normalized, advance_snapshot=False)
@@ -2269,6 +2270,10 @@ class _ManagedWindowNode(QtCore.QObject):
                 ),
                 primary_checkpoint_required=primary_checkpoint_required,
             )
+            if rollback is not None:
+                rollback.callback(
+                    self.manager._provenance_revisions.discard_unpublished, revision_id
+                )
             self._revision_ids_by_role[data_role] = (token, revision_id)
             if data_role == "source":
                 self._legacy_source_history_id = None if graph_owned else revision_id
@@ -2360,11 +2365,17 @@ class _ManagedWindowNode(QtCore.QObject):
     def _advance_snapshot_token(self, *, defer_refresh: bool = False) -> None:
         if self._suspend_snapshot_token_updates:
             return
+        self._stage_snapshot_token()
+        self._publish_snapshot_token(defer_refresh=defer_refresh)
+
+    def _stage_snapshot_token(self) -> None:
         self._invalidate_info_text_cache()
         self._invalidate_preview_image_cache()
         token = uuid.uuid4().hex
         self._snapshot_token = token
         self._source_snapshot_token = token
+
+    def _publish_snapshot_token(self, *, defer_refresh: bool) -> None:
         self.manager._operations.changed(self)
         self._schedule_snapshot_token_refresh(defer_refresh=defer_refresh)
 
@@ -2797,6 +2808,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
         provenance_spec: ToolProvenanceSpec | None,
         replay_source_data: xr.DataArray | None,
+        *,
+        rollback: contextlib.ExitStack | None = None,
     ) -> ToolProvenanceSpec | None:
         store = self.manager._provenance_revisions
         seed_id = None
@@ -2805,6 +2818,8 @@ class _ManagedWindowNode(QtCore.QObject):
                 seed_id = store.add(replay_source_data)
             elif self._replay_source_data is not None:
                 seed_id = store.add(self._replay_source_data)
+            if seed_id is not None and rollback is not None:
+                rollback.callback(store.discard_unpublished, seed_id)
         return store.normalize_provenance(
             provenance_spec, replay_source_revision_id=seed_id
         )
@@ -2910,6 +2925,27 @@ class _ManagedWindowNode(QtCore.QObject):
             self.manager.tree_view.refresh(self.uid)
 
         return restore
+
+    def _stage_parent_transform(
+        self,
+        data: xr.DataArray,
+        source: ToolProvenanceSpec,
+        displayed: ToolProvenanceSpec,
+        rollback: contextlib.ExitStack,
+    ) -> None:
+        """Keep a live child and both checkpoints in the batch transaction."""
+        rollback.callback(self._undo_data_installation())
+        self.revision_id_for_role("source", rollback=rollback)
+        with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
+            self.set_source_binding(
+                source,
+                provenance_spec=displayed,
+                auto_update=self.source_auto_update,
+                state=self.source_state,
+            )
+            self.slicer_area.replace_source_data(data)
+        self._stage_snapshot_token()
+        self.revision_id_for_role("source", rollback=rollback)
 
     def _replace_imagetool_data(
         self,

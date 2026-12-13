@@ -125,6 +125,14 @@ class _SupersededEvaluation(RuntimeError):
     """An observed entry changed before the result could be published."""
 
 
+class BatchCalculationError(RuntimeError):
+    """Identify the result that failed before a batch could be published."""
+
+    def __init__(self, entry_id: str, error: Exception) -> None:
+        self.entry_id = entry_id
+        super().__init__(str(error))
+
+
 def _setting_key(value: typing.Any) -> Hashable:
     """Compare declared settings without computing arrays or invoking user equality."""
     cls = type(value)
@@ -1099,14 +1107,13 @@ class ProvenanceGraph:
         parent_id: str | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> str:
-        self._check_new_entry(entry_id, parent_id)
-        return self._run(
-            entry_id,
-            copy.deepcopy(recipe),
+        self.submit(
+            {entry_id: recipe},
             auto=auto,
-            parent_id=parent_id,
+            parents={entry_id: parent_id} if parent_id is not None else None,
             is_cancelled=is_cancelled,
         )
+        return self.current_revision(entry_id)
 
     def replace(
         self,
@@ -1115,23 +1122,93 @@ class ProvenanceGraph:
         *,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> str:
+        self.submit(
+            {entry_id: recipe}, replace_existing=True, is_cancelled=is_cancelled
+        )
+        return self.current_revision(entry_id)
+
+    def _replacement_recipe(
+        self, entry_id: str, recipe: Recipe | FileLoad
+    ) -> Recipe | FileLoad:
         current = self._entries[entry_id]
-        recipe = copy.deepcopy(recipe)
-        if isinstance(recipe, Recipe):
-            # Capture each use of the target before replacing it. Other windows
-            # stay live regardless of their position in the argument list.
-            previous: dict[Binding, Binding] = {
-                binding: self._previous_input(current, binding.role)
-                for binding in dict.fromkeys(b for _, b in recipe._captured.inputs)
-                if isinstance(binding, Follow) and binding.entry_id == entry_id
-            }
-            recipe = recipe._with_inputs(
-                tuple(
-                    (slot, previous.get(binding, binding))
-                    for slot, binding in recipe._captured.inputs
-                )
+        if not isinstance(recipe, Recipe):
+            return recipe
+        # Capture each use of the target before replacing it. Other windows
+        # stay live even when they are also targets of this command.
+        previous: dict[Binding, Binding] = {
+            binding: self._previous_input(current, binding.role)
+            for binding in dict.fromkeys(b for _, b in recipe._captured.inputs)
+            if isinstance(binding, Follow) and binding.entry_id == entry_id
+        }
+        return recipe._with_inputs(
+            tuple(
+                (slot, previous.get(binding, binding))
+                for slot, binding in recipe._captured.inputs
             )
-        return self._run(entry_id, recipe, is_cancelled=is_cancelled)
+        )
+
+    def submit(
+        self,
+        requests: Mapping[str, Recipe | FileLoad],
+        *,
+        replace_existing: bool = False,
+        parents: Mapping[str, str] | None = None,
+        auto: bool = False,
+        is_cancelled: Callable[[], bool] | None = None,
+        install_peers: AbstractContextManager[None] | None = None,
+    ) -> None:
+        """Bind all displayed inputs before computing or publishing any result."""
+        generation = self._write_generation()
+        recipes: dict[str, Recipe | FileLoad | None] = {}
+        for uid, request in requests.items():
+            if not isinstance(request, Recipe | FileLoad):
+                raise TypeError("Expected an operation recipe or a file load")
+            recipe = copy.deepcopy(request)
+            if replace_existing:
+                recipe = self._replacement_recipe(uid, recipe)
+            else:
+                self._check_new_entry(uid, parents.get(uid) if parents else None)
+            recipes[uid] = recipe
+        self._check_recipes(recipes)
+        plans = {
+            uid: self._plan(Follow(uid), recipe=recipe)
+            for uid, recipe in recipes.items()
+        }
+
+        def check_current() -> None:
+            _check_cancelled(is_cancelled)
+            if self._generation != generation:
+                for uid, plan in plans.items():
+                    self._check_current(plan)
+                    if not replace_existing:
+                        self._check_new_entry(
+                            uid, parents.get(uid) if parents else None
+                        )
+                self._check_recipes(recipes)
+
+        result = _Evaluation()
+        for uid, plan in plans.items():
+            try:
+                evaluated = self._evaluate(plan, is_cancelled=is_cancelled)
+            except (CancelledError, _SupersededEvaluation):
+                raise
+            except Exception as exc:
+                check_current()
+                if len(plans) > 1 or install_peers is not None:
+                    raise BatchCalculationError(uid, exc) from exc
+                raise
+            result.entries.update(evaluated.entries)
+            result.revisions.update(evaluated.revisions)
+            check_current()
+        self._publish(
+            result,
+            recipes=recipes,
+            historical=set(),
+            check_current=check_current,
+            install_peers=install_peers,
+            auto=auto,
+            parents=parents,
+        )
 
     def append_operations(
         self,
@@ -1494,9 +1571,7 @@ class ProvenanceGraph:
         result.revisions.update((stage.record.revision_id, stage) for stage in stages)
         result.entries[uid] = _EntryResult(raw, shown)
 
-    def _check_history_recipes(
-        self, recipes: dict[str, Recipe | FileLoad | None]
-    ) -> None:
+    def _check_recipes(self, recipes: dict[str, Recipe | FileLoad | None]) -> None:
         """Check the dependencies that will exist after the whole selection changes."""
         if len(recipes) == 1:
             uid, recipe = next(iter(recipes.items()))
@@ -1580,9 +1655,9 @@ class ProvenanceGraph:
             if self._generation != generation:
                 for plan in plans:
                     self._check_current(plan)
-                self._check_history_recipes(recipes)
+                self._check_recipes(recipes)
 
-        self._check_history_recipes(recipes)
+        self._check_recipes(recipes)
         check_current()
         self._publish(
             result,
@@ -2026,28 +2101,22 @@ class ProvenanceGraph:
         entry_id: str,
         recipe: Recipe | FileLoad | None,
         *,
-        mode: _Mode = "displayed",
-        auto: bool = False,
-        parent_id: str | None = None,
+        mode: typing.Literal["refresh", "reload"],
         is_cancelled: Callable[[], bool] | None = None,
         choose_destination: Callable[[Mapping[str, xr.DataArray]], str | None]
         | None = None,
         reloaded_uids: set[str] | None = None,
     ) -> str:
         generation = self._write_generation()
-        if recipe is None and mode != "displayed" and entry_id not in self._stale:
+        if recipe is None and entry_id not in self._stale:
             _check_cancelled(is_cancelled)
             return self._entries[entry_id].revision_id
-        if mode == "displayed":
-            self._check_recipe(entry_id, recipe)
         root = Follow(entry_id)
         already_reloaded = set() if reloaded_uids is None else reloaded_uids
         plan = self._plan(
             root, recipe=recipe, mode=mode, reloaded_uids=already_reloaded
         )
-        if mode != "displayed" and self._update_checkpoints(
-            plan, mode, already_reloaded, is_cancelled
-        ):
+        if self._update_checkpoints(plan, mode, already_reloaded, is_cancelled):
             _check_cancelled(is_cancelled)
             if (
                 recipe is None
@@ -2077,9 +2146,6 @@ class ProvenanceGraph:
         _check_cancelled(is_cancelled)
         if self._generation != generation:
             self._check_current(plan)
-            if mode == "displayed":
-                # A new edge elsewhere may have closed a proposed live cycle.
-                self._check_recipe(entry_id, recipe)
 
         forked = False
         if choose_destination is not None:
@@ -2100,18 +2166,14 @@ class ProvenanceGraph:
             _check_cancelled(is_cancelled)
             if self._generation != generation:
                 self._check_current(plan)
-                if mode == "displayed":
-                    self._check_recipe(entry_id, recipe)
                 if forked:
                     self._check_new_entry(entry_id, None)
 
         self._publish(
             result,
-            recipes={entry_id: recipe} if mode == "displayed" or forked else {},
+            recipes={entry_id: recipe} if forked else {},
             historical=set(),
             check_current=check_current,
-            auto=auto,
-            parent_id=parent_id,
         )
         if mode == "reload":
             already_reloaded.update(result.entries)
@@ -2126,7 +2188,7 @@ class ProvenanceGraph:
         check_current: Callable[[], None],
         install_peers: AbstractContextManager[None] | None = None,
         auto: bool = False,
-        parent_id: str | None = None,
+        parents: Mapping[str, str] | None = None,
     ) -> None:
         sources = {
             uid: self._sources(recipe, staged=result.revisions)
@@ -2186,7 +2248,7 @@ class ProvenanceGraph:
                         revision_id,
                         effective,
                         auto,
-                        parent_id,
+                        parents.get(target) if parents else None,
                         len(self._entries),
                         source_id,
                     )
