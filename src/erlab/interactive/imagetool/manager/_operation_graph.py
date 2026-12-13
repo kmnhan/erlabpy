@@ -51,6 +51,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._files import _LoadFunc
+    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import (
         ScriptInputDataRole,
         ToolProvenanceOperation,
@@ -449,6 +450,86 @@ class _ManagedOperations:
             self._tokens[node.uid] = node.snapshot_token
         finally:
             self._installing.remove(node.uid)
+
+    def _observe_filter_source(
+        self, node: _ManagedWindowNode, rollback: ExitStack
+    ) -> None:
+        if node.uid not in self.graph:
+            token = node.snapshot_token
+            previous = node.snapshot_revision_bindings()
+
+            def restore() -> None:
+                if node.snapshot_token == token and not self.graph.has_followers(
+                    node.uid
+                ):
+                    node.restore_revision_bindings(previous)
+                    self.removed(node.uid)
+
+            rollback.callback(restore)
+        self.observe(node)
+
+    @contextmanager
+    def display_filters(
+        self,
+    ) -> Iterator[
+        Callable[[_ManagedWindowNode, DisplayFilter | None, xr.DataArray | None], None]
+    ]:
+        """Publish one or more rendered filters before notifying any followers."""
+        targets: dict[str, _ManagedWindowNode] = {}
+        changes: dict[str, tuple[DisplayFilter, str, xr.DataArray] | None] = {}
+
+        def install(
+            node: _ManagedWindowNode,
+            view: DisplayFilter | None,
+            data: xr.DataArray | None,
+        ) -> None:
+            area = node.slicer_area
+            if view is None and not area.has_active_filter:
+                return
+            if node.uid in targets:
+                raise ValueError("Select each filter window only once.")
+            self._observe_filter_source(node, rollback)
+            # Hold the previous projection until this row has the new binding.
+            renders.enter_context(
+                self.graph.retain(self.graph.current_revision(node.uid))
+            )
+            renders.enter_context(area._stage_display_filter(view, data))
+            targets[node.uid] = node
+            if view is None:
+                changes[node.uid] = None
+                return
+            filtered = area._applied_filter_data
+            if filtered is None:
+                raise RuntimeError("The filter did not produce a display")
+            values = node._finalize_script_input_data(
+                area._restore_public_source_layout(filtered)
+            )
+            key = self.revisions.add(
+                values,
+                area._filter_provenance_spec(node.provenance_spec, view),
+                graph_owned=True,
+                source_owner_uid=node.uid,
+            )
+            rollback.callback(self.revisions.discard_unpublished, key)
+            changes[node.uid] = (view, key, self.revisions._captured_data(key))
+
+        with ExitStack() as renders, ExitStack() as rollback:
+            yield install
+            keys = self.graph.set_display_operations(changes)
+            rollback.pop_all()
+            for uid, node in targets.items():
+                node._stage_displayed_snapshot_token()
+                node.bind_displayed_revision(keys[uid])
+                node._schedule_snapshot_token_refresh(defer_refresh=True)
+                if changes[uid] is not None:
+                    self._retain_host_revision(keys[uid], uid)
+                self._tokens[uid] = node.snapshot_token
+
+        # All selected windows have their filter before a parent signal can
+        # refresh a legacy child. Each signal must leave the new binding intact.
+        for node in targets.values():
+            with node._suspend_snapshot_updates():
+                node.slicer_area._notify_filter_change(accepted=True, edited=True)
 
     def changed(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None

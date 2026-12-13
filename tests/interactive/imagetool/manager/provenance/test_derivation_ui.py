@@ -42,9 +42,11 @@ from erlab._provenance._operations import (
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
+    BoxcarFilterOperation,
     CoarsenOperation,
     DivideByCoordOperation,
     DropScalarCoordsOperation,
+    GaussianFilterOperation,
     InterpolationOperation,
     IselOperation,
     LeadingEdgeOperation,
@@ -79,16 +81,20 @@ from erlab.interactive.imagetool.dialogs import (
     CropDialog,
     CropToViewDialog,
     DivideByCoordDialog,
+    GaussianFilterDialog,
     LeadingEdgeDialog,
+    NormalizeDialog,
     RenameDimsCoordsDialog,
     RotationDialog,
     SelectionDialog,
+    ShiftDialog,
     SortByDialog,
     SqueezeDialog,
     SwapDimsDialog,
     SymmetrizeDialog,
     SymmetrizeNfoldDialog,
     ThinDialog,
+    _BoxcarFilterDialog,
 )
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as manager_provenance_controller,
@@ -5373,6 +5379,177 @@ def test_failed_history_edit_restores_the_display_and_releases_new_steps(
     assert graph.current_revision(uid) == shown
     assert graph.followed_entries(uid) == {source.uid, target.uid}
     xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+
+
+@pytest.mark.parametrize(
+    ("dialog_type", "operation", "filter_data"),
+    [
+        (
+            NormalizeDialog,
+            NormalizeOperation(dims=("eV",), mode="minmax"),
+            lambda data: erlab.analysis.transform.normalize(
+                data, ("eV",), mode="minmax"
+            ),
+        ),
+        (
+            GaussianFilterDialog,
+            GaussianFilterOperation(sigma={"eV": 0.25}),
+            lambda data: erlab.analysis.image.gaussian_filter(data, sigma={"eV": 0.25}),
+        ),
+        (
+            _BoxcarFilterDialog,
+            BoxcarFilterOperation(size={"eV": 3}, mode="constant", cval=-1.25),
+            lambda data: erlab.analysis.image.boxcar_filter(
+                data, size={"eV": 3}, mode="constant", cval=-1.25
+            ),
+        ),
+    ],
+)
+def test_filter_dialog_only_updates_display_followers(
+    qtbot, manager_context, monkeypatch, tmp_path, dialog_type, operation, filter_data
+):
+    from erlab._provenance._calls import Call
+
+    scan = xr.DataArray(
+        np.arange(65.0).reshape(5, 13) ** 2 + 10,
+        dims=("x", "eV"),
+        coords={"x": np.arange(5.0), "eV": np.arange(13.0) / 16},
+        name="scan",
+    )
+    edge = xr.DataArray([0, 0.125, 0, -0.125, 0], dims="x", coords={"x": scan.x})
+    with manager_context() as manager:
+        for array in (scan, edge):
+            manager.add_imagetool(
+                itool(array, manager=False, execute=False), show=False
+            )
+        thin = ThinDialog(manager.get_imagetool(0).slicer_area)
+        qtbot.addWidget(thin)
+        thin.restore_transform_operation(
+            ThinOperation(mode="per_dim", factors={"eV": 2})
+        )
+        thin.launch_mode_combo.setCurrentIndex(
+            thin.launch_mode_combo.findData("detach")
+        )
+        thin.accept()
+        source = manager._node_for_target(2)
+        area = source.slicer_area
+        raw = scan.thin(eV=2)
+        previous = NormalizeOperation(dims=("x",), mode="min")
+        area.apply_filter_operation(previous)
+        accepted = raw - raw.min("x")
+        selection = SelectionDialog(area)
+        qtbot.addWidget(selection)
+        selection.restore_transform_operation(IselOperation(kwargs={"x": slice(1, 4)}))
+        selection.launch_mode_combo.setCurrentIndex(
+            selection.launch_mode_combo.findData("nest")
+        )
+        selection.accept()
+        shift = ShiftDialog(area)
+        qtbot.addWidget(shift)
+        shift.shift_source_combo.setCurrentIndex(
+            shift.shift_source_combo.findData(shift._SOURCE_MANAGER)
+        )
+        shift.shift_tool_selector.set_current_uid(manager._node_for_target(1).uid)
+        shift.negate_check.setChecked(False)
+        shift.accept()
+        selected_uid, shifted_uid = source._childtool_indices
+        graph = manager._operations.graph
+        raw_id = graph.source_revision(source.uid)
+        old_display = graph.current_revision(source.uid)
+        shifted_id = graph.current_revision(shifted_uid)
+        shifted = erlab.analysis.transform.shift(raw, edge, along="eV")
+
+        def check_selection(displayed):
+            result = manager._child_node(selected_uid)
+            expected = displayed.isel(x=slice(1, 4))
+            xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+            _assert_transform_copy(manager, result, "selected", expected, monkeypatch)
+
+        def check_source():
+            assert graph.source_revision(source.uid) == raw_id
+            assert graph.current_revision(shifted_uid) == shifted_id
+            assert not graph.is_stale(shifted_uid)
+            xr.testing.assert_identical(source.data_for_role("source"), raw)
+            result = manager._child_node(shifted_uid)
+            xr.testing.assert_identical(result.slicer_area.displayed_data, shifted)
+            _assert_transform_copy(manager, result, "shifted", shifted, monkeypatch)
+
+        evaluate = Call.evaluate
+        inputs = []
+
+        def record_call(call, operands):
+            if call == operation.invocation():
+                inputs.append(operands["data"])
+            return evaluate(call, operands)
+
+        replacement = filter_data(raw)
+        for cancel in (True, False):
+            dialog = dialog_type(area)
+            qtbot.addWidget(dialog)
+            dialog.restore_filter_operation(operation)
+            with monkeypatch.context() as patch:
+                patch.setattr(Call, "evaluate", record_call)
+                dialog.preview_button.click()
+                xr.testing.assert_identical(area.main_image.current_data, replacement)
+                xr.testing.assert_identical(area.displayed_data, accepted)
+                assert graph.current_revision(source.uid) == old_display
+                assert not graph.is_stale(selected_uid)
+                check_selection(accepted)
+                if cancel:
+                    dialog.reject()
+                    xr.testing.assert_identical(area.main_image.current_data, accepted)
+                else:
+                    dialog.accept()
+            (evaluated,) = inputs
+            xr.testing.assert_identical(evaluated, raw)
+            inputs.clear()
+
+        shown = graph.current_revision(source.uid)
+        producer = graph.revision(shown).producer
+        assert producer.operation == operation
+        assert producer.inputs == (("data", raw_id),)
+        assert graph.is_stale(selected_uid)
+        check_source()
+        check_selection(accepted)
+        _assert_transform_copy(manager, source, "thinned", replacement, monkeypatch)
+
+        workspace = tmp_path / "filter.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source = manager._node_for_target(2)
+        graph = manager._operations.graph
+        assert graph.current_revision(source.uid) == shown
+        assert graph.is_stale(selected_uid)
+        check_source()
+        check_selection(accepted)
+        xr.testing.assert_identical(source.slicer_area.displayed_data, replacement)
+        graph.refresh(selected_uid)
+        check_selection(replacement)
+        manager.get_imagetool(2).mnb.action_dict["resetAct"].trigger()
+        assert graph.current_revision(source.uid) == raw_id
+        assert graph.is_stale(selected_uid)
+        check_source()
+        check_selection(replacement)
+        graph.refresh(selected_uid)
+        check_selection(raw)
+
+        dialog = dialog_type(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.restore_filter_operation(operation)
+        dialog.preview_button.click()
+        updated = (scan**2).rename(scan.name)
+        manager.get_imagetool(0).slicer_area.replace_source_data(updated)
+        graph.refresh(source.uid)
+        dialog.accept()
+        assert graph.is_stale(shifted_uid)
+        changed = filter_data(updated.thin(eV=2))
+        xr.testing.assert_identical(source.slicer_area.displayed_data, changed)
+        _assert_transform_copy(manager, source, "thinned", changed, monkeypatch)
+        graph.refresh(selected_uid)
+        check_selection(changed)
 
 
 def test_filtered_interpolation_refresh_clear_and_copy(

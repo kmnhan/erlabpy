@@ -192,6 +192,17 @@ Leave at least one dimension in each result. For {guilabel}`Leading Edge`,
 each scan can have its own coordinate grid. The coordinate values must be
 real, finite and unique within each scan.
 
+The {guilabel}`Filters` group in {guilabel}`Batch Operation` includes
+{guilabel}`Normalize`, {guilabel}`Gaussian Filter` and {guilabel}`Boxcar Filter`.
+Each filter replaces the active filter on each selected scan. If a scan
+cannot use the settings, the Manager identifies the scan and keeps all
+previous displays.
+
+A filter preview leaves existing results unchanged. When you accept,
+replace or reset a filter, results that follow the display, such as
+{guilabel}`Select Data`, become stale or update automatically. Results
+that use the source data, such as {guilabel}`Shift`, stay current.
+
 In {guilabel}`Coordinate Editor`, choose {guilabel}`Edit Existing` and
 {guilabel}`Scale/Offset` to apply a formula to each scan. For example,
 if you subtract the scalar coordinate `hv`, each scan uses its own photon

@@ -2369,11 +2369,13 @@ class _ManagedWindowNode(QtCore.QObject):
         self._publish_snapshot_token(defer_refresh=defer_refresh)
 
     def _stage_snapshot_token(self) -> None:
+        self._stage_displayed_snapshot_token()
+        self._source_snapshot_token = self._snapshot_token
+
+    def _stage_displayed_snapshot_token(self) -> None:
         self._invalidate_info_text_cache()
         self._invalidate_preview_image_cache()
-        token = uuid.uuid4().hex
-        self._snapshot_token = token
-        self._source_snapshot_token = token
+        self._snapshot_token = uuid.uuid4().hex
 
     def _publish_snapshot_token(self, *, defer_refresh: bool) -> None:
         self.manager._operations.changed(self)
@@ -2384,9 +2386,7 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> None:
         if self._suspend_snapshot_token_updates:
             return
-        self._invalidate_info_text_cache()
-        self._invalidate_preview_image_cache()
-        self._snapshot_token = uuid.uuid4().hex
+        self._stage_displayed_snapshot_token()
         self.manager._operations.changed(self, displayed_data=displayed_data)
         self._schedule_snapshot_token_refresh(defer_refresh=defer_refresh)
 

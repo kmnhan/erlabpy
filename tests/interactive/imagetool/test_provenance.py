@@ -9622,6 +9622,93 @@ def test_selection_preserves_literal_labels_and_hashable_dimensions() -> None:
     xr.testing.assert_identical(copied, expected)
 
 
+@pytest.mark.parametrize(
+    ("function", "args", "kwargs", "expected"),
+    [
+        (
+            "gaussian_filter",
+            ({"|eV|": 0.1234567890123456},),
+            {"mode": "nearest", "order": 0},
+            GaussianFilterOperation(sigma={"|eV|": 0.1234567890123456}),
+        ),
+        (
+            "boxcar_filter",
+            (),
+            {"size": {"|eV|": 3}},
+            BoxcarFilterOperation(size={"|eV|": 3}),
+        ),
+        (
+            "boxcar_filter",
+            ({"|eV|": 4}, "constant", -0.1234567890123456),
+            {},
+            BoxcarFilterOperation(
+                size={"|eV|": 4}, mode="constant", cval=-0.1234567890123456
+            ),
+        ),
+        (
+            "normalize",
+            (("|eV|",),),
+            {"mode": "min_area", "denominator_rtol": 1e-9},
+            NormalizeOperation(dims=("|eV|",), mode="min_area", denominator_rtol=1e-9),
+        ),
+    ],
+)
+def test_console_filter_preserves_literal_dimension_and_settings(
+    function, args, kwargs, expected
+) -> None:
+    data = (
+        _base_data()
+        .astype(float)
+        .rename(y="|eV|")
+        .assign_coords({"|eV|": [0.3, 0.2, 0.1, 0.0]})
+    )
+    module = (
+        erlab.analysis.transform if function == "normalize" else erlab.analysis.image
+    )
+    target = getattr(module, function)
+    captured = operation_from_console_call(
+        ConsoleCall(
+            func=target,
+            args=args,
+            kwargs=kwargs,
+            display_code=f"{function}(data, *args, **kwargs)",
+            has_extra_tracked_inputs=False,
+            receiver_data=data,
+        )
+    )
+    assert captured == expected
+    restored = parse_tool_provenance_operation(captured.model_dump(mode="json"))
+    code = restored.replay_code("scan", output_name="filtered")
+    copied = _exec_generated_code(code, {"era": erlab.analysis, "scan": data})
+    reference = target(data, *args, **kwargs)
+    for actual in (restored.apply(data), copied["filtered"]):
+        xr.testing.assert_identical(actual, reference)
+
+
+@pytest.mark.parametrize(
+    ("function", "kwargs"),
+    [
+        ("gaussian_filter", {"sigma": 1.0}),
+        ("gaussian_filter", {"sigma": {"x": 0.75}, "order": 1}),
+        (
+            "gaussian_filter",
+            {"sigma": {"x": 0.75, "y": 1.0}, "order": np.array([0, 1])},
+        ),
+        ("gaussian_filter", {"sigma": {"x": 0.5}, "radius": 1.5}),
+        ("boxcar_filter", {"size": [1, 2, 3]}),
+    ],
+)
+def test_console_filter_declines_unsupported_settings(function, kwargs) -> None:
+    call = ConsoleCall(
+        func=getattr(erlab.analysis.image, function),
+        kwargs=kwargs,
+        display_code=f"{function}(data, **kwargs)",
+        has_extra_tracked_inputs=False,
+        receiver_data=_base_data(),
+    )
+    assert operation_from_console_call(call) is None
+
+
 def test_console_qsel_distinguishes_reducer_from_dimension() -> None:
     data = _base_data().rename(y="func")
     indexers = {"func": 11.0, "func_width": 2.0}

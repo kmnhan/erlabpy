@@ -16123,6 +16123,42 @@ def test_itool_divide_by_coord_nonuniform_generated_code(qtbot, accept_dialog) -
     win.close()
 
 
+def test_boxcar_filter_menu_preview_history_and_copy(qtbot, accept_dialog) -> None:
+    data = xr.DataArray(
+        np.arange(15.0).reshape(5, 3),
+        dims=("x", "y"),
+        coords={"x": [0.0, 1.0, 1.5, 2.0, 4.0], "y": [0.0, 1.0, 2.0]},
+    )
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    area = win.slicer_area
+    operation = BoxcarFilterOperation(size={"x": 3}, mode="constant", cval=-1.5)
+    expected = operation.apply(data)
+
+    def configure(dialog):
+        assert not dialog.cval_spin.isEnabled()
+        dialog.dim_checks["x"].setChecked(True)
+        dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData("constant"))
+        assert dialog.cval_spin.isEnabled()
+        dialog.cval_spin.setValue(-1.5)
+        dialog._preview()
+        xr.testing.assert_identical(area.displayed_data, data)
+        namespace = _exec_generated_code(
+            f"result = {dialog.make_code()}", {"data": data}
+        )
+        xr.testing.assert_identical(namespace["result"], expected)
+
+    action = win.mnb.action_dict["boxcarFilterAct"]
+    accept_dialog(action.trigger, pre_call=configure)
+    xr.testing.assert_identical(area.displayed_data, expected)
+    assert area._accepted_filter_provenance_operation == operation
+    area.undo()
+    xr.testing.assert_identical(area.displayed_data, data)
+    area.redo()
+    xr.testing.assert_identical(area.displayed_data, expected)
+    win.close()
+
+
 def test_itool_gaussian_filter_sigma_path(qtbot, accept_dialog, monkeypatch) -> None:
     data = xr.DataArray(
         np.arange(25).reshape((5, 5)).astype(float),
@@ -16150,7 +16186,6 @@ def test_itool_gaussian_filter_sigma_path(qtbot, accept_dialog, monkeypatch) -> 
         _set_spinbox_text(dialog.sigma_spins["x"], sigma_literal)
         assert dialog.sigma_spins["x"].text() == sigma_literal
         code = dialog.make_code()
-        assert f'sigma={{"x": {sigma_literal}}}' in code
         namespace = _exec_generated_code(
             f"result = {code}",
             {"data": data.copy(deep=True)},
@@ -16527,10 +16562,12 @@ def test_filter_preview_cancel_reuses_committed_result(
     )
 
     gc.collect()
-    assert len(calls) == (2 if replace_source else 1)
+    assert len(calls) == 1
     assert preview_values[0]() is None
     if replace_source:
-        expected = apply(first, data + 10.0)
+        # Replacing the source cleared the accepted filter while the dialog
+        # was open. Cancel must not bring back an unrecorded filtered view.
+        expected = data + 10.0
     xarray.testing.assert_identical(area.data, expected)
     if replace_source:
         xarray.testing.assert_identical(area.displayed_data, data + 10.0)

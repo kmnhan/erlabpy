@@ -761,34 +761,48 @@ class DivideByCoordOperation(CallOperation):
         return f"Divide by Coordinate({_format_derivation_value(label_kwargs)})"
 
 
-class GaussianFilterOperation(ToolProvenanceOperation):
+class GaussianFilterOperation(CallOperation):
     op: typing.Literal["gaussian_filter"] = "gaussian_filter"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.image.gaussian_filter",
+            fields=("sigma",),
+            ignored_defaults={
+                "order": 0,
+                "mode": "nearest",
+                "cval": 0.0,
+                "truncate": 4.0,
+                "radius": None,
+            },
+        ),
+    )
     sigma: ProvenanceFloatMapping = pydantic.Field(default_factory=dict)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.image.gaussian_filter(data, sigma=self.sigma)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.image.gaussian_filter,
+            args=(InputRef("data"),),
+            kwargs={"sigma": self.sigma},
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"sigma": self.sigma}
         return f"Gaussian Filter({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.image.gaussian_filter,
-            [f"|{input_name}|"],
-            {"sigma": self.sigma},
-            module="era.image",
-        )
 
-
-class BoxcarFilterOperation(ToolProvenanceOperation):
+class BoxcarFilterOperation(CallOperation):
     """Apply a coordinate-preserving boxcar filter along selected dimensions."""
 
     op: typing.Literal["boxcar_filter"] = "boxcar_filter"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.image.boxcar_filter",
+            fields=("size", "mode", "cval"),
+            defaults={"mode": "nearest", "cval": 0.0},
+        ),
+    )
     size: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
     mode: typing.Literal["reflect", "constant", "nearest", "mirror", "wrap"] = "nearest"
     cval: float = 0.0
@@ -812,21 +826,15 @@ class BoxcarFilterOperation(ToolProvenanceOperation):
     def kwargs(self) -> dict[str, typing.Any]:
         return {"size": self.size, "mode": self.mode, "cval": self.cval}
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.image.boxcar_filter(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.image.boxcar_filter,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Boxcar Filter({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.image.boxcar_filter,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.image",
-        )
 
 
 class FillNaOperation(ToolProvenanceOperation):
@@ -1049,6 +1057,13 @@ class RemoveMeshOperation(TupleOutputOperation):
 class NormalizeOperation(CallOperation):
     op: typing.Literal["normalize"] = "normalize"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.normalize",
+            fields=("dims",),
+            defaults={"mode": "area", "denominator_rtol": 1e-12},
+        ),
+    )
     dims: ProvenanceHashableTuple = ()
     mode: typing.Literal["area", "minmax", "min", "min_area"] = "area"
     denominator_rtol: float = 1e-12

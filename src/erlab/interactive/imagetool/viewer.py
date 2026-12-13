@@ -3648,14 +3648,17 @@ class ImageSlicerArea(QtWidgets.QWidget):
         base_spec: ToolProvenanceSpec | None = None,
     ) -> ToolProvenanceSpec | None:
         """Return provenance for the currently displayed data values."""
+        return self._filter_provenance_spec(base_spec, self._recorded_filter)
+
+    def _filter_provenance_spec(
+        self, base_spec: ToolProvenanceSpec | None, view: DisplayFilter | None
+    ) -> ToolProvenanceSpec | None:
         if base_spec is None:
             base_spec = self.provenance_spec
-        steps = self._display_filter_steps()
-        return (
-            compose_full_provenance(base_spec, full_data(*steps))
-            if steps
-            else base_spec
-        )
+        if view is None:
+            return base_spec
+        steps = view.steps(self._public_source_dims_for_current_layout())
+        return compose_full_provenance(base_spec, full_data(*steps))
 
     def apply_func(
         self,
@@ -3778,6 +3781,68 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
         if edited:
             self.sigDataEdited.emit()
+
+    def _accept_display_filter(
+        self, operation: ToolProvenanceOperation | None, *, reuse_preview: bool = False
+    ) -> None:
+        """Accept a dialog result or reset the view in a single undo step."""
+        view = None
+        result = None
+        if operation is not None:
+            if (
+                reuse_preview
+                and self._applied_filter is not None
+                and self._applied_filter.operation == operation
+                and self._applied_filter_data is not None
+            ):
+                view, result = self._applied_filter, self._applied_filter_data
+            else:
+                view = DisplayFilter(operation, self._data.dims)
+                result = self._filter_operation_result_for_data(
+                    self._data, view, tuple(self._rendered_data.dims)
+                )
+        elif self._recorded_filter is None:
+            # Deselecting all axes after a preview leaves the source current.
+            if self._applied_func is not None:
+                self._apply_filter_func(None)
+            return
+
+        manager = self._manager_instance if self._in_manager else None
+        if (
+            manager is not None
+            and (node := manager.node_from_slicer_area(self)) is not None
+        ):
+            with manager._operations.display_filters() as install:
+                install(node, view, result)
+            return
+        with self._stage_display_filter(view, result):
+            pass
+        self._notify_filter_change(accepted=True, edited=True)
+
+    @contextlib.contextmanager
+    def _stage_display_filter(
+        self, view: DisplayFilter | None, result: xr.DataArray | None
+    ) -> Iterator[None]:
+        """Try the renderer first. Commit history only after all targets succeed."""
+        if view is not None and result is None:
+            raise ValueError("A display filter requires its calculated data")
+        previous = self._applied_filter_data
+        func, previous_view = self._applied_func, self._applied_filter
+        try:
+            if view is None:
+                self._apply_filter_func(None)
+            elif result is not None:
+                self._apply_filter_result(result, view.apply, view=view)
+            yield
+        except BaseException:
+            if previous is None or func is None:
+                self._apply_filter_func(None)
+            else:
+                self._apply_filter_result(previous, func, view=previous_view)
+            raise
+        self.record_history_mutation(
+            None, lambda: self._set_accepted_filter(view, self._applied_filter_data)
+        )
 
     def apply_filter_operation(
         self,

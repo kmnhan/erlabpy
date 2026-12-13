@@ -961,7 +961,9 @@ def _console_values_equal(value: typing.Any, default: typing.Any) -> bool:
         and np.isnan(default)
     ):
         return True
-    return value == default
+    # Array comparisons cannot establish that a scalar default was supplied.
+    equal = value == default
+    return isinstance(equal, (bool, np.bool_)) and bool(equal)
 
 
 def _console_mapping_values(

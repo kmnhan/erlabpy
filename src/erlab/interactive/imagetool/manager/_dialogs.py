@@ -109,6 +109,7 @@ _BATCH_OPERATION_CATEGORIES: tuple[tuple[str, tuple[_BatchDialogType, ...]], ...
         (
             imagetool_dialogs.NormalizeDialog,
             imagetool_dialogs.GaussianFilterDialog,
+            imagetool_dialogs._BoxcarFilterDialog,
         ),
     ),
 )

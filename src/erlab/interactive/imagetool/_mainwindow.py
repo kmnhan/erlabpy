@@ -952,8 +952,15 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
                     "ktoolAct": self.slicer_area.ktool_act,
                     "meshtoolAct": self.slicer_area.meshtool_act,
                     "sep4": {"separator": True},
-                    "Gaussian Filter": {"triggered": self._gaussian_filter},
-                    "Normalize": {"triggered": self._normalize},
+                    "Gaussian Filter": {
+                        "text": "Gaussian Filter…",
+                        "triggered": self._gaussian_filter,
+                    },
+                    "boxcarFilterAct": {
+                        "text": "Boxcar Filter…",
+                        "triggered": self._boxcar_filter,
+                    },
+                    "Normalize": {"text": "Normalize…", "triggered": self._normalize},
                     "resetAct": {
                         "text": "Reset",
                         "triggered": self._reset_filters,
@@ -1206,6 +1213,10 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
         self.execute_dialog(erlab.interactive.imagetool.dialogs.GaussianFilterDialog)
 
     @QtCore.Slot()
+    def _boxcar_filter(self) -> None:
+        self.execute_dialog(erlab.interactive.imagetool.dialogs._BoxcarFilterDialog)
+
+    @QtCore.Slot()
     def _normalize(self) -> None:
         self.execute_dialog(erlab.interactive.imagetool.dialogs.NormalizeDialog)
 
@@ -1227,13 +1238,7 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
 
     @QtCore.Slot()
     def _reset_filters(self) -> None:
-        self.slicer_area.record_history_mutation(
-            None,
-            lambda: self.slicer_area.apply_filter_operation(
-                None,
-                emit_edited=True,
-            ),
-        )
+        self.slicer_area._accept_display_filter(None)
 
     @QtCore.Slot()
     def _copy_cursor_val(self) -> None:

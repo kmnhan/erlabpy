@@ -1217,10 +1217,8 @@ class DataFilterDialog(_DataManipulationDialog):
             dialog_parent=dialog_parent,
         )
         self._previewed: bool = False
-        self._starting_applied_func = self.slicer_area._applied_func
-        self._starting_filter_operation = (
-            self.slicer_area._accepted_filter_provenance_operation
-        )
+        self._starting_filter_revision = slicer_area.accepted_filter_revision
+        self._starting_applied_func = slicer_area._applied_func
 
         if (
             self.enable_preview
@@ -1246,87 +1244,51 @@ class DataFilterDialog(_DataManipulationDialog):
         """Restore widgets from an active filter operation when supported."""
         del operation
 
-    def _uses_process_only_filter(self) -> bool:
-        return (
-            type(self).filter_operation is DataFilterDialog.filter_operation
-            and type(self).process_data is not _DataManipulationDialog.process_data
-        )
-
-    def _apply_current_filter(
-        self,
-        *,
-        update: bool = True,
-        emit_edited: bool = False,
-        preview: bool = False,
-    ) -> None:
+    def process_data(self, data: xr.DataArray) -> xr.DataArray:
         operation = self.filter_operation()
-        if operation is not None:
-            filtered = self.slicer_area._applied_filter_data
-            view = self.slicer_area._applied_filter
-            if (
-                not preview
-                and self._previewed
-                and view is not None
-                and operation == view.operation
-                and filtered is not None
-            ):
-                self.slicer_area._apply_filter_result(
-                    filtered,
-                    view.apply,
-                    update=update,
-                    view=view,
-                    accept=True,
-                    emit_edited=emit_edited,
-                )
-                return
-            self.slicer_area.apply_filter_operation(
-                operation,
-                update=update,
-                emit_edited=emit_edited,
-                preview=preview,
-            )
-            return
-        if self._uses_process_only_filter():
+        return data if operation is None else operation.apply(data)
+
+    def _apply_current_filter(self, *, preview: bool = False) -> None:
+        if (
+            type(self).filter_operation is DataFilterDialog.filter_operation
+            and type(self).process_data is not DataFilterDialog.process_data
+        ):
             raise NotImplementedError(
                 "DataFilterDialog subclasses must implement filter_operation() "
                 "to apply accepted filters."
             )
-        self.slicer_area.apply_filter_operation(
-            None,
-            update=update,
-            emit_edited=emit_edited,
-            preview=preview,
-        )
+        operation = self.filter_operation()
+        if preview:
+            self.slicer_area.apply_filter_operation(operation, preview=True)
+            self._previewed = True
+        else:
+            self.slicer_area._accept_display_filter(
+                operation, reuse_preview=self._previewed
+            )
 
     @QtCore.Slot()
-    def _preview(self):
-        self._previewed = True
-        self._apply_current_filter(preview=True)
+    def _preview(self) -> None:
+        try:
+            self._apply_current_filter(preview=True)
+        except Exception:
+            erlab.interactive.utils.MessageDialog.critical(
+                self, "Error", "Could not preview the display filter."
+            )
 
     @QtCore.Slot()
     def reject(self) -> None:
         if self._previewed:
-            if self._starting_filter_operation is not None:
-                accepted = self.slicer_area._accepted_filter_data
-                view = self.slicer_area._recorded_filter
-                if (
-                    view is not None
-                    and self._starting_filter_operation == view.operation
-                    and accepted is not None
-                ):
-                    self.slicer_area._apply_filter_result(
-                        accepted,
-                        view.apply,
-                        view=view,
-                    )
-                else:
-                    self.slicer_area.apply_filter_operation(
-                        self._starting_filter_operation,
-                        preview=True,
-                    )
+            area = self.slicer_area
+            view = area._recorded_filter
+            accepted = area._accepted_filter_data
+            if view is not None and accepted is not None:
+                area._apply_filter_result(accepted, view.apply, view=view)
             else:
-                self.slicer_area.apply_func(
-                    self._starting_applied_func,
+                # A reset while the dialog was open supersedes the original view.
+                area.apply_func(
+                    self._starting_applied_func
+                    if area.accepted_filter_revision == self._starting_filter_revision
+                    else None,
                     preview=True,
                 )
         super().reject()
@@ -1351,17 +1313,7 @@ class DataFilterDialog(_DataManipulationDialog):
             return
 
         try:
-            operation = self.filter_operation()
-            emit_edited = (
-                operation is not None
-                or self._starting_filter_operation is not None
-                or self._starting_applied_func is not None
-                or self.slicer_area.has_active_filter
-            )
-            self.slicer_area.record_history_mutation(
-                None,
-                lambda: self._apply_current_filter(emit_edited=emit_edited),
-            )
+            self._apply_current_filter()
         except Exception:
             erlab.interactive.utils.MessageDialog.critical(
                 self, "Error", "An error occurred while processing data."
@@ -5862,12 +5814,6 @@ class NormalizeDialog(DataFilterDialog):
             next(i for i, opt in enumerate(self.opts) if opt.isChecked())
         ]
 
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        operation = self.filter_operation()
-        if operation is None:
-            return data
-        return operation.apply(data)
-
     def filter_operation(
         self,
     ) -> ToolProvenanceOperation | None:
@@ -6152,29 +6098,13 @@ class GaussianFilterDialog(DataFilterDialog):
         value = self._spin_value(self.fwhm_spins[dim]) / _GAUSSIAN_FWHM_FACTOR
         self._set_synced_exact_value(self.sigma_spins[dim], value)
 
-    def _sigma_values(self) -> tuple[dict[Hashable, float], dict[Hashable, str]]:
+    def filter_operation(self) -> ToolProvenanceOperation | None:
         self._commit_numeric_inputs()
-
-        sigma_values: dict[Hashable, float] = {}
-        sigma_literals: dict[Hashable, str] = {}
-        for dim in self._source_data.dims:
-            if not self.dim_checks[dim].isChecked():
-                continue
-            sigma_literal = self._spin_literal(self.sigma_spins[dim])
-            sigma_literals[dim] = sigma_literal
-            sigma_values[dim] = float(sigma_literal)
-        return sigma_values, sigma_literals
-
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        sigma_values, _ = self._sigma_values()
-        if not sigma_values:
-            return data
-        return erlab.analysis.image.gaussian_filter(data, sigma=sigma_values)
-
-    def filter_operation(
-        self,
-    ) -> ToolProvenanceOperation | None:
-        sigma_values, _ = self._sigma_values()
+        sigma_values = {
+            dim: float(self._spin_literal(self.sigma_spins[dim]))
+            for dim, check in self.dim_checks.items()
+            if check.isChecked()
+        }
         if not sigma_values:
             return None
         return GaussianFilterOperation(sigma=sigma_values)
@@ -6199,7 +6129,7 @@ class GaussianFilterDialog(DataFilterDialog):
 
 
 class _BoxcarFilterDialog(DataFilterDialog):
-    """Parameter editor for boxcar-filter provenance."""
+    """Average samples along the selected dimensions."""
 
     title = "Boxcar Filter"
     enable_copy = True
@@ -6239,6 +6169,15 @@ class _BoxcarFilterDialog(DataFilterDialog):
         self.cval_spin.setRange(-1e12, 1e12)
         self.cval_spin.setDecimals(8)
         self.layout_.addRow("Constant Value", self.cval_spin)
+        self.mode_combo.currentIndexChanged.connect(self._update_constant_value)
+        self._update_constant_value()
+
+    @QtCore.Slot()
+    def _update_constant_value(self) -> None:
+        self.cval_spin.setEnabled(self.mode_combo.currentData() == "constant")
+        self.cval_spin.setToolTip(
+            "Select Constant as the boundary mode to set this value."
+        )
 
     @property
     def _sizes(self) -> dict[Hashable, int]:
@@ -6247,12 +6186,6 @@ class _BoxcarFilterDialog(DataFilterDialog):
             for dim, check in self.dim_checks.items()
             if check.isChecked()
         }
-
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        operation = self.filter_operation()
-        if operation is None:
-            return data
-        return operation.apply(data)
 
     def filter_operation(self) -> ToolProvenanceOperation | None:
         if not (sizes := self._sizes):

@@ -37,6 +37,7 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import (
     AffineCoordOperation,
+    BoxcarFilterOperation,
     ConcatOperation,
     DivideByCoordOperation,
     ExtensionRoutineOperation,
@@ -3708,6 +3709,10 @@ class _ProvenanceEditController:
             operation,
             NormalizeOperation,
         ) and not set(operation.dims).issubset(data.dims):
+            return None
+        if isinstance(operation, BoxcarFilterOperation) and not set(
+            operation.size
+        ).issubset(data.dims):
             return None
         if isinstance(
             operation,

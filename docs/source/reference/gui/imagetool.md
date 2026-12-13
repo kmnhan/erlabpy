@@ -321,14 +321,23 @@ top-level row, or replace the current row.
 - {menuselection}`Edit --> Correct With Edge…` loads a saved fit with
   {func}`xarray_lmfit.load_fit` and applies
   {func}`erlab.analysis.gold.correct_with_edge`.
-- {menuselection}`View --> Normalize` applies a reversible display filter with area,
+- {menuselection}`View --> Normalize…` applies a reversible display filter with area,
   min-max, and baseline options.
-- {menuselection}`View --> Gaussian Filter` applies a reversible, coordinate-aware
+- {menuselection}`View --> Gaussian Filter…` applies a reversible, coordinate-aware
   Gaussian display filter.
+- {menuselection}`View --> Boxcar Filter…` averages neighboring samples. Set the
+  window size in samples for each selected dimension and choose how to handle
+  the edges.
 
-{menuselection}`Edit --> Undo` and {menuselection}`Edit --> Redo` move through editing
-history. {menuselection}`View --> Reset` removes the active display filter. Opening the
-active filter dialog again starts from and replaces its current settings.
+{guilabel}`Preview` changes only the open view. {guilabel}`Cancel` restores
+the accepted display. {guilabel}`OK` applies the filter to the original
+data in the window and replaces the previous filter. For example, if you
+normalize a scan and then apply a boxcar filter, ImageTool averages the
+original samples.
+
+Reopen the active filter to edit its settings. {menuselection}`View --> Reset`
+removes the filter. Use {menuselection}`Edit --> Undo` and
+{menuselection}`Edit --> Redo` to move through the display history.
 
 See {ref}`how-to-gui-fermi-edge-correction` for the Manager workflow that applies a
 fitted reference edge to another measurement.

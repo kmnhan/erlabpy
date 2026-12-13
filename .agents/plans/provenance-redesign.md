@@ -9,9 +9,10 @@ those rules again.
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
 Shift uses the same sign for calculation and Python export. Seventeen
-transforms now use the graph for one window or a batch of selected rows.
-For example, a scan can use its own beam current and angle calibration.
-If either becomes unusable, Refresh keeps the last successful result.
+transforms and three display filters use the graph for one window or a
+batch of selected rows. For example, accepting a filter changes the
+input for the next Select Data update. Shift with an offset ImageTool
+still uses the original values.
 
 ## Migration status
 
@@ -39,15 +40,19 @@ selects its inputs and publishes the result?
 | Coordinate Editor | Five operations share four public calls for replacement, scale and offset, scalar and 1D addition, and scalar removal. | Each scan supplies its own calibration for a formula. The Manager checks names, shapes and scalar offsets before a batch. |
 | Select Data | Applies `isel`, `sel` and `qsel` in that order, skipping unused methods. | Records the bin center and width. Checks that every selected scan retains two to four dimensions. |
 | Crop and Crop to View | Use `sel` for uniform axes and `isel` for nonuniform axes. | Record the cursor or view bounds once. Publish one result per scan and keep each step in history. |
+| Normalize, Gaussian Filter and Boxcar Filter | Each uses one public analysis call with the recorded dimensions and settings. | Preview affects only the view. Accepting a filter replaces the display on the same source. Reset restores that source. A batch publishes all displays together. |
 | Other transforms | Many still define execution and export separately | The common dialog can append some replacements to a graph recipe. Other paths still compute first and compose history afterward. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 52 operations and the `source_view` marker. Of the 52 operations,
-34 use the shared call or assignment classes. Twenty Manager actions use
+36 use the shared call or assignment classes. Twenty Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 Seventeen of these actions share the batch path. Coordinate Editor counts
-as one action with five operations. A dialog, editor or worker can still
-choose its own inputs after its operation has a shared definition.
+as one action with five operations. Three more actions use
+[`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
+window or a batch. They keep the source revision and its Refresh recipe.
+A dialog, editor or worker can still choose its own inputs after its
+operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
 migrated paths. The Manager still exports compatibility records and accepts
@@ -137,8 +142,8 @@ The baseline is `94bb5bbab`. Reload is `bdab3eb22` and Concatenate is
 `14391ca73`. The single-window transforms are `e4846bc48` and Shift is
 `4a4433ac8`. Batch rotation and symmetry are `1124ef186`. Sort By and Thin
 are `6f1fc796f`. Aggregate is `33172aace` and Leading Edge is `48901a6dd`.
-Phase 1 is `cf618823b` and Phase 2 is `da07b1e27`. Documentation counts
-exclude this plan.
+Phase 1 is `cf618823b`, Phase 2 is `da07b1e27` and Phase 3 is `1fd9de7e0`.
+Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -153,6 +158,7 @@ exclude this plan.
 | Phase 1, six single-input transforms | 236 / 203 | 556 / 207 | 35 / 9 |
 | Phase 2, Coordinate Editor | 383 / 241 | 657 / 181 | 28 / 11 |
 | Phase 3, Select Data and both crops | 186 / 186 | 576 / 70 | 19 / 3 |
+| Phase 4, display filters | 406 / 292 | 666 / 53 | 26 / 6 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -444,19 +450,58 @@ copied Python. Focused checks also passed for edits after Refresh, parent
 and child replacement with Auto on and off, Figure Composer, the console
 and weighted fits. Ruff, import checks, mypy, test partition, plan links
 and the HTML build passed.
-The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover both
-Qt bindings.
+[Phase 3 CI](https://github.com/kmnhan/erlabpy/actions/runs/49095927471)
+passed on both Qt bindings.
+
+### 13. Phase 4, display filters (complete)
+
+Normalize, Gaussian Filter and Boxcar Filter each use one public call for
+calculation, replay and Python export. Normalize already used a shared
+call. The other two now preserve literal dimension names such as `|eV|`
+in copied Python. The console records supported settings as typed
+operations. Other calls, such as Gaussian derivatives, retain their
+script. Boxcar Filter is available in View and Batch Operation as well
+as the history editor.
+
+Preview changes the rendered values only. Cancel restores the current
+accepted display, including when a source replacement cleared the filter
+while the dialog was open. OK reuses an unchanged preview. Each filter
+starts from the source, so accepting a second filter replaces the first.
+Reset returns to the source revision. Neither action changes the source
+recipe. Undo and Redo restore the recorded filter settings.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+tries each display before recording the group. For a batch, it stages
+eager arrays on disk and keeps Dask results lazy during staging.
+A failure during calculation,
+rendering or graph validation leaves the previous displays and undo
+histories intact. The graph binds all new displays before it schedules
+automatic updates. A selected child that uses its parent's display can
+still become stale. Consumers of the source alone stay current.
+
+The [dialog tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+compare Select Data and Shift on the same filtered result. They check
+preview reuse, cancellation, replacement, a source change during preview,
+workspace reopen, Refresh, executed Copy Full Code and reset.
+The [batch tests](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+cover different coordinate spacings, eager and Dask arrays and a failure
+after the second display changes. The [graph tests](../../tests/test_provenance_graph.py)
+check revision conflicts and dependencies between selected entries.
+
+Local checks passed for 1,277 graph, provenance, replay and module tests,
+90 analysis tests, 57 ImageTool tests, 138 Manager tests, 83 Manager
+provenance tests, 108 console tests and 13 workspace tests. GUI tests
+used PyQt6. The workspace checks include hidden windows, Dask data and
+the execution settings at acceptance. Ruff, import checks, mypy, test
+partition, plan links and the HTML build passed.
+The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
+both Qt bindings.
 
 ### Next work
 
 Group the remaining dialog migrations by the decisions they share. Use
 one verification cycle and one PR update per group.
 
-- **Phase 4. Display filters.** Move Normalize, Gaussian Filter and Boxcar Filter
-  together. Keep preview, acceptance, replacement and reset separate.
-  Check that a preview leaves existing selections unchanged. After
-  acceptance, verify which results follow the display and which use the
-  source, including after workspace reopen.
 - **Phase 5. Custom and uniform interpolation.** Validate each source grid and
   reproduce the target coordinates. Keep the two-input binding for
   Interpolate → From ImageTool.

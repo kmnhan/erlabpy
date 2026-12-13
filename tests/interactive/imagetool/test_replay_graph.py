@@ -53,6 +53,7 @@ from erlab._provenance._operations import (
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
+    BoxcarFilterOperation,
     CoarsenOperation,
     ConcatOperation,
     CorrectWithEdgeOperation,
@@ -64,6 +65,7 @@ from erlab._provenance._operations import (
     IselOperation,
     KspaceWorkFunctionOperation,
     ModelFitOperation,
+    NormalizeOperation,
     QSelAggregationOperation,
     QSelOperation,
     RenameOperation,
@@ -1295,6 +1297,53 @@ def test_replay_graph_omits_trivial_imports_for_one_framework_step() -> None:
     assert "import xarray" not in code
     assert "result = data" not in code
     xr.testing.assert_identical(namespace["result"], data)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_replay_filters_preserve_spacing_and_settings(chunked) -> None:
+    source = xr.DataArray(
+        np.arange(96, dtype=np.float32).reshape(12, 8) ** 2 + 1,
+        dims=("angle", "energy"),
+        coords={
+            "angle": np.arange(12.0, 0.0, -1.0) * 0.25,
+            "energy": np.arange(8) * 0.1,
+            "monitor": ("energy", np.arange(8) + 1),
+        },
+        name="intensity",
+        attrs={"units": "counts"},
+    )
+    if chunked:
+        source = source.chunk({"angle": 6, "energy": 4})
+    sigma = {"angle": 0.3123456789012345}
+    spec = script(
+        GaussianFilterOperation(sigma=sigma),
+        BoxcarFilterOperation(size={"energy": 4}, mode="constant", cval=-0.5),
+        NormalizeOperation(dims=("energy",), mode="minmax", denominator_rtol=1e-8),
+        start_label="Filter data",
+        active_name="filtered",
+        script_inputs=(ScriptInput(name="scan"),),
+        primary_input="scan",
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    graph = compile_replay_graph(restored, external_inputs={"scan": source})
+    result = execute_replay_graph(graph)
+    code = emit_replay_code(
+        compile_replay_graph(restored, display=True), output_name="filtered"
+    )
+    copied = _exec_generated_code(code, {"scan": source})["filtered"]
+    assert code.count("import erlab.analysis as era") == 1
+    smoothed = erlab.analysis.image.gaussian_filter(source, sigma=sigma)
+    averaged = erlab.analysis.image.boxcar_filter(
+        smoothed, size={"energy": 4}, mode="constant", cval=-0.5
+    )
+    expected = erlab.analysis.transform.normalize(
+        averaged, ("energy",), mode="minmax", denominator_rtol=1e-8
+    )
+    for array in (result, copied):
+        assert array.chunks == expected.chunks
+        assert array.dtype == expected.dtype
+        xr.testing.assert_identical(array, expected)
+        assert tuple(array.coords) == tuple(expected.coords)
 
 
 def test_replay_selection_keeps_order_and_exact_bounds() -> None:

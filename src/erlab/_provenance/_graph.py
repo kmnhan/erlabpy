@@ -1019,47 +1019,78 @@ class ProvenanceGraph:
         revision_id: str | None = None,
         data: xr.DataArray | None = None,
     ) -> str:
-        """Publish an accepted filter on the source; clearing it restores the source."""
+        """Publish an accepted filter or restore the source."""
+        change = None if operation is None else (operation, revision_id, data)
+        return self.set_display_operations({entry_id: change})[entry_id]
+
+    def set_display_operations(
+        self,
+        changes: Mapping[
+            str,
+            tuple[
+                ToolProvenanceOperation | DisplayFilter, str | None, xr.DataArray | None
+            ]
+            | None,
+        ],
+    ) -> dict[str, str]:
+        """Publish a set of display filters and resets after all filters succeed."""
         generation = self._write_generation()
-        entry = self._entries[entry_id]
-        base_id = entry.source_revision_id
-        base = self._revisions[base_id]
-        staged: list[_StoredRevision] = []
-        if operation is None:
-            if entry.revision_id == base_id:
-                return base_id
-            shown = base
-            values = self._displayed[base_id].data
-        else:
-            key = revision_id or uuid.uuid4().hex
-            check_id(key)
-            if key in self._revisions:
-                raise ValueError("An accepted filter needs its own revision ID")
+        entries = {uid: self._entries[uid] for uid in changes}
+        keys: dict[str, str] = {}
+        revisions: dict[str, _StoredRevision] = {}
+        pending: dict[str, tuple[list[_StoredRevision], xr.DataArray]] = {}
+        updates: dict[str, tuple[xr.DataArray, xr.DataArray]] = {}
+        for uid, change in changes.items():
+            entry = entries[uid]
+            base_id = entry.source_revision_id
+            if change is None:
+                keys[uid] = base_id
+                if entry.revision_id != base_id:
+                    raw = self._displayed[base_id].data
+                    updates[uid] = (raw, raw)
+                continue
+            operation, revision_id, data = change
+            key = uuid.uuid4().hex if revision_id is None else revision_id
             raw = self._displayed[base_id].data
             staged = self._record_display(
-                base,
+                self._revisions[base_id],
                 self._previous_step(base_id, entry.recipe),
                 key,
                 operation,
                 raw.dims,
             )
-            shown = staged[-1]
-            values = (
-                self._apply_display_steps(staged, raw)
-                if data is None
-                else protected_data(data)
-            )
-        if self._generation != generation and self._entries.get(entry_id) is not entry:
+            for step in staged:
+                target = step.record.revision_id
+                if target in self._revisions or target in revisions:
+                    raise ValueError("An accepted filter needs its own revision ID")
+                revisions[target] = step
+            keys[uid] = key
+            if data is None:
+                pending[uid] = (staged, raw)
+            else:
+                updates[uid] = (raw, protected_data(data))
+
+        for uid, (steps, raw) in pending.items():
+            updates[uid] = (raw, self._apply_display_steps(steps, raw))
+        if not updates:
+            return keys
+        if self._generation != generation and (
+            any(self._entries.get(uid) is not entry for uid, entry in entries.items())
+            or not revisions.keys().isdisjoint(self._revisions)
+        ):
             raise _SupersededEvaluation("The filter source changed during evaluation")
-        key = shown.record.revision_id
-        for stage in staged:
-            self._revisions[stage.record.revision_id] = stage
-        self._bind_entry(
-            replace(entry, revision_id=key), self._displayed[base_id].data, values
-        )
+        self._revisions.update(revisions)
+        for uid, (raw, displayed) in updates.items():
+            self._bind_entry(
+                replace(entries[uid], revision_id=keys[uid]), raw, displayed
+            )
         self._generation += 1
-        self._queue_auto(self._invalidate({entry_id}, display_only=True))
-        return key
+        # A selected child still uses the old display of its selected parent.
+        candidates: set[str] = set()
+        for uid in updates:
+            candidates.update(self._invalidate({uid}, display_only=True))
+        self._queue_auto(candidates)
+        return keys
 
     def promote(self, entry_id: str) -> None:
         """Move a window to the top level while retaining its calculation."""

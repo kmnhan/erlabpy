@@ -49,6 +49,7 @@ from erlab._provenance._operations import (
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
+    BoxcarFilterOperation,
     DropScalarCoordsOperation,
     GaussianFilterOperation,
     ImageDerivativeOperation,
@@ -3747,6 +3748,7 @@ def test_batch_operation_metadata_matches_launcher() -> None:
     assert dialog_classes
     assert imagetool_dialogs.AggregateDialog in dialog_classes
     assert imagetool_dialogs.SqueezeDialog in dialog_classes
+    assert imagetool_dialogs._BoxcarFilterDialog in dialog_classes
     assert imagetool_dialogs.EdgeCorrectionDialog not in dialog_classes
     assert imagetool_dialogs.ROIPathDialog not in dialog_classes
     assert imagetool_dialogs.ROIMaskDialog not in dialog_classes
@@ -4351,21 +4353,7 @@ def test_batch_filter_error_paths(
             _BatchFilterStub(NormalizeOperation(dims=("missing",)))
         )
 
-        real_get_imagetool = manager.get_imagetool
-        get_imagetool_calls = 0
-
-        def _raise_during_commit(target):
-            nonlocal get_imagetool_calls
-            get_imagetool_calls += 1
-            if get_imagetool_calls > 2:
-                raise RuntimeError("commit failed")
-            return real_get_imagetool(target)
-
-        monkeypatch.setattr(manager, "get_imagetool", _raise_during_commit)
-        assert not manager.apply_batch_filter_dialog(
-            _BatchFilterStub(NormalizeOperation(dims=("x",)))
-        )
-        assert len(messages) >= 3
+        assert len(messages) == 2
 
 
 def test_batch_dialog_accept_wrappers(
@@ -5257,50 +5245,207 @@ def test_batch_filter_staging_failure_leaves_targets_unchanged(
             assert area._accepted_filter_provenance_operation is None
 
 
+_BATCH_FILTERS = (
+    (
+        imagetool_dialogs.NormalizeDialog,
+        NormalizeOperation(dims=("x",), mode="min_area"),
+    ),
+    (imagetool_dialogs.GaussianFilterDialog, GaussianFilterOperation(sigma={"x": 0.5})),
+    (
+        imagetool_dialogs._BoxcarFilterDialog,
+        BoxcarFilterOperation(size={"x": 3}, mode="constant", cval=-0.75),
+    ),
+)
+
+
+@pytest.mark.parametrize(("dialog_type", "operation"), _BATCH_FILTERS)
 @pytest.mark.parametrize("use_dask", [False, True], ids=["eager", "dask"])
 def test_batch_filter_applies_in_place_only(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-    use_dask: bool,
+    qtbot, monkeypatch, manager_context, use_dask, dialog_type, operation
 ) -> None:
+    if use_dask:
+        pytest.importorskip("dask.array")
+    messages = _block_message_dialog(monkeypatch)
+    # One physical sigma spans different pixel widths on the second scan.
+    sources = (
+        _batch_data("scan0", offset=1.0),
+        _batch_data("scan1", offset=100.0, first_coord=[4.0, 2.0, 0.0]),
+    )
+    expected = [operation.apply(source) for source in sources]
+    calls = []
+    apply = type(operation).apply
+
+    def count_apply(op, source):
+        calls.append(source.name)
+        return apply(op, source)
+
     with manager_context() as manager:
         manager.show()
-        _add_batch_tools(
-            qtbot,
-            manager,
-            _batch_data("scan0"),
-            _batch_data("scan1", offset=100.0),
-        )
-        if use_dask:
-            pytest.importorskip("dask.array")
-            for index in (0, 1):
-                area = manager.get_imagetool(index).slicer_area
+        _add_batch_tools(qtbot, manager, *sources)
+        nodes = [manager._node_for_target(i) for i in (0, 1)]
+        graph = manager._operations.graph
+        for node in nodes:
+            area = node.slicer_area
+            if use_dask:
                 area.set_data(area._data.chunk({"x": 2}), auto_compute=False)
+            manager._operations.observe(node)
+            area.apply_filter_operation(NormalizeOperation(dims=("y",), mode="min"))
+        source_ids = [graph.source_revision(node.uid) for node in nodes]
         select_tools(manager, [0, 1])
-
-        dialog = imagetool_dialogs.NormalizeDialog(
-            manager.get_imagetool(0).slicer_area,
-            batch_manager=manager,
-        )
-        dialog.dim_checks["y"].setChecked(True)
-
-        assert manager.apply_batch_filter_dialog(dialog)
+        dialog = dialog_type(nodes[0].slicer_area, batch_manager=manager)
+        qtbot.addWidget(dialog)
+        dialog.restore_filter_operation(operation)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(operation), "apply", count_apply)
+            dialog.accept()
+        assert not messages
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        assert calls == [source.name for source in sources]
         assert manager.ntools == 2
-        for index in (0, 1):
-            operation = manager.get_imagetool(
-                index
-            ).slicer_area._accepted_filter_provenance_operation
-            assert isinstance(operation, NormalizeOperation)
-            area = manager.get_imagetool(index).slicer_area
+        for index, node in enumerate(nodes):
+            area = node.slicer_area
+            assert area._accepted_filter_provenance_operation == operation
+            assert area.undoable
+            assert graph.source_revision(node.uid) == source_ids[index]
+            shown = graph.current_revision(node.uid)
+            producer = graph.revision(shown).producer
+            assert producer.inputs == (("data", source_ids[index]),)
+            assert producer.operation == operation
             assert (area.displayed_data.chunks is not None) == use_dask
+            xr.testing.assert_identical(area._data, sources[index])
+            xr.testing.assert_identical(area.data, expected[index])
+            xr.testing.assert_identical(area.displayed_data, expected[index])
+            xr.testing.assert_identical(graph.data(shown), expected[index])
 
-        assert manager.apply_batch_filter_dialog(_BatchFilterStub(None))
-        for index in (0, 1):
-            area = manager.get_imagetool(index).slicer_area
+        clear = dialog_type(nodes[0].slicer_area, batch_manager=manager)
+        qtbot.addWidget(clear)
+        assert clear.filter_operation() == operation
+        clear.dim_checks["x"].setChecked(False)
+        clear.accept()
+        assert not messages
+        assert clear.result() == QtWidgets.QDialog.DialogCode.Accepted
+        for index, node in enumerate(nodes):
+            area = node.slicer_area
             assert area._accepted_filter_provenance_operation is None
-            xarray.testing.assert_identical(area.displayed_data, area._data)
+            assert graph.current_revision(node.uid) == source_ids[index]
+            xr.testing.assert_identical(area.displayed_data, sources[index])
+
+
+@pytest.mark.parametrize(("dialog_type", "operation"), _BATCH_FILTERS)
+@pytest.mark.parametrize("failure", ["missing-dimension", "installation"])
+def test_batch_filter_failure_preserves_prior_display(
+    qtbot, monkeypatch, manager_context, dialog_type, operation, failure
+) -> None:
+    messages = _block_message_dialog(monkeypatch)
+    dims = ("other", "y") if failure == "missing-dimension" else ("x", "y")
+    sources = (_batch_data("scan0"), _batch_data("scan1", dims=dims, offset=100.0))
+    previous = NormalizeOperation(dims=("y",), mode="min")
+
+    with manager_context() as manager:
+        _add_batch_tools(qtbot, manager, *sources)
+        nodes = [manager._node_for_target(i) for i in (0, 1)]
+        graph = manager._operations.graph
+        changes = []
+        for node in nodes:
+            area = node.slicer_area
+            manager._operations.observe(node)
+            area.flush_history()
+            area.record_history_mutation(
+                None, lambda area=area: area.apply_filter_operation(previous)
+            )
+            area.sigSourceDataReplaced.connect(changes.append)
+        before = [
+            (
+                node.snapshot_token,
+                graph.current_revision(node.uid),
+                node.slicer_area.history_states(),
+            )
+            for node in nodes
+        ]
+        revisions = graph.revision_ids
+        stored = manager._provenance_revisions.revision_ids
+        select_tools(manager, [0, 1])
+        dialog = dialog_type(nodes[0].slicer_area, batch_manager=manager)
+        qtbot.addWidget(dialog)
+        dialog.restore_filter_operation(operation)
+
+        if failure == "installation":
+            second = nodes[1].slicer_area
+            install = second._apply_filter_result
+            failed = False
+
+            def fail_after_install(*args, **kwargs):
+                nonlocal failed
+                install(*args, **kwargs)
+                if not failed:
+                    failed = True
+                    raise RuntimeError("Cannot install second display")
+
+            monkeypatch.setattr(second, "_apply_filter_result", fail_after_install)
+
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+        if failure == "installation":
+            assert failed
+        ((_, details),) = messages
+        assert nodes[1].display_text in details["informative_text"]
+        for index, node in enumerate(nodes):
+            area = node.slicer_area
+            assert area._accepted_filter_provenance_operation == previous
+            expected = previous.apply(sources[index])
+            xr.testing.assert_identical(area.data, expected)
+            xr.testing.assert_identical(area.displayed_data, expected)
+            snapshot, current, history = before[index]
+            assert node.snapshot_token == snapshot
+            assert graph.current_revision(node.uid) == current
+            assert area.history_states() == history
+        assert graph.revision_ids == revisions
+        assert manager._provenance_revisions.revision_ids == stored
+        assert not changes
+
+
+def test_batch_filter_first_publication_failure_releases_checkpoints(
+    qtbot, monkeypatch, manager_context
+) -> None:
+    messages = _block_message_dialog(monkeypatch)
+    scans = (_batch_data("one"), _batch_data("two", offset=10.0))
+    with manager_context() as manager:
+        _add_batch_tools(qtbot, manager, *scans)
+        select_tools(manager, [0, 1])
+        nodes = [manager._node_for_target(i) for i in (0, 1)]
+        graph = manager._operations.graph
+        bindings = [node.snapshot_revision_bindings() for node in nodes]
+        revisions = graph.revision_ids
+        stored = manager._provenance_revisions.revision_ids
+        assert all(node.uid not in graph for node in nodes)
+        publish = graph.set_display_operations
+        attempts = []
+
+        def conflict(changes):
+            # Reject the second display after both source captures and renders.
+            attempts.append(tuple(changes))
+            uid = nodes[1].uid
+            view, _, result = changes[uid]
+            return publish({**changes, uid: (view, graph.source_revision(uid), result)})
+
+        dialog = imagetool_dialogs._BoxcarFilterDialog(
+            nodes[0].slicer_area, batch_manager=manager
+        )
+        qtbot.addWidget(dialog)
+        dialog.dim_checks["x"].setChecked(True)
+        with monkeypatch.context() as patch:
+            patch.setattr(graph, "set_display_operations", conflict)
+            assert not manager.apply_batch_filter_dialog(dialog)
+        assert attempts == [tuple(node.uid for node in nodes)]
+        assert messages
+        assert graph.revision_ids == revisions
+        assert manager._provenance_revisions.revision_ids == stored
+        for node, before, scan in zip(nodes, bindings, scans, strict=True):
+            assert node.uid not in graph
+            assert node.snapshot_revision_bindings() == before
+            assert not node.slicer_area.has_active_filter
+            assert not node.slicer_area.undoable
+            xr.testing.assert_identical(node.slicer_area.data, scan)
 
 
 @pytest.mark.parametrize(
@@ -12082,6 +12227,30 @@ def test_streamed_inputs_release_superseded_host_checkpoints(qtbot, manager_cont
         xr.testing.assert_identical(
             manager._provenance_revisions.resolve_data(claimed), scan
         )
+
+
+def test_clearing_filter_preview_does_not_publish_a_change(qtbot, manager_context):
+    raw = _batch_data("counts", offset=1.0)
+    with manager_context() as manager:
+        _add_batch_tools(qtbot, manager, raw)
+        node = manager._node_for_target(0)
+        token = node.snapshot_token
+        area = node.slicer_area
+        changes = []
+        area.sigSourceDataReplaced.connect(changes.append)
+        dialog = imagetool_dialogs._BoxcarFilterDialog(area)
+        qtbot.addWidget(dialog)
+        dialog.dim_checks["x"].setChecked(True)
+        dialog.preview_button.click()
+        assert not area.data.identical(raw)
+        dialog.dim_checks["x"].setChecked(False)
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        assert node.snapshot_token == token
+        assert not changes
+        assert not area.undoable
+        assert not area.has_active_filter
+        xr.testing.assert_identical(area.data, raw)
 
 
 def test_unrecorded_filter_preview_keeps_the_committed_input(manager_context):

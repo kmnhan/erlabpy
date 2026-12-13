@@ -73,6 +73,59 @@ class _DuplicateMaterializationError(RuntimeError):
     """A workspace payload already reported its materialization failure."""
 
 
+class _BatchFilterResult:
+    """Keep a lazy result or spill an eager result until all scans are ready."""
+
+    def __init__(
+        self,
+        node: _ManagedWindowNode,
+        operation: ToolProvenanceOperation | None,
+        execution: ExecutionSettings,
+        path: pathlib.Path,
+    ) -> None:
+        self._source = node.source_snapshot_token
+        self.view: DisplayFilter | None = None
+        self._data: xr.DataArray | None = None
+        self._path: pathlib.Path | None = None
+        if operation is None:
+            return
+        area = node.slicer_area
+        self.view = DisplayFilter(operation, area._data.dims, execution)
+        result = area._filter_operation_result_for_data(
+            area._data, self.view, tuple(area._rendered_data.dims)
+        )
+        if result.chunks is not None:
+            self._data = result
+            return
+
+        self._path = path
+        np.save(path, result.data, allow_pickle=False)
+        self._dims = result.dims
+        self._coords = {name: coord.variable for name, coord in result.coords.items()}
+        self._name = result.name
+        self._attrs = result.attrs
+        self._encoding = result.encoding.copy()
+        # Check the header and file size before touching any view. Release
+        # the mapping before cleanup on Windows.
+        staged = np.load(path, mmap_mode="r", allow_pickle=False)
+        staged._mmap.close()
+
+    def load(self, node: _ManagedWindowNode) -> xr.DataArray | None:
+        if node.source_snapshot_token != self._source:
+            raise ValueError("The source changed during batch filtering.")
+        if self._path is None:
+            return self._data
+        result = xr.DataArray(
+            np.load(self._path, allow_pickle=False),
+            dims=self._dims,
+            coords=self._coords,
+            name=self._name,
+            attrs=self._attrs,
+        )
+        result.encoding = self._encoding
+        return result
+
+
 class _ActionsController:
     def __init__(self, manager: ImageToolManager) -> None:
         self._manager = manager
@@ -1025,104 +1078,22 @@ class _ActionsController:
         try:
             execution = ExecutionSettings.capture()
             with tempfile.TemporaryDirectory(prefix="erlab-filter-") as directory:
-                plan: list[
-                    tuple[
-                        int | str,
-                        xr.DataArray | None,
-                        pathlib.Path | None,
-                        dict[str, typing.Any],
-                        str,
-                    ]
-                ] = []
+                plan = {}
                 for index, target in enumerate(targets):
-                    slicer_area = self._manager.get_imagetool(target).slicer_area
-                    source_token = self._manager._node_for_target(
-                        target
-                    ).source_snapshot_token
-                    if operation is None:
-                        plan.append((target, None, None, {}, source_token))
-                        continue
-                    filtered = slicer_area._filter_operation_result_for_data(
-                        slicer_area._data,
-                        DisplayFilter(operation, slicer_area._data.dims, execution),
-                        tuple(slicer_area.data.dims),
+                    self._manager.get_imagetool(target)
+                    node = self._manager._node_for_target(target)
+                    plan[target] = _BatchFilterResult(
+                        node,
+                        operation,
+                        execution,
+                        pathlib.Path(directory) / f"{index}.npy",
                     )
-                    if filtered.chunks is not None:
-                        plan.append((target, filtered, None, {}, source_token))
-                        del filtered
-                        continue
-
-                    path = pathlib.Path(directory) / f"{index}.npy"
-                    np.save(path, filtered.data, allow_pickle=False)
-                    metadata: dict[str, typing.Any] = {
-                        "dims": filtered.dims,
-                        "coords": {
-                            name: coord.variable
-                            for name, coord in filtered.coords.items()
-                        },
-                        "name": filtered.name,
-                        "attrs": filtered.attrs,
-                        "encoding": dict(filtered.encoding),
-                    }
-                    plan.append((target, None, path, metadata, source_token))
-                    del filtered
-                    # Validate the staged header and file size without reading all
-                    # values. Close the mapping before cleanup, including on Windows.
-                    staged_values = np.load(path, mmap_mode="r", allow_pickle=False)
-                    staged_values._mmap.close()
-                    del staged_values
 
                 error_text = "An error occurred while applying batch filter."
-                for target, filtered, path, metadata, source_token in plan:
-                    slicer_area = self._manager.get_imagetool(target).slicer_area
-                    if (
-                        operation is not None
-                        and self._manager._node_for_target(target).source_snapshot_token
-                        != source_token
-                    ):
-                        # An earlier parent publication can refresh a selected
-                        # child. Its staged result belongs to a different source.
-                        filtered = slicer_area._filter_operation_result_for_data(
-                            slicer_area._data,
-                            DisplayFilter(operation, slicer_area._data.dims, execution),
-                            tuple(slicer_area.data.dims),
-                        )
-                    elif path is not None:
-                        filtered = xr.DataArray(
-                            np.load(path, allow_pickle=False),
-                            dims=metadata["dims"],
-                            coords=metadata["coords"],
-                            name=metadata["name"],
-                            attrs=metadata["attrs"],
-                        )
-                        filtered.encoding = metadata["encoding"]
-                    emit_edited = (
-                        operation is not None
-                        or slicer_area._accepted_filter_provenance_operation is not None
-                        or slicer_area._applied_func is not None
-                        or slicer_area.has_active_filter
-                    )
-
-                    def _apply_filter(
-                        *,
-                        area: ImageSlicerArea = slicer_area,
-                        op: ToolProvenanceOperation | None = operation,
-                        result: xr.DataArray | None = filtered,
-                        edited: bool = emit_edited,
-                    ) -> None:
-                        if op is None:
-                            area.apply_filter_operation(None, emit_edited=edited)
-                            return
-                        view = DisplayFilter(op, area._data.dims, execution)
-                        area._apply_filter_result(
-                            typing.cast("xr.DataArray", result),
-                            view.apply,
-                            view=view,
-                            accept=True,
-                            emit_edited=edited,
-                        )
-
-                    slicer_area.record_history_mutation(None, _apply_filter)
+                with self._manager._operations.display_filters() as install:
+                    for target, result in plan.items():
+                        node = self._manager._node_for_target(target)
+                        install(node, result.view, result.load(node))
         except Exception as exc:
             self._show_batch_error(
                 error_text,

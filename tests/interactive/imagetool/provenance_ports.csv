@@ -28,7 +28,7 @@ kspace_work_function,Public kspace.analyzer_work_function setter on the isolated
 leading_edge,erlab.analysis.interpolate.leading_edge
 mask_with_polygon,erlab.analysis.mask.mask_with_polygon
 model_fit,Fit helper that preserves optional uncertainty and authorized expressions and selects the named output with its validity mask
-normalize,Numerical helper that owns reduction and near-zero denominator handling
+normalize,erlab.analysis.transform.normalize
 qsel,DataArray.qsel with the recorded coordinates and bin widths
 qsel_aggregate,DataArray.qsel reducer with the selected dimensions including saved averages
 remove_mesh,Output selection helper around erlab.analysis.mesh.remove_mesh for the corrected array or mesh

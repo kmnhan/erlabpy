@@ -3228,6 +3228,100 @@ def test_filtered_entry_keeps_source_recipe_and_historical_display(graph):
         assert graph.is_stale("C")
 
 
+def test_display_batch_publishes_before_invalidating_selected_followers():
+    callbacks = []
+    observed = []
+
+    def record_display(uid):
+        observed.append((uid, graph.current_revision("A"), graph.current_revision("B")))
+
+    graph = ProvenanceGraph(
+        schedule_auto=callbacks.append, source_became_stale=record_display
+    )
+    a = graph.add_source("A", xr.DataArray(2))
+    b = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), parent_id="A", auto=True)
+    raw = graph.derive("raw", Recipe.bind(Scale(5), Follow("A", "source")), auto=True)
+    graph.derive("C", Recipe.bind(Scale(7), Follow("B", "source")), auto=True)
+    keys = graph.set_display_operations(
+        {
+            "B": (Scale(5), "filtered_b", None),
+            "A": (Scale(2), "filtered_a", xr.DataArray(4)),
+            "raw": None,
+        }
+    )
+    assert keys == {"B": "filtered_b", "A": "filtered_a", "raw": raw}
+    assert graph.revision(keys["A"]).producer.inputs == (("data", a),)
+    assert graph.revision(keys["B"]).producer.inputs == (("data", b),)
+    assert graph.data(keys["B"]).item() == 30
+    assert graph.entry("B").parent_id == "A"
+    assert graph.entry("B").auto
+    assert graph.next_inputs("B") == (("data", keys["A"]),)
+    assert observed == [(uid, keys["A"], keys["B"]) for uid in ("B", "C")]
+    assert graph.is_stale("B")
+    assert graph.is_stale("C")
+    assert not graph.is_stale("raw")
+    assert len(callbacks) == 1
+    callbacks.pop()()
+    assert graph.data(graph.current_revision("B")).item() == 60
+    assert graph.data(graph.current_revision("C")).item() == 84
+    assert graph.current_revision("raw") == raw
+
+    latest = graph.source_revision("B")
+    assert graph.set_display_operations({"A": None, "B": None}) == {"A": a, "B": latest}
+    assert graph.is_stale("B")
+    assert graph.is_stale("C")
+    assert not graph.is_stale("raw")
+    assert len(callbacks) == 1
+    callbacks.pop()()
+    assert graph.data(graph.current_revision("B")).item() == 6
+    assert graph.data(graph.current_revision("C")).item() == 42
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "existing", "invalid", "calculation"])
+def test_failed_display_batch_keeps_filters_and_followers(graph, failure):
+    class Fail(Scale):
+        def apply(self, data):
+            raise ValueError("filter failed")
+
+    a = graph.add_source("A", xr.DataArray(2))
+    graph.add_source("B", xr.DataArray(3))
+    graph.add_source("C", xr.DataArray(4))
+    graph.set_display_operation("A", Scale(5))
+    graph.derive("follower", Recipe.bind(Scale(7), Follow("A")))
+    before = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
+    revisions = graph.revision_ids
+    last, message = {
+        "duplicate": ((Scale(2), "first", None), "own revision ID"),
+        "existing": ((Scale(2), a, None), "own revision ID"),
+        "invalid": ((Scale(2), "bad/id", None), "Invalid provenance ID"),
+        "calculation": ((Fail(2), None, None), "filter failed"),
+    }[failure]
+    with pytest.raises(ValueError, match=message):
+        graph.set_display_operations(
+            {"A": None, "B": (Scale(2), "first", None), "C": last}
+        )
+    assert graph.revision_ids == revisions
+    assert {uid: graph.current_revision(uid) for uid in graph.entry_ids} == before
+    assert graph.data(before["A"]).item() == 10
+    assert not graph.is_stale("follower")
+
+
+def test_display_batch_rejects_a_replaced_input_during_calculation(graph):
+    class ReplaceLaterInput(Scale):
+        def apply(self, data):
+            graph.replace("B", Recipe.bind(Scale(10), Follow("B")))
+            return super().apply(data)
+
+    a = graph.add_source("A", xr.DataArray(1))
+    graph.add_source("B", xr.DataArray(2))
+    with pytest.raises(RuntimeError, match="filter source changed during evaluation"):
+        graph.set_display_operations(
+            {"A": (ReplaceLaterInput(2), None, None), "B": (Scale(3), None, None)}
+        )
+    assert graph.current_revision("A") == a
+    assert graph.data(graph.current_revision("B")).item() == 20
+
+
 def test_input_roles_track_only_changes_to_the_selected_data(graph):
     graph.add_source("input", xr.DataArray(2))
     graph.derive("filtered", Recipe.bind(Scale(3), Follow("input")))

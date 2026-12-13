@@ -12,6 +12,7 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive.utils
 from erlab._provenance._operations import (
+    BoxcarFilterOperation,
     ConcatOperation,
     DivideByCoordOperation,
     GaussianFilterOperation,
@@ -65,6 +66,10 @@ _NATIVE_TERMINAL_CURRENT_DATA_EDITORS: tuple[
     (
         dialogs.GaussianFilterDialog,
         GaussianFilterOperation,
+    ),
+    (
+        dialogs._BoxcarFilterDialog,
+        BoxcarFilterOperation,
     ),
     (
         dialogs.DivideByCoordDialog,
