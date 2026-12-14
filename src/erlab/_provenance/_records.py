@@ -34,6 +34,12 @@ def check_id(identifier: object) -> None:
         raise ValueError(f"Invalid provenance ID {identifier!r}")
 
 
+def check_output_id(identifier: str) -> None:
+    check_id(identifier)
+    if identifier in {"source", "displayed"}:
+        raise ValueError("A named tool output must have a distinct display ID")
+
+
 @dataclass(frozen=True)
 class HistoryStep:
     """Identity of a calculation row while the Manager displays this result."""
@@ -45,14 +51,23 @@ class HistoryStep:
 
 @dataclass(frozen=True)
 class Follow:
-    """Follow the source or displayed revision of an ImageTool entry."""
+    """Follow the source, display or a named result of a tool."""
 
     entry_id: str
     role: ScriptInputDataRole = "displayed"
+    output_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.role not in ("source", "displayed"):
             raise ValueError(f"Unknown ImageTool input role {self.role!r}")
+        if self.output_id is not None:
+            check_output_id(self.output_id)
+            if self.role != "displayed":
+                raise ValueError("A named tool output cannot follow the source role")
+
+    @property
+    def selector(self) -> str:
+        return self.output_id or self.role
 
 
 @dataclass(frozen=True)
@@ -224,6 +239,20 @@ class Application:
             check_id(node)
 
     @property
+    def is_source_view(self) -> bool:
+        from erlab._provenance._model import _SourceViewOperation
+
+        return isinstance(self.operation, _SourceViewOperation)
+
+    def pinned_recipe(self) -> Recipe:
+        """Start an independent edit with the exact operands of this application."""
+        return Recipe._from_snapshot(
+            self.operation,
+            tuple((name, Pin(key)) for name, key in self.inputs),
+            execution=self.execution,
+        )
+
+    @property
     def local_execution(self) -> ExecutionSettings:
         """Options this application must install in the calling interpreter."""
         from erlab._provenance._calls import WorkerCallOperation
@@ -327,3 +356,7 @@ class ImageToolEntry:
     order: int
     # The source recipe regenerates this revision. A display filter consumes it.
     source_revision_id: str
+    # Additional arrays accepted with the primary tool result. A mesh can have
+    # different dimensions from the scan corrected in the same calculation.
+    outputs: tuple[tuple[str, str], ...] = ()
+    preview_unavailable: bool = False

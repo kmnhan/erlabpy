@@ -30,6 +30,7 @@ from erlab._provenance._records import (
     Pin,
     Recipe,
     check_id,
+    check_output_id,
 )
 from erlab._provenance._settings import ExecutionSettings
 
@@ -55,6 +56,7 @@ _Operation = typing.Annotated[
 ]
 _Bound = (
     tuple[typing.Literal["follow"], _Id, ScriptInputDataRole]
+    | tuple[typing.Literal["output"], _Id, _Id]
     | tuple[typing.Literal["pin"], _Id]
     | tuple[typing.Literal["earlier"], _Id, pydantic.NonNegativeInt | None]
 )
@@ -100,6 +102,12 @@ class _Entry(_Record):
     stale: bool
     parent: _Id | None
     order: int
+    outputs: dict[_Id, _Id] = pydantic.Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    preview_unavailable: bool = pydantic.Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class GraphDocument(_Record):
@@ -108,7 +116,7 @@ class GraphDocument(_Record):
     recipes: list[_Recipe]
     revisions: dict[_Id, _Revision]
     entries: dict[_Id, _Entry]
-    closed: dict[_Id, dict[ScriptInputDataRole, _Id]]
+    closed: dict[_Id, dict[_Id, _Id]]
 
     def file_calls(self) -> Iterator[FileReplayCall]:
         for calculation in self.calculations:
@@ -154,6 +162,8 @@ class GraphDocument(_Record):
 
         def binding(value: Binding) -> _Bound:
             if isinstance(value, Follow):
+                if value.output_id is not None:
+                    return ("output", value.entry_id, value.output_id)
                 return ("follow", value.entry_id, value.role)
             if isinstance(value, Pin):
                 return ("pin", value.revision_id)
@@ -204,6 +214,8 @@ class GraphDocument(_Record):
                     stale=graph.is_stale(uid),
                     parent=row.parent_id,
                     order=row.order,
+                    outputs=dict(row.outputs),
+                    preview_unavailable=row.preview_unavailable,
                 )
                 for uid, row in graph._entries.items()
             },
@@ -252,11 +264,13 @@ class GraphDocument(_Record):
         def binding(value: _Bound) -> Binding:
             if value[0] == "pin":
                 return Pin(revision(value[1]))
-            if value[0] == "follow":
+            if value[0] == "follow" or value[0] == "output":
                 uid = value[1]
                 if uid not in uid_map:
                     # A historical recipe can mention a window with no live followers.
                     uid_map[uid] = entry_ids.get(uid) or uuid.uuid4().hex
+                if value[0] == "output":
+                    return Follow(uid_map[uid], output_id=value[2])
                 return Follow(uid_map[uid], value[2])
             pending = value[2]
             return EarlierStep(
@@ -365,7 +379,7 @@ class GraphDocument(_Record):
                 f"Workspace is missing graph checkpoints: {sorted(missing)}"
             )
         for old, roles in self.closed.items():
-            if set(roles) != {"source", "displayed"}:
+            if not roles or ("source" in roles) != ("displayed" in roles):
                 raise ValueError("Missing workspace data role for a closed window")
             staged._closed[uid_map[old]] = {
                 role: records[revision(key)] for role, key in roles.items()
@@ -381,10 +395,18 @@ class GraphDocument(_Record):
                 revision(saved_entry.source),
                 revision(saved_entry.displayed),
             )
+            outputs = tuple(
+                (name, revision(key)) for name, key in saved_entry.outputs.items()
+            )
+            for name, key in outputs:
+                check_output_id(name)
+                if not records[key].record.checkpointed:
+                    raise ValueError("Missing retained tool output")
             if old not in open_entries:
                 staged._closed[uid] = {
                     "source": records[source],
                     "displayed": records[shown],
+                    **{name: records[key] for name, key in outputs},
                 }
                 continue
             future_recipe = (
@@ -400,6 +422,8 @@ class GraphDocument(_Record):
                 else None,
                 next_order + saved_entry.order,
                 source,
+                outputs=outputs,
+                preview_unavailable=saved_entry.preview_unavailable,
             )
             staged._bind_entry(entry, checkpoint, checkpoint)
             if saved_entry.stale:
@@ -422,6 +446,8 @@ class GraphDocument(_Record):
                 )
         # The host owns any skipped windows. Keep a closed input only while
         # one of the imported entries still follows it.
+        for uid in staged._closed.keys() & staged._followers.keys():
+            staged._trim_closed_outputs(uid)
         graph._files.update(staged._files)
         graph._revisions.update(staged._revisions)
         graph._displayed.update(staged._displayed)

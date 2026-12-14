@@ -1013,11 +1013,14 @@ class RemoveMeshOperation(TupleOutputOperation):
             self.first_order_peaks, (data.sizes["alpha"], data.sizes["eV"])
         )
 
-    def invocation(self) -> Call:
+    def invocation(self, *, full_output: bool = False) -> Call:
+        kwargs = self.kwargs
+        if full_output:
+            kwargs["full_output"] = True
         return Call.function(
             erlab.analysis.mesh.remove_mesh,
             args=(InputRef("data"),),
-            kwargs=self.kwargs,
+            kwargs=kwargs,
         )
 
     def derivation_label(self) -> str:

@@ -4229,6 +4229,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                         _edit_owner_uid=(
                             script_input.node_uid
                             if _editable_history
+                            and revision_id not in _editable_history
                             and script_input.follow_source
                             and script_input.node_uid is not None
                             else _edit_owner_uid
@@ -4879,7 +4880,11 @@ def compose_full_provenance(
                     )
                 ),
             )
-    elif local_spec.active_name == "derived":
+    elif (
+        local_spec.active_name == "derived" and parent_spec.replay_primary_input is None
+    ):
+        # A recipe already supplies its active value through the primary input.
+        # A source view may have no Python assignment to its display name.
         parent_input = replay_input_name(parent_spec)
         if (
             parent_input is not None

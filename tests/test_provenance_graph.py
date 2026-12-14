@@ -3149,6 +3149,89 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
     xr.testing.assert_identical(graph.data(source), raw)
 
 
+def test_named_tool_outputs_survive_copy_close_and_restore(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._graph import PreviewInput
+    from erlab._provenance._model import _SourceViewOperation
+    from erlab._provenance._operations import FillNaOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    scan = xr.DataArray([np.nan, 1.0], dims="scan")
+    source = graph.add_source("scan", scan)
+    view = _SourceViewOperation(source_kind="full_data")
+
+    def accept(editor, value):
+        graph.adopt_tool_preview(
+            editor,
+            inputs={"data": PreviewInput(source, None)},
+            operation=FillNaOperation(value=value),
+            execution=ExecutionSettings.capture(),
+            preview=(f"first{value}", scan.fillna(value)),
+            retain=True,
+            outputs={
+                "second": (
+                    f"other{value}",
+                    scan.fillna(-value),
+                    FillNaOperation(value=-value),
+                )
+            },
+            stale=False,
+        )
+
+    accept("editor", 1)
+    graph.derive("window", Recipe.bind(view, Follow("editor", output_id="second")))
+    branch = EntryBranch(graph, {"editor": "copy", "window": "result"})
+    branch.attach({})
+    accept("copy", 2)
+    assert graph.next_inputs("result") == (("data", "other2"),)
+    assert not graph.is_stale("window")
+    graph.clear_tool_preview("copy")
+    with pytest.raises(ValueError, match="no result"):
+        graph.refresh("result")
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("result")), scan.fillna(-1)
+    )
+    accept("copy", 3)
+    graph.derive("primary", Recipe.bind(view, Follow("copy")))
+    graph.remove_entry("copy")
+    assert "first3" in graph.checkpoint_ids
+    graph.remove_entry("primary")
+    assert "first3" not in graph.checkpoint_ids
+    assert GraphDocument.capture(graph).closed["copy"] == {"second": "other3"}
+
+    def restore():
+        restored = ProvenanceGraph()
+        document = GraphDocument.capture(graph)
+        GraphDocument.model_validate_json(document.model_dump_json()).restore(
+            restored,
+            open_entries={uid: uid for uid in graph.entry_ids},
+            entry_ids={},
+            revision_ids={},
+            checkpoint_ids=graph.checkpoint_ids,
+            checkpoint=graph.data,
+        )
+        return restored
+
+    restored = restore()
+    xr.testing.assert_identical(
+        restored.data(restored.refresh("result")), scan.fillna(-3)
+    )
+    xr.testing.assert_identical(
+        restored.data(restored.refresh("window")), scan.fillna(-1)
+    )
+    graph.clear_tool_preview("editor")
+    restored = restore()
+    with pytest.raises(ValueError, match="no result"):
+        restored.refresh("window")
+    accept("editor", 4)
+    graph.remove_entry("editor")
+    assert "first4" not in graph.checkpoint_ids
+    assert GraphDocument.capture(graph).closed["editor"] == {"second": "other4"}
+    with pytest.raises(ValueError, match="distinct"):
+        Follow("editor", output_id="displayed")
+
+
 def test_checkpoint_notifications_and_editor_errors_preserve_current_data(graph):
     from erlab._provenance._operations import RenameOperation
 

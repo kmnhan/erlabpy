@@ -26,6 +26,9 @@ table of values and standard errors across the parameter outputs. Opening or
 refreshing an output reads this table without repeating the fit.
 Figure Composer takes a copy from the same table. A new fit leaves the
 figure unchanged until the user refreshes its source.
+DenoiseTool and MeshTool keep the results of the last successful run.
+Opening a result or reopening a saved workspace does not repeat inference
+or mesh removal. The corrected scan and the mesh can refresh separately.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
 
@@ -71,18 +74,20 @@ selects its inputs and publishes the result?
 | DerivativeTool | The preview records missing value replacement with `DataArray.fillna`, interpolation, each smoothing pass and the derivative as needed. | Open in ImageTool follows the accepted preview and restores the plot axis order. |
 | Fit2D parameter outputs | `era.fit.fit_parameter` can return all parameters. `era.fit.select_parameter` selects values, standard errors or values for a weighted fit. | Fit2D accepts each worker result. The graph records the accepted table and updates each named output independently. |
 | Fit2D parameter plots | `era.fit.parameter_dataset` reads fitted values and valid standard errors from the same table. | Figure Composer saves a numeric copy and the accepted fit recipe when available. Refresh replaces the copy. |
+| DenoiseTool | The worker records the input, applied settings and execution options. | The result window follows the last accepted array. Editing its history leaves the tool unchanged. |
+| MeshTool | One call returns the corrected scan and the two-dimensional mesh. | The two windows follow different results of the same run. Each keeps its own Refresh and Auto settings. |
 | Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
 | Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 53 operations and the `source_view` marker. Of the 53 operations,
-51 use the shared call or assignment classes. Thirty-three Manager actions use
+51 use the shared call or assignment classes. Thirty-five Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
-Convert to kspace each count as one action. The count includes the
-DerivativeTool result, Correct With Edge for reproducible polynomial
-fits and Fit2D parameter publication. All three Fit2D output types use
-one action with a named selection. Three more actions use
+Convert to kspace each count as one action. The count includes Correct With Edge
+for reproducible polynomial fits and one action each for DerivativeTool,
+Fit2D, DenoiseTool and MeshTool. The three Fit2D selections share one
+action, as do the two MeshTool outputs. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
 The three Dask menu actions use
@@ -186,7 +191,7 @@ their color test update is `57e9bcdc2`. The Dask menu is `5e7bc8e6e` and
 its replacement test update is `a3375ee93`. DerivativeTool is `f25eceb13`
 and its Manager test update is `2b48d3a4e`. Model fits and fitted edge
 correction are `7930e1b3e`. Fit2D parameter outputs are `05c88c8f7`.
-Documentation counts exclude this plan.
+Fit2D parameter plots are `4e013189d`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -214,6 +219,7 @@ Documentation counts exclude this plan.
 | Model fits and fitted edges | 484 / 471 | 508 / 114 | 15 / 3 |
 | Fit2D outputs | 581 / 163 | 426 / 52 | 25 / 8 |
 | Fit2D parameter plots | 129 / 56 | 215 / 1 | 6 / 0 |
+| DenoiseTool and MeshTool outputs | 490 / 100 | 502 / 11 | 25 / 6 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -934,17 +940,63 @@ executes the saved source recipe after the Manager closes.
 Local checks passed for 598 Figure Composer tests, 549 Fit1D and Fit2D
 tests, 205 Manager provenance tests and 116 analysis tests. GUI tests
 used PyQt6. Ruff, import checks, mypy, the test partition, plan links and
-the HTML build passed. The
+the HTML build passed.
+[Figure Composer CI](https://github.com/kmnhan/erlabpy/actions/runs/49257874320)
+passed on both Qt bindings.
+
+### 23. DenoiseTool and MeshTool outputs (complete)
+
+The tools decide when a result is ready. The Manager records the arrays,
+input revisions and settings from that run. Changing a control leaves
+the existing windows and their copied Python unchanged. After the next
+successful run, Refresh or Auto updates each window independently.
+
+- [DenoiseTool](../../src/erlab/interactive/_dntool.py) discards a late
+  completion if the input binding has changed. Undo can leave the tool
+  without a result. An existing window keeps its last array and waits for
+  a new result. Viewing the saved array does not require the custom model
+  file. Running inference or executing the copied Python requires that file.
+- [MeshTool](../../src/erlab/interactive/_mesh.py) calls
+  `era.mesh.remove_mesh` once for **Go!**. The full corrected scan and
+  the two-dimensional mesh have different output IDs. The saved tool
+  includes both arrays and the plots from that calculation. Changing
+  padding updates the input FFT. It leaves the accepted results intact.
+  After a change of input or a restore from a file without results, select
+  **Go!** to calculate them. Shifted or averaged plot views and FFT images
+  remain snapshots when opened from the plot menu.
+- The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+  publishes the pair together. The [graph](../../src/erlab/_provenance/_graph.py)
+  keeps the selected output through duplication, close and workspace
+  restore. A mesh window alone does not keep the full corrected scan
+  after the tool closes. Editing a calculation in an output history starts
+  from its recorded operands and leaves the editor and siblings unchanged.
+
+The [DenoiseTool tests](../../tests/interactive/imagetool/manager/provenance/test_watched_tools.py)
+cover Undo, Redo, Auto and independent history edits. The
+[MeshTool tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+reopen two stale windows, refresh only the mesh, execute both Python
+exports and count the calls to mesh removal. The
+[graph tests](../../tests/test_provenance_graph.py) check named outputs
+after duplication, close and restore.
+
+Local checks passed for 1,334 graph, provenance, replay and module tests,
+187 tool and Figure Composer tests, 390 workspace tests and 723
+Manager provenance tests. The focused run after the retention change
+passed 29 tests. Local GUI tests used PyQt6. Manager tests use a substitute
+for model inference and run the mesh calculation. Ruff, import checks,
+mypy, the test partition, plan links and the HTML build passed. The
 [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
 both Qt bindings.
 
 ### Next work
 
-Move [DenoiseTool](../../src/erlab/interactive/_dntool.py) and
-[MeshTool](../../src/erlab/interactive/_mesh.py) outputs to the graph.
-Use the settings that produced the displayed result. Verify that opening
-an output does not repeat inference or mesh removal. Check that the
-corrected scan and the mesh remain distinct across Refresh and reopen.
+- Move [KspaceTool](../../src/erlab/interactive/kspace.py) to the graph.
+  Record the full conversion with its input coordinates, calibration,
+  offsets and target grid. Keep the preview slice and overlays separate.
+- Move [GoldTool](../../src/erlab/interactive/fermiedge.py) to the graph.
+  Follow the accepted edge and corrected data separately. Check polynomial
+  and spline fits, cancellation and late results when the input changes.
+
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
 
@@ -965,6 +1017,10 @@ shows it is insufficient.
 
 Track these findings separately from the remaining ports.
 
+- **Saved tool results.** The editor and the graph can both save an
+  accepted array. Measure workspace size for large scans with one or
+  both outputs open. Check standalone restore and independent output
+  history before sharing stored arrays between the two owners.
 - **Filtered inputs.** Repeated Aggregate results share the Manager's
   protected NumPy buffers. A filtered replacement can keep the previous
   display in the [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)

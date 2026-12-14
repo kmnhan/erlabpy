@@ -1753,6 +1753,99 @@ def test_manager_dependency_summary_coalesces_matching_input_name_and_label() ->
     assert controller.dependency_input_summary_for_uid("derived") == ("data: Missing")
 
 
+def test_manager_dntool_uses_completed_results_after_reopen(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    from erlab.analysis.image.ml import _denoise
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    # Keep the worker and the public resampling path. Count only model inference.
+    predictions = []
+
+    def predict(_session, image, _tta, **kwargs):
+        predictions.append(image.shape)
+        return image
+
+    monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(_denoise, "_predict", predict)
+    data = xr.DataArray(
+        np.arange(1.0, 31.0).reshape(5, 6) ** 2,
+        coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
+        name="spectrum",
+        attrs={"sample": "A"},
+    )
+    path = tmp_path / "scan.h5"
+    data.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager:
+        loader = _MultiFileHandler(
+            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(loader.sigFinished, timeout=10000):
+            loader.start()
+        qtbot.wait_until(lambda: manager.ntools == 1)
+        parent = manager._node_for_target(0)
+        parent.slicer_area.main_image.open_in_dntool()
+        (editor_uid,) = parent._childtool_indices
+        tool = manager.get_childtool(editor_uid)
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("Replay must read the original file"),
+        )
+        tool.tta_check.setChecked(False)
+        tool.energy_spin.setValue(8)
+        tool.angle_spin.setValue(10)
+
+        def run(energy_pixels):
+            tool.denoise()
+            qtbot.wait_until(lambda: not tool._busy)
+            manager._flush_idle_work(force=True)
+            assert predictions == [(energy_pixels, 10)]
+            predictions.clear()
+            return tool.result.copy(deep=True)
+
+        def check_code(uid, expected):
+            code = copy_full_code_for_uid(monkeypatch, manager, uid)
+            assert predictions == []
+            namespace = {}
+            exec(code, namespace)  # noqa: S102
+            assert predictions == [tuple(expected.attrs["denoising_resize"])]
+            predictions.clear()
+            xr.testing.assert_identical(namespace["result"], expected)
+
+        original = run(8)
+        # The edited grid has not produced a new result yet.
+        tool.energy_spin.setValue(12)
+        tool.open_btn.click()
+        (uid,) = manager._child_node(editor_uid)._childtool_indices
+        graph = manager._operations.graph
+        assert graph.followed_entries(uid) == {editor_uid}
+        assert not graph.is_stale(uid)
+        xr.testing.assert_identical(fetch(uid), original)
+        check_code(uid, original)
+        check_code(editor_uid, original)
+
+        updated = run(12)
+        assert not np.allclose(updated, original)
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(fetch(uid), original)
+        workspace = tmp_path / "denoising.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=False, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(fetch(uid), original)
+        check_code(uid, original)
+        graph.refresh(uid)
+        assert not graph.is_stale(uid)
+        xr.testing.assert_identical(fetch(uid), updated)
+        check_code(uid, updated)
+
+
 def test_manager_dntool_image_menu_source_and_result(
     qtbot, manager_context, monkeypatch, tmp_path
 ):
@@ -1849,10 +1942,13 @@ def test_manager_dntool_image_menu_source_and_result(
         assert isinstance(copied.operations[0], DenoiseOperation)
 
         output_node._set_source_auto_update(True)
+        previous = tool.result.copy(deep=True)
         tool.undo()
         qtbot.wait_until(
             lambda: output_node.source_state == "unavailable", timeout=5000
         )
+        # Undo clears the preview. Keep the last denoised scan in the output.
+        xr.testing.assert_identical(output.slicer_area.data, previous)
         tool.redo()
         qtbot.wait_until(lambda: output_node.source_state == "fresh", timeout=5000)
         xr.testing.assert_identical(output.slicer_area.data, tool.result)
@@ -2076,6 +2172,12 @@ def test_manager_dntool_output_provenance_edit_and_copy(
         expected = tool.tool_data + 12
         if detached:
             expected = expected.T
+        else:
+            # The edited output owns its new settings. Keep the editor unchanged.
+            xr.testing.assert_identical(tool.result, before)
+            graph = manager._operations.graph
+            assert graph.has_recorded_derivation(output_uid)
+            assert not graph.followed_entries(output_uid)
         assert not output.slicer_area.data.identical(before)
         xr.testing.assert_identical(output.slicer_area.data, expected)
         spec = output_node.displayed_provenance_spec
@@ -2320,6 +2422,10 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
         xr.testing.assert_identical(calls[2], latest)
         xr.testing.assert_identical(tool.tool_data, latest)
         xr.testing.assert_identical(tool.result, expected)
+        graph = manager._operations.graph
+        producer = graph.revision(graph.current_revision(uid)).producer
+        assert producer.inputs == (("data", tool.script_inputs[0].revision_id),)
+        xr.testing.assert_identical(graph.data(producer.inputs[0][1]), latest)
         assert not tool._source_refresh_deferred
         assert tool._input_state().pending is None
         qtbot.wait_until(

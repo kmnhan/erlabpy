@@ -38,6 +38,7 @@ from erlab._provenance._records import (
     Pin,
     Recipe,
     check_id,
+    check_output_id,
 )
 from erlab._provenance._settings import ExecutionSettings
 
@@ -503,7 +504,7 @@ class ProvenanceGraph:
             weakref.WeakValueDictionary()
         )
         self._entries: dict[str, ImageToolEntry] = {}
-        self._closed: dict[str, dict[ScriptInputDataRole, _StoredRevision]] = {}
+        self._closed: dict[str, dict[str, _StoredRevision]] = {}
         self._revisions: weakref.WeakValueDictionary[str, _StoredRevision] = (
             weakref.WeakValueDictionary()
         )
@@ -513,7 +514,7 @@ class ProvenanceGraph:
         self._displayed: weakref.WeakValueDictionary[str, _VisibleRevision] = (
             weakref.WeakValueDictionary()
         )
-        self._followers: dict[str, dict[str, set[ScriptInputDataRole]]] = {}
+        self._followers: dict[str, dict[str, set[str]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
         self._refresh_checkpoint = refresh_checkpoint
@@ -569,6 +570,7 @@ class ProvenanceGraph:
         entry = self._entries.get(entry_id)
         return (
             entry is not None
+            and not entry.preview_unavailable
             and self._revisions[entry.revision_id].record.producer is not None
         )
 
@@ -608,12 +610,14 @@ class ProvenanceGraph:
         if isinstance(binding, Pin):
             return binding.revision_id
         if (entry := self._entries.get(binding.entry_id)) is not None:
+            if binding.output_id is not None:
+                return dict(entry.outputs)[binding.output_id]
             return (
                 entry.source_revision_id
                 if binding.role == "source"
                 else entry.revision_id
             )
-        return self._closed[binding.entry_id][binding.role].record.revision_id
+        return self._closed[binding.entry_id][binding.selector].record.revision_id
 
     def next_inputs(
         self, entry_id: str
@@ -813,8 +817,10 @@ class ProvenanceGraph:
         preview: tuple[str, xr.DataArray],
         stale: bool,
         retain: bool = False,
+        outputs: Mapping[str, tuple[str, xr.DataArray, ToolProvenanceOperation]]
+        | None = None,
     ) -> None:
-        """Record a completed calculation. The host still updates its live inputs."""
+        """Publish all accepted arrays together, sharing the same selected inputs."""
         self._write_generation()
         check_id(entry_id)
         key, data = preview
@@ -861,9 +867,45 @@ class ProvenanceGraph:
             data if retain else None,
             tuple(parents),
         )
+        additional = []
+        for name, (output_key, array, step) in (outputs or {}).items():
+            check_output_id(name)
+            check_id(output_key)
+            if (
+                output_key == key
+                or output_key in self._revisions
+                or output_key in staged
+            ):
+                raise ValueError("A tool output needs a new revision")
+            producer = Application(
+                step.model_copy(deep=True), applied.inputs, execution
+            )
+            staged[output_key] = _StoredRevision(
+                DataRevision(output_key, producer, True),
+                output_key,
+                None,
+                array,
+                result.parents,
+            )
+            additional.append((name, output_key))
         self._publish_adopted(
-            entry_id, result, data, ancestors=tuple(staged.values()), stale=stale
+            entry_id,
+            result,
+            data,
+            ancestors=tuple(staged.values()),
+            stale=stale,
+            outputs=tuple(additional),
         )
+
+    def clear_tool_preview(self, entry_id: str) -> None:
+        """Keep prior history when Undo or an input change clears a tool result."""
+        self._write_generation()
+        current = self._entries[entry_id]
+        if current.preview_unavailable:
+            return
+        self._entries[entry_id] = replace(current, preview_unavailable=True)
+        self._generation += 1
+        self._queue_auto(self._invalidate({entry_id}))
 
     def adopt_file_view(
         self,
@@ -929,8 +971,9 @@ class ProvenanceGraph:
         | None = None,
         auto: bool = False,
         ancestors: Sequence[_StoredRevision] = (),
-        sources: dict[str, set[ScriptInputDataRole]] | None = None,
+        sources: dict[str, set[str]] | None = None,
         stale: bool = False,
+        outputs: tuple[tuple[str, str], ...] = (),
     ) -> None:
         source_id = stored.record.revision_id
         stored = self._revisions.get(source_id, stored)
@@ -963,11 +1006,14 @@ class ProvenanceGraph:
                 None,
                 len(self._entries),
                 source_id,
+                outputs=outputs,
             )
         else:
             entry = replace(
                 current,
                 revision_id=revision_id,
+                outputs=outputs,
+                preview_unavailable=False,
                 source_revision_id=source_id,
                 recipe=recipe,
                 auto=auto,
@@ -1018,6 +1064,8 @@ class ProvenanceGraph:
             roots += tuple(
                 self._revisions[key] for key in self._recipe_revisions(entry.recipe)
             )
+        if entry.outputs:
+            roots += tuple(self._revisions[key] for _, key in entry.outputs)
         self._entries[entry.entry_id] = entry
         self._entry_roots[entry.entry_id] = roots
 
@@ -1187,7 +1235,10 @@ class ProvenanceGraph:
             self._closed[entry_id] = {
                 "source": self._revisions[entry.source_revision_id],
                 "displayed": self._revisions[entry.revision_id],
+                **{name: self._revisions[key] for name, key in entry.outputs},
             }
+            if entry.outputs:
+                self._trim_closed_outputs(entry_id)
         del self._entries[entry_id], self._entry_roots[entry_id]
         self._stale.discard(entry_id)
         self._auto_pending.pop(entry_id, None)
@@ -1243,7 +1294,11 @@ class ProvenanceGraph:
         # Capture each use of the target before replacing it. Other windows
         # stay live even when they are also targets of this command.
         previous: dict[Binding, Binding] = {
-            binding: self._previous_input(current, binding.role)
+            binding: (
+                Pin(self._bound_revision(binding))
+                if binding.output_id is not None
+                else self._previous_input(current, binding.role)
+            )
             for binding in dict.fromkeys(b for _, b in recipe._captured.inputs)
             if isinstance(binding, Follow) and binding.entry_id == entry_id
         }
@@ -1439,7 +1494,24 @@ class ProvenanceGraph:
             used = dict(applied.inputs)
             earlier = {}
             for slot, binding in future._captured.inputs:
-                if slot not in used or not isinstance(binding, EarlierStep):
+                if slot not in used:
+                    continue
+                if isinstance(binding, Follow) and applied.is_source_view:
+                    # A direct tool output follows a retained calculation. An
+                    # edit belongs to this window and starts with the exact
+                    # operands accepted by the editor, even if it has moved on.
+                    preview = self._revisions[used[slot]]
+                    producer = preview.record.producer
+                    if (
+                        preview.recipe is None
+                        and preview.record.checkpointed
+                        and isinstance(producer, Application)
+                    ):
+                        child = EarlierStep(used[slot])
+                        earlier[slot] = child
+                        pending.append((child, producer.pinned_recipe()))
+                    continue
+                if not isinstance(binding, EarlierStep):
                     continue
                 parent = self._earlier_recipe(binding)
                 revision = used[slot]
@@ -1732,6 +1804,15 @@ class ProvenanceGraph:
                 if key in edits or key in removed
             }
             if affected:
+                if (
+                    applied.is_source_view
+                    and isinstance(previous["data"], Follow)
+                    and affected["data"] in edits
+                ):
+                    # The edited calculation replaces the live view. Keep
+                    # other outputs attached to the accepted preview.
+                    edits[step.key] = edits.pop(affected["data"])
+                    continue
                 recorded_inputs: dict[str, Binding] = {
                     slot: Pin(key) for slot, key in applied.inputs
                 }
@@ -2020,10 +2101,10 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad | None,
         *,
         staged: Mapping[str, _StoredRevision] | None = None,
-    ) -> dict[str, set[ScriptInputDataRole]]:
+    ) -> dict[str, set[str]]:
         """Find entries followed directly or through an earlier producing step."""
         pending = [recipe]
-        sources: dict[str, set[ScriptInputDataRole]] = {}
+        sources: dict[str, set[str]] = {}
         visited: set[EarlierStep] = set()
         while pending:
             step = pending.pop()
@@ -2038,7 +2119,14 @@ class ProvenanceGraph:
                             and binding.entry_id not in self._closed
                         ):
                             raise KeyError(binding.entry_id)
-                        sources.setdefault(binding.entry_id, set()).add(binding.role)
+                        if (
+                            binding.output_id is not None
+                            or binding.entry_id in self._closed
+                        ):
+                            self._bound_revision(binding)
+                        sources.setdefault(binding.entry_id, set()).add(
+                            binding.selector
+                        )
                     elif isinstance(binding, Pin):
                         key = binding.revision_id
                         if key not in self._revisions and (
@@ -2242,9 +2330,7 @@ class ProvenanceGraph:
             else self._checkpoint_sources(entry_id)
         )
 
-    def _check_recipe(
-        self, entry_id: str, recipe: object
-    ) -> dict[str, set[ScriptInputDataRole]]:
+    def _check_recipe(self, entry_id: str, recipe: object) -> dict[str, set[str]]:
         if not isinstance(recipe, Recipe | FileLoad):
             raise TypeError("Expected an operation recipe or a file load")
         sources = self._sources(recipe)
@@ -2269,11 +2355,21 @@ class ProvenanceGraph:
                 pending.extend(self._live_sources(source))
         return sources
 
+    def _trim_closed_outputs(self, source: str) -> None:
+        # A mesh window need not retain the full corrected scan. Keep the
+        # source and display together for a window with a display filter.
+        needed = set().union(*self._followers[source].values())
+        if needed.intersection({"source", "displayed"}):
+            needed.update(("source", "displayed"))
+        closed = self._closed[source]
+        for name in closed.keys() - needed:
+            del closed[name]
+
     def _index_sources(
         self,
         entry_id: str,
         old: Recipe | FileLoad | None,
-        sources: dict[str, set[ScriptInputDataRole]],
+        sources: dict[str, set[str]],
     ) -> None:
         previous = self._sources(old)
         for source in previous.keys() - sources.keys():
@@ -2282,9 +2378,13 @@ class ProvenanceGraph:
             if not followers:
                 del self._followers[source]
                 self._closed.pop(source, None)
+            elif source in self._closed:
+                self._trim_closed_outputs(source)
         for source, roles in sources.items():
             if roles != previous.get(source):
                 self._followers.setdefault(source, {})[entry_id] = roles
+                if source in self._closed and source in previous:
+                    self._trim_closed_outputs(source)
 
     def _check_current(self, plan: _Plan) -> None:
         for target, (observed, stale) in plan.observed.items():
@@ -2576,7 +2676,7 @@ class ProvenanceGraph:
         """Reload a closed file without reopening its window or changing siblings."""
         if not isinstance(binding, Follow) or binding.entry_id not in self._closed:
             return binding
-        stored = self._closed[binding.entry_id][binding.role]
+        stored = self._closed[binding.entry_id][binding.selector]
         step = stored.recipe
         # Include casts and filters owned by this file. A closed calculation
         # that followed other windows keeps the value last shown.
@@ -2769,6 +2869,14 @@ class ProvenanceGraph:
                     payload(key) if callable(payload) else payload,
                 )
             elif isinstance(step, Binding):
+                if (
+                    isinstance(binding, Follow)
+                    and (entry := self._entries.get(binding.entry_id)) is not None
+                    and entry.preview_unavailable
+                ):
+                    raise ValueError(
+                        "The tool has no result. Run the calculation in the tool first"
+                    )
                 if (
                     isinstance(binding, Follow)
                     and binding.role == "source"

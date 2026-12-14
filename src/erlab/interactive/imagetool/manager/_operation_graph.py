@@ -304,9 +304,22 @@ class _ManagedOperations:
         if self._tokens.get(node.uid) == node.snapshot_token:
             return True
         tool = node.tool_window
-        if tool is None or (preview := tool._graph_preview()) is None:
+        if tool is None:
+            return False
+        preview = tool._graph_preview()
+        if preview is None:
+            if node.uid in self.graph and (
+                self.graph.has_recorded_derivation(node.uid)
+                or self.graph.entry(node.uid).preview_unavailable
+            ):
+                # Undo may leave an editor with only its raw input. Its output
+                # windows must wait for a new result, never follow that input.
+                self.graph.clear_tool_preview(node.uid)
+                self._tokens[node.uid] = node.snapshot_token
+                return True
             return False
         spec = preview.spec
+        outputs = {}
         inputs: dict[str, PreviewInput] = {}
         with ExitStack() as rollback:
             if spec is not None:
@@ -356,6 +369,28 @@ class _ManagedOperations:
             )
             rollback.callback(self.revisions.discard_unpublished, key)
             data = self.revisions._captured_data(key)
+            for name, output in preview.outputs.items():
+                other = output.spec
+                if (
+                    spec is None
+                    or other is None
+                    or output.settings != preview.settings
+                    or other.script_inputs != spec.script_inputs
+                    or other.operations[:-1] != spec.operations[:-1]
+                    or other.steps[-1].input_bindings != spec.steps[-1].input_bindings
+                ):
+                    raise ValueError(
+                        "Tool outputs must share the accepted inputs and settings."
+                    )
+                output_key = self.revisions.add(
+                    output.data, other, source_owner_uid=node.uid, graph_owned=True
+                )
+                rollback.callback(self.revisions.discard_unpublished, output_key)
+                outputs[name] = (
+                    output_key,
+                    self.revisions._captured_data(output_key),
+                    other.operations[-1],
+                )
             if spec is None:
                 # A partial fit has actual values but no reproducible calculation.
                 self.graph.adopt_checkpoint(node.uid, key, data)
@@ -370,6 +405,7 @@ class _ManagedOperations:
                     execution=preview.settings,
                     preview=(key, data),
                     retain=preview.retain,
+                    outputs=outputs,
                     stale=tool.source_state != "fresh",
                 )
             rollback.pop_all()
@@ -379,6 +415,8 @@ class _ManagedOperations:
             ):
                 self._retain_host_revision(source.revision_id, node.uid)
         self._retain_host_revision(key, node.uid)
+        for output_key, _, _ in outputs.values():
+            self._retain_host_revision(output_key, node.uid)
         self._tokens[node.uid] = node.snapshot_token
         return True
 
@@ -520,9 +558,14 @@ class _ManagedOperations:
                 return item.resolved_provenance_spec(lambda _: spec.to_replay_spec())
         return self.revisions.input_history(item)
 
-    def output_name(self, uid: str) -> str:
+    def output_name(self, uid: str, *, output_id: str | None = None) -> str:
         """Get the recorded producer name, including when a display filter is active."""
-        record = self.revisions.get(self.graph.source_revision(uid))
+        key = (
+            self.graph.source_revision(uid)
+            if output_id is None
+            else dict(self.graph.entry(uid).outputs)[output_id]
+        )
+        record = self.revisions.get(key)
         if record is not None and record.provenance_spec is not None:
             return record.provenance_spec.active_name or "derived"
         return "derived"
@@ -770,7 +813,10 @@ class _ManagedOperations:
                 raise TypeError("Could not create the ImageTool output.")
             return tool
 
-        self.observe(self.manager._node_for_target(parent))
+        if not self.observe_preview(self.manager._node_for_target(parent)):
+            raise ValueError(
+                "Run the calculation in the tool before opening its result."
+            )
         if (
             existing is not None
             and self.graph.has_recipe(existing)
@@ -779,18 +825,21 @@ class _ManagedOperations:
         ):
             self.graph.refresh(existing)
             return existing
+        name = (
+            output_id if output_id in dict(self.graph.entry(parent).outputs) else None
+        )
         (uid,) = self.submit_many(
             [
                 OperationTarget(
                     (step,),
-                    {"data": Follow(parent)},
+                    {"data": Follow(parent, output_id=name)},
                     existing or parent,
                     make_window,
                     output_id,
                 )
             ],
             placement="nest" if existing is None else "replace",
-            output_name=self.output_name(parent),
+            output_name=self.output_name(parent, output_id=name),
         )
         return uid
 

@@ -368,6 +368,15 @@ table for all parameters. Each output ID specifies the parameter name and the
 quantity to select. The tool owns the workers and accepts their results.
 The Manager can refresh an output without starting another fit.
 
+If the output is the accepted array itself, use the default `_graph_output_step()`.
+Set `retain=True` on `_ToolPreview` to keep an expensive result available after
+the editor closes. For arrays of different shapes from one calculation, pass
+the additional previews in `outputs`, keyed by their declared output IDs.
+For example, meshtool returns the corrected scan as the main preview and the
+extracted mesh as an additional output. Both use the same input revisions
+and execution settings. Return `None` from `_graph_preview()` when the editor
+has no accepted result.
+
 ## Public integration
 
 For a built-in ERLabPy tool:

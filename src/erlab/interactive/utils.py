@@ -35,7 +35,7 @@ import warnings
 import weakref
 import webbrowser
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import numpy.typing as npt
@@ -3573,6 +3573,7 @@ class _ToolPreview:
     settings: ExecutionSettings
     spec: ToolProvenanceSpec | None
     retain: bool = False
+    outputs: Mapping[str, _ToolPreview] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -4652,9 +4653,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return the accepted data, its settings and its recipe, if reproducible."""
         return None
 
-    def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation | None:
-        """Return the operation that maps the preview to a managed output."""
-        return None
+    def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
+        """Open the accepted array directly unless the tool selects a subset."""
+        from erlab._provenance._model import _SourceViewOperation
+
+        self._image_output_definition(output_id)
+        return _SourceViewOperation(source_kind="full_data")
 
     def _copy_provenance_code(
         self,
@@ -4879,8 +4883,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         prompt_on_reuse: bool,
     ) -> erlab.interactive.imagetool.ImageTool | None:
         step = self._graph_output_step(output_id)
-        if step is None:
-            raise ValueError("The tool output has no calculation.")
         target = self._output_imagetool_target(output_id)
         existing = None
         if isinstance(target, str):

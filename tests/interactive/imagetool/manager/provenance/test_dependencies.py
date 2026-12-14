@@ -5278,8 +5278,15 @@ def test_manager_meshtool_output_itools_use_distinct_output_ids(
             lambda: (_ for _ in ()).throw(AssertionError("prompt should not open")),
         )
 
-        child._corrected = child.tool_data.copy(deep=True) + 1
-        child._mesh = child.tool_data.copy(deep=True) - 1
+        child.order_spin.setValue(1)
+        child.n_pad_spin.setValue(0)
+        child.roi_hw_spin.setValue(1)
+        child.feather_spin.setValue(0.0)
+        child.p0_spin0.setValue(1)
+        child.p0_spin1.setValue(3)
+        child.p1_spin0.setValue(1)
+        child.p1_spin1.setValue(1)
+        child.update()
 
         child._corr_itool()
         child_node = manager._child_node(child_uid)
@@ -5302,6 +5309,109 @@ def test_manager_meshtool_output_itools_use_distinct_output_ids(
         assert mesh_node.provenance_spec is not None
         xr.testing.assert_identical(fetch(corr_uid), child._corrected)
         xr.testing.assert_identical(fetch(mesh_uid), child._mesh)
+
+
+def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    import functools
+
+    from erlab._provenance._operations import RemoveMeshOperation
+
+    x = np.arange(32)
+    base = np.exp(-((x[:, None] - 16) ** 2 + (x - 16) ** 2) / 200)
+    cut = base * (1 + 0.1 * np.cos(2 * np.pi * x / 8))
+    data = xr.DataArray(
+        np.stack([cut, 1.05 * cut]),
+        coords={"rep": [0, 1], "alpha": x, "eV": x},
+        name="scan",
+    )
+    path = tmp_path / "mesh.h5"
+    data.to_netcdf(path, engine="h5netcdf")
+    remove = erlab.analysis.mesh.remove_mesh
+    calls = []
+
+    @functools.wraps(remove)
+    def counted(*args, **kwargs):
+        calls.append(kwargs.get("method"))
+        return remove(*args, **kwargs)
+
+    monkeypatch.setattr(erlab.analysis.mesh, "remove_mesh", counted)
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished, timeout=10000):
+            handler.start()
+        qtbot.wait_until(lambda: manager.ntools == 1)
+        parent = manager.get_imagetool(0)
+        parent.slicer_area.open_in_meshtool()
+        root = manager._tool_graph.root_wrappers[0]
+        [editor] = root._childtool_indices
+        tool = manager.get_childtool(editor)
+        tool.order_spin.setValue(1)
+        tool.n_pad_spin.setValue(0)
+        tool.roi_hw_spin.setValue(8)
+        tool.p0_spin0.setValue(16)
+        tool.p0_spin1.setValue(20)
+        tool.p1_spin0.setValue(16)
+        tool.p1_spin1.setValue(12)
+        tool.method_combo.setCurrentText("constant")
+        tool.update()
+        original = (tool._corrected, tool._mesh)
+        tool.method_combo.setCurrentText("gaussian")
+        # Open the secondary output first. An edit to the controls has no effect.
+        tool._mesh_itool()
+        tool._corr_itool()
+        mesh, corrected = manager._child_node(editor)._childtool_indices
+        graph = manager._operations.graph
+        assert calls == ["constant"]
+
+        def check(uid, name, expected, method):
+            xr.testing.assert_identical(fetch(uid), expected)
+            view = graph.revision(graph.current_revision(uid)).producer
+            result = graph.revision(view.inputs[0][1])
+            assert result.checkpointed
+            operation = result.producer.operation
+            assert isinstance(operation, RemoveMeshOperation)
+            assert (operation.output, operation.method) == (name, method)
+            before = len(calls)
+            code = copy_full_code_for_uid(monkeypatch, manager, uid)
+            assert len(calls) == before
+            namespace = {}
+            exec(code, namespace)  # noqa: S102
+            assert calls[before:] == [method]
+            xr.testing.assert_identical(namespace[name], expected)
+            return result.producer.inputs
+
+        assert check(corrected, "corrected", original[0], "constant") == check(
+            mesh, "mesh", original[1], "constant"
+        )
+        tool.update()
+        updated = (tool._corrected, tool._mesh)
+        assert all(not a.identical(b) for a, b in zip(original, updated, strict=True))
+        assert graph.is_stale(corrected)
+        assert graph.is_stale(mesh)
+        assert calls == ["constant"] * 3 + ["gaussian"]
+        tool.k_spin.setValue(0.8)
+        workspace = tmp_path / "paired.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert manager._child_node(editor).materialize_pending_workspace_payload()
+        assert len(calls) == 4
+        check(mesh, "mesh", original[1], "constant")
+        graph.refresh(mesh)
+        assert not graph.is_stale(mesh)
+        assert graph.is_stale(corrected)
+        check(mesh, "mesh", updated[1], "gaussian")
+        check(corrected, "corrected", original[0], "constant")
+        graph.refresh(corrected)
+        check(corrected, "corrected", updated[0], "gaussian")
+        assert len(calls) == 8
 
 
 def test_manager_selection_dialog_opens_child_at_cursor(

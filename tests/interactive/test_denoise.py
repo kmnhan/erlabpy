@@ -554,8 +554,12 @@ def test_dntool_saved_result_does_not_require_original_model(
     qtbot.addWidget(tool)
     tool._model_path = str(model_file)
     tool.size_check.setChecked(False)
-    tool.denoise()
-    qtbot.waitUntil(tool.open_btn.isEnabled)
+    assert tool._graph_preview() is None
+    with pytest.raises(ValueError, match="Denoise the data first"):
+        tool.open_itool()
+    with xr.set_options(keep_attrs=False):
+        tool.denoise()
+        qtbot.waitUntil(tool.open_btn.isEnabled)
     expected = tool.result.copy(deep=True)
     saved_path = tmp_path / "denoised.h5"
     tool.to_file(saved_path)
@@ -574,6 +578,21 @@ def test_dntool_saved_result_does_not_require_original_model(
     assert restored._result_provenance() == tool._result_provenance()
     assert restored.open_btn.isEnabled()
     assert restored.copy_btn.isEnabled()
+
+    # Edits to the controls and the model file do not change the saved output.
+    restored.size_check.setChecked(True)
+    with xr.set_options(keep_attrs=True):
+        preview = restored._graph_preview()
+        assert preview is not None
+        assert preview.retain
+        assert preview.settings.as_dict()["keep_attrs"] is False
+        assert preview.spec.operations == (calls[0],)
+        xr.testing.assert_identical(preview.data, expected)
+        restored.open_itool()
+    output = restored._output_imagetool_target(restored.Output.RESULT)
+    qtbot.addWidget(output)
+    xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("restore_saved", [False, True], ids=["live", "restored"])
@@ -1007,6 +1026,34 @@ def test_dntool_input_update_discards_superseded_completion(qtbot, monkeypatch):
     qtbot.waitUntil(lambda: task not in coordinator._tasks)
     xr.testing.assert_identical(tool.tool_data, latest)
     xr.testing.assert_identical(tool.result, latest * 2)
+
+
+def test_dntool_aborted_input_transaction_discards_late_result(qtbot, monkeypatch):
+    from erlab._provenance._model import ScriptInput
+
+    data = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("eV", "beta"))
+    tool = DenoiseTool(data)
+    qtbot.addWidget(tool)
+    original = ScriptInput(name="data", revision_id="initial")
+    tool.set_script_inputs((original,), primary_input="data")
+    monkeypatch.setattr(DenoiseOperation, "apply", lambda _op, array: array * 2)
+    tool.denoise()
+    qtbot.waitUntil(tool.open_btn.isEnabled)
+
+    updated = data + 10
+    pending = ScriptInput(name="data", revision_id="new")
+    # The callback is queued. Discard the transaction before Qt delivers it.
+    assert not tool._apply_inputs({"data": updated}, (pending,))
+    assert tool._source_refresh_deferred
+    tool.abort_source_refresh()
+    qtbot.waitUntil(lambda: not tool._busy)
+
+    assert tool.run_btn.isEnabled()
+    assert tool.script_inputs == (original,)
+    xr.testing.assert_identical(tool.tool_data, data)
+    preview = tool._graph_preview()
+    assert preview.spec.script_inputs == (original,)
+    xr.testing.assert_identical(preview.data, data * 2)
 
 
 def test_dntool_failed_input_update_preserves_current_input_and_result(

@@ -91,8 +91,8 @@ class EntryBranch:
 
         def binding(value: Binding) -> Binding:
             if isinstance(value, Follow):
-                return Follow(
-                    self.entry_ids.get(value.entry_id, value.entry_id), value.role
+                return replace(
+                    value, entry_id=self.entry_ids.get(value.entry_id, value.entry_id)
                 )
             key = ids.get(value.revision_id, value.revision_id)
             if isinstance(value, Pin):
@@ -151,6 +151,9 @@ class EntryBranch:
                 entry_id=uid,
                 source_revision_id=ids.get(source, source),
                 revision_id=ids.get(shown, shown),
+                outputs=tuple(
+                    (name, ids.get(key, key)) for name, key in original.outputs
+                ),
                 recipe=None if original.recipe is None else rebind(original.recipe),
                 parent_id=self.entry_ids.get(original.parent_id, original.parent_id)
                 if original.parent_id is not None
