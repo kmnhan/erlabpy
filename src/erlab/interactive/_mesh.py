@@ -53,19 +53,16 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         CORRECTED = "meshtool.corrected_output"
         MESH = "meshtool.mesh_output"
 
-    _GRAPH_RESULT_ITEMS: typing.ClassVar = {"corrected": None, "mesh": Output.MESH}
     IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
         Output.CORRECTED: erlab.interactive.utils.ToolImageOutputDefinition(
             data_method="_corrected_output",
-            provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                start_label="Start from current meshtool input data",
-                operations_method="_corrected_provenance",
-                active_name="corrected",
-                seed_code_method="_provenance_seed_code",
-            ),
+            provenance=COPY_PROVENANCE,
+            result_key="corrected",
         ),
         Output.MESH: erlab.interactive.utils.ToolImageOutputDefinition(
             data_method="_mesh_output",
+            result_key="mesh",
+            additional_result=True,
             provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
                 start_label="Start from current meshtool input data",
                 operations_method="_mesh_provenance",
@@ -590,8 +587,6 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         items = dict(super()._persistence_data_items())
         if (result := self._result) is not None:
             items.update(
-                corrected=result.corrected,
-                mesh=result.mesh,
                 corrected_fft=xr.DataArray(result.log_magnitude_corr),
                 mask=xr.DataArray(result.mask),
             )
@@ -670,25 +665,10 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
             if tool is not None:
                 self._itool_mesh = tool
 
-    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
-        if (result := self._result) is None:
-            return None
-        _, definition = self._image_output_definition(self.Output.MESH)
-        mesh = erlab.interactive.utils._ToolPreview(
-            result.mesh,
-            result.settings,
-            self._resolve_script_provenance(
-                definition.provenance, data=result.mesh, flush_deferred_restore=False
-            ),
-            retain=True,
-        )
-        return erlab.interactive.utils._ToolPreview(
-            result.corrected,
-            result.settings,
-            self.current_provenance_spec(flush_deferred_restore=False),
-            retain=True,
-            outputs={self.Output.MESH: mesh},
-        )
+    def _accepted_result_settings(self) -> ExecutionSettings:
+        if self._result is None:
+            raise ValueError("Run mesh removal first")
+        return self._result.settings
 
     def detached_output_imagetool_provenance(
         self, data: xr.DataArray, *, source: QtCore.QObject | None = None

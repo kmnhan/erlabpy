@@ -147,7 +147,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
     """Denoise a two-dimensional angle-energy image."""
 
     tool_name = "dntool"
-    _GRAPH_RESULT_ITEMS: typing.ClassVar = {"denoised": None}
     COPY_PROVENANCE: typing.ClassVar = (
         erlab.interactive.utils.ToolScriptProvenanceDefinition(
             start_label="Start from current dntool input data",
@@ -163,12 +162,8 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
     IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
         Output.RESULT: erlab.interactive.utils.ToolImageOutputDefinition(
             data_method="_result_output_data",
-            provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                start_label="Start from current dntool input data",
-                operations_method="_result_provenance",
-                active_name="result",
-                seed_code_method="_provenance_seed_code",
-            ),
+            provenance=COPY_PROVENANCE,
+            result_key="denoised",
         )
     }
 
@@ -648,12 +643,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         if deferred_refresh:
             self.finalize_source_refresh()
 
-    def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
-        items = dict(super()._persistence_data_items())
-        if self._applied is not None and self._result is not None:
-            items["denoised"] = self._result
-        return items
-
     def _restore_persistence_data_items(
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
     ) -> None:
@@ -695,22 +684,12 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         return self._result
 
     def _result_output_data(self) -> xr.DataArray | None:
-        self._flush_restore_work(self._recompute_applied)
         return None if self._applied is None else self._result
 
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
 
-    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
-        if self._result is None:
-            return None
-        # Keep the accepted array so Refresh does not need the model or a
-        # second inference, even after the editor closes.
-        return erlab.interactive.utils._ToolPreview(
-            self._result,
-            self._result_settings,
-            self.current_provenance_spec(flush_deferred_restore=False),
-            retain=True,
-        )
+    def _accepted_result_settings(self) -> ExecutionSettings:
+        return self._result_settings
 
     @QtCore.Slot()
     def open_itool(self) -> None:

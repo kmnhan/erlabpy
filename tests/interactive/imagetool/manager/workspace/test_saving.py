@@ -164,11 +164,107 @@ def test_workspace_figure_preserves_shift_nan_provenance(
         )
 
 
+def test_declared_result_saved_without_recipe_or_output_window(
+    qtbot, tmp_path, manager_context, test_data
+) -> None:
+    from erlab.interactive.utils import ToolImageOutputDefinition, ToolWindow
+
+    class _CalibrationTool(_AddedTimeChildTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "calibration.error": ToolImageOutputDefinition(
+                data_method="_error_data", result_key="error", additional_result=True
+            ),
+            "calibration.result": ToolImageOutputDefinition(
+                data_method="_calibrated_data", result_key="calibrated"
+            ),
+            "calibration.plot": ToolImageOutputDefinition(data_method="_plot_data"),
+        }
+        result: xr.DataArray | None = None
+        error: xr.DataArray | None = None
+        plot_calls = 0
+
+        def _calibrated_data(self):
+            return self.result
+
+        def _error_data(self):
+            return self.error
+
+        def _plot_data(self):
+            self.plot_calls += 1
+            return self.tool_data + 1
+
+        def _restore_persistence_data_items(self, data_items, ds):
+            self.result = data_items.get("calibrated")
+            self.error = data_items.get("error")
+
+    expected = (test_data * 2.5).rename("corrected")
+    error = (test_data * 0.1).rename("uncertainty")
+    workspace = tmp_path / "calibration.itws"
+    standalone = tmp_path / "calibration.h5"
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(test_data, _in_manager=True),
+            show=False,
+        )
+        tool = _CalibrationTool(test_data)
+        uid = add_source_childtool(manager, tool, index, show=True)
+        controller = manager._workspace_controller
+        manager._operations.observe(manager._child_node(uid))
+        controller.saving._save_workspace_document(workspace)
+        assert "calibrated" not in tool.to_dataset()
+        assert tool._launch_output_imagetool(output_id="calibration.result") is None
+        tool.result = expected.copy(deep=True)
+        tool.error = error.copy(deep=True)
+        tool._notify_data_changed()
+        controller.saving._save_workspace_document(workspace)
+        assert not manager._child_node(uid)._childtool_indices
+        assert tool.plot_calls == 0
+        graph = manager._operations.graph
+        revision = graph.current_revision(uid)
+        assert revision in graph.checkpoint_ids
+        xr.testing.assert_identical(graph.data(revision), expected)
+        extra = dict(graph.entry(uid).outputs)["calibration.error"]
+        assert graph.revision(extra).checkpointed
+        xr.testing.assert_identical(graph.data(extra), error)
+        _assert_tool_results_stored_once(
+            workspace, uid, calibrated=expected, error=error
+        )
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=False, mark_dirty=False, select=False
+        )
+        restored = manager.get_childtool(uid)
+        xr.testing.assert_identical(restored.result, expected)
+        xr.testing.assert_identical(restored.error, error)
+        restored.to_file(standalone)
+        restored.result = restored.error = None
+        restored._notify_data_changed()
+        controller.saving._save_workspace_document(workspace)
+        assert manager._operations.graph.entry(uid).preview_unavailable
+        assert restored.plot_calls == 0
+        plot = restored._launch_output_imagetool(output_id="calibration.plot")
+        xr.testing.assert_identical(plot.slicer_area.data, test_data + 1)
+        assert restored.plot_calls == 1
+
+    workspace.unlink()
+    exported = ToolWindow.from_file(standalone)
+    qtbot.addWidget(exported)
+    xr.testing.assert_identical(exported.tool_data, test_data)
+    xr.testing.assert_identical(exported.result, expected)
+    xr.testing.assert_identical(exported.error, error)
+
+
 @pytest.mark.parametrize(
-    ("visible", "embedded"), [(False, False), (True, False), (True, True)]
+    ("visible", "legacy"),
+    [
+        (False, None),
+        (True, None),
+        (True, "embedded"),
+        (True, "cached_input"),
+        (False, "cached_input"),
+    ],
 )
 def test_tool_result_checkpoint_before_first_output(
-    qtbot, tmp_path, manager_context, monkeypatch, visible, embedded
+    qtbot, tmp_path, manager_context, monkeypatch, visible, legacy
 ) -> None:
     from erlab.analysis.image.ml import _denoise
     from erlab.interactive._dntool import DenoiseTool
@@ -203,20 +299,33 @@ def test_tool_result_checkpoint_before_first_output(
             )
 
         controller = manager._workspace_controller
-        if embedded:
-            # An earlier workspace saved the tool before any graph output existed.
+        monkeypatch.setattr(_denoise, "_predict", unexpected)
+        if legacy:
+            # Older workspaces embedded the result before the first output opened.
+            saved = tool.to_dataset()
+            assert saved["denoised"].size
             with monkeypatch.context() as patch:
-                patch.setattr(DenoiseTool, "_GRAPH_RESULT_ITEMS", {})
+                patch.setattr(manager._operations, "observe_preview", lambda _: False)
+                if legacy == "cached_input":
+                    manager._operations.observe(manager._child_node(uid))
+                    graph = manager._operations.graph
+                    xr.testing.assert_identical(
+                        graph.data(graph.current_revision(uid)), tool.tool_data
+                    )
+                patch.setattr(tool, "to_dataset", lambda: saved)
                 controller.saving._save_workspace_document(path)
             assert controller.loading._load_workspace_file(
                 path, replace=True, associate=True, mark_dirty=False, select=False
             )
+            assert manager._child_node(uid).materialize_pending_workspace_payload()
             xr.testing.assert_identical(manager.get_childtool(uid).result, expected)
         with monkeypatch.context() as patch:
             patch.setattr(erlab.interactive.utils, "_tool_data_to_blob", unexpected)
             controller.saving._save_workspace_document(path)
         _assert_tool_results_stored_once(path, uid, denoised=expected)
-        monkeypatch.setattr(_denoise, "_predict", unexpected)
+        attrs = _current_workspace_payload_attrs(path, f"0/childtools/{uid}")
+        references = json.loads(attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR])
+        assert references["denoised"] == {"kind": "graph_result"}
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )

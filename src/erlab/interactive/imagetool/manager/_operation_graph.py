@@ -240,7 +240,24 @@ class _ManagedOperations:
             checkpoint=self.revisions._captured_data,
         )
         for old in document.entries.keys() & nodes.keys():
-            self._bind_graph_entry(nodes[old])
+            node = nodes[old]
+            self._bind_graph_entry(node)
+            if not node.is_imagetool:
+                self.reconcile_restored_tool(node)
+
+    def reconcile_restored_tool(self, node: _ManagedWindowNode) -> None:
+        """Invalidate a cached input when the tool restored an embedded result."""
+        tool = node.tool_window
+        if tool is None or node.uid not in self.graph:
+            return
+        # Older workspaces could embed a completed result while the graph
+        # still represented the raw input. Capture the result on first use.
+        if not self.graph.has_recorded_derivation(node.uid) and any(
+            node._workspace_tool_data_references.get(key, {}).get("kind")
+            != "graph_result"
+            for key in tool._accepted_result_items()
+        ):
+            self._tokens.pop(node.uid, None)
 
     def _bind_graph_entry(self, node: _ManagedWindowNode) -> None:
         uid = node.uid
@@ -311,6 +328,7 @@ class _ManagedOperations:
             if node.uid in self.graph and (
                 self.graph.has_recorded_derivation(node.uid)
                 or self.graph.entry(node.uid).preview_unavailable
+                or tool._result_definitions()
             ):
                 # Undo may leave an editor with only its raw input. Its output
                 # windows must wait for a new result, never follow that input.
@@ -370,18 +388,8 @@ class _ManagedOperations:
             rollback.callback(self.revisions.discard_unpublished, key)
             data = self.revisions._captured_data(key)
             for name, output in preview.outputs.items():
-                other = output.spec
-                if (
-                    spec is None
-                    or other is None
-                    or output.settings != preview.settings
-                    or other.script_inputs != spec.script_inputs
-                    or other.operations[:-1] != spec.operations[:-1]
-                    or other.steps[-1].input_bindings != spec.steps[-1].input_bindings
-                ):
-                    raise ValueError(
-                        "Tool outputs must share the accepted inputs and settings."
-                    )
+                # A missing historical input disables replay for the whole run.
+                other = output.spec if spec is not None else None
                 output_key = self.revisions.add(
                     output.data, other, source_owner_uid=node.uid, graph_owned=True
                 )
@@ -389,25 +397,18 @@ class _ManagedOperations:
                 outputs[name] = (
                     output_key,
                     self.revisions._captured_data(output_key),
-                    other.operations[-1],
+                    None if other is None else other.operations[-1],
                 )
-            if spec is None:
-                # A partial fit has actual values but no reproducible calculation.
-                self.graph.adopt_checkpoint(node.uid, key, data)
-                self.graph.set_checkpoint_stale(
-                    node.uid, stale=tool.source_state != "fresh"
-                )
-            else:
-                self.graph.adopt_tool_preview(
-                    node.uid,
-                    inputs=inputs,
-                    operation=operation,
-                    execution=preview.settings,
-                    preview=(key, data),
-                    retain=preview.retain,
-                    outputs=outputs,
-                    stale=tool.source_state != "fresh",
-                )
+            self.graph.adopt_tool_preview(
+                node.uid,
+                inputs=inputs,
+                operation=None if spec is None else operation,
+                execution=preview.settings,
+                preview=(key, data),
+                retain=preview.retain,
+                outputs=outputs,
+                stale=tool.source_state != "fresh",
+            )
             rollback.pop_all()
         for source in inputs.values():
             if source.data is not None and self.revisions.is_graph_owned(

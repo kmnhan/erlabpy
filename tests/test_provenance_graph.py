@@ -3149,6 +3149,36 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
     xr.testing.assert_identical(graph.data(source), raw)
 
 
+def test_tool_checkpoints_reject_unverified_calculations(graph):
+    from erlab._provenance._graph import PreviewInput
+    from erlab._provenance._operations import FillNaOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    scan = xr.DataArray([np.nan, 1.0], dims="scan")
+    source = graph.add_source("scan", scan)
+    with pytest.raises(ValueError, match="inputs"):
+        graph.adopt_tool_preview(
+            "editor",
+            inputs={"data": PreviewInput(source, None)},
+            operation=None,
+            execution=ExecutionSettings(),
+            preview=("first", scan),
+            stale=False,
+        )
+    with pytest.raises(ValueError, match="checkpoints"):
+        graph.adopt_tool_preview(
+            "editor",
+            inputs={},
+            operation=None,
+            execution=ExecutionSettings(),
+            preview=("first", scan),
+            outputs={"second": ("other", scan.fillna(0), FillNaOperation(value=0))},
+            stale=False,
+        )
+    assert "editor" not in graph
+    assert graph.revision_ids == {source}
+
+
 def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch

@@ -216,7 +216,8 @@ Use extra persistence hooks only when the default data and state are insufficien
 
 | Requirement | Hooks |
 | --- | --- |
-| Additional {class}`~xarray.DataArray` inputs or results | {meth}`_persistence_data_items() <erlab.interactive.utils.ToolWindow._persistence_data_items>` and {meth}`_restore_persistence_data_items() <erlab.interactive.utils.ToolWindow._restore_persistence_data_items>` |
+| Additional {class}`~xarray.DataArray` inputs or plot data | {meth}`_persistence_data_items() <erlab.interactive.utils.ToolWindow._persistence_data_items>` and {meth}`_restore_persistence_data_items() <erlab.interactive.utils.ToolWindow._restore_persistence_data_items>` |
+| Accepted arrays that open in ImageTool | Declare a `result_key` for each {ref}`accepted result <interactive-tool-accepted-results>`. Read the arrays in `_restore_persistence_data_items()`. |
 | Other save-only values | {meth}`_append_persistence_payload() <erlab.interactive.utils.ToolWindow._append_persistence_payload>` and {meth}`_restore_persistence_payload() <erlab.interactive.utils.ToolWindow._restore_persistence_payload>` |
 | Optional expensive restore work | {meth}`_run_or_defer_restore_work() <erlab.interactive.utils.ToolWindow._run_or_defer_restore_work>` |
 
@@ -356,33 +357,40 @@ needs generated code, pass the result of
 <erlab.interactive.utils.ToolWindow.detached_output_imagetool_provenance>` explicitly.
 The launch helper does not call the provenance hook.
 
-If several outputs share an expensive calculation, the tool can return the
-accepted array, execution settings and provenance from `_graph_preview()`.
-Return `None` for the provenance when only the data can be reproduced from a
-saved snapshot. Define `_graph_output_step()` to select each named output
-from this array. Call `_launch_output_imagetool(output_id=...)` without a data
-argument to let the Manager bind the output to the accepted result.
+(interactive-tool-accepted-results)=
+
+### Saving an accepted calculation
+
+If the output is an array from the last successful run, give it a stable
+`result_key` in `ToolImageOutputDefinition`. Its data method must return the
+accepted array or `None` before the first run. Opening or saving the result
+must not start a calculation. Call `_launch_output_imagetool(output_id=...)`
+without a data argument.
+
+For example, {class}`MeshTool <erlab.interactive._mesh.MeshTool>` declares
+`result_key="corrected"` for the corrected scan. The mesh has
+`result_key="mesh"` and `additional_result=True`. Every calculation has one
+primary result. Set all its arrays before you emit `sigDataChanged`. Return
+the execution settings captured during the run from `_accepted_result_settings()`.
+All results share the same inputs and settings. If the calculation has no
+replay recipe, the graph keeps the arrays as checkpoints.
+
+`ToolWindow` saves each accepted array in the workspace graph and embeds it
+in standalone files. Both paths supply the same keys to
+`_restore_persistence_data_items()`. Reserve `_persistence_data_items()` for
+inputs and editor data such as the FFT mask. Reusing a result key there
+causes an error.
+
+### Opening a view of a result
+
+If each output selects part of a shared array, return the array, settings
+and provenance from `_graph_preview()`. Use `retain=True` on `_ToolPreview`
+to keep the array after the editor closes. Define `_graph_output_step()`
+to select the requested view. Leave `result_key` unset on the views.
 
 For example, {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` keeps one
 table for all parameters. Each output ID specifies the parameter name and the
-quantity to select. The tool owns the workers and accepts their results.
-The Manager can refresh an output without starting another fit.
-
-If the output is the accepted array itself, use the default `_graph_output_step()`.
-Set `retain=True` on `_ToolPreview` to keep an expensive result available after
-the editor closes. For arrays of different shapes from one calculation, pass
-the additional previews in `outputs`, keyed by their declared output IDs.
-For example, meshtool returns the corrected scan as the main preview and the
-extracted mesh as an additional output. Both use the same input revisions
-and execution settings. Return `None` from `_graph_preview()` when the editor
-has no accepted result.
-
-If `_persistence_data_items()` includes the same arrays, declare
-`_GRAPH_RESULT_ITEMS` on the tool. For example, meshtool maps `"corrected"`
-to `None` for the main preview and `"mesh"` to `Output.MESH`. In a Manager
-workspace these items refer to the accepted graph revisions. Standalone
-tool files embed the arrays. Keep plot data that the graph does not own,
-such as the FFT mask, in the tool.
+quantity to select. The Manager can refresh an output without starting another fit.
 
 ## Public integration
 

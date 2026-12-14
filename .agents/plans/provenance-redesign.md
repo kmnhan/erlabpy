@@ -29,8 +29,9 @@ figure unchanged until the user refreshes its source.
 DenoiseTool and MeshTool keep the results of the last successful run.
 Opening a result or reopening a saved workspace does not repeat inference
 or mesh removal. The corrected scan and the mesh can refresh separately.
-The workspace stores the accepted arrays in the graph. A standalone
-tool file includes the input and results so it can open on its own.
+Each tool declares a direct result once on its ImageTool output.
+The workspace stores these arrays in the graph. A standalone tool
+file includes the input and results so it can open on its own.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
 
@@ -194,7 +195,8 @@ its replacement test update is `a3375ee93`. DerivativeTool is `f25eceb13`
 and its Manager test update is `2b48d3a4e`. Model fits and fitted edge
 correction are `7930e1b3e`. Fit2D parameter outputs are `05c88c8f7`.
 Fit2D parameter plots are `4e013189d`. DenoiseTool and MeshTool outputs
-are `5ce8ca963`. Documentation counts exclude this plan.
+are `5ce8ca963`. Workspace result storage is `a7264dc87`. Documentation
+counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -224,6 +226,7 @@ are `5ce8ca963`. Documentation counts exclude this plan.
 | Fit2D parameter plots | 129 / 56 | 215 / 1 | 6 / 0 |
 | DenoiseTool and MeshTool outputs | 490 / 100 | 502 / 11 | 25 / 6 |
 | Accepted results in workspaces | 201 / 31 | 170 / 0 | 13 / 3 |
+| Shared result declarations | 215 / 120 | 235 / 6 | 33 / 25 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -1039,6 +1042,54 @@ Local checks passed for 1,334 graph and replay tests, 1,539 workspace
 tests and 671 tool, utility and Manager tests, including the new cases.
 GUI tests used PyQt6. Ruff, import checks, mypy, the test partition,
 plan links and the HTML build passed. The
+[PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
+both Qt bindings.
+
+### 25. Shared result declarations (complete)
+
+The first implementation asked each editor to declare its ImageTool
+outputs, build the graph preview and list the arrays to save. These lists
+could diverge. A contributor could accidentally save a second copy or
+restore an output from the wrong revision.
+
+- [ToolWindow](../../src/erlab/interactive/utils.py) now uses one
+  `ToolImageOutputDefinition` per direct result. Its `result_key` identifies
+  the saved array. One result is primary. The others set
+  `additional_result=True` and use their stable output IDs. Declaration
+  order has no effect. The same data methods supply the graph, standalone
+  exports and Save As recovery.
+- The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+  publishes the complete set with its accepted inputs and execution
+  settings. The [graph](../../src/erlab/_provenance/_graph.py) keeps a
+  checkpoint for each array even without a replay recipe. Clearing the
+  set leaves earlier output windows on their recorded revisions. The
+  [writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+  checks the result keys before saving references. Existing workspace
+  markers and standalone files keep their format. Older files can contain
+  a graph checkpoint for the raw input and an embedded result in the tool.
+  Opening the editor invalidates the cached input so the next save records
+  the actual result. This also applies to [hidden editors](../../src/erlab/interactive/imagetool/manager/_workspace/_pending.py)
+  when the user opens them.
+- [DenoiseTool](../../src/erlab/interactive/_dntool.py) and
+  [MeshTool](../../src/erlab/interactive/_mesh.py) now use this shared
+  path. The [contributor guide](../../docs/source/contributing/interactive-tools.md)
+  distinguishes direct results from views and calculations made on demand.
+  A Fit2D parameter selection still reads the shared table. DerivativeTool
+  still transposes its preview. Fit models, FFT diagnostics and independent
+  figure snapshots remain with their editors.
+
+The [workspace test](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
+uses a separate calibration tool with two accepted arrays and a plot
+calculated on demand. It checks the empty state, physical dataset counts,
+workspace restore, clearing the results and opening an export after deleting
+the workspace. The [declaration tests](../../tests/interactive/test_utils.py)
+reject ambiguous keys and incomplete results.
+
+Local checks passed for 1,335 graph and replay tests, 1,545 workspace
+tests, 679 tool, utility and Manager tests and 629 derivative and fit
+tests. Five file copy tests require Linux or Windows. Local GUI checks
+used PyQt6. Ruff, import checks, mypy, the test partition, plan links
+and the HTML build passed. The
 [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
 both Qt bindings.
 

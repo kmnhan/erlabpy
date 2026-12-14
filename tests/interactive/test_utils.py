@@ -4672,6 +4672,96 @@ def test_tool_window_output_definition_rejects_duplicate_normalized_ids() -> Non
         _DuplicateOutputTool._image_output_definitions()
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "additional", "message"),
+    [
+        ("", "b", True, "non-empty"),
+        ("a", None, True, "non-empty"),
+        (_persistence_constants.SAVED_TOOL_DATA_NAME, "b", True, "reserved"),
+        ("a", "a", True, "Duplicate"),
+        ("a", "b", False, "one primary"),
+        (None, "b", True, "one primary"),
+    ],
+)
+def test_tool_window_rejects_ambiguous_results(first, second, additional, message):
+    output = erlab.interactive.utils.ToolImageOutputDefinition
+
+    class _InvalidTool(_PersistentTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "input.a": output("_first", result_key=first),
+            "input.b": output(
+                "_second", result_key=second, additional_result=additional
+            ),
+        }
+
+    with pytest.raises(ValueError, match=message):
+        _InvalidTool._result_definitions()
+
+
+def test_tool_results_require_the_same_replay_inputs() -> None:
+    from erlab._provenance._settings import ExecutionSettings
+    from erlab.interactive.utils import _ToolPreview
+
+    data = xr.DataArray(np.arange(4.0), dims="x")
+    step = IselOperation(kwargs={"x": slice(0, 2)})
+    recipe = script(step, start_label="Data", active_name="out")
+    settings = ExecutionSettings()
+    other = {"tool.extra": _ToolPreview(data[:2], settings, recipe)}
+    with pytest.raises(ValueError, match="replay"):
+        _ToolPreview(data, settings, None, outputs=other)
+    different_input = script(step, step, start_label="Data", active_name="out")
+    with pytest.raises(ValueError, match="inputs"):
+        _ToolPreview(data[:2], settings, different_input, outputs=other)
+
+
+def test_tool_results_require_one_complete_calculation(qtbot) -> None:
+    output = erlab.interactive.utils.ToolImageOutputDefinition
+
+    class _PairTool(_PersistentTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "pair.mean": output("_mean", result_key="mean"),
+            "pair.std": output("_std", result_key="std", additional_result=True),
+        }
+        deviation = None
+        average = None
+
+        def _mean(self):
+            return self.average
+
+        def _std(self):
+            return self.deviation
+
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    tool = _PairTool(data)
+    qtbot.addWidget(tool)
+    tool.average = data.mean("y")
+    with pytest.raises(ValueError, match="incomplete"):
+        tool.to_dataset()
+    tool.deviation = 1.0
+    with pytest.raises(TypeError, match="DataArray"):
+        tool._graph_preview()
+    tool.deviation = data.std("y")
+    with pytest.raises(ValueError, match="output_id"):
+        tool._launch_output_imagetool(data, output_id="pair.std")
+    with (
+        tool._save_tool_data_reference_context(graph_results=frozenset({"mean"})),
+        pytest.raises(ValueError, match="workspace checkpoints"),
+    ):
+        tool.to_dataset()
+    assert tool.to_dataset()["std"].size
+
+    class _ConflictingTool(_PairTool):
+        def _persistence_data_items(self):
+            return {**super()._persistence_data_items(), "std": self.tool_data}
+
+    conflict = _ConflictingTool(data)
+    qtbot.addWidget(conflict)
+    conflict.average = tool.average
+    conflict.deviation = tool.deviation
+    with pytest.raises(ValueError, match="conflicts"):
+        conflict.to_dataset()
+
+
 def test_tool_script_provenance_rejects_invalid_expression(qtbot) -> None:
     class _DummyState(pydantic.BaseModel):
         value: int = 0

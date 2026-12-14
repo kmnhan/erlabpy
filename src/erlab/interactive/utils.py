@@ -3549,10 +3549,21 @@ class ToolScriptProvenanceDefinition:
 
 @dataclass(frozen=True)
 class ToolImageOutputDefinition:
-    """Definition for a manager-tracked ImageTool output exposed by a ToolWindow."""
+    """Definition for a manager-tracked ImageTool output exposed by a ToolWindow.
+
+    Set `result_key` to the saved name of an accepted array. The data method
+    must return that array without recalculating it, or `None` before acceptance.
+    Set `additional_result` for other arrays from the same calculation. Leave
+    `result_key` unset for a view or a calculation performed on demand.
+
+    .. versionchanged:: 3.31.0
+       Added `result_key` and `additional_result` for accepted arrays.
+    """
 
     data_method: str
     provenance: ToolScriptProvenanceDefinition | None = None
+    result_key: str | None = None
+    additional_result: bool = False
 
 
 def _normalize_tool_output_id(output_id: str | enum.Enum) -> str:
@@ -3574,6 +3585,24 @@ class _ToolPreview:
     spec: ToolProvenanceSpec | None
     retain: bool = False
     outputs: Mapping[str, _ToolPreview] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for output in self.outputs.values():
+            spec, other = self.spec, output.spec
+            if output.settings != self.settings or (spec is None) != (other is None):
+                raise ValueError(
+                    "Tool results must share settings and replay availability"
+                )
+            if (
+                spec is not None
+                and other is not None
+                and (
+                    other.script_inputs != spec.script_inputs
+                    or other.operations[:-1] != spec.operations[:-1]
+                    or other.steps[-1].input_bindings != spec.steps[-1].input_bindings
+                )
+            ):
+                raise ValueError("Tool results must share the accepted inputs")
 
 
 @dataclass(frozen=True)
@@ -3713,8 +3742,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     BACKGROUND_TASK_TIMEOUT_MS: typing.ClassVar[int] = 5000
     COPY_PROVENANCE: typing.ClassVar[ToolScriptProvenanceDefinition | None] = None
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = False
-    # Map saved data items to the accepted preview (None) or a named output.
-    _GRAPH_RESULT_ITEMS: typing.ClassVar[Mapping[str, str | None]] = {}
     IMAGE_TOOL_OUTPUTS: typing.ClassVar[
         Mapping[str | enum.Enum, ToolImageOutputDefinition]
     ] = {}
@@ -3853,7 +3880,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             info_changed=self.sigInfoChanged.emit,
         )
         self._save_tool_data_references = False
-        self._save_graph_results = False
+        self._save_graph_results: frozenset[str] | None = None
         self._save_tool_data_reference_node_uids: frozenset[str] | None = None
         self._save_tool_data_reference_validator: (
             Callable[[Mapping[str, typing.Any], xr.DataArray], bool] | None
@@ -4289,6 +4316,28 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             definitions[normalized_id] = definition
         return definitions
 
+    @classmethod
+    def _result_definitions(
+        cls,
+    ) -> dict[str, tuple[str | None, ToolImageOutputDefinition]]:
+        """Index accepted arrays by saved name, with None for the main revision."""
+        results: dict[str, tuple[str | None, ToolImageOutputDefinition]] = {}
+        for output_id, definition in cls._image_output_definitions().items():
+            key = definition.result_key
+            if key is None and not definition.additional_result:
+                continue
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("An accepted result needs a non-empty result_key")
+            if key in results or key == _persistence_constants.SAVED_TOOL_DATA_NAME:
+                raise ValueError(f"Duplicate or reserved result key {key!r}")
+            results[key] = (
+                output_id if definition.additional_result else None,
+                definition,
+            )
+        if results and sum(name is None for name, _ in results.values()) != 1:
+            raise ValueError("A calculation must have exactly one primary result")
+        return results
+
     def _image_output_definition(
         self, output_id: str | enum.Enum
     ) -> tuple[str, ToolImageOutputDefinition]:
@@ -4652,9 +4701,44 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         del data, source
         return self.current_provenance_spec()
 
+    def _accepted_result_settings(self) -> ExecutionSettings:
+        """Return the execution settings captured when the tool computed its results."""
+        from erlab._provenance._settings import ExecutionSettings
+
+        return ExecutionSettings()
+
+    def _accepted_result_items(self) -> dict[str, xr.DataArray]:
+        """Read a completed calculation without flushing deferred plots or fits."""
+        definitions = self._result_definitions()
+        items = {}
+        for key, (_, definition) in definitions.items():
+            data = getattr(self, definition.data_method)()
+            if data is not None:
+                if not isinstance(data, xr.DataArray):
+                    raise TypeError(f"Accepted result {key!r} must be a DataArray")
+                items[key] = data
+        if items and items.keys() != definitions.keys():
+            raise ValueError("The tool has an incomplete set of accepted results")
+        return items
+
     def _graph_preview(self) -> _ToolPreview | None:
         """Return the accepted data, its settings and its recipe, if reproducible."""
-        return None
+        items = self._accepted_result_items()
+        if not items:
+            return None
+        settings = self._accepted_result_settings()
+        outputs = {}
+        for key, (output_id, definition) in self._result_definitions().items():
+            data = items[key]
+            spec = self._resolve_script_provenance(
+                definition.provenance, data=data, flush_deferred_restore=False
+            )
+            preview = _ToolPreview(data, settings, spec, retain=True)
+            if output_id is None:
+                primary = preview
+            else:
+                outputs[output_id] = preview
+        return replace(primary, outputs=outputs)
 
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
         """Open the accepted array directly unless the tool selects a subset."""
@@ -4724,7 +4808,20 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     ) -> erlab.interactive.imagetool.ImageTool | None:
         """Open or refresh a manager-tracked child ImageTool for a declared output."""
         self._flush_restore_work()
-        normalized_output_id, _ = self._image_output_definition(output_id)
+        normalized_output_id, definition = self._image_output_definition(output_id)
+        if definition.result_key is not None:
+            if data is not None:
+                raise ValueError(
+                    "Open an accepted result by output_id without passing data"
+                )
+            if not self._accepted_result_items():
+                return None
+        elif data is None and self._result_definitions():
+            # An on-demand output of the same editor has its own data method.
+            # Following the main revision here would show the wrong array.
+            data = self.output_imagetool_data(normalized_output_id)
+            if data is None:
+                return None
         return self._open_output_imagetool(
             data,
             output_id=normalized_output_id,
@@ -5648,8 +5745,25 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return
 
     def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
-        """Return named data artifacts that belong to this saved tool window."""
+        """Return inputs and editor data. Declared results are included separately."""
         return {_persistence_constants.SAVED_TOOL_DATA_NAME: self.tool_data}
+
+    @typing.final
+    def _all_persistence_data_items(self) -> Mapping[str, xr.DataArray]:
+        """Collect the same arrays for serialization, Save As and rollback."""
+        items = self._persistence_data_items()
+        results = self._accepted_result_items()
+        if (
+            self._save_graph_results is not None
+            and results.keys() != self._save_graph_results
+        ):
+            raise ValueError("The tool results do not match the workspace checkpoints")
+        if not results:
+            return items
+        reserved = set(items).union(self._persistence_input_item_keys().values())
+        if conflicts := results.keys() & reserved:
+            raise ValueError(f"Tool data conflicts with result key {min(conflicts)!r}")
+        return {**items, **results}
 
     def _persistence_reference_node_uids(self) -> frozenset[str]:
         """Return manager node UIDs that saved data references may point to."""
@@ -5743,7 +5857,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         reference_validator: (
             Callable[[Mapping[str, typing.Any], xr.DataArray], bool] | None
         ) = None,
-        graph_results: bool = False,
+        graph_results: frozenset[str] | None = None,
     ) -> Iterator[None]:
         """Temporarily prefer manager references over embedded data payloads."""
         previous_graph_results = self._save_graph_results
@@ -5839,7 +5953,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _reference_saved_tool_data(
         self, variable_name: str, data: xr.DataArray
     ) -> dict[str, typing.Any] | None:
-        if self._save_graph_results and variable_name in self._GRAPH_RESULT_ITEMS:
+        if self._save_graph_results and variable_name in self._save_graph_results:
             # Resolve through this editor's graph entry. The workspace can
             # rebase both window and revision IDs when it is imported.
             return {"kind": "graph_result"}
@@ -5857,7 +5971,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return payload
 
     def _saved_tool_data_dataset(self) -> xr.Dataset:
-        data_items = self._persistence_data_items()
+        data_items = self._all_persistence_data_items()
         required_items = {_persistence_constants.SAVED_TOOL_DATA_NAME}
         required_items.update(self._persistence_input_item_keys().values())
         missing_items = required_items.difference(data_items)
@@ -6133,9 +6247,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
         kind = reference.get("kind")
         if kind == "graph_result":
-            if variable_name not in cls._GRAPH_RESULT_ITEMS:
+            definitions = cls._result_definitions()
+            if variable_name not in definitions:
                 raise ValueError(f"Unknown saved tool result {variable_name!r}")
-            output_id = cls._GRAPH_RESULT_ITEMS[variable_name]
+            output_id, _ = definitions[variable_name]
             result = (
                 None
                 if reference_resolver is None

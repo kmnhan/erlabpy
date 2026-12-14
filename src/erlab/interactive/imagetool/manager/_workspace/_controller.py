@@ -1638,7 +1638,7 @@ class _WorkspaceController:
                     continue
                 original_data_items = {
                     name: data.copy(deep=False)
-                    for name, data in tool._persistence_data_items().items()
+                    for name, data in tool._all_persistence_data_items().items()
                 }
                 rebind_names: set[str] = set()
                 retargets_current_workspace = False

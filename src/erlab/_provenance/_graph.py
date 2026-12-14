@@ -830,17 +830,19 @@ class ProvenanceGraph:
         entry_id: str,
         *,
         inputs: Mapping[str, PreviewInput],
-        operation: ToolProvenanceOperation,
+        operation: ToolProvenanceOperation | None,
         execution: ExecutionSettings,
         preview: tuple[str, xr.DataArray],
         stale: bool,
         retain: bool = False,
-        outputs: Mapping[str, tuple[str, xr.DataArray, ToolProvenanceOperation]]
+        outputs: Mapping[str, tuple[str, xr.DataArray, ToolProvenanceOperation | None]]
         | None = None,
     ) -> None:
-        """Publish all accepted arrays together, sharing the same selected inputs."""
+        """Publish a calculation or a group of checkpoints without a recipe."""
         self._write_generation()
         check_id(entry_id)
+        if operation is None and inputs:
+            raise ValueError("A checkpoint cannot claim calculation inputs")
         key, data = preview
         check_id(key)
         if key in self._revisions or any(i.revision_id == key for i in inputs.values()):
@@ -870,14 +872,18 @@ class ProvenanceGraph:
 
         # The application records how to replay the result. It has no live
         # recipe. Refresh of an output reads the editor's accepted result.
-        applied = Application(
-            operation.model_copy(deep=True),
-            tuple(
-                (name, parent.record.revision_id)
-                for name, parent in zip(inputs, parents, strict=True)
-            ),
-            execution,
-        )
+        applied = None
+        if operation is None:
+            retain = True
+        else:
+            applied = Application(
+                operation.model_copy(deep=True),
+                tuple(
+                    (name, parent.record.revision_id)
+                    for name, parent in zip(inputs, parents, strict=True)
+                ),
+                execution,
+            )
         result = _StoredRevision(
             DataRevision(key, applied, retain),
             key,
@@ -895,8 +901,14 @@ class ProvenanceGraph:
                 or output_key in staged
             ):
                 raise ValueError("A tool output needs a new revision")
-            producer = Application(
-                step.model_copy(deep=True), applied.inputs, execution
+            if (step is None) != (applied is None):
+                raise ValueError(
+                    "Tool results must share a calculation or all be checkpoints"
+                )
+            producer = (
+                None
+                if step is None or applied is None
+                else Application(step.model_copy(deep=True), applied.inputs, execution)
             )
             staged[output_key] = _StoredRevision(
                 DataRevision(output_key, producer, True),

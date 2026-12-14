@@ -641,7 +641,7 @@ class _WorkspaceSaver:
         path: str,
         *,
         include_children: bool,
-        graph_results: bool = False,
+        graph_results: frozenset[str] | None = None,
         capture_pending_image: Callable[[_ManagedWindowNode, str], xr.Dataset | None]
         | None = None,
     ) -> None:
@@ -1522,32 +1522,39 @@ class _WorkspaceSaver:
 
     def _prepare_tool_results(
         self, previous_entries: Mapping[str, Mapping[str, typing.Any]]
-    ) -> tuple[set[str], set[str]]:
+    ) -> tuple[dict[str, frozenset[str]], set[str]]:
         """Find editors with retained results and older payloads to rewrite."""
         # A completed tool may never have opened an ImageTool. Capture its
         # results before the manifest freezes the graph and checkpoint list.
-        result_owners = set()
+        result_keys = {}
         migrate_results = set()
         for uid, node in self._manager._tool_graph.nodes.items():
             if node.is_imagetool:
                 continue
             tool = node.tool_window
-            if tool is None or not tool._GRAPH_RESULT_ITEMS:
+            if tool is None or not (definitions := tool._result_definitions()):
                 continue
+            tool._flush_restore_work_for_save()
             if not self._manager._operations.observe_preview(node):
                 continue
             entry = self._manager._operations.graph.entry(uid)
-            if entry.preview_unavailable:
+            if entry.preview_unavailable or not tool._accepted_result_items():
                 continue
-            result_owners.add(uid)
+            outputs = dict(entry.outputs)
+            if any(
+                name is not None and name not in outputs
+                for name, _ in definitions.values()
+            ):
+                raise ValueError("The workspace is missing a named tool result")
+            result_keys[uid] = frozenset(definitions)
             if uid in previous_entries and any(
                 node._workspace_tool_data_references.get(name, {}).get("kind")
                 != "graph_result"
-                for name in tool._GRAPH_RESULT_ITEMS
+                for name in definitions
             ):
                 # Upgrade older open editors with embedded results on save.
                 migrate_results.add(uid)
-        return result_owners, migrate_results
+        return result_keys, migrate_results
 
     def _workspace_generation_save_snapshot(
         self,
@@ -1623,7 +1630,7 @@ class _WorkspaceSaver:
             )
         }
 
-        result_owners, migrate_results = self._prepare_tool_results(previous_entries)
+        result_keys, migrate_results = self._prepare_tool_results(previous_entries)
         script_snapshot = self._workspace_script_snapshot()
         manifest = self._workspace_manifest(script_snapshot=script_snapshot)
         _requirements, scripts, source_keys = script_snapshot
@@ -1693,7 +1700,7 @@ class _WorkspaceSaver:
                 node,
                 self._workspace_node_path(uid),
                 include_children=False,
-                graph_results=uid in result_owners,
+                graph_results=result_keys.get(uid, frozenset()),
             )
             dataset = constructor.get(self._workspace_payload_path(uid))
             if dataset is not None and not node.is_imagetool:
