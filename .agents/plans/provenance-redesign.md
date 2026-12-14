@@ -237,6 +237,7 @@ Documentation counts exclude this plan.
 | Shared result declarations | 215 / 120 | 235 / 6 | 33 / 25 |
 | KspaceTool conversion | 227 / 91 | 135 / 8 | 9 / 3 |
 | GoldTool model and outputs | 662 / 205 | 358 / 19 | 28 / 3 |
+| KspaceTool tutorial | 16 / 44 | 20 / 60 | 0 / 0 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -1122,7 +1123,11 @@ The [Manager tests](../../tests/interactive/imagetool/manager/test_mainwindow.py
 check the conversion group, copied Python and updates to an open output.
 The [first CI run](https://github.com/kmnhan/erlabpy/actions/runs/49300826653)
 passed those tests and found two tutorial failures. The tutorial still
-expected a separate input row for the coordinate correction.
+expected a separate input row for the coordinate correction. The
+[tutorial](../../src/erlab/interactive/imagetool/manager/_tutorial/controller.py)
+now shows the correction and both conversion steps together. The
+[workflow test](../../tests/interactive/imagetool/manager/test_tutorial_controller.py)
+checks the types and order of the three operations on the clipboard.
 
 ### 27. GoldTool model and outputs (complete)
 
