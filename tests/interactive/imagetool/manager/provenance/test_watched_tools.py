@@ -40,6 +40,9 @@ from tests.interactive.imagetool.manager.helpers import (
     select_tools,
     trigger_menu_action,
 )
+from tests.interactive.imagetool.manager.workspace._support import (
+    _assert_tool_results_stored_once,
+)
 
 
 def test_manager_reindex(
@@ -1814,6 +1817,7 @@ def test_manager_dntool_uses_completed_results_after_reopen(
             predictions.clear()
             xr.testing.assert_identical(namespace["result"], expected)
 
+        expected_input = tool.tool_data.copy(deep=True)
         original = run(8)
         # The edited grid has not produced a new result yet.
         tool.energy_spin.setValue(12)
@@ -1833,10 +1837,17 @@ def test_manager_dntool_uses_completed_results_after_reopen(
         workspace = tmp_path / "denoising.itws"
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(workspace)
+        _assert_tool_results_stored_once(
+            workspace, editor_uid, previous=(original,), denoised=updated
+        )
         assert controller.loading._load_workspace_file(
             workspace, replace=True, associate=False, mark_dirty=False, select=False
         )
         graph = manager._operations.graph
+        restored = manager.get_childtool(editor_uid)
+        xr.testing.assert_identical(restored.result, updated)
+        standalone = tmp_path / "denoise-tool.h5"
+        restored.to_file(standalone)
         assert graph.is_stale(uid)
         xr.testing.assert_identical(fetch(uid), original)
         check_code(uid, original)
@@ -1844,6 +1855,12 @@ def test_manager_dntool_uses_completed_results_after_reopen(
         assert not graph.is_stale(uid)
         xr.testing.assert_identical(fetch(uid), updated)
         check_code(uid, updated)
+
+    exported = erlab.interactive.utils.ToolWindow.from_file(standalone)
+    qtbot.addWidget(exported)
+    xr.testing.assert_identical(exported.tool_data, expected_input)
+    xr.testing.assert_identical(exported.result, updated)
+    assert predictions == []
 
 
 def test_manager_dntool_image_menu_source_and_result(
@@ -1971,6 +1988,7 @@ def test_manager_dntool_image_menu_source_and_result(
         tool.energy_spin.setValue(12)
         workspace = tmp_path / "denoising.itws"
         manager._workspace_controller.saving._save_workspace_document(workspace)
+        _assert_tool_results_stored_once(workspace, uid, denoised=expected)
         assert manager._workspace_controller.loading._load_workspace_file(
             workspace, replace=True, associate=False, mark_dirty=False, select=False
         )

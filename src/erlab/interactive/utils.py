@@ -3713,6 +3713,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     BACKGROUND_TASK_TIMEOUT_MS: typing.ClassVar[int] = 5000
     COPY_PROVENANCE: typing.ClassVar[ToolScriptProvenanceDefinition | None] = None
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = False
+    # Map saved data items to the accepted preview (None) or a named output.
+    _GRAPH_RESULT_ITEMS: typing.ClassVar[Mapping[str, str | None]] = {}
     IMAGE_TOOL_OUTPUTS: typing.ClassVar[
         Mapping[str | enum.Enum, ToolImageOutputDefinition]
     ] = {}
@@ -3851,6 +3853,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             info_changed=self.sigInfoChanged.emit,
         )
         self._save_tool_data_references = False
+        self._save_graph_results = False
         self._save_tool_data_reference_node_uids: frozenset[str] | None = None
         self._save_tool_data_reference_validator: (
             Callable[[Mapping[str, typing.Any], xr.DataArray], bool] | None
@@ -5740,8 +5743,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         reference_validator: (
             Callable[[Mapping[str, typing.Any], xr.DataArray], bool] | None
         ) = None,
+        graph_results: bool = False,
     ) -> Iterator[None]:
         """Temporarily prefer manager references over embedded data payloads."""
+        previous_graph_results = self._save_graph_results
+        self._save_graph_results = graph_results
         previous_enabled = self._save_tool_data_references
         previous_uids = self._save_tool_data_reference_node_uids
         previous_validator = self._save_tool_data_reference_validator
@@ -5753,6 +5759,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         try:
             yield
         finally:
+            self._save_graph_results = previous_graph_results
             self._save_tool_data_references = previous_enabled
             self._save_tool_data_reference_node_uids = previous_uids
             self._save_tool_data_reference_validator = previous_validator
@@ -5832,6 +5839,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _reference_saved_tool_data(
         self, variable_name: str, data: xr.DataArray
     ) -> dict[str, typing.Any] | None:
+        if self._save_graph_results and variable_name in self._GRAPH_RESULT_ITEMS:
+            # Resolve through this editor's graph entry. The workspace can
+            # rebase both window and revision IDs when it is imported.
+            return {"kind": "graph_result"}
         payload = self._tool_data_reference_payload(variable_name, data)
         if payload is None:
             return None
@@ -6121,6 +6132,20 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
 
         kind = reference.get("kind")
+        if kind == "graph_result":
+            if variable_name not in cls._GRAPH_RESULT_ITEMS:
+                raise ValueError(f"Unknown saved tool result {variable_name!r}")
+            output_id = cls._GRAPH_RESULT_ITEMS[variable_name]
+            result = (
+                None
+                if reference_resolver is None
+                else reference_resolver({"kind": kind, "output_id": output_id})
+            )
+            if result is None:
+                raise _MissingSavedToolDataReferenceError(
+                    f"Saved tool result {variable_name!r} has no workspace checkpoint"
+                )
+            return result
         if kind == "parent_source":
             if source_parent_data is None:
                 raise _MissingSavedToolDataReferenceError(

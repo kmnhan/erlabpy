@@ -273,6 +273,34 @@ def _current_workspace_payload_path(path: pathlib.Path, node_path: str = "0") ->
     return payload_path
 
 
+def _assert_tool_results_stored_once(
+    workspace: pathlib.Path,
+    editor: str,
+    *,
+    previous: tuple[xr.DataArray, ...] = (),
+    **results: xr.DataArray,
+) -> None:
+    """Check the editor payload and count each physical result array once."""
+    path = _current_workspace_payload_path(workspace, f"0/childtools/{editor}")
+    arrays = []
+
+    def collect(_name, item):
+        if isinstance(item, h5py.Dataset) and item.ndim >= 2:
+            arrays.append(item[()])
+
+    with h5py.File(workspace, "r") as saved:
+        payload = saved[path]
+        for name in results:
+            assert name not in payload or payload[name].size == 0
+        # visititems visits a dataset once even if several hard links point to it.
+        saved.visititems(collect)
+    for result in (*previous, *results.values()):
+        matches = sum(
+            np.array_equal(values, result.values, equal_nan=True) for values in arrays
+        )
+        assert matches == 1
+
+
 def _current_workspace_payload_attrs(
     path: pathlib.Path, node_path: str = "0"
 ) -> dict[typing.Any, typing.Any]:

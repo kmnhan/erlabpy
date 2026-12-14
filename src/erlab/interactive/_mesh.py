@@ -53,6 +53,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         CORRECTED = "meshtool.corrected_output"
         MESH = "meshtool.mesh_output"
 
+    _GRAPH_RESULT_ITEMS: typing.ClassVar = {"corrected": None, "mesh": Output.MESH}
     IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
         Output.CORRECTED: erlab.interactive.utils.ToolImageOutputDefinition(
             data_method="_corrected_output",

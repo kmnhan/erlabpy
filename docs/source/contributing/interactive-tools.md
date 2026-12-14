@@ -377,6 +377,13 @@ extracted mesh as an additional output. Both use the same input revisions
 and execution settings. Return `None` from `_graph_preview()` when the editor
 has no accepted result.
 
+If `_persistence_data_items()` includes the same arrays, declare
+`_GRAPH_RESULT_ITEMS` on the tool. For example, meshtool maps `"corrected"`
+to `None` for the main preview and `"mesh"` to `Output.MESH`. In a Manager
+workspace these items refer to the accepted graph revisions. Standalone
+tool files embed the arrays. Keep plot data that the graph does not own,
+such as the FFT mask, in the tool.
+
 ## Public integration
 
 For a built-in ERLabPy tool:

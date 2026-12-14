@@ -32,6 +32,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._graph import ProvenanceGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 
@@ -89,7 +90,7 @@ def revision_object_writes(
     store: _ProvenanceRevisionStore,
     records: Iterable[_ProvenanceRevision],
     *,
-    native_data: Callable[[str], xr.DataArray] | None = None,
+    graph: ProvenanceGraph | None = None,
 ) -> tuple[_WorkspaceObjectWrite, ...]:
     writes = []
     for record in records:
@@ -106,8 +107,8 @@ def revision_object_writes(
             )
             continue
         data = (
-            native_data(record.revision_id)
-            if native_data is not None and not store.has_data(record.revision_id)
+            graph.data(record.revision_id)
+            if graph is not None and not store.has_data(record.revision_id)
             else store._checkpoint_data_for_save(record.revision_id)
         )
         dataset = data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
@@ -121,8 +122,18 @@ def revision_object_writes(
         dataset = workspace_format._sanitize_workspace_attr_names(
             _serialization.encode_private_coords(dataset)
         )
+        # A new direct view uses the exact accepted array, even when the
+        # editor has since published another result. The original checkpoint
+        # may already be on disk and absent from this save's sharing index.
+        original = (
+            graph.retained_view_input(record.revision_id) if graph is not None else None
+        )
         writes.append(
-            _WorkspaceObjectWrite(record.checkpoint_object_id, dataset=dataset)
+            _WorkspaceObjectWrite(
+                record.checkpoint_object_id,
+                dataset=dataset,
+                variables_from=None if original is None else f"revision-{original}",
+            )
         )
     return tuple(writes)
 

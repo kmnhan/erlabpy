@@ -1405,9 +1405,27 @@ class _WorkspaceDatasetSharing:
                     return False
         return True
 
-    def link(self, target: typing.Any, path: str, ds: xr.Dataset, key: bytes) -> bool:
+    def link(
+        self,
+        target: typing.Any,
+        path: str,
+        ds: xr.Dataset,
+        key: bytes,
+        *,
+        variables_from: str | None = None,
+    ) -> bool:
+        if (
+            variables_from is not None
+            and variables_from in target
+            and _workspace_h5_variables_are_local(target[variables_from], target)
+            and set(target[variables_from]) == set(ds.variables)
+        ):
+            # A direct graph view has its input's exact variables. Index the
+            # existing checkpoint without reading it back from disk. Other
+            # owners must still pass the full comparison below.
+            self.remember(key, variables_from, ds)
         for previous_path, previous in self._datasets.get(key, ()):
-            if not self._equal(ds, previous):
+            if ds is not previous and not self._equal(ds, previous):
                 continue
             parent = _ensure_h5_parent_group(target, path)
             group = parent.create_group(path.rstrip("/").rsplit("/", maxsplit=1)[-1])
@@ -2190,6 +2208,7 @@ def _write_workspace_dataset_group_to_file(
     lock_path: str | os.PathLike[str] | None = None,
     compression_mode: WorkspaceCompressionMode | None = None,
     sharing: _WorkspaceDatasetSharing | None = None,
+    variables_from: str | None = None,
 ) -> None:
     encoding = workspace_dataset_encoding(ds, compression_mode=compression_mode)
     if lock_path is not None:
@@ -2235,7 +2254,9 @@ def _write_workspace_dataset_group_to_file(
         if (
             shared_key is not None
             and sharing is not None
-            and sharing.link(fname, group_path, ds, shared_key)
+            and sharing.link(
+                fname, group_path, ds, shared_key, variables_from=variables_from
+            )
         ):
             return
         if _write_workspace_dataset_group_h5py(

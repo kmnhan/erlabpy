@@ -74,6 +74,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _AddedTimeChildTool,
     _assert_no_workspace_internal_groups,
     _assert_rich_workspace_attr,
+    _assert_tool_results_stored_once,
     _compute_first_value,
     _current_workspace_manifest,
     _current_workspace_payload_attrs,
@@ -161,6 +162,96 @@ def test_workspace_figure_preserves_shift_nan_provenance(
         assert manager._workspace_controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
+
+
+@pytest.mark.parametrize(
+    ("visible", "embedded"), [(False, False), (True, False), (True, True)]
+)
+def test_tool_result_checkpoint_before_first_output(
+    qtbot, tmp_path, manager_context, monkeypatch, visible, embedded
+) -> None:
+    from erlab.analysis.image.ml import _denoise
+    from erlab.interactive._dntool import DenoiseTool
+
+    data = xr.DataArray(
+        np.arange(30.0).reshape(5, 6) ** 2,
+        coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
+        name="spectrum",
+    )
+    monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(_denoise, "_predict", lambda _, image, *a, **kw: image)
+    path = tmp_path / "tool.itws"
+    copy = tmp_path / "copy.itws"
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(data, _in_manager=True),
+            show=False,
+        )
+        tool = DenoiseTool(data, data_name="spectrum")
+        uid = add_source_childtool(manager, tool, index, show=visible)
+        tool.tta_check.setChecked(False)
+        tool.energy_spin.setValue(8)
+        tool.angle_spin.setValue(10)
+        tool.denoise()
+        qtbot.wait_until(tool.open_btn.isEnabled)
+        expected = tool.result.copy(deep=True)
+        assert not manager._child_node(uid)._childtool_indices
+
+        def unexpected(*args, **kwargs):
+            pytest.fail(
+                "A saved result must not be encoded as a tool blob or recalculated"
+            )
+
+        controller = manager._workspace_controller
+        if embedded:
+            # An earlier workspace saved the tool before any graph output existed.
+            with monkeypatch.context() as patch:
+                patch.setattr(DenoiseTool, "_GRAPH_RESULT_ITEMS", {})
+                controller.saving._save_workspace_document(path)
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            xr.testing.assert_identical(manager.get_childtool(uid).result, expected)
+        with monkeypatch.context() as patch:
+            patch.setattr(erlab.interactive.utils, "_tool_data_to_blob", unexpected)
+            controller.saving._save_workspace_document(path)
+        _assert_tool_results_stored_once(path, uid, denoised=expected)
+        monkeypatch.setattr(_denoise, "_predict", unexpected)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._child_node(uid)
+        assert (node.pending_workspace_tool_payload is None) == visible
+        controller.saving._save_workspace_document(copy)
+        assert (node.pending_workspace_tool_payload is None) == visible
+        _assert_tool_results_stored_once(copy, uid, denoised=expected)
+        assert node.materialize_pending_workspace_payload()
+        restored = manager.get_childtool(uid)
+        xr.testing.assert_identical(restored.result, expected)
+        restored.open_itool()
+        (output,) = node._childtool_indices
+        xr.testing.assert_identical(
+            manager.get_imagetool(output).slicer_area.data, expected
+        )
+        if visible:
+            # A script input also retains the output. The view still uses
+            # the same accepted array even with a second history reader.
+            manager._lineage_controller._script_input_for_node(
+                manager._child_node(output)
+            )
+        controller.saving._save_workspace_document(copy)
+        _assert_tool_results_stored_once(copy, uid, denoised=expected)
+
+        # Import the first save with the original IDs already in use. The
+        # editor must find its own checkpoint before and after ID rebasing.
+        assert controller.loading._load_workspace_file(
+            path, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        (imported,) = manager._node_for_target(1)._childtool_indices
+        graph = manager._operations.graph
+        assert graph.current_revision(imported) != graph.current_revision(uid)
+        assert manager._child_node(imported).materialize_pending_workspace_payload()
+        xr.testing.assert_identical(manager.get_childtool(imported).result, expected)
 
 
 def test_manager_workspace_saves_added_time_for_all_node_kinds(

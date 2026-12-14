@@ -56,6 +56,7 @@ class _WorkspaceObjectWrite:
     source_path: str | None = None
     blob: bytes | None = None
     blob_kind: str | None = None
+    variables_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -559,6 +560,11 @@ def _write_workspace_generation(
                                 item.dataset,
                                 compression_mode=compression_mode,
                                 sharing=sharing,
+                                variables_from=(
+                                    target_store.object_path(item.variables_from)
+                                    if item.variables_from is not None
+                                    else None
+                                ),
                             )
                     else:
                         workspace_arrays._write_workspace_dataset_group_to_file(

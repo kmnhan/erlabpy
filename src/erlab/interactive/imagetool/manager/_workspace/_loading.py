@@ -28,6 +28,7 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._files import _deserialize_loader_kwargs, _file_path_stem
 from erlab._provenance._model import (
     ScriptInputDataRole,
@@ -304,6 +305,7 @@ class _WorkspaceLoader:
         self._missing_workspace_colormaps: list[tuple[str, str]] = []
         self._skipped_workspace_nodes: list[tuple[str, str, str, Exception]] = []
         self._revision_load_roots: set[str] | None = None
+        self._incoming_graph: GraphDocument | None = None
 
     @staticmethod
     def _require_workspace_root_tool_is_figure(
@@ -577,6 +579,45 @@ class _WorkspaceLoader:
             )
         return node.data_for_role(data_role)
 
+    def _workspace_tool_result(
+        self,
+        ds: xr.Dataset,
+        owner: _ImageToolWrapper | _ManagedWindowNode | None,
+        output_id: str | None,
+    ) -> xr.DataArray | None:
+        """Read the editor's accepted checkpoint without following a result window."""
+        if owner is None:
+            # Visible tools open before the Manager attaches the graph.
+            uid = self._workspace_saved_uid_from_dataset(ds)
+            if self._incoming_graph is None or uid is None:
+                return None
+            saved = self._incoming_graph.entries.get(uid)
+            if saved is None or saved.preview_unavailable:
+                return None
+            key = saved.displayed if output_id is None else saved.outputs.get(output_id)
+            if (
+                self._revision_load_roots is None
+                or key not in self._revision_load_roots
+            ):
+                return None
+        else:
+            # Import can reassign both IDs before a hidden tool opens.
+            graph = self._manager._operations.graph
+            if owner.uid not in graph:
+                return None
+            entry = graph.entry(owner.uid)
+            if entry.preview_unavailable:
+                return None
+            key = (
+                entry.revision_id
+                if output_id is None
+                else dict(entry.outputs).get(output_id)
+            )
+        store = self._manager._provenance_revisions
+        if key is None or not store.has_data(key):
+            return None
+        return store.resolve_data(key)
+
     def _workspace_tool_restore_references(
         self,
         ds: xr.Dataset,
@@ -624,6 +665,8 @@ class _WorkspaceLoader:
         def _tool_data_reference_resolver(
             payload: Mapping[str, typing.Any],
         ) -> xr.DataArray | None:
+            if payload.get("kind") == "graph_result":
+                return self._workspace_tool_result(ds, owner_node, payload["output_id"])
             node_uid = payload.get("node_uid")
             if not isinstance(node_uid, str) or not node_uid:
                 return None
@@ -986,6 +1029,11 @@ class _WorkspaceLoader:
         profiler: _WorkspaceLoadProfiler,
     ) -> Iterator[None]:
         """Commit workspace nodes and their checkpoint sources together."""
+        payload = None if manifest is None else manifest.get("operation_graph")
+        incoming_graph = (
+            None if payload is None else GraphDocument.model_validate(payload)
+        )
+        previous_graph = self._incoming_graph
         previous_operations = self._manager._operations
         revisions = previous_operations.revisions
         previous_revision_ids = frozenset() if replace else revisions.revision_ids
@@ -1030,6 +1078,7 @@ class _WorkspaceLoader:
             with transaction:
                 try:
                     with incoming_revisions.retain(incoming_ids) as roots:
+                        self._incoming_graph = incoming_graph
                         self._revision_load_roots = roots
                         if replace:
                             with (
@@ -1083,6 +1132,7 @@ class _WorkspaceLoader:
                                     node.restore_revision_bindings(bindings)
                     raise
         finally:
+            self._incoming_graph = previous_graph
             self._revision_load_roots = previous_roots
             if backup is not None:
                 backup.close()
@@ -2043,20 +2093,16 @@ class _WorkspaceLoader:
 
     def _restore_workspace_dependencies(
         self,
-        manifest: Mapping[str, typing.Any] | None,
         targets: Mapping[str, int | str],
         *,
         replace: bool,
     ) -> None:
         operations = self._manager._operations
         lineage = self._manager._lineage_controller
-        payload = None if manifest is None else manifest.get("operation_graph")
-        if payload is None:
+        document = self._incoming_graph
+        if document is None:
             lineage._rebase_loaded_workspace_dependency_refs(targets, replace=replace)
             return
-        from erlab._provenance._document import GraphDocument
-
-        document = GraphDocument.model_validate(payload)
         collisions = document.revisions.keys() & operations.graph.revision_ids
         uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
             targets, replace=replace, fork_revisions=collisions
@@ -2353,7 +2399,7 @@ class _WorkspaceLoader:
                 self._raise_no_workspace_windows_loaded()
             with profiler.stage("link/layout restore"):
                 self._restore_workspace_dependencies(
-                    manifest, loaded_targets_by_uid, replace=replace
+                    loaded_targets_by_uid, replace=replace
                 )
                 self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
             if replace:
@@ -2585,7 +2631,7 @@ class _WorkspaceLoader:
                     self._raise_no_workspace_windows_loaded()
                 with profiler.stage("link/layout restore"):
                     self._restore_workspace_dependencies(
-                        manifest, loaded_targets_by_uid, replace=replace
+                        loaded_targets_by_uid, replace=replace
                     )
                     self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
                 if replace:

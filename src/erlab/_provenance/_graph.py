@@ -581,6 +581,24 @@ class ProvenanceGraph:
     def revision(self, revision_id: str) -> DataRevision:
         return copy.deepcopy(self._revisions[revision_id].record)
 
+    def retained_view_input(self, revision_id: str) -> str | None:
+        """Find the accepted array used unchanged by a direct result window."""
+        stored = self._revisions.get(revision_id)
+        if stored is None:
+            return None
+        producer = stored.record.producer
+        if not isinstance(producer, Application) or not producer.is_source_view:
+            return None
+        key = producer.inputs[0][1]
+        source = self._revisions[key]
+        if (
+            source.recipe is None
+            and source.record.checkpointed
+            and isinstance(source.record.producer, Application)
+        ):
+            return key
+        return None
+
     def on_release(self, revision_id: str, release: Callable[[str], None]) -> None:
         """Release an exported projection when the last graph owner goes away."""
         finalizer = weakref.finalize(self._revisions[revision_id], release, revision_id)
@@ -1496,18 +1514,15 @@ class ProvenanceGraph:
             for slot, binding in future._captured.inputs:
                 if slot not in used:
                     continue
-                if isinstance(binding, Follow) and applied.is_source_view:
-                    # A direct tool output follows a retained calculation. An
-                    # edit belongs to this window and starts with the exact
+                if isinstance(binding, Follow):
+                    # An edit belongs to this window and starts with the exact
                     # operands accepted by the editor, even if it has moved on.
-                    preview = self._revisions[used[slot]]
-                    producer = preview.record.producer
-                    if (
-                        preview.recipe is None
-                        and preview.record.checkpointed
-                        and isinstance(producer, Application)
-                    ):
-                        child = EarlierStep(used[slot])
+                    preview = self.retained_view_input(key.revision_id)
+                    if preview is not None:
+                        producer = typing.cast(
+                            "Application", self._revisions[preview].record.producer
+                        )
+                        child = EarlierStep(preview)
                         earlier[slot] = child
                         pending.append((child, producer.pinned_recipe()))
                     continue

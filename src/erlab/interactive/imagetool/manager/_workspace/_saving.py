@@ -641,6 +641,7 @@ class _WorkspaceSaver:
         path: str,
         *,
         include_children: bool,
+        graph_results: bool = False,
         capture_pending_image: Callable[[_ManagedWindowNode, str], xr.Dataset | None]
         | None = None,
     ) -> None:
@@ -683,6 +684,7 @@ class _WorkspaceSaver:
                 return
             with tool._save_tool_data_reference_context(
                 self._manager._tool_graph.nodes,
+                graph_results=graph_results,
                 reference_validator=(
                     functools.partial(
                         self._controller._tool_data_reference_matches_current_data,
@@ -1486,6 +1488,10 @@ class _WorkspaceSaver:
                     if isinstance(parent_uid, str):
                         unavailable_uids.add(parent_uid)
                 continue
+            if kind == "graph_result":
+                if node.uid not in self._manager._operations.graph:
+                    available = False
+                continue
             if kind != "manager_node":
                 available = False
                 continue
@@ -1513,6 +1519,35 @@ class _WorkspaceSaver:
             )
         finally:
             self._manager._workspace_state.saving_depth -= 1
+
+    def _prepare_tool_results(
+        self, previous_entries: Mapping[str, Mapping[str, typing.Any]]
+    ) -> tuple[set[str], set[str]]:
+        """Find editors with retained results and older payloads to rewrite."""
+        # A completed tool may never have opened an ImageTool. Capture its
+        # results before the manifest freezes the graph and checkpoint list.
+        result_owners = set()
+        migrate_results = set()
+        for uid, node in self._manager._tool_graph.nodes.items():
+            if node.is_imagetool:
+                continue
+            tool = node.tool_window
+            if tool is None or not tool._GRAPH_RESULT_ITEMS:
+                continue
+            if not self._manager._operations.observe_preview(node):
+                continue
+            entry = self._manager._operations.graph.entry(uid)
+            if entry.preview_unavailable:
+                continue
+            result_owners.add(uid)
+            if uid in previous_entries and any(
+                node._workspace_tool_data_references.get(name, {}).get("kind")
+                != "graph_result"
+                for name in tool._GRAPH_RESULT_ITEMS
+            ):
+                # Upgrade older open editors with embedded results on save.
+                migrate_results.add(uid)
+        return result_owners, migrate_results
 
     def _workspace_generation_save_snapshot(
         self,
@@ -1588,6 +1623,7 @@ class _WorkspaceSaver:
             )
         }
 
+        result_owners, migrate_results = self._prepare_tool_results(previous_entries)
         script_snapshot = self._workspace_script_snapshot()
         manifest = self._workspace_manifest(script_snapshot=script_snapshot)
         _requirements, scripts, source_keys = script_snapshot
@@ -1600,7 +1636,7 @@ class _WorkspaceSaver:
         available_uids = frozenset(
             str(entry["uid"]) for entry in base_entries if "uid" in entry
         )
-        stale_reference_uids = set(
+        stale_reference_uids = migrate_results.union(
             self._workspace_stale_reference_rewrite_uids(available_uids)
         )
         dirty_data = (
@@ -1657,6 +1693,7 @@ class _WorkspaceSaver:
                 node,
                 self._workspace_node_path(uid),
                 include_children=False,
+                graph_results=uid in result_owners,
             )
             dataset = constructor.get(self._workspace_payload_path(uid))
             if dataset is not None and not node.is_imagetool:
@@ -1879,12 +1916,19 @@ class _WorkspaceSaver:
             final_entries.append(entry)
 
         manifest["nodes"] = final_entries
-        for item in workspace_revisions.revision_object_writes(
+        # Write checkpoints before direct views and then the window payloads.
+        # This lets a new result window share a previously saved calculation.
+        revisions = workspace_revisions.revision_object_writes(
             self._manager._provenance_revisions,
             workspace_revisions.workspace_records(self._manager),
-            native_data=self._manager._operations.graph.data,
-        ):
-            object_writes[item.object_id] = item
+            graph=self._manager._operations.graph,
+        )
+        object_writes = {
+            item.object_id: item
+            for item in sorted(
+                revisions, key=lambda item: item.variables_from is not None
+            )
+        } | object_writes
         node_object_ids = {
             str(entry["payload_object_id"])
             for entry in final_entries

@@ -6361,6 +6361,20 @@ def test_tool_window_rejects_unreplayable_saved_source_reference() -> None:
             )
 
 
+@pytest.mark.parametrize("name", ["denoised", "unknown"])
+def test_tool_window_requires_the_saved_graph_result(name) -> None:
+    from erlab.interactive._dntool import DenoiseTool
+
+    with pytest.raises(ValueError, match=name):
+        DenoiseTool._resolve_saved_tool_data_reference(
+            name,
+            {"kind": "graph_result"},
+            xr.Dataset(),
+            source_parent_data=None,
+            reference_resolver=lambda _reference: None,
+        )
+
+
 def test_tool_window_resolves_saved_reference_errors() -> None:
     data = xr.DataArray(np.arange(2.0), dims=("x",))
     ds = xr.Dataset({_persistence_constants.SAVED_TOOL_DATA_NAME: data})

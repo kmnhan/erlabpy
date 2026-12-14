@@ -147,6 +147,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
     """Denoise a two-dimensional angle-energy image."""
 
     tool_name = "dntool"
+    _GRAPH_RESULT_ITEMS: typing.ClassVar = {"denoised": None}
     COPY_PROVENANCE: typing.ClassVar = (
         erlab.interactive.utils.ToolScriptProvenanceDefinition(
             start_label="Start from current dntool input data",

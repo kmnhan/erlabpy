@@ -29,6 +29,8 @@ figure unchanged until the user refreshes its source.
 DenoiseTool and MeshTool keep the results of the last successful run.
 Opening a result or reopening a saved workspace does not repeat inference
 or mesh removal. The corrected scan and the mesh can refresh separately.
+The workspace stores the accepted arrays in the graph. A standalone
+tool file includes the input and results so it can open on its own.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
 
@@ -191,7 +193,8 @@ their color test update is `57e9bcdc2`. The Dask menu is `5e7bc8e6e` and
 its replacement test update is `a3375ee93`. DerivativeTool is `f25eceb13`
 and its Manager test update is `2b48d3a4e`. Model fits and fitted edge
 correction are `7930e1b3e`. Fit2D parameter outputs are `05c88c8f7`.
-Fit2D parameter plots are `4e013189d`. Documentation counts exclude this plan.
+Fit2D parameter plots are `4e013189d`. DenoiseTool and MeshTool outputs
+are `5ce8ca963`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -220,6 +223,7 @@ Fit2D parameter plots are `4e013189d`. Documentation counts exclude this plan.
 | Fit2D outputs | 581 / 163 | 426 / 52 | 25 / 8 |
 | Fit2D parameter plots | 129 / 56 | 215 / 1 | 6 / 0 |
 | DenoiseTool and MeshTool outputs | 490 / 100 | 502 / 11 | 25 / 6 |
+| Accepted results in workspaces | 201 / 31 | 170 / 0 | 13 / 3 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -984,7 +988,57 @@ Local checks passed for 1,334 graph, provenance, replay and module tests,
 Manager provenance tests. The focused run after the retention change
 passed 29 tests. Local GUI tests used PyQt6. Manager tests use a substitute
 for model inference and run the mesh calculation. Ruff, import checks,
-mypy, the test partition, plan links and the HTML build passed. The
+mypy, the test partition, plan links and the HTML build passed.
+[DenoiseTool and MeshTool CI](https://github.com/kmnhan/erlabpy/actions/runs/49268138990)
+passed on both Qt bindings.
+
+### 24. Accepted results in workspaces (complete)
+
+Previously the graph saved a checkpoint for each accepted result and
+the tool embedded the same array in its own dataset. The graph now
+owns the denoised image, corrected scan and extracted mesh in a managed
+workspace. This change adds no Manager action or operation type.
+
+- The [workspace writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+  records completed results before it captures the graph, even if the
+  user has never opened an output. Each saved tool item refers to its
+  primary or named result. The FFT plots, mask and optional shift stay
+  with MeshTool. A standalone [tool file](../../src/erlab/interactive/utils.py)
+  still embeds the input and accepted results.
+- The [reader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+  uses the incoming graph for a visible editor. A hidden editor uses its
+  own graph entry when it opens, including after import assigns new IDs.
+  A missing checkpoint gives an error. Opening a result never starts
+  inference or mesh removal. Older embedded results remain readable and
+  migrate when the opened editor is saved. Hidden older tools can stay
+  unchanged until opened.
+- A direct output uses the [recorded input](../../src/erlab/_provenance/_graph.py)
+  of its own revision. The [HDF5 writer](../../src/erlab/interactive/imagetool/manager/_workspace/_arrays.py)
+  can link its variables to an existing checkpoint on a later save.
+  Window metadata stays separate. Other arrays still require matching
+  data, dimensions and metadata. A stale window retains the older result.
+  Lazy arrays are not read to look for matches.
+
+Measured file sizes with compression disabled for a synthetic 64 × 256 × 256
+float64 scan. The corrected scan was 32 MiB and the mesh was 0.5 MiB.
+Both versions used the same data and mesh settings.
+
+| Open outputs | Before (`5ce8ca963`) | Graph storage |
+| --- | ---: | ---: |
+| Corrected scan | 98.1 MiB | 65.6 MiB |
+| Corrected scan and mesh | 98.1 MiB | 65.6 MiB |
+
+The [workspace tests](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
+count physical datasets after first save, Save As and an incremental
+save. They also check an older embedded result and import with conflicting
+IDs. The [DenoiseTool](../../tests/interactive/imagetool/manager/provenance/test_watched_tools.py)
+and [MeshTool](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+tests reopen standalone files after the Manager closes.
+
+Local checks passed for 1,334 graph and replay tests, 1,539 workspace
+tests and 671 tool, utility and Manager tests, including the new cases.
+GUI tests used PyQt6. Ruff, import checks, mypy, the test partition,
+plan links and the HTML build passed. The
 [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
 both Qt bindings.
 
@@ -1017,10 +1071,6 @@ shows it is insufficient.
 
 Track these findings separately from the remaining ports.
 
-- **Saved tool results.** The editor and the graph can both save an
-  accepted array. Measure workspace size for large scans with one or
-  both outputs open. Check standalone restore and independent output
-  history before sharing stored arrays between the two owners.
 - **Filtered inputs.** Repeated Aggregate results share the Manager's
   protected NumPy buffers. A filtered replacement can keep the previous
   display in the [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)

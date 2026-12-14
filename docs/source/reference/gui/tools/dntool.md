@@ -29,6 +29,7 @@ that result and its copied code unchanged. Select **Run denoise** to apply the n
 settings. In the Manager, select **Refresh** on the output or enable **Auto** to
 use the new result.
 
-Opening the result and reopening a saved tool do not run the model again. To
-denoise a new input or run the copied code, keep the custom model file at its
-recorded path.
+A saved workspace and a standalone tool file both preserve the completed
+result. You can open the standalone file without the workspace or the model.
+To denoise a new input or run the copied code, keep the custom model file at
+its recorded path.

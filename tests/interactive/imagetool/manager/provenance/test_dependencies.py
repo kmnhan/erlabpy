@@ -89,6 +89,9 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _set_selection_point,
     _set_selection_range,
 )
+from tests.interactive.imagetool.manager.workspace._support import (
+    _assert_tool_results_stored_once,
+)
 
 
 class _ManagedInputTestState(pydantic.BaseModel):
@@ -5349,6 +5352,7 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
         root = manager._tool_graph.root_wrappers[0]
         [editor] = root._childtool_indices
         tool = manager.get_childtool(editor)
+        expected_input = tool.tool_data.copy(deep=True)
         tool.order_spin.setValue(1)
         tool.n_pad_spin.setValue(0)
         tool.roi_hw_spin.setValue(8)
@@ -5397,11 +5401,19 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
         workspace = tmp_path / "paired.itws"
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(workspace)
+        _assert_tool_results_stored_once(
+            workspace, editor, previous=original, corrected=updated[0], mesh=updated[1]
+        )
         assert controller.loading._load_workspace_file(
             workspace, replace=True, associate=True, mark_dirty=False, select=False
         )
         graph = manager._operations.graph
         assert manager._child_node(editor).materialize_pending_workspace_payload()
+        restored = manager.get_childtool(editor)
+        xr.testing.assert_identical(restored._corrected, updated[0])
+        xr.testing.assert_identical(restored._mesh, updated[1])
+        standalone = tmp_path / "mesh-tool.h5"
+        restored.to_file(standalone)
         assert len(calls) == 4
         check(mesh, "mesh", original[1], "constant")
         graph.refresh(mesh)
@@ -5412,6 +5424,13 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
         graph.refresh(corrected)
         check(corrected, "corrected", updated[0], "gaussian")
         assert len(calls) == 8
+
+    exported = erlab.interactive.utils.ToolWindow.from_file(standalone)
+    qtbot.addWidget(exported)
+    xr.testing.assert_identical(exported.tool_data, expected_input)
+    xr.testing.assert_identical(exported._corrected, updated[0])
+    xr.testing.assert_identical(exported._mesh, updated[1])
+    assert len(calls) == 8
 
 
 def test_manager_selection_dialog_opens_child_at_cursor(
