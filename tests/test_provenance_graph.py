@@ -3149,6 +3149,53 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
     xr.testing.assert_identical(graph.data(source), raw)
 
 
+def test_pending_tool_steps_survive_restore_and_revert(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import FillNaOperation, TransposeOperation
+
+    raw = xr.DataArray([[np.nan, 1.0]], dims=("x", "y"))
+    graph.add_source("tool", raw)
+    inputs = {"data": Follow("tool")}
+    original = FillNaOperation(value=1.0)
+    output = graph.derive("result", Recipe.bind(original, **inputs))
+    transpose = TransposeOperation(dims=("y", "x"))
+    steps = (FillNaOperation(value=2.0), transpose)
+    graph.update_tool_output("result", steps, inputs)
+    assert graph.is_stale("result")
+    assert graph.current_revision("result") == output
+    graph.update_tool_output("result", (original,), inputs)
+    assert not graph.is_stale("result")
+    assert graph.current_revision("result") == output
+    graph.update_tool_output("result", steps, inputs)
+
+    restored = ProvenanceGraph()
+    document = GraphDocument.capture(graph)
+    GraphDocument.model_validate_json(document.model_dump_json()).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    assert restored.is_stale("result")
+    xr.testing.assert_identical(restored.data(output), raw.fillna(1))
+    refreshed = restored.refresh("result")
+    xr.testing.assert_identical(restored.data(refreshed), raw.fillna(2).T)
+    assert not restored.is_stale("result")
+    restored.update_tool_output("result", (original,), inputs)
+    restored.update_tool_output("result", steps, inputs)
+    assert not restored.is_stale("result")
+    assert restored.current_revision("result") == refreshed
+    restored.update_tool_output("result", (original,), inputs)
+    restored.adopt_checkpoint("tool", "changed", raw + 4)
+    restored.update_tool_output("result", steps, inputs)
+    assert restored.is_stale("result")
+    xr.testing.assert_identical(
+        restored.data(restored.refresh("result")), (raw + 4).fillna(2).T
+    )
+
+
 def test_tool_checkpoints_reject_unverified_calculations(graph):
     from erlab._provenance._graph import PreviewInput
     from erlab._provenance._operations import FillNaOperation

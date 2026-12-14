@@ -2056,8 +2056,63 @@ class ProvenanceGraph:
         else:
             self._auto_pending.pop(entry_id, None)
 
+    def update_tool_output(
+        self,
+        entry_id: str,
+        operations: Sequence[ToolProvenanceOperation],
+        inputs: Mapping[str, Follow | Pin],
+    ) -> None:
+        """Stage the tool's current settings without evaluating the displayed data."""
+        from erlab._provenance._model import strip_operation_groups
+
+        entry = self._entries[entry_id]
+        stored = self._revisions[entry.source_revision_id]
+        first, *rest = operations
+        initial = Recipe.bind(first, **inputs)
+
+        def matches(recipe: Recipe | FileLoad | None) -> bool:
+            # Each edit gets a new group ID. Only the calculation matters here.
+            if not isinstance(recipe, Recipe):
+                return False
+            steps = [recipe._captured.operation]
+            while isinstance(source := recipe._captured.inputs[0][1], EarlierStep):
+                previous = self._earlier_recipe(source)
+                if not isinstance(previous, Recipe):
+                    return False
+                recipe = previous
+                steps.append(recipe._captured.operation)
+            return recipe._captured.inputs == initial._captured.inputs and _setting_key(
+                strip_operation_groups(steps[::-1])
+            ) == _setting_key(strip_operation_groups(operations))
+
+        if matches(entry.recipe):
+            return
+        # Reverting a pending edit restores the recorded group, including its
+        # execution settings. A replaced input still requires a Refresh.
+        if isinstance(stored.recipe, Recipe) and matches(stored.recipe):
+            applied = typing.cast("Application", stored.record.producer)
+            stale = (
+                bool(self.auto_blockers(entry_id))
+                or self._pending_application_changed(stored.recipe, applied)
+                or self._earlier_input_changed(stored.recipe)
+            )
+            self._set_recipe(entry_id, stored.recipe, stale=stale)
+            return
+        pending = initial
+        for operation in rest:
+            pending = Recipe.bind(
+                operation,
+                data=EarlierStep(entry.source_revision_id, PendingRecipe(pending)),
+            )
+        self.set_recipe(entry_id, pending)
+
     def set_recipe(self, entry_id: str, recipe: Recipe | FileLoad) -> None:
         """Change the next calculation without changing the displayed revision."""
+        self._set_recipe(entry_id, recipe, stale=True)
+
+    def _set_recipe(
+        self, entry_id: str, recipe: Recipe | FileLoad, *, stale: bool
+    ) -> None:
         self._write_generation()
         current = self._entries[entry_id]
         recipe = copy.deepcopy(recipe)
@@ -2070,6 +2125,12 @@ class ProvenanceGraph:
         )
         self._auto_errors.pop(entry_id, None)
         was_stale = entry_id in self._stale
+        if not stale:
+            self._stale.discard(entry_id)
+            self._auto_pending.pop(entry_id, None)
+            self._generation += 1
+            self._queue_auto(self._followers.get(entry_id, ()))
+            return
         self._stale.add(entry_id)
         candidates = self._invalidate({entry_id})
         self._generation += 1
@@ -3003,8 +3064,11 @@ class ProvenanceGraph:
             values = dict(result.values[source] for _, source in step._captured.inputs)
             # Capture mutable results before the next step or the viewer uses them.
             data = protected_data(producer.apply(values))
-            if mode == "reload":
-                # The next Refresh must use the file versions this Reload accepted.
+            if mode == "reload" or any(
+                isinstance(source, EarlierStep) and source.pending is not None
+                for _, source in step._captured.inputs
+            ):
+                # Use the file versions or pending steps this update accepted.
                 rebound = tuple(
                     (
                         slot,

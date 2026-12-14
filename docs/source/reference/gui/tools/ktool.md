@@ -67,9 +67,15 @@ settings.
 Enable {guilabel}`Jacobian correction` to convert intensity per recorded angle to
 intensity per momentum interval or area. See {ref}`explanation-kspace-jacobian`.
 
-{guilabel}`Open in ImageTool` performs a full conversion. When `ktool` was opened from
-an ImageTool in the manager, the converted data opens as a child row under `ktool`;
-outside the manager, it opens as a normal standalone ImageTool window.
+{guilabel}`Open in ImageTool` converts the full input with the same settings as the
+copied code. Outside the manager, the result opens in a standalone ImageTool window.
+
+In the Manager, the result appears as a child row under `ktool`. With {guilabel}`Auto`
+off, changing the normal emission angles or grid resolution marks the result as
+stale. The child keeps its previous data and copied code. Select its row and use
+{guilabel}`Refresh` to apply the new settings, or enable {guilabel}`Auto` for automatic
+updates. Changes to the preview energy, slice width, symmetry, or overlays leave the
+full conversion unchanged.
 
 ```{image} ../../../images/ktool_2_light.png
 :align: center

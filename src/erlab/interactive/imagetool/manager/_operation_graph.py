@@ -365,8 +365,11 @@ class _ManagedOperations:
                             selections = selection.operations
                     elif slot == "data":
                         # An older tool may only have its already selected input.
+                        raw = tool._graph_input_data()
                         source_id = self.revisions.add(
-                            tool.tool_data, source_owner_uid=node.uid, graph_owned=True
+                            tool.tool_data if raw is None else raw,
+                            source_owner_uid=node.uid,
+                            graph_owned=True,
                         )
                         rollback.callback(self.revisions.discard_unpublished, source_id)
                     else:
@@ -779,7 +782,23 @@ class _ManagedOperations:
                 node.bind_displayed_revision(key)
                 self._tokens[uid] = node.snapshot_token
                 return
-        self.observe(node, displayed_data=displayed_data)
+        tool = node.tool_window
+        if tool is not None and tool._output_settings_changing:
+            self._tokens[uid] = node.snapshot_token
+        else:
+            self.observe(node, displayed_data=displayed_data)
+        if tool is None or self.graph.entry(uid).preview_unavailable:
+            return
+        for child_uid in node._childtool_indices:
+            child = self.manager._node_for_target(child_uid)
+            if (
+                child.output_id is not None
+                and child_uid in self.graph
+                and self.graph.followed_entries(child_uid) == {uid}
+                and (steps := tool._graph_output_operations(child.output_id))
+                is not None
+            ):
+                self.graph.update_tool_output(child_uid, steps, {"data": Follow(uid)})
 
     def _release_unused_inputs(self, uids: set[str]) -> None:
         for uid in uids:
@@ -803,7 +822,6 @@ class _ManagedOperations:
         self,
         parent: str,
         output_id: str,
-        step: ToolProvenanceOperation,
         existing: str | None,
     ) -> str:
         """Follow the tool's accepted preview, including when the input is stale."""
@@ -814,33 +832,41 @@ class _ManagedOperations:
                 raise TypeError("Could not create the ImageTool output.")
             return tool
 
-        if not self.observe_preview(self.manager._node_for_target(parent)):
+        node = self.manager._node_for_target(parent)
+        tool = node.tool_window
+        if tool is None or not self.observe_preview(node):
             raise ValueError(
                 "Run the calculation in the tool before opening its result."
             )
+        self.graph.set_checkpoint_stale(parent, stale=tool.source_state != "fresh")
+        name = (
+            output_id if output_id in dict(self.graph.entry(parent).outputs) else None
+        )
+        steps = tool._graph_output_operations(output_id)
+        inputs = {"data": Follow(parent, output_id=name)}
         if (
             existing is not None
             and self.graph.has_recipe(existing)
             and self.graph.followed_entries(existing) == {parent}
             and not self.graph.is_stale(parent)
         ):
+            if steps is not None:
+                self.graph.update_tool_output(existing, steps, inputs)
             self.graph.refresh(existing)
             return existing
-        name = (
-            output_id if output_id in dict(self.graph.entry(parent).outputs) else None
-        )
         (uid,) = self.submit_many(
             [
                 OperationTarget(
-                    (step,),
-                    {"data": Follow(parent, output_id=name)},
+                    steps or (tool._graph_output_step(output_id),),
+                    inputs,
                     existing or parent,
                     make_window,
                     output_id,
                 )
             ],
             placement="nest" if existing is None else "replace",
-            output_name=self.output_name(parent, output_id=name),
+            output_name=tool._graph_output_name(output_id)
+            or self.output_name(parent, output_id=name),
         )
         return uid
 

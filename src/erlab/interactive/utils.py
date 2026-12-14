@@ -4721,8 +4721,28 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             raise ValueError("The tool has an incomplete set of accepted results")
         return items
 
+    def _graph_input_data(self) -> xr.DataArray | None:
+        """Return the original input when only the output runs the calculation."""
+        return None
+
     def _graph_preview(self) -> _ToolPreview | None:
         """Return the accepted data, its settings and its recipe, if reproducible."""
+        source = self._graph_input_data()
+        if source is not None:
+            from erlab._provenance._model import _SourceViewOperation, script
+
+            view = _SourceViewOperation(source_kind="full_data")
+            return _ToolPreview(
+                source,
+                self._accepted_result_settings(),
+                script(
+                    view,
+                    start_label=view.derivation_label(),
+                    active_name="derived",
+                    script_inputs=self.script_inputs,
+                    primary_input=self.primary_input,
+                ),
+            )
         items = self._accepted_result_items()
         if not items:
             return None
@@ -4739,6 +4759,16 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             else:
                 outputs[output_id] = preview
         return replace(primary, outputs=outputs)
+
+    def _graph_output_name(self, output_id: str) -> str | None:
+        """Return a specific variable name for a calculated output."""
+        return None
+
+    def _graph_output_operations(
+        self, output_id: str
+    ) -> tuple[ToolProvenanceOperation, ...] | None:
+        """Return steps that track editor settings, or None for a fixed view."""
+        return None
 
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
         """Open the accepted array directly unless the tool selects a subset."""
@@ -4764,6 +4794,16 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 self.COPY_PROVENANCE,
             )
         )
+
+    _output_settings_changing = False
+
+    def _notify_output_settings_changed(self) -> None:
+        """Update live output recipes without publishing a new input or fit."""
+        self._output_settings_changing = True
+        try:
+            self._notify_data_changed()
+        finally:
+            self._output_settings_changing = False
 
     def _notify_data_changed(self) -> None:
         """Notify manager-facing listeners that displayed tool data has changed."""
@@ -4982,7 +5022,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         *,
         prompt_on_reuse: bool,
     ) -> erlab.interactive.imagetool.ImageTool | None:
-        step = self._graph_output_step(output_id)
         target = self._output_imagetool_target(output_id)
         existing = None
         if isinstance(target, str):
@@ -4997,7 +5036,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 existing = target
         try:
             uid = manager._operations.submit_tool_output(
-                parent_uid, output_id, step, existing
+                parent_uid, output_id, existing
             )
         except Exception as exc:
             MessageDialog.critical(

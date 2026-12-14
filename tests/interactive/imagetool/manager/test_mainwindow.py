@@ -11843,9 +11843,16 @@ def test_manager_ktool_output_itool_nests_under_tool(
         assert manager.ntools == 1
         assert output_node.parent_uid == child_uid
         assert output_node.output_id == "ktool.converted_output"
+        graph = manager._operations.graph
+        assert graph.followed_entries(output_uid) == {child_uid}
+        group = graph.operation_group(output_uid, graph.source_revision(output_uid))
+        assert len(group) == len(child._copy_operations())
         assert output_node.source_spec is None
         assert output_node.provenance_spec is not None
         xr.testing.assert_identical(fetch(output_uid), child._itool.slicer_area.data)
+        monkeypatch.setattr(
+            QtWidgets.QInputDialog, "getText", lambda *a, **kw: ("angle_data", True)
+        )
         copied = copy_full_code_for_uid(monkeypatch, manager, output_uid)
         assert ".copy(" not in copied
         assert ".ktool(" not in copied
@@ -11866,6 +11873,7 @@ def test_manager_ktool_output_itool_nests_under_tool(
         replaced.data = np.asarray(replaced.data) + 1.0
         with qtbot.wait_signal(manager._sigDataReplaced):
             itool(replaced, link=False, manager=True, replace=0)
+        manager._flush_idle_work(force=True)
 
         qtbot.wait_until(lambda: child.source_state == "stale", timeout=5000)
         qtbot.wait_until(lambda: output_node.source_state == "stale", timeout=5000)
@@ -11887,6 +11895,7 @@ def test_manager_ktool_output_itool_nests_under_tool(
         replaced2.data = np.asarray(replaced2.data) + 2.0
         with qtbot.wait_signal(manager._sigDataReplaced):
             itool(replaced2, link=False, manager=True, replace=0)
+        manager._flush_idle_work(force=True)
 
         qtbot.wait_until(lambda: child.source_state == "fresh", timeout=5000)
         qtbot.wait_until(lambda: output_node.source_state == "fresh", timeout=5000)
@@ -11967,7 +11976,11 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
             child, "_notify_data_changed", _counting_notify_data_changed
         )
 
+        graph = manager._operations.graph
+        angle_revision = graph.current_revision(child_uid)
+        converted_revision = graph.current_revision(output_uid)
         delta_spin = child._offset_spins["delta"]
+        original_delta = delta_spin.value()
         with QtCore.QSignalBlocker(delta_spin):
             delta_spin.setValue(delta_spin.value() + 0.01)
         child.update()
@@ -12003,6 +12016,21 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
         )
         assert not output_node.handle_parent_source_replaced(anglemap)
         assert state_changes == []
+        assert graph.current_revision(child_uid) == angle_revision
+        assert graph.current_revision(output_uid) == converted_revision
+        delta_spin.setValue(original_delta)
+        child._flush_debounced_manager_notification()
+        assert output_node.source_state == "fresh"
+        assert graph.current_revision(output_uid) == converted_revision
+
+        child._offset_spins["wf"].setValue(4.85)
+        child._flush_debounced_manager_notification()
+        assert output_node.source_state == "stale"
+        graph.refresh(output_uid)
+        assert output_node.source_state == "fresh"
+        assert graph.current_revision(child_uid) == angle_revision
+        assert call_count == 0
+        xr.testing.assert_identical(fetch(output_uid), original_converted_output())
 
 
 def test_manager_reused_output_child_keeps_stale_state(

@@ -184,6 +184,10 @@ def _emit_recorded_lineage(
             _add_watched_source(replay, key, watched_sources[key])
         elif isinstance(producer, Application):
             (_, primary), *others = producer.inputs
+            if producer.is_source_view and key != revision_id:
+                # Crossing an editor boundary does not change the input values.
+                replay.add_node(key, "relay", parents=(primary,))
+                continue
             # The code emitter takes both the receiver and its source context.
             replay.add_node(
                 key,

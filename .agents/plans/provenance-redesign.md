@@ -32,6 +32,8 @@ or mesh removal. The corrected scan and the mesh can refresh separately.
 Each tool declares a direct result once on its ImageTool output.
 The workspace stores these arrays in the graph. A standalone tool
 file includes the input and results so it can open on its own.
+KspaceTool uses the full angle scan for conversion. The preview slice
+and Brillouin zone overlays stay with the editor.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
 
@@ -79,17 +81,18 @@ selects its inputs and publishes the result?
 | Fit2D parameter plots | `era.fit.parameter_dataset` reads fitted values and valid standard errors from the same table. | Figure Composer saves a numeric copy and the accepted fit recipe when available. Refresh replaces the copy. |
 | DenoiseTool | The worker records the input, applied settings and execution options. | The result window follows the last accepted array. Editing its history leaves the tool unchanged. |
 | MeshTool | One call returns the corrected scan and the two-dimensional mesh. | The two windows follow different results of the same run. Each keeps its own Refresh and Auto settings. |
+| KspaceTool | The editor and Convert to kspace use the same calibration and conversion steps. | The output follows the full input. Refresh applies any changes to the calibration or conversion grid. |
 | Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
 | Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 53 operations and the `source_view` marker. Of the 53 operations,
-51 use the shared call or assignment classes. Thirty-five Manager actions use
+51 use the shared call or assignment classes. Thirty-six Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
 Convert to kspace each count as one action. The count includes Correct With Edge
 for reproducible polynomial fits and one action each for DerivativeTool,
-Fit2D, DenoiseTool and MeshTool. The three Fit2D selections share one
+Fit2D, DenoiseTool, MeshTool and KspaceTool. The three Fit2D selections share one
 action, as do the two MeshTool outputs. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
@@ -195,8 +198,8 @@ its replacement test update is `a3375ee93`. DerivativeTool is `f25eceb13`
 and its Manager test update is `2b48d3a4e`. Model fits and fitted edge
 correction are `7930e1b3e`. Fit2D parameter outputs are `05c88c8f7`.
 Fit2D parameter plots are `4e013189d`. DenoiseTool and MeshTool outputs
-are `5ce8ca963`. Workspace result storage is `a7264dc87`. Documentation
-counts exclude this plan.
+are `5ce8ca963`. Workspace result storage is `a7264dc87`. Shared result
+declarations are `d677f91f5`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -227,6 +230,7 @@ counts exclude this plan.
 | DenoiseTool and MeshTool outputs | 490 / 100 | 502 / 11 | 25 / 6 |
 | Accepted results in workspaces | 201 / 31 | 170 / 0 | 13 / 3 |
 | Shared result declarations | 215 / 120 | 235 / 6 | 33 / 25 |
+| KspaceTool conversion | 227 / 91 | 135 / 8 | 9 / 3 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -1093,11 +1097,26 @@ and the HTML build passed. The
 [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
 both Qt bindings.
 
+### 26. KspaceTool conversion (complete)
+
+[KspaceTool](../../src/erlab/interactive/kspace.py) records the input
+coordinates, analyzer configuration, work function, inner potential,
+normal emission angles, angle scales, target grid and Jacobian setting.
+The preview can show one slice while the output uses the full scan.
+The editor keeps the original scales so a reset to one survives reopening.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+stages changes to the output recipe after the editor has finished a series
+of changes. With Auto off, the output and Copy Full Code keep the last
+conversion. Refresh checks the memory budget before conversion. Reverting
+an edit can reuse the displayed result if the input is still current.
+The [graph tests](../../tests/test_provenance_graph.py) check a pending
+edit across save and restore, reversion and replacement of the input.
+The [Manager tests](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+check the conversion group, copied Python and updates to an open output.
+
 ### Next work
 
-- Move [KspaceTool](../../src/erlab/interactive/kspace.py) to the graph.
-  Record the full conversion with its input coordinates, calibration,
-  offsets and target grid. Keep the preview slice and overlays separate.
 - Move [GoldTool](../../src/erlab/interactive/fermiedge.py) to the graph.
   Follow the accepted edge and corrected data separately. Check polynomial
   and spline fits, cancellation and late results when the input changes.

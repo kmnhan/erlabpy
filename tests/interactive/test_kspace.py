@@ -187,7 +187,7 @@ def test_ktool_jacobian_preview_output_history_and_persistence(
         win._preview_angle_data(), win.bounds, win.resolution
     )
     output_key = win._output_memory_estimate_key(win.bounds, win.resolution)
-    estimate = win._conversion_estimate(win._prepared_output_data())
+    estimate = win._output_conversion_estimate()
 
     win.jacobian_check.setChecked(True)
     qtbot.wait_until(lambda: win.undoable)
@@ -205,19 +205,26 @@ def test_ktool_jacobian_preview_output_history_and_persistence(
         angular, win.bounds, win.resolution
     )
     assert output_key != win._output_memory_estimate_key(win.bounds, win.resolution)
-    corrected_estimate = win._conversion_estimate(win._prepared_output_data())
+    corrected_estimate = win._output_conversion_estimate()
     assert corrected_estimate.final_bytes == estimate.final_bytes
     assert corrected_estimate.peak_bytes > estimate.peak_bytes
 
     converted = win._converted_output()
     namespace = _exec_generated_code(win.copy_code(), data=data.copy(deep=True))
     xr.testing.assert_identical(namespace["data_kconv"], converted)
-    launched = []
-    monkeypatch.setattr(
-        win, "_launch_output_imagetool", lambda data, **kwargs: launched.append(data)
-    )
+    evaluated = []
+    evaluate = KspaceConvertOperation.evaluate
+
+    def record_conversion(operation, operands):
+        evaluated.append(operation)
+        return evaluate(operation, operands)
+
+    monkeypatch.setattr(KspaceConvertOperation, "evaluate", record_conversion)
     win.show_converted()
-    xr.testing.assert_identical(launched[0], converted)
+    assert len(evaluated) == 1
+    assert evaluated[0].jacobian
+    xr.testing.assert_identical(win._itool.slicer_area.data, converted)
+    win._itool.close()
 
     saved = tmp_path / "jacobian.h5"
     win.to_file(saved)
@@ -1898,7 +1905,7 @@ def test_ktool_preview_memory_estimate_uses_preview_data_synchronously(
     win.resolution_supergroup.setChecked(True)
 
     preview_data = win._preview_angle_data()
-    output_data = win._prepared_output_data()
+    output_data, _ = win._prepare_output_conversion()
     large_budget = _memory_budget()
     preview_estimate = _kspace_memory.estimate_kspace_conversion(
         preview_data,
@@ -3077,6 +3084,51 @@ def test_ktool_output_provenance_uses_converted_output_name(qtbot) -> None:
     assert ".kspace.set_normal(" in code
     assert "alpha_scale" not in code
     assert "beta_scale" not in code
+
+
+def test_ktool_conversion_changes_exclude_preview_settings(
+    qtbot, anglemap, monkeypatch
+):
+    win = ktool(anglemap, execute=False)
+    _add_hidden_tool(qtbot, win)
+    changes = []
+    win.sigDataChanged.connect(lambda: changes.append(win.jacobian_check.isChecked()))
+    monkeypatch.setattr(
+        KspaceConvertOperation, "evaluate", lambda *_: pytest.fail("Full conversion")
+    )
+    win.width_spin.setValue(3)
+    win.preview_symmetry_group.setChecked(True)
+    win.overlays.add_pocket()
+    win.update()
+    win._flush_debounced_manager_notification()
+    assert changes == []
+
+    win.jacobian_check.setChecked(True)
+    win._flush_debounced_manager_notification()
+    win._flush_debounced_manager_notification()
+    win.jacobian_check.setChecked(False)
+    win._flush_debounced_manager_notification()
+    assert changes == [True, False]
+
+
+def test_ktool_restores_source_scale_when_conversion_resets_it(qtbot, anglemap):
+    data = _make_da_ktool_data(anglemap)
+    data.kspace.alpha_scale = 1.25
+    source = data.copy(deep=True)
+    win = ktool(data, data_name="scan", execute=False)
+    _add_hidden_tool(qtbot, win)
+    win._angle_scale_spins["alpha"].setValue(1.0)
+    data.values[...] += 1.0
+    xr.testing.assert_identical(win._graph_input_data(), source)
+
+    restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
+    _add_hidden_tool(qtbot, restored)
+    assert restored._graph_input_data().kspace.alpha_scale == 1.25
+    assert restored.tool_data.kspace.alpha_scale == 1.0
+    code = restored.copy_code()
+    assert "alpha_scale=1.0" in code
+    namespace = _exec_generated_code(code, scan=source)
+    xr.testing.assert_identical(namespace["scan_kconv"], restored._converted_output())
 
 
 def test_ktool_angle_scales_are_set_normal_provenance_kwargs(qtbot, anglemap) -> None:
