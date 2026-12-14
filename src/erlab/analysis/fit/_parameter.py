@@ -61,6 +61,45 @@ def _parameter_table(values: xr.DataArray, stderr: xr.DataArray) -> xr.DataArray
     return table.transpose(..., statistic).rename("fit_parameters")
 
 
+def _valid_stderr(stderr: xr.DataArray) -> xr.DataArray:
+    return (stderr > 0) & np.isfinite(stderr)
+
+
+def _parameter_arrays(table: xr.DataArray) -> tuple[xr.DataArray, xr.DataArray]:
+    if table.ndim < 2:
+        raise ValueError("A fit table requires parameter and statistic dimensions")
+    statistic = table.dims[-1]
+    return table.sel({statistic: "value"}, drop=True), table.sel(
+        {statistic: "stderr"}, drop=True
+    )
+
+
+def parameter_dataset(table: xr.DataArray) -> xr.Dataset:
+    """Get fitted values and standard errors for all parameters in a fit table.
+
+    .. versionadded:: 3.31.0
+
+    Parameters
+    ----------
+    table
+        Table returned by :func:`fit_parameter` with ``parameter=None``.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``modelfit_coefficients`` contains the fitted values. ``modelfit_stderr``
+        contains the standard errors, with NaN for nonpositive or nonfinite
+        errors. The last dimension indexes the parameters.
+    """
+    values, stderr = _parameter_arrays(table)
+    return xr.Dataset(
+        {
+            "modelfit_coefficients": values,
+            "modelfit_stderr": stderr.where(_valid_stderr(stderr)),
+        }
+    )
+
+
 def _parameter_output(
     values: xr.DataArray,
     stderr: xr.DataArray,
@@ -73,7 +112,7 @@ def _parameter_output(
     if output == "value":
         return values.rename(f"{parameter}_values")
     stderr = stderr.sel(indexer, drop=True)
-    valid = np.isfinite(stderr) & (stderr > 0)
+    valid = _valid_stderr(stderr)
     if output == "stderr":
         return stderr.where(valid).rename(f"{parameter}_stderr")
     return values.where(np.isfinite(values) & valid).rename(f"{parameter}_values")
@@ -107,20 +146,13 @@ def select_parameter(
     """
     if output not in ("value", "stderr", "value_valid_stderr"):
         raise ValueError(f"Unknown fit parameter output {output!r}")
-    if table.ndim < 2:
-        raise ValueError("A fit table requires parameter and statistic dimensions")
-    if parameter not in table.get_index(table.dims[-2]):
+    values, stderr = _parameter_arrays(table)
+    if parameter not in values.get_index(values.dims[-1]):
         raise ValueError(
             f"The fit has no parameter {parameter!r}. "
             "Select a parameter in the fitted model or fit a model with that parameter."
         )
-    statistic = table.dims[-1]
-    return _parameter_output(
-        table.sel({statistic: "value"}, drop=True),
-        table.sel({statistic: "stderr"}, drop=True),
-        parameter,
-        output,
-    )
+    return _parameter_output(values, stderr, parameter, output)
 
 
 def fit_parameter(

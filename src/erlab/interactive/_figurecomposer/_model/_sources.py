@@ -31,6 +31,7 @@ _FIGURE_CODE_IMPORT_BINDINGS = frozenset(
     {
         "_erlab_stylesheets",
         "eplt",
+        "era",
         "erlab",
         "mcolors",
         "mtransforms",

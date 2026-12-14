@@ -659,6 +659,13 @@ def test_fit_parameter_table(curve_dim, param_dim, stat_dim) -> None:
         weights=xr.full_like(reference, 4.0),
         method="leastsq",
     )
+    dataset = erlab.analysis.fit.parameter_dataset(table)
+    xr.testing.assert_identical(
+        dataset,
+        fit[["modelfit_coefficients", "modelfit_stderr"]].rename(
+            {"y": curve_dim, "param": param_dim}
+        ),
+    )
     for parameter in ("c0", "c1"):
         values = fit.modelfit_coefficients.sel(param=parameter, drop=True)
         stderr = fit.modelfit_stderr.sel(param=parameter, drop=True)
@@ -684,10 +691,15 @@ def test_select_parameter_masks_invalid_errors() -> None:
     table = _parameter_table(values, stderr)
     with pytest.raises(ValueError, match="has no parameter"):
         erlab.analysis.fit.select_parameter(table, "c2")
+    dataset = erlab.analysis.fit.parameter_dataset(table)
+    xr.testing.assert_identical(
+        dataset.modelfit_coefficients, values.rename("modelfit_coefficients")
+    )
     xr.testing.assert_identical(
         table.sel(statistic="stderr", drop=True).rename(None), stderr
     )
     result = erlab.analysis.fit.select_parameter(table, "c1", output="stderr")
+    xr.testing.assert_equal(dataset.modelfit_stderr.sel(param="c1", drop=True), result)
     np.testing.assert_equal(result.values, [1.0, 2.0, np.nan, np.nan, np.nan, np.nan])
     result = erlab.analysis.fit.select_parameter(
         table, "c1", output="value_valid_stderr"

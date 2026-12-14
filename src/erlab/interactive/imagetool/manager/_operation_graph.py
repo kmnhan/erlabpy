@@ -382,6 +382,21 @@ class _ManagedOperations:
         self._tokens[node.uid] = node.snapshot_token
         return True
 
+    def preview_snapshot(
+        self, node: _ManagedWindowNode
+    ) -> tuple[xr.DataArray, ToolProvenanceSpec | None]:
+        """Detach the accepted preview and its inputs for use outside the graph."""
+        if not self.observe_preview(node):
+            raise ValueError("This tool has no accepted result to capture.")
+        key = self.graph.current_revision(node.uid)
+        record = self.revisions.get(key)
+        if record is None:
+            raise ValueError("The accepted result is no longer available.")
+        spec = record.provenance_spec
+        return self.revisions.resolve_data(key), (
+            None if spec is None else self.revisions.portable_spec(spec)
+        )
+
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
     ) -> None:

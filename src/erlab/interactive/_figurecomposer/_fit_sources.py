@@ -70,18 +70,13 @@ class FigureFitParameterSourceSnapshot:
 
     @property
     def parameter_names(self) -> tuple[str, ...]:
-        return tuple(str(value) for value in self.dataset.param.values)
+        parameter = self.dataset.modelfit_coefficients.dims[-1]
+        return tuple(str(value) for value in self.dataset[parameter].values)
 
     @property
     def dimension(self) -> str | None:
-        return next(
-            (
-                str(dim)
-                for dim in self.dataset.modelfit_coefficients.dims
-                if dim != "param"
-            ),
-            None,
-        )
+        dims = self.dataset.modelfit_coefficients.dims
+        return str(dims[0]) if len(dims) > 1 else None
 
     @property
     def native_dataset(self) -> xr.Dataset:

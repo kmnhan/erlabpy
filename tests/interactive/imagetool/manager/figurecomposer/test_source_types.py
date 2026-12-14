@@ -793,6 +793,82 @@ def test_fit_parameter_provider_captures_numeric_data_and_follows_range(
         )
 
 
+def test_fit2d_parameter_source_replays_only_complete_accepted_fits(qtbot):
+    import erlab
+    from erlab._provenance._model import parse_tool_provenance_spec
+    from erlab._provenance._operations import ModelFitOperation
+    from erlab.analysis.fit.models import PolynomialModel
+    from erlab.interactive._figurecomposer._rendering import _render_into_figure
+
+    x = np.linspace(-1.0, 1.0, 21)
+    y = 3.0 + 2.0 * x + 0.01 * x**2
+    # The scan already uses the usual name of the coefficient dimension.
+    data = xr.DataArray(np.stack([y, 2 * y]), dims=("param", "x"), coords={"x": x})
+    tool = erlab.interactive.ftool(
+        data, model=PolynomialModel(degree=1), data_name="spectra", execute=False
+    )
+    qtbot.addWidget(tool)
+
+    def fit_row(index):
+        tool._set_current_index(index)
+        assert tool._run_fit()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+
+    fit_row(0)
+    partial = tool.figure_parameter_source_snapshot()
+    assert partial.provenance_spec is None
+    assert np.isnan(partial.native_dataset.modelfit_coefficients.isel(param=1)).all()
+
+    fit_row(1)
+    original = tool.figure_parameter_source_snapshot()
+    tool.normalize_check.setChecked(True)
+    snapshot = tool.figure_parameter_source_snapshot()
+    assert snapshot.provenance_spec == original.provenance_spec
+    xr.testing.assert_identical(snapshot.native_dataset, original.native_dataset)
+    assert snapshot.dimension == "param"
+    assert snapshot.parameter_names == ("c0", "c1")
+    values = snapshot.native_dataset.modelfit_coefficients
+    assert values.dims == ("param", "param_")
+    np.testing.assert_allclose(values.sel(param_="c1"), [2.0, 4.0])
+
+    spec = parse_tool_provenance_spec(snapshot.provenance_spec)
+    assert spec is not None
+    fit = spec.operations[-1]
+    assert isinstance(fit, ModelFitOperation)
+    assert fit.parameter is None
+    assert not fit.normalize
+    namespace = {"spectra": data}
+    exec(spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_allclose(
+        erlab.analysis.fit.parameter_dataset(namespace[spec.active_name]),
+        snapshot.native_dataset,
+    )
+
+    composer = FigureComposerTool.from_source_payloads(
+        {"parameters": snapshot},
+        sources=(FigureSourceState(name="parameters", kind="fit_parameters"),),
+        operations=(
+            FigureOperationState.fit_parameters(source="parameters", parameter="c1"),
+        ),
+    )
+    qtbot.addWidget(composer)
+    _render_into_figure(composer, composer.figure, sync_visible=False)
+    plot_namespace = {"parameters": snapshot.native_dataset}
+    exec(composer.generated_code(), plot_namespace)  # noqa: S102
+    for figure in (composer.figure, plot_namespace["fig"]):
+        line = figure.axes[0].lines[0]
+        np.testing.assert_array_equal(line.get_xdata(), [0, 1])
+        np.testing.assert_allclose(line.get_ydata(), [2.0, 4.0])
+
+    # Only the second row was refitted with normalization.
+    fit_row(1)
+    mixed = tool.figure_parameter_source_snapshot()
+    assert mixed.provenance_spec is None
+    updated = mixed.native_dataset.modelfit_coefficients
+    xr.testing.assert_identical(updated.isel(param=0), values.isel(param=0))
+    assert not np.allclose(updated.isel(param=1), values.isel(param=1))
+
+
 def test_fit_parameter_source_omits_replay_for_stale_fit_configuration(qtbot):
     import lmfit.models
 

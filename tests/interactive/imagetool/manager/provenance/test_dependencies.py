@@ -30,6 +30,7 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     _ProvenanceDisplayRow,
     full_data,
+    parse_tool_provenance_spec,
     script,
     script_input_dependency_refs,
     script_inputs_dependency_refs,
@@ -6186,6 +6187,7 @@ def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
             assert np.isfinite(after).all()
             assert not np.allclose(before, after)
         with without_refitting():
+            snapshot = child.figure_parameter_source_snapshot()
             controller = manager._workspace_controller
             controller.saving._save_workspace_document(workspace_path)
             assert controller.loading._load_workspace_file(
@@ -6247,6 +6249,16 @@ def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
         with without_refitting():
             graph.refresh(output_uids[0])
             xr.testing.assert_identical(fetch(promoted), updated[0])
+
+    # The figure source must also carry the file input outside the Manager.
+    spec = parse_tool_provenance_spec(snapshot.provenance_spec)
+    assert spec is not None
+    namespace = {}
+    exec(spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_allclose(
+        erlab.analysis.fit.parameter_dataset(namespace[spec.active_name]),
+        snapshot.native_dataset,
+    )
 
 
 def test_manager_output_refresh_updates_stale_parent_source(

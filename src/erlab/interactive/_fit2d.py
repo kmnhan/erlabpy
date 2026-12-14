@@ -4194,31 +4194,28 @@ class Fit2DTool(Fit1DTool):
         self._flush_restore_work()
         if not self.has_figure_parameter_source():
             raise ValueError("Completed fits are required to plot fit parameters")
-        indices = list(range(len(self._result_ds_full)))[self._y_range_slice()]
-        parameters = self._fit_result_params_list(
-            [self._result_ds_full[index] for index in indices]
-        )
-        names = list(
-            dict.fromkeys(name for params in parameters if params for name in params)
-        )
-        values = np.full((len(indices), len(names)), np.nan)
-        errors = np.full_like(values, np.nan)
-        for row, params in enumerate(parameters):
-            if params is None:
-                continue
-            for column, name in enumerate(names):
-                if name in params:
-                    values[row, column] = self._parameter_value(params[name])
-                    stderr = params[name].stderr
-                    if stderr is not None and np.isfinite(stderr) and stderr > 0:
-                        errors[row, column] = stderr
-        data = xr.Dataset(
-            {
-                "modelfit_coefficients": ((self._y_dim_name, "param"), values),
-                "modelfit_stderr": ((self._y_dim_name, "param"), errors),
-            },
-            coords={self._y_dim_name: self._y_values()[indices], "param": names},
-        )
+        use_graph = self._uses_parameter_graph()
+        manager, uid = self._managed_output_imagetool_parent()
+        if use_graph and manager is not None and uid is not None:
+            table, spec = manager._operations.preview_snapshot(manager._child_node(uid))
+        else:
+            preview = self._graph_preview()
+            table, spec = preview.data, preview.spec
+
+        # The graph also keeps empty columns for open ImageTools. Offer only
+        # parameters that occur in at least one accepted row in this figure.
+        table = table.sel({table.dims[-2]: self._param_plot_names()})
+        data = erlab.analysis.fit.parameter_dataset(table)
+        if use_graph:
+            return FigureFitParameterSourceSnapshot(
+                data,
+                None
+                if spec is None
+                else erlab.interactive.utils._model_dump_json(spec),
+            )
+
+        # Older fits, custom models and direct weights replay a full fit dataset.
+        indices = range(len(self._result_ds_full))[self._y_range_slice()]
         provenance = None
         if self._fit_is_current and all(
             (result := self._result_ds_full[index]) is not None

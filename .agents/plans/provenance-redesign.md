@@ -24,6 +24,8 @@ the user updates that output.
 Fit2D accepts the results of its background fits. The Manager shares one
 table of values and standard errors across the parameter outputs. Opening or
 refreshing an output reads this table without repeating the fit.
+Figure Composer takes a copy from the same table. A new fit leaves the
+figure unchanged until the user refreshes its source.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
 
@@ -68,6 +70,7 @@ selects its inputs and publishes the result?
 | Load Into Memory | Computes the source without modifying the previous revision. | The result stays in memory after Refresh. A stale result keeps its original inputs until Refresh. |
 | DerivativeTool | The preview records missing value replacement with `DataArray.fillna`, interpolation, each smoothing pass and the derivative as needed. | Open in ImageTool follows the accepted preview and restores the plot axis order. |
 | Fit2D parameter outputs | `era.fit.fit_parameter` can return all parameters. `era.fit.select_parameter` selects values, standard errors or values for a weighted fit. | Fit2D accepts each worker result. The graph records the accepted table and updates each named output independently. |
+| Fit2D parameter plots | `era.fit.parameter_dataset` reads fitted values and valid standard errors from the same table. | Figure Composer saves a numeric copy and the accepted fit recipe when available. Refresh replaces the copy. |
 | Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
 | Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
 
@@ -182,7 +185,8 @@ The two ROI actions are `1de85f707`. The plot actions are `afc89aca3` and
 their color test update is `57e9bcdc2`. The Dask menu is `5e7bc8e6e` and
 its replacement test update is `a3375ee93`. DerivativeTool is `f25eceb13`
 and its Manager test update is `2b48d3a4e`. Model fits and fitted edge
-correction are `7930e1b3e`. Documentation counts exclude this plan.
+correction are `7930e1b3e`. Fit2D parameter outputs are `05c88c8f7`.
+Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -209,6 +213,7 @@ correction are `7930e1b3e`. Documentation counts exclude this plan.
 | DerivativeTool Manager tests | 0 / 0 | 17 / 10 | 0 / 0 |
 | Model fits and fitted edges | 484 / 471 | 508 / 114 | 15 / 3 |
 | Fit2D outputs | 581 / 163 | 426 / 52 | 25 / 8 |
+| Fit2D parameter plots | 129 / 56 | 215 / 1 | 6 / 0 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -890,7 +895,47 @@ Local checks passed for 1,333 graph, provenance, replay and module tests,
 116 analysis tests, 260 Fit2D tests, 80 DerivativeTool tests and 249
 ImageTool, Manager and utility tests. GUI tests used PyQt6. Ruff, import
 checks, mypy, the test partition, plan links and the HTML build passed.
-The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
+[CI](https://github.com/kmnhan/erlabpy/actions/runs/49240556683) passed
+on both Qt bindings.
+
+### 22. Fit2D parameter plots in Figure Composer (complete for supported fits)
+
+A parameter plot must show the values and errors from the fit the user
+added to the figure. After a new fit, Copy Full Code must still reproduce
+the original plot until the user refreshes its source.
+
+- The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+  supplies a copy of the accepted table and a recipe with its recorded
+  inputs. Standalone [Fit2D](../../src/erlab/interactive/_fit2d.py) uses
+  the same table calculation. Neither path fits the curves again.
+- [Figure Composer](../../docs/source/reference/gui/figure-composer.md#sources)
+  keeps the numeric snapshot with the figure. The link to Fit2D lets the
+  user refresh the source explicitly. It adds no calculation to the graph.
+  A partial fit leaves gaps. Mixed settings or missing inputs can prevent
+  replay even when the plotted values are available.
+- [Copy Full Code](../../src/erlab/interactive/_figurecomposer/_codegen.py)
+  reuses the recorded model fit. Both the figure and the generated Python
+  use [`era.fit.parameter_dataset`](../../src/erlab/analysis/fit/_parameter.py)
+  to read the values and keep only finite, positive standard errors.
+  This removes the separate row extraction and script
+  step for supported Fit2D plots. Standalone plotting code still accepts
+  a dataset. Fit1D, older fits, custom models and direct weights keep
+  their existing replay paths.
+
+The [Manager test](../../tests/interactive/imagetool/manager/figurecomposer/test_fit_manager.py)
+compares both parameter windows with a weighted fit and executes the
+figure code before and after workspace reopen and Refresh. The
+[standalone test](../../tests/interactive/imagetool/manager/figurecomposer/test_source_types.py)
+checks partial and mixed fits, edits after fitting and a scan dimension
+named `param` without a coordinate. A
+[file input test](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+executes the saved source recipe after the Manager closes.
+
+Local checks passed for 598 Figure Composer tests, 549 Fit1D and Fit2D
+tests, 205 Manager provenance tests and 116 analysis tests. GUI tests
+used PyQt6. Ruff, import checks, mypy, the test partition, plan links and
+the HTML build passed. The
+[PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
 both Qt bindings.
 
 ### Next work
