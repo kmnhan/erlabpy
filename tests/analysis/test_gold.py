@@ -739,7 +739,58 @@ def test_spline_return_edge_preserves_complete_descending_coordinate(
     xr.testing.assert_identical(actual, (2.0 * data.theta).rename(None))
 
 
-def test_evaluate_edge_model_preserves_dataarray_name() -> None:
+@pytest.mark.parametrize("spline_fit", [False, True])
+def test_edge_model_data_on_new_grid(tmp_path, spline_fit: bool) -> None:
+    angle = np.linspace(-2.0, 2.0, 11)
+    center = xr.DataArray(
+        0.002 * angle**2 + 0.01 * angle + 0.1,
+        dims="beta",
+        coords={"beta": angle, "sample": 5},
+    )
+    if spline_fit:
+        fit = gold_mod.spline_from_edge(
+            center, weights=np.ones_like(angle), lam=1.0, along="beta"
+        )
+    else:
+        fit = gold_mod.poly_from_edge(center, degree=2, along="beta")
+    if not spline_fit:
+        # The editor displays the model even if the summary table is missing.
+        fit["modelfit_coefficients"] = xr.full_like(fit.modelfit_coefficients, np.nan)
+    model = gold_mod.edge_model_data(fit)
+    path = tmp_path / "edge.nc"
+    model.to_netcdf(path)
+    restored = xr.load_dataarray(path)
+    target = xr.DataArray(
+        np.arange(70.0).reshape(7, 10),
+        dims=("beta", "eV"),
+        coords={
+            "beta": np.linspace(2.5, -2.5, 7),
+            "eV": np.linspace(-0.2, 0.2, 10),
+            "temperature": 6,
+        },
+    )
+
+    xr.testing.assert_identical(
+        gold_mod.evaluate_edge(target, restored, along="beta"),
+        gold_mod.evaluate_edge(target, fit, along="beta"),
+    )
+    xr.testing.assert_identical(
+        correct_with_edge(target, restored, along="beta"),
+        correct_with_edge(target, fit, along="beta"),
+    )
+    xr.testing.assert_identical(restored, model)
+
+
+def test_edge_model_data_rejects_unrecognized_coefficients() -> None:
+    fit = xr.Dataset(
+        {"modelfit_coefficients": ("param", [0.2, 0.1])},
+        coords={"param": ["c1", "c0"]},
+    )
+    with pytest.raises(ValueError, match="polynomial edge fit"):
+        gold_mod.edge_model_data(fit)
+
+
+def test_evaluate_edge_preserves_dataarray_name() -> None:
     data = xr.DataArray(
         np.ones((3, 4)),
         dims=("alpha", "eV"),
@@ -752,7 +803,7 @@ def test_evaluate_edge_model_preserves_dataarray_name() -> None:
         name="calibration",
     )
 
-    actual = gold_mod._evaluate_edge_model(data, evaluated)
+    actual = gold_mod.evaluate_edge(data, evaluated)
 
     xr.testing.assert_identical(actual, evaluated)
 

@@ -1308,6 +1308,129 @@ class SymmetrizeNfoldOperation(CallOperation):
         return f"Rotational Symmetrize({_format_derivation_value(self.kwargs)})"
 
 
+class GoldFitOperation(CallOperation):
+    """Fit an edge once and retain its numerical model for other target grids."""
+
+    op: typing.Literal["gold_fit"] = "gold_fit"
+    mode: typing.Literal["poly", "spl"]
+    along: str = pydantic.Field(default="alpha", min_length=1)
+    angle_range: tuple[pydantic.FiniteFloat, pydantic.FiniteFloat]
+    eV_range: tuple[pydantic.FiniteFloat, pydantic.FiniteFloat]
+    adaptive: bool = False
+    bin_size: tuple[pydantic.PositiveInt, pydantic.PositiveInt] = (1, 1)
+    temp: pydantic.FiniteFloat | None = None
+    vary_temp: bool = False
+    bkg_slope: bool = True
+    resolution: pydantic.FiniteFloat = 0.02
+    use_step_edge: bool = False
+    method: str = pydantic.Field(default="least_squares", min_length=1)
+    scale_covar_edge: bool = True
+    degree: int = pydantic.Field(default=4, ge=0)
+    scale_covar: bool = True
+    lam: pydantic.FiniteFloat | None = pydantic.Field(default=None, ge=0)
+
+    def _common_kwargs(self) -> dict[str, typing.Any]:
+        return {
+            "along": self.along,
+            "angle_range": self.angle_range,
+            "eV_range": self.eV_range,
+            "bin_size": self.bin_size,
+            "temp": self.temp,
+            "vary_temp": self.vary_temp,
+            "bkg_slope": self.bkg_slope,
+            "resolution": self.resolution,
+            "use_step_edge": self.use_step_edge,
+            "adaptive": self.adaptive,
+            "method": self.method,
+        }
+
+    def edge_kwargs(self) -> dict[str, typing.Any]:
+        """Return the EDC fit options for the background worker."""
+        return {
+            **self._common_kwargs(),
+            "scale_covar": self.scale_covar_edge,
+            "drop_nans": True,
+        }
+
+    def fit_kwargs(self) -> dict[str, typing.Any]:
+        """Return the public fit options for the selected edge model."""
+        kwargs = {**self._common_kwargs(), "scale_covar_edge": self.scale_covar_edge}
+        if self.mode == "poly":
+            kwargs.update(degree=self.degree, scale_covar=self.scale_covar)
+        else:
+            kwargs["lam"] = self.lam
+        return kwargs
+
+    def invocation(self) -> Call:
+        fit = Call.function(
+            erlab.analysis.gold.poly
+            if self.mode == "poly"
+            else erlab.analysis.gold.spline,
+            args=(InputRef("data"),),
+            kwargs={**self.fit_kwargs(), "plot": False},
+        )
+        return Call.function(erlab.analysis.gold.edge_model_data, args=(fit,))
+
+    def preferred_replay_output_name(self) -> str:
+        return "edge_model"
+
+    def derivation_label(self) -> str:
+        model = "polynomial" if self.mode == "poly" else "spline"
+        return f"Fit {model} edge({_format_derivation_value(self.fit_kwargs())})"
+
+
+class GoldEdgeOperation(CallOperation):
+    """Evaluate the accepted edge model on a bound spectrum."""
+
+    op: typing.Literal["gold_edge"] = "gold_edge"
+    live_applicable: typing.ClassVar[bool] = False
+    along: str = pydantic.Field(default="alpha", min_length=1)
+
+    def input_slots(self) -> tuple[str, ...]:
+        return ("target",)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.gold.evaluate_edge,
+            args=(InputRef("target"), InputRef("data")),
+            kwargs={"along": self.along},
+        )
+
+    def preferred_replay_output_name(self) -> str:
+        return "edge"
+
+    def derivation_label(self) -> str:
+        return f"Evaluate edge along {self.along!r}"
+
+
+class GoldCorrectionOperation(CallOperation):
+    """Apply the accepted edge model to a separately bound target spectrum."""
+
+    op: typing.Literal["gold_correction"] = "gold_correction"
+    live_applicable: typing.ClassVar[bool] = False
+    along: str = pydantic.Field(default="alpha", min_length=1)
+    shift_coords: bool = True
+
+    def input_slots(self) -> tuple[str, ...]:
+        return ("target",)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.gold.correct_with_edge,
+            args=(InputRef("target"), InputRef("data")),
+            kwargs={"along": self.along, "shift_coords": self.shift_coords},
+        )
+
+    def preferred_replay_output_name(self) -> str:
+        return "corrected"
+
+    def derivation_label(self) -> str:
+        return (
+            f"Correct with fitted edge(along={self.along!r}, "
+            f"shift_coords={self.shift_coords})"
+        )
+
+
 class CorrectWithEdgeOperation(_FitOperation):
     op: typing.Literal["correct_with_edge"] = "correct_with_edge"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (

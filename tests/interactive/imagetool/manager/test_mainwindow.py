@@ -10096,9 +10096,26 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         manager.tree_view.clearSelection()
         select_child_tool(manager, output_uid)
         manager._update_info(uid=output_uid)
+        graph = manager._operations.graph
+        fit_id = graph.current_revision(child_uid)
+        fit = graph.revision(fit_id)
+        assert fit.checkpointed
+        assert fit.producer.operation.op == "gold_fit"
+        assert graph.followed_entries(output_uid) == {child_uid}
+        monkeypatch.setattr(
+            QtWidgets.QInputDialog, "getText", lambda *a, **kw: ("gold_data", True)
+        )
+        # Reproduce the centers supplied to post_fit by configure_goldtool_child.
+        calls = []
+
+        def fit_centers(data, **kwargs):
+            calls.append(data)
+            return child.edge_center, child.edge_stderr
+
+        monkeypatch.setattr(erlab.analysis.gold, "edge", fit_centers)
         copied = copy_full_code_for_uid(monkeypatch, manager, output_uid)
-        assert "era.gold.poly(" in copied
-        assert "corrected = era.gold.correct_with_edge(" in copied
+        result = _exec_generated_code(copied, {"gold_data": gold})
+        xr.testing.assert_identical(result["corrected"], child.corrected)
 
         edge_uid = outputs["goldtool.edge"]
         edge_node = manager._child_node(edge_uid)
@@ -10107,9 +10124,24 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         assert edge_node.provenance_spec is not None
         xr.testing.assert_identical(fetch(edge_uid), child.edge)
         edge_code = copy_full_code_for_uid(monkeypatch, manager, edge_uid)
-        assert "edge = era.gold.poly(" in edge_code
-        assert "return_edge=True" in edge_code
-        assert "correct_with_edge" not in edge_code
+        result = _exec_generated_code(edge_code, {"gold_data": gold})
+        xr.testing.assert_identical(result["edge"], child.edge)
+        assert len(calls) == 2
+        for uid in (output_uid, edge_uid):
+            applied = graph.revision(graph.source_revision(uid)).producer
+            assert applied.inputs == (
+                ("data", fit_id),
+                ("target", fit.producer.inputs[0][1]),
+            )
+
+        child.params_poly.widgets["Shift coords"].click()
+        assert graph.current_revision(child_uid) == fit_id
+        assert graph.is_stale(output_uid)
+        assert not graph.is_stale(edge_uid)
+        assert copy_full_code_for_uid(monkeypatch, manager, output_uid) == copied
+        graph.refresh(output_uid)
+        xr.testing.assert_identical(fetch(output_uid), child.corrected)
+        assert len(calls) == 2
 
 
 @pytest.mark.parametrize("dimensions", [None, ("eV",)])

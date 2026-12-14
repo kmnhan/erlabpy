@@ -4770,6 +4770,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return steps that track editor settings, or None for a fixed view."""
         return None
 
+    def _graph_output_inputs(self, output_id: str) -> Mapping[str, str]:
+        """Map additional operation inputs to the editor's named input arrays."""
+        return {}
+
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
         """Open the accepted array directly unless the tool selects a subset."""
         from erlab._provenance._model import _SourceViewOperation

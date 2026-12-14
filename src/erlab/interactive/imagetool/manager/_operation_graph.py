@@ -19,6 +19,7 @@ from erlab._provenance import (
     FileSource,
     FileVersion,
     Follow,
+    Pin,
     ProvenanceGraph,
     Recipe,
 )
@@ -120,7 +121,7 @@ class OperationTarget:
     """Inputs and destination for one result in a Manager command."""
 
     operations: Sequence[ToolProvenanceOperation]
-    inputs: Mapping[str, Follow]
+    inputs: Mapping[str, Follow | Pin]
     destination: str | None
     make_window: Callable[[xr.DataArray], ImageTool]
     output_id: str | None = None
@@ -798,7 +799,10 @@ class _ManagedOperations:
                 and (steps := tool._graph_output_operations(child.output_id))
                 is not None
             ):
-                self.graph.update_tool_output(child_uid, steps, {"data": Follow(uid)})
+                with self._tool_output_inputs(
+                    node, child.output_id, child_uid
+                ) as inputs:
+                    self.graph.update_tool_output(child_uid, steps, inputs)
 
     def _release_unused_inputs(self, uids: set[str]) -> None:
         for uid in uids:
@@ -817,6 +821,62 @@ class _ManagedOperations:
             sources = self.graph.followed_entries(uid)
             self.graph.remove_entry(uid)
             self._release_unused_inputs(sources)
+
+    @contextmanager
+    def _tool_output_inputs(
+        self,
+        node: _ManagedWindowNode,
+        output_id: str,
+        existing: str | None,
+    ) -> Iterator[dict[str, Follow | Pin]]:
+        """Follow the accepted result and bind targets from that same editor state."""
+        tool = node.tool_window
+        if tool is None:
+            raise ValueError("Open the editor before using its outputs.")
+        entry = self.graph.entry(node.uid)
+        name = output_id if output_id in dict(entry.outputs) else None
+        inputs: dict[str, Follow | Pin] = {"data": Follow(node.uid, output_id=name)}
+        with ExitStack() as stack:
+            for slot, target in tool._graph_output_inputs(output_id).items():
+                # An output edit (e.g. Shift coords) keeps the input used by
+                # the accepted calculation, even after a live source changes.
+                if existing is not None and self.graph.has_recipe(existing):
+                    previous = self.graph.entry(existing).recipe
+                    if isinstance(previous, Recipe):
+                        binding = dict(previous.inputs).get(slot)
+                        if tool._output_settings_changing and isinstance(binding, Pin):
+                            inputs[slot] = binding
+                            continue
+                primary = target == (tool.primary_input or "data")
+                fit = self.graph.revision(entry.revision_id).producer
+                if primary and isinstance(fit, Application):
+                    inputs[slot] = Pin(dict(fit.inputs)["data"])
+                    continue
+                item = next((i for i in tool.script_inputs if i.name == target), None)
+                key = None if item is None else item.revision_id
+                selection = None if item is None else item.parsed_source_spec()
+                if key is None:
+                    # A standalone tool attached to the Manager may have an
+                    # extra target without a live source. Keep its exact array.
+                    data = (
+                        tool.tool_data
+                        if primary
+                        else tool._persistence_data_items()[target]
+                    )
+                    key = self.revisions.add(
+                        data, source_owner_uid=node.uid, graph_owned=True
+                    )
+                    selection = None
+                known = self.graph.has_revision(key)
+                operand = PreviewInput(
+                    key,
+                    None if known else self.revisions._captured_data(key),
+                    () if selection is None else selection.operations,
+                )
+                inputs[slot] = stack.enter_context(self.graph.pin_tool_input(operand))
+                if not known and self.revisions.is_graph_owned(key):
+                    self._retain_host_revision(key, node.uid)
+            yield inputs
 
     def submit_tool_output(
         self,
@@ -839,36 +899,34 @@ class _ManagedOperations:
                 "Run the calculation in the tool before opening its result."
             )
         self.graph.set_checkpoint_stale(parent, stale=tool.source_state != "fresh")
-        name = (
-            output_id if output_id in dict(self.graph.entry(parent).outputs) else None
-        )
-        steps = tool._graph_output_operations(output_id)
-        inputs = {"data": Follow(parent, output_id=name)}
-        if (
-            existing is not None
-            and self.graph.has_recipe(existing)
-            and self.graph.followed_entries(existing) == {parent}
-            and not self.graph.is_stale(parent)
-        ):
-            if steps is not None:
-                self.graph.update_tool_output(existing, steps, inputs)
-            self.graph.refresh(existing)
-            return existing
-        (uid,) = self.submit_many(
-            [
-                OperationTarget(
-                    steps or (tool._graph_output_step(output_id),),
-                    inputs,
-                    existing or parent,
-                    make_window,
-                    output_id,
-                )
-            ],
-            placement="nest" if existing is None else "replace",
-            output_name=tool._graph_output_name(output_id)
-            or self.output_name(parent, output_id=name),
-        )
-        return uid
+        with self._tool_output_inputs(node, output_id, existing) as inputs:
+            primary = typing.cast("Follow", inputs["data"])
+            steps = tool._graph_output_operations(output_id)
+            if (
+                existing is not None
+                and self.graph.has_recipe(existing)
+                and self.graph.followed_entries(existing) == {parent}
+                and not self.graph.is_stale(parent)
+            ):
+                if steps is not None:
+                    self.graph.update_tool_output(existing, steps, inputs)
+                self.graph.refresh(existing)
+                return existing
+            (uid,) = self.submit_many(
+                [
+                    OperationTarget(
+                        steps or (tool._graph_output_step(output_id),),
+                        inputs,
+                        existing or parent,
+                        make_window,
+                        output_id,
+                    )
+                ],
+                placement="nest" if existing is None else "replace",
+                output_name=tool._graph_output_name(output_id)
+                or self.output_name(parent, output_id=primary.output_id),
+            )
+            return uid
 
     def submit(
         self,
@@ -907,7 +965,11 @@ class _ManagedOperations:
         placements = {}
         batch = len(targets) > 1 or install_peers is not None
         for target in targets:
-            sources.update(binding.entry_id for binding in target.inputs.values())
+            sources.update(
+                binding.entry_id
+                for binding in target.inputs.values()
+                if isinstance(binding, Follow)
+            )
             destination = target.destination
             if placement == "detach":
                 if destination is not None:
@@ -931,8 +993,12 @@ class _ManagedOperations:
                 following[uid] = steps
             label = None
             if batch:
-                primary = target.inputs["data"].entry_id
-                label = self.manager._node_for_target(primary).display_text
+                source_binding = target.inputs["data"]
+                if not isinstance(source_binding, Follow):
+                    raise ValueError("A batch calculation needs a source window.")
+                label = self.manager._node_for_target(
+                    source_binding.entry_id
+                ).display_text
             placements[uid] = _Placement(
                 parents.get(uid), target.create, output_name, label, target.output_id
             )

@@ -4583,6 +4583,61 @@ def test_manager_goldtool_output_itool_stales_when_fit_results_change(
 
         qtbot.wait_until(lambda: output_node.source_state == "stale", timeout=5000)
         xr.testing.assert_identical(fetch(output_uid), before)
+        graph = manager._operations.graph
+        graph.refresh(output_uid)
+        xr.testing.assert_identical(fetch(output_uid), child.corrected)
+
+
+def test_manager_goldtool_spline_keeps_separate_target_after_reopen(
+    qtbot, gold, manager_context, tmp_path, monkeypatch
+) -> None:
+    target = (gold.isel(alpha=slice(None, None, 2)) * 2).T
+    with manager_context() as manager:
+        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
+        itool([gold, target], link=False, manager=True)
+        qtbot.wait_until(lambda: manager.ntools == 2)
+        tool = GoldTool(gold, data_corr=target)
+        tool.set_script_inputs(
+            (ScriptInput(name="data"), ScriptInput(name="data_corr")),
+            primary_input="data",
+        )
+        editor = manager.add_childtool(
+            tool, script_inputs={"data": 0, "data_corr": 1}, show=False
+        )
+        configure_goldtool_child(tool, fitted=True, spline=True)
+        tool.open_edge_itool()
+        tool.open_itool()
+        edge, corrected = manager._child_node(editor)._childtool_indices
+        previous = tool.corrected
+        graph = manager._operations.graph
+        reference = graph.revision(graph.source_revision(edge)).producer.inputs
+        correction = graph.revision(graph.source_revision(corrected)).producer.inputs
+        assert reference[0] == correction[0]
+        assert reference[1] != correction[1]
+        xr.testing.assert_identical(fetch(corrected), previous)
+        tool.post_fit(tool.edge_center + 0.01, tool.edge_stderr)
+        new_edge, new_corrected = tool.edge, tool.corrected
+        path = tmp_path / "gold.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        monkeypatch.setattr(
+            erlab.analysis.gold,
+            "edge",
+            lambda *a, **kw: pytest.fail("unexpected EDC fit"),
+        )
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert manager._child_node(editor).materialize_pending_workspace_payload()
+        assert graph.is_stale(edge)
+        assert graph.is_stale(corrected)
+        graph.refresh(edge)
+        assert graph.is_stale(corrected)
+        xr.testing.assert_identical(fetch(edge), new_edge)
+        xr.testing.assert_identical(fetch(corrected), previous)
+        graph.refresh(corrected)
+        xr.testing.assert_identical(fetch(corrected), new_corrected)
 
 
 def test_manager_ximageitem_open_itool_creates_independent_top_level_window(

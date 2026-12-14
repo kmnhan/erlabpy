@@ -34,6 +34,9 @@ The workspace stores these arrays in the graph. A standalone tool
 file includes the input and results so it can open on its own.
 KspaceTool uses the full angle scan for conversion. The preview slice
 and Brillouin zone overlays stay with the editor.
+GoldTool shares one fitted edge model between its two outputs. The edge
+uses the reference angles. A separate correction target can have a
+different set of angles.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
 
@@ -82,18 +85,19 @@ selects its inputs and publishes the result?
 | DenoiseTool | The worker records the input, applied settings and execution options. | The result window follows the last accepted array. Editing its history leaves the tool unchanged. |
 | MeshTool | One call returns the corrected scan and the two-dimensional mesh. | The two windows follow different results of the same run. Each keeps its own Refresh and Auto settings. |
 | KspaceTool | The editor and Convert to kspace use the same calibration and conversion steps. | The output follows the full input. Refresh applies any changes to the calibration or conversion grid. |
+| GoldTool | A polynomial or spline describes the fitted edge. Evaluation and correction use the same numerical model. | Both outputs follow the accepted fit. Each uses its own target grid and Refresh setting. |
 | Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
 | Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 53 operations and the `source_view` marker. Of the 53 operations,
-51 use the shared call or assignment classes. Thirty-six Manager actions use
+lists 56 operations and the `source_view` marker. Of the 56 operations,
+54 use the shared call or assignment classes. Thirty-seven Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
 Convert to kspace each count as one action. The count includes Correct With Edge
-for reproducible polynomial fits and one action each for DerivativeTool,
-Fit2D, DenoiseTool, MeshTool and KspaceTool. The three Fit2D selections share one
-action, as do the two MeshTool outputs. Three more actions use
+for reproducible polynomial fits and one action for each tool with
+declared ImageTool outputs. These are DerivativeTool, Fit2D, DenoiseTool,
+MeshTool, KspaceTool and GoldTool. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
 The three Dask menu actions use
@@ -199,7 +203,8 @@ and its Manager test update is `2b48d3a4e`. Model fits and fitted edge
 correction are `7930e1b3e`. Fit2D parameter outputs are `05c88c8f7`.
 Fit2D parameter plots are `4e013189d`. DenoiseTool and MeshTool outputs
 are `5ce8ca963`. Workspace result storage is `a7264dc87`. Shared result
-declarations are `d677f91f5`. Documentation counts exclude this plan.
+declarations are `d677f91f5`. KspaceTool conversion is `5264a7dbb`.
+Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -231,6 +236,7 @@ declarations are `d677f91f5`. Documentation counts exclude this plan.
 | Accepted results in workspaces | 201 / 31 | 170 / 0 | 13 / 3 |
 | Shared result declarations | 215 / 120 | 235 / 6 | 33 / 25 |
 | KspaceTool conversion | 227 / 91 | 135 / 8 | 9 / 3 |
+| GoldTool model and outputs | 662 / 205 | 358 / 19 | 28 / 3 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -1114,12 +1120,53 @@ The [graph tests](../../tests/test_provenance_graph.py) check a pending
 edit across save and restore, reversion and replacement of the input.
 The [Manager tests](../../tests/interactive/imagetool/manager/test_mainwindow.py)
 check the conversion group, copied Python and updates to an open output.
+The [first CI run](https://github.com/kmnhan/erlabpy/actions/runs/49300826653)
+passed those tests and found two tutorial failures. The tutorial still
+expected a separate input row for the coordinate correction.
+
+### 27. GoldTool model and outputs (complete)
+
+[GoldTool](../../src/erlab/interactive/fermiedge.py) records the input
+and settings when the user starts fitting the energy distribution curves.
+Closing the tool, cancelling the fit or replacing its input invalidates
+the job. Changing the region or controls while the job runs does not
+rewrite the settings that produced the accepted edge centers.
+
+The [fit operation](../../src/erlab/_provenance/_operations/_analysis.py)
+records the polynomial or spline fitted to those centers. The graph
+retains the coefficients and, for a spline, the knots. The editor needs
+the centers and their uncertainties for residuals and for changes to the
+model. Standalone files include these data and the submitted settings.
+An older file without fit settings can supply a result as a checkpoint.
+
+The polynomial model can still supply parameters when the optimizer
+reports a convergence failure and the summary table contains NaNs.
+Use the parameters of the displayed curve when the fit object is available.
+The [numerical tests](../../tests/analysis/test_gold.py) check both the
+evaluated edge and the corrected spectrum on another grid after a file
+round trip.
+
+Each output follows the fit and uses an exact target revision. Shift
+coords affects only the corrected spectrum. Opening or refreshing the
+edge and correction does not repeat the fits of individual spectra.
+The [Python guide](../../docs/source/how-to/python/fermi-edge-correction.md)
+shows how to reuse the same model on a different grid.
+
+The [replay tests](../../tests/interactive/imagetool/test_replay_graph.py)
+execute both operations for polynomial and spline fits. The
+[Manager tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+exercise separate targets and independent updates across workspace restore.
+The [tool tests](../../tests/interactive/test_fermiedge.py) cover worker
+completion, cancellation, input replacement and standalone files.
 
 ### Next work
 
-- Move [GoldTool](../../src/erlab/interactive/fermiedge.py) to the graph.
-  Follow the accepted edge and corrected data separately. Check polynomial
-  and spline fits, cancellation and late results when the input changes.
+All built-in tools with declared ImageTool outputs now submit them to the
+graph. Check the remaining Manager writers and readers before removing
+compatibility paths. Start with console calculations and assignments.
+Cover live window handles, snapshots, repeated operands and item assignment.
+Then check Refresh and Reload across mixed inputs and verify older workspace
+imports before switching the default reader and writer.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.

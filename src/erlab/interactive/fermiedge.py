@@ -20,6 +20,13 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._model import ReplayStep, ScriptInput, recipe
+from erlab._provenance._operations import (
+    GoldCorrectionOperation,
+    GoldEdgeOperation,
+    GoldFitOperation,
+)
+from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive._options.runtime import initialize_plot_defaults
 
 if typing.TYPE_CHECKING:
@@ -91,14 +98,18 @@ class EdgeFitTask(QtCore.QRunnable):
         y0: float,
         x1: float,
         y1: float,
-        params,
+        params: Mapping[str, typing.Any],
+        *,
+        inputs: tuple[ScriptInput, ...] = (),
     ) -> None:
         super().__init__()
+        self.source = data
         self.data = data.copy()
-        self.along = along
-        self.x_range: tuple[float, float] = (x0, x1)
-        self.y_range: tuple[float, float] = (y0, y1)
-        self.params = params
+        self.inputs = inputs
+        self.settings = ExecutionSettings.capture()
+        controls = _GoldEdgeState.model_validate(params)
+        self.operation = controls.operation(along, (x0, y0, x1, y1))
+        self.num_cpu = controls.num_cpu
         self.parallel_obj: joblib.Parallel | None = None
         self.signals = EdgeFitSignals()
         self._mutex = QtCore.QMutex()
@@ -127,7 +138,7 @@ class EdgeFitTask(QtCore.QRunnable):
                 else joblib.parallel.DEFAULT_BACKEND
             )
             parallel_obj = joblib.Parallel(
-                n_jobs=self.params["# CPU"],
+                n_jobs=self.num_cpu,
                 max_nbytes=None,
                 return_as="generator",
                 pre_dispatch="n_jobs",
@@ -153,21 +164,9 @@ class EdgeFitTask(QtCore.QRunnable):
                     "tuple[xr.DataArray, xr.DataArray]",
                     erlab.analysis.gold.edge(
                         gold=self.data,
-                        along=self.along,
-                        angle_range=self.x_range,
-                        eV_range=self.y_range,
-                        bin_size=(self.params["Bin x"], self.params["Bin y"]),
-                        temp=self.params["T (K)"],
-                        vary_temp=not self.params["Fix T"],
-                        bkg_slope=self.params["Linear"],
-                        resolution=self.params["Resolution"],
-                        use_step_edge=self.params["Step edge"],
-                        adaptive=self.params["Adaptive"],
-                        method=self.params["Method"],
-                        scale_covar=self.params["Scale cov"],
-                        progress=False,
                         parallel_obj=self.parallel_obj,
-                        drop_nans=True,
+                        progress=False,
+                        **self.operation.edge_kwargs(),
                     ),
                 )
             if self._aborted.is_set():
@@ -241,6 +240,26 @@ class _GoldEdgeState(_GoldStateBase):
         )
         return "least_squares"
 
+    def operation(
+        self, along: str, limits: tuple[float, float, float, float]
+    ) -> GoldFitOperation:
+        x0, y0, x1, y1 = limits
+        return GoldFitOperation(
+            mode="poly",
+            along=along,
+            angle_range=(x0, x1),
+            eV_range=(y0, y1),
+            bin_size=(self.bin_x, self.bin_y),
+            temp=self.temperature,
+            vary_temp=not self.fix_temperature,
+            bkg_slope=self.linear,
+            resolution=self.resolution,
+            use_step_edge=self.use_step_edge,
+            adaptive=self.adaptive,
+            method=self.method,
+            scale_covar_edge=self.scale_cov,
+        )
+
 
 class _GoldPolyState(_GoldStateBase):
     degree: int = pydantic.Field(default=4, alias="Degree")
@@ -270,6 +289,8 @@ class _GoldToolState(pydantic.BaseModel):
     tab_index: typing.Literal[0, 1]
     refit_on_source_update: bool = False
     fit_snapshot: _GoldFitSnapshot | None = None
+    fit_operation: GoldFitOperation | None = None
+    fit_options: dict[str, bool | str] = pydantic.Field(default_factory=dict)
 
     @pydantic.field_validator("schema_version", mode="before")
     @classmethod
@@ -372,6 +393,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     ) -> None:
         if data.ndim != 2 or "eV" not in data.dims:
             raise ValueError("`data` must be a 2D DataArray with an `eV` dimension")
+        # The display needs energy on the vertical axis. The output keeps the
+        # input order, including when Manager supplies the original spectrum.
+        self._input_dims = data.dims
         if data.dims[0] != "eV":
             data = data.copy().T
 
@@ -599,16 +623,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self.axes[i].addItem(self.scatterplots[i])
             self.axes[i].addItem(self.errorbars[i])
             self.axes[i].addItem(self.polycurves[i])
-        self.params_poly.sigParameterChanged.connect(self.perform_fit)
-        self.params_spl.sigParameterChanged.connect(self.perform_fit)
-        self.params_roi.sigParameterChanged.connect(self._emit_info_changed)
-        self.params_roi.roi.sigRegionChanged.connect(self._emit_info_changed)
-        self.params_edge.sigParameterChanged.connect(self._emit_info_changed)
-        self.params_poly.sigParameterChanged.connect(self._emit_info_changed)
-        self.params_spl.sigParameterChanged.connect(self._emit_info_changed)
-        self.params_tab.currentChanged.connect(self._emit_info_changed)
-        self.refit_on_source_update_check.toggled.connect(self._emit_info_changed)
-
         self.axes[0].disableAutoRange()
 
         # Setup time calculation
@@ -657,7 +671,21 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
         # Initialize fit result
         self.result: scipy.interpolate.BSpline | xr.Dataset | None = None
+        self._accepted_fit: GoldFitOperation | None = None
+        self._fit_settings = ExecutionSettings()
+        self._model_data: xr.DataArray | None = None
+        self._last_shift_coords: bool | None = None
         self._pending_persisted_fit_snapshot: _GoldFitSnapshot | None = None
+        self.params_poly.sigParameterChanged.connect(self.perform_fit)
+        self.params_spl.sigParameterChanged.connect(self.perform_fit)
+        self.params_roi.sigParameterChanged.connect(self._emit_info_changed)
+        self.params_roi.roi.sigRegionChanged.connect(self._emit_info_changed)
+        self.params_edge.sigParameterChanged.connect(self._emit_info_changed)
+        self.params_poly.sigParameterChanged.connect(self._emit_info_changed)
+        self.params_spl.sigParameterChanged.connect(self._emit_info_changed)
+        self.params_tab.currentChanged.connect(self._emit_info_changed)
+        self.refit_on_source_update_check.toggled.connect(self._emit_info_changed)
+
         self._reset_history_stack()
 
     @property
@@ -702,6 +730,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             ),
             refit_on_source_update=self.refit_on_source_update_check.isChecked(),
             fit_snapshot=self._fit_snapshot(),
+            fit_operation=self._accepted_fit,
+            fit_options=self._fit_settings.as_dict(),
         )
 
     @tool_status.setter
@@ -733,6 +763,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._toggle_step_edge()
         self._sync_spline_lambda_enabled()
 
+        self._accepted_fit = status.fit_operation
+        self._fit_settings = ExecutionSettings.from_options(status.fit_options)
         if status.fit_snapshot is not None:
             self._restore_or_defer_fit_snapshot(
                 status.fit_snapshot, key=self._PERSISTED_FIT_SNAPSHOT_KEY
@@ -740,7 +772,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self.data
+        if self.data.dims == self._input_dims:
+            return self.data
+        return self.data.transpose(*self._input_dims)
 
     @property
     def preview_imageitem(self) -> pg.ImageItem:
@@ -862,8 +896,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _clear_edge_fit_results(self) -> None:
         self._pending_persisted_fit_snapshot = None
         self._discard_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
+        if self._fit_task is not None:
+            self._abort_fit_task()
         self.result = None
-        self._fit_task = None
+        self._accepted_fit = None
+        self._fit_settings = ExecutionSettings()
+        self._model_data = None
+        self._last_shift_coords = None
         self.progress.reset()
         self.params_poly.setDisabled(True)
         self.params_spl.setDisabled(True)
@@ -948,7 +987,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     def _restore_fit_snapshot(self, snapshot: _GoldFitSnapshot) -> None:
         self._validate_fit_snapshot(snapshot)
-        self._pending_persisted_fit_snapshot = None
         coords = {self._along_dim: np.asarray(snapshot.along_coords, dtype=float)}
         self.post_fit(
             xr.DataArray(
@@ -1024,8 +1062,16 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return
         self._flush_restore_work(skip=(self._PERSISTED_FIT_SNAPSHOT_KEY,))
 
+    def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
+        items = super()._persistence_data_items()
+        if self.data_corr is None:
+            return items
+        return {**items, "data_corr": self.data_corr}
+
     def _ensure_serializable_state(self) -> None:
-        if self.data_corr is not None:
+        if self.data_corr is not None and not any(
+            item.name == "data_corr" for item in self.script_inputs
+        ):
             raise ValueError(
                 "goldtool save/load/duplication is unsupported when `data_corr` "
                 "is provided separately"
@@ -1074,7 +1120,10 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _apply_update_request(self, request: _GoldUpdateRequest) -> bool:
         with self._history_suppressed():
             self._clear_edge_fit_results()
-            self.data = request.data
+            self._input_dims = request.data.dims
+            self.data = (
+                request.data if request.data.dims[0] == "eV" else request.data.copy().T
+            )
             self._along_dim = str(self.data.dims[1])
             self.aw.set_input(self.data)
             self.aw.axes[0].autoRange()
@@ -1135,6 +1184,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         return True
 
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+        if "data_corr" in inputs:
+            self.data_corr = inputs["data_corr"]
+            self._argnames["data_corr"] = "data_corr"
+            if self._restoring_from_dataset:
+                # The constructor already received the primary array. Replacing
+                # it here would discard the restored fit settings.
+                return True
         return self._apply_update_request(self._make_update_request(inputs["data"]))
 
     def validate_update_inputs(
@@ -1143,8 +1199,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         data = erlab.interactive.utils.parse_data(inputs["data"])
         if data.ndim != 2 or "eV" not in data.dims:
             raise ValueError("`data` must be a 2D DataArray with an `eV` dimension")
-        if data.dims[0] != "eV":
-            data = data.copy().T
+        if "data_corr" in inputs:
+            target = erlab.interactive.utils.parse_data(inputs["data_corr"])
+            if not set(data.dims).issubset(target.dims):
+                raise ValueError(
+                    "The correction target must contain both gold dimensions"
+                )
+            return {"data": data, "data_corr": target}
         return {"data": data}
 
     def _toggle_step_edge(self) -> None:
@@ -1205,7 +1266,16 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return
         self.progress.setMaximum(n_total)
         self._abort_fit_task()
-        task = EdgeFitTask(self.data, self._along_dim, x0, y0, x1, y1, params)
+        task = EdgeFitTask(
+            self.data,
+            self._along_dim,
+            x0,
+            y0,
+            x1,
+            y1,
+            params,
+            inputs=self.active_script_inputs,
+        )
         self._fit_task = task
         task.signals.sigIterated.connect(
             lambda n, task=task: self.iterated(n, task=task)
@@ -1237,11 +1307,16 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.sigAbortFitting.emit()
 
     def _accept_fit_task_result(self, task: EdgeFitTask) -> bool:
-        return (
-            task is self._fit_task
-            and not self._fit_closing
-            and erlab.interactive.utils.qt_is_valid(self)
-        )
+        if (
+            task is not self._fit_task
+            or self._fit_closing
+            or not erlab.interactive.utils.qt_is_valid(self)
+        ):
+            return False
+        if task.source is not self.data or task.inputs != self.active_script_inputs:
+            self._abort_fit_task()
+            return False
+        return True
 
     @staticmethod
     def _disconnect_fit_task_signals(task: EdgeFitTask) -> None:
@@ -1262,11 +1337,20 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._fit_closing or not erlab.interactive.utils.qt_is_valid(self)
         ):
             return
+        if task is not None:
+            self._disconnect_fit_task_signals(task)
+            self._accepted_fit = task.operation
+            self._fit_settings = task.settings
+        elif self._pending_persisted_fit_snapshot is None:
+            self._accepted_fit = self._edge_state_from_widgets().operation(
+                self._along_dim, self.roi_limits_ordered
+            )
+            self._fit_settings = ExecutionSettings.capture()
         self._pending_persisted_fit_snapshot = None
         self._discard_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
         self.progress.reset()
-        if task is not None:
-            self._disconnect_fit_task_signals(task)
+        self.result = None
+        self._model_data = None
         self.edge_center, self.edge_stderr = edge_center, edge_stderr
         self._fit_task = None
 
@@ -1323,9 +1407,12 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     @property
     def edge_func(self) -> "Callable":
         """Returns the edge function."""
-        if self.params_tab.currentIndex() == 0:
-            return self._perform_poly_fit()
-        return self._perform_spline_fit()
+        if self.result is None:
+            raise ValueError("Perform an edge fit first.")
+        if isinstance(self.result, xr.Dataset):
+            model = self.result.modelfit_results.values.item()
+            return lambda x: model.eval(x=x)
+        return self.result
 
     @property
     def edge_params(self) -> dict[str, typing.Any]:
@@ -1334,9 +1421,61 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return self.params_poly.values
         return self.params_spl.values
 
+    def _fit_operation(self, mode: typing.Literal["poly", "spl"]) -> GoldFitOperation:
+        # Edge centers belong to the ROI and EDC controls submitted with Go.
+        # Only the polynomial or spline controls change their fitted model.
+        base = self._accepted_fit or self._edge_state_from_widgets().operation(
+            self._along_dim, self.roi_limits_ordered
+        )
+        if mode == "poly":
+            poly = self._poly_state_from_widgets()
+            return base.model_copy(
+                update={
+                    "mode": mode,
+                    "degree": poly.degree,
+                    "scale_covar": poly.scale_cov,
+                    "lam": None,
+                }
+            )
+        spline = self._spline_state_from_widgets()
+        return base.model_copy(
+            update={
+                "mode": mode,
+                "degree": 4,
+                "scale_covar": True,
+                "lam": None if spline.auto else spline.lambda_value,
+            }
+        )
+
     def perform_fit(self) -> None:
+        if not hasattr(self, "edge_center"):
+            return
+        operation = self._fit_operation(self._current_fit_mode())
+        refit = self.result is None or operation != self._accepted_fit
+        if refit:
+            if operation.mode == "poly":
+                self.result = erlab.analysis.gold.poly_from_edge(
+                    center=self.edge_center,
+                    weights=1 / self.edge_stderr,
+                    degree=operation.degree,
+                    method=operation.method,
+                    scale_covar=operation.scale_covar,
+                    along=operation.along,
+                )
+            else:
+                self.result = erlab.analysis.gold.spline_from_edge(
+                    center=self.edge_center,
+                    weights=np.asarray(1 / self.edge_stderr),
+                    lam=operation.lam,
+                    along=operation.along,
+                )
+            self._model_data = erlab.analysis.gold.edge_model_data(self.result)
+            if self._accepted_fit is not None:
+                self._accepted_fit = operation
         edgefunc = self.edge_func
         params = self.edge_params
+        changed = refit or self._last_shift_coords != params["Shift coords"]
+        self._last_shift_coords = params["Shift coords"]
 
         for i in range(2):
             xval = self.data[self._along_dim].values
@@ -1356,58 +1495,78 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
         self.aw.axes[1].setVisible(True)
 
-        if params["Corrected"]:
-            self.aw.images[-1].setDataArray(self.corrected)
+        if params["Corrected"] and (changed or not self.aw.axes[2].isVisible()):
+            corrected = self.corrected
+            if corrected.ndim > 2:
+                corrected = corrected.mean(
+                    [dim for dim in corrected.dims if dim not in self.data.dims]
+                )
+            self.aw.images[-1].setDataArray(corrected.transpose(*self.data.dims))
         self.aw.axes[2].setVisible(params["Corrected"])
         self.aw.hists[2].setVisible(params["Corrected"])
         self.sigUpdated.emit()
         if self._source_refresh_deferred:
             self.finalize_source_refresh()
-        else:
+        elif refit:
             self._notify_data_changed()
+        elif changed:
+            self._notify_output_settings_changed()
 
-    def _perform_poly_fit(self):
-        params = self.params_poly.values
-        self.result = erlab.analysis.gold.poly_from_edge(
-            center=self.edge_center,
-            weights=1 / self.edge_stderr,
-            degree=params["Degree"],
-            method=self.params_edge.values["Method"],
-            scale_covar=params["Scale cov"],
-            along=self._along_dim,
+    def _accepted_model(self) -> xr.DataArray:
+        self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
+        if self.result is None:
+            raise ValueError("Perform an edge fit first.")
+        if self._model_data is None:
+            self._model_data = erlab.analysis.gold.edge_model_data(self.result)
+        return self._model_data
+
+    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
+        self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
+        if self.result is None:
+            return None
+        # Older snapshots saved the centers but not the submitted EDC settings.
+        spec = None
+        if self._accepted_fit is not None:
+            spec = recipe(
+                ReplayStep(operation=self._accepted_fit),
+                start_label="Start from the gold spectrum",
+                active_name=self._accepted_fit.preferred_replay_output_name(),
+                script_inputs=self.script_inputs or (ScriptInput(name="data"),),
+                primary_input=self.primary_input or "data",
+            )
+        return erlab.interactive.utils._ToolPreview(
+            self._accepted_model(), self._fit_settings, spec, retain=True
         )
 
-        return lambda x: self.result.modelfit_results.values.item().eval(x=x)
-
-    def _perform_spline_fit(self):
-        params = self.params_spl.values
-        if params["Auto"]:
-            params["lambda"] = None
-        self.result = erlab.analysis.gold.spline_from_edge(
-            center=self.edge_center,
-            weights=np.asarray(1 / self.edge_stderr),
-            lam=params["lambda"],
-            along=self._along_dim,
+    def _graph_output_operations(
+        self, output_id: str
+    ) -> tuple[GoldEdgeOperation | GoldCorrectionOperation]:
+        self._image_output_definition(output_id)
+        if output_id == self.Output.EDGE:
+            return (GoldEdgeOperation(along=self._along_dim),)
+        return (
+            GoldCorrectionOperation(
+                along=self._along_dim, shift_coords=self.edge_params["Shift coords"]
+            ),
         )
-        return self.result
+
+    def _graph_output_inputs(self, output_id: str) -> Mapping[str, str]:
+        self._image_output_definition(output_id)
+        if output_id == self.Output.CORRECTED and self.data_corr is not None:
+            return {"target": "data_corr"}
+        return {"target": self.primary_input or "data"}
 
     @property
     def corrected(self) -> xr.DataArray:
-        self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
-        target = self.data if self.data_corr is None else self.data_corr
-        return erlab.analysis.gold.correct_with_edge(
-            target,
-            self.result,
-            along=self._along_dim,
-            plot=False,
-            shift_coords=self.edge_params["Shift coords"],
+        target = self.tool_data if self.data_corr is None else self.data_corr
+        return self._graph_output_operations(self.Output.CORRECTED)[0].evaluate(
+            {"data": self._accepted_model(), "target": target}
         )
 
     @property
     def edge(self) -> xr.DataArray:
-        self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
-        return erlab.analysis.gold._evaluate_edge_model(
-            self.data, self.result, along=self._along_dim
+        return self._graph_output_operations(self.Output.EDGE)[0].evaluate(
+            {"data": self._accepted_model(), "target": self.tool_data}
         )
 
     @QtCore.Slot()
@@ -1420,19 +1579,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     @QtCore.Slot()
     def open_itool(self) -> None:
-        tool = self._launch_output_imagetool(
-            self.corrected,
-            output_id=self.Output.CORRECTED,
-        )
+        tool = self._launch_output_imagetool(output_id=self.Output.CORRECTED)
         if tool is not None:
             self._itool = tool
 
     @QtCore.Slot()
     def open_edge_itool(self) -> None:
-        tool = self._launch_output_imagetool(
-            self.edge,
-            output_id=self.Output.EDGE,
-        )
+        tool = self._launch_output_imagetool(output_id=self.Output.EDGE)
         if tool is not None:
             self._edge_itool = tool
 
@@ -1448,42 +1601,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     ) -> str:
         if mode is None:
             mode = self._current_fit_mode()
-        p0 = self.params_edge.values
-        match mode:
-            case "poly":
-                p1 = self.params_poly.values
-            case "spl":
-                p1 = self.params_spl.values
-        x0, y0, x1, y1 = self.roi_limits_ordered
-
-        arg_dict: dict[str, typing.Any] = {
-            "along": self._along_dim,
-            "angle_range": (x0, x1),
-            "eV_range": (y0, y1),
-            "bin_size": (p0["Bin x"], p0["Bin y"]),
-            "temp": p0["T (K)"],
-            "vary_temp": not p0["Fix T"],
-            "bkg_slope": p0["Linear"],
-            "resolution": p0["Resolution"],
-            "use_step_edge": p0["Step edge"],
-            "adaptive": p0["Adaptive"],
-            "method": p0["Method"],
-            "scale_covar_edge": p0["Scale cov"],
-        }
-
-        match mode:
-            case "poly":
-                func: Callable = erlab.analysis.gold.poly
-                arg_dict["degree"] = p1["Degree"]
-            case "spl":
-                func = erlab.analysis.gold.spline
-                if p1["Auto"]:
-                    arg_dict["lam"] = None
-                else:
-                    arg_dict["lam"] = p1["lambda"]
-
-        if mode == "poly" and not p1["Scale cov"]:
-            arg_dict["scale_covar"] = False
+        operation = self._fit_operation(mode)
+        func = (
+            erlab.analysis.gold.poly if mode == "poly" else erlab.analysis.gold.spline
+        )
+        arg_dict = operation.fit_kwargs()
         if return_edge:
             arg_dict["return_edge"] = True
 
@@ -1509,7 +1631,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             case "spl":
                 p1 = self.params_spl.values
         corrected_target = (
-            self._argnames["data_corr"]
+            (
+                "data_corr"
+                if any(item.name == "data_corr" for item in self.script_inputs)
+                else self._argnames["data_corr"]
+            )
             if self.data_corr is not None
             else input_name or self._argnames["data"]
         )

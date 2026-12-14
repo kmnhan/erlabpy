@@ -131,6 +131,7 @@ from erlab._provenance._operations import (
     FillNaOperation,
     FitParameterSelectionOperation,
     GaussianFilterOperation,
+    GoldFitOperation,
     ImageDerivativeOperation,
     ImageToolSelectionSourceBinding,
     InterpolationFromInputOperation,
@@ -600,6 +601,7 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
             center={"x": 1.0, "y": 10.0},
         ),
         CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False),
+        GoldFitOperation(mode="poly", angle_range=(-1.0, 1.0), eV_range=(-0.2, 0.2)),
         SwapDimsOperation(mapping={"x": "x_alt"}),
         RenameDimsCoordsOperation(mapping={"x": "energy"}),
         AffineCoordOperation(coord_name="x", scale=2.0, offset=1.0),
@@ -5924,6 +5926,8 @@ def test_current_structured_operations_round_trip_without_script_fallback() -> N
     operations = _representative_structured_operations()
     assert {operation.op for operation in operations} == set(_OPERATION_TYPES) - {
         "concat",
+        "gold_correction",
+        "gold_edge",
         "interpolate_from_input",
         "script_code",
         "shift_from_input",

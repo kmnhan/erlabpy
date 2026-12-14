@@ -18,6 +18,11 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 from erlab._provenance._model import ScriptInput
+from erlab._provenance._operations import (
+    GoldCorrectionOperation,
+    GoldEdgeOperation,
+    GoldFitOperation,
+)
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive.fermiedge import (
     EdgeFitSignals,
@@ -522,6 +527,8 @@ def test_goldtool_loads_legacy_state_with_fast_and_fit_snapshot(qtbot, gold) -> 
     saved = _drop_goldtool_fit_payload(win.to_dataset())
     legacy_state = json.loads(saved.attrs["tool_state"])
     legacy_state["schema_version"] = 2
+    legacy_state.pop("fit_operation")
+    legacy_state.pop("fit_options")
     legacy_edge_values = {
         **dict(win.params_edge.values),
         "go": True,
@@ -553,6 +560,10 @@ def test_goldtool_loads_legacy_state_with_fast_and_fit_snapshot(qtbot, gold) -> 
     qtbot.addWidget(restored)
     assert isinstance(restored, GoldTool)
 
+    preview = restored._graph_preview()
+    assert preview is not None
+    assert preview.retain
+    assert preview.spec is None
     assert restored.params_tab.currentIndex() == 0
     assert restored.params_edge.values["Step edge"] is True
     assert restored.params_edge.values["Method"] == "least_squares"
@@ -839,6 +850,112 @@ def test_goldtool_copy_code_includes_separate_data_corr(qtbot, gold) -> None:
     assert "modelresult" not in code
 
 
+def test_goldtool_accepts_only_the_submitted_edge_settings(qtbot, gold) -> None:
+    win = goldtool(gold, execute=False, data_name="gold_input")
+    qtbot.addWidget(win)
+    assert win._graph_preview() is None
+    win.params_edge.widgets["T (K)"].setValue(42)
+    with xr.set_options(keep_attrs=True):
+        task = EdgeFitTask(
+            win.data, win._along_dim, *win.roi_limits_ordered, win.params_edge.values
+        )
+    win._fit_task = task
+    win.params_edge.widgets["T (K)"].setValue(85)
+    win.params_roi.modify_roi(x0=-8.0, x1=8.0, y0=-0.2, y1=0.1)
+    center = win.data.mean("eV")
+    win.post_fit(center, xr.ones_like(center), task=task)
+    preview = win._graph_preview()
+    assert preview is not None
+    assert preview.retain
+    assert preview.spec is not None
+    assert preview.settings.as_dict()["keep_attrs"] is True
+    assert preview.spec.operations == (task.operation,)
+    assert "temp=42" in win.current_provenance_spec().display_code()
+
+    # Neither a display toggle nor a change of correction grid should fit again.
+    updates = []
+    win.sigDataChanged.connect(lambda: updates.append(win._output_settings_changing))
+    win.params_poly.widgets["Residuals"].click()
+    win.params_poly.widgets["Corrected"].click()
+    assert not updates
+    win.params_poly.widgets["Shift coords"].click()
+    assert updates == [True]
+    assert win._graph_preview().data is preview.data
+
+    win.params_poly.widgets["Degree"].setValue(3)
+    assert updates == [True, False]
+    fit = win._graph_preview().spec.operations[-1]
+    assert isinstance(fit, GoldFitOperation)
+    assert fit == task.operation.model_copy(update={"degree": 3})
+    restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
+    qtbot.addWidget(restored)
+    assert isinstance(restored, GoldTool)
+    assert restored.params_edge.values["T (K)"] == 85
+    assert restored._graph_preview().spec.operations == (fit,)
+    assert restored._graph_preview().settings == preview.settings
+    xr.testing.assert_identical(restored.edge, win.edge)
+
+
+@pytest.mark.parametrize("spline", [False, True])
+def test_goldtool_named_target_uses_the_accepted_model(qtbot, gold, spline) -> None:
+    target = (gold.isel(alpha=slice(None, None, 2)) * 2).T
+    win = goldtool(gold, data_corr=target, execute=False)
+    qtbot.addWidget(win)
+    inputs = (ScriptInput(name="data"), ScriptInput(name="data_corr"))
+    win.set_script_inputs(inputs, primary_input="data")
+    _configure_goldtool_state(win, spline=spline)
+    center = 0.04 + 1e-5 * gold.alpha - 3e-4 * gold.alpha**2
+    win.post_fit(center, xr.full_like(center, 0.001))
+    preview = win._graph_preview()
+    assert preview is not None
+    assert preview.spec is not None
+    assert preview.spec.script_inputs == inputs
+    assert win._graph_output_inputs(win.Output.EDGE) == {"target": "data"}
+    assert win._graph_output_inputs(win.Output.CORRECTED) == {"target": "data_corr"}
+    (edge,) = win._graph_output_operations(win.Output.EDGE)
+    (correction,) = win._graph_output_operations(win.Output.CORRECTED)
+    assert isinstance(edge, GoldEdgeOperation)
+    assert isinstance(correction, GoldCorrectionOperation)
+    xr.testing.assert_identical(
+        edge.evaluate({"data": preview.data, "target": gold}), win.edge
+    )
+    expected = erlab.analysis.gold.correct_with_edge(
+        target, win.result, shift_coords=False
+    )
+    xr.testing.assert_identical(win.corrected, expected)
+    xr.testing.assert_identical(
+        correction.evaluate({"data": preview.data, "target": target}), expected
+    )
+
+    restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
+    qtbot.addWidget(restored)
+    assert isinstance(restored, GoldTool)
+    xr.testing.assert_identical(restored.data_corr, target)
+    xr.testing.assert_identical(restored.corrected, expected)
+    assert restored._graph_preview().spec == preview.spec
+
+
+def test_goldtool_ignores_worker_after_input_rebinding(
+    qtbot, gold, monkeypatch
+) -> None:
+    win = goldtool(gold, execute=False)
+    qtbot.addWidget(win)
+    win.set_script_inputs(
+        (ScriptInput(name="data", revision_id="initial"),), primary_input="data"
+    )
+    tasks = []
+    monkeypatch.setattr(win._threadpool, "start", tasks.append)
+    win.perform_edge_fit()
+    (task,) = tasks
+    win.set_script_inputs(
+        (ScriptInput(name="data", revision_id="changed"),), primary_input="data"
+    )
+    center = win.data.mean("eV")
+    task.signals.sigFinished.emit(center, xr.ones_like(center))
+    assert win._fit_task is None
+    assert win._graph_preview() is None
+
+
 def test_goldtool_edge_output_uses_current_result_and_direct_provenance(
     qtbot, gold, gold_fit_res, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -846,7 +963,7 @@ def test_goldtool_edge_output_uses_current_result_and_direct_provenance(
     qtbot.addWidget(win)
     _seed_goldtool_poly_result(win, gold_fit_res)
 
-    expected = erlab.analysis.gold._evaluate_edge_model(
+    expected = erlab.analysis.gold.evaluate_edge(
         gold, gold_fit_res, along=win._along_dim
     )
     xr.testing.assert_identical(win.edge, expected)
@@ -858,8 +975,8 @@ def test_goldtool_edge_output_uses_current_result_and_direct_provenance(
     return_widget = QtWidgets.QWidget()
     qtbot.addWidget(return_widget)
 
-    def launch_stub(data: xr.DataArray, *, output_id: str) -> QtWidgets.QWidget:
-        calls.append((data, output_id))
+    def launch_stub(*, output_id: str) -> QtWidgets.QWidget:
+        calls.append((win.output_imagetool_data(output_id), output_id))
         return return_widget
 
     monkeypatch.setattr(win, "_launch_output_imagetool", launch_stub)
@@ -919,7 +1036,8 @@ def test_goldtool_spline_step_updates_output_immediately(
     previous = win.output_imagetool_data(output_id)
     published = []
 
-    def launch_stub(data: xr.DataArray, *, output_id: str) -> None:
+    def launch_stub(*, output_id: str) -> None:
+        data = win.output_imagetool_data(output_id)
         spec = win.output_imagetool_provenance(output_id, data)
         assert spec is not None
         published.append((data, spec.display_code()))
@@ -938,7 +1056,7 @@ def test_goldtool_spline_step_updates_output_immediately(
         along=win._along_dim,
     )
     if output_id == GoldTool.Output.EDGE:
-        expected = erlab.analysis.gold._evaluate_edge_model(
+        expected = erlab.analysis.gold.evaluate_edge(
             win.data, expected_spline, along=win._along_dim
         )
         result_name = "edge"
@@ -1679,16 +1797,14 @@ def test_goldtool_update_inputs_clamps_roi_to_non_empty_bounds(qtbot, gold) -> N
     assert selected.sizes["eV"] > 0
 
 
-def test_goldtool_validate_update_inputs_transposes_and_rejects_invalid(
-    qtbot, gold
-) -> None:
+def test_goldtool_update_keeps_input_order_and_rejects_invalid(qtbot, gold) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
 
-    transposed = win.validate_update_inputs(
-        {"data": gold.transpose(*reversed(gold.dims))}
-    )["data"]
-    assert transposed.dims[0] == "eV"
+    transposed = gold.transpose("alpha", "eV")
+    win.update_inputs(win.validate_update_inputs({"data": transposed}))
+    assert win.data.dims[0] == "eV"
+    xr.testing.assert_identical(win.tool_data, transposed)
 
     with pytest.raises(ValueError, match="2D DataArray with an `eV` dimension"):
         win.validate_update_inputs(

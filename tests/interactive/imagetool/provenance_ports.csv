@@ -17,6 +17,9 @@ extension_routine,Versioned erlab.extensions.run_routine with its registered rou
 fillna,DataArray.fillna with the recorded finite scalar
 fit_parameter_selection,erlab.analysis.fit.select_parameter on the accepted parameter values and standard errors
 gaussian_filter,erlab.analysis.image.gaussian_filter
+gold_correction,erlab.analysis.gold.correct_with_edge on a target spectrum with an accepted edge model
+gold_edge,erlab.analysis.gold.evaluate_edge on the recorded coordinate grid
+gold_fit,erlab.analysis.gold.edge_model_data on a polynomial or spline fit
 image_derivative,Validated public function from erlab.analysis.image
 interpolate,erlab.analysis.interpolate.interp
 interpolate_from_input,erlab.analysis.interpolate.interp_like

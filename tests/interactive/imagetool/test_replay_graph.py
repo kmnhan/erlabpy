@@ -61,6 +61,9 @@ from erlab._provenance._operations import (
     DropScalarCoordsOperation,
     ExtensionRoutineOperation,
     GaussianFilterOperation,
+    GoldCorrectionOperation,
+    GoldEdgeOperation,
+    GoldFitOperation,
     ImageDerivativeOperation,
     IselOperation,
     KspaceWorkFunctionOperation,
@@ -6566,6 +6569,81 @@ def test_replay_graph_raises_typed_errors_for_unsupported_script() -> None:
 
     with pytest.raises(ReplayGraphError, match="unsupported Import"):
         compile_replay_graph(spec, external_inputs={"data": data})
+
+
+@pytest.mark.parametrize("mode", ["poly", "spl"])
+@pytest.mark.parametrize("correct", [True, False])
+def test_gold_operations_replay_and_code_fit_once_on_reference(
+    monkeypatch: pytest.MonkeyPatch, mode: typing.Literal["poly", "spl"], correct: bool
+) -> None:
+    angle = np.linspace(-2.0, 2.0, 11)
+    reference = xr.DataArray(
+        np.arange(220.0).reshape(11, 20),
+        dims=("beta", "eV"),
+        coords={"beta": angle, "eV": np.linspace(-0.2, 0.2, 20)},
+    )
+    target = reference.isel(beta=slice(1, -1, 2)) + 1.0
+    center = 0.01 * reference.beta**2 + 0.001
+    stderr = xr.full_like(center, 0.001)
+    fit = GoldFitOperation(
+        mode=mode,
+        along="beta",
+        angle_range=(-2.0, 2.0),
+        eV_range=(-0.1, 0.1),
+        degree=2,
+        lam=0.1,
+        bin_size=(2, 1),
+        use_step_edge=True,
+        scale_covar_edge=False,
+    )
+    calls = []
+
+    def fit_edcs(data, **kwargs):
+        xr.testing.assert_identical(data, reference)
+        for key, value in fit.edge_kwargs().items():
+            assert kwargs[key] == value
+        calls.append(data)
+        return center, stderr
+
+    monkeypatch.setattr(erlab.analysis.gold, "edge", fit_edcs)
+    if mode == "poly":
+        result = erlab.analysis.gold.poly_from_edge(
+            center, weights=1 / stderr, along="beta", degree=2
+        )
+    else:
+        result = erlab.analysis.gold.spline_from_edge(
+            center, weights=1 / stderr, along="beta", lam=0.1
+        )
+    if correct:
+        output = GoldCorrectionOperation(along="beta", shift_coords=False)
+        expected = erlab.analysis.gold.correct_with_edge(
+            target, result, along="beta", shift_coords=False
+        )
+    else:
+        output = GoldEdgeOperation(along="beta")
+        expected = erlab.analysis.gold.evaluate_edge(target, result, along="beta")
+    spec = recipe(
+        ReplayStep(operation=fit),
+        ReplayStep(operation=output, input_bindings={"target": "spectrum"}),
+        start_label="Fit gold edge",
+        active_name=output.preferred_replay_output_name(),
+        script_inputs=(ScriptInput(name="reference"), ScriptInput(name="spectrum")),
+        primary_input="reference",
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    assert restored == spec
+    assert not provenance_requires_code_trust(restored)
+    inputs = {"reference": reference, "spectrum": target}
+    graph = compile_replay_graph(restored, external_inputs=inputs)
+    xr.testing.assert_identical(execute_replay_graph(graph), expected)
+    assert len(calls) == 1
+
+    code = emit_replay_code(
+        compile_replay_graph(restored, display=True), output_name="derived"
+    )
+    namespace = _exec_generated_code(code, {**inputs, "era": erlab.analysis})
+    xr.testing.assert_identical(namespace["derived"], expected)
+    assert len(calls) == 2
 
 
 def test_replay_graph_emits_correct_with_edge_operation_code(

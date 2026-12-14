@@ -825,6 +825,41 @@ class ProvenanceGraph:
             parents,
         )
 
+    def _stage_tool_input(
+        self,
+        item: PreviewInput,
+        staged: dict[str, _StoredRevision],
+        execution: ExecutionSettings,
+    ) -> _StoredRevision:
+        source_id = item.revision_id
+        check_id(source_id)
+        stored = self._revisions.get(source_id) or staged.get(source_id)
+        if stored is None:
+            if item.data is None:
+                raise ValueError("The recorded tool input is missing")
+            stored = _StoredRevision(
+                DataRevision(source_id, None, True), source_id, None, item.data, ()
+            )
+            staged[source_id] = stored
+        binding: Pin | EarlierStep = Pin(source_id)
+        for selection in item.operations:
+            target = uuid.uuid4().hex
+            stored = self._record_unary(
+                stored, target, selection, binding, execution=execution
+            )
+            staged[target] = stored
+            binding = EarlierStep(target)
+        return stored
+
+    @contextmanager
+    def pin_tool_input(self, item: PreviewInput) -> Iterator[Pin]:
+        """Hold a selected operand until the output recipe takes ownership."""
+        self._write_generation()
+        staged: dict[str, _StoredRevision] = {}
+        stored = self._stage_tool_input(item, staged, ExecutionSettings.capture())
+        self._revisions.update(staged)
+        yield Pin(stored.record.revision_id)
+
     def adopt_tool_preview(
         self,
         entry_id: str,
@@ -850,24 +885,7 @@ class ProvenanceGraph:
         staged: dict[str, _StoredRevision] = {}
         parents = []
         for item in inputs.values():
-            source_id = item.revision_id
-            check_id(source_id)
-            stored = self._revisions.get(source_id) or staged.get(source_id)
-            if stored is None:
-                if item.data is None:
-                    raise ValueError("The recorded tool input is missing")
-                stored = _StoredRevision(
-                    DataRevision(source_id, None, True), source_id, None, item.data, ()
-                )
-                staged[source_id] = stored
-            binding: Pin | EarlierStep = Pin(source_id)
-            for selection in item.operations:
-                target = uuid.uuid4().hex
-                stored = self._record_unary(
-                    stored, target, selection, binding, execution=execution
-                )
-                staged[target] = stored
-                binding = EarlierStep(target)
+            stored = self._stage_tool_input(item, staged, execution)
             parents.append(stored)
 
         # The application records how to replay the result. It has no live

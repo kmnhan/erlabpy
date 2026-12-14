@@ -53,6 +53,18 @@ in their original order. Set `shift_coords=False` only when the output must keep
 original energy grid and shape. This setting can discard intensity at the grid
 boundaries.
 
+To reuse the fit on another detector grid, save the numerical model from
+{func}`erlab.analysis.gold.edge_model_data`. It retains the polynomial coefficients
+or the spline coefficients and knots. Inspect the edge positions on the sample grid
+with {func}`erlab.analysis.gold.evaluate_edge` before you apply the correction.
+
+```python
+edge_model = era.gold.edge_model_data(edge_fit)
+edge_model.to_netcdf("edge_model.nc")
+edge_positions = era.gold.evaluate_edge(data, edge_model)
+corrected = era.gold.correct_with_edge(data, edge_model)
+```
+
 Use `use_step_edge=True` and a unit-checked resolution estimate when the reference
 temperature is missing or unreliable. Do not derive an angle-dependent correction from
 sample-band positions.
