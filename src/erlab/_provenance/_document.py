@@ -87,6 +87,9 @@ class _Revision(_Record):
     recipe: pydantic.NonNegativeInt | None
     backing: FileVersion | None = None
     view: _Filter | None = None
+    retain_result: bool = pydantic.Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class _Entry(_Record):
@@ -182,6 +185,8 @@ class GraphDocument(_Record):
                 operands=producer.inputs if isinstance(producer, Application) else (),
                 recipe=recipe(stored.recipe),
                 backing=stored.record.backing,
+                retain_result=isinstance(producer, Application)
+                and stored.record.checkpointed,
                 view=None
                 if view is None
                 else _Filter(operation=view.operation, dims=view.input_dims),
@@ -312,7 +317,9 @@ class GraphDocument(_Record):
                 and backing.path != producer.source.path
             ):
                 raise ValueError("Workspace file version refers to a different path")
-            checkpointed = not isinstance(producer, Application)
+            checkpointed = (
+                not isinstance(producer, Application) or saved_revision.retain_result
+            )
             stored_recipe = (
                 None
                 if saved_revision.recipe is None

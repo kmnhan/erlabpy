@@ -3119,6 +3119,7 @@ def test_historical_edit_keeps_the_closed_inputs_last_revision_for_refresh(graph
 
 
 def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
+    from erlab._provenance._graph import PreviewInput
     from erlab._provenance._operations import FillNaOperation, TransposeOperation
     from erlab._provenance._settings import ExecutionSettings
 
@@ -3129,9 +3130,8 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
     def accept(key, value):
         graph.adopt_tool_preview(
             "editor",
-            source_id=source,
-            source=None,
-            operations=(FillNaOperation(value=value),),
+            inputs={"data": PreviewInput(source, None)},
+            operation=FillNaOperation(value=value),
             execution=ExecutionSettings.capture(),
             preview=(key, raw.fillna(value)),
             stale=False,

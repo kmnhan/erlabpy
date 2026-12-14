@@ -21,8 +21,10 @@ ImageTool then applies the accepted display filter.
 DerivativeTool records each accepted calculation. With Auto off, changing
 the smoothing leaves a previous output and its copied code intact until
 the user updates that output.
-Fit2D records the selected parameter and the uncertainty data used for
-each fit. For a single ERLab polynomial edge, the Manager can reproduce
+Fit2D accepts the results of its background fits. The Manager shares one
+table of values and standard errors across the parameter outputs. Opening or
+refreshing an output reads this table without repeating the fit.
+For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
 
 ## Migration status
@@ -65,18 +67,19 @@ selects its inputs and publishes the result?
 | Chunk and Auto Chunk | One call records explicit sizes, automatic sizes or a mix of both. | Refresh and copied Python reuse the recorded Dask settings for automatic sizes. |
 | Load Into Memory | Computes the source without modifying the previous revision. | The result stays in memory after Refresh. A stale result keeps its original inputs until Refresh. |
 | DerivativeTool | The preview records missing value replacement with `DataArray.fillna`, interpolation, each smoothing pass and the derivative as needed. | Open in ImageTool follows the accepted preview and restores the plot axis order. |
-| Fit2D parameter output | `era.fit.fit_parameter` returns a value, a standard error or a value with a valid standard error. | Fit2D still owns the fit sequence and publishes the parameter output. The operation binds the uncertainty separately when supplied. |
+| Fit2D parameter outputs | `era.fit.fit_parameter` can return all parameters. `era.fit.select_parameter` selects values, standard errors or values for a weighted fit. | Fit2D accepts each worker result. The graph records the accepted table and updates each named output independently. |
 | Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
 | Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 52 operations and the `source_view` marker. Of the 52 operations,
-50 use the shared call or assignment classes. Thirty-two Manager actions use
+lists 53 operations and the `source_view` marker. Of the 53 operations,
+51 use the shared call or assignment classes. Thirty-three Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
 Convert to kspace each count as one action. The count includes the
-DerivativeTool result and Correct With Edge for reproducible polynomial
-fits. Three more actions use
+DerivativeTool result, Correct With Edge for reproducible polynomial
+fits and Fit2D parameter publication. All three Fit2D output types use
+one action with a named selection. Three more actions use
 [`set_display_operations`](../../src/erlab/_provenance/_graph.py) for one
 window or a batch. They keep the source revision and its Refresh recipe.
 The three Dask menu actions use
@@ -178,8 +181,8 @@ Phase 4 is `99b885ccb`, Phase 5 is `23c7efbe5` and Phase 6 is `0df64fa9c`.
 The two ROI actions are `1de85f707`. The plot actions are `afc89aca3` and
 their color test update is `57e9bcdc2`. The Dask menu is `5e7bc8e6e` and
 its replacement test update is `a3375ee93`. DerivativeTool is `f25eceb13`
-and its Manager test update is `2b48d3a4e`. Documentation counts exclude
-this plan.
+and its Manager test update is `2b48d3a4e`. Model fits and fitted edge
+correction are `7930e1b3e`. Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
 | --- | ---: | ---: | ---: |
@@ -205,6 +208,7 @@ this plan.
 | DerivativeTool | 440 / 128 | 398 / 40 | 19 / 6 |
 | DerivativeTool Manager tests | 0 / 0 | 17 / 10 | 0 / 0 |
 | Model fits and fitted edges | 484 / 471 | 508 / 114 | 15 / 3 |
+| Fit2D outputs | 581 / 163 | 426 / 52 | 25 / 8 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -836,9 +840,7 @@ separately and could load a stored model before asking for approval.
   leaves serialized models unavailable. A custom model can use the same
   parameter names as a polynomial, so those names cannot establish its type.
 
-[Fit2D](../../src/erlab/interactive/_fit2d.py) still owns job completion
-and output publication. Custom models, direct weights and fits with
-different ranges can still require script replay. Previously saved
+Milestone 21 covers publication of the parameter outputs. Previously saved
 serialized edge fits retain their existing approval and replay rules.
 
 Local checks passed for 1,332 graph, provenance, replay and module tests,
@@ -848,16 +850,57 @@ copied Python, change the uncertainty input and check all three placements
 with both coordinate settings. They also reopen a stale correction before
 Refresh and reject approval for changed content. Ruff, import checks,
 mypy, the test partition, plan links and the HTML build passed.
+[Fit and edge correction CI](https://github.com/kmnhan/erlabpy/actions/runs/49110979812)
+passed on both Qt bindings.
+
+### 21. Fit2D parameter outputs (complete for supported fits)
+
+A fit can produce several ImageTools. For example, the slope values and
+their standard errors must stay paired when the user selects the intercept
+in the plot. A second fit can change every column. With Auto off, each
+window must keep its original data and copied code until the user updates it.
+
+- [Fit2D](../../src/erlab/interactive/_fit2d.py) starts and cancels workers
+  and accepts each completed curve. It checks the target curve, configuration
+  and both input bindings before accepting a result. The recorded starting
+  values come from each fit, including values propagated from an earlier
+  curve. Later edits to the controls cannot change those starting values.
+- The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+  records the scan and any uncertainty as separate inputs with their own
+  revisions and selections. The [graph](../../src/erlab/_provenance/_graph.py)
+  keeps one table per accepted revision while a result needs it. An output
+  can still read this table after promotion, closure of the editor or
+  [workspace reopen](../../src/erlab/_provenance/_document.py).
+- [Each output](../../src/erlab/_provenance/_operations/_core.py) follows
+  the table by parameter name and quantity. A subsequent weighted fit reuses
+  the two input windows without prompting. Its values exclude points without
+  a finite, positive standard error. Copy Full Code on an output reproduces
+  that column. Copy Full Code on the editor still produces the fit dataset.
+- A partial fit leaves gaps in the table. For missing rows, mixed settings
+  or unverified input bindings, keep the accepted data as a checkpoint.
+  A single fit of all curves would give a different result. Older fits,
+  custom models and direct weights retain the previous publication path.
+
+The [Manager tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+block fitting during publication, workspace reopen and Refresh. They execute
+the copied Python for the original and updated outputs. The
+[weighted fit test](../../tests/interactive/imagetool/manager/provenance/test_watched_tools.py)
+also checks the exact input revisions, error mask and window reuse.
+Local checks passed for 1,333 graph, provenance, replay and module tests,
+116 analysis tests, 260 Fit2D tests, 80 DerivativeTool tests and 249
+ImageTool, Manager and utility tests. GUI tests used PyQt6. Ruff, import
+checks, mypy, the test partition, plan links and the HTML build passed.
 The [PR checks](https://github.com/kmnhan/erlabpy/pull/682/checks) cover
 both Qt bindings.
 
 ### Next work
 
-Move Fit2D parameter output publication to the graph. Bind each completed
-fit to the submitted scan, uncertainty and settings. Reject a late result
-after any of these changes. Verify that values, errors and values for a
-weighted fit keep their own identities through Refresh and workspace
-reopen. Keep `ScriptCodeOperation` behind explicit code approval and
+Move [DenoiseTool](../../src/erlab/interactive/_dntool.py) and
+[MeshTool](../../src/erlab/interactive/_mesh.py) outputs to the graph.
+Use the settings that produced the displayed result. Verify that opening
+an output does not repeat inference or mesh removal. Check that the
+corrected scan and the mesh remain distinct across Refresh and reopen.
+Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
 
 ## Review priorities

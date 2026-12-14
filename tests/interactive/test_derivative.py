@@ -397,9 +397,9 @@ def test_dtool_minimum_gradient_keeps_preview_options(qtbot, keep_attrs, name):
         win.tab_widget.setCurrentIndex(4)
         expected = erlab.analysis.image.minimum_gradient(data)
     with xr.set_options(keep_attrs=not keep_attrs):
-        preview, settings = win._graph_preview()
-        assert settings.as_dict()["keep_attrs"] is keep_attrs
-        xr.testing.assert_identical(preview, expected)
+        preview = win._graph_preview()
+        assert preview.settings.as_dict()["keep_attrs"] is keep_attrs
+        xr.testing.assert_identical(preview.data, expected)
         code = win.copy_code()
         namespace = _exec_generated_code(code, {name: data})
         assert code.count("import xarray as xr") == 1
@@ -452,7 +452,7 @@ def test_dtool_deferred_restore_delays_result_recompute(qtbot, monkeypatch) -> N
     assert calls == []
     assert restored.data_name == "derivative_input"
 
-    xr.testing.assert_identical(restored._graph_preview()[0], expected)
+    xr.testing.assert_identical(restored._graph_preview().data, expected)
     xr.testing.assert_identical(restored.result, expected)
     restored.show()
     lower, upper = restored.plots[0].getViewBox().viewRange()[0]

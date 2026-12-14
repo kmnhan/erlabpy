@@ -356,8 +356,17 @@ needs generated code, pass the result of
 <erlab.interactive.utils.ToolWindow.detached_output_imagetool_provenance>` explicitly.
 The launch helper does not call the provenance hook.
 
-See {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` for several declared
-outputs.
+If several outputs share an expensive calculation, the tool can return the
+accepted array, execution settings and provenance from `_graph_preview()`.
+Return `None` for the provenance when only the data can be reproduced from a
+saved snapshot. Define `_graph_output_step()` to select each named output
+from this array. Call `_launch_output_imagetool(output_id=...)` without a data
+argument to let the Manager bind the output to the accepted result.
+
+For example, {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` keeps one
+table for all parameters. Each output ID specifies the parameter name and the
+quantity to select. The tool owns the workers and accepts their results.
+The Manager can refresh an output without starting another fit.
 
 ## Public integration
 

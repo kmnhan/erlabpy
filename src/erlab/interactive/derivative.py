@@ -588,8 +588,13 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self._derivative_operation(),
         )
 
-    def _graph_preview(self) -> tuple[xr.DataArray, ExecutionSettings]:
-        return self.result, self._result_settings
+    _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
+
+    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
+        # The preview can change before the cached description is invalidated.
+        return erlab.interactive.utils._ToolPreview(
+            self.result, self._result_settings, self.current_provenance_spec()
+        )
 
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
         self._image_output_definition(output_id)

@@ -52,6 +52,15 @@ if typing.TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class PreviewInput:
+    """A raw input revision and the selections applied before a tool calculation."""
+
+    revision_id: str
+    data: xr.DataArray | None
+    operations: tuple[ToolProvenanceOperation, ...] = ()
+
+
+@dataclass(frozen=True)
 class DisplayFilter:
     """The operation, dimension order and settings used to calculate a filter."""
 
@@ -798,42 +807,63 @@ class ProvenanceGraph:
         self,
         entry_id: str,
         *,
-        source_id: str,
-        source: xr.DataArray | None,
-        operations: Sequence[ToolProvenanceOperation],
+        inputs: Mapping[str, PreviewInput],
+        operation: ToolProvenanceOperation,
         execution: ExecutionSettings,
         preview: tuple[str, xr.DataArray],
         stale: bool,
+        retain: bool = False,
     ) -> None:
-        """Record an accepted preview once. The host still updates its live inputs."""
+        """Record a completed calculation. The host still updates its live inputs."""
         self._write_generation()
         check_id(entry_id)
-        check_id(source_id)
         key, data = preview
-        if not operations or key in self._revisions or key == source_id:
-            raise ValueError("A tool preview needs a new revision and a calculation")
-        stored = self._revisions.get(source_id)
-        staged = []
-        if stored is None:
-            if source is None:
-                raise ValueError("The recorded tool input is missing")
-            stored = _StoredRevision(
-                DataRevision(source_id, None, True), source_id, None, source, ()
-            )
-            staged.append(stored)
-        binding: Pin | EarlierStep = Pin(source_id)
-        for i, operation in enumerate(operations):
-            target = key if i == len(operations) - 1 else uuid.uuid4().hex
-            stored = self._record_unary(
-                stored, target, operation, binding, execution=execution
-            )
-            if target != key:
-                staged.append(stored)
+        check_id(key)
+        if key in self._revisions or any(i.revision_id == key for i in inputs.values()):
+            raise ValueError("A tool preview needs a new revision")
+        staged: dict[str, _StoredRevision] = {}
+        parents = []
+        for item in inputs.values():
+            source_id = item.revision_id
+            check_id(source_id)
+            stored = self._revisions.get(source_id) or staged.get(source_id)
+            if stored is None:
+                if item.data is None:
+                    raise ValueError("The recorded tool input is missing")
+                stored = _StoredRevision(
+                    DataRevision(source_id, None, True), source_id, None, item.data, ()
+                )
+                staged[source_id] = stored
+            binding: Pin | EarlierStep = Pin(source_id)
+            for selection in item.operations:
+                target = uuid.uuid4().hex
+                stored = self._record_unary(
+                    stored, target, selection, binding, execution=execution
+                )
+                staged[target] = stored
                 binding = EarlierStep(target)
-        # Followers consume the accepted result. Replaying the recorded
-        # applications must never rerun the editor or change its settings.
-        stored.recipe = None
-        self._publish_adopted(entry_id, stored, data, ancestors=staged, stale=stale)
+            parents.append(stored)
+
+        # The application records how to replay the result. It has no live
+        # recipe. Refresh of an output reads the editor's accepted result.
+        applied = Application(
+            operation.model_copy(deep=True),
+            tuple(
+                (name, parent.record.revision_id)
+                for name, parent in zip(inputs, parents, strict=True)
+            ),
+            execution,
+        )
+        result = _StoredRevision(
+            DataRevision(key, applied, retain),
+            key,
+            None,
+            data if retain else None,
+            tuple(parents),
+        )
+        self._publish_adopted(
+            entry_id, result, data, ancestors=tuple(staged.values()), stale=stale
+        )
 
     def adopt_file_view(
         self,

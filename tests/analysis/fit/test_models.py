@@ -621,6 +621,102 @@ def test_fit_parameter_masks_fixed_parameter_without_standard_error() -> None:
             assert np.isnan(result.item())
 
 
+@pytest.mark.parametrize(
+    ("curve_dim", "param_dim", "stat_dim"),
+    [
+        ("angle", "param", "statistic"),
+        ("statistic", "param", "statistic_"),
+        ("param", "param_", "statistic"),
+    ],
+)
+def test_fit_parameter_table(curve_dim, param_dim, stat_dim) -> None:
+    x = np.linspace(-1.0, 1.0, 21)
+    data = xr.DataArray(
+        np.stack([1 + 2 * x, 2 + 3 * x]) + 0.05 * np.sin(4 * x),
+        dims=(curve_dim, "x"),
+        coords={curve_dim: [5, 1], "x": x, "scan": (curve_dim, [10, 11]), "n": 2},
+    )
+    uncertainty = xr.ones_like(data) * 0.25
+    model = models.PolynomialModel(degree=1)
+    table = erlab.analysis.fit.fit_parameter(
+        data,
+        "x",
+        model=model,
+        params={"c0": [0.5, 1.5], "c1": 0.5},
+        broadcast_dim=curve_dim,
+        uncertainty=uncertainty,
+    )
+    assert table.name == "fit_parameters"
+    assert table.dims == (curve_dim, param_dim, stat_dim)
+    assert set(table.coords) == {curve_dim, param_dim, stat_dim}
+    assert table[param_dim].values.tolist() == ["c0", "c1"]
+    assert table[stat_dim].values.tolist() == ["value", "stderr"]
+    reference = data.reset_coords(drop=True).rename({curve_dim: "y"})
+    fit = reference.xlm.modelfit(
+        "x",
+        model=model,
+        params={"c0": xr.DataArray([0.5, 1.5], coords=[reference.y]), "c1": 0.5},
+        weights=xr.full_like(reference, 4.0),
+        method="leastsq",
+    )
+    for parameter in ("c0", "c1"):
+        values = fit.modelfit_coefficients.sel(param=parameter, drop=True)
+        stderr = fit.modelfit_stderr.sel(param=parameter, drop=True)
+        for output, expected in (
+            ("value", values.rename(f"{parameter}_values")),
+            ("stderr", stderr.rename(f"{parameter}_stderr")),
+            ("value_valid_stderr", values.rename(f"{parameter}_values")),
+        ):
+            xr.testing.assert_identical(
+                erlab.analysis.fit.select_parameter(table, parameter, output=output),
+                expected.rename({"y": curve_dim}),
+            )
+
+
+def test_select_parameter_masks_invalid_errors() -> None:
+    from erlab.analysis.fit._parameter import _parameter_table
+
+    values = xr.DataArray(
+        [[1.0], [np.nan], [2.0], [3.0], [4.0], [5.0]],
+        coords={"angle": np.arange(6), "param": ["c1"]},
+    )
+    stderr = values.copy(data=[[1.0], [2.0], [0.0], [-1.0], [np.inf], [np.nan]])
+    table = _parameter_table(values, stderr)
+    with pytest.raises(ValueError, match="has no parameter"):
+        erlab.analysis.fit.select_parameter(table, "c2")
+    xr.testing.assert_identical(
+        table.sel(statistic="stderr", drop=True).rename(None), stderr
+    )
+    result = erlab.analysis.fit.select_parameter(table, "c1", output="stderr")
+    np.testing.assert_equal(result.values, [1.0, 2.0, np.nan, np.nan, np.nan, np.nan])
+    result = erlab.analysis.fit.select_parameter(
+        table, "c1", output="value_valid_stderr"
+    )
+    np.testing.assert_equal(
+        result.values, [1.0, np.nan, np.nan, np.nan, np.nan, np.nan]
+    )
+    xr.testing.assert_identical(
+        erlab.analysis.fit.select_parameter(table, "c1"),
+        values.sel(param="c1", drop=True).rename("c1_values"),
+    )
+    with pytest.raises(ValueError, match="Unknown fit parameter output"):
+        erlab.analysis.fit.select_parameter(table, "c1", output="unknown")
+    with pytest.raises(ValueError, match="parameter and statistic"):
+        erlab.analysis.fit.select_parameter(result, "c1")
+
+
+def test_fit_parameter_table_rejects_single_parameter_output() -> None:
+    with pytest.raises(ValueError, match="output='value'"):
+        erlab.analysis.fit.fit_parameter(
+            xr.DataArray(np.arange(5.0), dims="x"),
+            "x",
+            model=models.PolynomialModel(degree=1),
+            params={"c0": 0.0, "c1": 1.0},
+            parameter=None,
+            output="stderr",
+        )
+
+
 @pytest.mark.parametrize("weighted", [False, True])
 def test_fit_parameter_nonstring_dimension(weighted) -> None:
     x = np.arange(8.0)

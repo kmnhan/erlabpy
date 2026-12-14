@@ -3566,6 +3566,16 @@ def _normalize_tool_output_id(output_id: str | enum.Enum) -> str:
 
 
 @dataclass(frozen=True)
+class _ToolPreview:
+    """An accepted calculation shared by the named outputs of one tool."""
+
+    data: xr.DataArray
+    settings: ExecutionSettings
+    spec: ToolProvenanceSpec | None
+    retain: bool = False
+
+
+@dataclass(frozen=True)
 class _ToolInputTransaction:
     script_inputs: tuple[ScriptInput, ...]
     commit: Callable[[], None] | None = None
@@ -3701,6 +3711,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     manager_collection: str = "tools"
     BACKGROUND_TASK_TIMEOUT_MS: typing.ClassVar[int] = 5000
     COPY_PROVENANCE: typing.ClassVar[ToolScriptProvenanceDefinition | None] = None
+    _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = False
     IMAGE_TOOL_OUTPUTS: typing.ClassVar[
         Mapping[str | enum.Enum, ToolImageOutputDefinition]
     ] = {}
@@ -4637,8 +4648,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         del data, source
         return self.current_provenance_spec()
 
-    def _graph_preview(self) -> tuple[xr.DataArray, ExecutionSettings] | None:
-        """Return the accepted result described by current_provenance_spec."""
+    def _graph_preview(self) -> _ToolPreview | None:
+        """Return the accepted data, its settings and its recipe, if reproducible."""
         return None
 
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation | None:
@@ -4750,7 +4761,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             if output_id is None:
                 raise ValueError("A detached ImageTool needs an array.")
             if manager is not None and parent_uid is not None:
-                return self._open_graph_output(manager, parent_uid, output_id)
+                return self._open_graph_output(
+                    manager, parent_uid, output_id, prompt_on_reuse=prompt_on_reuse
+                )
             data = self.output_imagetool_data(output_id)
             if data is None:
                 return None
@@ -4862,6 +4875,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         manager: erlab.interactive.imagetool.manager.ImageToolManager,
         parent_uid: str,
         output_id: str,
+        *,
+        prompt_on_reuse: bool,
     ) -> erlab.interactive.imagetool.ImageTool | None:
         step = self._graph_output_step(output_id)
         if step is None:
@@ -4869,7 +4884,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         target = self._output_imagetool_target(output_id)
         existing = None
         if isinstance(target, str):
-            action = self._prompt_existing_output_imagetool()
+            action = (
+                self._prompt_existing_output_imagetool()
+                if prompt_on_reuse
+                else "update"
+            )
             if action == "cancel":
                 return None
             if action == "update":

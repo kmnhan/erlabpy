@@ -2089,6 +2089,44 @@ def test_fit2d_active_fit_locks_inputs_and_rejects_slice_change(
     assert win.index_group.isEnabled()
 
 
+@pytest.mark.parametrize("changed", ["data", "uncertainty"])
+def test_fit2d_rejects_result_after_input_rebinding(
+    qtbot, monkeypatch, changed
+) -> None:
+    scan = _make_2d_data()
+    tool = erlab.interactive.ftool(
+        scan,
+        uncertainty=xr.ones_like(scan),
+        uncertainty_name="uncertainty",
+        execute=False,
+    )
+    qtbot.addWidget(tool)
+    inputs = tuple(
+        ScriptInput(name=name, revision_id=name) for name in ("data", "uncertainty")
+    )
+    tool.set_script_inputs(inputs, primary_input="data")
+    monkeypatch.setattr(threading.Thread, "start", lambda _thread: None)
+    assert tool._run_fit()
+    thread = tool._fit_thread
+    submitted = tool._fit_worker_callbacks[thread].job
+    assert tool._fit_job_is_current(submitted)
+    tool.set_script_inputs(
+        tuple(
+            item.model_copy(update={"revision_id": "replacement"})
+            if item.name == changed
+            else item
+            for item in inputs
+        ),
+        primary_input="data",
+    )
+    assert not tool._fit_job_is_current(submitted)
+    thread._outcome = fit1d_module._FitWorkerOutcome(
+        "success", result=_fit_result_dataset(tool._params)
+    )
+    tool._finalize_fit_thread(thread)
+    assert all(ds is None for ds in tool._result_ds_full)
+
+
 def test_fit2d_apply_inputs_auto_refit_after_waiting_cancelled_thread(
     qtbot, monkeypatch
 ) -> None:
@@ -5633,6 +5671,49 @@ def test_fit2d_parameter_output_provenance_preserves_standalone_data_name(
     actual = namespace[spec.active_name]
     assert isinstance(actual, xr.DataArray)
     xr.testing.assert_allclose(actual, values)
+
+
+def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None:
+    data = _make_2d_data().drop_vars("y")
+    model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    tool = erlab.interactive.ftool(data, model=model, data_name="scan", execute=False)
+    qtbot.addWidget(tool)
+    tool.y_min_spin.setValue(1)
+    tool.nfev_spin.setValue(8)
+    tool.normalize_check.setChecked(True)
+    with xr.set_options(keep_attrs=False):
+        for index in (1, 2):
+            tool._set_current_index(index)
+            tool._params["c0"].set(value=2.0 + index * 1e-8)
+            assert tool._run_fit()
+            qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    tool.normalize_check.setChecked(False)
+    tool.nfev_spin.setValue(100)
+    tool._params["c0"].set(value=8.0)
+    preview = tool._graph_preview()
+    table, spec = preview.data, preview.spec
+    assert preview.settings.as_dict()["keep_attrs"] is False
+    assert spec is not None
+    fit = spec.operations[-1]
+    assert isinstance(fit, ModelFitOperation)
+    assert fit.parameter is None
+    assert fit.parameters["c0"].value == (2.00000001, 2.00000002)
+    assert fit.normalize
+    assert fit.max_nfev == 8
+    np.testing.assert_array_equal(table.y, [1, 2])
+    replay = _exec_generated_code(spec.display_code(), scan=data)["fit_parameters"]
+    xr.testing.assert_allclose(replay, table)
+
+    # A new fit of just one curve uses different settings. There is no
+    # single model_fit operation that can reproduce both accepted results.
+    assert tool._run_fit()
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    mixed = tool._graph_preview()
+    assert mixed.spec is None
+    xr.testing.assert_identical(
+        erlab.analysis.fit.select_parameter(mixed.data, "c0"),
+        tool._param_plot_dataarray("c0"),
+    )
 
 
 def test_fit2d_expression_model_parameter_output_provenance_executes(qtbot) -> None:

@@ -129,6 +129,7 @@ from erlab._provenance._operations import (
     DropScalarCoordsOperation,
     ExtensionRoutineOperation,
     FillNaOperation,
+    FitParameterSelectionOperation,
     GaussianFilterOperation,
     ImageDerivativeOperation,
     ImageToolSelectionSourceBinding,
@@ -632,6 +633,7 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
             dim_name="path",
         ),
         MaskWithPolygonOperation(vertices=vertices, dims=("x", "y")),
+        FitParameterSelectionOperation(parameter="c1"),
         ModelFitOperation(
             fit_dim="x",
             model="PolynomialModel",

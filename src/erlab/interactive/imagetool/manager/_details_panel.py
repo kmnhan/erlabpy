@@ -1850,9 +1850,13 @@ class _DetailsPanelController:
         if node is None or not self._manager._metadata_full_code_available:
             return
         native = self._manager._operations.graph
-        if node.tool_window is not None and node.uid not in native:
+        # A tool may export more than the preview shared by its outputs.
+        tool = node.tool_window
+        if tool is not None and tool._COPY_GRAPH_PREVIEW and node.uid not in native:
             self._manager._operations.observe_preview(node)
-        if native.has_recorded_derivation(node.uid):
+        if (
+            tool is None or tool._COPY_GRAPH_PREVIEW
+        ) and native.has_recorded_derivation(node.uid):
             key = native.current_revision(node.uid)
             output_name = self._manager._operations.output_name(node.uid)
             with native.retain(key):

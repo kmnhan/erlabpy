@@ -1019,6 +1019,101 @@ def test_manager_open_weighted_ftool_binds_replays_and_refreshes_inputs(
         assert child.uncertainty is not None
 
 
+def test_manager_weighted_fit2d_reuses_parameter_outputs(
+    qtbot, monkeypatch, manager_context
+) -> None:
+    x = np.linspace(-1.0, 1.0, 17)
+    scan = xr.DataArray(
+        np.stack([np.zeros_like(x), 2 + x, 3 + 4 * x, 1 - 2 * x]),
+        dims=("y", "x"),
+        coords={"y": np.arange(4), "x": x},
+        name="scan",
+    )
+    sigma = xr.DataArray(
+        np.linspace(0.1, 0.5, x.size), dims="x", coords={"x": x}, name="sigma"
+    )
+    with manager_context() as manager:
+        for array in (scan, sigma):
+            manager._data_ingress.receive_data(
+                [array], {}, watched_var=(array.name, "kernel-0"), show=False
+            )
+        fit_uid = manager.open_weighted_ftool(0, 1)
+        assert fit_uid is not None
+        fit = manager.get_childtool(fit_uid)
+        assert isinstance(fit, Fit2DTool)
+        fit.set_model(erlab.analysis.fit.models.PolynomialModel(degree=0))
+        fit.scale_covar_check.setChecked(True)
+        fit.y_index_spin.setValue(0)
+        fit.nfev_spin.setValue(0)
+        fit._run_fit_2d("up")
+        qtbot.wait_until(lambda: not fit._fit_2d_sequence_active(), timeout=10000)
+        fit.param_plot_combo.setCurrentText("c0")
+        manager._flush_idle_work(force=True)
+
+        # The first curve fits exactly. Its zero standard error rules out a weight.
+        values, errors = fit._param_plot_dataarrays("c0")
+        assert values[0] == 0
+        assert np.isnan(errors[0])
+        assert np.isfinite(errors[1:]).all()
+        expected = (values.where(errors.notnull()), errors)
+        graph = manager._operations.graph
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                type(scan.xlm.modelfit),
+                "__call__",
+                lambda *_args, **_kwargs: pytest.fail("Reuse the completed fit"),
+            )
+            patch.setattr(
+                fit,
+                "_prompt_existing_output_imagetool",
+                lambda: pytest.fail("Reuse the weighted inputs without a prompt"),
+            )
+            fit.param_plot._open_parameter_values_in_ftool()
+            fit_node = manager._child_node(fit_uid)
+            outputs = tuple(fit_node._childtool_indices)
+            for uid, array in zip(outputs, expected, strict=True):
+                xr.testing.assert_identical(fetch(uid), array)
+            fit.param_plot._open_parameter_values_in_ftool()
+            assert tuple(fit_node._childtool_indices) == outputs
+            assert len(manager._child_node(outputs[0])._childtool_indices) == 2
+
+            preview = graph.current_revision(fit_uid)
+            producer = graph.revision(preview).producer
+            assert producer.operation.op == "model_fit"
+            assert {
+                slot: graph.recorded_lineage(key)[0].revision_id
+                for slot, key in producer.inputs
+            } == {item.name: item.revision_id for item in fit.script_inputs}
+            for uid, array in zip(outputs, expected, strict=True):
+                selection = graph.revision(graph.current_revision(uid)).producer
+                assert selection.operation.op == "fit_parameter_selection"
+                assert selection.inputs == (("data", preview),)
+                graph.refresh(uid)
+                xr.testing.assert_identical(fetch(uid), array)
+
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("Both watched inputs are current"),
+        )
+        for uid, key, array in zip(
+            outputs, ("parameter_values", "parameter_stderr"), expected, strict=True
+        ):
+            code = copy_full_code_for_uid(monkeypatch, manager, uid)
+            result = _exec_generated_code(code, {"scan": scan, "sigma": sigma})
+            xr.testing.assert_identical(result[key], array)
+
+        # Copying the editor itself still returns the full fit dataset.
+        editor_code = copy_full_code_for_uid(monkeypatch, manager, fit_uid)
+        fitted = _exec_generated_code(editor_code, {"scan": scan, "sigma": sigma})[
+            "result"
+        ]
+        xr.testing.assert_identical(fitted.modelfit_data, scan.rename("modelfit_data"))
+        xr.testing.assert_allclose(
+            fitted.modelfit_weights, 1 / sigma.broadcast_like(scan)
+        )
+
+
 def test_manager_open_weighted_ftool_rejects_invalid_uncertainty_input(
     qtbot,
     monkeypatch,

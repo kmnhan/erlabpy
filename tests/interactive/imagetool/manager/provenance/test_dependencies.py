@@ -6067,6 +6067,51 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
         assert manager.ntools == 1
 
 
+def test_manager_fit2d_auto_follows_partial_results(qtbot, manager_context) -> None:
+    x = np.linspace(-1.0, 1.0, 21)
+    scan = xr.DataArray(
+        [1.0 + x + 0.01 * x**2, 2.0 - x + 0.01 * x**2, x**2 + x],
+        dims=("y", "x"),
+        coords={"x": x, "y": [1, 2, 3]},
+    )
+    scan.y.attrs["units"] = "deg"
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        fit = erlab.interactive.ftool(
+            scan,
+            model=erlab.analysis.fit.models.PolynomialModel(degree=1),
+            execute=False,
+        )
+        fit.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        uid = manager.add_childtool(fit, script_inputs={"data": 0}, show=False)
+        graph = manager._operations.graph
+
+        def fit_row(index):
+            fit._set_current_index(index)
+            assert fit._run_fit()
+            qtbot.wait_until(lambda: fit._fit_thread is None, timeout=10000)
+            manager._flush_idle_work(force=True)
+
+        fit_row(0)
+        fit.param_plot_combo.setCurrentText("c1")
+        fit.param_plot._show_parameter_values()
+        (output,) = manager._child_node(uid)._childtool_indices
+        assert graph.has_recipe(output)
+        assert not graph.has_recorded_derivation(uid)
+        assert graph.revision(graph.current_revision(uid)).checkpointed
+        initial = fetch(output)
+        np.testing.assert_allclose(initial, [1.0, np.nan, np.nan])
+        assert initial.y.attrs["units"] == "deg"
+        graph.set_auto(output, enabled=True)
+        fit_row(1)
+        qtbot.wait_until(lambda: not graph.is_stale(output))
+        np.testing.assert_allclose(fetch(output), [1.0, -1.0, np.nan])
+        fit_row(2)
+        qtbot.wait_until(lambda: not graph.is_stale(output))
+        assert graph.has_recorded_derivation(uid)
+        xr.testing.assert_identical(fetch(output), fit._param_plot_dataarray("c1"))
+
+
 def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
     qtbot,
     monkeypatch,
@@ -6087,67 +6132,121 @@ def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
     workspace_path = tmp_path / "fit.itws"
     fit_input.to_netcdf(source_path, engine="h5netcdf")
 
+    @contextlib.contextmanager
+    def without_refitting():
+        def unexpected_fit(*args, **kwargs):
+            pytest.fail("Publishing a Fit2D result must not repeat the fit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(fit_input.xlm.modelfit), "__call__", unexpected_fit)
+            yield
+
     with manager_context() as manager:
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-        itool(
-            fit_input,
-            manager=True,
-            file_path=source_path,
-            load_func=(
-                xr.load_dataarray,
-                {"engine": "h5netcdf"},
-                FileDataSelection(kind="dataarray"),
-            ),
+        loader = _MultiFileHandler(
+            manager, [source_path], xr.load_dataarray, {"engine": "h5netcdf"}
         )
+        with qtbot.waitSignal(loader.sigFinished, timeout=10000):
+            loader.start()
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         model = erlab.analysis.fit.models.PolynomialModel(degree=1)
         child_uid, child = make_fit2d_child(manager, 0, model)
         child.timeout_spin.setValue(30.0)
         child.nfev_spin.setValue(0)
-        child.y_index_spin.setValue(child.y_min_spin.value())
-        child._run_fit_2d("up")
-        qtbot.wait_until(
-            lambda: (
-                child._fit_thread is None
-                and child._fit_2d_total == 0
-                and not child._fit_2d_indices
-            ),
-            timeout=10000,
+
+        def fit_rows():
+            child.y_index_spin.setValue(child.y_min_spin.value())
+            child._run_fit_2d("up")
+            qtbot.wait_until(lambda: not child._fit_2d_sequence_active(), timeout=10000)
+            manager._flush_idle_work(force=True)
+            return child._param_plot_dataarrays("c1")
+
+        original = fit_rows()
+        child.param_plot_combo.setCurrentText("c1")
+        with without_refitting():
+            child.param_plot._show_parameter_values()
+            child.param_plot._show_parameter_stderr()
+            child_node = manager._child_node(child_uid)
+            qtbot.wait_until(lambda: len(child_node._childtool_indices) == 2)
+            output_uids = tuple(child_node._childtool_indices)
+            child.param_plot_combo.setCurrentText("c0")
+            manager._flush_idle_work(force=True)
+            for uid, expected in zip(output_uids, original, strict=True):
+                assert manager._operations.graph.has_recorded_derivation(uid)
+                assert not manager._operations.graph.is_stale(uid)
+                xr.testing.assert_identical(fetch(uid), expected)
+
+        child.set_model(erlab.analysis.fit.models.PolynomialModel(degree=2))
+        updated = fit_rows()
+        for before, after in zip(original, updated, strict=True):
+            assert np.isfinite(before).all()
+            assert np.isfinite(after).all()
+            assert not np.allclose(before, after)
+        with without_refitting():
+            controller = manager._workspace_controller
+            controller.saving._save_workspace_document(workspace_path)
+            assert controller.loading._load_workspace_file(
+                workspace_path,
+                replace=True,
+                associate=True,
+                mark_dirty=False,
+                select=False,
+            )
+
+        clipboard = []
+        monkeypatch.setattr(
+            erlab.interactive.utils, "copy_to_clipboard", clipboard.append
+        )
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("The Fit2D input must come from the saved file"),
         )
 
-        parameter_name = next(iter(child._params))
-        parameter_index = child.param_plot_combo.findText(parameter_name)
-        assert parameter_index >= 0
-        child.param_plot_combo.setCurrentIndex(parameter_index)
-        expected = child._param_plot_dataarray(parameter_name, stderr=False)
-        child.param_plot._show_parameter_values()
+        def check_output(uid, key, expected):
+            with without_refitting():
+                xr.testing.assert_identical(fetch(uid), expected)
+                manager._set_metadata_node(manager._child_node(uid))
+                manager._metadata_copy_full_action.trigger()
+            copied = clipboard.pop()
+            assert any(
+                isinstance(node, ast.Constant) and node.value == str(source_path)
+                for node in ast.walk(ast.parse(copied))
+            )
+            namespace = _exec_generated_code(copied, {})
+            xr.testing.assert_identical(namespace[key], expected)
 
-        child_node = manager._child_node(child_uid)
-        qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
-        output_uid = child_node._childtool_indices[0]
+        graph = manager._operations.graph
+        for uid, key, before, after in zip(
+            output_uids,
+            ("parameter_values", "parameter_stderr"),
+            original,
+            updated,
+            strict=True,
+        ):
+            check_output(uid, key, before)
+            assert graph.has_recorded_derivation(uid)
+            assert graph.is_stale(uid)
+            with without_refitting():
+                selection = graph.revision(graph.current_revision(uid)).producer
+                old_table = graph.data(selection.inputs[0][1])
+                xr.testing.assert_identical(
+                    selection.operation.apply(old_table), before
+                )
+                graph.refresh(uid)
+            assert not graph.is_stale(uid)
+            check_output(uid, key, after)
 
-        manager._workspace_controller.saving._save_workspace_document(workspace_path)
-        assert manager._workspace_controller.loading._load_workspace_file(
-            workspace_path,
-            replace=True,
-            associate=True,
-            mark_dirty=False,
-            select=False,
-        )
-        assert output_uid in manager._tool_graph.nodes
-
-        copied = copy_full_code_for_uid(monkeypatch, manager, output_uid)
-        assert any(
-            isinstance(node, ast.Constant) and node.value == str(source_path)
-            for node in ast.walk(ast.parse(copied))
-        )
-        namespace = _exec_generated_code(copied, {})
-        generated = namespace["parameter_values"]
-        assert isinstance(generated, xr.DataArray)
-        xr.testing.assert_identical(generated, expected)
+        # A promoted output can keep following the last accepted table
+        # after the fit editor closes.
+        promoted = manager.promote_child_imagetool(output_uids[0])
+        manager._remove_childtool(child_uid)
+        with without_refitting():
+            graph.refresh(output_uids[0])
+            xr.testing.assert_identical(fetch(promoted), updated[0])
 
 
 def test_manager_output_refresh_updates_stale_parent_source(

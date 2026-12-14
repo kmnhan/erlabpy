@@ -31,7 +31,7 @@ from erlab._provenance._files import (
     _load_file_source_data,
     _load_provenance_from_file_details,
 )
-from erlab._provenance._graph import BatchCalculationError, is_unary_group
+from erlab._provenance._graph import BatchCalculationError, PreviewInput, is_unary_group
 from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
@@ -301,61 +301,83 @@ class _ManagedOperations:
 
     def observe_preview(self, node: _ManagedWindowNode) -> bool:
         """Capture an accepted tool result on first use or after a calculation."""
+        if self._tokens.get(node.uid) == node.snapshot_token:
+            return True
         tool = node.tool_window
         if tool is None or (preview := tool._graph_preview()) is None:
             return False
-        if self._tokens.get(node.uid) == node.snapshot_token:
-            return True
-        result, settings = preview
-        # A refresh can notify listeners before the tool invalidates the old
-        # cached description. Read the operations of the accepted preview.
-        spec = tool.current_provenance_spec()
-        if spec is None or not spec.operations:
-            raise ValueError("The tool has no recorded preview calculation.")
-        steps = spec.operations
-        item = next(
-            (i for i in spec.script_inputs if i.name == tool.primary_input), None
-        )
-        source_id = None if item is None else item.revision_id
+        spec = preview.spec
+        inputs: dict[str, PreviewInput] = {}
         with ExitStack() as rollback:
-            if (
-                source_id is not None
-                and item is not None
-                and (
-                    self.graph.has_revision(source_id)
-                    or self.revisions.has_data(source_id)
-                )
-            ):
-                selection = item.parsed_source_spec()
-                if selection is not None:
-                    steps = (*selection.operations, *steps)
-            else:
-                # Older saved tools can lack a revision for their named input.
-                source_id = self.revisions.add(
-                    tool.tool_data, source_owner_uid=node.uid, graph_owned=True
-                )
-                rollback.callback(self.revisions.discard_unpublished, source_id)
-            source = (
-                None
-                if self.graph.has_revision(source_id)
-                else self.revisions._captured_data(source_id)
-            )
+            if spec is not None:
+                *steps, operation = spec.operations
+                by_name = {item.name: item for item in spec.script_inputs}
+                for slot in ("data", *operation.input_slots()):
+                    name = (
+                        tool.primary_input
+                        if slot == "data"
+                        else spec.steps[-1].input_bindings[slot]
+                    )
+                    item = by_name.get(name) if name is not None else None
+                    source_id = None if item is None else item.revision_id
+                    selections = ()
+                    if (
+                        source_id is not None
+                        and item is not None
+                        and (
+                            self.graph.has_revision(source_id)
+                            or self.revisions.has_data(source_id)
+                        )
+                    ):
+                        selection = item.parsed_source_spec()
+                        if selection is not None:
+                            selections = selection.operations
+                    elif slot == "data":
+                        # An older tool may only have its already selected input.
+                        source_id = self.revisions.add(
+                            tool.tool_data, source_owner_uid=node.uid, graph_owned=True
+                        )
+                        rollback.callback(self.revisions.discard_unpublished, source_id)
+                    else:
+                        # Never substitute a current live input for a missing
+                        # historical one. Only the accepted table is available.
+                        spec = None
+                        inputs.clear()
+                        break
+                    inputs[slot] = PreviewInput(
+                        source_id,
+                        None
+                        if self.graph.has_revision(source_id)
+                        else self.revisions._captured_data(source_id),
+                        (*selections, *steps) if slot == "data" else selections,
+                    )
             key = self.revisions.add(
-                result, spec, source_owner_uid=node.uid, graph_owned=True
+                preview.data, spec, source_owner_uid=node.uid, graph_owned=True
             )
             rollback.callback(self.revisions.discard_unpublished, key)
-            self.graph.adopt_tool_preview(
-                node.uid,
-                source_id=source_id,
-                source=source,
-                operations=steps,
-                execution=settings,
-                preview=(key, self.revisions._captured_data(key)),
-                stale=tool.source_state != "fresh",
-            )
+            data = self.revisions._captured_data(key)
+            if spec is None:
+                # A partial fit has actual values but no reproducible calculation.
+                self.graph.adopt_checkpoint(node.uid, key, data)
+                self.graph.set_checkpoint_stale(
+                    node.uid, stale=tool.source_state != "fresh"
+                )
+            else:
+                self.graph.adopt_tool_preview(
+                    node.uid,
+                    inputs=inputs,
+                    operation=operation,
+                    execution=preview.settings,
+                    preview=(key, data),
+                    retain=preview.retain,
+                    stale=tool.source_state != "fresh",
+                )
             rollback.pop_all()
-        if source is not None and self.revisions.is_graph_owned(source_id):
-            self._retain_host_revision(source_id, node.uid)
+        for source in inputs.values():
+            if source.data is not None and self.revisions.is_graph_owned(
+                source.revision_id
+            ):
+                self._retain_host_revision(source.revision_id, node.uid)
         self._retain_host_revision(key, node.uid)
         self._tokens[node.uid] = node.snapshot_token
         return True

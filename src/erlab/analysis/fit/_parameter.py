@@ -1,4 +1,4 @@
-"""Fit a series of curves and select a model parameter."""
+"""Fit a series of curves and select model parameters."""
 
 import typing
 from collections.abc import Hashable, Mapping
@@ -48,13 +48,88 @@ def _parameter_inputs(
     }
 
 
+def _parameter_table(values: xr.DataArray, stderr: xr.DataArray) -> xr.DataArray:
+    """Combine raw parameters and errors, keeping only dimension coordinates."""
+    statistic = "statistic"
+    while statistic in values.dims:
+        statistic += "_"
+    table = xr.concat(
+        [values.reset_coords(drop=True), stderr.reset_coords(drop=True)],
+        dim=xr.IndexVariable(statistic, ["value", "stderr"]),
+        join="exact",
+    )
+    return table.transpose(..., statistic).rename("fit_parameters")
+
+
+def _parameter_output(
+    values: xr.DataArray,
+    stderr: xr.DataArray,
+    parameter: str,
+    output: typing.Literal["value", "stderr", "value_valid_stderr"],
+) -> xr.DataArray:
+    """Select a parameter without constructing a table for a single output."""
+    indexer = {values.dims[-1]: parameter}
+    values = values.sel(indexer, drop=True)
+    if output == "value":
+        return values.rename(f"{parameter}_values")
+    stderr = stderr.sel(indexer, drop=True)
+    valid = np.isfinite(stderr) & (stderr > 0)
+    if output == "stderr":
+        return stderr.where(valid).rename(f"{parameter}_stderr")
+    return values.where(np.isfinite(values) & valid).rename(f"{parameter}_values")
+
+
+def select_parameter(
+    table: xr.DataArray,
+    parameter: str,
+    *,
+    output: typing.Literal["value", "stderr", "value_valid_stderr"] = "value",
+) -> xr.DataArray:
+    """Select a parameter from a fit table without fitting the data again.
+
+    .. versionadded:: 3.31.0
+
+    Parameters
+    ----------
+    table
+        Table returned by :func:`fit_parameter` with ``parameter=None``.
+    parameter
+        Name of the fitted parameter.
+    output
+        ``"value"`` returns the fitted values. ``"stderr"`` returns only positive,
+        finite standard errors. ``"value_valid_stderr"`` keeps only finite
+        values with positive, finite standard errors for a weighted fit.
+
+    Returns
+    -------
+    xarray.DataArray
+        One value or standard error per curve. Masked entries are NaN.
+    """
+    if output not in ("value", "stderr", "value_valid_stderr"):
+        raise ValueError(f"Unknown fit parameter output {output!r}")
+    if table.ndim < 2:
+        raise ValueError("A fit table requires parameter and statistic dimensions")
+    if parameter not in table.get_index(table.dims[-2]):
+        raise ValueError(
+            f"The fit has no parameter {parameter!r}. "
+            "Select a parameter in the fitted model or fit a model with that parameter."
+        )
+    statistic = table.dims[-1]
+    return _parameter_output(
+        table.sel({statistic: "value"}, drop=True),
+        table.sel({statistic: "stderr"}, drop=True),
+        parameter,
+        output,
+    )
+
+
 def fit_parameter(
     data: xr.DataArray,
     dim: Hashable,
     *,
     model: lmfit.Model,
     params: Mapping[str, typing.Any],
-    parameter: str,
+    parameter: str | None = None,
     output: typing.Literal["value", "stderr", "value_valid_stderr"] = "value",
     broadcast_dim: Hashable | None = None,
     normalize: bool = False,
@@ -63,7 +138,7 @@ def fit_parameter(
     scale_covar: bool = True,
     max_nfev: int | None = None,
 ) -> xr.DataArray:
-    """Fit each curve along one dimension and return a parameter or its standard error.
+    """Fit each curve along one dimension and return one or all model parameters.
 
     .. versionadded:: 3.31.0
 
@@ -80,12 +155,14 @@ def fit_parameter(
         ``{"c0": 0.0, "c1": {"value": 1.0, "min": 0.0}}`` keeps the slope
         of a linear polynomial nonnegative.
     parameter
-        Name of the parameter to return.
+        Name of the parameter to return. Omit this argument to return a table
+        of all fitted values and standard errors for :func:`select_parameter`.
     output
         ``"value"`` returns the fitted values. ``"stderr"`` returns the standard
         errors and masks nonpositive or nonfinite errors. Use
         ``"value_valid_stderr"`` for a subsequent weighted fit. It keeps only
-        finite values with finite, positive standard errors.
+        finite values with finite, positive standard errors. For a table,
+        leave `output` at its default.
     broadcast_dim
         Dimension that labels lists or tuples of initial values or bounds in
         `params`. Supply one entry per coordinate in the same order as `data`.
@@ -109,7 +186,11 @@ def fit_parameter(
     Returns
     -------
     xarray.DataArray
-        One value or standard error per curve, with `dim` removed.
+        One value or standard error per curve, with `dim` removed. If `parameter`
+        is omitted, the last two dimensions of the result are ``param`` and
+        ``statistic``. The latter contains ``"value"`` and ``"stderr"`` without
+        masking. A trailing underscore distinguishes each new dimension from
+        an existing dimension with the same name.
     """
     if dim not in data.dims:
         raise ValueError(f"Model-fit dimension {dim!r} was not found in data")
@@ -117,13 +198,26 @@ def fit_parameter(
         raise ValueError("model-fit and broadcast dimensions must differ")
     if output not in ("value", "stderr", "value_valid_stderr"):
         raise ValueError(f"Unknown fit parameter output {output!r}")
+    if parameter is None and output != "value":
+        raise ValueError("A fit table requires output='value'")
     if max_nfev is not None and max_nfev <= 0:
         raise ValueError("max_nfev must be positive")
 
-    params = _parameter_inputs(params, data, broadcast_dim)
     if uncertainty is not None:
         uncertainty = uncertainty.broadcast_like(data)
-    if not isinstance(dim, str):
+    # xarray-lmfit reserves "param" for its coefficient dimension.
+    curve_dim = None
+    if parameter is None and "param" in data.dims and dim != "param":
+        curve_dim = "param_"
+        while curve_dim in data.dims or curve_dim in data.coords:
+            curve_dim += "_"
+        data = data.rename({"param": curve_dim})
+        if uncertainty is not None:
+            uncertainty = uncertainty.rename({"param": curve_dim})
+        if broadcast_dim == "param":
+            broadcast_dim = curve_dim
+    params = _parameter_inputs(params, data, broadcast_dim)
+    if not isinstance(dim, str) or dim == "param":
         # xarray sorts the fit dimension together with lmfit's string dimensions.
         # The fit consumes this axis, so only its temporary name needs to change.
         names = set(data.dims) | set(data.coords)
@@ -153,11 +247,11 @@ def fit_parameter(
         scale_covar=scale_covar,
         **({} if max_nfev is None else {"max_nfev": max_nfev}),
     )
-    values = fit.modelfit_coefficients.sel(param=parameter, drop=True)
-    if output == "value":
-        return values.rename(f"{parameter}_values")
-    stderr = fit.modelfit_stderr.sel(param=parameter, drop=True)
-    valid = np.isfinite(stderr) & (stderr > 0)
-    if output == "stderr":
-        return stderr.where(valid).rename(f"{parameter}_stderr")
-    return values.where(np.isfinite(values) & valid).rename(f"{parameter}_values")
+    if parameter is None:
+        table = _parameter_table(fit.modelfit_coefficients, fit.modelfit_stderr)
+        if curve_dim is not None:
+            table = table.rename({curve_dim: "param", "param": curve_dim})
+        return table
+    return _parameter_output(
+        fit.modelfit_coefficients, fit.modelfit_stderr, parameter, output
+    )

@@ -255,8 +255,34 @@ class _FitOperation(CallOperation):
         )
 
 
+class FitParameterSelectionOperation(CallOperation):
+    """Select a named output from an accepted set of fit results."""
+
+    op: typing.Literal["fit_parameter_selection"] = "fit_parameter_selection"
+    parameter: str = pydantic.Field(min_length=1)
+    output: typing.Literal["value", "stderr", "value_valid_stderr"] = "value"
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.fit.select_parameter,
+            args=(InputRef("data"), self.parameter),
+            kwargs={} if self.output == "value" else {"output": self.output},
+        )
+
+    def preferred_replay_output_name(self) -> str:
+        return "parameter_stderr" if self.output == "stderr" else "parameter_values"
+
+    def derivation_label(self) -> str:
+        label = {
+            "value": "values",
+            "stderr": "standard errors",
+            "value_valid_stderr": "values with valid standard errors",
+        }[self.output]
+        return f"Select {self.parameter!r} parameter {label}"
+
+
 class ModelFitOperation(_FitOperation):
-    """Fit a supported model and return one parameter value or standard error."""
+    """Fit a supported model and return the parameter table or a single output."""
 
     supported_models: typing.ClassVar[frozenset[str]] = frozenset(
         _MODEL_FIT_MODEL_NAMES
@@ -269,7 +295,7 @@ class ModelFitOperation(_FitOperation):
     parameters: dict[str, _ModelFitParameterSpec]
     method: str
     max_nfev: int | None = pydantic.Field(default=None, gt=0)
-    parameter: str
+    parameter: str | None
     output: typing.Literal["value", "stderr", "value_valid_stderr"] = "value"
     broadcast_dim: NullableProvenanceHashable = None
     normalize: bool = False
@@ -288,8 +314,10 @@ class ModelFitOperation(_FitOperation):
             raise ValueError("model-fit and broadcast dimensions must differ")
         if not self.method.strip():
             raise ValueError("model-fit method must not be empty")
-        if not self.parameter:
+        if self.parameter == "":
             raise ValueError("model-fit output parameter must not be empty")
+        if self.parameter is None and self.output != "value":
+            raise ValueError("A specific fit output requires a parameter name")
         if not self.parameters:
             raise ValueError("model-fit parameters must not be empty")
         if any(not name for name in self.parameters):
@@ -335,10 +363,14 @@ class ModelFitOperation(_FitOperation):
 
     @property
     def output_name(self) -> str:
+        if self.parameter is None:
+            return "fit_parameters"
         suffix = "stderr" if self.output == "stderr" else "values"
         return f"{self.parameter}_{suffix}"
 
     def preferred_replay_output_name(self) -> str:
+        if self.parameter is None:
+            return "fit_parameters"
         return "parameter_stderr" if self.output == "stderr" else "parameter_values"
 
     def preferred_replay_input_name(self) -> str:
@@ -404,6 +436,8 @@ class ModelFitOperation(_FitOperation):
         )
 
     def derivation_label(self) -> str:
+        if self.parameter is None:
+            return f"Fit {self.model} and collect parameter values and standard errors"
         if self.output == "stderr":
             output = "standard errors"
         elif self.output == "value_valid_stderr":

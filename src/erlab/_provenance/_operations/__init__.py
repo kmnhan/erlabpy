@@ -37,6 +37,7 @@ from erlab._provenance._operations._coordinates import (
     SwapDimsOperation,
 )
 from erlab._provenance._operations._core import (
+    FitParameterSelectionOperation,
     ModelFitOperation,
     ScriptCodeOperation,
     _model_fit_parameters_code,
@@ -86,6 +87,7 @@ __all__ = (
     "DropScalarCoordsOperation",
     "ExtensionRoutineOperation",
     "FillNaOperation",
+    "FitParameterSelectionOperation",
     "GaussianFilterOperation",
     "ImageDerivativeOperation",
     "ImageToolSelectionSourceBinding",
