@@ -379,18 +379,41 @@ many of the same operations and keep track of the manager history. For example:
 
   # Edit one element and record the change in Manager history
   tools[0][0, 0] = 0.0
-
-  # Replace data in the first window
-  tools[0].data = tools[0].assign_coords(time=tools[1].time)
   ```
 
+To update the same window and keep the calculation in its history, call
+`replace` on the window handle. Assigning the result to a Python variable
+alone leaves the window unchanged.
+
+```python
+h = tools[0]
+result = h + 1
+h.replace(result)
+```
+
+Use `snapshot()` on a handle or a calculated result when you need an editable
+{class}`xarray.DataArray`. A snapshot has independent values, coordinates and
+attributes. The Manager records the array you pass to `replace` as a new
+starting point. It cannot reconstruct the edits you made to that array.
+
+```python
+data = h.snapshot()
+data[0, 0] = 0.0
+h.replace(data)
+```
+
+For Dask arrays, `snapshot()` keeps the data lazy. `replace()` reads the
+values to protect the recorded result from later changes to the input.
+The window keeps the chunk sizes.
+
 ```{versionchanged} 3.31.0
+The console now provides `snapshot()` and `replace()`. Existing code that assigns
+`h.data = value` uses the same replacement path as `h.replace(value)`.
 A managed ImageTool captures incoming NumPy values and coordinates. An acquisition
 program can reuse its input buffer after the window opens. To publish the next
 scan to the same row, call {func}`erlab.interactive.imagetool.manager.replace_data`.
-To edit values in the console, assign to the row as shown above. Code that wrote
-to `slicer_area.data.values` or `tools[0].data.values` must use one of these
-edit paths so Manager can record the change.
+Code that wrote to `slicer_area.data.values` or `tools[0].data.values` must use
+one of these edit paths so the Manager can record the change.
 ```
 
 :::{tip}

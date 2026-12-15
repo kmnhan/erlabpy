@@ -687,6 +687,9 @@ def test_manager_console_handles_use_filtered_display_data(
         tools = manager_console.ToolsNamespace(manager)
         handle = tools[0]
         assert handle is not None
+        snapshot = handle.snapshot()
+        xr.testing.assert_identical(snapshot, expected)
+        snapshot[0, 0] = -100.0
         xr.testing.assert_identical(handle.data, expected)
         assert (
             handle._console_provenance_spec(
@@ -697,6 +700,8 @@ def test_manager_console_handles_use_filtered_display_data(
         )
 
         derived = handle + 1.0
+        edited = derived.snapshot()
+        edited[0, 0] = -100.0
         xr.testing.assert_identical(derived.data, expected + 1.0)
         spec = derived._console_provenance_spec(
             active_name="derived",
@@ -967,6 +972,110 @@ def test_tool_namespace_set_data_replaces_source(
 
         xr.testing.assert_identical(parent_tool.slicer_area.data, updated)
         qtbot.wait_until(lambda: child.source_state == "stale", timeout=5000)
+
+
+@pytest.mark.parametrize("use_setter", [False, True])
+def test_console_snapshot_starts_new_history_on_replace(
+    manager_context, use_setter
+) -> None:
+    data = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("x", "y"),
+        coords={"x": [0, 1], "y": [0, 1, 2], "angle": ("x", [2.0, 3.0])},
+        attrs={"sample": {"id": 1}},
+    )
+    data.x.attrs["scale"] = {"factor": 1.0}
+    with manager_context() as manager:
+        window = itool(data, manager=False, execute=False)
+        index = manager.add_imagetool(window, show=False)
+        tools = manager_console.ToolsNamespace(manager)
+        handle = tools[index]
+        assert handle is not None
+        node = manager._node_for_target(index)
+        token = node.snapshot_token
+        edited = handle.snapshot()
+        edited.values[0, 0] = -5.0
+        edited.angle.values[0] = 7.0
+        edited.attrs["sample"]["id"] = 2
+        edited.x.attrs["scale"]["factor"] = 2.0
+        xr.testing.assert_identical(handle.data, data)
+        assert node.snapshot_token == token
+
+        handle.replace(handle + 1.0)
+        assert node.provenance_spec is not None
+        xr.testing.assert_identical(handle.data, data + 1.0)
+        code = node.provenance_spec.display_code()
+        assert code is not None
+        replay = _exec_generated_code(code, {"data_0": data})
+        xr.testing.assert_identical(replay["data_0"], handle.data)
+        expected = edited.copy(deep=True)
+        if use_setter:
+            handle.data = edited
+        else:
+            handle.replace(edited)
+        edited.values[:] = 100.0
+        edited.angle.values[:] = 0.0
+        edited.attrs["sample"]["id"] = 3
+        assert manager.get_imagetool(index) is window
+        assert node.provenance_spec is None
+        xr.testing.assert_identical(handle.data, expected)
+        key = node.revision_id_for_role("source")
+        xr.testing.assert_identical(
+            manager._provenance_revisions.resolve_data(key), expected
+        )
+
+
+def test_console_replace_rejects_scalar_without_editing_window(manager_context) -> None:
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        window = itool(data, manager=False, execute=False)
+        index = manager.add_imagetool(window, show=False)
+        node = manager._node_for_target(index)
+        handle = ToolNamespace(node)
+        edits = []
+        window.slicer_area.sigDataEdited.connect(
+            lambda: edits.append(node.snapshot_token)
+        )
+        handle.replace(handle + 1.0)
+        token = node.snapshot_token
+        spec = node.provenance_spec
+        with pytest.raises(ValueError, match="No valid data for ImageTool"):
+            handle.replace(handle.mean())
+        assert node.snapshot_token == token
+        assert node.provenance_spec == spec
+        assert edits == [token]
+        xr.testing.assert_identical(handle.data, data + 1.0)
+
+
+def test_console_replace_captures_delayed_input(manager_context) -> None:
+    import dask.array as da
+    from dask import delayed
+    from dask.callbacks import Callback
+
+    values = np.arange(6.0).reshape(2, 3)
+    reads = 0
+
+    @delayed
+    def read():
+        nonlocal reads
+        reads += 1
+        return values
+
+    source = xr.DataArray(values.copy(), dims=("x", "y"))
+    lazy = source.copy(data=da.from_delayed(read(), values.shape, values.dtype))
+    with manager_context() as manager:
+        window = itool(source, manager=False, execute=False)
+        index = manager.add_imagetool(window, show=False)
+        handle = ToolNamespace(manager._node_for_target(index))
+        handle.replace(lazy)
+        values[:] = -1.0
+        with Callback(pretask=lambda *_: pytest.fail("Snapshot computed a chunk")):
+            snapshot = handle.snapshot()
+        assert snapshot.chunks == lazy.chunks
+        xr.testing.assert_identical(snapshot.compute(), source)
+        snapshot[0, 0] = 100.0
+        xr.testing.assert_identical(handle.data.compute(), source)
+        assert reads == 1
 
 
 def test_tool_namespace_set_data_item_marks_child_tools_stale(
@@ -5114,7 +5223,7 @@ def test_manager_reload_self_replacement_uses_recorded_source(
         tools = manager_console.ToolsNamespace(manager)
         tool = tools[0]
         assert tool is not None
-        tool.data = tool + 1.0
+        tool.replace(tool + 1.0)
         expected = data + 1.0
         xr.testing.assert_identical(manager.get_imagetool(0).slicer_area.data, expected)
 
@@ -5362,7 +5471,7 @@ def test_manager_console_replacement_updates_provenance_and_descendants(
         qtbot.wait_until(manager.console.isVisible, timeout=5000)
 
         manager.console._console_widget.execute(
-            "tools[0].data = tools[0].assign_coords(time=tools[1].time)"
+            "tools[0].replace(tools[0].assign_coords(time=tools[1].time))"
         )
         qtbot.wait_until(lambda: child.source_state == "stale", timeout=5000)
 

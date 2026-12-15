@@ -39,6 +39,9 @@ uses the reference angles. A separate correction target can have a
 different set of angles.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
+In the Manager console, `h.snapshot()` returns an editable copy and
+`h.replace(result)` updates the same window. The console still records
+some calculations as scripts.
 
 ## Migration status
 
@@ -204,6 +207,7 @@ correction are `7930e1b3e`. Fit2D parameter outputs are `05c88c8f7`.
 Fit2D parameter plots are `4e013189d`. DenoiseTool and MeshTool outputs
 are `5ce8ca963`. Workspace result storage is `a7264dc87`. Shared result
 declarations are `d677f91f5`. KspaceTool conversion is `5264a7dbb`.
+GoldTool is `8ec16a398`. The KspaceTool tutorial update is `b48f60fc4`.
 Documentation counts exclude this plan.
 
 | Change | Source added / removed | Tests added / removed | User guides added / removed |
@@ -238,6 +242,7 @@ Documentation counts exclude this plan.
 | KspaceTool conversion | 227 / 91 | 135 / 8 | 9 / 3 |
 | GoldTool model and outputs | 662 / 205 | 358 / 19 | 28 / 3 |
 | KspaceTool tutorial | 16 / 44 | 20 / 60 | 0 / 0 |
+| Console snapshots and replacement | 44 / 11 | 118 / 3 | 29 / 6 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -1164,12 +1169,36 @@ exercise separate targets and independent updates across workspace restore.
 The [tool tests](../../tests/interactive/test_fermiedge.py) cover worker
 completion, cancellation, input replacement and standalone files.
 
+### 28. Console snapshots and replacement (API complete)
+
+In the [console](../../src/erlab/interactive/imagetool/manager/_console.py),
+`h = tools[0]` identifies a live window. Assigning `result = h + 1` leaves
+that window unchanged. Calling `h.replace(result)` updates the window and
+keeps the calculation. The input is the revision used in the calculation.
+It cannot follow the result back to itself.
+
+Use `h.snapshot()` or `result.snapshot()` to edit an independent DataArray.
+For Dask arrays this preserves lazy evaluation. Passing a plain DataArray
+to `h.replace` starts a new history with a checkpoint. The Manager captures
+the values at replacement and preserves the chunk sizes. This prevents a
+later change to a delayed input from changing the displayed result.
+The existing `h.data` getter remains available. The setter delegates to
+`replace`. Use `h[key] = value` to record an item edit directly.
+
+The [console tests](../../tests/interactive/imagetool/manager/test_console.py)
+check editable copies, filtered inputs, executed Python, failed replacement,
+delayed inputs and Reload. The [workspace tests](../../tests/interactive/imagetool/manager/workspace/test_pending.py)
+cover both methods on a hidden window after reopening a workspace.
+The [Manager guide](../../docs/source/reference/gui/manager.md) shows when
+to use each method.
+
 ### Next work
 
 All built-in tools with declared ImageTool outputs now submit them to the
-graph. Check the remaining Manager writers and readers before removing
-compatibility paths. Start with console calculations and assignments.
-Cover live window handles, snapshots, repeated operands and item assignment.
+graph. Migrate console calculations and publication to the graph. Keep
+the API above. Capture ordered input revisions for each operation, including
+two uses of the same window before and after a replacement. Check copied
+Python, opening a result, replacement and item assignment together.
 Then check Refresh and Reload across mixed inputs and verify older workspace
 imports before switching the default reader and writer.
 
@@ -1324,7 +1353,7 @@ may serve a legacy reader. It must never choose the inputs for a migrated action
 | Other transforms | Keep coordinate order cleanup with the schema-v2 reader until its retirement. |
 | Selections, filters and metadata | Preserve cursor selection, binning, associated coordinates and dimension order. Record accepted filters separately from source data. A preview leaves the accepted result intact. Restore an editable group from any member. Paste and edit affect only the selected branch. |
 | File, notebook, server and watched inputs | Capture each replacement once with its effective metadata and display filter. Preserve file selections across Dataset, DataTree and sequence loads. A growing acquisition must remain responsive during slicing and publication. |
-| Console | A window handle is live. A calculated result retains its inputs. Editing a `.data` snapshot is independent. Item assignment records an edit. Assigning a plain array creates a checkpoint. Assigning a recorded result preserves its history. Cover `xr`, `era`, repeated operands and `tools.apply`. |
+| Console | A window handle is live. A calculated result retains its inputs. Edits to the copy from `snapshot()` stay in the copy. Item assignment records an edit. `replace()` captures a plain array or preserves the history of a recorded result. Cover `xr`, `era`, repeated operands and `tools.apply`. |
 | ToolWindows and figures | A tool edits durable recipes for its outputs. Changing a ktool conversion offset can make an output stale. Restoring it clears that cause. An overlay has no effect. Closing the editor preserves replay. Figure Composer can reference ftool without adding a data edge. |
 | Fits and extension completion | Publish only a result that still matches its submitted inputs and settings. Cover out-of-order completion and deferred worker results. Keep approvals tied to the recorded owner. |
 | History, status and workspace readers | Derive badges, availability and next inputs from the same graph. Preserve grouped edits, filter order, file versions, layout and Auto across save and reopen. A copied branch follows its own windows and retains external references. Restore a failed workspace replacement with its queued updates. |

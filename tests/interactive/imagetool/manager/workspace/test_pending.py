@@ -2851,9 +2851,11 @@ def test_manager_persistence_view_materializes_hidden_memory_payload(
         xr.testing.assert_identical(persistence.data, data)
 
 
+@pytest.mark.parametrize("action", ["data", "snapshot", "replace"])
 def test_manager_console_namespace_materializes_hidden_memory_payload(
     qtbot,
     tmp_path,
+    action,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -2881,7 +2883,11 @@ def test_manager_console_namespace_materializes_hidden_memory_payload(
         assert wrapper.pending_workspace_memory_payload is not None
 
         namespace = manager_console.ToolNamespace(wrapper)
-        loaded = namespace.data
+        if action == "replace":
+            data = data + 1
+            namespace.replace(data)
+            assert wrapper.pending_workspace_memory_payload is None
+        loaded = namespace.snapshot() if action == "snapshot" else namespace.data
 
         assert wrapper.pending_workspace_memory_payload is None
         np.testing.assert_array_equal(loaded.values, data.values)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from erlab._provenance._checkpoint import checkpoint_data, editable_data
 from erlab._provenance._code import (
     _SCRIPT_REPLAY_ALLOWED_BUILTINS,
     _expression_receiver_code,
@@ -845,6 +846,16 @@ class _ConsoleDataHandleBase:
     def data(self) -> xr.DataArray:
         raise NotImplementedError
 
+    def snapshot(self) -> xr.DataArray:
+        """Return an editable copy of the displayed data or calculated result.
+
+        .. versionadded:: 3.31.0
+
+        Changes to the values, coordinates and attributes stay in the copy.
+        Use :meth:`ToolNamespace.replace` to send the edited array to a window.
+        """
+        return editable_data(self.data)
+
     @property
     def _console_tools(self) -> ToolsNamespace | None:
         raise NotImplementedError
@@ -1185,8 +1196,8 @@ class ToolNamespace(_ConsoleDataHandleBase):
     that are ImageTools are also ``ToolNamespace`` handles; child rows that are
     analysis tools are navigable manager-row handles. The handle delegates DataArray
     attributes, methods, operators, and supported ERLab calls to the underlying array
-    while preserving provenance for derived results. ``.data`` remains exact current
-    :class:`xarray.DataArray` access for compatibility and is not provenance-aware.
+    while preserving provenance for derived results. Use :meth:`snapshot` for an
+    editable :class:`xarray.DataArray` and :meth:`replace` to update the window.
 
     Examples
     --------
@@ -1194,13 +1205,16 @@ class ToolNamespace(_ConsoleDataHandleBase):
 
       >>> tools[0] - tools[1]
 
-    - Access the current DataArray of an ImageTool:
+    - Update a window and record the calculation:
 
-      >>> tools[1].data
+      >>> h = tools[1]
+      >>> h.replace(h + 1)
 
-    - Setting a new DataArray:
+    - Edit a copy and send the new values to the same window:
 
-      >>> tools[1].data = new_data
+      >>> data = h.snapshot()
+      >>> data[0] = 0
+      >>> h.replace(data)
 
     """
 
@@ -1256,6 +1270,19 @@ class ToolNamespace(_ConsoleDataHandleBase):
 
     @data.setter
     def data(self, value: xr.DataArray | _ConsoleDataHandleBase) -> None:
+        self.replace(value)
+
+    def replace(self, value: xr.DataArray | _ConsoleDataHandleBase) -> None:
+        """Replace the data in this ImageTool and keep the same window.
+
+        .. versionadded:: 3.31.0
+
+        A console result keeps its calculation history. A plain
+        :class:`xarray.DataArray` starts a new history with the supplied values.
+        Replacement captures lazy values and keeps their chunk sizes.
+        Assigning to ``h.data`` has the same effect as calling ``h.replace(value)``.
+        """
+        area = self.tool.slicer_area
         manager = self._wrapper.manager
         provenance_spec = None
         source_owners: set[str] = set()
@@ -1295,11 +1322,17 @@ class ToolNamespace(_ConsoleDataHandleBase):
                         for script_input in provenance_spec.replay_inputs
                     )
                 )
-                self._wrapper.set_detached_provenance(
-                    provenance_spec,
-                    replay_source_data=None,
-                )
-            self.tool.slicer_area.replace_source_data(raw_value, emit_edited=True)
+            # A delayed input can still read a caller's mutable buffer. Give the
+            # window the same fixed values as the recorded revision.
+            if isinstance(raw_value, xr.DataArray):
+                raw_value = checkpoint_data(raw_value)
+            self._wrapper.replace_with_detached_data(
+                raw_value,
+                provenance_spec,
+                replay_source_data=None,
+                materialize=False,
+            )
+            area.sigDataEdited.emit()
 
     @property
     def children(self) -> _ToolChildren:
