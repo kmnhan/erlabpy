@@ -381,14 +381,11 @@ many of the same operations and keep track of the manager history. For example:
   tools[0][0, 0] = 0.0
   ```
 
-To update the same window and keep the calculation in its history, call
-`replace` on the window handle. Assigning the result to a Python variable
-alone leaves the window unchanged.
+Assigning `result = tools[0] + 1` leaves window 0 unchanged. To add 1 to each
+value in that window and keep the calculation in its history, use `replace`.
 
 ```python
-h = tools[0]
-result = h + 1
-h.replace(result)
+tools[0].replace(tools[0] + 1)
 ```
 
 Use `snapshot()` on a handle or a calculated result when you need an editable
@@ -397,9 +394,9 @@ attributes. The Manager records the array you pass to `replace` as a new
 starting point. It cannot reconstruct the edits you made to that array.
 
 ```python
-data = h.snapshot()
-data[0, 0] = 0.0
-h.replace(data)
+edited = tools[0].snapshot()
+edited[-1] = 0
+tools[0].replace(edited)
 ```
 
 For Dask arrays, `snapshot()` keeps the data lazy. `replace()` reads the
@@ -408,7 +405,7 @@ The window keeps the chunk sizes.
 
 ```{versionchanged} 3.31.0
 The console now provides `snapshot()` and `replace()`. Existing code that assigns
-`h.data = value` uses the same replacement path as `h.replace(value)`.
+`tools[0].data = value` uses the same replacement path as `tools[0].replace(value)`.
 A managed ImageTool captures incoming NumPy values and coordinates. An acquisition
 program can reuse its input buffer after the window opens. To publish the next
 scan to the same row, call {func}`erlab.interactive.imagetool.manager.replace_data`.

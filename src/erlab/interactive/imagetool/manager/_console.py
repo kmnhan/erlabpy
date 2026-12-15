@@ -1207,14 +1207,13 @@ class ToolNamespace(_ConsoleDataHandleBase):
 
     - Update a window and record the calculation:
 
-      >>> h = tools[1]
-      >>> h.replace(h + 1)
+      >>> tools[0].replace(tools[0] + 1)
 
     - Edit a copy and send the new values to the same window:
 
-      >>> data = h.snapshot()
-      >>> data[0] = 0
-      >>> h.replace(data)
+      >>> edited = tools[0].snapshot()
+      >>> edited[-1] = 0
+      >>> tools[0].replace(edited)
 
     """
 
@@ -1280,7 +1279,7 @@ class ToolNamespace(_ConsoleDataHandleBase):
         A console result keeps its calculation history. A plain
         :class:`xarray.DataArray` starts a new history with the supplied values.
         Replacement captures lazy values and keeps their chunk sizes.
-        Assigning to ``h.data`` has the same effect as calling ``h.replace(value)``.
+        Assigning ``tools[0].data = value`` also calls ``tools[0].replace(value)``.
         """
         area = self.tool.slicer_area
         manager = self._wrapper.manager
@@ -2337,20 +2336,20 @@ class _JupyterConsoleWidget(qtconsole.inprocess.QtInProcessRichJupyterWidget):
             f"{self._kernel_banner_default}"
             "Drag a row here to insert its tools[...] expression.\n\n"
             "\033[1m* Inspect ImageTools\033[0m\n"
-            "  h = tools[0]           # Window 0\n"
-            "  h.children             # Use h.children[0] for the first child\n"
-            "  tools.selected         # Selected windows\n"
-            "  h.data                 # Displayed DataArray\n"
-            "  tools.selected_data    # Selected DataArrays\n"
-            "  h.show()               # Hide with h.hide()\n"
+            "  tools                           # List windows and indices\n"
+            "  tools[0].data                   # Data displayed in window 0\n"
+            "  tools[0].children               # List child rows\n"
+            "  tools.selected                  # Selected windows\n"
+            "  tools.selected_data             # Selected DataArrays\n"
+            "  tools[0].show()                 # Hide with tools[0].hide()\n"
             "\033[1m* Keep calculation history\033[0m\n"
-            "  h - tools[1]           # Open in a new window\n"
-            "  h.replace(h + 1)       # Update the same window\n"
-            "  h[0] = 0               # Record an edit\n"
+            "  tools[0] - tools[1]             # Open in a new window\n"
+            "  tools[0].replace(tools[0] + 1)  # Add 1 in window 0\n"
+            "  tools[0][0, 0] = 0              # Edit one value in a 2D array\n"
             "\033[1m* Edit an independent copy\033[0m\n"
-            "  data = h.snapshot()\n"
-            "  data[-1] = 0           # The window stays unchanged\n"
-            "  h.replace(data)        # Start a new history\n"
+            "  edited = tools[0].snapshot()\n"
+            "  edited[-1] = 0                  # Only the copy changes\n"
+            "  tools[0].replace(edited)        # Start a new history in window 0\n"
         )
 
     @kernel_banner.setter

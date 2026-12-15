@@ -194,7 +194,9 @@ def test_manager_console(
         manager.toggle_console()
         qtbot.wait_until(manager.console.isVisible, timeout=5000)
         console = manager.console._console_widget
-        qtbot.wait_until(lambda: "h.replace(data)" in console._control.toPlainText())
+        qtbot.wait_until(
+            lambda: "tools[0].replace(edited)" in console._control.toPlainText()
+        )
         banner = console._control.toPlainText()
 
         def _get_last_output_contents():
@@ -264,17 +266,16 @@ def test_manager_console(
 
         # Run the examples from the startup help in the embedded console.
         for command in (
-            "h = tools[0]",
-            "h.replace(h + 1)",
-            "data = h.snapshot()",
-            "data[-1] = 0",
+            "tools[0].replace(tools[0] + 1)",
+            "edited = tools[0].snapshot()",
+            "edited[-1] = 0",
         ):
             assert command in banner
             console.execute(command)
         window = manager.get_imagetool(0)
         xr.testing.assert_identical(window.slicer_area.data, data + 1)
         assert manager._node_for_target(0).provenance_spec is not None
-        console.execute("h.replace(data)")
+        console.execute("tools[0].replace(edited)")
         expected = data + 1
         expected[-1] = 0
         xr.testing.assert_identical(window.slicer_area.data, expected)

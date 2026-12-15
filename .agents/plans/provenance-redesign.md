@@ -39,8 +39,8 @@ uses the reference angles. A separate correction target can have a
 different set of angles.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
-In the Manager console, `h.snapshot()` returns an editable copy and
-`h.replace(result)` updates the same window. The console still records
+In the Manager console, `tools[0].snapshot()` returns an editable copy and
+`tools[0].replace(result)` updates window 0. The console still records
 some calculations as scripts.
 
 ## Migration status
@@ -1172,18 +1172,19 @@ completion, cancellation, input replacement and standalone files.
 ### 28. Console snapshots and replacement (API complete)
 
 In the [console](../../src/erlab/interactive/imagetool/manager/_console.py),
-`h = tools[0]` identifies a live window. Assigning `result = h + 1` leaves
-that window unchanged. Calling `h.replace(result)` updates the window and
-keeps the calculation. The input is the revision used in the calculation.
-It cannot follow the result back to itself.
+`tools` lists the available windows and their indices. The startup examples
+use `tools[0]` directly. Assigning `result = tools[0] + 1` leaves window 0
+unchanged. Calling `tools[0].replace(result)` updates that window and
+keeps the calculation. The input stays bound to the revision used for
+the calculation, so the result cannot depend on itself.
 
-Use `h.snapshot()` or `result.snapshot()` to edit an independent DataArray.
+Use `tools[0].snapshot()` or `result.snapshot()` to edit an independent DataArray.
 For Dask arrays this preserves lazy evaluation. Passing a plain DataArray
-to `h.replace` starts a new history with a checkpoint. The Manager captures
+to `tools[0].replace` starts a new history with a checkpoint. The Manager captures
 the values at replacement and preserves the chunk sizes. This prevents a
 later change to a delayed input from changing the displayed result.
-The existing `h.data` getter remains available. The setter delegates to
-`replace`. Use `h[key] = value` to record an item edit directly.
+The existing `tools[0].data` getter remains available. The setter delegates
+to `replace`. Use `tools[0][key] = value` to record an item edit directly.
 
 The [console tests](../../tests/interactive/imagetool/manager/test_console.py)
 check editable copies, filtered inputs, executed Python, failed replacement,
