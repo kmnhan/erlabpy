@@ -7738,9 +7738,20 @@ def test_graph_update_through_a_legacy_script(manager_context, qtbot, command):
         xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 10) * 2 + 3)
 
 
-def test_graph_reload_shares_file_with_legacy_script(
-    manager_context, qtbot, tmp_path, monkeypatch
-):
+def _mixed_update_state(manager, nodes):
+    graph = manager._operations.graph
+    return tuple(
+        (
+            graph.current_revision(node.uid),
+            node.snapshot_token,
+            node.source_state,
+            manager.dependency_status_for_uid(node.uid),
+        )
+        for node in nodes
+    )
+
+
+def _open_mixed_sum(manager, qtbot, monkeypatch, path):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     scan = xr.DataArray(
@@ -7749,51 +7760,245 @@ def test_graph_reload_shares_file_with_legacy_script(
         coords={"x": np.arange(3.0), "y": np.arange(4.0)},
         name="scan",
     )
-    path = tmp_path / "scan.h5"
     scan.to_netcdf(path, engine="h5netcdf")
+    handler = _MultiFileHandler(
+        manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+    )
+    with qtbot.waitSignal(handler.sigFinished):
+        handler.start()
+    script_index = show_legacy_script_result(
+        manager,
+        scan * 2,
+        (0,),
+        operation_label="Double",
+        operation_code="derived = data_0 * 2",
+    )
+    tools = ToolsNamespace(manager)
+    tools.itool(tools[script_index] + tools[0], manager=True, execute=False)
+    changed = (scan + 10).assign_coords(x=scan.x + 0.5)
+    replacement = path.with_name("changed.h5")
+    changed.to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
+
+    graph = manager._operations.graph
+    read_file = graph._read_file
+    reads = []
+
+    def read(source, call):
+        reads.append(source.path)
+        return read_file(source, call)
+
+    monkeypatch.setattr(graph, "_read_file", read)
+    return tools, scan, changed, reads
+
+
+@pytest.mark.parametrize("choice", ["cancel", "new"])
+def test_graph_reload_shares_file_with_legacy_script(
+    manager_context, qtbot, tmp_path, monkeypatch, choice
+):
+    path = tmp_path / "scan.h5"
     with manager_context() as manager:
-        handler = _MultiFileHandler(
-            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(handler.sigFinished):
-            handler.start()
-        script_index = show_legacy_script_result(
-            manager,
-            scan * 2,
-            (0,),
-            operation_label="Double",
-            operation_code="derived = data_0 * 2",
-        )
-        tools = ToolsNamespace(manager)
-        tools.itool(tools[script_index] + tools[0], manager=True, execute=False)
-        legacy = manager._node_for_target(script_index)
-        output = manager._node_for_target(2)
-        changed = (scan + 10).rename("scan")
-        replacement = tmp_path / "changed.h5"
-        changed.to_netcdf(replacement, engine="h5netcdf")
-        replacement.replace(path)
-
+        tools, scan, changed, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
         graph = manager._operations.graph
-        read_file = graph._read_file
-        reads = []
-
-        def read(source, call):
-            reads.append(source.path)
-            return read_file(source, call)
-
-        monkeypatch.setattr(graph, "_read_file", read)
+        nodes = [manager._node_for_target(i) for i in range(3)]
+        source, legacy, output = nodes
         assert manager._operations.update(output.uid)
         assert not reads
         xr.testing.assert_equal(output.slicer_area.displayed_data, scan * 3)
-        assert manager._operations.update(output.uid, reload=True)
+        before = _mixed_update_state(manager, nodes)
+        saved_revisions = graph.revision_ids, manager._provenance_revisions.revision_ids
+        prompts = []
+        decision = choice
+
+        def choose(details):
+            # If the Manager prompts separately for a prerequisite, allow
+            # that step so we reach the decision about the final result.
+            names = {name for name, _ in details}
+            prompts.append((names, _mixed_update_state(manager, nodes)))
+            return decision if output.display_text in names else "replace"
+
+        monkeypatch.setattr(
+            manager._lineage_controller, "_prompt_incompatible_reload_commit", choose
+        )
+        published = set()
+        assert manager._operations.update(
+            output.uid, reload=True, reloaded_uids=published
+        ) == (choice == "new")
         assert reads == [str(path)]
+        assert _mixed_update_state(manager, nodes) == before
+        assert prompts == [({node.display_text for node in nodes}, before)]
+        assert not published.intersection(node.uid for node in nodes)
+        for factor, node in enumerate(nodes, 1):
+            xr.testing.assert_equal(node.slicer_area.displayed_data, scan * factor)
+        if choice == "cancel":
+            assert manager.ntools == 3
+            assert (
+                graph.revision_ids,
+                manager._provenance_revisions.revision_ids,
+            ) == saved_revisions
+        else:
+            assert manager.ntools == 4
+            fork = manager._node_for_target(3)
+            assert not graph.followed_entries(fork.uid)
+            xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 3)
+            # The original windows still contain the old values. The fork
+            # must use its own file revision and saved script result.
+            assert manager._operations.update(fork.uid)
+            xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 3)
+            assert _mixed_update_state(manager, nodes) == before
+            assert reads == [str(path)]
+
+        decision = "replace"
+        assert manager._operations.update(
+            output.uid, reload=True, reloaded_uids=published
+        )
+        assert reads == [str(path), str(path)]
+        assert published.issuperset(node.uid for node in nodes)
+        xr.testing.assert_equal(source.slicer_area.displayed_data, changed)
         xr.testing.assert_equal(output.slicer_area.displayed_data, changed * 3)
         xr.testing.assert_equal(legacy.slicer_area.displayed_data, changed * 2)
-        assert not graph.is_stale(output.uid)
+        assert not any(graph.is_stale(node.uid) for node in nodes)
+
+        def check_inputs():
+            QtWidgets.QApplication.processEvents()
+            qtbot.wait_until(lambda: not manager._interaction_gate.pending_keys)
+            assert manager.dependency_status_for_uid(legacy.uid) == "current"
+            assert manager.dependency_status_for_uid(output.uid) == "current"
+            (item,) = legacy.provenance_spec.replay_inputs
+            assert item.revision_id == graph.current_revision(source.uid)
+            assert item.node_snapshot_token == source.snapshot_token_for_role(
+                item.data_role
+            )
+
+        check_inputs()
+        if choice == "cancel":
+            return
+
+        workspace = tmp_path / "mixed.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        source, legacy, output, fork = (manager._node_for_target(i) for i in range(4))
+        check_inputs()
+        # Changing the original scan updates only its live consumers.
+        latest = changed + 100
+        tools[0].replace(latest)
+        qtbot.wait_until(lambda: graph.is_stale(output.uid))
+        assert not graph.is_stale(fork.uid)
+        assert manager._operations.update(output.uid)
+        check_inputs()
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, latest * 2)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, latest * 3)
+        assert manager._operations.update(fork.uid)
+        assert not graph.followed_entries(fork.uid)
+        xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 3)
+
+        copied = []
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["doubled"] = tools.checkpoint(key)
+            return "doubled"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._set_metadata_node(fork)
+        manager._metadata_copy_full_action.trigger()
+        xr.testing.assert_equal(inputs["doubled"], changed * 2)
+        replay = _exec_generated_code(copied.pop(), inputs)
+        xr.testing.assert_equal(
+            replay[manager._operations.output_name(fork.uid)], changed * 3
+        )
 
 
-def test_graph_refresh_through_legacy_script_with_stale_input(manager_context, qtbot):
+@pytest.mark.parametrize("select_script", [True, False])
+def test_grouped_reload_stages_shared_script_with_both_results(
+    manager_context, qtbot, tmp_path, monkeypatch, select_script
+):
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools, scan, changed, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        tools.itool(tools[1] * 2, manager=True, execute=False)
+        nodes = [manager._node_for_target(i) for i in range(4)]
+        source, doubled, total, quadrupled = nodes
+        graph = manager._operations.graph
+        assert graph.followed_entries(total.uid) == {doubled.uid, source.uid}
+        assert graph.followed_entries(quadrupled.uid) == {doubled.uid}
+        before = _mixed_update_state(manager, nodes)
+        store = manager._provenance_revisions
+        revisions = graph.revision_ids, store.revision_ids
+        names = {node.display_text for node in nodes}
+        prompts = []
+
+        def choose(details):
+            affected = {name for name, _ in details}
+            prompts.append((affected, _mixed_update_state(manager, nodes)))
+            return choice if quadrupled.display_text in affected else "replace"
+
+        monkeypatch.setattr(
+            manager._lineage_controller, "_prompt_incompatible_reload_commit", choose
+        )
+        # Leave the file unselected. Open as New must fork the selected
+        # script or, if only its two results are selected, both results.
+        selected = [total.index, quadrupled.index]
+        if select_script:
+            selected.insert(0, doubled.index)
+        for choice in ("cancel", "new", "replace"):
+            manager.tree_view.clearSelection()
+            select_tools(manager, selected)
+            manager.reload_selected()
+            QtWidgets.QApplication.processEvents()
+            assert reads == [str(path)]
+            assert prompts == [(names, before)]
+            reads.clear()
+            prompts.clear()
+            if choice != "replace":
+                assert _mixed_update_state(manager, nodes) == before
+            for factor, node in enumerate(nodes, 1):
+                expected = changed if choice == "replace" else scan
+                xr.testing.assert_equal(
+                    node.slicer_area.displayed_data, expected * factor
+                )
+            if choice == "cancel":
+                assert manager.ntools == 4
+                assert (graph.revision_ids, store.revision_ids) == revisions
+                continue
+            if not select_script:
+                assert manager.ntools == 6
+                for index, factor in [(4, 3), (5, 4)]:
+                    fork = manager._node_for_target(index)
+                    assert not graph.followed_entries(fork.uid)
+                    xr.testing.assert_equal(
+                        fork.slicer_area.displayed_data, changed * factor
+                    )
+                continue
+            assert manager.ntools == 5
+            fork = manager._node_for_target(4)
+            xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 2)
+            (recorded,) = fork.provenance_spec.replay_inputs
+            assert not recorded.follow_source
+            assert recorded.revision_id != graph.current_revision(source.uid)
+            xr.testing.assert_equal(store.resolve_data(recorded.revision_id), changed)
+
+        assert not any(graph.is_stale(node.uid) for node in nodes)
+        assert all(
+            manager.dependency_status_for_uid(node.uid) == "current"
+            for node in nodes[1:]
+        )
+
+
+@pytest.mark.parametrize("failure", ["install", "provenance"])
+def test_graph_refresh_through_legacy_script_with_stale_input(
+    manager_context, qtbot, monkeypatch, failure
+):
+    from erlab.interactive._code_trust._application import save_document_trust
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
 
     data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     with manager_context() as manager:
@@ -7809,19 +8014,131 @@ def test_graph_refresh_through_legacy_script_with_stale_input(manager_context, q
         )
         tools.itool(tools[script_index] + 3, manager=True, execute=False)
         graph = manager._operations.graph
-        intermediate = manager._node_for_target(1)
-        legacy = manager._node_for_target(script_index)
-        output = manager._node_for_target(3)
+        nodes = [manager._node_for_target(i) for i in range(4)]
+        source, intermediate, legacy, output = nodes
         tools[0].replace(data + 10)
         qtbot.wait_until(lambda: graph.is_stale(output.uid))
         assert graph.is_stale(intermediate.uid)
         assert graph.is_stale(legacy.uid)
 
+        controller = manager._workspace_controller
+        if failure == "provenance":
+            # A signed workspace checks the edited manifest on context exit.
+            signed, stored = save_document_trust(
+                manager._workspace_state.code_trust,
+                current_workspace_code_trust_manifest(manager),
+            )
+            assert stored
+            controller._set_workspace_code_trust(signed)
+        trust = manager._workspace_state.code_trust
+        before = _mixed_update_state(manager, nodes)
+        store = manager._provenance_revisions
+        revisions = graph.revision_ids, store.revision_ids
+        old_inputs = legacy.provenance_spec.replay_inputs
+        adopt = store.adopt_result
+
+        def fail_after_install(*_args, **_kwargs):
+            xr.testing.assert_equal(legacy.slicer_area.displayed_data, (data + 10) * 4)
+            xr.testing.assert_equal(
+                output.slicer_area.displayed_data, (data + 10) * 4 + 3
+            )
+            raise OSError("Failed to install the last result")
+
+        def fail_last_row(revision_id, array, spec, owner):
+            adopt(revision_id, array, spec, owner)
+            if owner == output.uid:
+                fail_after_install()
+
+        with monkeypatch.context() as patch:
+            if failure == "provenance":
+                patch.setattr(
+                    controller, "_commit_provenance_change", fail_after_install
+                )
+            else:
+                patch.setattr(store, "adopt_result", fail_last_row)
+            with pytest.raises(OSError, match="last result"):
+                graph.refresh(output.uid)
+
+        QtWidgets.QApplication.processEvents()
+        assert manager._workspace_state.code_trust == trust
+        assert _mixed_update_state(manager, nodes) == before
+        assert (graph.revision_ids, store.revision_ids) == revisions
+        assert legacy.provenance_spec.replay_inputs == old_inputs
+        xr.testing.assert_equal(store.resolve_data(old_inputs[0].revision_id), data * 2)
+        xr.testing.assert_equal(
+            tools.checkpoint(graph.current_revision(legacy.uid)), data * 4
+        )
+        xr.testing.assert_equal(source.slicer_area.displayed_data, data + 10)
+        xr.testing.assert_equal(intermediate.slicer_area.displayed_data, data * 2)
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, data * 4)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, data * 4 + 3)
+
         assert manager._operations.update(output.uid, reload=False)
+        xr.testing.assert_equal(
+            intermediate.slicer_area.displayed_data, (data + 10) * 2
+        )
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, (data + 10) * 4)
         xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 10) * 4 + 3)
         assert not graph.is_stale(output.uid)
         assert not graph.is_stale(legacy.uid)
         assert not graph.is_stale(intermediate.uid)
+
+
+@pytest.mark.parametrize("command", ["refresh", "reload"])
+def test_failed_update_through_legacy_script_retains_stale_inputs(
+    manager_context, qtbot, monkeypatch, command
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(60.0).reshape(3, 4, 5), dims=("x", "y", "z"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        script_index = show_legacy_script_result(
+            manager,
+            scan * 4,
+            (1,),
+            operation_label="Double",
+            operation_code="derived = data_1 * 2",
+        )
+        tools.itool(tools[script_index].isel(x=2), manager=True, execute=False)
+        nodes = [manager._node_for_target(i) for i in range(4)]
+        source, intermediate, legacy, output = nodes
+        graph = manager._operations.graph
+        # The first two calculations still work. Only the final cut is invalid.
+        short = (scan + 10).isel(x=slice(2))
+        tools[0].replace(short)
+        qtbot.wait_until(lambda: graph.is_stale(output.uid))
+        assert all(graph.is_stale(node.uid) for node in nodes[1:])
+        before = _mixed_update_state(manager, nodes)
+        saved_revisions = graph.revision_ids, manager._provenance_revisions.revision_ids
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda _: "replace",
+        )
+        with pytest.raises(IndexError):
+            getattr(graph, command)(output.uid)
+        assert _mixed_update_state(manager, nodes) == before
+        assert (
+            graph.revision_ids,
+            manager._provenance_revisions.revision_ids,
+        ) == saved_revisions
+        xr.testing.assert_equal(source.slicer_area.displayed_data, short)
+        xr.testing.assert_equal(intermediate.slicer_area.displayed_data, scan * 2)
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, scan * 4)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, (scan * 4).isel(x=2))
+
+        changed = scan + 20
+        tools[0].replace(changed)
+        assert manager._operations.update(output.uid, reload=command == "reload")
+        xr.testing.assert_equal(intermediate.slicer_area.displayed_data, changed * 2)
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, changed * 4)
+        xr.testing.assert_equal(
+            output.slicer_area.displayed_data, (changed * 4).isel(x=2)
+        )
+        assert not any(graph.is_stale(node.uid) for node in nodes)
 
 
 def test_input_details_and_dependents_follow_a_pending_rebind(

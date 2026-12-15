@@ -3861,15 +3861,23 @@ def test_refresh_interpolation_from_a_stale_source_linked_child(
     result._set_source_auto_update(True)
 
     changed = (original + 100).rename(original.name)
-    source.slicer_area.replace_source_data(changed)
+    # The child can accept these axes, but the downstream grid needs x and y.
+    source.slicer_area.replace_source_data(changed.rename({"x": "u", "y": "v"}))
     qtbot.wait_until(lambda: child.source_state == "stale")
     assert result.source_state == "stale"
     assert graph.auto_blockers(result.uid) == {child_uid}
     assert graph.current_revision(result.uid) == before
+    child_before = graph.current_revision(child_uid)
     with monkeypatch.context() as failed:
-        failed.setattr(child, "_update_from_parent_source", lambda: False)
+        error = Mock()
+        failed.setattr(erlab.interactive.utils.MessageDialog, "critical", error)
         assert not manager._operations.update(result.uid)
-        assert graph.current_revision(result.uid) == before
+        error.assert_called_once()
+    assert graph.current_revision(child_uid) == child_before
+    assert graph.current_revision(result.uid) == before
+    assert child.source_state == result.source_state == "stale"
+    assert graph.auto_blockers(result.uid) == {child_uid}
+    source.slicer_area.replace_source_data(changed)
     manager._set_metadata_node(result)
     manager.refresh_revision_button.click()
     assert child.source_state == result.source_state == "fresh"
@@ -4105,10 +4113,7 @@ def test_bound_replacement_rejects_unconfirmed_history(
     xr.testing.assert_identical(child.current_source_data(), changed)
 
 
-@pytest.mark.parametrize("choice", ["replace", "new", "cancel"])
-def test_grouped_reload_through_legacy_slice(
-    qtbot, manager_context, tmp_path, monkeypatch, choice
-):
+def _open_legacy_slice(qtbot, manager, path, *, auto):
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
     scan = xr.DataArray(
@@ -4118,26 +4123,34 @@ def test_grouped_reload_through_legacy_slice(
         name="scan",
     )
     changed = (scan * 2).assign_coords(x=[0.0, 1.5, 3.0]).rename("scan")
-    cut = scan.isel(z=1)
-    grid = cut.isel(x=[0, 2]).rename("grid")
-    path = tmp_path / "scan.h5"
     scan.to_netcdf(path, engine="h5netcdf")
+    handler = _MultiFileHandler(
+        manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+    )
+    with qtbot.waitSignal(handler.sigFinished):
+        handler.start()
+    source = manager._node_for_target(0)
+    uid = manager.add_imagetool_child(
+        itool(scan.isel(z=1), manager=False, execute=False),
+        source.index,
+        show=False,
+        source_spec=public_data(IselOperation(kwargs={"z": 1})),
+        source_auto_update=auto,
+    )
+    return source, manager._child_node(uid), scan, changed
+
+
+@pytest.mark.parametrize("choice", ["replace", "new", "cancel"])
+def test_grouped_reload_through_legacy_slice(
+    qtbot, manager_context, tmp_path, monkeypatch, choice
+):
+    path = tmp_path / "scan.h5"
     with manager_context() as manager:
-        handler = _MultiFileHandler(
-            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        source, child, scan, changed = _open_legacy_slice(
+            qtbot, manager, path, auto=False
         )
-        with qtbot.waitSignal(handler.sigFinished):
-            handler.start()
-        source = manager._node_for_target(0)
+        grid = scan.isel(z=1, x=[0, 2]).rename("grid")
         manager.add_imagetool(itool(grid, manager=False, execute=False), show=False)
-        uid = manager.add_imagetool_child(
-            itool(cut, manager=False, execute=False),
-            source.index,
-            show=False,
-            source_spec=public_data(IselOperation(kwargs={"z": 1})),
-            source_auto_update=False,
-        )
-        child = manager._child_node(uid)
         _managed_interpolation_dialog(
             qtbot, child, manager._node_for_target(1), "detach"
         ).accept()
@@ -4169,6 +4182,154 @@ def test_grouped_reload_through_legacy_slice(
             xr.testing.assert_identical(
                 manager._node_for_target(3).current_source_data(), changed
             )
+
+
+def test_selected_slice_failure_keeps_file_revision(
+    qtbot, manager_context, tmp_path, monkeypatch
+):
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        source, child, scan, changed = _open_legacy_slice(
+            qtbot, manager, path, auto=False
+        )
+        graph = manager._operations.graph
+        previous = graph.current_revision(source.uid)
+        select_child_tool(manager, child.uid)
+        replacement = tmp_path / "new.h5"
+        # The new scan no longer contains the selected z index.
+        changed.isel(z=[0]).to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        prompt = Mock(return_value="replace")
+        error = Mock()
+        monkeypatch.setattr(
+            manager._lineage_controller, "_prompt_incompatible_reload_commit", prompt
+        )
+        monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", error)
+        manager.reload_selected()
+        error.assert_called_once()
+        prompt.assert_not_called()
+        assert graph.current_revision(source.uid) == previous
+        xr.testing.assert_identical(source.current_source_data(), scan)
+        xr.testing.assert_identical(child.current_source_data(), scan.isel(z=1))
+
+        changed.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        manager.reload_selected()
+        prompt.assert_called_once()
+        xr.testing.assert_identical(source.current_source_data(), changed)
+        xr.testing.assert_identical(child.current_source_data(), changed.isel(z=1))
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_reload_result_through_legacy_slice_is_atomic(
+    qtbot, manager_context, tmp_path, monkeypatch, auto
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        source, child, scan, changed = _open_legacy_slice(
+            qtbot, manager, path, auto=auto
+        )
+        child.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0].children[0] + 5)
+        result = manager._node_for_target(1)
+        graph = manager._operations.graph
+        rows = (source, child, result)
+
+        def revisions():
+            return [
+                (graph.current_revision(row.uid), row.snapshot_token) for row in rows
+            ]
+
+        def check_values(data):
+            cut = data.isel(z=1)
+            filtered = cut - cut.min("x")
+            xr.testing.assert_identical(source.current_source_data(), data)
+            xr.testing.assert_identical(child.slicer_area.displayed_data, filtered)
+            xr.testing.assert_identical(result.slicer_area.displayed_data, filtered + 5)
+            assert all(row.source_state == "fresh" for row in rows)
+            assert child.source_auto_update == auto
+
+        check_values(scan)
+        before = revisions()
+        temporary = tmp_path / "new.h5"
+        changed.to_netcdf(temporary, engine="h5netcdf")
+        temporary.replace(path)
+        choices = []
+
+        def decide(updates):
+            choices.append((set(updates), revisions()))
+            return "cancel" if result.uid in updates else "replace"
+
+        lineage = manager._lineage_controller
+        with monkeypatch.context() as cancel:
+            cancel.setattr(lineage, "_choose_reload_commit", decide)
+            assert not manager._operations.update(result.uid, reload=True)
+        assert revisions() == before
+        assert choices == [({row.uid for row in rows}, before)]
+        check_values(scan)
+
+        prompt = Mock(return_value="replace")
+        monkeypatch.setattr(lineage, "_prompt_incompatible_reload_commit", prompt)
+        assert manager._operations.update(result.uid, reload=True)
+        prompt.assert_called_once()
+        check_values(changed)
+
+
+def test_reload_rejects_slice_rebound_while_awaiting_confirmation(
+    qtbot, manager_context, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        source, child, scan, changed = _open_legacy_slice(
+            qtbot, manager, path, auto=False
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0].children[0] + 5)
+        result = manager._node_for_target(1)
+        child._set_source_state("stale")
+        assert child.source_state == result.source_state == "stale"
+        graph = manager._operations.graph
+        rows = (source, child, result)
+        before = [graph.current_revision(row.uid) for row in rows]
+        binding_revision = child.provenance_revision
+        selection = public_data(IselOperation(kwargs={"z": 0}))
+        temporary = tmp_path / "new.h5"
+        changed.to_netcdf(temporary, engine="h5netcdf")
+        temporary.replace(path)
+
+        def rebind_slice(_resets):
+            # Changing only the selection leaves the old data and stale flag intact.
+            child.set_source_binding(selection, state="stale")
+            return "replace"
+
+        lineage = manager._lineage_controller
+        monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", Mock())
+        monkeypatch.setattr(lineage, "_prompt_incompatible_reload_commit", rebind_slice)
+        committed = manager._operations.update(result.uid, reload=True)
+        assert child.source_spec == selection
+        assert child.provenance_revision != binding_revision
+        assert [graph.current_revision(row.uid) for row in rows] == before
+        assert child.source_state == result.source_state == "stale"
+        assert not committed
+        xr.testing.assert_identical(source.current_source_data(), scan)
+        xr.testing.assert_identical(child.current_source_data(), scan.isel(z=1))
+        xr.testing.assert_identical(result.current_source_data(), scan.isel(z=1) + 5)
+
+        monkeypatch.setattr(
+            lineage, "_prompt_incompatible_reload_commit", Mock(return_value="replace")
+        )
+        assert manager._operations.update(result.uid, reload=True)
+        xr.testing.assert_identical(source.current_source_data(), changed)
+        xr.testing.assert_identical(child.current_source_data(), changed.isel(z=0))
+        xr.testing.assert_identical(result.current_source_data(), changed.isel(z=0) + 5)
+        assert child.source_state == result.source_state == "fresh"
 
 
 @pytest.mark.parametrize("observed", [False, True])
@@ -4403,6 +4564,116 @@ def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tm
         restored = manager.get_childtool(editor_id)
         xr.testing.assert_identical(restored.result.T, expected)
         assert manager._child_node(uid).source_state == "fresh"
+
+
+@pytest.mark.parametrize("failure", ["evaluate", "install"])
+def test_derivative_preview_survives_downstream_refresh_failure(
+    manager_context, monkeypatch, failure
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(80.0).reshape(8, 10) ** 3,
+        coords={"x": np.arange(8.0), "y": np.arange(10.0)},
+        dims=("x", "y"),
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        parent.slicer_area.main_image.open_in_dtool()
+        (editor_id,) = parent._childtool_indices
+        editor = manager.get_childtool(editor_id)
+        editor.lo_spin.setValue(0.5)
+        editor._flush_pending_history_write()
+        assert editor.undoable
+        history = tuple(editor._prev_states)
+        inputs = editor.script_inputs
+        preview = editor.result.copy(deep=True)
+        editor.open_itool()
+        (output_id,) = manager._child_node(editor_id)._childtool_indices
+        output = manager._child_node(output_id)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0].children[0].children[0].isel(x=[0, 7]))
+        selected = manager._node_for_target(1)
+        graph = manager._operations.graph
+        rows = (manager._child_node(editor_id), output, selected)
+        revisions = manager._provenance_revisions
+
+        def state():
+            return (
+                graph.revision_ids,
+                {key: revisions.is_graph_owned(key) for key in revisions.revision_ids},
+                [
+                    (
+                        graph.current_revision(row.uid),
+                        row.snapshot_token,
+                        row.snapshot_revision_bindings(),
+                    )
+                    for row in rows
+                ],
+            )
+
+        # The shorter scan supports the derivative, but has no eighth row.
+        corrected = scan * 2
+        parent.slicer_area.replace_source_data(
+            corrected.isel(x=slice(7)) if failure == "evaluate" else corrected
+        )
+        QtWidgets.QApplication.processEvents()
+        manager._flush_idle_work(force=True)
+        assert all(graph.is_stale(row.uid) for row in rows)
+        before = state()
+        if failure == "install":
+            install = selected.replace_with_detached_data
+
+            def fail_after_install(*args, **kwargs):
+                install(*args, **kwargs)
+                xr.testing.assert_identical(editor.result, preview * 2)
+                xr.testing.assert_identical(
+                    output.current_source_data(), editor.result.T
+                )
+                raise RuntimeError("Failed to install the selection")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    selected, "replace_with_detached_data", fail_after_install
+                )
+                with pytest.raises(
+                    RuntimeError, match="Failed to install the selection"
+                ):
+                    graph.refresh(selected.uid)
+        else:
+            with pytest.raises(IndexError):
+                graph.refresh(selected.uid)
+        QtWidgets.QApplication.processEvents()
+        manager._flush_idle_work(force=True)
+        assert state() == before
+        assert all(graph.is_stale(row.uid) for row in rows)
+        assert editor.source_state == "stale"
+        assert editor.script_inputs == inputs
+        assert tuple(editor._prev_states) == history
+        xr.testing.assert_identical(editor.tool_data, scan.T)
+        xr.testing.assert_identical(editor.result, preview)
+        xr.testing.assert_identical(output.current_source_data(), preview.T)
+        xr.testing.assert_identical(
+            selected.current_source_data(), preview.T.isel(x=[0, 7])
+        )
+
+        if failure == "evaluate":
+            parent.slicer_area.replace_source_data(corrected)
+            manager._flush_idle_work(force=True)
+        graph.refresh(selected.uid)
+        QtWidgets.QApplication.processEvents()
+        manager._flush_idle_work(force=True)
+        assert not any(graph.is_stale(row.uid) for row in rows)
+        assert editor.source_state == "fresh"
+        assert manager.dependency_status_for_uid(editor_id) == "current"
+        xr.testing.assert_identical(editor.tool_data, corrected.T)
+        xr.testing.assert_identical(editor.result, preview * 2)
+        xr.testing.assert_identical(output.current_source_data(), editor.result.T)
+        xr.testing.assert_identical(
+            selected.current_source_data(), editor.result.T.isel(x=[0, 7])
+        )
 
 
 def test_derivative_output_install_failure(manager_context, monkeypatch):

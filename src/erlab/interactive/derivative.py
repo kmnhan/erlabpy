@@ -26,10 +26,12 @@ from erlab._provenance._settings import ExecutionSettings
 
 __all__ = ["dtool"]
 
+import contextlib
 import enum
 import importlib.resources
 import typing
 from collections.abc import Callable, Hashable, Mapping
+from dataclasses import dataclass
 
 import numpy as np
 import pydantic
@@ -45,6 +47,16 @@ else:
     import lazy_loader as _lazy
 
     varname = _lazy.load("varname")
+
+
+@dataclass(frozen=True)
+class _DerivativePreview:
+    data: xr.DataArray
+    has_nan: bool
+    processed: xr.DataArray
+    result: xr.DataArray
+    settings: ExecutionSettings
+    operations: tuple[ToolProvenanceOperation, ...]
 
 
 class DerivativeTool(erlab.interactive.utils.ToolWindow):
@@ -463,14 +475,20 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         restoring = self._dataset_restore_in_progress or self._flushing_restore_work
         settings = self._result_settings if restoring else ExecutionSettings()
         with settings.scope():
-            self._calculate_preview(
+            preview = self._calculate_preview(
                 self.data, self.data_has_nan, preprocess=self._preprocess_changed
             )
+            self._show_preview(preview, preprocess=self._preprocess_changed)
 
     def _calculate_preview(
-        self, data: xr.DataArray, has_nan: bool, *, preprocess: bool
-    ) -> None:
-        # Keep the previous input and both plots until the full calculation succeeds.
+        self,
+        data: xr.DataArray,
+        has_nan: bool | None = None,
+        *,
+        preprocess: bool = True,
+    ) -> _DerivativePreview:
+        if has_nan is None:
+            has_nan = bool(data.isnull().any())
         derivative = self._derivative_operation()
         settings = ExecutionSettings.capture()
         if preprocess:
@@ -481,21 +499,31 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         else:
             operations = self._result_operations[:-1]
             processed = self._processed_data
-        result = derivative.apply(processed)
+        return _DerivativePreview(
+            data,
+            has_nan,
+            processed,
+            derivative.apply(processed),
+            settings,
+            (*operations, derivative),
+        )
+
+    def _show_preview(self, preview: _DerivativePreview, *, preprocess: bool) -> None:
         first_preview = not self._result_operations
-        self._result_settings = settings
-        self._result_operations = (*operations, derivative)
+        self._result_settings = preview.settings
+        self._result_operations = preview.operations
         if preprocess:
-            self.data = data
-            self.data_has_nan = has_nan
-            self.ydim, self.xdim = data.dims
+            self.data = preview.data
+            self.data_has_nan = preview.has_nan
+            self.ydim, self.xdim = self.data.dims
+            derivative = typing.cast("ImageDerivativeOperation", preview.operations[-1])
             self._restore_derivative_axis(derivative.kwargs)
-            self._processed_data = processed
+            self._processed_data = preview.processed
             self._preprocess_changed = False
-            self.images[0].setDataArray(processed)
+            self.images[0].setDataArray(preview.processed)
             if first_preview:
                 self.plots[0].autoRange()
-        self.result = result
+        self.result = preview.result
         # Showing a restored preview does not change its saved calculation.
         if not self._flushing_restore_work:
             self._notify_data_changed()
@@ -508,11 +536,88 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self._itool = tool
 
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-        data = inputs["data"]
+        self._replace_preview(self._calculate_preview(inputs["data"]))
+
+    def _replace_preview(self, preview: _DerivativePreview) -> None:
         with self._history_suppressed():
-            self._calculate_preview(data, bool(data.isnull().any()), preprocess=True)
+            # A listener can read the result as soon as the preview is shown.
             self._discard_restore_work(self._update_result_now)
+            self._show_preview(preview, preprocess=True)
         self._reset_history_stack()
+
+    def _stage_graph_preview(
+        self, inputs: Mapping[str, xr.DataArray]
+    ) -> erlab.interactive.utils._StagedToolPreview:
+        data = self.validate_update_inputs(inputs)["data"]
+        if data.chunks is not None:
+            data = data.compute()
+        preview = self._calculate_preview(data)
+
+        def install(undo: contextlib.ExitStack) -> None:
+            undo.callback(self._undo_preview_installation())
+            self._replace_preview(preview)
+
+        return erlab.interactive.utils._StagedToolPreview(
+            preview.result, preview.operations, preview.settings, install
+        )
+
+    def _undo_preview_installation(self) -> Callable[[], None]:
+        # Reading the public properties would compute a deferred preview.
+        previous = _DerivativePreview(
+            self.data,
+            self.data_has_nan,
+            self._processed_data,
+            self._result,
+            self._result_settings,
+            self._result_operations,
+        )
+        axis = self.process_kwargs
+        changed = self._preprocess_changed
+        deferred = self._deferred_restore_work.copy()
+        images = [
+            (
+                image.data_array,
+                image.getLevels(),
+                plot.viewRect(),
+                plot.getViewBox().autoRangeEnabled(),
+            )
+            for image, plot in zip(self.images, self.plots, strict=True)
+        ]
+        history = self._prev_states.copy(), self._next_states.copy()
+        pending = self._history_write_pending
+
+        def restore() -> None:
+            self.data = previous.data
+            self.data_has_nan = previous.has_nan
+            self.ydim, self.xdim = self.data.dims
+            self._restore_derivative_axis(axis)
+            self._processed_data = previous.processed
+            self._result = previous.result
+            self._result_settings = previous.settings
+            self._result_operations = previous.operations
+            self._preprocess_changed = changed
+            self._deferred_restore_work = deferred
+            self._prev_states, self._next_states = history
+            self._history_write_pending = pending
+            if pending:
+                self._history_write_timer.start()
+            self._update_history_actions()
+            for index, (array, levels, rect, auto) in enumerate(images):
+                image = self.images[index]
+                if array is None:
+                    # The first preview also sets the axis labels and ranges.
+                    image.clear()
+                    image.data_array = None
+                    self.hists[index].plot.clear()
+                    self.hists[index].setLevels(*levels)
+                    plot = self.plots[index]
+                    plot.setLabels(left="", bottom="")
+                    plot.setRange(rect, padding=0)
+                    plot.enableAutoRange(x=auto[0], y=auto[1])
+                else:
+                    image.setDataArray(array, levels=levels)
+
+        return restore
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]

@@ -7,7 +7,7 @@ import pathlib
 import typing
 import weakref
 from concurrent.futures import CancelledError
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
 import erlab
@@ -34,7 +34,13 @@ from erlab._provenance._files import (
     _load_file_source_data,
     _load_provenance_from_file_details,
 )
-from erlab._provenance._graph import BatchCalculationError, PreviewInput, is_unary_group
+from erlab._provenance._graph import (
+    BatchCalculationError,
+    CheckpointStep,
+    EvaluatedPreview,
+    PreviewInput,
+    is_unary_group,
+)
 from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
@@ -54,6 +60,9 @@ from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
 )
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+from erlab.interactive.imagetool.manager._widgets import (
+    _TrustedProvenanceReplayCancelled,
+)
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -171,12 +180,7 @@ class _ManagedOperations:
             read_file=_read_file,
             install=self._install,
             schedule_auto=self._schedule_auto,
-            refresh_checkpoint=lambda uid: (
-                self.manager._lineage_controller._refresh_source_chain_to_uid(uid)
-            ),
-            reload_checkpoint=lambda uid, reloaded: (
-                self.manager._lineage_controller._reload_checkpoint(uid, reloaded)
-            ),
+            plan_checkpoint=self._plan_checkpoint,
             checkpoint_sources=lambda uid: (
                 self.manager._lineage_controller._checkpoint_sources(uid)
             ),
@@ -189,6 +193,9 @@ class _ManagedOperations:
         self._tokens: dict[str, str] = {}
         self._placements: dict[str, _Placement] = {}
         self._installing: set[str] = set()
+        self._pending_checkpoints: dict[
+            str, Callable[[ExitStack, str], ToolProvenanceSpec | None]
+        ] = {}
 
     def _schedule_auto(self, callback: Callable[[], None]) -> None:
         def run() -> None:
@@ -521,6 +528,229 @@ class _ManagedOperations:
         if node.is_imagetool and not node.has_source_binding:
             stale |= self.manager.dependency_status_for_uid(uid) == "changed"
         self.graph.set_checkpoint_stale(uid, stale=stale)
+
+    @staticmethod
+    def _can_stage_preview(tool: erlab.interactive.utils.ToolWindow) -> bool:
+        return (
+            type(tool)._stage_graph_preview
+            is not erlab.interactive.utils.ToolWindow._stage_graph_preview
+            and len(tool.script_inputs) == 1
+            and not tool._source_refresh_deferred
+        )
+
+    def _plan_checkpoint(
+        self, uid: str, reload: bool, resources: ExitStack | None
+    ) -> CheckpointStep | None:
+        """Include legacy ImageTool calculations in the requesting graph update."""
+        node = self.manager._tool_graph.nodes.get(uid)
+        if node is None:
+            raise ValueError("An input window closed. Try the update again.")
+        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+
+        spec = node.provenance_spec
+        tool = node.tool_window
+        if not node.is_imagetool:
+            if tool is None or not self._can_stage_preview(tool):
+                if resources is not None and node.source_state != "fresh":
+                    raise ValueError(
+                        "Update the analysis tool before refreshing this result."
+                    )
+                return None
+            item = tool.script_inputs[0]
+            if (
+                not item.follow_source
+                or item.node_uid not in self.manager._tool_graph.nodes
+            ):
+                return None
+            bindings = (Follow(item.node_uid, item.data_role),)
+        elif node.output_id is not None:
+            return None
+        elif node.has_source_binding:
+            bindings = (Follow(self.manager._parent_node(node).uid),)
+        elif spec is not None and spec.kind == "script" and spec.replay_inputs:
+            bindings = tuple(
+                dict.fromkeys(
+                    Follow(ref.node_uid, ref.data_role)
+                    for ref in self.manager._dependency_tracker.refs_for_uid(uid)
+                    if ref.node_uid in self.manager._tool_graph.nodes
+                )
+            )
+            if (
+                isinstance(node, _ImageToolWrapper)
+                and node.watched
+                and not bindings
+                and spec.file_load_source is None
+            ):
+                # Only the notebook supplies a new scan.
+                return None
+        elif reload and spec is not None and spec.file_load_source is not None:
+            bindings = ()
+        else:
+            return None
+
+        # Older workspaces can name an input that no graph result has used yet.
+        for binding in bindings:
+            if binding.entry_id not in self.graph:
+                if resources is None:
+                    # Leave this boundary visible to the file preflight.
+                    return None
+                self._observe_source(
+                    self.manager._node_for_target(binding.entry_id), resources
+                )
+
+        parent, revision = node.parent_uid, node.provenance_revision
+        validate_sources: Callable[[], None] | None = None
+
+        def check_current() -> None:
+            if (
+                self.manager._tool_graph.nodes.get(uid) is not node
+                or node.parent_uid != parent
+                or node.provenance_revision != revision
+            ):
+                raise ValueError(
+                    "An input changed during evaluation. Try the update again."
+                )
+            if validate_sources is not None:
+                validate_sources()
+
+        def evaluate(
+            key: str, inputs: Mapping[Follow, tuple[str, xr.DataArray]]
+        ) -> xr.DataArray | EvaluatedPreview:
+            nonlocal validate_sources
+            if resources is None:
+                raise RuntimeError("A preview plan cannot install a checkpoint")
+            check_current()
+            lineage = self.manager._lineage_controller
+            capture = resources.enter_context(
+                self.manager._extensions.execution.capture_replay_sources()
+            )
+            validate_sources = capture.require_current_for_publication
+            try:
+                if tool is not None:
+                    preview, install_preview = self._stage_preview(node, tool, inputs)
+
+                    def install_tool(
+                        undo: ExitStack, _owner: str
+                    ) -> ToolProvenanceSpec | None:
+                        install_preview(undo)
+                        capture.publish()
+                        return tool.current_provenance_spec()
+
+                    self._pending_checkpoints[key] = install_tool
+                    resources.callback(self._pending_checkpoints.pop, key)
+                    return preview
+                result = lineage._evaluate_checkpoint(node, inputs)
+            except _TrustedProvenanceReplayCancelled as exc:
+                raise CancelledError(
+                    "The recorded operation was not approved."
+                ) from exc
+
+            def install(undo: ExitStack, owner: str) -> ToolProvenanceSpec | None:
+                if result.revisions is not None:
+                    result.commit_revisions(self.revisions)
+                    for revision in result.revisions.revision_ids:
+                        undo.callback(self.revisions.discard_unpublished, revision)
+                capture.publish()
+                if owner != uid:
+                    # An independently opened script must not follow the old
+                    # windows or assume that their pending revisions were installed.
+                    return self._fork_script(
+                        result.provenance_spec, inputs, owner, undo
+                    )
+                return lineage._checkpoint_provenance(node, result.provenance_spec)
+
+            self._pending_checkpoints[key] = install
+            resources.callback(self._pending_checkpoints.pop, key)
+            return result.data
+
+        return CheckpointStep(bindings, evaluate, check_current)
+
+    def _fork_script(
+        self,
+        spec: ToolProvenanceSpec,
+        inputs: Mapping[Follow, tuple[str, xr.DataArray]],
+        owner: str,
+        undo: ExitStack,
+    ) -> ToolProvenanceSpec:
+        pinned = []
+        for item in spec.replay_inputs:
+            if item.follow_source and item.node_uid is not None:
+                value = inputs.get(Follow(item.node_uid, item.data_role))
+                if value is not None:
+                    key, data = value
+                    if key not in self.revisions:
+                        self.revisions.adopt_result(key, data, None, owner)
+                        undo.callback(self.revisions.discard_unpublished, key)
+                    item = item.model_copy(
+                        update={
+                            "node_uid": None,
+                            "node_snapshot_token": None,
+                            "follow_source": False,
+                            "revision_id": key,
+                            "provenance_from_revision": self.revisions.has_provenance(
+                                key
+                            ),
+                        }
+                    )
+            pinned.append(item)
+        return spec.with_replay_inputs(pinned)
+
+    def _stage_preview(
+        self,
+        node: _ManagedWindowNode,
+        tool: erlab.interactive.utils.ToolWindow,
+        inputs: Mapping[Follow, tuple[str, xr.DataArray]],
+    ) -> tuple[EvaluatedPreview, Callable[[ExitStack], None]]:
+        """Prepare a synchronous editor result without changing its accepted input."""
+        lineage = self.manager._lineage_controller
+        (item,) = tool.script_inputs
+        resolved = lineage._checkpoint_resolver(node, inputs)(item)
+        if resolved is None or resolved.script_input.revision_id is None:
+            raise ValueError("The input of the preview is no longer available.")
+        item = resolved.script_input
+        selection = item.parsed_source_spec()
+        data = resolved.data
+        if selection is not None:
+            data = lineage._apply_provenance(
+                selection, data, reason="refresh this tool from its parent"
+            )
+        preview = tool._stage_graph_preview({item.name: data})
+        if preview is None:
+            raise ValueError("Update the analysis tool before refreshing this result.")
+        *steps, operation = preview.operations
+        source = PreviewInput(
+            resolved.script_input.revision_id,
+            None,
+            (*(selection.operations if selection is not None else ()), *steps),
+        )
+
+        def install(undo: ExitStack) -> None:
+            previous = tool._input_state()
+            state = tool.source_state
+            snapshot = node.snapshot_token
+            raw = node.snapshot_token_for_role("source")
+            bindings = node.snapshot_revision_bindings()
+
+            def restore() -> None:
+                tool._restore_input_state(previous)
+                node._set_source_state(state)
+                node._snapshot_token = snapshot
+                node._source_snapshot_token = raw
+                node.restore_revision_bindings(bindings)
+
+            undo.callback(restore)
+            with node._suspend_descendant_propagation():
+                tool.set_script_inputs(
+                    [lineage._installed_input(item)],
+                    primary_input=tool.primary_input,
+                    auto_update=tool.source_auto_update,
+                )
+                preview.install(undo)
+                node._set_source_state("fresh")
+
+        return EvaluatedPreview(
+            preview.data, source, operation, preview.settings
+        ), install
 
     def _retain_host_revision(self, revision: str, uid: str) -> None:
         """Keep the host projection until the graph and its current row release it."""
@@ -1291,9 +1521,10 @@ class _ManagedOperations:
                 if update.display is not None:
                     track_revision(update.display.revision.revision_id)
                 if node is not None:
-                    if node.imagetool is None:
-                        self.manager.get_imagetool(uid)
-                    rollback.callback(node._undo_data_installation())
+                    if node.is_imagetool:
+                        if node.imagetool is None:
+                            self.manager.get_imagetool(uid)
+                        rollback.callback(node._undo_data_installation())
                 else:
                     rollback.callback(self._remove_uncommitted_window, uid)
             with ExitStack() as notifications:
@@ -1301,10 +1532,28 @@ class _ManagedOperations:
                     self._installing.add(update.entry_id)
                     notifications.callback(self._installing.discard, update.entry_id)
                 try:
-                    for update in updates:
-                        placement = self._placements.get(update.entry_id)
-                        with batch_target(placement.batch_label if placement else None):
-                            self._install_row(update, placement, track_revision)
+                    # Finalizing the workspace manifest can still fail. Finish it
+                    # while both the windows and graph can abandon this update.
+                    workspace = self.manager._workspace_controller
+                    change: AbstractContextManager[None] = nullcontext()
+                    if any(
+                        item.revision.revision_id in self._pending_checkpoints
+                        for item in updates
+                    ):
+                        change = workspace.local_provenance_change()
+                        rollback.callback(
+                            workspace._set_workspace_code_trust,
+                            self.manager._workspace_state.code_trust,
+                        )
+                    with change:
+                        for update in updates:
+                            placement = self._placements.get(update.entry_id)
+                            with batch_target(
+                                placement.batch_label if placement else None
+                            ):
+                                self._install_row(
+                                    update, placement, track_revision, revisions
+                                )
                     yield
                 except BaseException:
                     rollback.close()
@@ -1319,10 +1568,17 @@ class _ManagedOperations:
                 rollback.pop_all()
         for key in published:
             self.graph.on_release(key, self.revisions.release_graph_result)
+        installed = {update.entry_id for update in updates}
         for update in updates:
             uid = update.entry_id
+            if update.revision.revision_id in self._pending_checkpoints:
+                self.revisions.claim_graph_inputs(
+                    self.manager._node_for_target(uid).provenance_spec
+                )
             if update.source_changed:
-                self.manager._lineage_controller._propagate_source_change_from_uid(uid)
+                self.manager._lineage_controller._propagate_source_change_from_uid(
+                    uid, updated_uids=installed
+                )
             self.manager._schedule_selected_details_refresh(changed_uid=uid)
 
     def _remove_uncommitted_window(self, uid: str) -> None:
@@ -1364,6 +1620,7 @@ class _ManagedOperations:
         update: EvaluatedEntry,
         destination: _Placement | None,
         track_revision: Callable[[str], None],
+        rollback: ExitStack,
     ) -> None:
         uid = update.entry_id
         node = self.manager._tool_graph.nodes.get(uid)
@@ -1387,13 +1644,33 @@ class _ManagedOperations:
                 source_owner_uid=uid,
                 graph_owned=True,
             )
-        if not update.source_changed and node is not None:
+        checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
+        if checkpoint is not None and node is not None:
+            spec = checkpoint(rollback, uid)
+            if not node.is_imagetool:
+                self.revisions.adopt_result(
+                    update.revision.revision_id, update.data, spec, uid
+                )
+                self._tokens[uid] = node.snapshot_token
+                self.manager.tree_view.refresh(uid)
+                return
+            node._replace_imagetool_data(
+                protected_data(update.data),
+                spec,
+                propagate_descendants=False,
+                restored_revision_id=update.revision.revision_id,
+                materialize=False,
+            )
+            self.manager.tree_view.refresh(uid)
+        elif not update.source_changed and node is not None:
             spec = node.provenance_spec
         elif node is not None and isinstance(update.revision.producer, FileLoad):
             spec = self._install_file(node, update, update.revision.producer)
         else:
             existing = self.revisions.get(update.revision.revision_id)
-            if existing is not None:
+            if checkpoint is not None:
+                spec = checkpoint(rollback, uid)
+            elif existing is not None:
                 spec = existing.provenance_spec
             elif update.revision.producer is None:
                 spec = None
@@ -1571,7 +1848,13 @@ class _ManagedOperations:
                 return f"Restore the missing file {path!r}, then reload."
         return None
 
-    def _reload(self, uid: str, reloaded_uids: set[str] | None) -> None:
+    def _reload(
+        self,
+        uid: str,
+        reloaded_uids: set[str] | None,
+        additional: Sequence[str],
+        also_open: Sequence[str],
+    ) -> None:
 
         def make_window(update: EvaluatedEntry) -> ImageTool:
             data = protected_data(update.data)
@@ -1592,39 +1875,78 @@ class _ManagedOperations:
 
         with ExitStack() as placements:
 
-            def choose_destination(updates: Mapping[str, xr.DataArray]) -> str | None:
+            def choose_destination(
+                updates: Mapping[str, xr.DataArray],
+            ) -> str | dict[str, str] | None:
                 lineage = self.manager._lineage_controller
                 match lineage._choose_reload_commit(updates):
                     case "replace":
                         return uid
                     case "new":
-                        created = self.manager._next_node_uid()
-                        self._placements[created] = _Placement(
-                            None, make_window, self.output_name(uid)
-                        )
-                        placements.callback(self._placements.pop, created)
-                        return created
+                        targets = {}
+                        for original in (uid, *also_open):
+                            created = self.manager._next_node_uid()
+                            self._placements[created] = _Placement(
+                                None, make_window, self.output_name(original)
+                            )
+                            placements.callback(self._placements.pop, created)
+                            targets[original] = created
+                        return targets
                     case _:
                         return None
 
             self.graph.reload(
-                uid, choose_destination=choose_destination, reloaded_uids=reloaded_uids
+                uid,
+                choose_destination=choose_destination,
+                reloaded_uids=reloaded_uids,
+                additional=additional,
             )
 
     def update(
-        self, uid: str, *, reload: bool = False, reloaded_uids: set[str] | None = None
+        self,
+        uid: str,
+        *,
+        reload: bool = False,
+        reloaded_uids: set[str] | None = None,
+        additional: Sequence[str] = (),
+        also_open: Sequence[str] = (),
     ) -> bool:
         try:
-            if reload:
-                problem = self.reload_problem(uid)
-                if problem is not None:
-                    erlab.interactive.utils._show_reload_unavailable_dialog(
-                        self.manager, problem
-                    )
-                    return False
-                self._reload(uid, reloaded_uids)
-            else:
-                self.graph.refresh(uid)
+            with ExitStack() as observations:
+                for target in (uid, *additional):
+                    if target not in self.graph:
+                        self._observe_source(
+                            self.manager._node_for_target(target), observations
+                        )
+                if reload:
+                    problem = self.reload_problem(uid)
+                    if problem is not None:
+                        erlab.interactive.utils._show_reload_unavailable_dialog(
+                            self.manager, problem
+                        )
+                        return False
+                    self._reload(uid, reloaded_uids, additional, also_open)
+                else:
+                    # A background calculation owns acceptance of its result.
+                    # Only an explicit update of its output can start that job.
+                    # Resume the output when the tool accepts the new result.
+                    node = self.manager._node_for_target(uid)
+                    if (
+                        node.output_id is not None
+                        and node.parent_uid is not None
+                        and self.graph.followed_entries(uid) == {node.parent_uid}
+                        and (tool := self.manager._parent_node(node).tool_window)
+                        is not None
+                        and tool.source_state != "fresh"
+                        and not self._can_stage_preview(tool)
+                        and not self.manager._lineage_controller._refresh_tool_inputs(
+                            node.parent_uid,
+                            allow_recorded=True,
+                            continuation_uids=(uid,),
+                        )
+                    ):
+                        return False
+                    self.graph.refresh(uid)
         except CancelledError:
             return False
         except Exception as exc:

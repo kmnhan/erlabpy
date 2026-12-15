@@ -44,8 +44,9 @@ In the Manager console, `tools[0].snapshot()` returns an editable copy and
 values it used. If an input changes before the result opens, Copy Full Code
 still reproduces that result. Refresh uses the current input.
 If a calculation uses a file both directly and through an older script,
-Reload reads the file once for both branches. A watched input contributes
-the last scan that the Manager accepted from the notebook.
+Reload reads the file once for both branches. If the calculation fails or
+the user cancels, all three windows keep their previous data. A watched
+input contributes the last scan that the Manager accepted from the notebook.
 
 ## Migration status
 
@@ -119,8 +120,9 @@ operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
 migrated paths. The Manager still exports compatibility records and accepts
-legacy inputs. A legacy prerequisite can publish separately during an update.
-Keep that limit explicit until its last caller moves.
+legacy inputs. Refresh and Reload stage older script and selection inputs
+with the requested graph result. Section 31 describes the publication
+boundary and the separate acceptance of background jobs.
 
 ## Milestones
 
@@ -143,7 +145,7 @@ to each view. One prompt names the affected views and explains each reset.
 
 The PyQt6 tests cover the file window, the upstream scan, the result grid, the
 menu and the Changed badge. They also check that a new file window can
-reload again. A legacy prerequisite can still publish separately.
+reload again. Section 31 extends the same decision to older inputs.
 
 ### 2. Concatenate (complete)
 
@@ -1308,14 +1310,65 @@ and the final sum must agree with the same scan. A second test changes a
 window upstream of the script with Auto off. Both results must become
 stale before Refresh and show the new values afterwards.
 
-An older prerequisite can still publish separately. If a later step fails,
-that earlier window can already have changed. The missing file check covers
-known paths. A file can still change while the command runs.
+Section 31 covers publication of older inputs and the result together.
+The missing file check covers known paths. A file can still change while
+the command runs.
 
 Local checks passed for 666 graph, replay and module cases, 1,010 Manager
 provenance cases, 572 Manager and console cases and 1,547 workspace cases.
 Five file tests need Linux or Windows. The GUI tests used PyQt6. The HTML
 build, Ruff, mypy, package import check and test partition passed.
+
+### 31. Publishing mixed calculations together (verified paths)
+
+Suppose a script doubles a scan and the console adds the scan again.
+Previously a failed sum or a cancelled Reload could leave the first two
+windows on a new scan and the sum on the previous scan. All three windows
+now keep their data until the complete calculation succeeds and the user
+accepts any cursor resets.
+
+- The [graph](../../src/erlab/_provenance/_graph.py) plans the live inputs
+  of older steps before evaluation. A script or parent selection uses the
+  proposed source or display revision. The graph shares the calculation
+  across input roles and applies the accepted display filter once. Refresh
+  uses the scan in memory. Reload reads the shared file once.
+- The [Manager](../../src/erlab/interactive/imagetool/manager/_lineage.py)
+  groups related selected calculations and lists the affected views in one
+  dialog. Replace installs the proposed results together. Cancel discards
+  them. Open as New keeps the original windows and stores the older input
+  at the revision used for the new calculation. Selecting a source with
+  its dependents opens the selected source. Selecting only two results that
+  share an input opens both results.
+- The [installer](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+  checks for changes to the input bindings and extension approvals after
+  the dialog. It retains the previous windows, revisions and code approval
+  until all window and workspace changes succeed. An older script still
+  requires permission to run.
+- [DerivativeTool](../../src/erlab/interactive/derivative.py) prepares its
+  preview from the proposed scan. A scan with missing values can add a
+  fill step. A failure restores the previous preview, inputs and undo history.
+  A background job still owns acceptance of its result. An explicit update
+  of its output can wait for that job. A calculation that needs an unavailable
+  result must wait until the tool has accepted one.
+
+The [graph tests](../../tests/test_provenance_graph.py) cover shared inputs,
+cancellation, failure and retry. The [Manager tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+check the same decisions after a file change, including a failed workspace
+approval update. They reopen a workspace and execute Copy Full Code for
+the independent result. The [dialog tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+check an edited selection during confirmation, filtered slices, disabled
+and enabled Auto, and failures after a derivative preview is ready.
+
+The transaction covers Manager data and provenance for the requested
+calculation. Independent requests and background jobs have separate
+decisions. The Manager cannot reverse external effects of approved Python
+code, such as writing a file.
+
+Across the local runs, 673 graph, replay and module tests, 1,022 Manager
+provenance tests, 569 Manager and console tests, 80 derivative tests and
+1,547 workspace tests passed. The GUI tests used PyQt6. Five file tests
+need Linux or Windows. The HTML build, Ruff, mypy, package import check,
+test partition and local plan links passed.
 
 ### Next work
 
@@ -1365,9 +1418,9 @@ Track these findings separately from the remaining ports.
   due to automatic chunk selection, integer conversion above 2⁵³ or small
   filter rounding from a change in the operation, input or explicit settings.
   Escalate a reproducible scientific error with a representative example.
-- **Older prerequisites.** Check failure and cancellation after an older
-  input has updated. Move its publication into the same graph command as
-  the result when the importer can reconstruct the input.
+- **Older imports.** Verify that an imported script or slice retains its
+  recorded bindings. Repeat the cancellation and retry checks in section 31
+  with representative workspaces before changing the default reader.
 
 ## Behavior to preserve
 

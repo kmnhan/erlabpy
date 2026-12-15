@@ -11,7 +11,7 @@ import uuid
 import weakref
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 
@@ -186,8 +186,39 @@ class _VisibleRevision:
 
 
 _Mode: typing.TypeAlias = typing.Literal["displayed", "refresh", "reload"]
+_ReloadDestination: typing.TypeAlias = Callable[
+    [Mapping[str, xr.DataArray]], str | Mapping[str, str] | None
+]
+
+
+@dataclass(frozen=True)
+class EvaluatedPreview:
+    """A synchronous tool preview and its recorded operations on one input."""
+
+    data: xr.DataArray
+    source: PreviewInput
+    operation: ToolProvenanceOperation
+    execution: ExecutionSettings
+
+
+@dataclass(frozen=True)
+class CheckpointStep:
+    """Evaluate a host-owned input against the pending revisions of this command.
+
+    The host can prepare metadata for the supplied revision ID. Only the
+    graph installer may change a window or publish that metadata.
+    """
+
+    inputs: tuple[Follow, ...]
+    evaluate: Callable[
+        [str, Mapping[Follow, tuple[str, xr.DataArray]]],
+        xr.DataArray | EvaluatedPreview,
+    ]
+    check_current: Callable[[], None] | None = None
+
+
 _Action: typing.TypeAlias = (
-    Application | Recipe | FileLoad | Binding | tuple[str, _Payload]
+    Application | Recipe | FileLoad | CheckpointStep | Binding | tuple[str, _Payload]
 )
 
 
@@ -323,7 +354,9 @@ class _Plan:
             if isinstance(binding, Pin):
                 # Reconstructing a pin only uses recorded data.
                 continue
-            if isinstance(step, Recipe | FileLoad | Follow | EarlierStep):
+            if isinstance(
+                step, Recipe | FileLoad | CheckpointStep | Follow | EarlierStep
+            ):
                 if isinstance(binding, Follow):
                     if binding.role == "source":
                         continue  # The displayed request publishes both roles.
@@ -370,30 +403,35 @@ class _Evaluation:
     entries: dict[str, _EntryResult] = field(default_factory=dict)
     retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
 
-    def fork(self, entry_id: str, destination: str) -> Recipe | FileLoad | None:
-        """Retain evaluated prerequisites within the new branch."""
-        output = self.entries[entry_id]
-        self.entries = {destination: output}
+    def fork(
+        self, destinations: Mapping[str, str]
+    ) -> dict[str, Recipe | FileLoad | None]:
+        """Retain shared prerequisites within the independently opened results."""
+        self.entries = {new: self.entries[old] for old, new in destinations.items()}
         for stored in self.revisions.values():
             # New origins must not share a future evaluation with the original branch.
             stored.producer_id = stored.record.revision_id
             recipe = stored.recipe
             producer = stored.record.producer
             if isinstance(recipe, Recipe) and isinstance(producer, Application):
-                inputs = tuple(
-                    (
-                        slot,
-                        EarlierStep(used)
-                        if isinstance(binding, Follow) and used in self.revisions
-                        else binding,
-                    )
-                    for (slot, binding), (_, used) in zip(
-                        recipe._captured.inputs, producer.inputs, strict=True
-                    )
-                )
-                if inputs != recipe._captured.inputs:
-                    stored.recipe = recipe._with_inputs(inputs)
-        return self.revisions[output.source[0]].recipe
+                inputs = []
+                for (slot, binding), (_, used) in zip(
+                    recipe._captured.inputs, producer.inputs, strict=True
+                ):
+                    if isinstance(binding, Follow) and used in self.revisions:
+                        # A host checkpoint has no earlier graph recipe to run.
+                        binding = (
+                            Pin(used)
+                            if self.revisions[used].recipe is None
+                            else EarlierStep(used)
+                        )
+                    inputs.append((slot, binding))
+                if tuple(inputs) != recipe._captured.inputs:
+                    stored.recipe = recipe._with_inputs(tuple(inputs))
+        return {
+            uid: self.revisions[output.source[0]].recipe
+            for uid, output in self.entries.items()
+        }
 
 
 @dataclass(frozen=True)
@@ -539,10 +577,11 @@ class ProvenanceGraph:
     requests and explicit history retention keep their revisions reachable. Other
     revisions and their payloads can be released.
 
-    For a live input owned by the host, `checkpoint_sources` exposes its upstream
-    entries. `refresh_checkpoint` updates a stale host input. `reload_checkpoint`
-    also visits a current host input and returns None if it has no reloadable
-    origin. The host publishes any new value under the existing entry ID.
+    For a live input owned by the host, ``checkpoint_sources`` exposes its
+    upstream entries. ``plan_checkpoint`` supplies a calculation when a
+    checkpoint is stale or Reload needs to revisit its source. Its resources
+    live through publication and are released on every exit. A preview
+    passes no resource stack and must not acquire an input or run code.
 
     Auto drains eligible work on the owner thread. A host can supply
     ``schedule_auto`` to defer the drain (for example, to the next event loop turn)
@@ -558,8 +597,8 @@ class ProvenanceGraph:
         ]
         | None = None,
         schedule_auto: Callable[[Callable[[], None]], None] | None = None,
-        refresh_checkpoint: Callable[[str], bool] | None = None,
-        reload_checkpoint: Callable[[str, set[str]], bool | None] | None = None,
+        plan_checkpoint: Callable[[str, bool, ExitStack | None], CheckpointStep | None]
+        | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
         source_became_stale: Callable[[str], None] | None = None,
         install: Callable[[tuple[EvaluatedEntry, ...]], AbstractContextManager[None]]
@@ -585,11 +624,9 @@ class ProvenanceGraph:
         self._followers: dict[str, dict[str, set[str]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
-        self._refresh_checkpoint = refresh_checkpoint
-        self._reload_checkpoint = reload_checkpoint
+        self._plan_checkpoint = plan_checkpoint
         self._checkpoint_sources = checkpoint_sources
         self._source_became_stale = source_became_stale
-        self._preparing_checkpoints: set[str] = set()
         self._schedule_auto = schedule_auto
         self._auto_pending: dict[str, None] = {}
         self._auto_scheduled = False
@@ -2479,15 +2516,17 @@ class ProvenanceGraph:
         entry_id: str,
         *,
         is_cancelled: Callable[[], bool] | None = None,
-        choose_destination: Callable[[Mapping[str, xr.DataArray]], str | None]
-        | None = None,
+        choose_destination: _ReloadDestination | None = None,
         reloaded_uids: set[str] | None = None,
+        additional: Sequence[str] = (),
     ) -> str:
         """Reload once and let the host choose a window for the evaluated result.
 
         The host can inspect the staged display for every entry that Reload
         would replace. Return the requested entry ID to publish all updates,
         a new ID to fork the requested result, or None to cancel the update.
+        For several selected results the host can map each requested entry
+        to a new ID. All selected results share the same transaction.
         """
         return self._run(
             entry_id,
@@ -2496,6 +2535,7 @@ class ProvenanceGraph:
             is_cancelled=is_cancelled,
             choose_destination=choose_destination,
             reloaded_uids=reloaded_uids,
+            additional=additional,
         )
 
     def _sources(
@@ -2830,53 +2870,6 @@ class ProvenanceGraph:
             raise RuntimeError("Only the graph's owner thread can publish changes")
         return self._generation
 
-    def _update_checkpoints(
-        self,
-        plan: _Plan,
-        mode: typing.Literal["reload", "refresh"],
-        reloaded_uids: set[str],
-        is_cancelled: Callable[[], bool] | None,
-    ) -> bool:
-        updated = False
-        for uid, (entry, _) in plan.observed.items():
-            if entry is None or entry.recipe is not None:
-                continue
-            reload = (
-                mode == "reload"
-                and self._reload_checkpoint is not None
-                and uid not in reloaded_uids
-            )
-            if not reload and uid not in self._stale:
-                continue
-            _check_cancelled(is_cancelled)
-            if uid in self._preparing_checkpoints:
-                raise ValueError("Refresh bindings would create a cycle")
-            self._preparing_checkpoints.add(uid)
-            try:
-                reloaded = (
-                    self._reload_checkpoint(uid, reloaded_uids)
-                    if reload and self._reload_checkpoint is not None
-                    else None
-                )
-                if reloaded is False:
-                    raise CancelledError(
-                        f"Could not reload the source of entry {uid!r}"
-                    )
-                if reloaded:
-                    reloaded_uids.add(uid)
-                    updated = True
-                elif uid in self._stale:
-                    if self._refresh_checkpoint is None:
-                        raise ValueError(f"Refresh the source of entry {uid!r} first")
-                    if not self._refresh_checkpoint(uid):
-                        raise CancelledError(
-                            f"Could not refresh the source of entry {uid!r}"
-                        )
-                    updated = True
-            finally:
-                self._preparing_checkpoints.remove(uid)
-        return updated
-
     def _run(
         self,
         entry_id: str,
@@ -2884,37 +2877,38 @@ class ProvenanceGraph:
         *,
         mode: typing.Literal["refresh", "reload"],
         is_cancelled: Callable[[], bool] | None = None,
-        choose_destination: Callable[[Mapping[str, xr.DataArray]], str | None]
-        | None = None,
+        choose_destination: _ReloadDestination | None = None,
         reloaded_uids: set[str] | None = None,
+        additional: Sequence[str] = (),
     ) -> str:
         generation = self._write_generation()
-        if recipe is None and entry_id not in self._stale:
+        if recipe is None and entry_id not in self._stale and mode == "refresh":
             _check_cancelled(is_cancelled)
             return self._entries[entry_id].revision_id
-        root = Follow(entry_id)
-        already_reloaded = set() if reloaded_uids is None else reloaded_uids
-        plan = self._plan(
-            root, recipe=recipe, mode=mode, reloaded_uids=already_reloaded
-        )
-        if self._update_checkpoints(plan, mode, already_reloaded, is_cancelled):
-            _check_cancelled(is_cancelled)
-            if (
-                recipe is None
-                and entry_id not in self._stale
-                and entry_id in self._entries
-            ):
-                return self.current_revision(entry_id)
-            if self._entries.get(entry_id) is not plan.observed[entry_id][0]:
-                raise _SupersededEvaluation(
-                    "The target changed while refreshing its inputs"
-                )
-            generation = self._generation
+        with ExitStack() as resources:
             plan = self._plan(
-                root, recipe=recipe, mode=mode, reloaded_uids=already_reloaded
+                Follow(entry_id),
+                recipe=recipe,
+                mode=mode,
+                reloaded_uids=() if reloaded_uids is None else reloaded_uids,
+                resources=resources,
+                additional=additional,
             )
-            if plan.stale_checkpoints():
-                raise _SupersededEvaluation("A checkpoint input still needs a refresh")
+            if self._generation != generation:
+                self._check_current(plan)
+            return self._commit_update(
+                entry_id, plan, is_cancelled, choose_destination, reloaded_uids
+            )
+
+    def _commit_update(
+        self,
+        entry_id: str,
+        plan: _Plan,
+        is_cancelled: Callable[[], bool] | None,
+        choose_destination: _ReloadDestination | None,
+        reloaded_uids: set[str] | None,
+    ) -> str:
+        generation = self._generation
         try:
             result = self._evaluate(plan, is_cancelled=is_cancelled)
         except _SupersededEvaluation:
@@ -2928,7 +2922,9 @@ class ProvenanceGraph:
         if self._generation != generation:
             self._check_current(plan)
 
-        forked = False
+        if not result.entries:
+            return self.current_revision(entry_id)
+        forks: dict[str, Recipe | FileLoad | None] = {}
         if choose_destination is not None:
             destination = choose_destination(
                 {uid: staged.displayed[1] for uid, staged in result.entries.items()}
@@ -2938,26 +2934,43 @@ class ProvenanceGraph:
             if self._generation != generation:
                 self._check_current(plan)
             if destination != entry_id:
-                self._check_new_entry(destination, None)
-                forked = True
-                recipe = result.fork(entry_id, destination)
-                entry_id = destination
+                targets = (
+                    {entry_id: destination}
+                    if isinstance(destination, str)
+                    else destination
+                )
+                if (
+                    entry_id not in targets
+                    or not targets.keys() <= result.entries.keys()
+                    or len(set(targets.values())) != len(targets)
+                ):
+                    raise ValueError("Each requested result needs its own destination")
+                for target in targets.values():
+                    self._check_new_entry(target, None)
+                forks = result.fork(targets)
+                entry_id = targets[entry_id]
 
         def check_current() -> None:
             _check_cancelled(is_cancelled)
             if self._generation != generation:
                 self._check_current(plan)
-                if forked:
-                    self._check_new_entry(entry_id, None)
+                for target in forks:
+                    self._check_new_entry(target, None)
 
+        # The host can change a selection or withdraw approval during the
+        # destination prompt without replacing a graph entry.
+        for _, step in plan.steps:
+            if isinstance(step, CheckpointStep) and step.check_current is not None:
+                step.check_current()
+        check_current()
         self._publish(
             result,
-            recipes={entry_id: recipe} if forked else {},
+            recipes=forks,
             historical=set(),
             check_current=check_current,
         )
-        if mode == "reload":
-            already_reloaded.update(result.entries)
+        if reloaded_uids is not None:
+            reloaded_uids.update(result.entries)
         return self.current_revision(entry_id)
 
     def _publish(
@@ -3211,6 +3224,8 @@ class ProvenanceGraph:
         mode: _Mode = "displayed",
         edits: dict[EarlierStep, _EditedCalculation] | None = None,
         reloaded_uids: Collection[str] = (),
+        resources: ExitStack | None = None,
+        additional: Sequence[str] = (),
     ) -> _Plan:
         plan: dict[Binding, _Action] = {}
         producers: dict[str, list[Follow | EarlierStep]] = {}
@@ -3229,9 +3244,10 @@ class ProvenanceGraph:
             {root: recipe} if recipe is not None else {}
         )
         closed: dict[str, Binding] = {}
+        checkpoints: dict[str, CheckpointStep | None] = {}
         if edits:
             requested.update((key, edit.recorded) for key, edit in edits.items())
-        pending = [root]
+        pending: list[Binding] = [*(Follow(uid) for uid in additional), root]
         while pending:
             binding = pending.pop()
             if binding in plan:
@@ -3248,6 +3264,28 @@ class ProvenanceGraph:
                 if binding in requested
                 else self._plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
             )
+            if (
+                mode != "displayed"
+                and isinstance(binding, Follow)
+                and (owner := self._entries.get(binding.entry_id)) is not None
+                and owner.recipe is None
+                and (
+                    binding.entry_id in self._stale
+                    or (mode == "reload" and binding.entry_id not in reloaded_uids)
+                )
+            ):
+                uid = binding.entry_id
+                if uid not in checkpoints:
+                    checkpoints[uid] = (
+                        self._plan_checkpoint(uid, mode == "reload", resources)
+                        if self._plan_checkpoint is not None
+                        else None
+                    )
+                checkpoint = checkpoints[uid]
+                if checkpoint is not None:
+                    step = Follow(uid) if binding.role == "source" else checkpoint
+                elif resources is not None and uid in self._stale:
+                    raise ValueError(f"Refresh the source of entry {uid!r} first")
             if mode == "reload" and self._closed and isinstance(step, Recipe):
                 inputs_for_reload = tuple(
                     (slot, self._reload_binding(source, closed))
@@ -3311,6 +3349,8 @@ class ProvenanceGraph:
             inputs: tuple[Binding, ...] = ()
             if isinstance(step, Binding):
                 inputs = (step,)
+            elif isinstance(step, CheckpointStep):
+                inputs = step.inputs
             elif isinstance(step, Recipe):
                 inputs = tuple(source for _, source in step._captured.inputs)
             elif isinstance(step, Application):
@@ -3365,6 +3405,47 @@ class ProvenanceGraph:
                     result.values[binding] = result.entries[step.entry_id].source
                 else:
                     result.values[binding] = result.values[step]
+            elif isinstance(step, CheckpointStep):
+                uid = typing.cast("Follow", binding).entry_id
+                key = uuid.uuid4().hex
+                inputs = {source: result.values[source] for source in step.inputs}
+                value = step.evaluate(key, inputs)
+                if isinstance(value, EvaluatedPreview):
+                    data = protected_data(value.data)
+                    parent = self._stage_tool_input(
+                        value.source, result.revisions, value.execution
+                    )
+                    # The editor owns the next choice of calculation. Retain
+                    # its application for replay without a live graph recipe.
+                    applied = Application(
+                        value.operation.model_copy(deep=True),
+                        (("data", parent.record.revision_id),),
+                        value.execution,
+                    )
+                    stored = _StoredRevision(
+                        DataRevision(key, applied, False), key, None, None, (parent,)
+                    )
+                else:
+                    data = protected_data(value)
+                    stored = _StoredRevision(
+                        DataRevision(key, None, True), key, None, data, ()
+                    )
+                result.revisions[key] = stored
+                raw = shown = key, data
+                view = self._revisions[self.current_revision(uid)].display_filter
+                if view is not None:
+                    steps = self._record_display(
+                        stored, Pin(key), uuid.uuid4().hex, view, data.dims
+                    )
+                    for item in steps:
+                        result.revisions[item.record.revision_id] = item
+                    shown = (
+                        steps[-1].record.revision_id,
+                        self._apply_display_steps(steps, data),
+                    )
+                result.values[binding] = shown
+                result.entries[uid] = _EntryResult(raw, shown)
+                continue
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
                 values = {node: result.values[Pin(node)][1] for _, node in step.inputs}

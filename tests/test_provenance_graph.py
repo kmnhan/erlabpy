@@ -1430,20 +1430,22 @@ def test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites():
 
 def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles():
     from erlab._provenance import Pin
+    from erlab._provenance._graph import CheckpointStep
 
     reads = []
 
-    def refresh(uid):
-        reads.append(uid)
-        graph.adopt_checkpoint(
-            uid,
-            "next_source",
-            xr.DataArray(4),
-            display=("next_display", Scale(3), xr.DataArray(12)),
-        )
-        return True
+    def plan_checkpoint(uid, reload, stack):
+        assert uid == "window"
+        assert not reload
 
-    graph = ProvenanceGraph(refresh_checkpoint=refresh)
+        def evaluate(revision_id, inputs):
+            reads.append(revision_id)
+            assert not inputs
+            return xr.DataArray(4)
+
+        return CheckpointStep((), evaluate)
+
+    graph = ProvenanceGraph(plan_checkpoint=plan_checkpoint)
     old = graph.add_source("window", xr.DataArray(1))
     graph.set_display_operation("window", Scale(3))
     graph.derive(
@@ -1459,12 +1461,102 @@ def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles():
     assert graph.data(graph.refresh("pinned")).item() == 2
     assert not reads
     key = graph.refresh("live")
-    assert reads == ["window"]
+    source = graph.source_revision("window")
+    displayed = graph.current_revision("window")
+    assert reads == [source]
+    assert not graph.has_recipe("window")
+    assert not graph.is_stale("window")
+    assert graph.data(source).item() == 4
+    assert graph.data(displayed).item() == 12
     assert graph.revision(key).producer.inputs == (
-        ("data", "next_source"),
-        ("other", "next_display"),
+        ("data", source),
+        ("other", displayed),
     )
     assert graph.data(key).item() == 16
+
+
+@pytest.mark.parametrize("command", ["refresh", "reload"])
+def test_stale_checkpoint_requires_an_update_before_use(graph, command):
+    original = graph.add_source("legacy", xr.DataArray(2))
+    output = graph.derive("result", Recipe.bind(Scale(3), Follow("legacy")))
+    graph.set_checkpoint_stale("legacy", stale=True)
+    with pytest.raises(ValueError, match="legacy"):
+        getattr(graph, command)("result")
+    assert graph.revision_ids == {original, output}
+    assert graph.current_revision("legacy") == original
+    assert graph.current_revision("result") == output
+    assert graph.is_stale("legacy")
+    assert graph.is_stale("result")
+
+
+@pytest.mark.parametrize("failure", ["checkpoint", "result", "install"])
+def test_refresh_discards_all_staged_updates_on_failure(failure):
+    from contextlib import contextmanager
+
+    from erlab._provenance._graph import CheckpointStep
+
+    input_window = Follow("doubled")
+    released = []
+    fail = None
+
+    def plan_checkpoint(uid, reload, stack):
+        assert uid == "legacy"
+        assert not reload
+
+        def evaluate(revision_id, inputs):
+            stack.callback(released.append, revision_id)
+            key, data = inputs[input_window]
+            assert key != graph.current_revision("doubled")
+            assert data.item() == 8
+            if fail == "checkpoint":
+                raise ValueError("failed checkpoint")
+            return data * 3
+
+        return CheckpointStep((input_window,), evaluate)
+
+    class FinalScale(Scale):
+        def apply(self, data):
+            if fail == "result":
+                raise ValueError("failed result")
+            return super().apply(data)
+
+    @contextmanager
+    def install(updates):
+        if fail == "install":
+            assert {update.entry_id for update in updates} == {
+                "doubled",
+                "legacy",
+                "result",
+            }
+            raise ValueError("failed install")
+        yield
+
+    graph = ProvenanceGraph(plan_checkpoint=plan_checkpoint, install=install)
+    graph.add_source("scan", xr.DataArray(1))
+    graph.derive("doubled", Recipe.bind(Scale(2), Follow("scan")))
+    graph.add_source("legacy", xr.DataArray(6))
+    graph.derive("result", Recipe.bind(FinalScale(5), Follow("legacy")))
+    graph.adopt_checkpoint("scan", "changed", xr.DataArray(4))
+    graph.set_checkpoint_stale("legacy", stale=True)
+    before = {
+        uid: graph.current_revision(uid) for uid in ("doubled", "legacy", "result")
+    }
+    revisions = graph.revision_ids
+    fail = failure
+    with pytest.raises(ValueError, match=f"failed {failure}"):
+        graph.refresh("result")
+    assert len(released) == 1
+    assert graph.revision_ids == revisions
+    for uid, old in before.items():
+        assert graph.current_revision(uid) == old
+        assert graph.is_stale(uid)
+
+    fail = None
+    assert graph.data(graph.refresh("result")).item() == 120
+    assert len(released) == 2
+    assert released[1] == graph.current_revision("legacy")
+    for uid in before:
+        assert not graph.is_stale(uid)
 
 
 def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs():
@@ -4363,25 +4455,94 @@ def test_live_recipe_rejects_cycle_through_a_host_checkpoint():
     assert graph.live_sources("native") == ("input",)
 
 
+@pytest.mark.parametrize("destination", [None, "consumer", "fork"])
 def test_reload_reads_shared_file_once_across_a_host_checkpoint(
-    file_graph, monkeypatch
+    file_graph, monkeypatch, destination
 ):
+    from concurrent.futures import CancelledError
+
+    from erlab._provenance._graph import CheckpointStep
+
     graph, path, load, reads = file_graph
     graph.derive("file", load)
     graph.add_source("legacy", xr.DataArray([3, 6]))
-    graph.derive("consumer", Recipe.bind(Add(), Follow("legacy"), other=Follow("file")))
+    source = Follow("file")
+    graph.derive("consumer", Recipe.bind(Add(), Follow("legacy"), other=source))
+    before = {
+        uid: graph.current_revision(uid) for uid in ("file", "legacy", "consumer")
+    }
+    staged = []
 
-    def reload_checkpoint(uid, reloaded):
+    def plan_checkpoint(uid, reload, stack):
         assert uid == "legacy"
-        revision = graph.reload("file", reloaded_uids=reloaded)
-        graph.adopt_checkpoint("legacy", "updated-legacy", 3 * graph.data(revision))
-        return True
+        assert reload
 
-    monkeypatch.setattr(graph, "_reload_checkpoint", reload_checkpoint)
+        def evaluate(revision_id, inputs):
+            revision, data = inputs[source]
+            staged.append((revision_id, revision))
+            return 3 * data
+
+        return CheckpointStep((source,), evaluate)
+
+    def choose(updates):
+        assert updates.keys() == before.keys()
+        xr.testing.assert_identical(updates["file"], xr.DataArray([10, 20]))
+        xr.testing.assert_identical(updates["legacy"], xr.DataArray([30, 60]))
+        xr.testing.assert_identical(updates["consumer"], xr.DataArray([40, 80]))
+        for uid, old in before.items():
+            assert graph.current_revision(uid) == old
+        return destination
+
+    monkeypatch.setattr(graph, "_plan_checkpoint", plan_checkpoint)
     xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
-    revision = graph.reload("consumer")
+    reads.clear()
+    plan = graph.plan_update("consumer", command="reload")
+    assert plan.entries == ("file", "legacy", "consumer")
+    assert plan.file_loads == (load,)
+    assert not reads
+    assert not staged
+    published = set()
+    if destination is None:
+        revisions = graph.revision_ids
+        with pytest.raises(CancelledError):
+            graph.reload("consumer", choose_destination=choose, reloaded_uids=published)
+        assert not published
+        assert graph.revision_ids == revisions
+        assert reads == [str(path)]
+        assert len(staged) == 1
+        for uid, old in before.items():
+            assert graph.current_revision(uid) == old
+            assert not graph.is_stale(uid)
+        # The same request can be retried without stale candidates.
+        staged.clear()
+        reads.clear()
+        destination = "consumer"
+    revision = graph.reload(
+        "consumer", choose_destination=choose, reloaded_uids=published
+    )
     xr.testing.assert_identical(graph.data(revision), xr.DataArray([40, 80]))
-    assert reads == [str(path), str(path)]
+    assert reads == [str(path)]
+    ((legacy_key, file_key),) = staged
+    assert graph.revision(revision).producer.inputs == (
+        ("data", legacy_key),
+        ("other", file_key),
+    )
+    if destination == "consumer":
+        assert published == set(before)
+        assert graph.current_revision("legacy") == legacy_key
+        assert graph.current_revision("file") == file_key
+        assert not graph.has_recipe("legacy")
+    else:
+        assert published == {"fork"}
+        for uid, old in before.items():
+            assert graph.current_revision(uid) == old
+            assert not graph.is_stale(uid)
+        assert not graph.followed_entries("fork")
+        graph.adopt_checkpoint("legacy", "unrelated", xr.DataArray([7, 8]))
+        xr.testing.assert_identical(
+            graph.data(graph.refresh("fork")), xr.DataArray([40, 80])
+        )
+        assert reads == [str(path)]
 
 
 @pytest.mark.parametrize("destination", [None, "original", "fork"])

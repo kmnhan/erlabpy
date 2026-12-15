@@ -3577,6 +3577,16 @@ def _normalize_tool_output_id(output_id: str | enum.Enum) -> str:
 
 
 @dataclass(frozen=True)
+class _StagedToolPreview:
+    """A computed preview that the graph can install or discard."""
+
+    data: xr.DataArray
+    operations: tuple[ToolProvenanceOperation, ...]
+    settings: ExecutionSettings
+    install: Callable[[contextlib.ExitStack], None]
+
+
+@dataclass(frozen=True)
 class _ToolPreview:
     """An accepted calculation shared by the named outputs of one tool."""
 
@@ -4727,6 +4737,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _graph_input_data(self) -> xr.DataArray | None:
         """Return the original input when only the output runs the calculation."""
+        return None
+
+    def _stage_graph_preview(
+        self, inputs: Mapping[str, xr.DataArray]
+    ) -> _StagedToolPreview | None:
+        """Calculate a preview from planned inputs without changing the editor."""
         return None
 
     def _graph_preview(self) -> _ToolPreview | None:

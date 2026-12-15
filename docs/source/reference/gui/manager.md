@@ -166,6 +166,15 @@ grid from disk. A closed calculation can be rebuilt this way only if all its
 inputs lead to closed files. An input fixed at an earlier revision stays fixed.
 
 ```{versionchanged} 3.31.0
+Suppose an older script doubles a scan and you add the scan to that result
+in the console. {guilabel}`Refresh` calculates the sum from the current scan.
+{guilabel}`Reload Data` reads the file once for both calculations. If a change
+to the scan would reset cursors, the Manager lists the affected windows in
+one dialog. Cancel keeps the previous data in all three windows. The same
+applies if a calculation fails. If you select only the sum and choose
+{guilabel}`Open as New`, the new window keeps its own copy of the script
+result and the original windows stay unchanged.
+
 When a watched notebook variable changes, the Manager reapplies the metadata
 edits and accepted display filter to the new scan. If the scan lacks an axis
 that the filter needs, the previous result stays visible. Correct the scan or
