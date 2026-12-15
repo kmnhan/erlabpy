@@ -4033,16 +4033,19 @@ def selected_steps_spec(
         (input_name, *(name for step in steps for name in step.input_bindings.values()))
     )
     recorded_inputs = {item.name: item for item in script_inputs}
+    if (primary := recorded_inputs.get(input_name)) is not None:
+        # Paste binds the destination, but must keep the original choice of
+        # source or displayed data. Drop the copied window and its revision.
+        recorded_inputs[input_name] = ScriptInput(
+            name=input_name, data_role=primary.data_role
+        )
     spec = ToolProvenanceSpec(
         kind="script",
         start_label="Apply selected provenance steps",
         active_name=output_name,
         primary_input=input_name,
         script_inputs=tuple(
-            recorded_inputs.get(name, ScriptInput(name=name))
-            if name != input_name
-            else ScriptInput(name=name)
-            for name in input_names
+            recorded_inputs.get(name, ScriptInput(name=name)) for name in input_names
         ),
         steps=tuple(steps),
     )

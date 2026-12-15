@@ -1867,6 +1867,101 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         assert manager.dependency_status_for_uid(target_node.uid) == "current"
 
 
+@pytest.mark.parametrize("native", [True, False], ids=["graph", "plain"])
+@pytest.mark.parametrize("console", [True, False], ids=["console", "dialog"])
+def test_paste_shift_keeps_the_selected_input_role(
+    qtbot, manager_context, native, console
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.dialogs import ShiftDialog
+
+    scan = xr.DataArray(
+        np.arange(15.0).reshape(3, 5),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.arange(5.0)},
+    )
+    offsets = xr.DataArray([0.0, 1.0, -1.0], dims="x", coords={"x": scan.x})
+    with manager_context() as manager:
+        for array in (scan, offsets):
+            manager.add_imagetool(
+                itool(array, manager=False, execute=False), show=False
+            )
+        tools = ToolsNamespace(manager)
+        if console:
+            tools.itool(
+                tools.apply(
+                    erlab.analysis.transform.shift, tools[0], tools[1], along="eV"
+                )
+            )
+        else:
+            dialog = ShiftDialog(manager.get_imagetool(0).slicer_area)
+            qtbot.addWidget(dialog)
+            dialog.negate_check.setChecked(False)
+            dialog.shift_source_combo.setCurrentIndex(
+                dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+            )
+            dialog.shift_tool_selector.set_current_uid(manager._node_for_target(1).uid)
+            set_transform_launch_mode(dialog, "detach")
+            dialog.accept()
+            assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+        select_tools(manager, [2])
+        manager._update_info()
+        graph = manager._operations.graph
+        shifted = graph.source_revision(manager._node_for_target(2).uid)
+        tree = manager.metadata_derivation_list
+        (index,) = [
+            index
+            for index in range(tree.conceptual_count())
+            if (item := tree.conceptual_item(index)) is not None
+            and (
+                row := item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+            )
+            and row.application_id == shifted
+        ]
+        select_metadata_rows(manager, [index])
+        manager._copy_selected_derivation_code()
+        payload = manager_details_panel._provenance_step_clipboard_payload(
+            QtWidgets.QApplication.clipboard().mimeData()
+        )
+        assert payload is not None
+        primary = next(
+            item
+            for item in payload.spec.replay_inputs
+            if item.name == payload.primary_input
+        )
+        assert primary.node_uid is None
+        assert primary.revision_id is None
+        assert primary.data_role == ("displayed" if console else "source")
+
+        raw = scan + 100
+        if native:
+            tools.itool(tools[0] + 100)
+        else:
+            manager.add_imagetool(itool(raw, manager=False, execute=False), show=False)
+        target = manager._node_for_target(3)
+        target.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("eV",), mode="min")
+        )
+        expected_input = raw - raw.min("eV") if console else raw
+        expected = erlab.analysis.transform.shift(expected_input, offsets, along="eV")
+        copied = _exec_generated_code(
+            QtWidgets.QApplication.clipboard().text(),
+            {primary.name: expected_input, payload.script_inputs[0].name: offsets},
+        )
+        xr.testing.assert_identical(copied[payload.active_name], expected)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [3])
+        manager._update_info()
+        manager._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(target.slicer_area.displayed_data, expected)
+        if native:
+            xr.testing.assert_identical(graph.data(graph.refresh(target.uid)), expected)
+            assert (
+                target.provenance_spec.replay_inputs[0].data_role == primary.data_role
+            )
+
+
 @pytest.mark.parametrize("dimensions", [None, ("eV",)])
 def test_manager_copy_paste_interpolation_keeps_target_dependency(
     qtbot,

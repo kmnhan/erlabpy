@@ -836,7 +836,9 @@ class _ProvenanceEditController:
                         node,
                         name=item.name,
                         detached_input_uid=node.uid,
-                        data_role="source",
+                        data_role=item.data_role
+                        if self._is_bound_transform(spec)
+                        else "source",
                         source_spec=item.parsed_source_spec(),
                     )
                 )
@@ -889,6 +891,68 @@ class _ProvenanceEditController:
         previous = _ProvenanceEditController._live_workflow_steps(nested)
         return None if previous is None else (*previous, *spec.steps)
 
+    @staticmethod
+    def _is_bound_transform(spec: ToolProvenanceSpec) -> bool:
+        return (
+            len(spec.steps) == 1
+            and spec.seed_code is None
+            and spec.steps[0].input_policy is None
+            and spec.steps[0].legacy_context is None
+            and isinstance(
+                spec.steps[0].operation,
+                (InterpolationFromInputOperation, ShiftFromInputOperation),
+            )
+        )
+
+    def _paste_bound_transform(
+        self,
+        node: _ImageToolWrapper | _ManagedWindowNode,
+        spec: ToolProvenanceSpec,
+    ) -> bool:
+        """Keep the destination's own inputs when pasting a live two-input step."""
+        if not self._is_bound_transform(spec):
+            return False
+        step = spec.steps[0]
+        operation = step.operation
+        (slot,) = operation.input_slots()
+        inputs = {item.name: item for item in spec.replay_inputs}
+        primary = inputs.get(spec.replay_primary_input or "")
+        other = inputs.get(step.input_bindings.get(slot, ""))
+        if (
+            primary is None
+            or primary.source_spec is not None
+            or primary.provenance_spec is not None
+            or other is None
+            or not other.follow_source
+            or other.source_spec is not None
+        ):
+            return False
+        source = self._manager._lineage_controller._live_script_input_node(
+            other, target_node_uid=node.uid
+        )
+        if source is None or not source.is_imagetool:
+            raise ValueError(
+                "Open and refresh the other ImageTool, then copy the step again."
+            )
+        if self._manager._dependency_tracker.transitively_depends_on(
+            source.uid, node.uid
+        ):
+            raise ValueError(
+                "This step would create a cycle. Choose another ImageTool."
+            )
+        self._manager._operations.submit(
+            operation,
+            {
+                "data": Follow(node.uid, primary.data_role),
+                slot: Follow(source.uid, other.data_role),
+            },
+            placement="replace",
+            destination=node.uid,
+            make_window=erlab.interactive.imagetool.ImageTool,
+            output_name=spec.active_name or "derived",
+        )
+        return True
+
     def _paste_steps_into_node(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
@@ -898,6 +962,15 @@ class _ProvenanceEditController:
     ) -> None:
         live_steps = self._live_workflow_steps(spec)
         if live_steps is None and spec.replay_primary_input is not None:
+            if (
+                source_manager_id == self._manager._manager_record.internal_id
+                and (
+                    node.has_source_binding
+                    or self._manager._operations.graph.has_recipe(node.uid)
+                )
+                and self._paste_bound_transform(node, spec)
+            ):
+                return
             local = self._rebind_pasted_workflow(
                 node,
                 spec,

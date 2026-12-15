@@ -28,6 +28,7 @@ from erlab._provenance._model import (
 from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
 from erlab.interactive.imagetool import _kspace_conversion
+from erlab.interactive.imagetool._colorlevels import image_display_dtype
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager._dependency import _combine_source_states
@@ -1390,90 +1391,82 @@ class _ActionsController:
                     "connected": True,
                 },
             )
-        else:
-            # Update data in the existing tool
-            wrapper = self._manager._tool_graph.root_wrappers[idx]
-            current_name = wrapper.name
-            wrapper.set_watched_binding(
-                varname,
-                uid,
-                workspace_link_id=typing.cast(
-                    "str | None",
-                    watched_metadata.get("workspace_link_id")
-                    or wrapper._watched_workspace_link_id,
-                ),
-                source_label=typing.cast(
-                    "str | None",
-                    watched_metadata.get("source_label")
-                    or wrapper._watched_source_label,
-                ),
-                source_uid=typing.cast(
-                    "str | None",
-                    watched_metadata.get("source_uid") or wrapper._watched_source_uid,
-                ),
-                connected=True,
+            return
+
+        wrapper = self._manager._tool_graph.root_wrappers[idx]
+        try:
+            prepared_data = (
+                erlab.interactive.imagetool.viewer_state._prepare_input_data(
+                    darr, self._manager, allow_dialog=False
+                )
             )
-            try:
-                prepared_data = (
-                    erlab.interactive.imagetool.viewer_state._prepare_input_data(
-                        darr,
-                        self._manager,
-                        allow_dialog=False,
-                    )
-                )
-            except ValueError:
-                logger.exception(
-                    "Could not open watched variable update in ImageTool",
-                    extra={"suppress_ui_alert": True},
-                )
-                erlab.interactive.utils.MessageDialog.critical(
-                    self._manager,
-                    "Watched Data Update Failed",
-                    f"Could not open watched variable {varname!r} in ImageTool.",
-                    "The previous data remains visible.",
-                )
-                return
             if prepared_data is None:  # pragma: no cover - no dialog is shown here
                 return
             prepared = prepared_data[0]
-            replacement_name = _normalize_dataarray_name(current_name)
-            replacement_data = prepared.data.rename(replacement_name)
-            try:
-                replacement = self._manager._metadata_editor.prepare_replacement(
-                    idx,
-                    replacement_data,
-                    source_input_dtype=prepared.source_dtype,
-                )
-            except Exception as exc:
-                logger.exception(
-                    "Could not preserve metadata assignments on watched variable "
-                    "update",
-                    extra={"suppress_ui_alert": True},
-                )
-                erlab.interactive.utils.MessageDialog.critical(
-                    self._manager,
-                    "Watched Data Update Failed",
-                    f"Could not update watched variable {varname!r} in ImageTool.",
-                    str(exc),
-                )
-                return
-            wrapper.set_source_input_ndim(prepared.source_ndim)
-            wrapper.set_source_input_dtype(prepared.source_dtype)
+            # Read a delayed scan once for both replay and display. Apply
+            # metadata and the filter to the same values that ImageTool uses.
+            source = prepared.data.rename(
+                _normalize_dataarray_name(wrapper.name)
+            ).compute()
+            processed = source.astype(image_display_dtype(source.dtype), copy=False)
+            replacement = self._manager._metadata_editor.prepare_replacement(
+                idx, processed, source_input_dtype=prepared.source_dtype
+            )
             if replacement is None:
-                # A notebook-side update replaces the watched variable itself, so
-                # prior ImageTool operations no longer describe the displayed array.
-                wrapper.replace_with_detached_data(
-                    replacement_data,
-                    None,
-                    replay_source_data=None,
+                erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
+                    processed
                 )
+                provenance = None
             else:
-                # Rebuild provenance from the updated watched source and only the
-                # metadata assignments that still apply to it.
                 processed, provenance = replacement
-                self._manager._metadata_editor.commit_replacement(
-                    idx, replacement_data, processed, provenance
+
+            def commit_watch() -> None:
+                wrapper.set_watched_binding(
+                    varname,
+                    uid,
+                    workspace_link_id=typing.cast(
+                        "str | None",
+                        watched_metadata.get("workspace_link_id")
+                        or wrapper._watched_workspace_link_id,
+                    ),
+                    source_label=typing.cast(
+                        "str | None",
+                        watched_metadata.get("source_label")
+                        or wrapper._watched_source_label,
+                    ),
+                    source_uid=typing.cast(
+                        "str | None",
+                        watched_metadata.get("source_uid")
+                        or wrapper._watched_source_uid,
+                    ),
                 )
+                wrapper.set_source_input_ndim(prepared.source_ndim)
+                wrapper.set_source_input_dtype(prepared.source_dtype)
+
+            wrapper.replace_with_detached_data(
+                processed,
+                provenance,
+                replay_source_data=None if replacement is None else source,
+                preserve_filter=True,
+                on_commit=commit_watch,
+                materialize=False,
+            )
+        except Exception as exc:
+            # The notebook variable can no longer reproduce this checkpoint.
+            wrapper._watched_connected = False
+            self._manager.tree_view.refresh(wrapper.uid)
+            logger.exception(
+                "Could not update watched variable %r",
+                varname,
+                extra={"suppress_ui_alert": True},
+            )
+            erlab.interactive.utils.MessageDialog.critical(
+                self._manager,
+                "Watched Data Update Failed",
+                f"Could not update watched variable {varname!r} in ImageTool.",
+                f"{exc}\nThe previous data remains visible. Check the dimensions, "
+                "metadata and display filter, then update the variable again.",
+            )
 
     def _data_unwatch(self, uid: str) -> None:
         idx = self._manager._find_watched_idx(uid)

@@ -15,6 +15,7 @@ import erlab.interactive.imagetool._highdim as imagetool_highdim
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
+from erlab._provenance import ProvenanceGraph
 from erlab._provenance._model import FileDataSelection, ScriptInput, full_data
 from erlab._provenance._operations import QSelAggregationOperation, RenameOperation
 from erlab.interactive import _persistence_constants
@@ -273,6 +274,228 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
 
         manager._from_datatree(tree, replace=True, select=False)
         assert manager._workspace_state.link_id == workspace_link_id
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["reopen", "import"])
+@pytest.mark.parametrize("closed", [True, False], ids=["closed", "open"])
+def test_watched_and_file_inputs_after_workspace_transfer(
+    manager_context, qtbot, tmp_path, monkeypatch, replace, closed
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    offset = (scan * 0 + 1).rename("offset")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        manager.show()
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        manager._data_watched_update("offset", "watch:offset", offset)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] - tools[1], manager=True, execute=False)
+        origin, watched, result = (manager._node_for_target(i) for i in range(3))
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+
+        def check_result(node, expected, status, *, live=None):
+            graph = manager._operations.graph
+            assert manager.dependency_status_for_uid(node.uid) == status
+            assert (manager.dependency_status_badge_for_uid(node.uid) is not None) == (
+                status != "current"
+            )
+            assert manager._lineage_controller._dependency_reload_problem(node) is None
+            manager.tree_view.clearSelection()
+            select_tools(manager, [node.index])
+            manager._update_actions()
+            assert manager.reload_action.isEnabled()
+            xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+            checkpoints = {}
+
+            def checkpoint(key, _reserved):
+                checkpoints["saved_offset"] = tools.checkpoint(key)
+                return "saved_offset"
+
+            monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+            manager._set_metadata_node(node)
+            manager._metadata_copy_full_action.trigger()
+            assert bool(checkpoints) == (live is None)
+            inputs = checkpoints if live is None else {"offset": live}
+            namespace = _exec_generated_code(copied.pop(), inputs)
+            xr.testing.assert_identical(
+                namespace[manager._operations.output_name(node.uid)], expected
+            )
+            return dict(
+                graph.revision(graph.current_revision(node.uid)).producer.inputs
+            )
+
+        original = check_result(result, scan - offset, "current", live=offset)
+        changed = offset + 5
+        manager._data_watched_update("offset", "watch:offset", changed)
+        if closed:
+            manager.remove_imagetool(origin.index)
+        status = "missing" if closed else "changed"
+        assert check_result(result, scan - offset, status) == original
+        workspace = tmp_path / "watched.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace,
+            replace=replace,
+            associate=replace,
+            mark_dirty=False,
+            select=False,
+        )
+        graph = manager._operations.graph
+        watched_index, result_index = manager._tool_graph.displayed_indices[-2:]
+        source, target = (
+            manager._node_for_target(i) for i in (watched_index, result_index)
+        )
+        assert source.watched
+        assert not source._watched_connected
+        assert source.uid in graph.followed_entries(target.uid)
+        assert graph.is_stale(target.uid)
+        used = check_result(target, scan - offset, status)
+        summary = manager.dependency_input_summary_for_uid(target.uid)
+        assert f"ImageTool {source.index}" in summary
+        if closed:
+            assert used["data"][:8] in summary
+        current = graph.current_revision(source.uid)
+        assert used["other"] != current
+        assert dict(graph.next_inputs(target.uid))["other"] == current
+
+        latest = changed + 10
+        manager._data_watched_update("offset", "watch:offset", latest)
+        if replace:
+            assert source._watched_connected
+        else:
+            assert not source._watched_connected
+            assert graph.current_revision(source.uid) == current
+            assert graph.is_stale(result.uid)
+            assert watched.uid not in graph.followed_entries(target.uid)
+        effective = latest if replace else changed
+        replacement = tmp_path / "replacement.h5"
+        updated = scan + 100
+        updated.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+
+        assert manager._lineage_controller._refresh_source_chain_to_uid(target.uid)
+        assert not graph.is_stale(target.uid)
+        xr.testing.assert_identical(target.slicer_area.displayed_data, scan - effective)
+        assert manager.dependency_status_for_uid(target.uid) == (
+            "missing" if closed else "current"
+        )
+        manager.tree_view.clearSelection()
+        select_tools(manager, [target.index])
+        manager._update_actions()
+        manager.reload_action.trigger()
+        reloaded = check_result(
+            target, updated - effective, "current", live=latest if replace else None
+        )
+        assert reloaded["data"] != used["data"]
+        assert reloaded["other"] == graph.current_revision(source.uid)
+        if not replace:
+            xr.testing.assert_identical(
+                result.slicer_area.displayed_data, scan - offset
+            )
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+def test_watched_update_keeps_display_filter(manager_context, monkeypatch, metadata):
+    import dask
+    import dask.array as da
+
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._metadata_editor import (
+        MetadataCellEdit,
+        MetadataField,
+    )
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager._data_watched_update("scan", "watch:scan", scan)
+        if metadata:
+            edit = MetadataCellEdit(
+                MetadataField(kind="coordinate", name="angle"), value=1.5
+            )
+            assert manager._metadata_editor.apply_edits({0: (edit,)})
+        root = manager._node_for_target(0)
+        root.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        result = manager._node_for_target(1)
+        graph = manager._operations.graph
+        # The difference along x exceeds the range of the incoming integer dtype.
+        raw = (scan * 20 - 100).astype(np.int8)
+        reads = []
+
+        @dask.delayed
+        def read():
+            reads.append(None)
+            return raw.values
+
+        incoming = raw.copy(
+            data=da.from_delayed(read(), shape=raw.shape, dtype=raw.dtype)
+        )
+        manager._data_watched_update("scan", "watch:scan", incoming)
+        assert len(reads) == 1
+        replacement = raw.astype(np.float64)
+        expected = replacement.assign_coords(angle=1.5) if metadata else replacement
+        normalized = expected - expected.min("x")
+        assert graph.is_stale(result.uid)
+        xr.testing.assert_identical(root.slicer_area.displayed_data, normalized)
+        xr.testing.assert_identical(
+            graph.data(graph.source_revision(root.uid)), expected
+        )
+        assert manager._operations.update(result.uid)
+        xr.testing.assert_identical(result.slicer_area.displayed_data, normalized * 2)
+        assert not graph.is_stale(result.uid)
+
+        current = graph.current_revision(root.uid)
+        assert manager._operations.update(result.uid, reload=True)
+        assert graph.current_revision(root.uid) == current
+        xr.testing.assert_identical(result.slicer_area.displayed_data, normalized * 2)
+
+        revisions = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
+        retained = manager._provenance_revisions.revision_ids
+        messages = []
+        monkeypatch.setattr(
+            erlab.interactive.utils.MessageDialog,
+            "critical",
+            lambda *args: messages.append(args),
+        )
+        manager._data_watched_update(
+            "scan", "watch:scan", replacement.rename(x="z").astype("int32")
+        )
+        assert len(messages) == 1
+        assert retained == manager._provenance_revisions.revision_ids
+        assert {
+            uid: graph.current_revision(uid) for uid in graph.entry_ids
+        } == revisions
+        xr.testing.assert_identical(root.slicer_area.displayed_data, normalized)
+        assert not graph.is_stale(result.uid)
+        assert not root._watched_connected
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel, "_checkpoint_name", lambda *_: "saved"
+        )
+        manager._set_metadata_node(result)
+        manager._metadata_copy_full_action.trigger()
+        replayed = _exec_generated_code(copied.pop(), {"saved": expected})
+        xr.testing.assert_identical(
+            replayed[manager._operations.output_name(result.uid)], normalized * 2
+        )
+        manager._data_watched_update("scan", "watch:scan", scan)
+        assert root._watched_connected
+        assert graph.is_stale(result.uid)
 
 
 def test_manager_workspace_watched_attrs_skip_missing_workspace_link(
@@ -1747,6 +1970,7 @@ def test_manager_dependency_summary_coalesces_matching_input_name_and_label() ->
         node_uid="closed-parent",
     )
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
         _tool_graph=types.SimpleNamespace(
             nodes={"derived": types.SimpleNamespace(tool_script_inputs=(source,))}
         ),

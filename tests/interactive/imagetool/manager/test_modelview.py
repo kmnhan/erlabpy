@@ -23,6 +23,7 @@ import erlab.interactive.imagetool.manager._io as manager_io
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.imagetool.viewer_linking as imagetool_viewer_linking
 import erlab.interactive.imagetool.viewer_state as imagetool_viewer_state
+from erlab._provenance import ProvenanceGraph
 from erlab._provenance._model import (
     FileDataSelection,
     ScriptInput,
@@ -99,6 +100,13 @@ def test_details_refresh_queue_ignores_superseded_idle_request(qtbot) -> None:
     qtbot.wait_until(lambda: direct_flushed == [{"direct-node"}])
 
 
+def _dependency_tracker(graph: types.SimpleNamespace) -> _ManagerDependencyTracker:
+    operations = ProvenanceGraph()
+    return _ManagerDependencyTracker(
+        typing.cast("_ManagerToolGraph", graph), operation_graph=lambda: operations
+    )
+
+
 def test_dependency_tracker_uses_tool_script_inputs() -> None:
     source = script(
         start_label="Source",
@@ -130,7 +138,7 @@ def test_dependency_tracker_uses_tool_script_inputs() -> None:
             pytest.fail("dependency tracking must not inspect the ToolWindow")
 
     graph = types.SimpleNamespace(nodes={"dependent-uid": _PassiveNode()})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
+    tracker = _dependency_tracker(graph)
 
     refs = tracker.refs_for_uid("dependent-uid")
 
@@ -159,7 +167,7 @@ def test_dependency_tracker_uses_model_owned_provenance_inputs() -> None:
         provenance_spec=dependent,
     )
     graph = types.SimpleNamespace(nodes={"dependent-uid": node})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
+    tracker = _dependency_tracker(graph)
 
     refs = tracker.refs_for_uid("dependent-uid")
 
@@ -185,7 +193,7 @@ def test_dependency_tracker_handles_cycles_and_missing_nodes() -> None:
             "second": node(ScriptInput(name="first", node_uid="first")),
         }
     )
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
+    tracker = _dependency_tracker(graph)
 
     assert not tracker.transitively_depends_on("first", "absent")
 
@@ -240,7 +248,7 @@ def test_dependency_tracker_indexes_dependents_and_caches_status() -> None:
             "dependent-uid": dependent_node,
         }
     )
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
+    tracker = _dependency_tracker(graph)
     tracker.note_uid("source-uid")
     tracker.note_uid("dependent-uid")
 
@@ -273,7 +281,7 @@ def test_dependency_tracker_indexes_dependents_and_caches_status() -> None:
 
 def test_dependency_tracker_discards_failed_refresh_chain() -> None:
     graph = types.SimpleNamespace(nodes={})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
+    tracker = _dependency_tracker(graph)
     tracker.queue_source_refresh("upstream", "failed")
     tracker.queue_source_refresh("failed", "child")
     tracker.queue_source_refresh("child", "grandchild")
@@ -297,7 +305,7 @@ def test_dependency_tracker_drops_missing_uid_from_pending_index() -> None:
         provenance_revision=0,
     )
     graph = types.SimpleNamespace(nodes={"removed-uid": node})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
+    tracker = _dependency_tracker(graph)
     tracker.note_uid("removed-uid")
 
     graph.nodes.pop("removed-uid")
@@ -332,7 +340,7 @@ def test_dependency_tracker_cache_follows_node_identity_and_revision(
         provenance_revision=0,
     )
     graph = types.SimpleNamespace(nodes={"dependent": node})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
+    tracker = _dependency_tracker(graph)
     ref_scans = 0
     original_refs = manager_dependency.script_inputs_dependency_refs
 
@@ -429,7 +437,7 @@ def test_dependency_tracker_does_not_scan_all_nodes_for_dependents() -> None:
         }
     )
     graph = types.SimpleNamespace(nodes=nodes)
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
+    tracker = _dependency_tracker(graph)
     for uid in ("source-uid", "dependent-b", "unrelated", "dependent-a"):
         tracker.note_uid(uid)
 

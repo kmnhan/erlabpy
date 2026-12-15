@@ -15,7 +15,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab._provenance import Application, EarlierStep, FileLoad, Follow
+from erlab._provenance import Application, FileLoad
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -382,16 +382,7 @@ class _DetailsPanelController:
         active = graph.has_recipe(uid)
         self._manager.next_inputs_box.setVisible(active)
         if active:
-            lines = []
-            for slot, binding in graph.next_inputs(uid):
-                if isinstance(binding, Follow):
-                    source = self._manager._node_for_target(binding.entry_id)
-                    description = f"After updating {source.display_text}"
-                elif isinstance(binding, EarlierStep):
-                    description = f"Rebuild step {binding.revision_id[:8]}"
-                else:
-                    description = binding[:8]
-                lines.append(f"{slot} · {description}")
+            lines = self._manager._operations.input_labels(uid)
             self._manager.next_inputs_text.setText("\n".join(lines))
             with QtCore.QSignalBlocker(self._manager.update_auto_check):
                 self._manager.update_auto_check.setChecked(graph.entry(uid).auto)

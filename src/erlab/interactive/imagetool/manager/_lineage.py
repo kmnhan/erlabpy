@@ -163,16 +163,6 @@ class _LineageController:
         return self._manager._dependency_tracker.refs_for_uid(uid)
 
     def dependency_status_for_uid(self, uid: str) -> _DependencyStatus | None:
-        graph = self._manager._operations.graph
-        if graph.has_recipe(uid):
-            # The row projection can refer only to an intermediate calculation,
-            # or to a revision that had already changed at publication time.
-            sources = graph.followed_entries(uid)
-            if not sources:
-                return None
-            if any(source not in graph for source in sources):
-                return "missing"
-            return "changed" if graph.is_stale(uid) else "current"
         return self._manager._dependency_tracker.status_for_uid(uid)
 
     def dependency_status_label_for_uid(self, uid: str) -> str | None:
@@ -193,13 +183,25 @@ class _LineageController:
             return None
         tooltip = _DEPENDENCY_STATUS_TOOLTIPS[status]
         node = self._manager._tool_graph.nodes.get(uid)
-        if node is not None and self._dependency_reload_problem(node) is None:
+        problem = None if node is None else self._dependency_reload_problem(node)
+        if node is not None and problem is None:
             tooltip += " Click for Reload Data options."
-        if status == "missing" and self._missing_dependencies_have_recorded_file(uid):
+        graph = self._manager._operations.graph
+        if graph.has_recipe(uid):
+            if status == "missing":
+                if graph.is_stale(uid):
+                    tooltip += " The result also needs an update."
+                tooltip += " Refresh uses the last values from closed windows."
+            if problem:
+                tooltip += f" {problem}"
+        elif status == "missing" and self._missing_dependencies_have_recorded_file(uid):
             tooltip += " Recorded source files found for at least one missing input."
         return tooltip
 
     def dependency_input_summary_for_uid(self, uid: str) -> str | None:
+        operations = self._manager._operations
+        if operations.graph.has_recipe(uid):
+            return "\n".join(operations.input_labels(uid, summary=True)) or None
         script_inputs = self._dependency_script_inputs(
             self._manager._tool_graph.nodes.get(uid)
         )
@@ -360,6 +362,8 @@ class _LineageController:
         tree_uids: list[str] = []
         for dependent_uid in self._manager._dependency_tracker.dependent_uids(uid):
             dependent = self._manager._tool_graph.nodes.get(dependent_uid)
+            if dependent is not None and dependent.is_imagetool:
+                self._manager._operations.sync_checkpoint_state(dependent)
             if dependent is not None and dependent.tool_script_inputs:
                 state = self._tool_input_source_state(dependent)
                 status = self._manager._dependency_tracker.status_for_uid(dependent_uid)
@@ -501,7 +505,10 @@ class _LineageController:
             uid == target_node_uid
             or node is None
             or node.source_state != "fresh"
-            or self.dependency_status_for_uid(node.uid) in {"changed", "missing"}
+            or (
+                not self._manager._operations.graph.has_recipe(node.uid)
+                and self.dependency_status_for_uid(node.uid) in {"changed", "missing"}
+            )
         ):
             return None
         return node
@@ -649,6 +656,7 @@ class _LineageController:
         target_node_uid: str | None = None,
         allow_recorded: bool = True,
         force_live_reload: bool = False,
+        reload_files: bool = False,
         reload_node: _ImageToolWrapper | _ManagedWindowNode | None = None,
         prefer_recorded_revisions: bool = False,
     ) -> _InputResolutionPlan:
@@ -732,6 +740,16 @@ class _LineageController:
             )
             if extension_reason is not None:
                 return extension_reason
+
+            operations = self._manager._operations
+            if operations.graph.has_recipe(node.uid):
+                if force or node is reload_node:
+                    if problem := operations.reload_problem(node.uid):
+                        return problem
+                    add_action("reload", node.uid)
+                else:
+                    add_action("refresh", node.uid)
+                return None
 
             tool = node.tool_window
             if tool is not None:
@@ -835,6 +853,10 @@ class _LineageController:
             source_uid = script_input.node_uid if script_input.follow_source else None
             if source_uid is not None and source_uid == target_uid:
                 return "The named inputs contain a dependency cycle."
+            if reload_files and source_uid is not None:
+                # A live window can still show an older version of a file.
+                # Share its Reload with other branches of this command.
+                force |= any(self._manager._operations.reload_paths(source_uid))
             if (
                 source_uid is not None
                 and self._live_script_input_node(
@@ -1234,7 +1256,6 @@ class _LineageController:
         return (
             node.is_imagetool
             and self._manager._extensions.unavailable_reason_for_node(node.uid) is None
-            and node.imagetool is not None
             and spec is not None
             and spec.kind == "script"
             and bool(spec.replay_inputs)
@@ -1567,6 +1588,8 @@ class _LineageController:
             reload_target = self._reload_target_for_child(uid)
             if reload_target is None:
                 return [], {}, self._reload_unavailable_reason_for_child(uid)
+            if problem := self._graph_reload_problem(reload_target):
+                return [], {}, problem
             _add_reload_target(reload_target)
             if reload_target != uid:
                 child_targets.setdefault(reload_target, []).append(uid)
@@ -1588,6 +1611,10 @@ class _LineageController:
         reload_boundary: _ImageToolWrapper | _ManagedWindowNode | None = None
         while True:
             if current.tool_script_inputs:
+                return current
+            if current.is_imagetool and self._manager._operations.graph.has_recipe(
+                current.uid
+            ):
                 return current
             if (
                 current.is_imagetool
@@ -1635,6 +1662,13 @@ class _LineageController:
             "ImageTool. Restore or reopen the source data, then try again."
         )
 
+    def _graph_reload_problem(self, target: int | str) -> str | None:
+        operations = self._manager._operations
+        uid = self._manager._node_for_target(target).uid
+        return (
+            operations.reload_problem(uid) if operations.graph.has_recipe(uid) else None
+        )
+
     def _reload_unavailable_reason_for_target(self, target: int | str) -> str | None:
         try:
             node = self._manager._node_for_target(target)
@@ -1643,8 +1677,8 @@ class _LineageController:
         if self._manager._operations.graph.has_recipe(node.uid):
             return self._manager._operations.reload_problem(node.uid)
         if isinstance(target, str):
-            if self._reload_target_for_child(target) is not None:
-                return None
+            if (boundary := self._reload_target_for_child(target)) is not None:
+                return self._graph_reload_problem(boundary)
             return self._reload_unavailable_reason_for_child(target)
         return self._node_reload_unavailable_reason(node)
 
@@ -1685,6 +1719,7 @@ class _LineageController:
                 target,
                 continuation_uids=target_uids,
                 reloaded_uids=reloaded_uids,
+                reload_files=True,
             )
         else:
             reloaded = node.reload_source_data()
@@ -1751,6 +1786,16 @@ class _LineageController:
             boundary = nodes[boundary.parent_uid]
 
         spec = boundary.provenance_spec
+        if (
+            isinstance(boundary, _ImageToolWrapper)
+            and boundary.watched
+            and not native.has_recipe(boundary.uid)
+            and not native.live_sources(boundary.uid)
+            and (spec is None or not has_file_load_source(spec))
+        ):
+            # Only the notebook can advance a watched value. A script for
+            # exporting its metadata does not supply a new scan.
+            return None
         if not (
             native.has_recipe(boundary.uid)
             or boundary.tool_script_inputs
@@ -1939,6 +1984,9 @@ class _LineageController:
                 dependent = self._manager._tool_graph.nodes.get(dependent_uid)
                 if dependent is not None and dependent.tool_script_inputs:
                     target_uids.append(dependent_uid)
+                elif dependent is not None and dependent.is_imagetool:
+                    # A stale calculation has not advanced its snapshot yet.
+                    self._manager._operations.sync_checkpoint_state(dependent)
 
             for target_uid in target_uids:
                 if target_uid in seen:
@@ -2197,8 +2245,11 @@ class _LineageController:
         *,
         continuation_uids: Sequence[str] = (),
         reloaded_uids: set[str] | None = None,
+        reload_files: bool = False,
     ) -> bool:
         node = self._manager._node_for_target(target)
+        if node.imagetool is None and not node.materialize_pending_workspace_payload():
+            return False
         spec = node.provenance_spec
         if spec is None:
             return False
@@ -2206,6 +2257,7 @@ class _LineageController:
         plan = self._input_resolution_plan(
             spec.replay_inputs,
             target_node_uid=node.uid,
+            reload_files=reload_files,
         )
         plan = self._execute_input_resolution_plan(
             plan,

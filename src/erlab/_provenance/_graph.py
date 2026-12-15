@@ -125,18 +125,27 @@ class CapturedCalculation:
     _operation: ToolProvenanceOperation
     inputs: tuple[CapturedInput | CapturedCalculation, ...]
     execution: ExecutionSettings
+    data_role: ScriptInputDataRole
 
     def __init__(
         self,
         operation: ToolProvenanceOperation,
         inputs: tuple[CapturedInput | CapturedCalculation, ...],
         execution: ExecutionSettings | None = None,
+        *,
+        data_role: ScriptInputDataRole = "displayed",
     ) -> None:
         if len(inputs) != 1 + len(operation.input_slots()):
             raise ValueError("Expected one operand per operation input")
         object.__setattr__(self, "_operation", copy.deepcopy(operation))
         object.__setattr__(self, "inputs", tuple(inputs))
         object.__setattr__(self, "execution", execution or ExecutionSettings.capture())
+        primary = inputs[0]
+        object.__setattr__(
+            self,
+            "data_role",
+            primary.role if isinstance(primary, CapturedInput) else data_role,
+        )
 
     @property
     def operation(self) -> ToolProvenanceOperation:
@@ -244,6 +253,7 @@ def _share_producer(
             else:
                 key = (
                     step._captured.inputs,
+                    step.data_role,
                     step._captured.execution,
                     _setting_key(step._captured.operation),
                 )
@@ -725,23 +735,53 @@ class ProvenanceGraph:
             )
         return self._closed[binding.entry_id][binding.selector].record.revision_id
 
+    def followers(self, entry_id: str) -> tuple[str, ...]:
+        """Return direct dependents, including those that use an earlier step."""
+        return tuple(self._followers.get(entry_id, ()))
+
+    def input_bindings(
+        self, entry_id: str, *, expand: bool = True
+    ) -> Iterator[tuple[str, Binding | FileSource, str | None]]:
+        """Visit the ordered slots of the next update without reading any arrays.
+
+        An earlier step has to run again. A stale window also has no next
+        revision yet. Expand each shared step once, keeping repeated slots.
+        """
+        recipe = self._entries[entry_id].recipe
+        if recipe is None:
+            return
+        pending = [recipe]
+        seen: set[EarlierStep] = set()
+        while pending:
+            step = pending.pop()
+            if isinstance(step, FileLoad):
+                yield "file", step.source, None
+                continue
+            earlier = []
+            for slot, binding in step._captured.inputs:
+                if isinstance(binding, EarlierStep):
+                    yield slot, copy.deepcopy(binding), None
+                    if expand and binding not in seen:
+                        seen.add(binding)
+                        earlier.append(self._earlier_recipe(binding))
+                elif isinstance(binding, Follow) and binding.entry_id in self._stale:
+                    yield slot, binding, None
+                else:
+                    yield slot, binding, self._bound_revision(binding)
+            pending.extend(reversed(earlier))
+
     def next_inputs(
         self, entry_id: str
     ) -> tuple[tuple[str, str | Follow | EarlierStep], ...]:
         """Return node IDs, or bindings whose next revision has yet to be produced."""
-        recipe = self._entries[entry_id].recipe
-        if recipe is None:
-            return ()
-        if isinstance(recipe, FileLoad):
-            return recipe.inputs
         inputs: list[tuple[str, str | Follow | EarlierStep]] = []
-        for slot, binding in recipe._captured.inputs:
-            if isinstance(binding, EarlierStep):
-                inputs.append((slot, copy.deepcopy(binding)))
-            elif isinstance(binding, Follow) and binding.entry_id in self._stale:
-                inputs.append((slot, binding))
+        for slot, binding, revision in self.input_bindings(entry_id, expand=False):
+            if isinstance(binding, FileSource):
+                inputs.append((slot, binding.source_id))
+            elif isinstance(binding, Pin):
+                inputs.append((slot, binding.revision_id))
             else:
-                inputs.append((slot, self._bound_revision(binding)))
+                inputs.append((slot, revision or binding))
         return tuple(inputs)
 
     def data(self, revision_id: str) -> xr.DataArray:
@@ -1581,7 +1621,10 @@ class ProvenanceGraph:
                 for slot, (_, binding) in zip(slots, operands, strict=True)
             )
             recipe = Recipe._from_snapshot(
-                step._operation, bindings, execution=step.execution
+                step._operation,
+                bindings,
+                execution=step.execution,
+                data_role=step.data_role,
             )
             producer = Application(
                 recipe._captured.operation, used, recipe._captured.execution
@@ -2089,6 +2132,7 @@ class ProvenanceGraph:
                         for slot in slots
                     ),
                     execution=future._captured.execution,
+                    data_role=future.data_role,
                 )
                 edits[step.key] = _EditedCalculation(recorded, pending)
                 continue
@@ -3059,42 +3103,70 @@ class ProvenanceGraph:
             historical |= self._pending_application_changed(stored.recipe, applied)
         return historical
 
-    def _reload_binding(
-        self, binding: Binding, requested: dict[Binding, Recipe | FileLoad]
-    ) -> Binding:
-        """Rebuild a closed branch only when all its inputs are closed files."""
-        if not isinstance(binding, Follow) or binding.entry_id not in self._closed:
-            return binding
-        root = EarlierStep(self._bound_revision(binding))
-        branch: dict[Binding, Recipe | FileLoad] = {}
-        pending = [root]
+    def _closed_file_branch(
+        self, binding: Follow, known: Collection[str] = ()
+    ) -> dict[str, Application | FileLoad] | None:
+        """Find the recorded steps of a branch that leads only to closed files."""
+        if binding.entry_id not in self._closed:
+            return None
+        branch: dict[str, Application | FileLoad] = {}
+        pending = [self._bound_revision(binding)]
         while pending:
-            step = pending.pop()
-            if step in branch or step in requested:
+            key = pending.pop()
+            if key in branch or key in known:
                 continue
-            stored = self._revisions[step.revision_id]
+            stored = self._revisions[key]
             producer = stored.record.producer
             if isinstance(producer, FileLoad):
-                branch[step] = producer
+                branch[key] = producer
                 continue
             recipe = stored.recipe
             if not isinstance(producer, Application) or not isinstance(recipe, Recipe):
-                return binding
+                return None
             if any(
                 isinstance(source, Pin)
                 or (isinstance(source, Follow) and source.entry_id in self._entries)
                 for _, source in recipe._captured.inputs
             ):
-                return binding
+                return None
             # Closing the last follower can release the window IDs of its inputs.
             # The recorded application still owns the exact steps that it used.
-            inputs = tuple((slot, EarlierStep(key)) for slot, key in producer.inputs)
-            pending.extend(source for _, source in inputs)
-            branch[step] = Recipe._from_snapshot(
-                producer.operation, inputs, execution=producer.execution
+            branch[key] = producer
+            pending.extend(node for _, node in producer.inputs)
+        return branch
+
+    def can_reload_closed(self, binding: Follow) -> bool:
+        """Check whether Reload can rebuild this closed input from files."""
+        return self._closed_file_branch(binding) is not None
+
+    def _reload_binding(self, binding: Binding, closed: dict[str, Binding]) -> Binding:
+        if not isinstance(binding, Follow):
+            return binding
+        branch = self._closed_file_branch(binding, closed)
+        if branch is None:
+            return binding
+
+        # A duplicate can own the same revision and still follow a changed
+        # input. Keep the closed calculation separate from that live recipe.
+        order = TopologicalSorter[str]()
+        for key, producer in branch.items():
+            if isinstance(producer, FileLoad):
+                closed[key] = self._previous_step(key, producer)
+            else:
+                order.add(key, *(node for _, node in producer.inputs))
+        for key in order.static_order():
+            if key in closed:
+                continue
+            applied = typing.cast("Application", branch[key])
+            inputs = tuple((slot, closed[node]) for slot, node in applied.inputs)
+            recorded = Recipe._from_snapshot(
+                applied.operation,
+                inputs,
+                execution=applied.execution,
+                data_role=typing.cast("Recipe", self._revisions[key].recipe).data_role,
             )
-        requested.update(branch)
-        return root
+            closed[key] = EarlierStep(key, PendingRecipe(recorded))
+        return closed[self._bound_revision(binding)]
 
     def _plan_input(
         self, binding: Binding, *, mode: _Mode, reloaded_uids: Collection[str]
@@ -3156,6 +3228,7 @@ class ProvenanceGraph:
         requested: dict[Binding, Recipe | FileLoad] = (
             {root: recipe} if recipe is not None else {}
         )
+        closed: dict[str, Binding] = {}
         if edits:
             requested.update((key, edit.recorded) for key, edit in edits.items())
         pending = [root]
@@ -3177,7 +3250,7 @@ class ProvenanceGraph:
             )
             if mode == "reload" and self._closed and isinstance(step, Recipe):
                 inputs_for_reload = tuple(
-                    (slot, self._reload_binding(source, requested))
+                    (slot, self._reload_binding(source, closed))
                     for slot, source in step._captured.inputs
                 )
                 if inputs_for_reload != step._captured.inputs:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import typing
 
+from erlab._provenance import Follow
 from erlab._provenance._model import (
     ScriptInputDependencyRef,
     script_inputs_dependency_refs,
@@ -14,6 +15,7 @@ __all__ = ["_DependencyStatus", "_ManagerDependencyTracker"]
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
+    from erlab._provenance import ProvenanceGraph
     from erlab._provenance._model import ScriptInput, ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -34,14 +36,18 @@ def _combine_source_states(states: Iterable[_SourceState]) -> _SourceState:
 
 
 class _ManagerDependencyTracker:
-    """Track script-input dependencies and deferred source refresh requests."""
+    """Use the active graph and index the named inputs it does not own."""
 
     def __init__(
         self,
         graph: _ManagerToolGraph,
         input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
         | None = None,
+        *,
+        operation_graph: Callable[[], ProvenanceGraph],
     ) -> None:
+        # Workspace replacement can swap the active graph and roll back.
+        self._operation_graph = operation_graph
         self._input_provenance_resolver = input_provenance_resolver
         self._graph = graph
         self._ref_cache: dict[
@@ -67,19 +73,36 @@ class _ManagerDependencyTracker:
             self._status_cache.pop(dependent_uid, None)
 
     def invalidate_uid(self, uid: str) -> None:
+        self._clear_refs(uid)
+        if uid in self._graph.nodes:
+            self._unindexed_uids[uid] = None
+
+    def _clear_refs(self, uid: str) -> None:
         self._remove_reverse_refs(uid)
         self._ref_cache.pop(uid, None)
         self._status_cache.pop(uid, None)
-        if uid in self._graph.nodes:
-            self._unindexed_uids[uid] = None
-        else:
-            self._unindexed_uids.pop(uid, None)
+        self._unindexed_uids.pop(uid, None)
 
     def refs_for_uid(self, uid: str) -> tuple[ScriptInputDependencyRef, ...]:
         node = self._graph.nodes.get(uid)
         if node is None:
             self.invalidate_uid(uid)
             return ()
+        graph = self._operation_graph()
+        if graph.has_recipe(uid):
+            # A row can have been indexed before its first graph publication.
+            # The graph already owns both directions of the live edges.
+            self._clear_refs(uid)
+            return tuple(
+                ScriptInputDependencyRef(
+                    name=slot,
+                    label=slot,
+                    node_uid=binding.entry_id,
+                    data_role=binding.role,
+                )
+                for slot, binding, _ in graph.input_bindings(uid)
+                if isinstance(binding, Follow)
+            )
         if node.is_imagetool:
             spec = node.provenance_spec
             script_inputs = () if spec is None else spec.replay_inputs
@@ -89,9 +112,7 @@ class _ManagerDependencyTracker:
             if spec is not None:
                 script_inputs = spec.replay_inputs
         if not script_inputs:
-            self._remove_reverse_refs(uid)
-            self._ref_cache.pop(uid, None)
-            self._unindexed_uids.pop(uid, None)
+            self._clear_refs(uid)
             self._status_cache[uid] = None
             return ()
         cached = self._ref_cache.get(uid)
@@ -120,6 +141,14 @@ class _ManagerDependencyTracker:
         return refs
 
     def status_for_uid(self, uid: str) -> _DependencyStatus | None:
+        graph = self._operation_graph()
+        if graph.has_recipe(uid):
+            sources = graph.followed_entries(uid)
+            if not sources:
+                return None
+            if any(source not in graph for source in sources):
+                return "missing"
+            return "changed" if graph.is_stale(uid) else "current"
         refs = self.refs_for_uid(uid)
         if uid in self._status_cache:
             return self._status_cache[uid]
@@ -133,7 +162,7 @@ class _ManagerDependencyTracker:
             if parent is None:
                 self._status_cache[uid] = "missing"
                 return "missing"
-            if (
+            if (ref.node_uid in graph and graph.is_stale(ref.node_uid)) or (
                 ref.node_snapshot_token is not None
                 and parent.snapshot_token_for_role(ref.data_role)
                 != ref.node_snapshot_token
@@ -152,7 +181,11 @@ class _ManagerDependencyTracker:
         dependents = self._dependents_by_source_uid.get(uid, {})
         for dependent_uid in dependents:
             self._status_cache.pop(dependent_uid, None)
-        return list(dependents)
+        graph = self._operation_graph()
+        return [
+            *(key for key in dependents if not graph.has_recipe(key)),
+            *graph.followers(uid),
+        ]
 
     def transitively_depends_on(self, dependent_uid: str, source_uid: str) -> bool:
         """Return whether one node has a direct or indirect live dependency."""
@@ -195,8 +228,7 @@ class _ManagerDependencyTracker:
         return False
 
     def clear_uid(self, uid: str) -> None:
-        self.invalidate_uid(uid)
-        self._unindexed_uids.pop(uid, None)
+        self._clear_refs(uid)
         self._pending_source_refresh_targets.pop(uid, None)
         for blocker_uid, target_uids in list(
             self._pending_source_refresh_targets.items()

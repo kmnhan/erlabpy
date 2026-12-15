@@ -43,6 +43,9 @@ In the Manager console, `tools[0].snapshot()` returns an editable copy and
 `tools[0].replace(result)` updates window 0. A console calculation keeps the
 values it used. If an input changes before the result opens, Copy Full Code
 still reproduces that result. Refresh uses the current input.
+If a calculation uses a file both directly and through an older script,
+Reload reads the file once for both branches. A watched input contributes
+the last scan that the Manager accepted from the notebook.
 
 ## Migration status
 
@@ -1251,13 +1254,78 @@ provenance cases and 1,651 console and workspace cases. Five file tests
 need Linux or Windows. The GUI runs used PyQt6. The HTML build, Ruff,
 mypy, package import check and test partition passed.
 
+### 30. Refresh and Reload with mixed inputs (verified paths)
+
+Suppose a script doubles a scan and a console calculation adds the scan
+again. If the file changes, Reload must use the new scan three times.
+Previously the script could read the old scan before the graph read the
+new one. Refresh could also miss a stale calculation upstream of the
+script because the displayed values had not changed yet.
+
+- The [dependency index](../../src/erlab/interactive/imagetool/manager/_dependency.py)
+  asks the graph which windows a result follows and which results follow it.
+  After an input edit, history still identifies the values on screen.
+  The input summary, badges and cycle checks use the next bindings.
+  Older named inputs keep their own index. A stale calculation blocks
+  Auto across this boundary until the older input has updated.
+- The [Manager](../../src/erlab/interactive/imagetool/manager/_lineage.py)
+  shares completed file reads between the script and the graph. It checks
+  the files needed by selected graph results before starting a grouped
+  Reload. A missing grid file stops that command. Refresh can still use
+  the grid saved when its window closed.
+- The [graph](../../src/erlab/_provenance/_graph.py) rebuilds a closed
+  calculation from its recorded file inputs. A duplicate can still follow
+  a different live input, even if both windows last showed the same revision.
+  A fixed revision, a live input or a checkpoint in memory keeps the
+  closed calculation fixed.
+- Replacing an older child with Shift or Interpolate preserves its parent
+  selection, axis order, name and Auto setting. The child must be current
+  and its selection must be reproducible from built-in steps. Otherwise
+  refresh it first or open a new result. Paste in the same Manager keeps
+  the other window as an input. The [saved recipe](../../src/erlab/_provenance/_document.py)
+  keeps the choice of data for a later Paste. The Shift dialog uses source
+  data and a console Shift uses displayed data. If an older replacement
+  recorded neither choice, Paste retains the previous default of displayed
+  data.
+- A [watched update](../../src/erlab/interactive/imagetool/manager/_actions.py)
+  reads a delayed scan once, converts it to the display type, then applies
+  the metadata edits and accepted filter. A rejected update keeps the old
+  result and history. Copy Full Code can use the notebook variable again
+  after the Manager accepts a new scan.
+
+The [graph tests](../../tests/test_provenance_graph.py) distinguish a closed
+branch from a live copy. The [dependency tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+cover a shared file, an upstream change, an imported hidden input and a
+pending change of input. The [dialog tests](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+and [clipboard tests](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
+check replacement, Paste, workspace reopen and executed Python.
+The [watch tests](../../tests/interactive/imagetool/manager/provenance/test_watched_tools.py)
+combine notebook scans with open and closed files.
+
+The shared file test writes a new scan to disk. It checks that Refresh
+reads no files and that Reload reads the file once. Both the script output
+and the final sum must agree with the same scan. A second test changes a
+window upstream of the script with Auto off. Both results must become
+stale before Refresh and show the new values afterwards.
+
+An older prerequisite can still publish separately. If a later step fails,
+that earlier window can already have changed. The missing file check covers
+known paths. A file can still change while the command runs.
+
+Local checks passed for 666 graph, replay and module cases, 1,010 Manager
+provenance cases, 572 Manager and console cases and 1,547 workspace cases.
+Five file tests need Linux or Windows. The GUI tests used PyQt6. The HTML
+build, Ruff, mypy, package import check and test partition passed.
+
 ### Next work
 
-Check Refresh and Reload across combinations of live windows, closed files,
-watched inputs and older workspace records. Compare the history, badges and
-available actions with the graph before and after importing a workspace.
-Use that evidence to retire the remaining compatibility readers and switch
-the default reader and writer.
+Use representative older workspaces to check which file origins, selections,
+named inputs and checkpoints the importer can recover. Compare the values,
+history and code approval decisions after import, save and reopen. Keep
+unknown steps descriptive and preserve their surviving values. Identify
+the final consumers of each compatibility record before removing it.
+Complete the performance comparison before changing the default reader
+and writer.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
@@ -1297,11 +1365,9 @@ Track these findings separately from the remaining ports.
   due to automatic chunk selection, integer conversion above 2⁵³ or small
   filter rounding from a change in the operation, input or explicit settings.
   Escalate a reproducible scientific error with a representative example.
-- **Mixed paths.** Check replacement of a legacy live child with bound
-  Interpolate or Shift. It can detach the earlier parent binding. Include
-  Paste of a bound Shift and grouped Reload through a legacy slice when
-  migrating those callers. Cover the transition from legacy inputs to graph
-  results explicitly.
+- **Older prerequisites.** Check failure and cancellation after an older
+  input has updated. Move its publication into the same graph command as
+  the result when the importer can reconstruct the input.
 
 ## Behavior to preserve
 

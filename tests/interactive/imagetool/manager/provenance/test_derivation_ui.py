@@ -3888,6 +3888,323 @@ def test_refresh_interpolation_from_a_stale_source_linked_child(
     )
 
 
+@pytest.mark.parametrize(
+    ("mode", "interpolate"),
+    [
+        ("replace", True),
+        ("replace", False),
+        ("paste", True),
+        ("paste", False),
+        ("native_paste", False),
+    ],
+)
+def test_bound_replacement_keeps_slice(
+    qtbot, manager_context, monkeypatch, tmp_path, mode, interpolate
+):
+    scan = xr.DataArray(
+        10.0 + np.arange(30.0).reshape(2, 3, 5),
+        dims=("z", "x", "eV"),
+        coords={"z": np.arange(2), "x": np.arange(3), "eV": np.arange(5.0)},
+        name="scan",
+    )
+    selected = scan.isel(z=1)
+    grid = selected.isel(eV=[0, 2, 4]).rename("grid")
+    offsets = xr.DataArray([0.0, 1.0, -1.0], dims="x", coords={"x": scan.x})
+    reference = grid if interpolate else offsets
+
+    def expected(data):
+        cut = data.isel(z=1)
+        if interpolate:
+            return (cut - cut.min("x")).interp_like(grid)
+        return erlab.analysis.transform.shift(cut, -offsets, along="eV")
+
+    with manager_context() as manager:
+        for array in (scan, reference):
+            manager.add_imagetool(
+                itool(array, manager=False, execute=False), show=False
+            )
+        source = manager._node_for_target(0)
+        target = manager._node_for_target(1)
+        # Parent selection uses its displayed data even though Shift reads
+        # the child's source before the child's own display filter.
+        source.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("eV",), mode="min")
+        )
+        displayed = scan - scan.min("eV")
+        selection = IselOperation(kwargs={"z": 1})
+        if mode == "native_paste":
+            dialog = SelectionDialog(source.slicer_area)
+            qtbot.addWidget(dialog)
+            dialog.restore_transform_operation(selection)
+            dialog.launch_mode_combo.setCurrentIndex(
+                dialog.launch_mode_combo.findData("nest")
+            )
+            dialog.accept()
+            (uid,) = source._childtool_indices
+        else:
+            uid = manager.add_imagetool_child(
+                itool(displayed.isel(z=1), manager=False, execute=False),
+                source.index,
+                show=False,
+                source_spec=public_data(selection),
+                source_auto_update=mode == "replace",
+            )
+        child = manager._child_node(uid)
+        auto = child.source_auto_update
+        child.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        placement = "replace" if mode == "replace" else "nest"
+        if interpolate:
+            dialog = _managed_interpolation_dialog(qtbot, child, target, placement)
+        else:
+            dialog = ShiftDialog(child.slicer_area)
+            qtbot.addWidget(dialog)
+            dialog.shift_source_combo.setCurrentIndex(
+                dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+            )
+            dialog.shift_tool_selector.set_current_uid(target.uid)
+            dialog.launch_mode_combo.setCurrentIndex(
+                dialog.launch_mode_combo.findData(placement)
+            )
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        if placement == "nest":
+            (result_uid,) = child._childtool_indices
+            select_child_tool(manager, result_uid)
+            manager._update_info(uid=result_uid)
+            tree = manager.metadata_derivation_list
+            (index,) = [
+                index
+                for index in range(tree.conceptual_count())
+                if (item := tree.conceptual_item(index)) is not None
+                and (
+                    row := item.data(
+                        0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
+                    )
+                )
+                and row.edit_ref is not None
+                and not row.script_input_path
+            ]
+            select_metadata_rows(manager, [index])
+            manager._copy_selected_derivation_code()
+            if mode == "paste":
+                child.hide()
+                saved = tmp_path / "pending-slice.itws"
+                controller = manager._workspace_controller
+                controller.saving._save_workspace_document(saved)
+                assert controller.loading._load_workspace_file(
+                    saved, replace=True, associate=True, mark_dirty=False, select=False
+                )
+                child = manager._child_node(uid)
+                assert child.imagetool is None
+            manager.tree_view.clearSelection()
+            select_child_tool(manager, uid)
+            manager._update_info(uid=uid)
+            if mode == "paste":
+                assert child.imagetool is None
+
+            def fail_paste(_title, error, **kwargs):
+                raise error
+
+            monkeypatch.setattr(
+                manager._provenance_edit_controller, "_show_failed", fail_paste
+            )
+            manager._paste_provenance_steps_from_clipboard()
+        name = "interpolated" if interpolate else "shifted"
+        xr.testing.assert_identical(
+            child.slicer_area.displayed_data, expected(displayed)
+        )
+        with monkeypatch.context() as initial:
+            _assert_transform_copy(manager, child, name, expected(displayed), initial)
+        graph = manager._operations.graph
+        assert graph.has_recipe(uid)
+        assert graph.followed_entries(uid) == {source.uid, target.uid}
+        assert child.source_auto_update == auto
+        assert not child.has_source_binding
+
+        path = tmp_path / "legacy-slice.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        manager.get_imagetool(uid)
+        child = manager._child_node(uid)
+        assert child.source_auto_update == auto
+        changed = (scan**2).rename("scan")
+        manager.get_imagetool(0).slicer_area.replace_source_data(changed)
+        if auto:
+            qtbot.wait_until(lambda: child.source_state == "fresh")
+        else:
+            assert child.source_state == "stale"
+            manager._set_metadata_node(child)
+            manager.refresh_revision_button.click()
+            assert child.source_state == "fresh"
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected(changed))
+        # A second Paste after reopening must still know which input to read.
+        primary = child.provenance_spec.replay_inputs[0]
+        assert primary.data_role == ("displayed" if interpolate else "source")
+        _assert_transform_copy(manager, child, name, expected(changed), monkeypatch)
+
+
+@pytest.mark.parametrize("change", ["before", "during", "extension"])
+def test_bound_replacement_rejects_unconfirmed_history(
+    qtbot, interpolation_tools, monkeypatch, change
+):
+    from erlab._provenance._operations import (
+        ExtensionRoutineOperation,
+        InterpolationFromInputOperation,
+    )
+
+    manager, source, grid = interpolation_tools
+    original = source.slicer_area.displayed_data.copy()
+    spec = full_data()
+    if change == "extension":
+        spec = full_data(
+            ExtensionRoutineOperation(
+                script_name="lab.py",
+                source_hash="a" * 64,
+                routine_id="scale",
+                routine_name="Scale",
+                parameters={"scale": 1.0},
+            )
+        )
+    uid = manager.add_imagetool_child(
+        itool(original.copy(), manager=False, execute=False),
+        source.index,
+        show=False,
+        source_spec=spec,
+        source_auto_update=False,
+    )
+    child = manager._child_node(uid)
+    dialog = _managed_interpolation_dialog(qtbot, child, grid, "replace")
+    changed = (original + 100).rename(original.name)
+    if change == "before":
+        source.slicer_area.replace_source_data(changed)
+    elif change == "during":
+        evaluate = InterpolationFromInputOperation.evaluate
+
+        def change_parent(operation, operands):
+            source.slicer_area.replace_source_data(changed)
+            return evaluate(operation, operands)
+
+        monkeypatch.setattr(InterpolationFromInputOperation, "evaluate", change_parent)
+    warning = Mock()
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", warning)
+    dialog.accept()
+    warning.assert_called_once()
+    assert child.source_spec == spec
+    assert not manager._operations.graph.has_recipe(uid)
+    xr.testing.assert_identical(child.current_source_data(), original)
+    if change == "extension":
+        assert child.source_state == "fresh"
+        return
+    assert child.source_state == "stale"
+    assert child._update_from_parent_source()
+    xr.testing.assert_identical(child.current_source_data(), changed)
+
+
+@pytest.mark.parametrize("choice", ["replace", "new", "cancel"])
+def test_grouped_reload_through_legacy_slice(
+    qtbot, manager_context, tmp_path, monkeypatch, choice
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(2, 3, 4),
+        dims=("z", "x", "y"),
+        coords={"z": np.arange(2), "x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    changed = (scan * 2).assign_coords(x=[0.0, 1.5, 3.0]).rename("scan")
+    cut = scan.isel(z=1)
+    grid = cut.isel(x=[0, 2]).rename("grid")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        source = manager._node_for_target(0)
+        manager.add_imagetool(itool(grid, manager=False, execute=False), show=False)
+        uid = manager.add_imagetool_child(
+            itool(cut, manager=False, execute=False),
+            source.index,
+            show=False,
+            source_spec=public_data(IselOperation(kwargs={"z": 1})),
+            source_auto_update=False,
+        )
+        child = manager._child_node(uid)
+        _managed_interpolation_dialog(
+            qtbot, child, manager._node_for_target(1), "detach"
+        ).accept()
+        result = manager._node_for_target(2)
+        root = QtCore.QModelIndex()
+        assert manager.tree_view._model._apply_moves(None, [(2, 0)], root, root)
+        select_tools(manager, [source.index, result.index])
+        assert manager.tree_view.selected_imagetool_indices == [2, 0]
+
+        prompt = Mock(return_value=choice)
+        monkeypatch.setattr(
+            manager._lineage_controller, "_prompt_incompatible_reload_commit", prompt
+        )
+        temporary = tmp_path / "new.h5"
+        changed.to_netcdf(temporary, engine="h5netcdf")
+        temporary.replace(path)
+        manager.reload_selected()
+
+        prompt.assert_called_once()
+        assert manager.ntools == (4 if choice == "new" else 3)
+        expected = changed if choice == "replace" else scan
+        xr.testing.assert_identical(source.current_source_data(), expected)
+        xr.testing.assert_identical(child.current_source_data(), expected.isel(z=1))
+        xr.testing.assert_identical(
+            result.current_source_data(), expected.isel(z=1).interp_like(grid)
+        )
+        assert child.source_state == result.source_state == "fresh"
+        if choice == "new":
+            xr.testing.assert_identical(
+                manager._node_for_target(3).current_source_data(), changed
+            )
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_bound_replacement_keeps_legacy_layout(
+    qtbot, interpolation_tools, monkeypatch, observed
+):
+    manager, source, target = interpolation_tools
+    original = source.slicer_area.displayed_data.copy()
+    grid = target.slicer_area.displayed_data
+    uid = manager.add_imagetool_child(
+        itool(original.copy(), manager=False, execute=False),
+        source.index,
+        show=False,
+        source_spec=full_data(),
+        source_auto_update=False,
+    )
+    child = manager._child_node(uid)
+    if observed:
+        _managed_interpolation_dialog(qtbot, child, target).accept()
+    assert (uid in manager._operations.graph) == observed
+    child.name = "cut"
+    child.slicer_area.transpose_act.trigger()
+    _managed_interpolation_dialog(qtbot, child, target, "replace").accept()
+    expected = original.T.rename("cut").interp_like(grid)
+    xr.testing.assert_identical(child.current_source_data(), expected)
+    _assert_transform_copy(manager, child, "interpolated", expected, monkeypatch)
+    graph = manager._operations.graph
+    assert graph.followed_entries(uid) == {source.uid, target.uid}
+    changed = (original + 2).rename(original.name)
+    source.slicer_area.replace_source_data(changed)
+    assert manager._operations.update(uid)
+    xr.testing.assert_identical(
+        child.current_source_data(), changed.T.rename("cut").interp_like(grid)
+    )
+
+
 def test_aggregate_replace_keeps_live_interpolation(qtbot, manager_context):
     scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
     grid = scan.assign_coords(x=[0.0, 0.8, 2.0]).rename("grid")

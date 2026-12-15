@@ -75,6 +75,9 @@ class _Load(_Record):
 class _Recipe(_Record):
     calculation: pydantic.NonNegativeInt
     inputs: tuple[tuple[str, _Bound], ...]
+    data_role: ScriptInputDataRole = pydantic.Field(
+        default="displayed", exclude_if=lambda role: role == "displayed"
+    )
 
 
 class _Filter(_Record):
@@ -181,7 +184,18 @@ class GraphDocument(_Record):
                     else ()
                 )
                 recipe_ids[key] = len(recipes)
-                recipes.append(_Recipe(calculation=calculation(step), inputs=inputs))
+                # A live binding already records its role. Replace can turn
+                # it into an earlier step or pin with no window to consult.
+                recipes.append(
+                    _Recipe(
+                        calculation=calculation(step),
+                        inputs=inputs,
+                        data_role=step.data_role
+                        if isinstance(step, Recipe)
+                        and not isinstance(step._captured.inputs[0][1], Follow)
+                        else "displayed",
+                    )
+                )
             return recipe_ids[key]
 
         revisions = {}
@@ -291,12 +305,19 @@ class GraphDocument(_Record):
                     (slot, binding(value)) for slot, value in saved_recipe.inputs
                 )
                 if index in captured_calls:
-                    recipe = captured_calls[index]._with_inputs(inputs)
+                    captured_step = captured_calls[index]._captured
+                    recipe = Recipe._from_snapshot(
+                        captured_step.operation,
+                        inputs,
+                        execution=captured_step.execution,
+                        data_role=saved_recipe.data_role,
+                    )
                 else:
                     recipe = Recipe(
                         step.operation,
                         inputs,
                         execution=ExecutionSettings.from_options(step.options),
+                        data_role=saved_recipe.data_role,
                     )
                     captured_calls[index] = recipe
                 recipes.append(recipe)

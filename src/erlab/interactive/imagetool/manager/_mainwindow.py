@@ -261,6 +261,7 @@ class ImageToolManager(_ImageToolManagerBase):
         self._dependency_tracker = _ManagerDependencyTracker(
             self._tool_graph,
             lambda item: self._provenance_revisions.input_producer(item),
+            operation_graph=lambda: self._operations.graph,
         )
         # This map is the single coalescing boundary for expensive node-derived work.
         self._pending_node_changes: dict[str, _ManagedNodeChange] = {}
@@ -1020,6 +1021,7 @@ class ImageToolManager(_ImageToolManagerBase):
         update_layout = QtWidgets.QVBoxLayout(self.next_inputs_box)
         self.next_inputs_text = QtWidgets.QLabel(self.next_inputs_box)
         self.next_inputs_text.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.next_inputs_text.setWordWrap(True)
         update_layout.addWidget(self.next_inputs_text)
         update_actions = QtWidgets.QHBoxLayout()
         self.update_auto_check = QtWidgets.QCheckBox("Auto", self.next_inputs_box)

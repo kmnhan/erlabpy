@@ -132,6 +132,7 @@ class _RecipeData:
     execution: ExecutionSettings
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, Binding], ...]
+    data_role: ScriptInputDataRole
 
 
 @dataclass(frozen=True, init=False)
@@ -144,11 +145,13 @@ class Recipe:
         inputs: tuple[tuple[str, Binding], ...],
         *,
         execution: ExecutionSettings | None = None,
+        data_role: ScriptInputDataRole = "displayed",
     ) -> None:
         self._set_snapshot(
             copy.deepcopy(operation),
             copy.deepcopy(inputs),
             execution or ExecutionSettings.capture(),
+            data_role,
         )
 
     def _set_snapshot(
@@ -156,14 +159,22 @@ class Recipe:
         operation: ToolProvenanceOperation,
         inputs: tuple[tuple[str, Binding], ...],
         execution: ExecutionSettings,
+        data_role: ScriptInputDataRole,
     ) -> None:
         from erlab._provenance._calls import WorkerCallOperation
 
         _check_slots(operation, tuple(slot for slot, _ in inputs))
+        primary = inputs[0][1]
+        if isinstance(primary, Follow):
+            data_role = primary.role
+        elif data_role not in ("source", "displayed"):
+            raise ValueError(f"Unknown ImageTool input role {data_role!r}")
         if isinstance(operation, WorkerCallOperation):
             execution = operation.effective_settings(execution)
         object.__setattr__(
-            self, "_settings", _Settings(_RecipeData(execution, operation, inputs))
+            self,
+            "_settings",
+            _Settings(_RecipeData(execution, operation, inputs, data_role)),
         )
 
     @classmethod
@@ -173,10 +184,11 @@ class Recipe:
         inputs: tuple[tuple[str, Binding], ...],
         *,
         execution: ExecutionSettings,
+        data_role: ScriptInputDataRole = "displayed",
     ) -> Recipe:
         """Bind an operation and operands already owned by the graph."""
         result = cls.__new__(cls)
-        result._set_snapshot(operation, inputs, execution)
+        result._set_snapshot(operation, inputs, execution, data_role)
         return result
 
     @property
@@ -198,9 +210,17 @@ class Recipe:
             return self._settings.editable().inputs
         return bindings
 
+    @property
+    def data_role(self) -> ScriptInputDataRole:
+        """Which data to use when rebinding this step after Replace."""
+        return self._captured.data_role
+
     def _with_inputs(self, inputs: tuple[tuple[str, Binding], ...]) -> Recipe:
         return self._from_snapshot(
-            self._captured.operation, inputs, execution=self._captured.execution
+            self._captured.operation,
+            inputs,
+            execution=self._captured.execution,
+            data_role=self.data_role,
         )
 
     @classmethod

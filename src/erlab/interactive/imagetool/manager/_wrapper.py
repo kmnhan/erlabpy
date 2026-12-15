@@ -3075,26 +3075,35 @@ class _ManagedWindowNode(QtCore.QObject):
                 provenance_spec,
                 replay_source_revision_id=self.revision_id_for_role("source"),
             )
-        provenance_spec = self._normalize_provenance(
-            provenance_spec, replay_source_data
-        )
-        self.manager._lineage_controller._validate_detached_replacement(
-            self,
-            provenance_spec,
-        )
-        self._replace_imagetool_data(
-            data,
-            provenance_spec,
-            state="fresh",
-            propagate_descendants=propagate_descendants,
-            preserve_filter=preserve_filter,
-            detach_source_binding=True,
-            primary_checkpoint_required=primary_checkpoint_required,
-            on_commit=on_commit,
-            metadata_operations=metadata_operations,
-            restored_revision_id=restored_revision_id,
-            materialize=materialize,
-        )
+        # Validation or the accepted filter can reject a new source before
+        # installation. Release any temporary replay checkpoint in that case.
+        with contextlib.ExitStack() as rollback:
+            provenance_spec = self._normalize_provenance(
+                provenance_spec, replay_source_data, rollback=rollback
+            )
+            self.manager._lineage_controller._validate_detached_replacement(
+                self,
+                provenance_spec,
+            )
+
+            def commit() -> None:
+                if on_commit is not None:
+                    on_commit()
+                rollback.pop_all()
+
+            self._replace_imagetool_data(
+                data,
+                provenance_spec,
+                state="fresh",
+                propagate_descendants=propagate_descendants,
+                preserve_filter=preserve_filter,
+                detach_source_binding=True,
+                primary_checkpoint_required=primary_checkpoint_required,
+                on_commit=commit,
+                metadata_operations=metadata_operations,
+                restored_revision_id=restored_revision_id,
+                materialize=materialize,
+            )
 
     def _handle_tool_data_changed(self) -> None:
         manager = self.manager
@@ -3393,7 +3402,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if (
             self._suspend_snapshot_token_updates
             or operations.installing(self.uid)
-            or self.uid not in operations.graph
+            or (self.uid not in operations.graph and self._source_spec is None)
         ):
             self._advance_displayed_snapshot_token(defer_refresh=True)
             return
@@ -3403,6 +3412,8 @@ class _ManagedWindowNode(QtCore.QObject):
             dims=self.slicer_area._public_source_dims_for_current_layout()
         )
         with operations.authored_edit(self, operation, input_role="source"):
+            if self._source_spec is not None:
+                self._source_spec = self._source_spec.append_operations(operation)
             if (spec := self.provenance_spec) is not None:
                 self.set_displayed_provenance(
                     spec.append_operations(operation), advance_snapshot=False

@@ -14,6 +14,7 @@ import erlab
 from erlab._provenance import (
     Application,
     CapturedCalculation,
+    CapturedInput,
     EarlierStep,
     EvaluatedEntry,
     FileLoad,
@@ -45,8 +46,12 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     ChunkOperation,
     ComputeOperation,
+    ExtensionRoutineOperation,
     RenameOperation,
     TransposeOperation,
+)
+from erlab.interactive.imagetool._provenance._trust import (
+    provenance_operation_requires_code_trust,
 )
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 
@@ -499,13 +504,23 @@ class _ManagedOperations:
                 file_load=self._legacy_file_load(node),
                 display=display,
             )
-            self.graph.set_checkpoint_stale(uid, stale=node.source_state != "fresh")
+            self.sync_checkpoint_state(node)
         if display is not None:
             self._retain_host_revision(source_key, uid)
         if area is not None:
             node.bind_graph_source(source_key)
         self._retain_host_revision(revision, uid)
         self._tokens[uid] = node.snapshot_token
+
+    def sync_checkpoint_state(self, node: _ManagedWindowNode) -> None:
+        """Block a graph update until an older named input is current."""
+        uid = node.uid
+        if uid not in self.graph or self.graph.has_recipe(uid):
+            return
+        stale = node.source_state != "fresh"
+        if node.is_imagetool and not node.has_source_binding:
+            stale |= self.manager.dependency_status_for_uid(uid) == "changed"
+        self.graph.set_checkpoint_stale(uid, stale=stale)
 
     def _retain_host_revision(self, revision: str, uid: str) -> None:
         """Keep the host projection until the graph and its current row release it."""
@@ -588,8 +603,12 @@ class _ManagedOperations:
         input_role: ScriptInputDataRole,
     ) -> Iterator[None]:
         """Publish a recorded edit once the existing Manager command has succeeded."""
-        if operation is None or (
-            node.uid not in self.graph and node.slicer_area._file_input is None
+        # A legacy child records renames and transposes on its live parent
+        # selection. A recipe built on its checkpoint would pin that selection.
+        if (
+            operation is None
+            or node.source_spec is not None
+            or (node.uid not in self.graph and node.slicer_area._file_input is None)
         ):
             yield
             return
@@ -929,13 +948,14 @@ class _ManagedOperations:
             )
             return uid
 
-    def publish_console(
+    def publish_calculation(
         self,
         calculation: CapturedCalculation,
         data: xr.DataArray,
         *,
         destination: str | None = None,
         make_window: Callable[[xr.DataArray], ImageTool] | None = None,
+        output_name: str = "derived",
     ) -> None:
         """Install an already calculated result through the usual graph transaction."""
         uid = destination if destination is not None else self.manager._next_node_uid()
@@ -954,7 +974,7 @@ class _ManagedOperations:
                 (lambda update: make_window(protected_data(update.data)))
                 if make_window is not None
                 else None,
-                "derived",
+                output_name,
             )
             try:
                 self.graph.publish_calculation(
@@ -963,6 +983,82 @@ class _ManagedOperations:
                 rollback.pop_all()
             finally:
                 self._placements.pop(uid, None)
+
+    def _replace_parent_bound_child(
+        self,
+        node: _ManagedWindowNode,
+        operation: ToolProvenanceOperation,
+        inputs: Mapping[str, Follow],
+        output_name: str,
+    ) -> None:
+        """Retain an older child's explicit parent selection as earlier steps."""
+        area = self.manager.get_imagetool(node.uid).slicer_area
+        spec = node.source_spec
+        if (
+            node.parent_uid is None
+            or spec is None
+            or any(
+                isinstance(step, ExtensionRoutineOperation)
+                or provenance_operation_requires_code_trust(step)
+                for step in spec.operations
+            )
+        ):
+            raise ValueError(
+                "This source cannot be replaced while keeping its live inputs. "
+                "Open the result in a new window."
+            )
+        if node.source_state != "fresh":
+            # The old binding does not identify the previous parent revision.
+            raise ValueError("Refresh this ImageTool before replacing its data.")
+
+        auto = node.source_auto_update
+        sources = {node.parent_uid, *(binding.entry_id for binding in inputs.values())}
+        with ExitStack() as rollback:
+            tokens = {}
+            for uid in sources:
+                source = self.manager._node_for_target(uid)
+                self._observe_source(source, rollback)
+                tokens[uid] = source.snapshot_token
+            # A legacy child's parent data is the parent's displayed array.
+            selected: CapturedInput | CapturedCalculation = self.graph.capture(
+                node.parent_uid
+            )
+            for step in spec.operations:
+                selected = CapturedCalculation(step, (selected,))
+            displayed = selected
+            view = area._recorded_filter
+            if view is not None:
+                for step in area._display_filter_steps():
+                    displayed = CapturedCalculation(step, (displayed,), view.execution)
+
+            operands = []
+            keys = []
+            for slot in ("data", *operation.input_slots()):
+                binding = inputs[slot]
+                captured = self.graph.capture(binding.entry_id, binding.role)
+                keys.append((slot, captured.revision_id))
+                if binding.entry_id == node.uid:
+                    operands.append(
+                        displayed if binding.role == "displayed" else selected
+                    )
+                else:
+                    operands.append(captured)
+            calculation = CapturedCalculation(
+                operation, tuple(operands), data_role=inputs["data"].role
+            )
+            result = Application(operation, tuple(keys), calculation.execution).apply(
+                {key: self.revisions._captured_data(key) for _, key in keys}
+            )
+            if any(
+                self.manager._node_for_target(uid).snapshot_token != token
+                for uid, token in tokens.items()
+            ):
+                raise ValueError("An input changed. Try the transform again.")
+            self.publish_calculation(
+                calculation, result, destination=node.uid, output_name=output_name
+            )
+            rollback.pop_all()
+        self.graph.set_auto(node.uid, enabled=auto)
 
     def submit(
         self,
@@ -976,11 +1072,23 @@ class _ManagedOperations:
         output_name: str,
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
-        (uid,) = self.submit_many(
-            [OperationTarget((operation, *then), inputs, destination, make_window)],
-            placement=placement,
-            output_name=output_name,
-        )
+        if (
+            placement == "replace"
+            and destination is not None
+            and not self.graph.has_recipe(destination)
+            and (node := self.manager._node_for_target(destination)).has_source_binding
+            and any(binding.entry_id == destination for binding in inputs.values())
+        ):
+            if then:
+                raise ValueError("Open this result in a new window.")
+            self._replace_parent_bound_child(node, operation, inputs, output_name)
+            uid = destination
+        else:
+            (uid,) = self.submit_many(
+                [OperationTarget((operation, *then), inputs, destination, make_window)],
+                placement=placement,
+                output_name=output_name,
+            )
         if placement == "replace":
             self.manager._sigDataReplaced.emit()
         return uid
@@ -1120,7 +1228,11 @@ class _ManagedOperations:
             binding = by_slot.get(name)
             uid = binding.entry_id if isinstance(binding, Follow) else None
             role: ScriptInputDataRole = (
-                binding.role if isinstance(binding, Follow) else "displayed"
+                bindings.data_role
+                if name == "data"
+                else binding.role
+                if isinstance(binding, Follow)
+                else "displayed"
             )
             node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
             label = "" if node is None else node.display_text.strip()
@@ -1397,7 +1509,41 @@ class _ManagedOperations:
             )
         node.bind_displayed_revision(key)
 
-    def reload_problem(self, uid: str) -> str | None:
+    def input_labels(self, uid: str, *, summary: bool = False) -> Iterator[str]:
+        """Show the direct inputs for Refresh or the sources behind those steps."""
+        graph = self.graph
+        for slot, binding, revision in graph.input_bindings(uid, expand=summary):
+            if isinstance(binding, FileSource):
+                label = pathlib.Path(binding.path).name
+            elif isinstance(binding, EarlierStep):
+                if summary:
+                    continue
+                label = f"Rebuild step {binding.revision_id[:8]}"
+            elif isinstance(binding, Pin):
+                label = f"Fixed revision {binding.revision_id[:8]}"
+            elif binding.entry_id not in graph:
+                label = f"Closed window · saved {typing.cast('str', revision)[:8]}"
+                if graph.can_reload_closed(binding):
+                    label += " · Reload reads from disk"
+            else:
+                source = self.manager._node_for_target(binding.entry_id)
+                label = source.display_text
+                if (
+                    summary
+                    and source.is_imagetool
+                    and (path := self.manager._tool_graph.node_path(source))
+                ):
+                    label = "ImageTool " + ".".join(map(str, path))
+                if binding.selector != "displayed":
+                    label += f" ({binding.selector})"
+                if revision is None:
+                    label = f"After updating {label}"
+                elif not summary:
+                    label += f" · {revision[:8]}"
+            yield f"{slot}: {label}"
+
+    def reload_paths(self, uid: str) -> Iterator[str]:
+        """Find files that Reload reads, including through older named inputs."""
         graph = self.graph
         pending = [uid]
         visited = set()
@@ -1407,16 +1553,22 @@ class _ManagedOperations:
                 continue
             visited.add(target)
             if not graph.has_recipe(target):
+                node = self.manager._tool_graph.nodes.get(target)
+                spec = None if node is None else node.provenance_spec
+                if spec is not None and spec.file_load_source is not None:
+                    yield spec.file_load_source.path
                 pending.extend(graph.live_sources(target))
                 continue
             plan = graph.plan_update(target, command="reload")
             for load in plan.file_loads:
-                if not pathlib.Path(load.source.path).is_file():
-                    return (
-                        f"Restore the missing file {load.source.path!r}, then reload."
-                    )
+                yield load.source.path
             pending.extend(key for key in plan.entries if not graph.has_recipe(key))
             pending.extend(key for key, _ in plan.current_inputs)
+
+    def reload_problem(self, uid: str) -> str | None:
+        for path in self.reload_paths(uid):
+            if not pathlib.Path(path).is_file():
+                return f"Restore the missing file {path!r}, then reload."
         return None
 
     def _reload(self, uid: str, reloaded_uids: set[str] | None) -> None:

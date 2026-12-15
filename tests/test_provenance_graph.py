@@ -1218,7 +1218,9 @@ def test_reload_closed_calculation_requires_only_closed_files(file_graph, other)
     graph.remove_entry("scan")
     if other != "live":
         graph.remove_entry("offset")
+    assert not graph.can_reload_closed(Follow("stack"))
     graph.remove_entry("stack")
+    assert graph.can_reload_closed(Follow("stack")) == (other == "closed")
     xr.DataArray([11, 12]).to_netcdf(path, engine="h5netcdf")
     (offset + 10).to_netcdf(second_path, engine="h5netcdf")
     reads.clear()
@@ -1235,6 +1237,73 @@ def test_reload_closed_calculation_requires_only_closed_files(file_graph, other)
     assert sorted(reads) == (
         sorted([str(path), str(second_path)]) if other == "closed" else []
     )
+
+
+@pytest.mark.parametrize("source", ["live", "closed", "file"])
+def test_reload_distinguishes_closed_and_owned_copies_of_one_step(file_graph, source):
+    from erlab._provenance import FileLoad, Pin
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._operations import ArithmeticOperation, ConcatOperation
+
+    graph, path, load, reads = file_graph
+    graph.derive("scan", load)
+    original = graph.derive(
+        "doubled",
+        Recipe.bind(ArithmeticOperation(symbol="*", scalar=2), Follow("scan")),
+    )
+    EntryBranch(graph, {"doubled": "stack"}).attach({})
+    graph.replace(
+        "stack",
+        Recipe.bind(
+            ConcatOperation(dim="scan", input_count=3),
+            Follow("stack"),
+            other_0=Follow("doubled"),
+            other_1=Pin(original),
+        ),
+    )
+    # The copy still follows the scan. The closed window retains the operation
+    # on the original file. The pin keeps the original values in both cases.
+    replacement = xr.DataArray([7, 8])
+    other_path = path.with_name("replacement.nc")
+    if source == "file":
+        replacement.to_netcdf(other_path, engine="h5netcdf")
+        graph.replace("scan", FileLoad(graph.file_source(str(other_path)), load.call))
+    else:
+        graph.adopt_checkpoint("scan", "changed", replacement)
+    graph.remove_entry("doubled")
+    if source != "live":
+        graph.remove_entry("scan")
+
+    restored = ProvenanceGraph(read_file=graph._read_file)
+    document = GraphDocument.capture(graph)
+    GraphDocument.model_validate_json(document.model_dump_json()).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    reads.clear()
+    raw = xr.DataArray([1, 2])
+    (raw + 10).to_netcdf(path, engine="h5netcdf")
+    (replacement + 100).to_netcdf(other_path, engine="h5netcdf")
+    refreshed = restored.refresh("stack")
+    xr.testing.assert_identical(
+        restored.data(refreshed), 2 * xr.concat([replacement, raw, raw], dim="scan")
+    )
+    assert not reads
+
+    plan = restored.plan_update("stack", command="reload")
+    loaded = restored.reload("stack")
+    current = replacement + 100 if source == "file" else replacement
+    closed = raw if source == "live" else raw + 10
+    expected = 2 * xr.concat([current, closed, raw], dim="scan")
+    xr.testing.assert_identical(restored.data(loaded), expected)
+    xr.testing.assert_identical(restored.data(restored.refresh("stack")), expected)
+    assert sorted(reads) == sorted(step.source.path for step in plan.file_loads)
+    assert len(reads) == {"live": 0, "closed": 1, "file": 2}[source]
 
 
 def test_missing_file_leaves_recorded_result_available(file_graph):

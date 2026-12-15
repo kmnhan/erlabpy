@@ -7785,7 +7785,9 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
             self.interaction_activity_count = 0
             self._tool_graph = _ManagerToolGraph(self._handle_node_change)
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+            self._dependency_tracker = _ManagerDependencyTracker(
+                self._tool_graph, operation_graph=lambda: self._operations.graph
+            )
             self._workspace_controller = types.SimpleNamespace(
                 _configure_tool_code_trust=lambda _tool, **_kwargs: None,
                 _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
@@ -8076,7 +8078,9 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
             self._tool_graph = _ManagerToolGraph()
             self._provenance_revisions = _ProvenanceRevisionStore()
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+            self._dependency_tracker = _ManagerDependencyTracker(
+                self._tool_graph, operation_graph=lambda: self._operations.graph
+            )
             self._extensions = types.SimpleNamespace(
                 execution=types.SimpleNamespace(
                     run_operation=lambda *_args, **_kwargs: pytest.fail(
@@ -8316,9 +8320,12 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
         def __init__(self) -> None:
             super().__init__()
             self.tree_view = _FakeTreeView()
+            self._operations = _ManagedOperations(self)
             self._tool_graph = _ManagerToolGraph()
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+            self._dependency_tracker = _ManagerDependencyTracker(
+                self._tool_graph, operation_graph=lambda: self._operations.graph
+            )
             self._workspace_controller = types.SimpleNamespace(
                 _configure_tool_code_trust=lambda _tool, **_kwargs: None,
                 _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,

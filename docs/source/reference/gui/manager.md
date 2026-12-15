@@ -117,10 +117,9 @@ The toolbar and row context menu provide these actions:
 - {guilabel}`New Empty Figure` creates a Figure Composer window without data sources or
   recipe steps.
 - {guilabel}`Add to Figure…` creates or updates a Figure Composer figure.
-- {guilabel}`Reload Data` resolves current sources and repeats the recorded operations.
-  Inputs captured by {guilabel}`Replace Current` retain their recorded data.
-  The action reports missing files or inputs when replay is not possible. Stored Python
-  remains paused until you review an unverified workspace.
+- {guilabel}`Reload Data` reads the source files again and repeats the recorded
+  operations. The Manager checks the selected results for missing files first.
+  Stored Python remains paused until you review an unverified workspace.
 - {guilabel}`Edit Note` and {guilabel}`Copy Note` manage the plain-text note stored with
   a workspace row.
 
@@ -137,8 +136,9 @@ Tree badges describe live state:
 - A variable-name badge identifies a watched notebook variable.
 - {guilabel}`Stale`, {guilabel}`Unavailable`, and {guilabel}`Auto` describe update state
   for child results.
-- {guilabel}`Changed` and {guilabel}`Missing` describe results that depend on several
-  live ImageTools.
+- {guilabel}`Changed` means an input or a calculation has changed.
+  {guilabel}`Missing` means an input window has closed. Click the badge to check
+  whether you can reload the result.
 
 ```{versionchanged} 3.28.0
 Manager's {guilabel}`Link` action leaves color linking off by default. The link badge
@@ -155,6 +155,23 @@ pointer over the tree.
 An ImageTool or analysis tool opened from another managed row appears below the row that
 created it. The child stores the source selection or operation needed to reproduce its
 data. Compatible source changes can mark the child as stale or update it automatically.
+
+Suppose you interpolate a scan onto a grid from a second ImageTool. You then
+close the grid window and change the scan. In the {guilabel}`Provenance` tab,
+{guilabel}`Inputs used` identifies the revisions that produced the displayed
+result. {guilabel}`Inputs for next update` shows which values will change.
+{guilabel}`Refresh` uses the current scan and the last grid from the closed
+window. If the grid came from a file, {guilabel}`Reload Data` can read a new
+grid from disk. A closed calculation can be rebuilt this way only if all its
+inputs lead to closed files. An input fixed at an earlier revision stays fixed.
+
+```{versionchanged} 3.31.0
+When a watched notebook variable changes, the Manager reapplies the metadata
+edits and accepted display filter to the new scan. If the scan lacks an axis
+that the filter needs, the previous result stays visible. Correct the scan or
+reset the filter, then update the variable again. Reload uses the last scan
+the Manager accepted from the notebook.
+```
 
 (imagetool-manager-result-placement)=
 

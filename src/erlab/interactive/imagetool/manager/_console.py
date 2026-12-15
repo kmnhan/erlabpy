@@ -767,7 +767,7 @@ class ToolNamespace(_ConsoleDataHandleBase):
             result = value._publication()
             if result is None:
                 return
-            manager._operations.publish_console(
+            manager._operations.publish_calculation(
                 result._calculation, result.data, destination=self.uid
             )
         else:
@@ -1302,7 +1302,7 @@ class ToolsNamespace:
                 raise TypeError("The result must open in a single ImageTool.")
             return tool
 
-        self._manager._operations.publish_console(
+        self._manager._operations.publish_calculation(
             result._calculation, result.data, make_window=make_window
         )
         return None

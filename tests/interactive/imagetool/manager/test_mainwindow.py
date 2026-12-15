@@ -13052,7 +13052,9 @@ def test_interpolation_from_changed_file_exports_displayed_input(
         if change == "preview":
             node.slicer_area.apply_func(lambda data: data * 3, preview=True)
         if change == "opaque":
-            console[0][0, [1]] = np.array([1234.0])
+            edited = console[0].snapshot()
+            edited[0, [1]] = np.array([1234.0])
+            console[0].replace(edited)
             expected[0, 1] = 1234.0
         if change == "edit":
             console[0][0, 1] = 1234.0
