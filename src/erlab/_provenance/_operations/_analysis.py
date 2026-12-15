@@ -14,6 +14,7 @@ import xarray as xr
 
 import erlab
 from erlab._provenance._calls import (
+    Arithmetic,
     ArrayMethodOperation,
     Call,
     CallOperation,
@@ -62,6 +63,235 @@ def _require_integer_mapping(value: typing.Any, *, field_name: str) -> typing.An
     ):
         raise TypeError(f"{field_name} must be integers")
     return value
+
+
+class _ArrayOperator(CallOperation):
+    """Order operands for Python operators and NumPy universal functions."""
+
+    scalar: (
+        pydantic.StrictBool | pydantic.StrictInt | pydantic.StrictFloat | complex | None
+    ) = None
+    scalar_dtype: str | None = None
+    reflected: pydantic.StrictBool = False
+
+    @classmethod
+    def _with_scalar(
+        cls, value: typing.Any, *, reflected: bool, **fields: typing.Any
+    ) -> typing.Self | None:
+        """Capture only scalars that round trip without a change in precision."""
+        dtype = None
+        if isinstance(value, np.generic):
+            if value.dtype.kind not in "biufc":
+                return None
+            dtype = value.dtype.name
+            value = value.item()
+        if type(value) not in (bool, int, float, complex):
+            return None
+        return cls(scalar=value, scalar_dtype=dtype, reflected=reflected, **fields)
+
+    def _is_unary(self) -> bool:
+        raise NotImplementedError
+
+    @pydantic.field_validator("scalar_dtype")
+    @classmethod
+    def _validate_dtype(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            dtype = np.dtype(value)
+        except TypeError as exc:
+            raise ValueError("Unknown scalar dtype") from exc
+        if dtype.kind not in "biufc" or dtype.name != value:
+            raise ValueError("Expected a numeric scalar dtype name")
+        return value
+
+    @pydantic.model_validator(mode="after")
+    def _validate_operands(self) -> typing.Self:
+        if self.scalar is None:
+            if self.reflected or self.scalar_dtype is not None:
+                raise ValueError(
+                    "Only a scalar operand can have a dtype or be reflected"
+                )
+        elif self._is_unary():
+            raise ValueError("This operator does not accept a scalar operand")
+        self.invocation()  # Validate the operator and its arity on load.
+        return self
+
+    def input_slots(self) -> tuple[str, ...]:
+        return () if self._is_unary() or self.scalar is not None else ("other",)
+
+    def _operands(self) -> tuple[typing.Any, ...]:
+        primary = InputRef("data")
+        if self._is_unary():
+            return (primary,)
+        other = InputRef("other") if self.scalar is None else self.scalar
+        if self.scalar_dtype is not None:
+            other = np.dtype(self.scalar_dtype).type(other)
+        return (other, primary) if self.reflected else (primary, other)
+
+    def derivation_label(self) -> str:
+        return self.invocation().expression({"data": "data", "other": "other"})
+
+
+class ArithmeticOperation(_ArrayOperator):
+    """Record a unary operator or a binary operator on arrays and numeric scalars."""
+
+    op: typing.Literal["arithmetic"] = "arithmetic"
+    symbol: str
+    unary: pydantic.StrictBool = False
+
+    @classmethod
+    def from_scalar(
+        cls, symbol: str, value: typing.Any, *, reflected: bool = False
+    ) -> typing.Self | None:
+        if symbol == "@":
+            return None
+        return cls._with_scalar(value, symbol=symbol, reflected=reflected)
+
+    def _is_unary(self) -> bool:
+        return self.unary
+
+    def invocation(self) -> Arithmetic:
+        if self.symbol == "@" and self.scalar is not None:
+            raise ValueError("Matrix multiplication requires two arrays")
+        return Arithmetic(self.symbol, *self._operands())
+
+
+class ClipOperation(CallOperation):
+    """Clip an array to scalar bounds."""
+
+    op: typing.Literal["clip"] = "clip"
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            dataarray_method="clip",
+            fields=("min", "max"),
+            defaults={"min": None, "max": None, "keep_attrs": None},
+        ),
+    )
+    min: pydantic.StrictInt | pydantic.StrictFloat | None = None
+    max: pydantic.StrictInt | pydantic.StrictFloat | None = None
+    keep_attrs: pydantic.StrictBool | None = None
+
+    @pydantic.field_validator("min", "max", mode="before")
+    @classmethod
+    def _validate_bound(cls, value: typing.Any) -> typing.Any:
+        if value is not None and type(value) not in (int, float):
+            raise ValueError("Expected a Python numeric bound")
+        return value
+
+    def invocation(self) -> Call:
+        kwargs = self.model_dump(
+            include={"min", "max", "keep_attrs"}, exclude_none=True
+        )
+        return Call.method("clip", kwargs=kwargs)
+
+    def derivation_label(self) -> str:
+        return f"Clip({_format_derivation_value(self.invocation().kwargs)})"
+
+
+_UFUNCS: dict[str, np.ufunc] = {
+    func.__name__: func
+    for func in (
+        np.absolute,
+        np.negative,
+        np.positive,
+        np.sign,
+        np.square,
+        np.sqrt,
+        np.cbrt,
+        np.reciprocal,
+        np.exp,
+        np.exp2,
+        np.expm1,
+        np.log,
+        np.log2,
+        np.log10,
+        np.log1p,
+        np.sin,
+        np.cos,
+        np.tan,
+        np.arcsin,
+        np.arccos,
+        np.arctan,
+        np.sinh,
+        np.cosh,
+        np.tanh,
+        np.arcsinh,
+        np.arccosh,
+        np.arctanh,
+        np.deg2rad,
+        np.rad2deg,
+        np.floor,
+        np.ceil,
+        np.rint,
+        np.trunc,
+        np.conjugate,
+        np.isfinite,
+        np.isinf,
+        np.isnan,
+        np.logical_not,
+        np.invert,
+        np.add,
+        np.subtract,
+        np.multiply,
+        np.true_divide,
+        np.floor_divide,
+        np.power,
+        np.remainder,
+        np.equal,
+        np.not_equal,
+        np.less,
+        np.greater,
+        np.less_equal,
+        np.greater_equal,
+        np.bitwise_and,
+        np.bitwise_or,
+        np.bitwise_xor,
+        np.logical_and,
+        np.logical_or,
+        np.logical_xor,
+        np.maximum,
+        np.minimum,
+        np.fmax,
+        np.fmin,
+        np.hypot,
+        np.arctan2,
+    )
+}
+
+
+class UfuncOperation(_ArrayOperator):
+    """Preserve NumPy's ufunc dispatch, including xarray attribute handling."""
+
+    op: typing.Literal["ufunc"] = "ufunc"
+    name: str
+
+    @classmethod
+    def from_ufunc(cls, ufunc: np.ufunc) -> typing.Self | None:
+        if _UFUNCS.get(ufunc.__name__) is not ufunc:
+            return None
+        return cls(name=ufunc.__name__)
+
+    @classmethod
+    def from_scalar(
+        cls, ufunc: np.ufunc, value: typing.Any, *, reflected: bool = False
+    ) -> typing.Self | None:
+        if _UFUNCS.get(ufunc.__name__) is not ufunc or ufunc.nin != 2:
+            return None
+        return cls._with_scalar(value, name=ufunc.__name__, reflected=reflected)
+
+    @pydantic.field_validator("name")
+    @classmethod
+    def _validate_ufunc(cls, name: str) -> str:
+        if name not in _UFUNCS:
+            raise ValueError(f"Unsupported ufunc {name!r}")
+        return name
+
+    def _is_unary(self) -> bool:
+        return _UFUNCS[self.name].nin == 1
+
+    def invocation(self) -> Call:
+        return Call.function(_UFUNCS[self.name], args=self._operands())
 
 
 class ConcatOperation(CallOperation):
@@ -1151,6 +1381,70 @@ class CoarsenOperation(CallOperation):
     def derivation_label(self) -> str:
         label_kwargs = {"coarsen_kwargs": self.coarsen_kwargs, "reducer": self.reducer}
         return f"Coarsen({_format_derivation_value(label_kwargs)})"
+
+
+class ReductionOperation(CallOperation):
+    """Reduce a DataArray along named dimensions using xarray's defaults or options."""
+
+    op: typing.Literal["reduction"] = "reduction"
+    method: str
+    dim: pydantic.StrictStr | tuple[pydantic.StrictStr, ...] | None = None
+    skipna: pydantic.StrictBool | None = None
+    keep_attrs: pydantic.StrictBool | None = None
+    keepdims: pydantic.StrictBool | None = None
+    ddof: pydantic.StrictInt | None = None
+    min_count: pydantic.StrictInt | None = None
+
+    @staticmethod
+    def _options(method: str) -> set[str]:
+        options = {"dim", "keep_attrs", "keepdims"}
+        if method not in {"all", "any", "count"}:
+            options.add("skipna")
+        if method in {"std", "var"}:
+            options.add("ddof")
+        if method in {"sum", "prod"}:
+            options.add("min_count")
+        return options
+
+    @pydantic.model_validator(mode="after")
+    def _validate_method(self) -> typing.Self:
+        if self.method not in CoarsenOperation.reducers:
+            raise ValueError(f"Unsupported reduction {self.method!r}")
+        options = self._options(self.method)
+        for name in ("skipna", "ddof", "min_count"):
+            if name not in options and getattr(self, name) is not None:
+                raise ValueError(f"{self.method} does not take {name}")
+        return self
+
+    @classmethod
+    def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
+        if (
+            call.has_extra_tracked_inputs
+            or call.dataarray_method not in CoarsenOperation.reducers
+            or call.accessor_path
+            or len(call.args) > 1
+            or (call.args and "dim" in call.kwargs)
+            or not cls._options(call.dataarray_method).issuperset(call.kwargs)
+            or call.kwargs.get("ddof", 0) is None
+        ):
+            return None
+        kwargs = dict(call.kwargs)
+        dim = call.args[0] if call.args else kwargs.pop("dim", None)
+        if isinstance(dim, list):
+            dim = tuple(dim)
+        if dim is not None and not isinstance(dim, str | tuple):
+            return None
+        try:
+            return cls(method=call.dataarray_method, dim=dim, **kwargs)
+        except pydantic.ValidationError:
+            return None
+
+    def invocation(self) -> Call:
+        kwargs = self.model_dump(include=self._options(self.method), exclude_none=True)
+        return Call.method(self.method, kwargs=kwargs)
+
+    def derivation_label(self) -> str:
+        return self.invocation().expression({"data": "data"})
 
 
 class ThinOperation(CallOperation):

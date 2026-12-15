@@ -5109,6 +5109,7 @@ def test_tool_window_output_target_cleanup_branches(qtbot, monkeypatch) -> None:
     fake_manager._tool_graph.nodes["child"] = types.SimpleNamespace(
         is_imagetool=True,
         parent_uid="parent",
+        output_id="out",
     )
     tool._output_imagetool_targets["out"] = "child"
     assert tool._output_imagetool_target("out") == "child"

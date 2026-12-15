@@ -341,9 +341,9 @@ For quick calculations and data exploration without leaving the manager, the emb
 IPython console is useful.
 
 Toggle the embedded IPython console with {kbd}`Ctrl+J` or via the {guilabel}`View` menu.
-The console exposes a `tools` list containing a provenance-aware handle for every
-ImageTool. These handles are not {class}`xarray.DataArray` objects, but they support
-many of the same operations and keep track of the manager history. For example:
+Enter `tools` to list the open windows and their indices. Each entry, such as
+`tools[0]`, is a handle to a window. A calculation reads the data that the window
+displays at that time, including any accepted filter.
 
   ```python
   # Read the displayed DataArray of the first window
@@ -355,14 +355,16 @@ many of the same operations and keep track of the manager history. For example:
   # Create an ImageTool containing the difference of the first two windows
   tools[0] - tools[1]
 
-  # Use complicated expressions
+  # Select an angle range and average over energy
   tools[0].qsel(alpha=slice(-1, 1)).qsel.mean("eV")
+
+  # Rotate the displayed scan
   era.transform.rotate(tools[0], 2.0, axes=("alpha", "eV"), reshape=False)
 
   # Use a child ImageTool in a similar calculation
   tools[0].children[0] - tools[1]
 
-  # xarray module calls also keep manager inputs when they receive tool handles
+  # Stack two windows in the specified order
   xr.concat([tools[0], tools[1]], dim="scan")
 
 
@@ -381,8 +383,13 @@ many of the same operations and keep track of the manager history. For example:
   tools[0][0, 0] = 0.0
   ```
 
-Assigning `result = tools[0] + 1` leaves window 0 unchanged. To add 1 to each
-value in that window and keep the calculation in its history, use `replace`.
+Assigning `result = tools[0] + 1` leaves window 0 unchanged. If the window changes
+before you open `result`, the result still contains the values you calculated.
+Use {guilabel}`Copy Full Code` to reproduce those values. Use {guilabel}`Refresh`
+to repeat the calculation with the current input.
+
+To replace window 1 with that result, use `result.qshow(replace=1)`. To add 1 to
+each value in window 0 and keep the calculation in its history, use `replace`.
 
 ```python
 tools[0].replace(tools[0] + 1)
@@ -399,12 +406,24 @@ edited[-1] = 0
 tools[0].replace(edited)
 ```
 
-For Dask arrays, `snapshot()` keeps the data lazy. `replace()` reads the
-values to protect the recorded result from later changes to the input.
-The window keeps the chunk sizes.
+For Dask arrays, `snapshot()` keeps the data lazy. When you pass a plain array to
+`replace()`, the Manager reads the values and preserves the chunk sizes.
+
+Python functions can work directly with handles, as in `normalize` above.
+The Manager records the array operations that run. If a function uses an
+`if` statement, Refresh repeats the operations in the branch you took.
+It keeps any numbers you obtained with `.item()` fixed.
+
+Use the supplied `xr` and `era` names for supported library calls. If you import a
+function yourself, use `tools.apply` to record the same call. For example, after
+`from xarray import concat`, use
+`tools.apply(concat, [tools[0], tools[1]], dim="scan")`. For an unsupported
+operation or a callback that needs an ordinary {class}`xarray.DataArray`, pass
+`tools[0].snapshot()` to the function.
 
 ```{versionchanged} 3.31.0
-The console now provides `snapshot()` and `replace()`. Existing code that assigns
+The console now records supported calculations in the Manager graph. It no
+longer saves the source code of Python helpers for replay. Existing code that assigns
 `tools[0].data = value` uses the same replacement path as `tools[0].replace(value)`.
 A managed ImageTool captures incoming NumPy values and coordinates. An acquisition
 program can reuse its input buffer after the window opens. To publish the next

@@ -185,7 +185,7 @@ class GraphDocument(_Record):
             return recipe_ids[key]
 
         revisions = {}
-        for key in sorted(graph.revision_ids):
+        for key in sorted(graph.workspace_revision_ids):
             stored = graph._revisions[key]
             producer = stored.record.producer
             view = stored.display_filter

@@ -40,8 +40,9 @@ different set of angles.
 For a single ERLab polynomial edge, the Manager can reproduce
 the correction from the coefficients without reading the fit file again.
 In the Manager console, `tools[0].snapshot()` returns an editable copy and
-`tools[0].replace(result)` updates window 0. The console still records
-some calculations as scripts.
+`tools[0].replace(result)` updates window 0. A console calculation keeps the
+values it used. If an input changes before the result opens, Copy Full Code
+still reproduces that result. Refresh uses the current input.
 
 ## Migration status
 
@@ -90,11 +91,13 @@ selects its inputs and publishes the result?
 | KspaceTool | The editor and Convert to kspace use the same calibration and conversion steps. | The output follows the full input. Refresh applies any changes to the calibration or conversion grid. |
 | GoldTool | A polynomial or spline describes the fitted edge. Evaluation and correction use the same numerical model. | Both outputs follow the accepted fit. Each uses its own target grid and Refresh setting. |
 | Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
+| Console calculations | Operators, NumPy functions and supported xarray and ERLab calls use shared operations. | Each read captures a displayed revision. A result can use two revisions of the same window. |
+| Console publication | A window can receive an existing result, a recorded item assignment or an independent array. | A calculation opens or replaces a window without running again. A plain array starts a checkpoint. |
 | Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
-lists 56 operations and the `source_view` marker. Of the 56 operations,
-54 use the shared call or assignment classes. Thirty-seven Manager actions use
+lists 62 operations and the `source_view` marker. Of the 62 operations,
+60 use the shared call or assignment classes. Thirty-seven Manager actions use
 [`submit` or `submit_many`](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
 All 23 transforms in Batch Operation use this path. Coordinate Editor and
 Convert to kspace each count as one action. The count includes Correct With Edge
@@ -106,6 +109,8 @@ window or a batch. They keep the source revision and its Refresh recipe.
 The three Dask menu actions use
 [`append_operations`](../../src/erlab/_provenance/_graph.py) on the source
 revision. Chunk and Auto Chunk share one operation.
+The console uses [`publish_calculation`](../../src/erlab/_provenance/_graph.py)
+because the value already exists when the user chooses a window.
 A dialog, editor or worker can still choose its own inputs after its
 operation has a shared definition.
 
@@ -161,11 +166,9 @@ a second recipe, names notebook variables or publishes each placement itself.
   script keeps its approved revisions. Imports reserve IDs already in use.
   The trust rules are unchanged.
 
-The old `_multi_input_operation_provenance` builder and its main window
-delegate are gone. Only tests that exercise old records construct those
-fixtures. Retain `_multi_input_script_inputs` and `_show_multi_input_result`
-in [`_lineage.py`](../../src/erlab/interactive/imagetool/manager/_lineage.py)
-until console scripts submit their own inputs through the graph.
+The old multi-input builders and their main window delegate are gone.
+Only [test helpers](../../tests/interactive/imagetool/manager/helpers.py)
+construct these legacy scripts to check import, Reload and code approval.
 
 ### 3. Rotate and symmetry operations (complete)
 
@@ -243,6 +246,7 @@ Documentation counts exclude this plan.
 | GoldTool model and outputs | 662 / 205 | 358 / 19 | 28 / 3 |
 | KspaceTool tutorial | 16 / 44 | 20 / 60 | 0 / 0 |
 | Console snapshots and replacement | 44 / 11 | 118 / 3 | 29 / 6 |
+| Console calculations and publication | 1405 / 1531 | 1385 / 982 | 30 / 11 |
 
 The Concatenate dialog no longer chooses input revisions or constructs a
 parallel recipe. Graph planning now handles a closed file without changing
@@ -542,8 +546,9 @@ Normalize, Gaussian Filter and Boxcar Filter each use one public call for
 calculation, replay and Python export. Normalize already used a shared
 call. The other two now preserve literal dimension names such as `|eV|`
 in copied Python. The console records supported settings as typed
-operations. Other calls, such as Gaussian derivatives, retain their
-script. Boxcar Filter is available in View and Batch Operation as well
+operations. Use a snapshot for unsupported calls such as Gaussian
+derivatives. Older scripts retain their approval checks.
+Boxcar Filter is available in View and Batch Operation as well
 as the history editor.
 
 Preview changes the rendered values only. Cancel restores the current
@@ -1193,15 +1198,66 @@ cover both methods on a hidden window after reopening a workspace.
 The [Manager guide](../../docs/source/reference/gui/manager.md) shows when
 to use each method.
 
+### 29. Console calculations and publication (complete for supported calls)
+
+A handle reads the window when the operation runs. A result retains the
+values it used. For example, to compare a scan with an earlier calculation,
+keep the result in a variable and edit the window.
+
+```python
+earlier = tools[0] * 2
+tools[0][0, 0] = 0
+difference = tools[0] - earlier
+difference.qshow()
+```
+
+- The [console](../../src/erlab/interactive/imagetool/manager/_console.py)
+  captures the displayed revision, including the accepted filter. A saved
+  method such as `select = tools[0].isel` reads the current revision when
+  called. A coarsening operation keeps the input selected before reduction.
+- The [graph](../../src/erlab/_provenance/_graph.py) keeps operand order,
+  repetitions, shared intermediate calculations and the xarray options for
+  each step. Refresh follows the current read of window 0 and keeps the
+  earlier read fixed. When the window has changed again, the most recent
+  read follows it. A result opened after its input closed keeps that input.
+- The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+  commits a bare expression, `itool`, `qshow`, `replace` and item assignment
+  through the same installation path. A replacement keeps the window and
+  its children. Replacing a tool output releases its output ID. The tool
+  can open a new output without overwriting the console result.
+- ImageTool displays a Boolean mask as numbers. Recording this conversion
+  keeps addition of two displayed masks consistent on Refresh. Selecting
+  axes in the reduction dialog also becomes part of the calculation.
+- A Python helper receives ordinary handles. The graph records the operations
+  that ran, including the chosen branch and any scalar settings. The console
+  no longer replaces function objects or records their source. The supplied
+  `xr` and `era` aliases and `tools.apply` share one dispatch path. An
+  unsupported operation asks for `snapshot()` before it runs.
+- A [workspace](../../src/erlab/_provenance/_document.py) saves revisions
+  reachable from its windows and retained inputs. An unpublished variable
+  alone cannot add a closed input to the file. Refresh keeps a closed
+  calculation's last values. Reload can rebuild it if all its inputs lead
+  to closed files. A pin, a live input or an in-memory checkpoint keeps
+  the closed calculation fixed.
+
+The [console tests](../../tests/interactive/imagetool/manager/test_console.py)
+execute copied Python. The [dependency tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+check delayed publication, replacement through a descendant, repeated inputs
+and workspace restore. The [trust tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py)
+check that a native calculation grants no permission to run an older script.
+
+Local checks passed for 1,373 graph and operation cases, 979 Manager
+provenance cases and 1,651 console and workspace cases. Five file tests
+need Linux or Windows. The GUI runs used PyQt6. The HTML build, Ruff,
+mypy, package import check and test partition passed.
+
 ### Next work
 
-All built-in tools with declared ImageTool outputs now submit them to the
-graph. Migrate console calculations and publication to the graph. Keep
-the API above. Capture ordered input revisions for each operation, including
-two uses of the same window before and after a replacement. Check copied
-Python, opening a result, replacement and item assignment together.
-Then check Refresh and Reload across mixed inputs and verify older workspace
-imports before switching the default reader and writer.
+Check Refresh and Reload across combinations of live windows, closed files,
+watched inputs and older workspace records. Compare the history, badges and
+available actions with the graph before and after importing a workspace.
+Use that evidence to retire the remaining compatibility readers and switch
+the default reader and writer.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
@@ -1354,7 +1410,6 @@ may serve a legacy reader. It must never choose the inputs for a migrated action
 | Other transforms | Keep coordinate order cleanup with the schema-v2 reader until its retirement. |
 | Selections, filters and metadata | Preserve cursor selection, binning, associated coordinates and dimension order. Record accepted filters separately from source data. A preview leaves the accepted result intact. Restore an editable group from any member. Paste and edit affect only the selected branch. |
 | File, notebook, server and watched inputs | Capture each replacement once with its effective metadata and display filter. Preserve file selections across Dataset, DataTree and sequence loads. A growing acquisition must remain responsive during slicing and publication. |
-| Console | A window handle is live. A calculated result retains its inputs. Edits to the copy from `snapshot()` stay in the copy. Item assignment records an edit. `replace()` captures a plain array or preserves the history of a recorded result. Cover `xr`, `era`, repeated operands and `tools.apply`. |
 | ToolWindows and figures | A tool edits durable recipes for its outputs. Changing a ktool conversion offset can make an output stale. Restoring it clears that cause. An overlay has no effect. Closing the editor preserves replay. Figure Composer can reference ftool without adding a data edge. |
 | Fits and extension completion | Publish only a result that still matches its submitted inputs and settings. Cover out-of-order completion and deferred worker results. Keep approvals tied to the recorded owner. |
 | History, status and workspace readers | Derive badges, availability and next inputs from the same graph. Preserve grouped edits, filter order, file versions, layout and Auto across save and reopen. A copied branch follows its own windows and retains external references. Restore a failed workspace replacement with its queued updates. |

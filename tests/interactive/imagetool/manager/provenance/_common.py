@@ -39,6 +39,7 @@ from erlab.interactive.imagetool.manager._provenance_edit import (
 )
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import _ProvenanceReplayResult
+from tests.interactive.imagetool.manager.helpers import legacy_script_inputs
 
 _register_local_callable_loader(xr.load_dataarray)
 
@@ -77,7 +78,8 @@ def _legacy_two_input_spec(
         ReplayStep(operation=operation, input_bindings={slot: input_names[1]}),
         start_label=operation.derivation_label(),
         active_name=active_name,
-        script_inputs=manager._lineage_controller._multi_input_script_inputs(
+        script_inputs=legacy_script_inputs(
+            manager,
             targets,
             detached_input_uid=detached_input_uid,
             data_role=data_role,

@@ -104,6 +104,64 @@ class _StoredRevision:
     display_filter: DisplayFilter | None = None
 
 
+@dataclass(frozen=True, eq=False, slots=True)
+class CapturedInput:
+    """Keep the exact revision read by a calculation, even after its window closes."""
+
+    entry_id: str
+    role: ScriptInputDataRole
+    _stored: _StoredRevision = field(repr=False)
+    _generation: int = field(repr=False)
+
+    @property
+    def revision_id(self) -> str:
+        return self._stored.record.revision_id
+
+
+@dataclass(frozen=True, eq=False, slots=True, init=False)
+class CapturedCalculation:
+    """One evaluated step, shared by identity within an expression."""
+
+    _operation: ToolProvenanceOperation
+    inputs: tuple[CapturedInput | CapturedCalculation, ...]
+    execution: ExecutionSettings
+
+    def __init__(
+        self,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[CapturedInput | CapturedCalculation, ...],
+        execution: ExecutionSettings | None = None,
+    ) -> None:
+        if len(inputs) != 1 + len(operation.input_slots()):
+            raise ValueError("Expected one operand per operation input")
+        object.__setattr__(self, "_operation", copy.deepcopy(operation))
+        object.__setattr__(self, "inputs", tuple(inputs))
+        object.__setattr__(self, "execution", execution or ExecutionSettings.capture())
+
+    @property
+    def operation(self) -> ToolProvenanceOperation:
+        return copy.deepcopy(self._operation)
+
+    def _walk(self) -> Iterator[CapturedInput | CapturedCalculation]:
+        """Visit each step and read once, including shared subexpressions."""
+        pending: list[CapturedInput | CapturedCalculation] = [self]
+        seen: set[CapturedInput | CapturedCalculation] = set()
+        while pending:
+            item = pending.pop()
+            if item not in seen:
+                seen.add(item)
+                yield item
+                if isinstance(item, CapturedCalculation):
+                    pending.extend(item.inputs)
+
+    @property
+    def entry_ids(self) -> frozenset[str]:
+        """Return the source entries a host may need to observe before publication."""
+        return frozenset(
+            item.entry_id for item in self._walk() if isinstance(item, CapturedInput)
+        )
+
+
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class _VisibleRevision:
     """Keep the recorded revision and its current array together while on screen."""
@@ -297,7 +355,7 @@ class _Evaluation:
     """Values shared within one request. Nothing is published during evaluation."""
 
     values: dict[Binding, tuple[str, xr.DataArray]] = field(default_factory=dict)
-    sources: dict[str, _StoredRevision] = field(default_factory=dict)
+    sources: Mapping[str, _StoredRevision] = field(default_factory=dict)
     revisions: dict[str, _StoredRevision] = field(default_factory=dict)
     entries: dict[str, _EntryResult] = field(default_factory=dict)
     retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
@@ -537,11 +595,32 @@ class ProvenanceGraph:
         return frozenset(self._revisions)
 
     @property
+    def workspace_revision_ids(self) -> frozenset[str]:
+        """Exclude revisions held only by temporary calculations or readers."""
+        pending = [
+            root.stored if isinstance(root, _VisibleRevision) else root
+            for roots in self._entry_roots.values()
+            for root in roots
+        ]
+        for roles in self._closed.values():
+            pending.extend(roles.values())
+        reachable: set[str] = set()
+        while pending:
+            stored = pending.pop()
+            key = stored.record.revision_id
+            if key not in reachable:
+                reachable.add(key)
+                pending.extend(stored.parents)
+        return frozenset(reachable)
+
+    @property
     def checkpoint_ids(self) -> frozenset[str]:
         """Return payloads the workspace must store for sources and open windows."""
-        return frozenset(self._displayed) | {
-            key for key, stored in self._revisions.items() if stored.record.checkpointed
-        }
+        return frozenset(
+            key
+            for key in self.workspace_revision_ids
+            if key in self._displayed or self._revisions[key].record.checkpointed
+        )
 
     def __contains__(self, entry_id: str) -> bool:
         return entry_id in self._entries
@@ -554,6 +633,15 @@ class ProvenanceGraph:
 
     def source_revision(self, entry_id: str) -> str:
         return self._entries[entry_id].source_revision_id
+
+    def capture(
+        self, entry_id: str, role: ScriptInputDataRole = "displayed"
+    ) -> CapturedInput:
+        """Capture a live operand without copying its array or retaining the host."""
+        if entry_id not in self._entries:
+            raise KeyError(entry_id)
+        key = self._bound_revision(Follow(entry_id, role))
+        return CapturedInput(entry_id, role, self._revisions[key], self._generation)
 
     def followed_entries(self, entry_id: str) -> set[str]:
         return set(self._sources(self._entries[entry_id].recipe))
@@ -1356,6 +1444,170 @@ class ProvenanceGraph:
                 for slot, binding in recipe._captured.inputs
             )
         )
+
+    def _replacement_bindings(
+        self, entry_id: str, sources: Iterable[Follow]
+    ) -> dict[Binding, Binding]:
+        """Own just the paths from a captured descendant back to the target.
+
+        For example, if B follows A, assigning B to A must replay B on the
+        previous A. Other operands of both steps can still follow live windows.
+        """
+        descendants = self._descendants([entry_id])
+        order: TopologicalSorter[Binding] = TopologicalSorter()
+        pending: list[Binding] = list(sources)
+        seen: set[Binding] = set()
+        owned: dict[Binding, Binding] = {}
+        while pending:
+            binding = pending.pop()
+            if binding in seen:
+                continue
+            seen.add(binding)
+            if isinstance(binding, Follow):
+                if binding.entry_id != entry_id and binding.entry_id not in descendants:
+                    continue
+                prior = (
+                    self._previous_input(self._entries[binding.entry_id], binding.role)
+                    if binding.output_id is None
+                    else Pin(self._bound_revision(binding))
+                )
+                owned[binding] = prior
+                if binding.entry_id != entry_id and isinstance(prior, EarlierStep):
+                    order.add(binding, prior)
+                    pending.append(prior)
+            elif isinstance(binding, EarlierStep):
+                recipe = self._earlier_recipe(binding)
+                if isinstance(recipe, Recipe):
+                    inputs = [item for _, item in recipe._captured.inputs]
+                    order.add(binding, *inputs)
+                    pending.extend(inputs)
+
+        for step in order.static_order():
+            if isinstance(step, Follow) and step in owned:
+                owned[step] = owned.get(owned[step], owned[step])
+            elif isinstance(step, EarlierStep):
+                recipe = self._earlier_recipe(step)
+                if isinstance(recipe, Recipe):
+                    rebound = tuple(
+                        (slot, owned.get(item, item))
+                        for slot, item in recipe._captured.inputs
+                    )
+                    if rebound != recipe._captured.inputs:
+                        owned[step] = self._previous_step(
+                            step.revision_id, recipe._with_inputs(rebound)
+                        )
+        return owned
+
+    def _calculation_inputs(
+        self,
+        entry_id: str,
+        calculation: CapturedCalculation,
+    ) -> tuple[
+        tuple[CapturedCalculation, ...],
+        dict[CapturedInput | CapturedCalculation, tuple[str, Binding]],
+        bool,
+    ]:
+        """Resolve all reads together so distinct revisions stay distinct on refresh."""
+        order: TopologicalSorter[CapturedCalculation] = TopologicalSorter()
+        reads: dict[Follow, list[CapturedInput]] = {}
+        for item in calculation._walk():
+            if isinstance(item, CapturedCalculation):
+                order.add(
+                    item,
+                    *(
+                        operand
+                        for operand in item.inputs
+                        if isinstance(operand, CapturedCalculation)
+                    ),
+                )
+            else:
+                if self._revisions.get(item.revision_id) is not item._stored:
+                    raise ValueError("The calculation belongs to another graph")
+                source = Follow(item.entry_id, item.role)
+                reads.setdefault(source, []).append(item)
+
+        owned = self._replacement_bindings(entry_id, reads) if entry_id in self else {}
+        historical = False
+        resolved: dict[CapturedInput | CapturedCalculation, tuple[str, Binding]] = {}
+        for source, operands in reads.items():
+            current = self._bound_revision(source) if source.entry_id in self else None
+            # If the window has moved on, only the last read can keep following
+            # it. Otherwise a comparison of two versions would collapse on refresh.
+            followed = current
+            if not any(item.revision_id == current for item in operands):
+                followed = max(operands, key=lambda read: read._generation).revision_id
+            for operand in operands:
+                key = operand.revision_id
+                binding: Binding = Pin(key)
+                if source in owned and key == current:
+                    binding = owned[source]
+                elif current is not None and source not in owned and key == followed:
+                    binding = source
+                    historical |= key != current
+                resolved[operand] = key, binding
+        return tuple(order.static_order()), resolved, historical
+
+    def publish_calculation(
+        self,
+        entry_id: str,
+        calculation: CapturedCalculation,
+        data: xr.DataArray,
+        *,
+        replace_existing: bool = False,
+        parent_id: str | None = None,
+    ) -> str:
+        """Publish an evaluated expression without executing any of its steps again."""
+        generation = self._write_generation()
+        if replace_existing:
+            if entry_id not in self._entries:
+                raise KeyError(entry_id)
+            if parent_id is not None:
+                raise ValueError("Replacement preserves the existing parent")
+        else:
+            self._check_new_entry(entry_id, parent_id)
+        if not isinstance(data, xr.DataArray):
+            raise TypeError("Expected a DataArray result")
+
+        steps, resolved, historical = self._calculation_inputs(entry_id, calculation)
+        result = _Evaluation(sources=self._revisions)
+        for step in steps:
+            slots = ("data", *step._operation.input_slots())
+            operands = tuple(resolved[item] for item in step.inputs)
+            used = tuple(
+                (slot, key) for slot, (key, _) in zip(slots, operands, strict=True)
+            )
+            bindings = tuple(
+                (slot, binding)
+                for slot, (_, binding) in zip(slots, operands, strict=True)
+            )
+            recipe = Recipe._from_snapshot(
+                step._operation, bindings, execution=step.execution
+            )
+            producer = Application(
+                recipe._captured.operation, used, recipe._captured.execution
+            )
+            key = self._stage_revision(result, recipe, producer)
+            resolved[step] = key, EarlierStep(key)
+
+        revision_id, _ = resolved[calculation]
+        root = result.revisions[revision_id].recipe
+        self._check_recipe(entry_id, root, staged=result.revisions)
+        raw = revision_id, protected_data(data)
+        result.entries[entry_id] = _EntryResult(raw, raw)
+
+        def check_current() -> None:
+            if generation != self._generation:
+                raise _SupersededEvaluation("Provenance changed during publication")
+
+        check_current()
+        self._publish(
+            result,
+            recipes={entry_id: root},
+            historical={entry_id} if historical else set(),
+            check_current=check_current,
+            parents={entry_id: parent_id} if parent_id is not None else None,
+        )
+        return revision_id
 
     def submit(
         self,
@@ -2292,22 +2544,45 @@ class ProvenanceGraph:
             for _, binding in recipe._captured.inputs
             if isinstance(binding, EarlierStep)
         ]
-        visited: set[str] = set()
+        visited: set[tuple[EarlierStep, str]] = set()
         while pending:
             binding, node = pending.pop()
-            if binding.pending is not None and binding.revision_id == node:
-                return True
-            if node in visited:
+            if (binding, node) in visited:
                 continue
-            visited.add(node)
+            visited.add((binding, node))
             stored = self._revisions[node]
-            if not isinstance(stored.recipe, Recipe):
+            recipe = stored.recipe
+            if binding.pending is not None:
+                # Replacing an entry with its descendant can change only the
+                # bindings. If they read the same values, the result is current.
+                recipe = binding.pending.recipe
+                applied = stored.record.producer
+                if (
+                    not isinstance(recipe, Recipe)
+                    or not isinstance(applied, Application)
+                    or self._pending_application_changed(recipe, applied)
+                ):
+                    return True
+            if not isinstance(recipe, Recipe):
                 continue
             applied = typing.cast("Application", stored.record.producer)
-            for (_, source), (_, used) in zip(
-                stored.recipe._captured.inputs, applied.inputs, strict=True
+            for (slot, source), (_, used) in zip(
+                recipe._captured.inputs, applied.inputs, strict=True
             ):
                 if isinstance(source, EarlierStep):
+                    if binding.pending is not None and source.revision_id != used:
+                        # Refresh keeps the original producing step as a
+                        # binding even after it yields a newer revision.
+                        prior = (
+                            dict(stored.recipe._captured.inputs).get(slot)
+                            if isinstance(stored.recipe, Recipe)
+                            else None
+                        )
+                        if (
+                            not isinstance(prior, EarlierStep)
+                            or prior.revision_id != source.revision_id
+                        ):
+                            return True
                     pending.append((source, used))
                 elif self._bound_revision(source) != used:
                     return True
@@ -2436,10 +2711,16 @@ class ProvenanceGraph:
             else self._checkpoint_sources(entry_id)
         )
 
-    def _check_recipe(self, entry_id: str, recipe: object) -> dict[str, set[str]]:
+    def _check_recipe(
+        self,
+        entry_id: str,
+        recipe: object,
+        *,
+        staged: Mapping[str, _StoredRevision] | None = None,
+    ) -> dict[str, set[str]]:
         if not isinstance(recipe, Recipe | FileLoad):
             raise TypeError("Expected an operation recipe or a file load")
-        sources = self._sources(recipe)
+        sources = self._sources(recipe, staged=staged)
         if not sources:
             return sources
         if self._checkpoint_sources is None:
@@ -2778,22 +3059,42 @@ class ProvenanceGraph:
             historical |= self._pending_application_changed(stored.recipe, applied)
         return historical
 
-    def _reload_binding(self, binding: Binding) -> Binding:
-        """Reload a closed file without reopening its window or changing siblings."""
+    def _reload_binding(
+        self, binding: Binding, requested: dict[Binding, Recipe | FileLoad]
+    ) -> Binding:
+        """Rebuild a closed branch only when all its inputs are closed files."""
         if not isinstance(binding, Follow) or binding.entry_id not in self._closed:
             return binding
-        stored = self._closed[binding.entry_id][binding.selector]
-        step = stored.recipe
-        # Include casts and filters owned by this file. A closed calculation
-        # that followed other windows keeps the value last shown.
-        while isinstance(step, Recipe) and len(step._captured.inputs) == 1:
-            source = step._captured.inputs[0][1]
-            if not isinstance(source, EarlierStep):
-                break
-            step = self._earlier_recipe(source)
-        if isinstance(step, FileLoad):
-            return EarlierStep(stored.record.revision_id)
-        return binding
+        root = EarlierStep(self._bound_revision(binding))
+        branch: dict[Binding, Recipe | FileLoad] = {}
+        pending = [root]
+        while pending:
+            step = pending.pop()
+            if step in branch or step in requested:
+                continue
+            stored = self._revisions[step.revision_id]
+            producer = stored.record.producer
+            if isinstance(producer, FileLoad):
+                branch[step] = producer
+                continue
+            recipe = stored.recipe
+            if not isinstance(producer, Application) or not isinstance(recipe, Recipe):
+                return binding
+            if any(
+                isinstance(source, Pin)
+                or (isinstance(source, Follow) and source.entry_id in self._entries)
+                for _, source in recipe._captured.inputs
+            ):
+                return binding
+            # Closing the last follower can release the window IDs of its inputs.
+            # The recorded application still owns the exact steps that it used.
+            inputs = tuple((slot, EarlierStep(key)) for slot, key in producer.inputs)
+            pending.extend(source for _, source in inputs)
+            branch[step] = Recipe._from_snapshot(
+                producer.operation, inputs, execution=producer.execution
+            )
+        requested.update(branch)
+        return root
 
     def _plan_input(
         self, binding: Binding, *, mode: _Mode, reloaded_uids: Collection[str]
@@ -2876,7 +3177,7 @@ class ProvenanceGraph:
             )
             if mode == "reload" and self._closed and isinstance(step, Recipe):
                 inputs_for_reload = tuple(
-                    (slot, self._reload_binding(source))
+                    (slot, self._reload_binding(source, requested))
                     for slot, source in step._captured.inputs
                 )
                 if inputs_for_reload != step._captured.inputs:
@@ -3101,8 +3402,28 @@ class ProvenanceGraph:
                 )
                 if rebound != step._captured.inputs:
                     step = step._with_inputs(rebound)
-        revision_id = uuid.uuid4().hex
+        revision_id = self._stage_revision(
+            result,
+            step,
+            producer,
+            producer_id=producer_id,
+            checkpoint=data if isinstance(step, FileLoad) else None,
+            backing=backing,
+        )
         result.values[binding] = (revision_id, data)
+
+    def _stage_revision(
+        self,
+        result: _Evaluation,
+        step: Recipe | FileLoad,
+        producer: Application | FileLoad,
+        *,
+        producer_id: str | None = None,
+        checkpoint: xr.DataArray | None = None,
+        backing: FileVersion | None = None,
+    ) -> str:
+        """Record one completed calculation and retain its exact and future inputs."""
+        revision_id = uuid.uuid4().hex
         parent_ids = self._recipe_revisions(step)
         if isinstance(producer, Application):
             parent_ids.update(node for _, node in producer.inputs)
@@ -3110,9 +3431,10 @@ class ProvenanceGraph:
             DataRevision(revision_id, producer, isinstance(step, FileLoad), backing),
             revision_id if producer_id is None else producer_id,
             step,
-            data if isinstance(step, FileLoad) else None,
+            checkpoint,
             tuple(
                 result.revisions.get(node) or result.sources[node]
                 for node in parent_ids
             ),
         )
+        return revision_id

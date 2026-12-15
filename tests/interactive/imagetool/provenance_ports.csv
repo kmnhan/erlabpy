@@ -1,11 +1,14 @@
 operation,porting route
 affine_coord,erlab.analysis.transform.affine_coord
+arithmetic,Python operators with ordered array inputs or a numeric scalar on either side
 assign_attrs,DataArray.assign_attrs
 assign_coord_1d,erlab.analysis.transform.assign_coord with dim or DataArray.assign_coords for a direct xarray dimension assignment
+assign_coord_from_input,DataArray.assign_coords with a bound coordinate input
 assign_coords,erlab.analysis.transform.replace_coord
 assign_scalar_coord,erlab.analysis.transform.assign_coord
 boxcar_filter,erlab.analysis.image.boxcar_filter
 chunk,DataArray.chunk with recorded Dask settings when any dimension uses auto
+clip,DataArray.clip with numeric bounds
 coarsen,DataArray.coarsen followed by the selected reduction
 compute,DataArray.compute
 concat,xarray.concat with an ordered list of input references including repetitions
@@ -16,6 +19,7 @@ drop_scalar_coords,erlab.analysis.transform.drop_scalar_coords
 extension_routine,Versioned erlab.extensions.run_routine with its registered routine and execution settings
 fillna,DataArray.fillna with the recorded finite scalar
 fit_parameter_selection,erlab.analysis.fit.select_parameter on the accepted parameter values and standard errors
+float64,DataArray.astype('float64') for ImageTool display
 gaussian_filter,erlab.analysis.image.gaussian_filter
 gold_correction,erlab.analysis.gold.correct_with_edge on a target spectrum with an accepted edge model
 gold_edge,erlab.analysis.gold.evaluate_edge on the recorded coordinate grid
@@ -35,6 +39,7 @@ model_fit,erlab.analysis.fit.fit_parameter with selected uncertainties and appro
 normalize,erlab.analysis.transform.normalize
 qsel,DataArray.qsel with the recorded coordinates and bin widths
 qsel_aggregate,DataArray.qsel reducer with the selected dimensions including saved averages
+reduction,DataArray reduction method with optional named dimensions and recorded keyword options
 remove_mesh,erlab.analysis.mesh.remove_mesh with a recorded choice of corrected data or extracted mesh
 rename,DataArray.rename with the new array name
 rename_dims_coords,DataArray.rename with the name mapping
@@ -42,7 +47,7 @@ rotate,erlab.analysis.transform.rotate
 script_code,Recorded program or display-only step for a label without code
 sel,DataArray.sel with coordinate labels or slices
 select_coord,era.transform.select_coord with recorded axes for associated coordinates
-set_item,DataArray item assignment on an independent copy
+set_item,DataArray item assignment on an independent copy using a literal value or a bound array
 shift,erlab.analysis.transform.shift with the effective captured shift
 shift_from_input,erlab.analysis.transform.shift with the bound offset or its arithmetic negative
 slice_along_path,erlab.analysis.interpolate.slice_along_path
@@ -55,4 +60,5 @@ symmetrize,erlab.analysis.transform.symmetrize
 symmetrize_nfold,erlab.analysis.transform.symmetrize_nfold
 thin,DataArray.thin with a global factor or per-dimension factors
 transpose,DataArray.transpose
+ufunc,Unary or binary NumPy ufunc with default options and ordered operands
 uniform_interpolation,erlab.analysis.interpolate.interp_uniform

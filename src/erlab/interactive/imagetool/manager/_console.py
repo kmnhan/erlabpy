@@ -2,38 +2,43 @@
 
 from __future__ import annotations
 
-from erlab._provenance._checkpoint import checkpoint_data, editable_data
-from erlab._provenance._code import (
-    _SCRIPT_REPLAY_ALLOWED_BUILTINS,
-    _expression_receiver_code,
-    _validate_script_replay_code,
-)
+from erlab._provenance import Application, CapturedCalculation, CapturedInput
+from erlab._provenance._checkpoint import checkpoint_data, editable_data, protected_data
 from erlab._provenance._model import (
     ConsoleCall,
-    ScriptInput,
     ToolProvenanceOperation,
-    ToolProvenanceSpec,
+    _console_mapping_values,
+    _SourceViewOperation,
     operation_from_console_call,
-    script,
 )
-from erlab._provenance._operations import ScriptCodeOperation
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
+from erlab._provenance._operations import (
+    ArithmeticOperation,
+    AssignCoordFromInputOperation,
+    CoarsenOperation,
+    ComputeOperation,
+    ConcatOperation,
+    Float64Operation,
+    IselOperation,
+    KspaceConvertOperation,
+    SelectCoordOperation,
+    SetItemOperation,
+    ShiftFromInputOperation,
+    ShiftOperation,
+    TransposeOperation,
+    UfuncOperation,
+)
 
 __all__ = ["ToolNamespace", "ToolsNamespace", "_ImageToolManagerJupyterConsole"]
 
-import ast
 import atexit
 import contextlib
+import copy
 import functools
 import importlib
 import inspect
-import keyword
 import operator
-import symtable
-import textwrap
 import types
 import typing
-import unicodedata
 import weakref
 from dataclasses import dataclass
 
@@ -47,15 +52,10 @@ import erlab.interactive.utils
 from erlab.interactive.imagetool import _kspace_conversion
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable
 
-    from IPython.core.interactiveshell import (
-        ExecutionInfo,
-        ExecutionResult,
-        InteractiveShell,
-    )
+    from IPython.core.interactiveshell import ExecutionResult, InteractiveShell
 
-    from erlab.interactive._code_trust._core import CodeTrustEntry
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import (
@@ -84,266 +84,7 @@ def _resolve_console_namespace(
     return resolved
 
 
-def _tool_data_name(index: int) -> str:
-    return f"data_{index}"
-
-
-def _is_local_console_input(script_input: ScriptInput) -> bool:
-    return script_input.node_uid is None and script_input.revision_id is None
-
-
-def _console_source_owners(spec: ToolProvenanceSpec) -> set[str]:
-    # Fresh console recipes contain runtime tool inputs or named local expressions.
-    owners: set[str] = set()
-    pending = list(spec.replay_inputs)
-    while pending:
-        script_input = pending.pop()
-        if script_input.node_uid is not None:
-            owners.add(script_input.node_uid)
-        elif _is_local_console_input(script_input):
-            nested = script_input.parsed_provenance_spec()
-            if nested is not None:
-                pending.extend(nested.replay_inputs)
-    return owners
-
-
-def _console_authored_entries(
-    manager: ImageToolManager,
-    node: _ImageToolWrapper | _ManagedWindowNode,
-    provenance_spec: ToolProvenanceSpec | None,
-) -> tuple[CodeTrustEntry, ...]:
-    return manager._workspace_controller._locate_imagetool_code_trust_entries(
-        provenance_code_trust_entries(
-            provenance_spec,
-            location_prefix="runtime",
-            include_inputs=_is_local_console_input,
-        ),
-        node_getter=lambda: node,
-    )
-
-
-def _dedupe_script_inputs(
-    inputs: Sequence[ScriptInput],
-) -> tuple[ScriptInput, ...]:
-    deduped: list[ScriptInput] = []
-    seen: set[str] = set()
-    for script_input in inputs:
-        if script_input.name in seen:
-            continue
-        seen.add(script_input.name)
-        deduped.append(script_input)
-    return tuple(deduped)
-
-
-def _dedupe_code_preludes(*groups: Sequence[str]) -> tuple[str, ...]:
-    output: list[str] = []
-    seen: set[str] = set()
-    for group in groups:
-        for code in group:
-            if code in seen:
-                continue
-            seen.add(code)
-            output.append(code)
-    return tuple(output)
-
-
-def _script_code(prelude: Sequence[str], code: str) -> str:
-    return "\n\n".join((*prelude, code)) if prelude else code
-
-
-def _replay_name_reserved(name: str) -> bool:
-    return name in {"data", "derived", "tools"} or name.startswith("data_")
-
-
-def _function_global_names(source: str, function_name: str) -> set[str] | None:
-    try:
-        table = symtable.symtable(source, "<ImageTool console function>", "exec")
-    except SyntaxError:
-        return None
-
-    names = {
-        symbol.get_name()
-        for symbol in table.get_symbols()
-        if symbol.get_name() != function_name
-        and symbol.is_referenced()
-        and symbol.is_global()
-    }
-    for child in table.get_children():
-        if child.get_name() != function_name:
-            continue
-        names.update(
-            symbol.get_name()
-            for symbol in child.get_symbols()
-            if symbol.get_name() != function_name
-            and symbol.is_referenced()
-            and (symbol.is_global() or symbol.is_free())
-        )
-        return names
-    return None
-
-
-def _callable_operand(
-    value: typing.Any, seen: set[int] | None = None
-) -> _ConsoleOperand | None:
-    if getattr(value, "_erlab_console_function_proxy", False):
-        value = value.__wrapped__
-    if (
-        not inspect.isfunction(value)
-        or value.__module__ != "__main__"
-        or value.__qualname__ != value.__name__
-        or value.__closure__ is not None
-    ):
-        return None
-
-    name = value.__name__
-    if (
-        not name.isidentifier()
-        or keyword.iskeyword(name)
-        or _replay_name_reserved(name)
-    ):
-        return None
-    if seen is None:
-        seen = set()
-    value_id = id(value)
-    if value_id in seen:
-        return None
-    seen.add(value_id)
-
-    try:
-        source = textwrap.dedent(inspect.getsource(value)).strip()
-        module = ast.parse(source)
-    except (OSError, TypeError, SyntaxError):
-        return None
-    if len(module.body) != 1 or not isinstance(module.body[0], ast.FunctionDef):
-        return None
-    function_node = module.body[0]
-    if function_node.name != name or function_node.decorator_list:
-        return None
-
-    global_names = _function_global_names(source, name)
-    if global_names is None:
-        return None
-
-    prelude: list[str] = []
-    allowed_globals = {
-        "np",
-        "numpy",
-        "xr",
-        "xarray",
-        "erlab",
-        "era",
-        "eri",
-        "eplt",
-        *_SCRIPT_REPLAY_ALLOWED_BUILTINS,
-    }
-    for global_name in sorted(global_names):
-        if global_name in allowed_globals:
-            continue
-        if _replay_name_reserved(global_name) or global_name.startswith("__"):
-            return None
-        try:
-            global_value = value.__globals__[global_name]
-        except KeyError:
-            return None
-        if inspect.isfunction(global_value) or getattr(
-            global_value, "_erlab_console_function_proxy", False
-        ):
-            dependency = _callable_operand(global_value, seen)
-            if dependency is None:
-                return None
-            prelude.extend(dependency.code_prelude)
-            if dependency.code != global_name:
-                prelude.append(f"{global_name} = {dependency.code}")
-            continue
-        global_code, copyable = _literal_code(global_value)
-        if not copyable:
-            return None
-        prelude.append(f"{global_name} = {global_code}")
-
-    code_prelude = _dedupe_code_preludes(prelude, (source,))
-    try:
-        _validate_script_replay_code(_script_code(code_prelude, "derived = data"))
-    except (TypeError, ValueError):
-        return None
-    return _ConsoleOperand(value, name, copyable=True, code_prelude=code_prelude)
-
-
-@dataclass(frozen=True)
-class _ConsoleOperand:
-    value: typing.Any
-    code: str
-    script_inputs: tuple[ScriptInput, ...] = ()
-    copyable: bool = True
-    code_prelude: tuple[str, ...] = ()
-    seed_expression: str | None = None
-    operations: tuple[ToolProvenanceOperation, ...] = ()
-
-
-def _literal_code(value: typing.Any) -> tuple[str, bool]:
-    value = erlab.utils.misc._convert_to_native(value)
-    if isinstance(value, float):
-        if np.isnan(value):
-            return "np.nan", True
-        if np.isinf(value):
-            return ("np.inf" if value > 0 else "-np.inf"), True
-        return repr(value), True
-    if isinstance(value, complex):
-        real_code, _ = _literal_code(float(value.real))
-        imag_code, _ = _literal_code(float(value.imag))
-        return f"complex({real_code}, {imag_code})", True
-    if value is None or isinstance(value, (bool, int, str, bytes)):
-        return repr(value), True
-    if isinstance(value, slice):
-        start, start_copyable = _literal_code(value.start)
-        stop, stop_copyable = _literal_code(value.stop)
-        step, step_copyable = _literal_code(value.step)
-        return (
-            f"slice({start}, {stop}, {step})",
-            start_copyable and stop_copyable and step_copyable,
-        )
-    if isinstance(value, tuple):
-        parts = [_literal_code(item) for item in value]
-        suffix = "," if len(parts) == 1 else ""
-        return (
-            f"({', '.join(part for part, _copyable in parts)}{suffix})",
-            all(copyable for _part, copyable in parts),
-        )
-    if isinstance(value, list):
-        parts = [_literal_code(item) for item in value]
-        return (
-            f"[{', '.join(part for part, _copyable in parts)}]",
-            all(copyable for _part, copyable in parts),
-        )
-    if isinstance(value, dict):
-        dict_parts: list[str] = []
-        copyable = True
-        for key, item in value.items():
-            key_code, key_copyable = _literal_code(key)
-            item_code, item_copyable = _literal_code(item)
-            dict_parts.append(f"{key_code}: {item_code}")
-            copyable = copyable and key_copyable and item_copyable
-        return f"{{{', '.join(dict_parts)}}}", copyable
-    return repr(value), False
-
-
-def _merge_operands(
-    *operands: _ConsoleOperand,
-) -> tuple[
-    tuple[ScriptInput, ...],
-    bool,
-    tuple[str, ...],
-]:
-    return (
-        _dedupe_script_inputs(
-            tuple(
-                script_input
-                for operand in operands
-                for script_input in operand.script_inputs
-            )
-        ),
-        all(operand.copyable for operand in operands),
-        _dedupe_code_preludes(*(operand.code_prelude for operand in operands)),
-    )
+_ACCESSORS = {"qsel", "qplot", "qinfo", "kspace", "xlm", "modelfit"}
 
 
 def _unwrap_console_value(value: typing.Any) -> typing.Any:
@@ -375,313 +116,204 @@ def _first_console_handle(value: typing.Any) -> _ConsoleDataHandleBase | None:
     return None
 
 
-def _operand_from_value(value: typing.Any) -> _ConsoleOperand:
-    if isinstance(value, _ConsoleDataHandleBase):
-        return value._console_operand()
-    if (callable_operand := _callable_operand(value)) is not None:
-        return callable_operand
-    if isinstance(value, tuple):
-        item_operands = tuple(_operand_from_value(item) for item in value)
-        suffix = "," if len(item_operands) == 1 else ""
-        inputs, copyable, code_prelude = _merge_operands(*item_operands)
-        return _ConsoleOperand(
-            tuple(operand.value for operand in item_operands),
-            f"({', '.join(operand.code for operand in item_operands)}{suffix})",
-            inputs,
-            copyable,
-            code_prelude,
-        )
-    if isinstance(value, list):
-        item_operands = tuple(_operand_from_value(item) for item in value)
-        inputs, copyable, code_prelude = _merge_operands(*item_operands)
-        return _ConsoleOperand(
-            [operand.value for operand in item_operands],
-            f"[{', '.join(operand.code for operand in item_operands)}]",
-            inputs,
-            copyable,
-            code_prelude,
-        )
-    if isinstance(value, dict):
-        key_operands = tuple(_operand_from_value(key) for key in value)
-        value_operands = tuple(_operand_from_value(item) for item in value.values())
-        pair_operands = tuple(
-            operand
-            for pair in zip(key_operands, value_operands, strict=True)
-            for operand in pair
-        )
-        inputs, copyable, code_prelude = _merge_operands(*pair_operands)
-        return _ConsoleOperand(
-            {
-                key_operand.value: value_operand.value
-                for key_operand, value_operand in zip(
-                    key_operands, value_operands, strict=True
-                )
-            },
-            "{"
-            + ", ".join(
-                f"{key_operand.code}: {value_operand.code}"
-                for key_operand, value_operand in zip(
-                    key_operands, value_operands, strict=True
-                )
-            )
-            + "}",
-            inputs,
-            copyable,
-            code_prelude,
-        )
-    code, copyable = _literal_code(value)
-    return _ConsoleOperand(value, code, copyable=copyable)
+@dataclass(frozen=True)
+class _ConsoleOperand:
+    """The value and the exact input that supplied it, captured in one read."""
+
+    value: xr.DataArray
+    capture: CapturedInput | CapturedCalculation
 
 
-def _format_call_code(
-    args: tuple[typing.Any, ...], kwargs: dict[str, typing.Any]
-) -> tuple[
-    str,
-    tuple[ScriptInput, ...],
-    tuple[typing.Any, ...],
-    dict[str, typing.Any],
-    bool,
-    tuple[str, ...],
-]:
-    arg_operands = tuple(_operand_from_value(arg) for arg in args)
-    kwarg_operands = {key: _operand_from_value(value) for key, value in kwargs.items()}
-    inputs, copyable, code_prelude = _merge_operands(
-        *arg_operands, *tuple(kwarg_operands.values())
-    )
-    parts = [operand.code for operand in arg_operands]
-    for key, operand in kwarg_operands.items():
-        if (
-            key.isidentifier()
-            and not keyword.iskeyword(key)
-            and unicodedata.normalize("NFKC", key) == key
-        ):
-            parts.append(f"{key}={operand.code}")
-        else:
-            parts.append(f"**{{{key!r}: {operand.code}}}")
-    return (
-        ", ".join(parts),
-        inputs,
-        tuple(operand.value for operand in arg_operands),
-        {key: operand.value for key, operand in kwarg_operands.items()},
-        copyable,
-        code_prelude,
+def _unsupported(name: str) -> typing.NoReturn:
+    raise TypeError(
+        f"The Manager cannot record {name}. Use .snapshot() on each input "
+        "and pass the resulting DataArray to the function."
     )
 
 
-def _structured_operation_from_call(
-    call: ConsoleCall,
-) -> ToolProvenanceOperation | None:
-    with contextlib.suppress(Exception):
-        return operation_from_console_call(call)
-    return None
+def _operation(call: ConsoleCall) -> ToolProvenanceOperation:
+    if not call.has_extra_tracked_inputs:
+        operation = operation_from_console_call(call)
+        if operation is not None:
+            return operation
+    _unsupported(call.display_code)
 
 
-def _structured_seed_and_operations(
-    source: _ConsoleOperand,
-    operation: ToolProvenanceOperation | None,
-) -> tuple[
-    str | None,
-    tuple[ToolProvenanceOperation, ...],
-]:
-    if operation is None or (source.seed_expression is None and not source.copyable):
-        return None, ()
-    seed_expression = source.seed_expression or source.code
-    return seed_expression, (*source.operations, operation)
+def _conversion_group(
+    operation: ToolProvenanceOperation, source: CapturedInput | CapturedCalculation
+) -> CapturedCalculation:
+    """Group a complete conversion without modifying a shared intermediate."""
+    previous = []
+    while isinstance(source, CapturedCalculation) and len(source.inputs) == 1:
+        if not _kspace_conversion._is_kspace_conversion_operation(source.operation):
+            break
+        previous.append(source)
+        source = source.inputs[0]
+    operations = _kspace_conversion.stamp_kspace_conversion_groups(
+        [*(step.operation for step in reversed(previous)), operation]
+    )
+    for step, stamped in zip(reversed(previous), operations[:-1], strict=True):
+        source = CapturedCalculation(stamped, (source,), step.execution)
+    return CapturedCalculation(operations[-1], (source,))
+
+
+def _calculate(
+    tools: ToolsNamespace,
+    operation: ToolProvenanceOperation,
+    *operands: _ConsoleOperand,
+) -> _DerivedDataNamespace:
+    """Evaluate once. The graph assigns revision IDs only on publication."""
+    inputs = tuple(operand.capture for operand in operands)
+    if isinstance(operation, KspaceConvertOperation):
+        calculation = _conversion_group(operation, inputs[0])
+    else:
+        calculation = CapturedCalculation(operation, inputs)
+    slots = ("data", *operation.input_slots())
+    application = Application(
+        operation, tuple((slot, slot) for slot in slots), calculation.execution
+    )
+    result = application.apply(
+        {slot: arg.value for slot, arg in zip(slots, operands, strict=True)}
+    )
+    return _DerivedDataNamespace(tools, result, calculation)
 
 
 class _ConsoleAccessorProxy:
+    """Keep accessor help while looking up its receiver at call time."""
+
     def __init__(
-        self,
-        owner: _ConsoleDataHandleBase,
-        accessor: typing.Any,
-        path: tuple[str, ...],
-        expression: str,
+        self, owner: _ConsoleDataHandleBase, accessor: typing.Any, name: str
     ) -> None:
         self._owner = owner
-        self._accessor = accessor
-        self._path = path
-        self._expression = expression
+        self._name = name
         self.__wrapped__ = accessor
-        for attr in ("__doc__", "__module__", "__name__", "__qualname__"):
-            with contextlib.suppress(Exception):
-                value = getattr(accessor, attr)
-                if value is not None:
-                    setattr(self, attr, value)
+        self.__doc__ = accessor.__doc__
         with contextlib.suppress(TypeError, ValueError):
             self.__signature__ = inspect.signature(accessor)
 
-    def _call(
-        self,
-        func: Callable[..., typing.Any],
-        expression: str,
-        path: tuple[str, ...],
-        *args: typing.Any,
-        **kwargs: typing.Any,
-    ) -> typing.Any:
-        (
-            call_code,
-            call_inputs,
-            raw_args,
-            raw_kwargs,
-            args_copyable,
-            call_prelude,
-        ) = _format_call_code(args, kwargs)
-        source_operand = self._owner._console_operand()
-        call = ConsoleCall(
-            func=func,
-            accessor_path=path,
-            args=raw_args,
-            kwargs=raw_kwargs,
-            display_code=f"{expression}({call_code})",
-            has_extra_tracked_inputs=bool(call_inputs),
-            receiver_data=source_operand.value,
-        )
-        operation = _structured_operation_from_call(call)
-        if operation is not None and operation.console_applies_to_receiver:
-            result = operation.apply(source_operand.value)
-        else:
-            result = func(*raw_args, **raw_kwargs)
-        inputs, copyable, code_prelude = _merge_operands(
-            source_operand,
-            _ConsoleOperand(None, "", call_inputs, args_copyable, call_prelude),
-        )
-        seed_expression, operations = _structured_seed_and_operations(
-            source_operand, operation
-        )
-        return self._owner._wrap_console_result(
-            result,
-            call.display_code,
-            inputs,
-            copyable=copyable,
-            code_prelude=code_prelude,
-            operations=operations,
-            seed_expression=seed_expression,
-        )
-
-    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-        if not callable(self._accessor):
-            raise TypeError(f"{self._expression} is not callable")
-        return self._call(
-            self._accessor,
-            self._expression,
-            self._path,
-            *args,
-            **kwargs,
-        )
+    def __call__(
+        self, *args: typing.Any, **kwargs: typing.Any
+    ) -> _DerivedDataNamespace:
+        return self._owner._method((self._name,), args, kwargs)
 
     def __getattr__(self, attr: str) -> typing.Any:
-        value = getattr(self._accessor, attr)
-        expression = f"{self._expression}.{attr}"
-        path = (*self._path, attr)
+        value = getattr(getattr(self._owner.data, self._name), attr)
         if not callable(value):
-            if isinstance(value, xr.DataArray):
-                operand = self._owner._console_operand()
-                return self._owner._wrap_console_result(
-                    value,
-                    expression,
-                    operand.script_inputs,
-                    copyable=operand.copyable,
-                    code_prelude=operand.code_prelude,
-                )
             return value
 
         @functools.wraps(value)
-        def _method(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-            return self._call(value, expression, path, *args, **kwargs)
+        def _method(*args: typing.Any, **kwargs: typing.Any) -> _DerivedDataNamespace:
+            return self._owner._method((self._name, attr), args, kwargs)
 
         return _method
 
     def __dir__(self) -> list[str]:
-        return sorted(set(dir(self._accessor)))
+        return dir(self.__wrapped__)
 
 
 class _ConsoleCoarsenProxy:
+    """Coarsening starts when the user supplies the windows, before reduction."""
+
     def __init__(
         self,
-        owner: _ConsoleDataHandleBase,
-        coarsened: typing.Any,
-        source_operand: _ConsoleOperand,
-        expression: str,
-        raw_args: tuple[typing.Any, ...],
-        raw_kwargs: dict[str, typing.Any],
-        script_inputs: Sequence[ScriptInput],
-        *,
-        copyable: bool,
-        code_prelude: Sequence[str],
+        tools: ToolsNamespace,
+        source: _ConsoleOperand,
+        args: tuple[typing.Any, ...],
+        kwargs: dict[str, typing.Any],
     ) -> None:
-        self._owner = owner
-        self._coarsened = coarsened
-        self._source_operand = source_operand
-        self._expression = expression
-        self._raw_args = raw_args
-        self._raw_kwargs = raw_kwargs
-        self._script_inputs = tuple(script_inputs)
-        self._copyable = copyable
-        self._code_prelude = tuple(code_prelude)
+        self._tools = tools
+        self._source = source
+        self._args = copy.deepcopy(args)
+        self._kwargs = copy.deepcopy(kwargs)
 
     def __getattr__(self, attr: str) -> typing.Any:
-        value = getattr(self._coarsened, attr)
-        if not callable(value):
-            return value
+        if attr not in CoarsenOperation.reducers:
+            raise AttributeError(attr)
 
-        @functools.wraps(value)
-        def _method(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-            (
-                call_code,
-                call_inputs,
-                raw_args,
-                raw_kwargs,
-                args_copyable,
-                call_prelude,
-            ) = _format_call_code(args, kwargs)
-            result = value(*raw_args, **raw_kwargs)
-            inputs, copyable, code_prelude = _merge_operands(
-                _ConsoleOperand(
-                    None,
-                    "",
-                    self._script_inputs,
-                    self._copyable,
-                    self._code_prelude,
-                ),
-                _ConsoleOperand(None, "", call_inputs, args_copyable, call_prelude),
-            )
-            expression = f"{self._expression}.{attr}({call_code})"
-            operation = None
-            if not raw_args and not raw_kwargs:
-                source_names = {
-                    script_input.name
-                    for script_input in self._source_operand.script_inputs
-                }
-                call = ConsoleCall(
+        def _reduce(*args: typing.Any, **kwargs: typing.Any) -> _DerivedDataNamespace:
+            if args or kwargs:
+                _unsupported(f"coarsen().{attr} with additional arguments")
+            operation = _operation(
+                ConsoleCall(
                     dataarray_method="coarsen",
-                    args=self._raw_args,
-                    kwargs={**self._raw_kwargs, "_reducer": attr},
-                    display_code=expression,
-                    has_extra_tracked_inputs=any(
-                        script_input.name not in source_names for script_input in inputs
-                    ),
-                    receiver_data=self._source_operand.value,
+                    args=self._args,
+                    kwargs={**self._kwargs, "_reducer": attr},
+                    display_code=f"coarsen().{attr}",
+                    has_extra_tracked_inputs=False,
+                    receiver_data=self._source.value,
                 )
-                operation = _structured_operation_from_call(call)
-            seed_expression, operations = _structured_seed_and_operations(
-                self._source_operand, operation
             )
-            return self._owner._wrap_console_result(
-                result,
-                expression,
-                inputs,
-                copyable=copyable,
-                code_prelude=code_prelude,
-                operations=operations,
-                seed_expression=seed_expression,
-            )
+            return _calculate(self._tools, operation, self._source)
 
-        with contextlib.suppress(TypeError, ValueError):
-            typing.cast("typing.Any", _method).__signature__ = inspect.signature(value)
-        return _method
+        return _reduce
 
     def __dir__(self) -> list[str]:
-        return sorted(set(dir(self._coarsened)))
+        return list(CoarsenOperation.reducers)
+
+
+def _concat(
+    tools: ToolsNamespace, arguments: dict[str, typing.Any]
+) -> _DerivedDataNamespace:
+    arrays = arguments.pop("objs")
+    if not (
+        isinstance(arrays, (list, tuple))
+        and len(arrays) >= 2
+        and all(isinstance(item, _ConsoleDataHandleBase) for item in arrays)
+        and not arguments.keys() - {"dim", "coords", "compat", "join", "combine_attrs"}
+        and all(isinstance(value, str) for value in arguments.values())
+    ):
+        _unsupported("these xr.concat arguments")
+    # xarray uses option-dependent sentinels. Store the effective strings.
+    new = xr.get_options().get("use_new_combine_kwarg_defaults", False)
+    arguments.setdefault("coords", "minimal" if new else "different")
+    arguments.setdefault("compat", "override" if new else "equals")
+    arguments.setdefault("join", "exact" if new else "outer")
+    operation = ConcatOperation(input_count=len(arrays), **arguments)
+    return _calculate(tools, operation, *(item._console_operand() for item in arrays))
+
+
+def _apply_function(
+    func: Callable[..., typing.Any],
+    args: tuple[typing.Any, ...],
+    kwargs: dict[str, typing.Any],
+) -> typing.Any:
+    """Dispatch only calls that receive handles. Leave ordinary calls alone."""
+    owner = _first_console_handle((args, kwargs))
+    if owner is None:
+        return func(*args, **kwargs)
+    if isinstance(func, np.ufunc):
+        return func(*args, **kwargs)
+    if func is erlab.interactive.itool:
+        return owner._console_tools.itool(*args, **kwargs)
+    signature = inspect.signature(func)
+    arguments = signature.bind(*args, **kwargs).arguments
+    if func is xr.concat:
+        return _concat(owner._console_tools, arguments)
+    first = next(iter(signature.parameters))
+    if arguments.pop(first, None) is not owner:
+        _unsupported(func.__name__)
+    if func is erlab.analysis.transform.shift:
+        shift = arguments.pop("shift")
+        options = arguments.pop("shift_kwargs", {})
+        if options.keys() - {"order", "mode", "cval", "prefilter"}:
+            _unsupported("these shift arguments")
+        if options.get("mode") == "grid-constant":
+            options.setdefault("cval", 0.0)
+        arguments.update(options)
+        if isinstance(shift, _ConsoleDataHandleBase):
+            return owner._calculate(ShiftFromInputOperation(**arguments), shift)
+        return owner._calculate(ShiftOperation(shift=shift, **arguments))
+    source = owner._console_operand()
+    operation = _operation(
+        ConsoleCall(
+            func=func,
+            kwargs=arguments,
+            display_code=func.__name__,
+            has_extra_tracked_inputs=_first_console_handle(arguments) is not None,
+            receiver_data=source.value,
+        )
+    )
+    return _calculate(owner._console_tools, operation, source)
 
 
 class _ConsoleModuleProxy(types.ModuleType):
@@ -705,82 +337,7 @@ class _ConsoleModuleProxy(types.ModuleType):
 
         @functools.wraps(value)
         def _function(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-            (
-                call_code,
-                call_inputs,
-                raw_args,
-                raw_kwargs,
-                args_copyable,
-                call_prelude,
-            ) = _format_call_code(args, kwargs)
-            result = value(*raw_args, **raw_kwargs)
-            if not call_inputs:
-                return result
-            source_operand = None
-            call_args = raw_args
-            call_kwargs = raw_kwargs
-            with contextlib.suppress(TypeError, ValueError):
-                signature = inspect.signature(value)
-                bound_args = signature.bind_partial(*args, **kwargs).arguments
-                raw_bound_args = signature.bind_partial(
-                    *raw_args, **raw_kwargs
-                ).arguments
-                source_param = next(
-                    (
-                        name
-                        for name, arg in bound_args.items()
-                        if isinstance(arg, _ConsoleDataHandleBase)
-                    ),
-                    None,
-                )
-                if source_param is not None:
-                    source = bound_args[source_param]
-                    if isinstance(source, _ConsoleDataHandleBase):
-                        source_operand = source._console_operand()
-                        call_args = ()
-                        call_kwargs = {
-                            key: arg
-                            for key, arg in raw_bound_args.items()
-                            if key != source_param
-                        }
-            operation = None
-            seed_expression = None
-            operations: tuple[
-                ToolProvenanceOperation,
-                ...,
-            ] = ()
-            if source_operand is not None:
-                source_inputs = source_operand.script_inputs
-                source_names = {script_input.name for script_input in source_inputs}
-                call = ConsoleCall(
-                    func=value,
-                    args=call_args,
-                    kwargs=call_kwargs,
-                    display_code=f"{expression}({call_code})",
-                    has_extra_tracked_inputs=any(
-                        script_input.name not in source_names
-                        for script_input in call_inputs
-                    ),
-                    receiver_data=source_operand.value,
-                )
-                operation = _structured_operation_from_call(call)
-                seed_expression, operations = _structured_seed_and_operations(
-                    source_operand, operation
-                )
-            owner = _first_console_handle(args)
-            if owner is None:
-                owner = _first_console_handle(kwargs)
-            if owner is None:
-                return result
-            return owner._wrap_console_result(
-                result,
-                f"{expression}({call_code})",
-                call_inputs,
-                copyable=args_copyable,
-                code_prelude=call_prelude,
-                operations=operations,
-                seed_expression=seed_expression,
-            )
+            return _apply_function(value, args, kwargs)
 
         return _function
 
@@ -794,49 +351,6 @@ class _ConsoleModuleProxy(types.ModuleType):
 
     def __hash__(self) -> int:
         return hash(self._module)
-
-
-class _ConsoleFunctionProxy:
-    _erlab_console_function_proxy = True
-
-    def __init__(self, function: typing.Any) -> None:
-        self._function = function
-        functools.update_wrapper(self, function)
-
-    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-        (
-            call_code,
-            call_inputs,
-            raw_args,
-            raw_kwargs,
-            args_copyable,
-            call_prelude,
-        ) = _format_call_code(args, kwargs)
-        result = self._function(*raw_args, **raw_kwargs)
-        owner = _first_console_handle(args)
-        if owner is None:
-            owner = _first_console_handle(kwargs)
-        if owner is None:
-            return result
-
-        function_operand = _callable_operand(self)
-        function_code = typing.cast("str", getattr(self, "__name__", ""))
-        if not function_code:
-            function_code = typing.cast("str", self._function.__name__)
-        function_copyable = False
-        function_prelude: tuple[str, ...] = ()
-        if function_operand is not None:
-            function_code = function_operand.code
-            function_copyable = function_operand.copyable
-            function_prelude = function_operand.code_prelude
-
-        return owner._wrap_console_result(
-            result,
-            f"{function_code}({call_code})",
-            call_inputs,
-            copyable=function_copyable and args_copyable,
-            code_prelude=_dedupe_code_preludes(function_prelude, call_prelude),
-        )
 
 
 class _ConsoleDataHandleBase:
@@ -857,199 +371,168 @@ class _ConsoleDataHandleBase:
         return editable_data(self.data)
 
     @property
-    def _console_tools(self) -> ToolsNamespace | None:
+    def _console_tools(self) -> ToolsNamespace:
         raise NotImplementedError
-
-    @property
-    def _console_is_source(self) -> bool:
-        return False
 
     def _console_operand(self) -> _ConsoleOperand:
         raise NotImplementedError
 
-    def _console_provenance_spec(
-        self, *, active_name: str, label: str
-    ) -> ToolProvenanceSpec | None:
-        raise NotImplementedError
-
-    def _wrap_console_result(
-        self,
-        value: typing.Any,
-        expression: str,
-        script_inputs: Sequence[ScriptInput],
-        *,
-        copyable: bool,
-        code_prelude: Sequence[str] = (),
-        operations: Sequence[ToolProvenanceOperation] = (),
-        seed_expression: str | None = None,
-    ) -> typing.Any:
-        if not isinstance(value, xr.DataArray):
-            return value
-        return _DerivedDataNamespace(
+    def _calculate(
+        self, operation: ToolProvenanceOperation, *others: _ConsoleDataHandleBase
+    ) -> _DerivedDataNamespace:
+        return _calculate(
             self._console_tools,
-            value,
-            expression,
-            _dedupe_script_inputs(script_inputs),
-            copyable=copyable,
-            code_prelude=_dedupe_code_preludes(code_prelude),
-            operations=operations,
-            seed_expression=seed_expression,
+            operation,
+            self._console_operand(),
+            *(item._console_operand() for item in others),
         )
+
+    def _publication(self) -> _DerivedDataNamespace | None:
+        from erlab.interactive.imagetool.viewer_state import _prepare_input_data
+
+        if not isinstance(self, _DerivedDataNamespace):
+            return self._calculate(_SourceViewOperation(source_kind="public_data"))
+        result = self
+        if self._data.ndim > 4:
+            # Let ImageTool collect high-dimensional selections before committing.
+            prepared = _prepare_input_data(self._data)
+            if prepared is None:
+                return None
+            (selection,) = prepared
+            calculation = self._calculation
+            for operation in selection.operations:
+                calculation = CapturedCalculation(operation, (calculation,))
+            result = _DerivedDataNamespace(
+                self._console_tools, selection.data, calculation
+            )
+        # ImageTool displays masks and integer values as float64. Keep the
+        # original dtype inside the calculation and convert only for display.
+        if result._data.dtype not in (np.float32, np.float64):
+            return result._calculate(Float64Operation())
+        return result
 
     def _binary_operation(
-        self,
-        other: typing.Any,
-        symbol: str,
-        operation: Callable[[typing.Any, typing.Any], typing.Any],
-        *,
-        reflected: bool = False,
-    ) -> typing.Any:
-        left_operand = (
-            _operand_from_value(other) if reflected else self._console_operand()
-        )
-        right_operand = (
-            self._console_operand() if reflected else _operand_from_value(other)
-        )
-        inputs, copyable, code_prelude = _merge_operands(left_operand, right_operand)
-        result = operation(left_operand.value, right_operand.value)
-        left_code = (
-            _expression_receiver_code(left_operand.code)
-            if symbol == "**"
-            else left_operand.code
-        )
-        expression = f"{left_code} {symbol} {right_operand.code}"
-        return self._wrap_console_result(
-            result,
-            expression,
-            inputs,
-            copyable=copyable,
-            code_prelude=code_prelude,
-        )
+        self, other: typing.Any, symbol: str, *, reflected: bool = False
+    ) -> _DerivedDataNamespace:
+        if isinstance(other, _ConsoleDataHandleBase):
+            left, right = (other, self) if reflected else (self, other)
+            return left._calculate(ArithmeticOperation(symbol=symbol), right)
+        operation = ArithmeticOperation.from_scalar(symbol, other, reflected=reflected)
+        if operation is None:
+            _unsupported(f"{symbol} with {type(other).__name__}")
+        return self._calculate(operation)
 
-    def _unary_operation(
-        self, symbol: str, operation: Callable[[typing.Any], typing.Any]
-    ) -> typing.Any:
-        operand = self._console_operand()
-        result = operation(operand.value)
-        return self._wrap_console_result(
-            result,
-            f"{symbol}{operand.code}",
-            operand.script_inputs,
-            copyable=operand.copyable,
-            code_prelude=operand.code_prelude,
-        )
+    def _unary_operation(self, symbol: str) -> _DerivedDataNamespace:
+        return self._calculate(ArithmeticOperation(symbol=symbol, unary=True))
 
     def __add__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "+", operator.add)
+        return self._binary_operation(other, "+")
 
     def __radd__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "+", operator.add, reflected=True)
+        return self._binary_operation(other, "+", reflected=True)
 
     def __sub__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "-", operator.sub)
+        return self._binary_operation(other, "-")
 
     def __rsub__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "-", operator.sub, reflected=True)
+        return self._binary_operation(other, "-", reflected=True)
 
     def __mul__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "*", operator.mul)
+        return self._binary_operation(other, "*")
 
     def __rmul__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "*", operator.mul, reflected=True)
+        return self._binary_operation(other, "*", reflected=True)
 
     def __matmul__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "@", operator.matmul)
+        return self._binary_operation(other, "@")
 
     def __rmatmul__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "@", operator.matmul, reflected=True)
+        return self._binary_operation(other, "@", reflected=True)
 
     def __truediv__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "/", operator.truediv)
+        return self._binary_operation(other, "/")
 
     def __rtruediv__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "/", operator.truediv, reflected=True)
+        return self._binary_operation(other, "/", reflected=True)
 
     def __floordiv__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "//", operator.floordiv)
+        return self._binary_operation(other, "//")
 
     def __rfloordiv__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "//", operator.floordiv, reflected=True)
+        return self._binary_operation(other, "//", reflected=True)
 
     def __mod__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "%", operator.mod)
+        return self._binary_operation(other, "%")
 
     def __rmod__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "%", operator.mod, reflected=True)
+        return self._binary_operation(other, "%", reflected=True)
 
     def __pow__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "**", operator.pow)
+        return self._binary_operation(other, "**")
 
     def __rpow__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "**", operator.pow, reflected=True)
+        return self._binary_operation(other, "**", reflected=True)
 
     def __and__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "&", operator.and_)
+        return self._binary_operation(other, "&")
 
     def __rand__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "&", operator.and_, reflected=True)
+        return self._binary_operation(other, "&", reflected=True)
 
     def __or__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "|", operator.or_)
+        return self._binary_operation(other, "|")
 
     def __ror__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "|", operator.or_, reflected=True)
+        return self._binary_operation(other, "|", reflected=True)
 
     def __xor__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "^", operator.xor)
+        return self._binary_operation(other, "^")
 
     def __rxor__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "^", operator.xor, reflected=True)
+        return self._binary_operation(other, "^", reflected=True)
 
     def __lt__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "<", operator.lt)
+        return self._binary_operation(other, "<")
 
     def __le__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, "<=", operator.le)
+        return self._binary_operation(other, "<=")
 
     def __gt__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, ">", operator.gt)
+        return self._binary_operation(other, ">")
 
     def __ge__(self, other: typing.Any) -> typing.Any:
-        return self._binary_operation(other, ">=", operator.ge)
+        return self._binary_operation(other, ">=")
 
     def __eq__(self, other: object) -> typing.Any:
-        return self._binary_operation(other, "==", operator.eq)
+        return self._binary_operation(other, "==")
 
     def __ne__(self, other: object) -> typing.Any:
-        return self._binary_operation(other, "!=", operator.ne)
+        return self._binary_operation(other, "!=")
 
     def __neg__(self) -> typing.Any:
-        return self._unary_operation("-", operator.neg)
+        return self._unary_operation("-")
 
     def __pos__(self) -> typing.Any:
-        return self._unary_operation("+", operator.pos)
+        return self._unary_operation("+")
 
-    def __abs__(self) -> typing.Any:
-        operand = self._console_operand()
-        return self._wrap_console_result(
-            abs(operand.value),
-            f"abs({operand.code})",
-            operand.script_inputs,
-            copyable=operand.copyable,
-            code_prelude=operand.code_prelude,
-        )
+    def __abs__(self) -> _DerivedDataNamespace:
+        return self._unary_operation("abs")
 
-    def __invert__(self) -> typing.Any:
-        return self._unary_operation("~", operator.invert)
+    def __invert__(self) -> _DerivedDataNamespace:
+        return self._unary_operation("~")
+
+    def __bool__(self) -> bool:
+        return bool(self.data)
+
+    def __len__(self) -> int:
+        return len(self.data)
 
     def __array__(
         self,
         dtype: np.dtype[typing.Any] | None = None,
         copy: bool | None = None,
     ) -> np.ndarray:
-        if copy is None:
-            return np.asarray(self.data, dtype=dtype)
-        return np.array(self.data, dtype=dtype, copy=copy)
+        _unsupported("conversion to a NumPy array")
 
     def __array_ufunc__(
         self,
@@ -1058,127 +541,123 @@ class _ConsoleDataHandleBase:
         *inputs: typing.Any,
         **kwargs: typing.Any,
     ) -> typing.Any:
-        if method != "__call__":
-            return NotImplemented
-        input_operands = tuple(_operand_from_value(value) for value in inputs)
-        kwarg_operands = {
-            key: _operand_from_value(value) for key, value in kwargs.items()
-        }
-        script_inputs, copyable, code_prelude = _merge_operands(
-            *input_operands, *tuple(kwarg_operands.values())
-        )
-        raw_kwargs = {key: operand.value for key, operand in kwarg_operands.items()}
-        result = ufunc(*(operand.value for operand in input_operands), **raw_kwargs)
-        arg_code = ", ".join(
-            (
-                *(operand.code for operand in input_operands),
-                *(f"{key}={operand.code}" for key, operand in kwarg_operands.items()),
-            )
-        )
-        return self._wrap_console_result(
-            result,
-            f"np.{ufunc.__name__}({arg_code})",
-            script_inputs,
-            copyable=copyable,
-            code_prelude=code_prelude,
-        )
+        if method == "__call__" and not kwargs:
+            if all(isinstance(item, _ConsoleDataHandleBase) for item in inputs):
+                operation = UfuncOperation.from_ufunc(ufunc)
+                if operation is not None:
+                    return inputs[0]._calculate(operation, *inputs[1:])
+            elif len(inputs) == 2:
+                reflected = inputs[0] is not self
+                operation = UfuncOperation.from_scalar(
+                    ufunc, inputs[0] if reflected else inputs[1], reflected=reflected
+                )
+                if operation is not None:
+                    return self._calculate(operation)
+        _unsupported(f"np.{ufunc.__name__} with these arguments")
 
-    def __getitem__(self, key: typing.Any) -> typing.Any:
-        key_operand = _operand_from_value(key)
-        self_operand = self._console_operand()
-        result = self.data[key_operand.value]
-        inputs, copyable, code_prelude = _merge_operands(self_operand, key_operand)
-        return self._wrap_console_result(
-            result,
-            f"{self_operand.code}[{key_operand.code}]",
-            inputs,
-            copyable=copyable,
-            code_prelude=code_prelude,
-        )
+    def __getitem__(self, key: typing.Any) -> _DerivedDataNamespace:
+        if isinstance(key, str):
+            return self._calculate(SelectCoordOperation(coord_name=key))
+        source = self._console_operand()
+        if isinstance(key, dict):
+            indexers = key
+        else:
+            keys = key if isinstance(key, tuple) else (key,)
+            dims = source.value.dims
+            # Match positional DataArray indexing, including an ellipsis.
+            if sum(item is Ellipsis for item in keys) > 1:
+                raise IndexError("an index can only have a single ellipsis")
+            expanded = []
+            for item in keys:
+                if item is Ellipsis:
+                    expanded.extend([slice(None)] * (len(dims) + 1 - len(keys)))
+                else:
+                    expanded.append(item)
+            if len(expanded) > len(dims):
+                raise IndexError("too many indices")
+            indexers = dict(zip(dims, expanded, strict=False))
+        if _first_console_handle(indexers) is not None:
+            _unsupported("indexing with another result")
+        return _calculate(self._console_tools, IselOperation(kwargs=indexers), source)
 
     def qshow(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
         tools = self._console_tools
-        if tools is None:
+        if not tools._manager_argument_targets_this_manager(kwargs.get("manager")):
             return self.data.qshow(*args, **kwargs)
-        return tools._qshow_handle(self, *args, **kwargs)
+        return tools.itool(self, *args, **kwargs)
+
+    def _method(
+        self,
+        path: tuple[str, ...],
+        args: tuple[typing.Any, ...],
+        kwargs: dict[str, typing.Any],
+    ) -> typing.Any:
+        name = path[0]
+        source = self._console_operand()
+        if _first_console_handle((args, kwargs)) is not None:
+            if name == "assign_coords":
+                coords = _console_mapping_values(
+                    args, kwargs, mapping_kwargs=("coords",)
+                )
+                if (
+                    coords is not None
+                    and len(coords) == 1
+                    and len(args) + len(kwargs) == 1
+                ):
+                    coord_name, value = next(iter(coords.items()))
+                    if isinstance(value, _ConsoleDataHandleBase):
+                        return _calculate(
+                            self._console_tools,
+                            AssignCoordFromInputOperation(coord_name=coord_name),
+                            source,
+                            value._console_operand(),
+                        )
+            _unsupported(".".join(path))
+        if name == "coarsen":
+            return _ConsoleCoarsenProxy(self._console_tools, source, args, kwargs)
+        if name == "compute" and not args and not kwargs:
+            return _calculate(self._console_tools, ComputeOperation(), source)
+        accessor = name in _ACCESSORS
+        operation = _operation(
+            ConsoleCall(
+                dataarray_method=None if accessor else name,
+                accessor_path=path if accessor else (),
+                args=args,
+                kwargs=kwargs,
+                display_code=".".join(path),
+                has_extra_tracked_inputs=False,
+                receiver_data=source.value,
+            )
+        )
+        return _calculate(self._console_tools, operation, source)
 
     def __getattr__(self, attr: str) -> typing.Any:
-        data_attr = getattr(self.data, attr)
-        if attr in {"qsel", "qshow", "qplot", "qinfo", "kspace", "xlm", "modelfit"}:
-            operand = self._console_operand()
-            return _ConsoleAccessorProxy(
-                self,
-                data_attr,
-                (attr,),
-                f"{operand.code}.{attr}",
-            )
+        data = self.data
+        data_attr = getattr(data, attr)
+        if attr in _ACCESSORS:
+            return _ConsoleAccessorProxy(self, data_attr, attr)
+        if attr == "T":
+            return self._calculate(TransposeOperation())
+        if isinstance(data_attr, xr.DataArray):
+            if attr in data.coords or attr in data.dims:
+                return self[attr]
+            _unsupported(attr)
         if not callable(data_attr):
-            if isinstance(data_attr, xr.DataArray):
-                operand = self._console_operand()
-                return self._wrap_console_result(
-                    data_attr,
-                    f"{operand.code}.{attr}",
-                    operand.script_inputs,
-                    copyable=operand.copyable,
-                    code_prelude=operand.code_prelude,
-                )
+            return data_attr
+        if attr in {
+            "item",
+            "get_axis_num",
+            "get_index",
+            "identical",
+            "equals",
+            "broadcast_equals",
+        }:
             return data_attr
 
         @functools.wraps(data_attr)
         def _method(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-            (
-                call_code,
-                call_inputs,
-                raw_args,
-                raw_kwargs,
-                args_copyable,
-                call_prelude,
-            ) = _format_call_code(args, kwargs)
-            self_operand = self._console_operand()
-            result = data_attr(*raw_args, **raw_kwargs)
-            inputs, copyable, code_prelude = _merge_operands(
-                self_operand,
-                _ConsoleOperand(None, "", call_inputs, args_copyable, call_prelude),
-            )
-            expression = f"{self_operand.code}.{attr}({call_code})"
-            if attr == "coarsen" and not isinstance(result, xr.DataArray):
-                return _ConsoleCoarsenProxy(
-                    self,
-                    result,
-                    self_operand,
-                    expression,
-                    raw_args,
-                    raw_kwargs,
-                    inputs,
-                    copyable=copyable,
-                    code_prelude=code_prelude,
-                )
-            call = ConsoleCall(
-                func=data_attr,
-                dataarray_method=attr,
-                args=raw_args,
-                kwargs=raw_kwargs,
-                display_code=expression,
-                has_extra_tracked_inputs=bool(call_inputs),
-                receiver_data=self_operand.value,
-            )
-            seed_expression, operations = _structured_seed_and_operations(
-                self_operand, _structured_operation_from_call(call)
-            )
-            return self._wrap_console_result(
-                result,
-                expression,
-                inputs,
-                copyable=copyable,
-                code_prelude=code_prelude,
-                operations=operations,
-                seed_expression=seed_expression,
-            )
+            return self._method((attr,), args, kwargs)
 
-        with contextlib.suppress(TypeError, ValueError):
-            typing.cast("typing.Any", _method).__signature__ = inspect.signature(
-                data_attr
-            )
         return _method
 
     def __dir__(self) -> list[str]:
@@ -1223,7 +702,7 @@ class ToolNamespace(_ConsoleDataHandleBase):
         tools: ToolsNamespace | None = None,
     ) -> None:
         self._wrapper_ref = weakref.ref(wrapper)
-        self._tools_ref = weakref.ref(tools) if tools is not None else None
+        self._tools = tools if tools is not None else ToolsNamespace(wrapper.manager)
 
     @property
     def _wrapper(self) -> _ImageToolWrapper | _ManagedWindowNode:
@@ -1276,219 +755,60 @@ class ToolNamespace(_ConsoleDataHandleBase):
 
         .. versionadded:: 3.31.0
 
-        A console result keeps its calculation history. A plain
-        :class:`xarray.DataArray` starts a new history with the supplied values.
-        Replacement captures lazy values and keeps their chunk sizes.
+        A console result keeps its calculation history and its original inputs.
+        A plain :class:`xarray.DataArray` starts a new history with the supplied
+        values. The Manager captures lazy values from a plain array and keeps
+        their chunk sizes.
         Assigning ``tools[0].data = value`` also calls ``tools[0].replace(value)``.
         """
         area = self.tool.slicer_area
         manager = self._wrapper.manager
-        provenance_spec = None
-        source_owners: set[str] = set()
-        with manager._workspace_controller.local_provenance_change(
-            edited_entries=lambda: (
-                _console_authored_entries(
-                    manager,
-                    self._wrapper,
-                    provenance_spec,
-                )
-                if isinstance(value, _DerivedDataNamespace)
-                else ()
-            ),
-            source_owners=lambda: {self.uid: source_owners},
-        ):
-            if isinstance(value, _ConsoleDataHandleBase):
-                raw_value = value.data
-                provenance_spec = value._console_provenance_spec(
-                    active_name=self._console_input_name,
-                    label=f"Replace {self._console_label} data from console",
-                )
-            else:
-                raw_value = value
-            if provenance_spec is not None:
-                if isinstance(value, ToolNamespace):
-                    if value._wrapper.manager is manager:
-                        source_owners.add(value.uid)
-                elif isinstance(value, _DerivedDataNamespace):
-                    source_owners.update(_console_source_owners(provenance_spec))
-                provenance_spec = provenance_spec.with_replay_inputs(
-                    tuple(
-                        script_input.model_copy(
-                            update={"node_uid": None, "node_snapshot_token": None}
-                        )
-                        if script_input.node_uid == self.uid
-                        else script_input
-                        for script_input in provenance_spec.replay_inputs
-                    )
-                )
-            # A delayed input can still read a caller's mutable buffer. Give the
-            # window the same fixed values as the recorded revision.
-            if isinstance(raw_value, xr.DataArray):
-                raw_value = checkpoint_data(raw_value)
-            self._wrapper.replace_with_detached_data(
-                raw_value,
-                provenance_spec,
-                replay_source_data=None,
-                materialize=False,
+        if isinstance(value, _ConsoleDataHandleBase):
+            result = value._publication()
+            if result is None:
+                return
+            manager._operations.publish_console(
+                result._calculation, result.data, destination=self.uid
             )
-            area.sigDataEdited.emit()
+        else:
+            if not isinstance(value, xr.DataArray):
+                raise TypeError("Supply a console result or an xarray.DataArray.")
+            self._wrapper.replace_with_detached_data(
+                checkpoint_data(value), None, replay_source_data=None, materialize=False
+            )
+            manager._operations.observe(self._wrapper)
+        area.sigDataEdited.emit()
 
     @property
     def children(self) -> _ToolChildren:
         """Child manager rows displayed under this ImageTool in manager tree order."""
         return _ToolChildren(self)
 
-    def _get_data_item(self, key):
-        """Return a subset of the tool data."""
-        return self.tool.slicer_area.displayed_data[key]
-
-    def _prepare_data_item_assignment(self, key, value) -> xr.DataArray | None:
-        """Validate a console item assignment before changing provenance."""
-        value = _unwrap_console_value(value)
-        slicer_area = self.tool.slicer_area
-        if not slicer_area.has_active_filter:
-            return None
-        data = slicer_area.displayed_data.copy(deep=True)
-        data[key] = value
-        return data
-
-    def _set_data_item(
-        self,
-        key,
-        value,
-        *,
-        prepared_data: xr.DataArray | None = None,
-        emit_signals: bool = True,
-    ) -> None:
-        """Safely mutate a subset of the tool data from the console."""
-        value = _unwrap_console_value(value)
-        slicer_area = self.tool.slicer_area
-        if prepared_data is not None:
-            slicer_area.replace_source_data(prepared_data, emit_edited=emit_signals)
-            return
-        slicer_area._set_source_item(key, value, emit_signals=emit_signals)
-
     @property
-    def _console_tools(self) -> ToolsNamespace | None:
-        if self._tools_ref is None:
-            return None
-        return self._tools_ref()
-
-    @property
-    def _console_is_source(self) -> bool:
-        return True
-
-    @property
-    def _console_input_name(self) -> str:
-        tools = self._console_tools
-        if tools is not None:
-            return tools._node_data_name(self._wrapper)
-        return _tool_data_name(typing.cast("_ImageToolWrapper", self._wrapper).index)
+    def _console_tools(self) -> ToolsNamespace:
+        return self._tools
 
     @property
     def _console_label(self) -> str:
-        tools = self._console_tools
-        if tools is not None:
-            return tools._node_label(self._wrapper, include_name=False)
-        return f"ImageTool {typing.cast('_ImageToolWrapper', self._wrapper).index}"
-
-    def _script_input(
-        self,
-    ) -> ScriptInput:
-        return self._wrapper.manager._lineage_controller._script_input_for_node(
-            self._wrapper,
-            name=self._console_input_name,
-        )
+        return self._tools._node_label(self._wrapper, include_name=False)
 
     def _console_operand(self) -> _ConsoleOperand:
-        return _ConsoleOperand(
-            self.data,
-            self._console_input_name,
-            (self._script_input(),),
-        )
-
-    def _console_provenance_spec(
-        self, *, active_name: str, label: str
-    ) -> ToolProvenanceSpec | None:
-        return self._wrapper.displayed_provenance_spec
+        data = self.data
+        operations = self._wrapper.manager._operations
+        operations.observe(self._wrapper, displayed_data=data)
+        return _ConsoleOperand(data, operations.graph.capture(self.uid))
 
     def __setitem__(self, key: typing.Any, value: typing.Any) -> None:
-        manager = self._wrapper.manager
-        with manager._workspace_controller.local_provenance_change(
-            edited_entries=lambda: _console_authored_entries(
-                manager, self._wrapper, provenance_spec
-            ),
-            source_owners=lambda: {self.uid: _console_source_owners(provenance_spec)},
-        ):
-            key_operand = _operand_from_value(key)
-            value_operand = _operand_from_value(value)
-            self_operand = self._console_operand()
-            script_inputs, copyable, code_prelude = _merge_operands(
-                self_operand, key_operand, value_operand
-            )
-            target_name = self._console_input_name
-            code = _script_code(
-                code_prelude,
-                "\n".join(
-                    (
-                        f"{target_name} = {self_operand.code}.copy(deep=True)",
-                        f"{target_name}[{key_operand.code}] = {value_operand.code}",
-                    )
-                ),
-            )
-            provenance_spec = script(
-                ScriptCodeOperation(
-                    label=f"Set {self._console_label} data item from console",
-                    code=code,
-                    copyable=copyable,
-                ),
-                start_label="Run ImageTool manager console code",
-                active_name=target_name,
-                script_inputs=script_inputs,
-            )
-            prepared_data = self._prepare_data_item_assignment(
-                key_operand.value, value_operand.value
-            )
-            from erlab._provenance._operations import SetItemOperation
-
-            area = self.tool.slicer_area
-            operation = None
-            if (
-                prepared_data is not None
-                or area._data.dims == area._public_source_dims_for_current_layout()
-            ):
-                operation = SetItemOperation.from_literals(key, value)
-            with manager._operations.authored_edit(
-                self._wrapper,
-                operation,
-                input_role="source" if prepared_data is None else "displayed",
-            ):
-                if prepared_data is None:
-                    self._set_data_item(
-                        key_operand.value,
-                        value_operand.value,
-                        emit_signals=False,
-                    )
-                    self._wrapper.set_detached_provenance(
-                        provenance_spec,
-                        replay_source_data=None,
-                    )
-                    slicer_area = self.tool.slicer_area
-                    slicer_area.sigSourceDataChanged.emit()
-                    slicer_area.sigSourceDataReplaced.emit(
-                        slicer_area._tool_source_parent_data()
-                    )
-                    slicer_area.sigDataEdited.emit()
-                    return
-                self._wrapper.set_detached_provenance(
-                    provenance_spec,
-                    replay_source_data=None,
-                )
-                self._set_data_item(
-                    key_operand.value,
-                    value_operand.value,
-                    prepared_data=prepared_data,
-                )
+        if isinstance(value, _ConsoleDataHandleBase):
+            operation = SetItemOperation.from_input(key)
+            if operation is None:
+                _unsupported("this item assignment")
+            self.replace(self._calculate(operation, value))
+            return
+        operation = SetItemOperation.from_literals(key, value)
+        if operation is None:
+            _unsupported("this item assignment")
+        self.replace(self._calculate(operation))
 
     def __getattr__(self, attr):  # implicitly wrap methods from ImageToolWrapper
         if hasattr(self._wrapper, attr):
@@ -1743,107 +1063,31 @@ class _ToolChildren:
 
 
 class _DerivedDataNamespace(_ConsoleDataHandleBase):
+    """An immutable result and the expression that produced it."""
+
     def __init__(
         self,
-        tools: ToolsNamespace | None,
+        tools: ToolsNamespace,
         data: xr.DataArray,
-        expression: str,
-        script_inputs: Sequence[ScriptInput],
-        *,
-        copyable: bool,
-        code_prelude: Sequence[str] = (),
-        operations: Sequence[ToolProvenanceOperation] = (),
-        seed_expression: str | None = None,
+        calculation: CapturedCalculation,
     ) -> None:
-        self._tools_ref = weakref.ref(tools) if tools is not None else None
-        self._data = data
-        self._expression = expression
-        self._script_inputs = _dedupe_script_inputs(script_inputs)
-        self._copyable = copyable
-        self._code_prelude = _dedupe_code_preludes(code_prelude)
-        self._operations = _kspace_conversion.stamp_kspace_conversion_groups(operations)
-        self._seed_expression = seed_expression
-        self._console_name: str | None = None
+        self._tools = tools
+        self._data = protected_data(data)
+        self._calculation = calculation
 
     @property
     def data(self) -> xr.DataArray:
-        return self._data
+        return protected_data(self._data)
 
     @property
-    def _console_tools(self) -> ToolsNamespace | None:
-        if self._tools_ref is None:
-            return None
-        return self._tools_ref()
-
-    def _set_console_name(self, name: str) -> None:
-        if _replay_name_reserved(name):
-            return
-        self._console_name = name
+    def _console_tools(self) -> ToolsNamespace:
+        return self._tools
 
     def _console_operand(self) -> _ConsoleOperand:
-        if self._console_name is None:
-            return _ConsoleOperand(
-                self.data,
-                _expression_receiver_code(self._expression),
-                self._script_inputs,
-                self._copyable,
-                self._code_prelude,
-                self._seed_expression,
-                self._operations,
-            )
-        provenance_spec = self._console_provenance_spec(
-            active_name=self._console_name,
-            label=f"Assign console variable {self._console_name!r}",
-        )
-        provenance_payload = (
-            provenance_spec.model_dump(mode="json")
-            if provenance_spec is not None
-            else None
-        )
-        return _ConsoleOperand(
-            self.data,
-            self._console_name,
-            (
-                ScriptInput(
-                    name=self._console_name,
-                    label=f"console variable {self._console_name!r}",
-                    provenance_spec=provenance_payload,
-                ),
-            ),
-            provenance_spec is not None,
-        )
-
-    def _console_provenance_spec(
-        self, *, active_name: str, label: str
-    ) -> ToolProvenanceSpec | None:
-        if not self._script_inputs:
-            return None
-        if self._operations and self._seed_expression is not None:
-            seed_code = _script_code(
-                self._code_prelude,
-                f"{active_name} = {self._seed_expression}",
-            )
-            return script(
-                *self._operations,
-                start_label="Run ImageTool manager console code",
-                seed_code=seed_code,
-                active_name=active_name,
-                script_inputs=self._script_inputs,
-            )
-        code = _script_code(self._code_prelude, f"{active_name} = {self._expression}")
-        return script(
-            ScriptCodeOperation(
-                label=label,
-                code=code,
-                copyable=self._copyable,
-            ),
-            start_label="Run ImageTool manager console code",
-            active_name=active_name,
-            script_inputs=self._script_inputs,
-        )
+        return _ConsoleOperand(self.data, self._calculation)
 
     def __repr__(self) -> str:
-        return repr(self.data)
+        return repr(self._data)
 
 
 class ToolsNamespace:
@@ -1869,7 +1113,6 @@ class ToolsNamespace:
     def __init__(self, manager: ImageToolManager) -> None:
         self._manager_ref = weakref.ref(manager)
         self._shell_ref: weakref.ReferenceType[InteractiveShell] | None = None
-        self._namespace_snapshot: dict[str, int] = {}
 
     @property
     def _manager(self) -> ImageToolManager:
@@ -1944,13 +1187,6 @@ class ToolsNamespace:
             parent_uid = parent.parent_uid
         return None
 
-    def _node_data_name(self, node: _ImageToolWrapper | _ManagedWindowNode) -> str:
-        path = self._node_path(node)
-        if path is not None:
-            return "data_" + "_".join(str(index) for index in path)
-        uid_name = "".join(char if char.isalnum() else "_" for char in node.uid)
-        return f"data_{uid_name[:8]}"
-
     def _node_label(
         self, node: _ImageToolWrapper | _ManagedWindowNode, *, include_name: bool
     ) -> str:
@@ -1979,7 +1215,6 @@ class ToolsNamespace:
 
     def bind_shell(self, shell: InteractiveShell) -> None:
         self._shell_ref = weakref.ref(shell)
-        shell.events.register("pre_run_cell", self._pre_run_cell)
         shell.events.register("post_run_cell", self._post_run_cell)
 
     def unbind_shell(self) -> None:
@@ -1988,50 +1223,18 @@ class ToolsNamespace:
         shell = self._shell_ref()
         if shell is not None:
             with contextlib.suppress(KeyError, ValueError):
-                shell.events.unregister("pre_run_cell", self._pre_run_cell)
-            with contextlib.suppress(KeyError, ValueError):
                 shell.events.unregister("post_run_cell", self._post_run_cell)
         self._shell_ref = None
 
-    def _pre_run_cell(self, info: ExecutionInfo | None = None) -> None:
-        if self._shell_ref is None:
-            return
-        shell = self._shell_ref()
-        if shell is None:
-            return
-        self._namespace_snapshot = {
-            name: id(value) for name, value in shell.user_ns.items()
-        }
-
     def _post_run_cell(self, result: ExecutionResult | None = None) -> None:
-        if result is not None and (
-            result.error_before_exec is not None or result.error_in_exec is not None
+        if (
+            result is not None
+            and result.error_before_exec is None
+            and result.error_in_exec is None
+            and isinstance(result.result, _DerivedDataNamespace)
+            and result.result._data.ndim > 0
         ):
-            return
-        if self._shell_ref is not None and (shell := self._shell_ref()) is not None:
-            for name, value in shell.user_ns.items():
-                if name.startswith("_") or self._namespace_snapshot.get(name) == id(
-                    value
-                ):
-                    continue
-                if (
-                    inspect.isfunction(value)
-                    and value.__module__ == "__main__"
-                    and value.__qualname__ == value.__name__ == name
-                    and not inspect.iscoroutinefunction(value)
-                ):
-                    shell.user_ns[name] = _ConsoleFunctionProxy(value)
-                    continue
-                if not isinstance(value, _DerivedDataNamespace):
-                    continue
-                value._set_console_name(name)
-        if result is None or not isinstance(result.result, _DerivedDataNamespace):
-            return
-        self._show_handle(
-            result.result,
-            active_name=result.result._console_name or "derived",
-            label="Evaluate console expression",
-        )
+            self.itool(result.result)
 
     def _manager_argument_targets_this_manager(self, value: typing.Any) -> bool:
         if value is False:
@@ -2044,126 +1247,65 @@ class ToolsNamespace:
             return False
         return target == getattr(self._manager, "manager_index", None)
 
-    def _show_dataarray_with_provenance(
+    def apply(
         self,
-        data: xr.DataArray,
-        provenance_spec: ToolProvenanceSpec,
-        *,
-        authored: bool = False,
-        source_owners: Iterable[str] = (),
-        **kwargs,
-    ) -> bool:
-        display_kwargs = dict(kwargs)
-        display_kwargs.pop("execute", None)
-        tool = erlab.interactive.itool(
-            data, manager=False, execute=False, **display_kwargs
-        )
-        if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
-            return False
-        manager = self._manager
-        with manager._workspace_controller.local_provenance_change(
-            edited_entries=lambda: (
-                _console_authored_entries(
-                    manager,
-                    manager._node_for_target(index),
-                    provenance_spec,
-                )
-                if authored
-                else ()
-            ),
-            source_owners=lambda: {manager._node_for_target(index).uid: source_owners},
-        ):
-            index = manager.add_imagetool(
-                tool,
-                show=True,
-                activate=True,
-                provenance_spec=provenance_spec,
-            )
-        return True
-
-    def _show_handle(
-        self,
-        handle: _ConsoleDataHandleBase,
-        *,
-        active_name: str,
-        label: str,
+        func: Callable[..., typing.Any],
+        /,
+        *args: typing.Any,
         **kwargs: typing.Any,
-    ) -> bool:
-        provenance_spec = handle._console_provenance_spec(
-            active_name=active_name,
-            label=label,
-        )
-        if provenance_spec is None:
-            return False
-        authored = isinstance(handle, _DerivedDataNamespace)
-        if authored:
-            source_owners = _console_source_owners(provenance_spec)
-        elif (
-            isinstance(handle, ToolNamespace)
-            and handle._wrapper.manager is self._manager
-        ):
-            source_owners = {handle.uid}
-        else:
-            source_owners = set()
-        return self._show_dataarray_with_provenance(
-            handle.data,
-            provenance_spec,
-            authored=authored,
-            source_owners=source_owners,
-            **kwargs,
-        )
+    ) -> typing.Any:
+        """Record a supported call through a separately imported function.
+
+        .. versionadded:: 3.31.0
+
+        For example, use ``tools.apply(concat, [tools[0], tools[1]], dim="scan")``
+        after ``from xarray import concat``. The console alias :func:`xarray.concat`
+        also records calls with handles directly.
+        """
+        return _apply_function(func, args, kwargs)
 
     def itool(
         self, data: typing.Any, *args: typing.Any, **kwargs: typing.Any
     ) -> typing.Any:
-        manager = kwargs.get("manager")
-        replace = kwargs.get("replace")
-        if (
-            isinstance(data, _ConsoleDataHandleBase)
-            and not args
-            and replace is None
-            and self._manager_argument_targets_this_manager(manager)
-        ):
-            display_kwargs = dict(kwargs)
-            display_kwargs.pop("manager", None)
-            display_kwargs.pop("replace", None)
-            if self._show_handle(
-                data,
-                active_name=(
-                    data._console_name
-                    if isinstance(data, _DerivedDataNamespace)
-                    and data._console_name is not None
-                    else "derived"
-                ),
-                label="Evaluate console expression",
-                **display_kwargs,
-            ):
-                return None
-        return erlab.interactive.itool(_unwrap_console_value(data), *args, **kwargs)
+        if not self._manager_argument_targets_this_manager(kwargs.get("manager")):
+            return erlab.interactive.itool(_unwrap_console_value(data), *args, **kwargs)
+        if not isinstance(data, _ConsoleDataHandleBase):
+            if _first_console_handle(data) is not None:
+                _unsupported("opening a collection of handles")
+            return erlab.interactive.itool(data, *args, **kwargs)
+        if args:
+            raise TypeError("Specify ImageTool options by keyword.")
+        kwargs.pop("manager", None)
+        kwargs.pop("execute", None)
+        target = kwargs.pop("replace", None)
+        if isinstance(target, (tuple, list)):
+            (target,) = target
+        if isinstance(target, int) and target < 0:
+            target = sorted(self._manager._tool_graph.root_wrappers)[target]
+        if target is not None and target != self._manager.next_idx:
+            node = self._manager._node_for_target(target)
+            if not node.is_imagetool:
+                raise ValueError("Select an ImageTool to replace.")
+            ToolNamespace(node, self).replace(data)
+            return None
+        if kwargs.get("rad2deg"):
+            _unsupported("rad2deg at display time")
+        result = data._publication()
+        if result is None:
+            return None
 
-    def _qshow_handle(
-        self,
-        data: _ConsoleDataHandleBase,
-        *args: typing.Any,
-        **kwargs: typing.Any,
-    ) -> typing.Any:
-        manager = kwargs.get("manager")
-        if not args and self._manager_argument_targets_this_manager(manager):
-            display_kwargs = dict(kwargs)
-            display_kwargs.pop("manager", None)
-            if self._show_handle(
-                data,
-                active_name=(
-                    data._console_name
-                    if isinstance(data, _DerivedDataNamespace)
-                    and data._console_name is not None
-                    else "derived"
-                ),
-                label="Evaluate console expression",
-                **display_kwargs,
-            ):
-                return None
-        return data.data.qshow(*args, **kwargs)
+        def make_window(array: xr.DataArray) -> ImageTool:
+            tool = erlab.interactive.itool(
+                array, manager=False, execute=False, **kwargs
+            )
+            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
+                raise TypeError("The result must open in a single ImageTool.")
+            return tool
+
+        self._manager._operations.publish_console(
+            result._calculation, result.data, make_window=make_window
+        )
+        return None
 
     def __repr__(self) -> str:
         output = []
@@ -2344,6 +1486,8 @@ class _JupyterConsoleWidget(qtconsole.inprocess.QtInProcessRichJupyterWidget):
             "  tools[0].show()                 # Hide with tools[0].hide()\n"
             "\033[1m* Keep calculation history\033[0m\n"
             "  tools[0] - tools[1]             # Open in a new window\n"
+            "  result = tools[0] + 1           # Keep a result for later\n"
+            "  result.qshow(replace=1)         # Replace window 1\n"
             "  tools[0].replace(tools[0] + 1)  # Add 1 in window 0\n"
             "  tools[0][0, 0] = 0              # Edit one value in a 2D array\n"
             "\033[1m* Edit an independent copy\033[0m\n"

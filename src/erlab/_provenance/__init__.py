@@ -2,6 +2,8 @@
 
 from erlab._provenance._checkpoint import FileVersion
 from erlab._provenance._graph import (
+    CapturedCalculation,
+    CapturedInput,
     EvaluatedEntry,
     HistoryChange,
     MissingFileSource,
@@ -22,6 +24,8 @@ from erlab._provenance._records import (
 
 __all__ = [
     "Application",
+    "CapturedCalculation",
+    "CapturedInput",
     "DataRevision",
     "EarlierStep",
     "EvaluatedEntry",

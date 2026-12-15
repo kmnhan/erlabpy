@@ -62,7 +62,6 @@ class KspaceWorkFunctionOperation(MetadataSetterOperation):
         return f"Set analyzer work function({self.work_function:g} eV)"
 
     batch_available: typing.ClassVar[bool] = True
-    console_applies_to_receiver: typing.ClassVar[bool] = True
 
     def assignment(self) -> SetAttribute:
         return SetAttribute("kspace", "analyzer_work_function", self.work_function)
@@ -76,7 +75,6 @@ class KspaceInnerPotentialOperation(MetadataSetterOperation):
         return f"Set inner potential({self.inner_potential:g} eV)"
 
     batch_available: typing.ClassVar[bool] = True
-    console_applies_to_receiver: typing.ClassVar[bool] = True
 
     def assignment(self) -> SetAttribute:
         return SetAttribute("kspace", "inner_potential", self.inner_potential)
@@ -85,7 +83,6 @@ class KspaceInnerPotentialOperation(MetadataSetterOperation):
 class KspaceSetNormalOperation(MetadataSetterOperation):
     op: typing.Literal["kspace_set_normal"] = "kspace_set_normal"
     batch_available: typing.ClassVar[bool] = True
-    console_applies_to_receiver: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
             accessor_path=("kspace", "set_normal"),

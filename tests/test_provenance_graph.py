@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from erlab._provenance import Follow, ProvenanceGraph, Recipe
+from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Recipe
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,188 @@ class Add:
 @pytest.fixture
 def graph() -> ProvenanceGraph:
     return ProvenanceGraph()
+
+
+def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph):
+    calls = []
+
+    class RecordScale(Scale):
+        def apply(self, data):
+            calls.append((data.item(), xr.get_options()["keep_attrs"]))
+            return super().apply(data)
+
+    source = graph.add_source("scan", xr.DataArray(2))
+    with xr.set_options(keep_attrs=True):
+        doubled = CapturedCalculation(RecordScale(2), (graph.capture("scan"),))
+    total = CapturedCalculation(Add(), (doubled, doubled))
+    graph.adopt_checkpoint("scan", "changed", xr.DataArray(3))
+    result = xr.DataArray(8)
+    key = graph.publish_calculation("result", total, result, parent_id="scan")
+    result.values[...] = -1
+    assert graph.entry("result").parent_id == "scan"
+    assert graph.is_stale("result")
+    assert graph.followed_entries("result") == {"scan"}
+    assert graph.data(key).item() == 8
+    used = dict(graph.revision(key).producer.inputs)
+    assert used["data"] == used["other"]
+    assert graph.is_virtual(used["data"])
+    assert graph.revision(used["data"]).producer.inputs == (("data", source),)
+    assert not calls
+    with xr.set_options(keep_attrs=False):
+        refreshed = graph.refresh("result")
+    assert graph.data(refreshed).item() == 12
+    assert calls == [(3, True)]
+    assert not graph.is_stale("result")
+
+
+def test_publish_preserves_two_revisions_and_closed_inputs_across_restore(graph):
+    from erlab._provenance import Pin
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import ConcatOperation, FillNaOperation
+
+    raw = xr.DataArray([1.0, np.nan], dims="x")
+    first = graph.add_source("scan", raw)
+    old = graph.capture("scan")
+    graph.adopt_checkpoint("scan", "changed", raw + 10)
+    current = graph.capture("scan")
+    reference = graph.add_source("reference", raw + 20)
+    filled = CapturedCalculation(
+        FillNaOperation(value=3), (graph.capture("reference"),)
+    )
+    graph.remove_entry("reference")
+    assert reference not in graph.checkpoint_ids
+    assert first not in GraphDocument.capture(graph).revisions
+    stack = CapturedCalculation(
+        ConcatOperation(dim="scan", input_count=4), (current, old, filled, current)
+    )
+    assert stack.entry_ids == {"scan", "reference"}
+    data = xr.concat([raw + 10, raw, (raw + 20).fillna(3), raw + 10], dim="scan")
+    graph.publish_calculation("stack", stack, data)
+    assert not graph.is_stale("stack")
+    assert graph.followed_entries("stack") == {"scan"}
+    assert {first, reference} <= graph.checkpoint_ids
+    bindings = [binding for _, binding in graph.entry("stack").recipe.inputs]
+    assert bindings[0] == bindings[3] == Follow("scan")
+    assert bindings[1] == Pin(first)
+
+    restored = ProvenanceGraph()
+    document = GraphDocument.capture(graph)
+    GraphDocument.model_validate_json(document.model_dump_json()).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    restored.adopt_checkpoint("scan", "new", raw + 30)
+    assert restored.is_stale("stack")
+    expected = xr.concat([raw + 30, raw, (raw + 20).fillna(3), raw + 30], dim="scan")
+    xr.testing.assert_identical(restored.data(restored.refresh("stack")), expected)
+
+
+def test_only_latest_of_two_delayed_reads_follows_on_refresh(graph):
+    from erlab._provenance import Pin
+
+    first = graph.add_source("scan", xr.DataArray(1))
+    old = graph.capture("scan")
+    graph.adopt_checkpoint("scan", "second", xr.DataArray(2))
+    total = CapturedCalculation(Add(), (graph.capture("scan"), old))
+    graph.adopt_checkpoint("scan", "third", xr.DataArray(4))
+    graph.publish_calculation("total", total, xr.DataArray(3))
+    assert graph.is_stale("total")
+    assert graph.entry("total").recipe.inputs == (
+        ("data", Follow("scan")),
+        ("other", Pin(first)),
+    )
+    assert graph.data(graph.refresh("total")).item() == 5
+
+
+def test_published_replacement_owns_earlier_display_and_keeps_live_inputs(graph):
+    graph.add_source("scan", xr.DataArray(1))
+    graph.add_source("offset", xr.DataArray(4))
+    graph.derive("result", Recipe.bind(Scale(2), Follow("scan")))
+    graph.set_display_operation("result", Scale(3))
+    scaled = CapturedCalculation(Scale(5), (graph.capture("result"),))
+    total = CapturedCalculation(Add(), (graph.capture("offset"), scaled))
+    graph.publish_calculation("result", total, xr.DataArray(34), replace_existing=True)
+    assert graph.followed_entries("result") == {"scan", "offset"}
+    graph.adopt_checkpoint("scan", "changed", xr.DataArray(2))
+    graph.adopt_checkpoint("offset", "updated", xr.DataArray(7))
+    assert graph.is_stale("result")
+    assert graph.data(graph.refresh("result")).item() == 67
+
+    past = CapturedCalculation(Scale(2), (graph.capture("result"),))
+    graph.adopt_checkpoint("result", "later", xr.DataArray(99))
+    graph.publish_calculation("result", past, xr.DataArray(134), replace_existing=True)
+    assert not graph.followed_entries("result")
+    assert graph.data(graph.refresh("result")).item() == 134
+
+
+def test_replace_from_descendant_keeps_the_previous_recipe_but_no_cycle(graph):
+    from erlab._provenance._model import _SourceViewOperation
+
+    graph.add_source("scan", xr.DataArray(1))
+    graph.add_source("offset", xr.DataArray(3))
+    graph.derive("first", Recipe.bind(Scale(2), Follow("scan")))
+    graph.derive("next", Recipe.bind(Add(), Follow("first"), other=Follow("offset")))
+    graph.replace("next", Recipe.bind(Scale(4), Follow("next")))
+    graph.derive("last", Recipe.bind(Scale(5), Follow("next")))
+    graph.adopt_checkpoint("scan", "new", xr.DataArray(2))
+    last = graph.refresh("last")
+    captured = CapturedCalculation(
+        _SourceViewOperation(source_kind="public_data"), (graph.capture("last"),)
+    )
+    key = graph.publish_calculation(
+        "first", captured, graph.data(last), replace_existing=True
+    )
+    assert graph.revision(key).producer.inputs == (("data", last),)
+    assert graph.followed_entries("first") == {"scan", "offset"}
+    assert not graph.is_stale("first")
+    assert graph.is_stale("next")
+    assert graph.is_stale("last")
+    graph.remove_entry("last")
+    graph.remove_entry("next")
+    graph.adopt_checkpoint("offset", "changed", xr.DataArray(7))
+    assert graph.is_stale("first")
+    assert graph.data(graph.refresh("first")).item() == (4 + 7) * 4 * 5
+    assert not graph.is_stale("first")
+
+
+def test_temporary_capture_lifetime_and_failed_publication():
+    import contextlib
+    import weakref
+
+    @contextlib.contextmanager
+    def reject(updates):
+        (update,) = updates
+        assert len(update.earlier) == 1
+        raise RuntimeError("installation failed")
+        yield
+
+    graph = ProvenanceGraph(install=reject)
+    source = graph.add_source("scan", xr.DataArray(3))
+    held = CapturedCalculation(Scale(2), (graph.capture("scan"),))
+    total = CapturedCalculation(Add(), (held, held))
+    graph.remove_entry("scan")
+    assert graph.revision_ids == {source}
+    assert not graph.workspace_revision_ids
+    with pytest.raises(RuntimeError, match="installation failed"):
+        graph.publish_calculation("result", total, xr.DataArray(12))
+    assert graph.revision_ids == {source}
+    assert not graph.entry_ids
+    other = ProvenanceGraph()
+    other.adopt_checkpoint("scan", source, xr.DataArray(7))
+    with pytest.raises(ValueError, match="another graph"):
+        other.publish_calculation("result", total, xr.DataArray(12))
+    del held, total
+    assert not graph.revision_ids
+    graph.add_source("next", xr.DataArray(1))
+    capture = graph.capture("next")
+    owner = weakref.ref(graph)
+    del graph
+    assert owner() is None
+    assert capture.entry_id == "next"
 
 
 def test_replace_preserves_recorded_input_until_refresh(graph) -> None:
@@ -998,6 +1180,61 @@ def test_reload_closed_file_keeps_sibling_and_pin_at_recorded_version(file_graph
         graph.data(graph.reload("sibling")), xr.DataArray([11, 22])
     )
     assert not graph.has_followers("scan")
+
+
+@pytest.mark.parametrize("other", ["closed", "live", "pin", "memory"])
+def test_reload_closed_calculation_requires_only_closed_files(file_graph, other):
+    from erlab._provenance import FileLoad, Pin
+    from erlab._provenance._operations import ConcatOperation, RenameOperation
+
+    graph, path, load, reads = file_graph
+    second_path = path.with_name("offset.nc")
+    offset = xr.DataArray([3, 4])
+    offset.to_netcdf(second_path, engine="h5netcdf")
+    second = FileLoad(graph.file_source(str(second_path)), load.call)
+    graph.derive("scan", load)
+    reference = (
+        graph.add_source("offset", offset)
+        if other == "memory"
+        else graph.derive("offset", second)
+    )
+    contents = graph.derive(
+        "stack",
+        Recipe.bind(
+            ConcatOperation(dim="scan", input_count=3),
+            Follow("scan"),
+            other_0=Pin(reference) if other == "pin" else Follow("offset"),
+            other_1=Follow("scan"),
+        ),
+    )
+    original = graph.data(contents).rename("result")
+    calculation = CapturedCalculation(
+        RenameOperation(name="result"), (graph.capture("stack"),)
+    )
+    graph.publish_calculation("result", calculation, original)
+    graph.derive(
+        "sibling", Recipe.bind(RenameOperation(name="result"), Follow("stack"))
+    )
+    graph.remove_entry("scan")
+    if other != "live":
+        graph.remove_entry("offset")
+    graph.remove_entry("stack")
+    xr.DataArray([11, 12]).to_netcdf(path, engine="h5netcdf")
+    (offset + 10).to_netcdf(second_path, engine="h5netcdf")
+    reads.clear()
+    xr.testing.assert_identical(graph.data(graph.refresh("result")), original)
+    assert not reads
+
+    plan = graph.plan_update("result", command="reload")
+    assert plan.entries == ("result",)
+    assert len(plan.file_loads) == (2 if other == "closed" else 0)
+    expected = original + 10 if other == "closed" else original
+    xr.testing.assert_identical(graph.data(graph.reload("result")), expected)
+    xr.testing.assert_identical(graph.data(graph.refresh("result")), expected)
+    xr.testing.assert_identical(graph.data(graph.refresh("sibling")), original)
+    assert sorted(reads) == (
+        sorted([str(path), str(second_path)]) if other == "closed" else []
+    )
 
 
 def test_missing_file_leaves_recorded_result_available(file_graph):

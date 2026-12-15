@@ -77,6 +77,7 @@ from tests.interactive.imagetool.manager.helpers import (
     dependency_status_badge,
     make_fit2d_child,
     select_tools,
+    show_legacy_script_result,
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
@@ -3021,7 +3022,8 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
             + ", ".join(f"{key}={value!r}" for key, value in kwargs.items())
             + ")"
         )
-        target = manager._lineage_controller._show_multi_input_script_result(
+        target = show_legacy_script_result(
+            manager,
             xr.concat([first, second], **kwargs),
             (0, 1),
             operation_label="Concatenate selected ImageTools",
@@ -3085,8 +3087,8 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         "concat-cached",
         "concat-new",
         "concat-replace",
-        "console-code",
-        "console-named-code",
+        "console-arithmetic",
+        "console-chain",
         "console-copy",
         "console-replace",
         "console-set-item",
@@ -3104,6 +3106,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
         coords={"y": np.arange(3), "x": np.arange(4)},
     )
     workspace = tmp_path / "concat.itws"
+    source_code = "derived = derived + 1"
     with manager_context() as manager:
         for offset in (0, 1):
             manager.add_imagetool(
@@ -3112,7 +3115,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
                     _in_manager=True,
                 ),
                 provenance_spec=full_data(
-                    ScriptCodeOperation(label="Offset", code="derived = derived + 1")
+                    ScriptCodeOperation(label="Offset", code=source_code)
                 ),
                 replay_source_data=(data + offset - 1).assign_coords(
                     beta=offset, gamma=offset
@@ -3180,14 +3183,13 @@ def test_saved_concat_keeps_trust_after_owned_change(
 
             tools = ToolsNamespace(manager)
             target = manager.ntools
-            if capture == "console-code":
+            if capture == "console-arithmetic":
                 expression = tools[2] + 1
                 assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
                 tools.itool(expression)
                 expected = expected + 1
-            elif capture == "console-named-code":
+            elif capture == "console-chain":
                 intermediate = tools[2] + 1
-                intermediate._set_console_name("intermediate")
                 expression = intermediate + 1
                 assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
                 tools.itool(expression)
@@ -3234,6 +3236,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
             input_provenance_resolver=manager._provenance_revisions.input_producer,
         )
         assert bool(runtime) is (capture != "concat-new")
+        assert all(entry.code == source_code for entry in runtime)
         assert node.slicer_area._stored_code_authorizer(runtime) is not None
         if revision_id is not None:
             record = manager._provenance_revisions.get(revision_id)
@@ -3303,9 +3306,7 @@ def test_saved_missing_concat_reload_keeps_trust(
         for source in range(target):
             manager.remove_imagetool(source)
         manager._workspace_controller.saving._save_workspace_document(workspace)
-        assert (
-            _trust_uses_saved_signature(manager._workspace_state.code_trust) is nested
-        )
+        assert not current_workspace_code_trust_manifest(manager).has_executable_code
 
     for path, value in zip(paths, inputs, strict=True):
         (value + 10).to_netcdf(path, engine="h5netcdf", mode="w")
@@ -3315,7 +3316,8 @@ def test_saved_missing_concat_reload_keeps_trust(
     with manager_context() as manager:
         assert _load_workspace(manager, workspace)
         assert (
-            _trust_uses_saved_signature(manager._workspace_state.code_trust) is nested
+            manager._workspace_state.code_trust.reason
+            == CodeTrustReason.NO_EXECUTABLE_CODE
         )
         node = manager._node_for_target(target)
         manager.get_imagetool(target)
@@ -3332,14 +3334,13 @@ def test_saved_missing_concat_reload_keeps_trust(
         assert manager.code_trust_banner.isHidden()
         xr.testing.assert_identical(node.current_source_data(), expected)
         manager._workspace_controller.saving._save_workspace_document(workspace)
-        assert (
-            _trust_uses_saved_signature(manager._workspace_state.code_trust) is nested
-        )
+        assert not current_workspace_code_trust_manifest(manager).has_executable_code
 
     with manager_context() as manager:
         assert _load_workspace(manager, workspace)
         assert (
-            _trust_uses_saved_signature(manager._workspace_state.code_trust) is nested
+            manager._workspace_state.code_trust.reason
+            == CodeTrustReason.NO_EXECUTABLE_CODE
         )
         xr.testing.assert_identical(
             manager._node_for_target(target).current_source_data(), expected
@@ -3397,7 +3398,18 @@ def test_owned_capture_keeps_partial_approval_at_its_source(
                 )
                 target = manager.add_imagetool_child(imported, source, show=False)
             node = manager._node_for_target(target)
-            revision_id = node.revision_id_for_role("source")
+            owner = manager._node_for_target(source)
+            if copy_kind == "console":
+                # The console copy has no Python code. The referenced source
+                # revision still owns the script and its execution permission.
+                graph = manager._operations.graph
+                assert graph.followed_entries(node.uid) == {owner.uid}
+                assert not provenance_code_trust_entries(
+                    node.provenance_spec, location_prefix="runtime"
+                )
+                revision_id = graph.current_revision(owner.uid)
+            else:
+                revision_id = node.revision_id_for_role("source")
             record = manager._provenance_revisions.get(revision_id)
             assert record is not None
             captured = provenance_code_trust_entries(
@@ -3409,12 +3421,14 @@ def test_owned_capture_keeps_partial_approval_at_its_source(
                 controller.issue_code_execution_capability(captured) is not None
             ) is (source == 0 and copy_kind != "external-child")
             runtime = provenance_code_trust_entries(
-                node.provenance_spec, location_prefix="runtime"
+                node.provenance_spec,
+                location_prefix="runtime",
+                input_provenance_resolver=manager._provenance_revisions.input_producer,
             )
+            assert runtime
             assert (node.slicer_area._stored_code_authorizer(runtime) is not None) is (
                 source == 0 and copy_kind != "external-child"
             )
-            owner = manager._node_for_target(source)
             original = provenance_code_trust_entries(
                 owner.provenance_spec, location_prefix="runtime"
             )

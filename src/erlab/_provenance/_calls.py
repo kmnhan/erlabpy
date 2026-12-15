@@ -15,7 +15,11 @@ import numpy as np
 import pydantic
 import xarray as xr
 
-from erlab._provenance._code import _expression_receiver_code, _provenance_value_code
+from erlab._provenance._code import (
+    _code_uses_name_any_scope,
+    _expression_receiver_code,
+    _provenance_value_code,
+)
 from erlab._provenance._model import ToolProvenanceOperation, _assignment_code
 from erlab._provenance._settings import ExecutionSettings
 
@@ -265,6 +269,68 @@ class Call:
         return f"{target}({', '.join(args)})"
 
 
+_UNARY_OPERATORS: dict[str, Callable[[typing.Any], typing.Any]] = {
+    "+": operator.pos,
+    "-": operator.neg,
+    "~": operator.invert,
+    "abs": operator.abs,
+}
+_BINARY_OPERATORS: dict[str, Callable[[typing.Any, typing.Any], typing.Any]] = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+    "@": operator.matmul,
+    "/": operator.truediv,
+    "//": operator.floordiv,
+    "%": operator.mod,
+    "**": operator.pow,
+    "&": operator.and_,
+    "|": operator.or_,
+    "^": operator.xor,
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "==": operator.eq,
+    "!=": operator.ne,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Arithmetic:
+    """Apply and emit a Python operator with the same operand order."""
+
+    symbol: str
+    left: typing.Any
+    right: typing.Any = None
+
+    def __post_init__(self) -> None:
+        operators = _UNARY_OPERATORS if self.right is None else _BINARY_OPERATORS
+        if self.symbol not in operators:
+            raise ValueError(f"Unsupported arithmetic operator {self.symbol!r}")
+
+    def evaluate(self, inputs: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        left = _argument(self.left, inputs)
+        if self.right is None:
+            return _UNARY_OPERATORS[self.symbol](left)
+        return _BINARY_OPERATORS[self.symbol](left, _argument(self.right, inputs))
+
+    def expression(self, names: Mapping[str, str]) -> str:
+        def operand(value: typing.Any) -> str:
+            code = _argument_code(value, names)
+            if isinstance(value, InputRef):
+                return _expression_receiver_code(code)
+            return code
+
+        left = operand(self.left)
+        if self.right is None:
+            return f"abs({left})" if self.symbol == "abs" else f"{self.symbol}{left}"
+        # Python binds exponentiation more tightly than a leading minus.
+        if self.symbol == "**" and left.startswith("-"):
+            left = f"({left})"
+        return f"{left} {self.symbol} {operand(self.right)}"
+
+
 @dataclass(frozen=True, slots=True)
 class Reduction:
     """Apply a named reduction to the windows produced by a public call."""
@@ -341,22 +407,42 @@ class SetItem:
     key: typing.Any
     value: typing.Any
 
-    def evaluate(self, data: xr.DataArray) -> xr.DataArray:
+    def evaluate(
+        self, data: xr.DataArray, inputs: Mapping[str, xr.DataArray] | None = None
+    ) -> xr.DataArray:
         result = data.copy(deep=True)
-        result[self.key] = self.value
+        result[self.key] = _argument(self.value, inputs or {})
         return result
 
-    def statement(self, input_name: str, output_name: str) -> str:
+    def statement(
+        self,
+        input_name: str,
+        output_name: str,
+        inputs: Mapping[str, str] | None = None,
+        reserved_names: Collection[str] = (),
+    ) -> str:
         key = _subscript_code(self.key)
-        value = _argument_code(self.value, {})
+        value = _argument_code(self.value, inputs or {})
+        prefix = ""
+        # Preserve the right side before rebinding a name that it reads.
+        if isinstance(self.value, InputRef) and _code_uses_name_any_scope(
+            value, output_name
+        ):
+            alias = "replacement"
+            while alias in {*reserved_names, output_name} or _code_uses_name_any_scope(
+                input_name, alias
+            ):
+                alias += "_"
+            prefix = f"{alias} = {value}\n"
+            value = alias
         assignment = f"{output_name}[{key}] = {value}"
-        return f"{output_name} = {input_name}.copy(deep=True)\n{assignment}"
+        return f"{prefix}{output_name} = {input_name}.copy(deep=True)\n{assignment}"
 
 
 class CallOperation(ToolProvenanceOperation):
-    """A built-in transform defined by a public call and optional reduction."""
+    """A built-in transform defined by a public call or operator."""
 
-    def invocation(self) -> Call | Reduction:
+    def invocation(self) -> Arithmetic | Call | Reduction:
         raise NotImplementedError
 
     def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:

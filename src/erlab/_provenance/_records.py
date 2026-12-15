@@ -262,7 +262,7 @@ class Application:
         return self.execution
 
     def apply(self, values: Mapping[str, xr.DataArray]) -> xr.DataArray:
-        from erlab._provenance._calls import CallOperation, MetadataSetterOperation
+        from erlab._provenance._calls import AssignmentOperation, CallOperation
         from erlab._provenance._model import _SourceViewOperation
 
         (_, primary), *others = self.inputs
@@ -270,24 +270,25 @@ class Application:
             if isinstance(self.operation, CallOperation):
                 operands = {slot: values[node] for slot, node in self.inputs}
                 result = self.operation.evaluate(operands)
-            elif isinstance(
-                self.operation, (MetadataSetterOperation, _SourceViewOperation)
-            ):
-                result = self.operation.apply(values[primary])
             else:
                 # Legacy callbacks can write into any operand. Repeated uses of the
-                # same revision share one isolated copy.
-                isolated = {
-                    node: editable_data(values[node])
-                    for node in dict.fromkeys(node for _, node in self.inputs)
-                }
+                # same revision share one isolated copy. Assignments and source
+                # views already implement their own copy semantics.
+                operands = values
+                if not isinstance(
+                    self.operation, (AssignmentOperation, _SourceViewOperation)
+                ):
+                    operands = {
+                        node: editable_data(values[node])
+                        for node in dict.fromkeys(node for _, node in self.inputs)
+                    }
                 if others:
                     result = self.operation.apply_with_inputs(
-                        isolated[primary],
-                        {slot: isolated[node] for slot, node in others},
+                        operands[primary],
+                        {slot: operands[node] for slot, node in others},
                     )
                 else:
-                    result = self.operation.apply(isolated[primary])
+                    result = self.operation.apply(operands[primary])
         if not isinstance(result, xr.DataArray):
             raise TypeError("An operation must produce a DataArray")
         return result

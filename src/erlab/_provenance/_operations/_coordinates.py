@@ -213,6 +213,25 @@ class _CoordinateValuesOperation(_CoordinateDataOperation):
         return np.asarray(self._decode_stored_field(self.values), dtype=self.dtype)
 
 
+class AssignCoordFromInputOperation(CallOperation):
+    """Attach a coordinate supplied by another recorded calculation."""
+
+    op: typing.Literal["assign_coord_from_input"] = "assign_coord_from_input"
+    coord_name: ProvenanceHashable
+    live_applicable: typing.ClassVar[bool] = False
+
+    def input_slots(self) -> tuple[str, ...]:
+        return ("coord",)
+
+    def invocation(self) -> Call:
+        return Call.method(
+            "assign_coords", args=({self.coord_name: InputRef("coord")},)
+        )
+
+    def derivation_label(self) -> str:
+        return f"Assign coordinate {self.coord_name!r} from input"
+
+
 class AssignCoordsOperation(_CoordinateValuesOperation):
     op: typing.Literal["assign_coords"] = "assign_coords"
     coord_name: str

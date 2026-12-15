@@ -4409,7 +4409,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         except KeyError:
             self._clear_output_imagetool_target(key)
             return None
-        if not node.is_imagetool or node.parent_uid != parent_uid:
+        if (
+            not node.is_imagetool
+            or node.parent_uid != parent_uid
+            or node.output_id != key
+        ):
             self._clear_output_imagetool_target(key)
             return None
         return target

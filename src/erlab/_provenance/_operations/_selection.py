@@ -140,21 +140,31 @@ def _item_key(key) -> bool:
 
 
 class SetItemOperation(AssignmentOperation):
-    """A recorded DataArray assignment with portable literal operands."""
+    """Assign a literal value or the array from another recorded calculation."""
 
     op: typing.Literal["set_item"] = "set_item"
     key: pydantic.JsonValue
     value: pydantic.JsonValue
+    value_from_input: pydantic.StrictBool = pydantic.Field(
+        default=False, exclude_if=lambda bound: not bound
+    )
 
     @classmethod
     def from_literals(cls, key, value) -> typing.Self | None:
-        # Numeric array scalars, live handles and custom Python types can change
-        # meaning when converted to JSON. Keep those on the existing edit path.
+        return cls._capture(key, value, value_from_input=False)
+
+    @classmethod
+    def from_input(cls, key) -> typing.Self | None:
+        return cls._capture(key, None, value_from_input=True)
+
+    @classmethod
+    def _capture(cls, key, value, *, value_from_input: bool) -> typing.Self | None:
         try:
             if _item_literal(key) and _item_key(key) and _item_literal(value):
                 return cls(
                     key=encode_provenance_value(key),
                     value=encode_provenance_value(value),
+                    value_from_input=value_from_input,
                 )
         except (TypeError, RecursionError):
             # A recursive container or an unsupported dimension key cannot be stored.
@@ -171,9 +181,43 @@ class SetItemOperation(AssignmentOperation):
             raise ValueError(f"Invalid literal assignment {info.field_name}")
         return value
 
+    @pydantic.model_validator(mode="after")
+    def _validate_value(self) -> typing.Self:
+        if self.value_from_input and self.value is not None:
+            raise ValueError("A bound assignment cannot also store a literal value")
+        return self
+
+    def input_slots(self) -> tuple[str, ...]:
+        return ("value",) if self.value_from_input else ()
+
     def assignment(self) -> SetItem:
-        return SetItem(
-            decode_provenance_value(self.key), decode_provenance_value(self.value)
+        value = (
+            InputRef("value")
+            if self.value_from_input
+            else decode_provenance_value(self.value)
+        )
+        return SetItem(decode_provenance_value(self.key), value)
+
+    def apply_with_inputs(
+        self,
+        data: xr.DataArray,
+        inputs: Mapping[str, xr.DataArray],
+        *,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        return self.assignment().evaluate(data, inputs)
+
+    def _statement_replay_code_with_inputs(
+        self,
+        input_name: str,
+        inputs: Mapping[str, str],
+        *,
+        output_name: str,
+        source_name: str | None = None,
+        reserved_names: Collection[str] = (),
+    ) -> str:
+        return self.assignment().statement(
+            input_name, output_name, inputs, reserved_names
         )
 
     def derivation_label(self) -> str:
@@ -385,6 +429,19 @@ class ComputeOperation(ArrayMethodOperation):
 
     def derivation_label(self) -> str:
         return "Load into memory"
+
+
+class Float64Operation(ArrayMethodOperation):
+    """Convert a calculated result to the numeric type used by ImageTool."""
+
+    op: typing.Literal["float64"] = "float64"
+    method: typing.ClassVar[str] = "astype"
+
+    def arguments(self) -> tuple[str]:
+        return ("float64",)
+
+    def derivation_label(self) -> str:
+        return "Convert to float64 for display"
 
 
 class ChunkOperation(CallOperation):

@@ -20,7 +20,7 @@ set of source forms:
    - Use :func:`file_load` for data that can be reloaded from a recorded file source
      and replayed through an ordered sequence of :class:`ReplayStep` objects.
 
-   - Use :func:`script` for console-derived and other durable replay results. Script
+   - Use :func:`script` for saved programs and legacy console results. Script
      specs may reference any number of :class:`ScriptInput` records. Each input stores
      an immutable replay name, a historical display label, optional live manager node
      identity and role-specific ``node_snapshot_token``, whether it represents source
@@ -31,11 +31,10 @@ set of source forms:
 Each transformation is represented by a frozen
 :class:`ToolProvenanceOperation` model whose serialized fields are safe to persist in
 JSON. Nested fields keep their normal decoded Python types. Replace an operation or
-spec instead of changing one in place. Manager owners advance explicit revisions when
-they replace provenance. Persisted specs are the source of truth for workspace
-save/load. Runtime reload, copied code, and shared-input deduplication compile those
-specs on demand through :mod:`erlab.interactive.imagetool._provenance._graph`; the
-graph itself is not saved.
+spec instead of changing one in place. The Manager records new console calculations
+and their input revisions in :class:`~erlab._provenance.ProvenanceGraph` when
+the user publishes a result. A workspace saves the graph and any legacy specs
+that its tools still require.
 
 Operations are intentionally primitive: a user action that needs several public API
 calls should normally remain several structured operations rather than falling back to
@@ -49,7 +48,7 @@ Manager children opened from an ImageTool cursor or bin selection keep the expli
 source bindings are materialized once into a normal source spec before refresh.
 
 Define a built-in calculation with :class:`~erlab._provenance._calls.CallOperation`.
-Its ``invocation`` method returns one public function or method call.
+Its ``invocation`` method describes a public function, method, or operator.
 Use an :class:`~erlab._provenance._calls.InputRef` for each array argument and
 ordinary Python values for parameters. Declare extra operands with
 :meth:`ToolProvenanceOperation.input_slots`. A new operation also defines a
@@ -938,6 +937,8 @@ class ConsoleOperationPattern:
         if len(call.args) > len(self.fields):
             return None
         values: dict[str, typing.Any] = dict(zip(self.fields, call.args, strict=False))
+        if values.keys() & kwargs.keys():
+            return None
         for field_name in self.fields[len(call.args) :]:
             if field_name in kwargs:
                 values[field_name] = kwargs.pop(field_name)
@@ -1061,13 +1062,12 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     Operation instances store the exact arguments used by live refresh, replay graph
     execution, copied code, and derivation display. If a public console call maps
     exactly to an operation, expose it with ``console_patterns`` or
-    :meth:`from_console_call`; ambiguous calls should return ``None`` so script
-    provenance records the original code instead.
+    :meth:`from_console_call`. Return ``None`` for ambiguous calls. If no operation
+    matches, the console directs the user to work on a snapshot.
     """
 
     live_applicable: typing.ClassVar[bool] = True
     batch_available: typing.ClassVar[bool] = False
-    console_applies_to_receiver: typing.ClassVar[bool] = False
     statement_mutates_input: typing.ClassVar[bool] = False
     replay_intermediate_name: typing.ClassVar[str | None] = None
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = ()
@@ -1496,8 +1496,9 @@ class ToolProvenanceOperation(pydantic.BaseModel):
 
         Subclasses should reimplement this when a console call maps cleanly to the
         operation but cannot be expressed with declarative ``console_patterns`` alone.
-        Return ``None`` for unsupported, ambiguous, or lossy calls so the original
-        console code remains recorded as script provenance.
+        Return ``None`` if this operation cannot represent the exact call. The
+        console tries the other registered operations before it asks the user
+        to call the function on a snapshot.
 
         Parameters
         ----------
@@ -2920,8 +2921,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     specs. The ``kind`` field selects the replay representation, not the user-visible
     origin: ``file_load_source`` is the file-origin capability, and ``steps`` is the
     single ordered operation sequence used by both ``file`` and ``script`` replay
-    specs. ``script`` specs may also include multi-input ``script_inputs`` for console
-    or UI actions that combine several ImageTools.
+    specs. ``script`` specs can include ``script_inputs`` for saved actions that
+    combine several ImageTools.
     Deserialize saved payloads with
     :func:`parse_tool_provenance_spec`.
 

@@ -60,7 +60,7 @@ def workspace_records(manager: ImageToolManager) -> tuple[_ProvenanceRevision, .
     existing = {
         record.revision_id: record
         for record in manager._provenance_revisions.reachable(
-            retained_revision_ids(manager) | graph.revision_ids
+            retained_revision_ids(manager) | graph.workspace_revision_ids
         )
     }
     for key in sorted(graph.checkpoint_ids):

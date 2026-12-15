@@ -24,10 +24,8 @@ from erlab._provenance._model import (
     has_file_load_source,
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
-    script,
     to_replay_provenance_spec,
 )
-from erlab._provenance._operations import ScriptCodeOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import execution_capability_allows
 from erlab.interactive.imagetool._mainwindow import ImageTool
@@ -165,6 +163,16 @@ class _LineageController:
         return self._manager._dependency_tracker.refs_for_uid(uid)
 
     def dependency_status_for_uid(self, uid: str) -> _DependencyStatus | None:
+        graph = self._manager._operations.graph
+        if graph.has_recipe(uid):
+            # The row projection can refer only to an intermediate calculation,
+            # or to a revision that had already changed at publication time.
+            sources = graph.followed_entries(uid)
+            if not sources:
+                return None
+            if any(source not in graph for source in sources):
+                return "missing"
+            return "changed" if graph.is_stale(uid) else "current"
         return self._manager._dependency_tracker.status_for_uid(uid)
 
     def dependency_status_label_for_uid(self, uid: str) -> str | None:
@@ -481,117 +489,6 @@ class _LineageController:
             source_spec=source_payload,
             provenance_spec=provenance_spec,
         )
-
-    def _multi_input_script_provenance(
-        self,
-        input_targets: Iterable[int | str],
-        *,
-        operation_label: str,
-        operation_code: str,
-        active_name: str = "derived",
-        start_label: str = "Run ImageTool manager action",
-        detached_input_uid: str | None = None,
-        data_role: ScriptInputDataRole = "displayed",
-        input_names: Sequence[str] | None = None,
-        uses_implicit_framework_imports: bool = False,
-    ) -> ToolProvenanceSpec:
-        return script(
-            ScriptCodeOperation(
-                label=operation_label,
-                code=operation_code,
-                uses_implicit_framework_imports=uses_implicit_framework_imports,
-            ),
-            active_name=active_name,
-            start_label=start_label,
-            script_inputs=self._multi_input_script_inputs(
-                input_targets,
-                detached_input_uid=detached_input_uid,
-                data_role=data_role,
-                input_names=input_names,
-            ),
-        )
-
-    def _multi_input_script_inputs(
-        self,
-        input_targets: Iterable[int | str],
-        *,
-        detached_input_uid: str | None,
-        data_role: ScriptInputDataRole,
-        input_names: Sequence[str] | None,
-    ) -> tuple[ScriptInput, ...]:
-        input_targets = tuple(input_targets)
-        if input_names is None:
-            names: tuple[str | None, ...] = (None,) * len(input_targets)
-        else:
-            names = tuple(input_names)
-            if len(names) != len(input_targets):
-                raise ValueError("Input names must match the number of input targets")
-        return tuple(
-            self._script_input_for_node(
-                self._manager._node_for_target(target),
-                name=name,
-                detached_input_uid=detached_input_uid,
-                data_role=data_role,
-            )
-            for target, name in zip(input_targets, names, strict=True)
-        )
-
-    def _show_multi_input_script_result(
-        self,
-        data: xr.DataArray,
-        input_targets: Iterable[int | str],
-        *,
-        operation_label: str,
-        operation_code: str,
-        data_role: ScriptInputDataRole = "displayed",
-    ) -> int | None:
-        input_targets = tuple(input_targets)
-        return self._show_multi_input_result(
-            data,
-            input_targets,
-            provenance=lambda: self._multi_input_script_provenance(
-                input_targets,
-                operation_label=operation_label,
-                operation_code=operation_code,
-                data_role=data_role,
-            ),
-        )
-
-    def _show_multi_input_result(
-        self,
-        data: xr.DataArray,
-        input_targets: Iterable[int | str],
-        *,
-        provenance: Callable[[], ToolProvenanceSpec],
-    ) -> int | None:
-        """Capture input provenance inside the result's ownership transaction."""
-        tool = erlab.interactive.itool(data, manager=False, execute=False)
-        if not isinstance(tool, ImageTool):
-            return None
-        controller = self._manager._workspace_controller
-        source_uids = tuple(
-            self._manager._node_for_target(target).uid for target in input_targets
-        )
-        with controller.local_provenance_change(
-            edited_entries=lambda: controller._locate_imagetool_code_trust_entries(
-                provenance_code_trust_entries(
-                    tool.provenance_spec,
-                    location_prefix="runtime",
-                    include_inputs=False,
-                ),
-                node_getter=lambda: self._manager._node_for_target(created),
-            ),
-            source_owners=lambda: {
-                self._manager._node_for_target(created).uid: source_uids
-            },
-        ):
-            created = self._manager.add_imagetool(
-                tool,
-                show=True,
-                activate=True,
-                provenance_spec=provenance(),
-            )
-        return created
 
     def _live_script_input_node(
         self,

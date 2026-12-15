@@ -21,7 +21,7 @@ from pydantic import ValidationError
 import erlab
 import erlab._provenance._files as imagetool_load_source
 import erlab.extensions._api as extension_api
-from erlab._provenance import _code
+from erlab._provenance import Application, _code
 from erlab._provenance import _model as provenance_model
 from erlab._provenance._calls import Call
 from erlab._provenance._code import (
@@ -114,12 +114,15 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import (
     AffineCoordOperation,
+    ArithmeticOperation,
     AssignAttrsOperation,
     AssignCoord1DOperation,
+    AssignCoordFromInputOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
     BoxcarFilterOperation,
     ChunkOperation,
+    ClipOperation,
     CoarsenOperation,
     ComputeOperation,
     ConcatOperation,
@@ -130,6 +133,7 @@ from erlab._provenance._operations import (
     ExtensionRoutineOperation,
     FillNaOperation,
     FitParameterSelectionOperation,
+    Float64Operation,
     GaussianFilterOperation,
     GoldFitOperation,
     ImageDerivativeOperation,
@@ -148,6 +152,7 @@ from erlab._provenance._operations import (
     NormalizeOperation,
     QSelAggregationOperation,
     QSelOperation,
+    ReductionOperation,
     RemoveMeshOperation,
     RenameDimsCoordsOperation,
     RenameOperation,
@@ -167,6 +172,7 @@ from erlab._provenance._operations import (
     SymmetrizeOperation,
     ThinOperation,
     TransposeOperation,
+    UfuncOperation,
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
@@ -551,9 +557,14 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
     edge_fit = xr.Dataset({"edge": ("x", [1.0, 2.0, 3.0])})
     vertices = np.array([[0.0, 10.0], [1.0, 11.0], [2.0, 12.0]])
     return (
+        ArithmeticOperation(symbol="+", scalar=2),
+        ClipOperation(min=0),
+        ReductionOperation(method="std", dim="x"),
+        UfuncOperation(name="sin"),
         SetItemOperation(key="temperature", value=4.0),
         ChunkOperation(chunks={"x": 2}),
         ComputeOperation(),
+        Float64Operation(),
         QSelOperation(kwargs={"x": 1.0}),
         IselOperation(kwargs={"x": slice(0, 2)}),
         SelOperation(kwargs={"y": slice(10.0, 12.0)}),
@@ -1638,6 +1649,57 @@ def test_typed_literal_item_assignment_roundtrips_and_keeps_its_input(key, value
             assert source.attrs["origin"] == ["original"]
 
 
+@pytest.mark.parametrize("key", [(slice(None), 0), "time"])
+def test_bound_item_assignment_replays_an_independent_result(key):
+    source = xr.DataArray(
+        np.arange(6.0).reshape(3, 2),
+        dims=("x", "y"),
+        coords={"x": [0, 1, 2], "y": [2, 4]},
+        name="scan",
+        attrs={"origin": ["original"]},
+    )
+    column = (source + 10)[:, 1]
+    column.attrs = {"units": "s"}
+    expected = source.copy(deep=True)
+    expected[key] = column
+    operation = SetItemOperation.from_input(key)
+    assert operation is not None
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    assert restored.input_slots() == ("value",)
+    application = Application(restored, (("data", "scan"), ("value", "slice")))
+    arrays = {"scan": source, "slice": column}
+    originals = {name: array.copy(deep=True) for name, array in arrays.items()}
+    xr.testing.assert_identical(application.apply(arrays), expected)
+    for output_name in ("edited", "replacement", "column"):
+        code = application.code(
+            {"scan": "replacement", "slice": "column"}, output_name=output_name
+        )
+        copied = _exec_generated_code(
+            code, {"xr": xr, "replacement": source, "column": column}
+        )
+        xr.testing.assert_identical(copied[output_name], expected)
+        copied[output_name].values[:] = -1
+        copied[output_name].attrs["origin"].append("edited")
+    for name, array in arrays.items():
+        xr.testing.assert_identical(array, originals[name])
+
+
+def test_item_assignment_distinguishes_a_null_literal_from_an_input():
+    literal = SetItemOperation.from_literals("time", None)
+    assert literal is not None
+    assert not literal.input_slots()
+    assert json.loads(literal.model_dump_json()) == {
+        "op": "set_item",
+        "key": "time",
+        "value": None,
+    }
+    assert SetItemOperation.from_input(np.array([True])) is None
+    with pytest.raises(ValidationError, match="literal value"):
+        SetItemOperation.model_validate(
+            {"key": "time", "value": 2, "value_from_input": True}
+        )
+
+
 def test_typed_literal_item_assignment_declines_external_values_and_keys():
     assert SetItemOperation.from_literals("temperature", np.float32(3)) is None
     assert SetItemOperation.from_literals("counts", xr.DataArray([1])) is None
@@ -1650,6 +1712,188 @@ def test_typed_literal_item_assignment_declines_external_values_and_keys():
     assert SetItemOperation.from_literals("loop", recursive) is None
     with pytest.raises(ValueError, match="Invalid literal assignment key"):
         SetItemOperation.model_validate({"key": 2.5, "value": 3})
+
+
+@pytest.mark.parametrize(
+    ("symbol", "scalar", "reflected"),
+    [
+        ("**", -2, True),
+        ("-", 0.25, True),
+        ("*", 1 + 2j, False),
+        (">=", -np.inf, False),
+        ("&", True, False),
+        ("+", np.float32(2.5), False),
+        ("+", np.uint64(5), True),
+    ],
+)
+def test_arithmetic_scalar_round_trip(symbol, scalar, reflected):
+    values = xr.DataArray(np.array([0, 1, 2], dtype=np.int16), dims="x")
+    operation = ArithmeticOperation.from_scalar(symbol, scalar, reflected=reflected)
+    assert operation is not None
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    assert not restored.input_slots()
+    operands = {"scalar": scalar, "values": values}
+    left, right = ("scalar", "values") if reflected else ("values", "scalar")
+    expected = _exec_generated_code(f"result = {left} {symbol} {right}", operands)[
+        "result"
+    ]
+    code = restored.replay_code("values", output_name="result")
+    copied = _exec_generated_code(code, {"values": values, "np": np})["result"]
+    for result in (restored.apply(values), copied):
+        assert result.dtype == expected.dtype
+        xr.testing.assert_identical(result, expected)
+
+
+@pytest.mark.parametrize("symbol", ["+", "-", "~", "abs"])
+def test_arithmetic_unary_expression_groups_input(symbol):
+    values = xr.DataArray([-2, 0, 2])
+    operation = ArithmeticOperation(symbol=symbol, unary=True)
+    expression = operation.expression_code("values - 1")
+    copied = _exec_generated_code(f"result = {expression}", {"values": values})
+    xr.testing.assert_identical(copied["result"], operation.apply(values - 1))
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_arithmetic_ordered_revisions_and_options(repeat):
+    signal = xr.DataArray([2, 4], coords={"x": [0, 1]}, attrs={"units": "counts"})
+    reference = xr.DataArray([3, 5], coords={"x": [1, 2]})
+    arrays = {"signal": signal, "reference": reference}
+    other = "signal" if repeat else "reference"
+    with xr.set_options(keep_attrs=True, arithmetic_join="outer"):
+        application = Application(
+            ArithmeticOperation(symbol="-"), (("data", "signal"), ("other", other))
+        )
+        expected = signal - arrays[other]
+    with xr.set_options(keep_attrs=False, arithmetic_join="exact"):
+        calculated = application.apply(arrays)
+        code = application.code({name: name for name in arrays}, output_name="result")
+        copied = _exec_generated_code(code, {"xr": xr, **arrays})
+    xr.testing.assert_identical(calculated, expected)
+    xr.testing.assert_identical(copied["result"], expected)
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "kwargs"),
+    [
+        ("clip", (1,), {"max": 3}),
+        ("mean", ("x",), {"skipna": False}),
+        ("sum", (), {"dim": ["x", "y"], "min_count": 3}),
+        ("std", (), {"dim": "y", "ddof": 1, "keep_attrs": True}),
+        ("max", (), {"keepdims": True}),
+        ("count", (), {}),
+    ],
+)
+def test_console_array_methods_replay(method, args, kwargs):
+    data = xr.DataArray(
+        [[0.0, 1.0], [np.nan, 4.0]], dims=("x", "y"), attrs={"units": "eV"}
+    )
+    operation = operation_from_console_call(
+        ConsoleCall(
+            dataarray_method=method,
+            args=args,
+            kwargs=kwargs,
+            display_code="",
+            has_extra_tracked_inputs=False,
+        )
+    )
+    assert isinstance(operation, ClipOperation | ReductionOperation)
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    expected = getattr(data, method)(*args, **kwargs)
+    code = restored.replay_code("data", output_name="result")
+    copied = _exec_generated_code(code, {"data": data})
+    xr.testing.assert_identical(restored.apply(data), expected)
+    xr.testing.assert_identical(copied["result"], expected)
+
+
+def test_float64_display_conversion_preserves_the_boolean_input():
+    mask = xr.DataArray([True, False], coords={"x": [1, 2]}, attrs={"threshold": 0.5})
+    operation = Float64Operation()
+    expected = mask.astype("float64")
+    code = operation.replay_code("mask", output_name="displayed")
+    copied = _exec_generated_code(code, {"mask": mask})
+    for result in (operation.apply(mask), copied["displayed"]):
+        assert result.dtype == np.float64
+        xr.testing.assert_identical(result, expected)
+    assert mask.dtype == np.bool_
+
+
+def test_console_ufunc_identity_and_replay():
+    data = xr.DataArray([0.0, 1.5])
+    operation = UfuncOperation.from_ufunc(np.sin)
+    assert operation is not None
+    expected = np.sin(data)
+    code = operation.replay_code("data", output_name="result")
+    copied = _exec_generated_code(code, {"np": np, "data": data})
+    xr.testing.assert_identical(operation.apply(data), expected)
+    xr.testing.assert_identical(copied["result"], expected)
+    assert UfuncOperation.from_ufunc(np.modf) is None
+    assert UfuncOperation.from_ufunc(np.frompyfunc(lambda x: x, 1, 1)) is None
+
+
+def test_console_binary_ufunc_preserves_attributes_and_order():
+    signal = xr.DataArray([3.0, 4.0], attrs={"name": "signal"})
+    background = xr.DataArray([1.0, 2.0], attrs={"other": "background"})
+    operation = UfuncOperation.from_ufunc(np.subtract)
+    assert operation is not None
+    restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
+    with xr.set_options(keep_attrs=True):
+        expected = np.subtract(signal, background)
+        calculated = restored.apply_with_inputs(signal, {"other": background})
+        code = restored.replay_code(
+            "signal", bound_inputs={"other": "background"}, output_name="result"
+        )
+        copied = _exec_generated_code(
+            code, {"np": np, "signal": signal, "background": background}
+        )
+    xr.testing.assert_identical(calculated, expected)
+    xr.testing.assert_identical(copied["result"], expected)
+
+    reflected = UfuncOperation.from_scalar(np.divide, 2, reflected=True)
+    assert reflected is not None
+    code = reflected.replay_code("signal", output_name="result")
+    copied = _exec_generated_code(code, {"np": np, "signal": signal})
+    xr.testing.assert_identical(reflected.apply(signal), np.divide(2, signal))
+    xr.testing.assert_identical(copied["result"], np.divide(2, signal))
+
+
+def test_console_operations_reject_unrecordable_inputs_and_unknown_operators():
+    assert ArithmeticOperation.from_scalar("+", np.array([1, 2])) is None
+    assert ArithmeticOperation.from_scalar("+", object()) is None
+    duplicate_min = ConsoleCall(
+        dataarray_method="clip",
+        args=(1,),
+        kwargs={"min": 2},
+        display_code="data.clip(1, min=2)",
+        has_extra_tracked_inputs=False,
+    )
+    assert operation_from_console_call(duplicate_min) is None
+    for method, kwargs in (
+        ("clip", {"min": xr.DataArray([0.0])}),
+        ("mean", {"dtype": np.float32}),
+        ("sum", {"ddof": 2}),
+        ("sum", {"ddof": None}),
+        ("var", {"ddof": None}),
+        ("count", {"dim": iter(["x"])}),
+    ):
+        call = ConsoleCall(
+            dataarray_method=method,
+            kwargs=kwargs,
+            display_code="",
+            has_extra_tracked_inputs=False,
+        )
+        assert operation_from_console_call(call) is None
+    for payload in (
+        {"op": "arithmetic", "symbol": "or"},
+        {"op": "arithmetic", "symbol": "==", "unary": True},
+        {"op": "arithmetic", "symbol": "-", "reflected": True},
+        {"op": "arithmetic", "symbol": "-", "scalar": 1, "unary": True},
+        {"op": "arithmetic", "symbol": "+", "scalar": 1, "scalar_dtype": "object"},
+        {"op": "arithmetic", "symbol": "+", "scalar": 1, "scalar_dtype": "unknown"},
+        {"op": "ufunc", "name": "load"},
+        {"op": "reduction", "method": "to_netcdf"},
+    ):
+        with pytest.raises(ValidationError):
+            parse_tool_provenance_operation(payload)
 
 
 def test_porting_routes_cover_the_registered_operations() -> None:
@@ -1926,6 +2170,29 @@ def test_concat_operation_round_trip_replay_and_generated_code(dim, options) -> 
     xr.testing.assert_identical(namespace["joined"], expected)
     for name, original in originals.items():
         xr.testing.assert_identical(arrays[name], original)
+
+
+def test_assign_coord_from_input_round_trip() -> None:
+    signal = _base_data()
+    time = xr.DataArray(np.arange(signal.sizes["x"]), dims="x", attrs={"units": "s"})
+    expected = signal.assign_coords(time=time)
+    operation = AssignCoordFromInputOperation(coord_name="time")
+    spec = recipe(
+        ReplayStep(operation=operation, input_bindings={"coord": "elapsed"}),
+        start_label="Assign time coordinate",
+        active_name="timed",
+        script_inputs=(ScriptInput(name="signal"), ScriptInput(name="elapsed")),
+        primary_input="signal",
+    )
+    restored = parse_tool_provenance_spec(json.loads(spec.model_dump_json()))
+    assert restored == spec
+    assert provenance_code_trust_entries(restored, location_prefix="coord") == ()
+    arrays = {"signal": signal, "elapsed": time}
+    xr.testing.assert_identical(replay_script_provenance(restored, arrays), expected)
+    code = restored.display_code()
+    assert code is not None
+    xr.testing.assert_identical(_exec_generated_code(code, arrays)["timed"], expected)
+    assert "time" not in signal.coords
 
 
 def test_concat_operation_generated_code_preserves_input_expressions() -> None:
@@ -5925,6 +6192,7 @@ def test_tool_provenance_parse_restores_mixed_active_legacy_steps() -> None:
 def test_current_structured_operations_round_trip_without_script_fallback() -> None:
     operations = _representative_structured_operations()
     assert {operation.op for operation in operations} == set(_OPERATION_TYPES) - {
+        "assign_coord_from_input",
         "concat",
         "gold_correction",
         "gold_edge",

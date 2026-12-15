@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 import erlab
 from erlab._provenance import (
     Application,
+    CapturedCalculation,
     EarlierStep,
     EvaluatedEntry,
     FileLoad,
@@ -133,7 +134,7 @@ class OperationTarget:
 @dataclass(frozen=True)
 class _Placement:
     parent: str | None
-    make_window: Callable[[EvaluatedEntry], ImageTool]
+    make_window: Callable[[EvaluatedEntry], ImageTool] | None
     output_name: str
     batch_label: str | None = None
     output_id: str | None = None
@@ -928,6 +929,41 @@ class _ManagedOperations:
             )
             return uid
 
+    def publish_console(
+        self,
+        calculation: CapturedCalculation,
+        data: xr.DataArray,
+        *,
+        destination: str | None = None,
+        make_window: Callable[[xr.DataArray], ImageTool] | None = None,
+    ) -> None:
+        """Install an already calculated result through the usual graph transaction."""
+        uid = destination if destination is not None else self.manager._next_node_uid()
+        # A window can lose its last published follower while a console variable
+        # still holds its earlier revision. Restore observation before binding it.
+        sources = calculation.entry_ids
+        if destination is not None:
+            sources |= {destination}
+        with ExitStack() as rollback:
+            for source in sources:
+                node = self.manager._tool_graph.nodes.get(source)
+                if node is not None and source not in self.graph:
+                    self._observe_source(node, rollback)
+            self._placements[uid] = _Placement(
+                None,
+                (lambda update: make_window(protected_data(update.data)))
+                if make_window is not None
+                else None,
+                "derived",
+            )
+            try:
+                self.graph.publish_calculation(
+                    uid, calculation, data, replace_existing=destination is not None
+                )
+                rollback.pop_all()
+            finally:
+                self._placements.pop(uid, None)
+
     def submit(
         self,
         operation: ToolProvenanceOperation,
@@ -1254,7 +1290,7 @@ class _ManagedOperations:
                     update.revision, update.recipe, name, earlier
                 )
             if node is None:
-                if destination is None:
+                if destination is None or destination.make_window is None:
                     raise RuntimeError("The destination window is no longer available.")
                 tool = destination.make_window(update)
                 try:

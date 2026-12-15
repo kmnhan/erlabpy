@@ -20,7 +20,7 @@ import erlab.interactive.imagetool.manager._dependency as manager_dependency
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab._provenance import FileLoad, Follow
+from erlab._provenance import Application, FileLoad, Follow
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -73,6 +73,7 @@ from tests.interactive.imagetool.manager.helpers import (
     click_child_status_badge,
     configure_goldtool_child,
     copy_full_code_for_uid,
+    legacy_script_provenance,
     make_fit2d_child,
     menu_map_by_object_name,
     metadata_derivation_texts,
@@ -81,6 +82,7 @@ from tests.interactive.imagetool.manager.helpers import (
     select_metadata_rows,
     select_tools,
     set_transform_launch_mode,
+    show_legacy_script_result,
     trigger_menu_action,
 )
 from tests.interactive.imagetool.manager.provenance._common import (
@@ -148,18 +150,6 @@ class _ReloadCountingManagedSumTool(_ManagedSumTool):
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self.update_calls += 1
         super().update_inputs(inputs)
-
-
-def test_multi_input_script_provenance_rejects_mismatched_input_names() -> None:
-    controller = manager_lineage._LineageController(types.SimpleNamespace())
-
-    with pytest.raises(ValueError, match="Input names must match"):
-        controller._multi_input_script_provenance(
-            (0, 1),
-            operation_label="Combine inputs",
-            operation_code="result = first + second",
-            input_names=("first",),
-        )
 
 
 @pytest.mark.parametrize("checkpoint_role", ["raw", "resolved"])
@@ -3303,7 +3293,8 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
         manager.show()
         itool([source, shift], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-        derived_index = manager._lineage_controller._show_multi_input_script_result(
+        derived_index = show_legacy_script_result(
+            manager,
             derived,
             (0,),
             operation_label="Increment data",
@@ -3316,7 +3307,8 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
         source_node = manager._node_for_target(0)
         shift_node = manager._node_for_target(1)
         derived_node = manager._node_for_target(derived_index)
-        replacement_spec = manager._lineage_controller._multi_input_script_provenance(
+        replacement_spec = legacy_script_provenance(
+            manager,
             (derived_index, 1),
             operation_label="Add inputs",
             operation_code="result = data + shift",
@@ -3441,7 +3433,8 @@ def test_detached_replacement_rejects_indirect_input_cycle(
         manager.show()
         itool(data, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-        dependent_index = manager._lineage_controller._show_multi_input_script_result(
+        dependent_index = show_legacy_script_result(
+            manager,
             data + 1.0,
             (0,),
             operation_label="Increment data",
@@ -3456,7 +3449,8 @@ def test_detached_replacement_rejects_indirect_input_cycle(
         assert manager._dependency_tracker.transitively_depends_on(
             dependent_node.uid, node.uid
         )
-        replacement_spec = manager._lineage_controller._multi_input_script_provenance(
+        replacement_spec = legacy_script_provenance(
+            manager,
             (0, dependent_index),
             operation_label="Add inputs",
             operation_code="result = data + other",
@@ -3566,7 +3560,8 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
         itool([data, other], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
         assert (
-            manager._lineage_controller._show_multi_input_script_result(
+            show_legacy_script_result(
+                manager,
                 data + other,
                 (0, 1),
                 operation_label="Add inputs",
@@ -3619,7 +3614,8 @@ def test_chunk_preserves_legacy_script_inputs(manager_context):
     with manager_context() as manager:
         for data in (original, other):
             manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
-        target = manager._lineage_controller._show_multi_input_script_result(
+        target = show_legacy_script_result(
+            manager,
             original + other,
             (0, 1),
             operation_label="Add inputs",
@@ -3651,7 +3647,8 @@ def test_managed_input_reload_refreshes_script_source_once(
         manager.show()
         itool([data, other], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-        source_index = manager._lineage_controller._show_multi_input_script_result(
+        source_index = show_legacy_script_result(
+            manager,
             data + other,
             (0, 1),
             operation_label="Add inputs",
@@ -4379,7 +4376,8 @@ def test_selected_upstream_reload_updates_managed_descendant_once(
         manager.show()
         itool([data, other], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-        source_index = manager._lineage_controller._show_multi_input_script_result(
+        source_index = show_legacy_script_result(
+            manager,
             data + other,
             (0, 1),
             operation_label="Add inputs",
@@ -5367,6 +5365,19 @@ def test_manager_meshtool_output_itools_use_distinct_output_ids(
         assert mesh_node.provenance_spec is not None
         xr.testing.assert_identical(fetch(corr_uid), child._corrected)
         xr.testing.assert_identical(fetch(mesh_uid), child._mesh)
+
+        # A replacement keeps the tree position and releases the named output.
+        from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+        tools = ToolsNamespace(manager)
+        corrected = tools[0].children[0].children[0]
+        corrected.replace(tools[0] + 100.0)
+        assert corr_node.parent_uid == child_uid
+        assert corr_node.output_id is None
+        assert manager._operations.graph.followed_entries(corr_uid) == {tools[0].uid}
+        child._corr_itool()
+        assert len(child_node._childtool_indices) == 3
+        xr.testing.assert_identical(corrected.data, test_data + 100.0)
 
 
 def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
@@ -7629,6 +7640,131 @@ def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatc
     assert lineage._missing_dependencies_have_recorded_file("result")
 
 
+def test_console_mixed_revisions_refresh_after_workspace_restore(
+    manager_context, test_data, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = test_data.astype(np.float64)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        earlier = tools[0] * 2
+        tools[0].replace(scan + 10)
+        tools.itool(tools[0] - earlier, manager=True, execute=False)
+
+        graph = manager._operations.graph
+        source, result = (manager._node_for_target(i).uid for i in (0, 1))
+        assert graph.has_recorded_derivation(result)
+        subtraction = graph.revision(graph.current_revision(result)).producer
+        assert isinstance(subtraction, Application)
+        assert subtraction.operation.symbol == "-"
+        current = graph.current_revision(source)
+        assert subtraction.inputs[0] == ("data", current)
+        slot, key = subtraction.inputs[1]
+        assert slot == "other"
+        product = graph.revision(key).producer
+        assert isinstance(product, Application)
+        assert product.operation.symbol == "*"
+        old = product.inputs[0][1]
+        assert old != current
+        xr.testing.assert_identical(tools.checkpoint(old), scan)
+        assert not graph.is_stale(result)
+
+        tools[0].replace(scan + 20)
+        workspace = tmp_path / "console.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert graph.is_stale(result)
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+
+        def check(expected):
+            node = manager._node_for_target(result)
+            xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+            inputs = {}
+
+            def checkpoint(key, _reserved):
+                name = f"scan_{len(inputs)}"
+                inputs[name] = tools.checkpoint(key)
+                return name
+
+            monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+            manager._set_metadata_node(node)
+            manager._metadata_copy_full_action.trigger()
+            assert len(inputs) == 2
+            replay = _exec_generated_code(copied.pop(), inputs)
+            xr.testing.assert_identical(
+                replay[manager._operations.output_name(result)], expected
+            )
+
+        check((scan + 10) - scan * 2)
+        assert manager._operations.update(result)
+        assert not graph.is_stale(result)
+        check((scan + 20) - scan * 2)
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_console_delayed_qshow_replaces_window(manager_context, test_data, closed):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = test_data.astype(np.float64)
+    with manager_context() as manager:
+        for data in (scan + 5, scan):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        window = manager.get_imagetool(0)
+        target, source = (manager._node_for_target(i).uid for i in (0, 1))
+        calculation = tools[1] + 1
+        tools[1].replace(scan + 10)
+        if closed:
+            manager.remove_imagetool(1)
+        calculation.qshow(manager=True, replace=0, execute=False)
+        assert manager.ntools == (1 if closed else 2)
+        assert manager.get_imagetool(0) is window
+        xr.testing.assert_identical(window.slicer_area.displayed_data, scan + 1)
+        graph = manager._operations.graph
+        assert graph.has_recorded_derivation(target)
+        assert graph.followed_entries(target) == (set() if closed else {source})
+        assert graph.is_stale(target) is not closed
+        if not closed:
+            assert manager.dependency_status_for_uid(target) == "changed"
+            assert manager._operations.update(target)
+            assert manager.dependency_status_for_uid(target) == "current"
+            xr.testing.assert_identical(window.slicer_area.displayed_data, scan + 11)
+
+
+def test_console_concat_keeps_repeated_inputs(manager_context, test_data):
+    from erlab.interactive.imagetool.manager._console import (
+        ToolsNamespace,
+        _resolve_console_namespace,
+    )
+
+    scan = test_data.astype(np.float64)
+    with manager_context() as manager:
+        for data in (scan, scan + 5):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        console_xr = _resolve_console_namespace({"xr": xr})["xr"]
+        stack = console_xr.concat([tools[0], tools[1], tools[0]], dim="scan")
+        tools.itool(stack, manager=True, execute=False)
+        graph = manager._operations.graph
+        first, second, result = (manager._node_for_target(i).uid for i in (0, 1, 2))
+        assert graph.has_recorded_derivation(result)
+        application = graph.revision(graph.current_revision(result)).producer
+        assert isinstance(application, Application)
+        a, b = graph.current_revision(first), graph.current_revision(second)
+        assert application.inputs == (("data", a), ("other_0", b), ("other_1", a))
+        xr.testing.assert_identical(
+            manager.get_imagetool(2).slicer_area.data,
+            xr.concat([scan, scan + 5, scan], dim=xr.IndexVariable("scan", [0, 1, 2])),
+        )
+
+
 def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
     manager_context,
 ) -> None:
@@ -7668,16 +7804,18 @@ def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
         result = interpolate(previous)
         tools = ToolsNamespace(manager)
         tools[previous.index].data = tools[result.index]
-        inputs = previous.provenance_spec.replay_inputs
-        assert inputs[0].node_uid is None
-        assert inputs[0].producer_revision_id is not None
-        tracker = manager._dependency_tracker
-        assert {ref.node_uid for ref in tracker.refs_for_uid(previous.uid)} == {
-            source.uid,
-            grid.uid,
-        }
-        assert previous.uid in tracker.dependent_uids(source.uid)
-        assert tracker.would_create_script_input_cycle(source.uid, inputs)
+        graph = manager._operations.graph
+        assert graph.followed_entries(previous.uid) == {source.uid, grid.uid}
+        assert graph.followed_entries(result.uid) == {previous.uid, grid.uid}
+        changed = scan + 10
+        tools[source.index].replace(changed)
+        assert graph.is_stale(previous.uid)
+        assert graph.is_stale(result.uid)
+        assert manager._operations.update(previous.uid)
+        expected = changed.interp_like(tools[grid.index].data)
+        xr.testing.assert_identical(tools[previous.index].data, expected)
+        assert not graph.is_stale(previous.uid)
+        assert graph.is_stale(result.uid)
 
 
 @pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
