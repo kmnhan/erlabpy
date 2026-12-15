@@ -193,6 +193,9 @@ def test_manager_console(
         # Open console
         manager.toggle_console()
         qtbot.wait_until(manager.console.isVisible, timeout=5000)
+        console = manager.console._console_widget
+        qtbot.wait_until(lambda: "h.replace(data)" in console._control.toPlainText())
+        banner = console._control.toPlainText()
 
         def _get_last_output_contents():
             return manager.console._console_widget.kernel_manager.kernel.shell.user_ns[
@@ -258,6 +261,24 @@ def test_manager_console(
         assert float(manager.get_imagetool(1).slicer_area._data.values[0, 0]) == -5.0
         assert float(manager.get_imagetool(1).slicer_area.data.values[0, 0]) == -5.0
         xr.testing.assert_identical(manager.get_imagetool(0).slicer_area.data, data)
+
+        # Run the examples from the startup help in the embedded console.
+        for command in (
+            "h = tools[0]",
+            "h.replace(h + 1)",
+            "data = h.snapshot()",
+            "data[-1] = 0",
+        ):
+            assert command in banner
+            console.execute(command)
+        window = manager.get_imagetool(0)
+        xr.testing.assert_identical(window.slicer_area.data, data + 1)
+        assert manager._node_for_target(0).provenance_spec is not None
+        console.execute("h.replace(data)")
+        expected = data + 1
+        expected[-1] = 0
+        xr.testing.assert_identical(window.slicer_area.data, expected)
+        assert manager._node_for_target(0).provenance_spec is None
 
         # Remove all tools
         select_tools(manager, list(manager._tool_graph.root_wrappers.keys()))

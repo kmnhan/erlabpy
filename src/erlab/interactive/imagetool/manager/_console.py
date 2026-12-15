@@ -2333,43 +2333,25 @@ class _JupyterConsoleWidget(qtconsole.inprocess.QtInProcessRichJupyterWidget):
 
     @property
     def kernel_banner(self) -> str:
-        def _command_ansi(title: str, command_list: list[str]):
-            out = f"\033[1m* {title}\033[0m"
-            for command in command_list:
-                out += f"\n  {command}"
-            return out
-
-        info_str = (
-            "\033[1mTip:\033[0m Drag a row here to insert its tools[...] "
-            "expression.\n\n"
-            + _command_ansi(
-                "Access raw data",
-                [
-                    "tools[<index>].data",
-                    "tools[<index>].children[0].children[0].data",
-                    "tools.selected_data",
-                ],
-            )
-            + "\n"
-            + _command_ansi(
-                "Track provenance",
-                [
-                    "tools[0] - tools[1]",
-                    "tools[0].children[0].children[0] - tools[1]",
-                    "tools.selected[0]",
-                ],
-            )
-            + "\n"
-            + _command_ansi("Change data", ["tools[<index>].data = <value>"])
-            + "\n"
-            + _command_ansi(
-                "Control window visibility",
-                ["tools[<index>].show(), .close(), .dispose()"],
-            )
-            + "\n"
+        return (
+            f"{self._kernel_banner_default}"
+            "Drag a row here to insert its tools[...] expression.\n\n"
+            "\033[1m* Inspect ImageTools\033[0m\n"
+            "  h = tools[0]           # Window 0\n"
+            "  h.children             # Use h.children[0] for the first child\n"
+            "  tools.selected         # Selected windows\n"
+            "  h.data                 # Displayed DataArray\n"
+            "  tools.selected_data    # Selected DataArrays\n"
+            "  h.show()               # Hide with h.hide()\n"
+            "\033[1m* Keep calculation history\033[0m\n"
+            "  h - tools[1]           # Open in a new window\n"
+            "  h.replace(h + 1)       # Update the same window\n"
+            "  h[0] = 0               # Record an edit\n"
+            "\033[1m* Edit an independent copy\033[0m\n"
+            "  data = h.snapshot()\n"
+            "  data[-1] = 0           # The window stays unchanged\n"
+            "  h.replace(data)        # Start a new history\n"
         )
-
-        return f"{self._kernel_banner_default}{info_str}"
 
     @kernel_banner.setter
     def kernel_banner(self, value: str) -> None:
