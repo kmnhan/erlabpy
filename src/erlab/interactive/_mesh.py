@@ -209,6 +209,9 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         self._itool_mesh: QtWidgets.QWidget | None = None
 
         graphics_layout = typing.cast("pg.GraphicsLayoutWidget", self.graphics_layout)
+        # Saving a hidden tool can leave plot resizes pending. Dispose of the
+        # plots while their view is still alive, before Qt deletes child widgets.
+        self.destroyed.connect(graphics_layout.scene().clear)
         graphics_layout.setContentsMargins(0, 0, 0, 0)
         graphics_layout.ci.setSpacing(0)
 

@@ -4,7 +4,7 @@ import typing
 import numpy as np
 import pytest
 import xarray as xr
-from qtpy import QtWidgets
+from qtpy import QtCore, QtWidgets
 
 import erlab
 from erlab._provenance._model import (
@@ -518,6 +518,26 @@ def test_meshtool_autofind_and_persistence(
         typing.cast("xr.DataArray", namespace["corrected"]), corrected
     )
     xr.testing.assert_identical(typing.cast("xr.DataArray", namespace["mesh"]), mesh)
+
+
+def test_hidden_meshtool_close_after_save(qtbot, meshy_data) -> None:
+    tool = MeshTool(meshy_data, data_name="scan")
+    qtbot.addWidget(tool)
+    _set_mesh_peaks(tool)
+    tool.update()
+    restored = MeshTool.from_dataset(tool.to_dataset(), _defer_restore_work=True)
+    qtbot.addWidget(restored)
+    restored.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+
+    # A workspace replacement saves the hidden tool before closing it.
+    QtWidgets.QApplication.processEvents()
+    restored.to_dataset()
+    assert not restored.isVisible()
+    restored.close()
+    QtWidgets.QApplication.sendPostedEvents(
+        restored, int(QtCore.QEvent.Type.DeferredDelete.value)
+    )
+    assert not erlab.interactive.utils.qt_is_valid(restored)
 
 
 def test_meshtool_deferred_restore_queues_initial_preview(
