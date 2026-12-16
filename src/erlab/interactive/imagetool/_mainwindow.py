@@ -30,7 +30,9 @@ import erlab
 from erlab._provenance._checkpoint import _read_versioned_file
 from erlab._provenance._files import (
     _capture_loader_file,
+    _legacy_dataarray_selection,
     _load_provenance_from_file_details,
+    _with_migrated_file_source,
 )
 from erlab.interactive import _qt_state, _shortcut_sequences
 from erlab.interactive._code_trust import (
@@ -276,23 +278,18 @@ class BaseImageTool(QtWidgets.QMainWindow):
         )
         self.set_provenance_spec(provenance_spec)
 
-    def _migrate_legacy_file_load_selection(self) -> bool:
-        """Migrate known loader selections without invoking persisted callables."""
-        file_path = self.slicer_area._file_path
+    def _migrate_legacy_file_load_selection(self) -> FileDataSelection | None:
+        """Return the old selection only if its array is known without a read."""
         load_func = self.slicer_area._load_func
-        if (
-            file_path is None
-            or load_func is None
-            or load_func[2].kind != "parsed_index"
-        ):
-            return False
-        loader = load_func[0]
-        if loader is xr.load_dataarray or loader is xr.open_dataarray:
-            selection = FileDataSelection(kind="dataarray")
-        else:
-            return False
-        self.slicer_area._load_func = (load_func[0], load_func[1], selection)
-        return True
+        if self.slicer_area._file_path is None or load_func is None:
+            return None
+        loader, kwargs, previous = load_func
+        selection = _legacy_dataarray_selection(loader, previous)
+        if selection is None:
+            return None
+        self.slicer_area._load_func = (loader, kwargs, selection)
+        self._sync_file_load_provenance()
+        return previous
 
     def to_dataset(self) -> xr.Dataset:
         return self._state_dataset(self._portable_provenance(self.provenance_spec))
@@ -371,10 +368,8 @@ class BaseImageTool(QtWidgets.QMainWindow):
             _legacy_window_rect=ds.attrs.get("itool_rect"),
             **kwargs,
         )
-        migrated_file_selection = tool._migrate_legacy_file_load_selection()
-        if migrated_file_selection:
-            tool._sync_file_load_provenance()
-        migrated_file_provenance = tool.provenance_spec
+        previous_selection = tool._migrate_legacy_file_load_selection()
+        migrated = tool.provenance_spec
 
         provenance_spec = ds.attrs.get(
             _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
@@ -385,22 +380,12 @@ class BaseImageTool(QtWidgets.QMainWindow):
                     typing.cast("Mapping[str, typing.Any]", json.loads(provenance_spec))
                 )
                 if (
-                    migrated_file_selection
+                    previous_selection is not None
                     and saved_provenance is not None
-                    and saved_provenance.file_load_source is not None
-                    and saved_provenance.file_load_source.replay_call is not None
-                    and saved_provenance.file_load_source.replay_call.selection.kind
-                    == "parsed_index"
-                    and migrated_file_provenance is not None
-                    and migrated_file_provenance.file_load_source is not None
+                    and migrated is not None
                 ):
-                    saved_provenance = saved_provenance.model_copy(
-                        update={
-                            "seed_code": migrated_file_provenance.seed_code,
-                            "file_load_source": (
-                                migrated_file_provenance.file_load_source
-                            ),
-                        }
+                    saved_provenance = _with_migrated_file_source(
+                        saved_provenance, migrated, previous_selection
                     )
                 tool.set_provenance_spec(saved_provenance)
             except Exception:

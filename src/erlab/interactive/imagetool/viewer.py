@@ -44,8 +44,7 @@ from erlab._provenance._files import (
     _register_local_callable_loader,
     _registered_local_callable_loader,
     _resolve_load_func,
-    _select_replay_input,
-    _semantic_file_data_selection,
+    _select_loaded_file_data,
     _serialize_loader_kwargs,
 )
 from erlab._provenance._graph import DisplayFilter
@@ -3253,13 +3252,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
             "xr.DataArray | xr.Dataset | xr.DataTree",
             _read_versioned_file(func, file_path, load_func[1], backing),
         )
-        selection = _semantic_file_data_selection(reloaded, load_func[2])
+        data, selection = _select_loaded_file_data(reloaded, load_func[2])
         if selection != load_func[2]:
             self._load_func = (load_func[0], load_func[1], selection)
-        return _select_replay_input(
-            reloaded,
-            selection,
-        )
+        return data
 
     def _fetch_for_provenance_reload(
         self,

@@ -11172,7 +11172,7 @@ def test_file_replay_rejects_changed_loader_output(
     container, selection, error, message
 ):
     with pytest.raises(error, match=message):
-        _select_replay_input(container, selection)
+        imagetool_load_source._select_loaded_file_data(container, selection)
 
 
 def test_file_replay_parses_supported_inputs_and_errors(tmp_path, monkeypatch) -> None:

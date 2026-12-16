@@ -1595,38 +1595,18 @@ def test_itool_state_spreadsheet_metadata_source_roundtrip(
     win.close()
 
 
-@pytest.mark.parametrize(
-    ("loader", "saved_data", "selection", "expected_selection"),
-    [
-        (
-            xr.load_dataarray,
-            xr.DataArray(
-                np.arange(6, dtype=float).reshape(2, 3),
-                dims=("x", "y"),
-                name="signal",
-            ),
-            FileDataSelection(kind="dataarray"),
-            FileDataSelection(kind="dataarray"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("loader", [xr.load_dataarray, xr.open_dataarray])
+@pytest.mark.parametrize("index", [0, 1])
 @pytest.mark.parametrize("with_saved_provenance", [False, True])
 def test_itool_legacy_file_selection_restore_recovers_provenance(
-    qtbot,
-    tmp_path: pathlib.Path,
-    loader,
-    saved_data: xr.DataArray | xr.Dataset,
-    selection: FileDataSelection,
-    expected_selection: FileDataSelection,
-    with_saved_provenance: bool,
+    qtbot, tmp_path: pathlib.Path, loader, index, with_saved_provenance
 ) -> None:
     file_path = tmp_path / "legacy-selection.h5"
-    saved_data.to_netcdf(file_path, engine="h5netcdf")
-    displayed = (
-        saved_data
-        if isinstance(saved_data, xr.DataArray)
-        else saved_data[selection.value]
+    displayed = xr.DataArray(
+        np.arange(6, dtype=float).reshape(2, 3), dims=("x", "y"), name="signal"
     )
+    displayed.to_netcdf(file_path, engine="h5netcdf")
+    selection = FileDataSelection(kind="dataarray")
     win = ImageTool(
         displayed,
         file_path=file_path,
@@ -1635,17 +1615,17 @@ def test_itool_legacy_file_selection_restore_recovers_provenance(
     qtbot.addWidget(win)
     serialized = win.to_dataset()
     state = json.loads(serialized.attrs["itool_state"])
-    state["load_func"][2] = 0
+    state["load_func"][2] = index
     serialized.attrs["itool_state"] = json.dumps(state)
     if with_saved_provenance:
         provenance_payload = json.loads(serialized.attrs["itool_provenance_spec"])
         provenance_payload["file_load_source"]["replay_call"]["selection"] = {
             "kind": "parsed_index",
-            "value": 0,
+            "value": index,
         }
         provenance_payload["seed_code"] = (
             "derived = erlab.interactive.imagetool.viewer_state._parse_input("
-            f"{loader.__module__}.{loader.__name__}({str(file_path)!r}))[0]"
+            f"{loader.__module__}.{loader.__name__}({str(file_path)!r}))[{index}]"
         )
         provenance_payload["file_load_source"]["load_code"] = provenance_payload[
             "seed_code"
@@ -1658,26 +1638,107 @@ def test_itool_legacy_file_selection_restore_recovers_provenance(
     qtbot.addWidget(restored)
 
     assert restored.slicer_area._load_func is not None
-    assert restored.slicer_area._load_func[2] == expected_selection
+    if index:
+        unresolved = FileDataSelection(kind="parsed_index", value=index)
+        assert restored.slicer_area._load_func[2] == unresolved
+        if with_saved_provenance:
+            assert (
+                restored.provenance_spec.file_load_source.replay_call.selection
+                == unresolved
+            )
+        else:
+            assert restored.provenance_spec is None
+        with pytest.raises(IndexError, match="out of range"):
+            restored.slicer_area._fetch_for_reload()
+        xarray.testing.assert_identical(restored.slicer_area._data, displayed)
+        return
+
+    assert restored.slicer_area._load_func[2] == selection
     assert restored.provenance_spec is not None
     assert restored.provenance_spec.file_load_source is not None
     assert restored.provenance_spec.file_load_source.replay_call is not None
-    assert (
-        restored.provenance_spec.file_load_source.replay_call.selection
-        == expected_selection
-    )
+    assert restored.provenance_spec.file_load_source.replay_call.selection == selection
     code = restored.provenance_spec.display_code()
     assert code is not None
     assert "imagetool" not in code
     namespace: dict[str, typing.Any] = {}
     exec(code, namespace)  # noqa: S102
-    xarray.testing.assert_identical(
-        namespace[restored.provenance_spec.active_name],
-        displayed,
-    )
+    with namespace[restored.provenance_spec.active_name] as reloaded:
+        xarray.testing.assert_identical(reloaded, displayed)
 
     restored.close()
     win.close()
+
+
+@pytest.mark.parametrize("conflict", ["index", "loader", "path", "kwargs"])
+def test_itool_restoring_a_position_does_not_replace_a_different_origin(
+    qtbot, tmp_path: pathlib.Path, conflict
+) -> None:
+    data = xr.DataArray(np.zeros((2, 3)), dims=("x", "y"), name="scan")
+    window = ImageTool(
+        data,
+        file_path=tmp_path / "scan.h5",
+        load_func=(xr.load_dataarray, {}, FileDataSelection(kind="dataarray")),
+    )
+    qtbot.addWidget(window)
+    serialized = window.to_dataset()
+    state = json.loads(serialized.attrs["itool_state"])
+    state["load_func"][2] = 0
+    serialized.attrs["itool_state"] = json.dumps(state)
+    recipe = json.loads(serialized.attrs["itool_provenance_spec"])
+    source = recipe["file_load_source"]
+    call = source["replay_call"]
+    call["selection"] = {"kind": "parsed_index", "value": int(conflict == "index")}
+    if conflict == "loader":
+        call["target"] = "xarray.load_dataset"
+    elif conflict == "path":
+        source["path"] = str(tmp_path / "other.h5")
+    elif conflict == "kwargs":
+        call["kwargs"] = {"group": "other"}
+    serialized.attrs["itool_provenance_spec"] = json.dumps(recipe)
+
+    restored = ImageTool.from_dataset(serialized)
+    qtbot.addWidget(restored)
+    assert restored.slicer_area._load_func[2].kind == "dataarray"
+    assert restored.provenance_spec.file_load_source.model_dump(mode="json") == source
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_itool_reload_closes_the_reader_if_selection_fails_or_result_closes(
+    qtbot, tmp_path: pathlib.Path, index
+) -> None:
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"), name="scan")
+    path = tmp_path / "reader.h5"
+    data.to_netcdf(path, engine="h5netcdf")
+    closed = []
+
+    def read(path):
+        dataset = xr.open_dataset(path, engine="h5netcdf")
+        close = dataset._close
+
+        def record_close():
+            close()
+            closed.append(path)
+
+        dataset.set_close(record_close)
+        return dataset
+
+    position = FileDataSelection(kind="parsed_index", value=index)
+    window = ImageTool(data, file_path=path, load_func=(read, {}, position))
+    qtbot.addWidget(window)
+    area = window.slicer_area
+    if index:
+        with pytest.raises(IndexError, match="out of range"):
+            area._fetch_for_reload()
+        assert area._load_func[2] == position
+    else:
+        with area._fetch_for_reload() as reloaded:
+            assert not closed
+            xarray.testing.assert_identical(reloaded, data)
+            assert area._load_func[2] == FileDataSelection(
+                kind="dataset_variable", value="scan"
+            )
+    assert closed == [path]
 
 
 def test_itool_restore_does_not_invoke_persisted_legacy_loader(

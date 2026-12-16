@@ -31,6 +31,7 @@ from erlab._provenance._files import (
     _SUPPORTED_CALLABLE_LOADERS,
     _capture_loader_file,
     _deserialize_loader_kwargs,
+    _legacy_dataarray_selection,
     _load_file_source_data,
     _load_provenance_from_file_details,
 )
@@ -351,13 +352,12 @@ class _ManagedOperations:
         if call.kind != "callable":
             return None
         if call.selection.kind == "parsed_index":
-            # Only a one-array loader has an unambiguous index without reading
-            # the file again. A Dataset needs its original variable name.
-            if call.selection.value != 0:
-                return None
-            call = call.model_copy(
-                update={"selection": FileDataSelection(kind="dataarray")}
+            selection = _legacy_dataarray_selection(
+                _SUPPORTED_CALLABLE_LOADERS.get(target), call.selection
             )
+            if selection is None:
+                return None
+            call = call.model_copy(update={"selection": selection})
         if target not in _file_loaders_for_selection(call.selection):
             return None
         return FileLoad(self.graph.file_source(source.path), call)

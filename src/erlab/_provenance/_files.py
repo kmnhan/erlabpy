@@ -294,6 +294,45 @@ def _parse_serialized_file_data_selection(value: typing.Any) -> FileDataSelectio
     return FileDataSelection.model_validate(value)
 
 
+def _legacy_dataarray_selection(
+    loader: object, selection: FileDataSelection
+) -> FileDataSelection | None:
+    """Resolve only an unambiguous position without opening a saved file."""
+    if (
+        selection.kind == "parsed_index"
+        and selection.value == 0
+        and (loader is xr.load_dataarray or loader is xr.open_dataarray)
+    ):
+        return FileDataSelection(kind="dataarray")
+    return None
+
+
+def _with_migrated_file_source(
+    saved: ToolProvenanceSpec,
+    migrated: ToolProvenanceSpec,
+    previous: FileDataSelection,
+) -> ToolProvenanceSpec:
+    """Update the saved recipe only if it used the same file and array."""
+    source = saved.file_load_source
+    replacement = migrated.file_load_source
+    if source is None or replacement is None or source.path != replacement.path:
+        return saved
+    call = source.replay_call
+    current = replacement.replay_call
+    if (
+        call is None
+        or current is None
+        or call.selection != previous
+        or call.kind != current.kind
+        or call.target.replace(":", ".") != current.target
+        or call.kwargs != current.kwargs
+    ):
+        return saved
+    return saved.model_copy(
+        update={"seed_code": migrated.seed_code, "file_load_source": replacement}
+    )
+
+
 @dataclass(frozen=True)
 class _LoadSourceDetails:
     """Display and copy-code details for data loaded from a file.
@@ -1091,7 +1130,7 @@ def _select_replay_input(
     data: typing.Any,
     selection: FileDataSelection,
 ) -> xr.DataArray:
-    selection = _semantic_file_data_selection(data, selection)
+    """Select an array after any positional index has been resolved."""
     if selection.kind == "dataarray":
         return _require_replay_dataarray(data)
     if selection.kind == "dataset_variable":
@@ -1238,14 +1277,25 @@ def _load_file_source_data(
         backing=backing,
         extension_loader_executor=extension_loader_executor,
     )
+    data, _ = _select_loaded_file_data(
+        loaded, call.selection, cast_float64=call.cast_float64
+    )
+    return data
+
+
+def _select_loaded_file_data(
+    loaded: typing.Any, selection: FileDataSelection, *, cast_float64: bool = False
+) -> tuple[xr.DataArray, FileDataSelection]:
+    """Transfer the file handle to the selected array or close it on failure."""
     close = erlab.io.utils._take_file_closer(loaded)
     try:
-        data = _select_replay_input(loaded, call.selection)
-        if call.cast_float64:
+        selection = _semantic_file_data_selection(loaded, selection)
+        data = _select_replay_input(loaded, selection)
+        if cast_float64:
             data = data.astype(np.float64)
         data.set_close(close)
         close = None
-        return data
+        return data, selection
     finally:
         if close is not None:
             close()
