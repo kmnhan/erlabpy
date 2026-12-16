@@ -257,7 +257,9 @@ def _seed_workspace_save_as(
             if (
                 set(source_h5) != roots
                 or not workspace_format._workspace_schema_uses_immutable_generations(
-                    int(source_h5.attrs.get("imagetool_workspace_schema_version", 0))
+                    workspace_format._workspace_schema_version_from_attrs(
+                        source_h5.attrs
+                    )
                 )
                 or workspace_store.WorkspaceStore._workspace_id_from_file(source_h5)
                 is None
@@ -469,7 +471,7 @@ def _write_workspace_generation(
         if (
             names
             and target_store.workspace_id is not None
-            and h5_file.attrs.get("imagetool_workspace_schema_version")
+            and workspace_format._workspace_schema_version_from_attrs(h5_file.attrs)
             == workspace_format._current_workspace_schema_version()
             and saved_version == str(erlab.__version__)
             and all(

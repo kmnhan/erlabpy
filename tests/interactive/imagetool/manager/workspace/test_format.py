@@ -1335,6 +1335,20 @@ def test_workspace_embedded_script_entry_uses_exact_filename_and_hash() -> None:
         )
 
 
+@pytest.mark.filterwarnings("error::DeprecationWarning:erlab")
+def test_workspace_schema_from_single_value_hdf5_attribute(tmp_path) -> None:
+    path = tmp_path / "schema-3.itws"
+    key = "imagetool_workspace_schema_version"
+    with h5py.File(path, "w") as h5_file:
+        # The 3.21 writer used h5netcdf, which can store a scalar as an array.
+        h5_file.attrs[key] = np.array([3])
+
+    attrs = workspace_arrays._read_workspace_root_attrs_h5py(path)
+    assert workspace_format._workspace_file_metadata_from_attrs(attrs) == (3, None)
+    with pytest.raises(ValueError, match="schema version"):
+        workspace_format._workspace_file_metadata_from_attrs({key: np.array([3, 7])})
+
+
 def test_workspace_immutable_generation_helpers_filter_invalid_manifest_entries() -> (
     None
 ):

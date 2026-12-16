@@ -395,8 +395,8 @@ class _WorkspaceFigureRepair:
                 workspace_id = workspace_store.WorkspaceStore._workspace_id_from_file(
                     h5_file
                 )
-                schema_version = int(
-                    h5_file.attrs.get("imagetool_workspace_schema_version", 0)
+                schema_version = workspace_format._workspace_schema_version_from_attrs(
+                    h5_file.attrs
                 )
                 immutable = (
                     workspace_format._workspace_schema_uses_immutable_generations(
