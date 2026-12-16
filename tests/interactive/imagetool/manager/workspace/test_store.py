@@ -2831,8 +2831,8 @@ def test_workspace_store_defers_missing_identity_until_publish(tmp_path) -> None
             legacy_group_path="/legacy",
         )
         old_pins = store.serialized_reader_pin_snapshot()
-        assert store.serialized_object_ids == {"old-object"}
-        assert store.serialized_legacy_group_paths == {"/legacy"}
+        assert old_pins.object_ids == {"old-object"}
+        assert old_pins.legacy_group_paths == {"/legacy"}
     assert path.read_bytes() == unchanged
     with h5py.File(path, "r") as h5_file:
         assert _persistence_constants.WORKSPACE_ID_ATTR not in h5_file.attrs
@@ -2840,9 +2840,7 @@ def test_workspace_store_defers_missing_identity_until_publish(tmp_path) -> None
     with workspace_store.WorkspaceStore(path) as store:
         store.publish(_manifest())
         workspace_id = store.workspace_id
-        assert store.serialized_object_ids == {"old-object"}
-        assert store.serialized_legacy_group_paths == {"/legacy"}
-        assert store.has_serialized_readers
+        assert store.serialized_reader_pin_snapshot() == old_pins
         workspace_store.WorkspaceStore.pin_serialized_reader(
             workspace_id=workspace_id,
             path=path,
@@ -2850,12 +2848,11 @@ def test_workspace_store_defers_missing_identity_until_publish(tmp_path) -> None
             legacy_group_path="/kept-legacy",
         )
         store.release_serialized_reader_pins(old_pins)
-        assert store.serialized_object_ids == {"kept-object"}
-        assert store.serialized_legacy_group_paths == {"/kept-legacy"}
-        store.clear_serialized_reader_pins()
-        assert not store.has_serialized_readers
-        assert store.serialized_object_ids == set()
-        assert store.serialized_legacy_group_paths == set()
+        kept = store.serialized_reader_pin_snapshot()
+        assert kept.object_ids == {"kept-object"}
+        assert kept.legacy_group_paths == {"/kept-legacy"}
+        store.release_serialized_reader_pins(kept)
+        assert store.serialized_reader_pin_snapshot().empty
 
     assert workspace_id
     with h5py.File(path, "r") as h5_file:
@@ -2943,8 +2940,6 @@ def test_workspace_store_conflicted_guards(tmp_path) -> None:
         store._mark_conflicted()
         with pytest.raises(workspace_store.WorkspaceStoreConflictError):
             store.require_current_path()
-        with pytest.raises(workspace_store.WorkspaceStoreConflictError):
-            store.reopen()
         with pytest.raises(workspace_store.WorkspaceStoreConflictError):
             store.replace_from(prepared, lambda _source, _target: None)
 
@@ -3559,15 +3554,15 @@ def test_workspace_store_gc_preserves_serialized_reader_objects(
             "second",
             "third",
         }
-        assert store.serialized_object_ids == {"first"}
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.object_ids == {"first"}
 
     with workspace_store.WorkspaceStore(path) as reopened:
-        assert reopened.serialized_object_ids == {"first"}
-        assert reopened.has_serialized_readers
+        assert reopened.serialized_reader_pin_snapshot() == pins
         assert reopened.current_generation().sequence > first_generation.sequence
         workspace_id = reopened.workspace_id
-        reopened.clear_serialized_reader_pins()
-        assert not reopened.has_serialized_readers
+        reopened.release_serialized_reader_pins(pins)
+        assert reopened.serialized_reader_pin_snapshot().empty
         assert not reopened.collect_garbage(max_objects=10)
         assert set(
             reopened.h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
@@ -3580,7 +3575,7 @@ def test_workspace_store_gc_preserves_serialized_reader_objects(
     shutil.copy2(path, copied_path)
     with workspace_store.WorkspaceStore(copied_path) as copied:
         assert copied.workspace_id == workspace_id
-        assert copied.serialized_object_ids == set()
+        assert copied.serialized_reader_pin_snapshot().empty
 
 
 def test_workspace_reader_export_waits_for_compaction_boundary(tmp_path) -> None:
@@ -3623,7 +3618,7 @@ def test_workspace_reader_export_waits_for_compaction_boundary(tmp_path) -> None
         assert isinstance(
             export_errors[0], workspace_store.WorkspaceReaderUnavailableError
         )
-        assert not store.has_serialized_readers
+        assert store.serialized_reader_pin_snapshot().empty
 
 
 def test_workspace_reader_export_rejects_unavailable_targets(tmp_path) -> None:
@@ -4116,7 +4111,9 @@ def test_workspace_lazy_array_uses_process_localcluster_without_copy(
             ):
                 result = client.compute(opened["data"].sum()).result()
             assert float(result) == 435.0
-            assert store.serialized_object_ids == {object_id}
+            pins = store.serialized_reader_pin_snapshot()
+            assert pins.object_ids == {object_id}
+            store.release_serialized_reader_pins(pins)
             assert set(tmp_path.iterdir()) == {path}
         finally:
             opened.close()
@@ -4907,9 +4904,10 @@ def test_workspace_compaction_preserves_leased_and_serialized_payloads(
             "current",
             "leased",
         }
-        assert store.serialized_object_ids == {"serialized"}
+        assert store.serialized_reader_pin_snapshot() == discarded_pins
+        assert discarded_pins.object_ids == {"serialized"}
         store.release_serialized_reader_pins(discarded_pins)
-        assert not store.has_serialized_readers
+        assert store.serialized_reader_pin_snapshot().empty
         store.release_object("leased")
         assert not store.collect_garbage(max_objects=1)
         remaining = set(store.h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP])

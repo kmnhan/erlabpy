@@ -2638,7 +2638,7 @@ def test_manager_compaction_warns_only_for_exported_readers(
         assert not manager.compact_workspace()
         assert compacted == [store]
         assert len(confirmations) == 1
-        assert store.has_serialized_readers
+        assert store.serialized_reader_pin_snapshot().object_ids == {"exported"}
 
         monkeypatch.setattr(
             controller,
@@ -2648,8 +2648,9 @@ def test_manager_compaction_warns_only_for_exported_readers(
         assert manager.compact_workspace()
         assert compacted == [store, store]
         assert discarded[-1] == (frozenset({"exported"}), frozenset())
-        assert store.serialized_object_ids == {"exported", "new-export"}
-        store.clear_serialized_reader_pins()
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.object_ids == {"exported", "new-export"}
+        store.release_serialized_reader_pins(pins)
 
         controller._workspace_store = None
         manager._workspace_state.path = None
@@ -2708,10 +2709,11 @@ def test_manager_compact_workspace_detaches_store_that_cannot_reopen(
 
         assert not manager.compact_workspace()
         assert len(operation_errors) == 1
-        assert store.serialized_object_ids == {"exported"}
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.object_ids == {"exported"}
         assert manager._workspace_controller._workspace_store is None
         assert workspace_store.WorkspaceStore.active(path) is None
-        store.clear_serialized_reader_pins()
+        store.release_serialized_reader_pins(pins)
         manager._workspace_state.path = None
 
 
@@ -3340,7 +3342,9 @@ def test_workspace_save_reclaims_repaired_payloads(
             generations = store.generations()
             assert len(generations) == 2
             assert generations[0].manifest == generations[1].manifest
-        store.clear_serialized_reader_pins()
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.object_ids == ({"old"} if pin_old_payload else set())
+        store.release_serialized_reader_pins(pins)
     snapshot.close()
 
 

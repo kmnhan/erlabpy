@@ -895,16 +895,6 @@ class WorkspaceStore:
                 self._state = "open"
                 self._active[self._key(new_path)] = self
 
-    def reopen(self) -> None:
-        """Close and reopen the current file through the same store object."""
-        with self._write_lock, self._lock:
-            if self.conflicted:
-                raise WorkspaceStoreConflictError(
-                    f"Workspace store no longer owns its path: {self._path}"
-                )
-            self._close_handle()
-            self._open(create=False)
-
     def _reopen_after_file_operation(self) -> None:
         """Reopen the document after a file operation released its handle."""
 
@@ -1083,16 +1073,6 @@ class WorkspaceStore:
             return (path_key,)
         return (self._serialization_key(self._workspace_id, self._path), path_key)
 
-    @property
-    def serialized_object_ids(self) -> frozenset[str]:
-        """Return objects pinned by readers serialized in this process."""
-        return self.serialized_reader_pin_snapshot().object_ids
-
-    @property
-    def serialized_legacy_group_paths(self) -> frozenset[str]:
-        """Return old-format groups pinned by serialized readers."""
-        return self.serialized_reader_pin_snapshot().legacy_group_paths
-
     def serialized_reader_pin_snapshot(self) -> _SerializedReaderPinSnapshot:
         """Return the newest pin version for each exported reader target."""
         with self._active_lock:
@@ -1115,23 +1095,6 @@ class WorkspaceStore:
                 object_versions=object_versions,
                 legacy_group_versions=legacy_group_versions,
             )
-
-    @property
-    def has_serialized_readers(self) -> bool:
-        """Return whether this workspace has data pinned after serialization."""
-        with self._active_lock:
-            return any(
-                self._serialized_object_pins.get(key)
-                or self._serialized_legacy_group_pins.get(key)
-                for key in self._serialization_keys()
-            )
-
-    def clear_serialized_reader_pins(self) -> None:
-        """Release data pinned when this workspace's readers were serialized."""
-        with self._active_lock:
-            for key in self._serialization_keys():
-                self._serialized_object_pins.pop(key, None)
-                self._serialized_legacy_group_pins.pop(key, None)
 
     def release_serialized_reader_pins(
         self,
@@ -1450,7 +1413,7 @@ class WorkspaceStore:
                 del generation_root[name]
 
             reachable = set(self._object_leases)
-            reachable.update(self.serialized_object_ids)
+            reachable.update(self.serialized_reader_pin_snapshot().object_ids)
             for generation in retained:
                 reachable.update(self.manifest_object_ids(generation.manifest))
 
