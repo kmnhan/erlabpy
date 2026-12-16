@@ -625,11 +625,7 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
         _filter_name, func, kwargs = self.loader_options.checked_filter()
         if self._accepted_extension_parameters is not None:
             kwargs = self._accepted_extension_parameters
-        if selection.kind == "parsed_index":
-            selection = _migrate_legacy_file_data_selection(
-                path,
-                (func, kwargs, selection),
-            )
+        selection = _migrate_legacy_file_data_selection(path, (func, kwargs, selection))
         spec = _load_provenance_from_file_details(
             path, (func, kwargs, selection), cast_float64=cast_float64
         )

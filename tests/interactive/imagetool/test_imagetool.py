@@ -6794,7 +6794,7 @@ def test_select_dataarrays_dialog_collapses_single_child_datatree_paths(qtbot) -
 
 
 @pytest.mark.parametrize("tree", [False, True])
-def test_picker_and_replay_use_the_same_positions(qtbot, tree) -> None:
+def test_picker_and_replay_use_the_same_positions(qtbot, tree, monkeypatch) -> None:
     first = xr.Dataset(
         {
             "skip": xr.DataArray(0),
@@ -6814,6 +6814,17 @@ def test_picker_and_replay_use_the_same_positions(qtbot, tree) -> None:
     expected = [first.line, first.image, first.high]
     if tree:
         expected.append(second.image)
+    visited = []
+    variables = imagetool_load_source._selectable_file_variables
+
+    def record_variables(data):
+        for array, selection in variables(data):
+            visited.append(array)
+            yield array, selection
+
+    monkeypatch.setattr(
+        imagetool_load_source, "_selectable_file_variables", record_variables
+    )
     for index, (item, array) in enumerate(zip(selected, expected, strict=True)):
         assert item is prepared[index]
         xr.testing.assert_identical(item.data, array)
@@ -6821,6 +6832,7 @@ def test_picker_and_replay_use_the_same_positions(qtbot, tree) -> None:
             source, FileDataSelection(kind="parsed_index", value=index)
         )
         assert selection == item.selection
+        assert actual is visited[-1]
         xr.testing.assert_identical(actual, array)
     with pytest.raises(IndexError, match="out of range"):
         imagetool_load_source._select_loaded_file_data(

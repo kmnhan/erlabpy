@@ -1044,32 +1044,29 @@ def _migrate_legacy_file_data_selection(
     load_func: _LoadFunc,
 ) -> FileDataSelection:
     """Resolve a persisted parsed index against the selected loader output."""
+    loader, kwargs, selection = load_func
+    if selection.kind != "parsed_index":
+        return selection
     resolved = _resolve_load_func(load_func)
     if resolved is None:
         raise ValueError("Selected loader cannot be replayed")
-    if resolved.selection.kind != "parsed_index":
-        return resolved.selection
 
-    load_source = FileLoadSource(
-        path=str(file_path),
-        loader_label=resolved.loader_label,
-        loader_text=resolved.loader_text,
-        kwargs_text=resolved.kwargs_text,
-        replay_call=resolved.replay_call(),
-    )
     if resolved.kind == "extension_loader":
-        loader, kwargs, _selection = load_func
         if isinstance(loader, str):
             raise TypeError("Extension loader replay requires a callable")
         loaded = loader(file_path, **kwargs)
     else:
+        load_source = FileLoadSource(
+            path=str(file_path),
+            loader_label=resolved.loader_label,
+            loader_text=resolved.loader_text,
+            kwargs_text=resolved.kwargs_text,
+            replay_call=resolved.replay_call(),
+        )
         loaded = _load_file_source_object(load_source)
-    close = erlab.io.utils._take_file_closer(loaded)
-    try:
-        return _semantic_file_data_selection(loaded, resolved.selection)
-    finally:
-        if close is not None:
-            close()
+    data, selection = _select_loaded_file_data(loaded, selection)
+    data.close()
+    return selection
 
 
 def _processed_ndim_from_shape(shape: tuple[int, ...]) -> int:
@@ -1174,24 +1171,19 @@ def _select_replay_input(
     raise ValueError(f"Unsupported file data selection kind {selection.kind!r}")
 
 
-def _semantic_file_data_selection(
-    data: typing.Any,
-    selection: FileDataSelection,
-) -> FileDataSelection:
-    """Resolve a legacy parsed index to stable loader-output semantics."""
-    if selection.kind != "parsed_index":
-        return selection
-
-    index = typing.cast("int", selection.value)
+def _select_file_position(
+    data: typing.Any, index: int
+) -> tuple[xr.DataArray, FileDataSelection]:
+    """Keep the chosen array and the selection that identifies it on replay."""
     if isinstance(data, np.ndarray | xr.DataArray):
         if index != 0:
             raise IndexError("Selected file replay index is out of range for 1 array")
-        return FileDataSelection(kind="dataarray")
+        return _require_replay_dataarray(data), FileDataSelection(kind="dataarray")
     if isinstance(data, xr.Dataset | xr.DataTree):
         count = 0
-        for count, (_, variable) in enumerate(_selectable_file_variables(data), 1):
+        for count, item in enumerate(_selectable_file_variables(data), 1):
             if count == index + 1:
-                return variable
+                return item
         raise IndexError(
             f"Selected file replay index {index} is out of range for "
             f"{count} parsed arrays"
@@ -1203,8 +1195,9 @@ def _semantic_file_data_selection(
             f"Selected file replay index {index} is out of range for "
             f"{len(data)} parsed arrays"
         )
-    _require_replay_dataarray(data[index])
-    return FileDataSelection(kind="sequence_index", value=index)
+    return _require_replay_dataarray(data[index]), FileDataSelection(
+        kind="sequence_index", value=index
+    )
 
 
 def _load_file_source_object(
@@ -1267,8 +1260,10 @@ def _select_loaded_file_data(
     """Transfer the file handle to the selected array or close it on failure."""
     close = erlab.io.utils._take_file_closer(loaded)
     try:
-        selection = _semantic_file_data_selection(loaded, selection)
-        data = _select_replay_input(loaded, selection)
+        if selection.kind == "parsed_index":
+            data, selection = _select_file_position(loaded, selection.value)
+        else:
+            data = _select_replay_input(loaded, selection)
         if cast_float64:
             data = data.astype(np.float64)
         data.set_close(close)
