@@ -192,6 +192,10 @@ Section 53 keeps custom Python in code review and preserves the original
 input names and fixed selections in standalone exports after Refresh.
 Section 54 removes a duplicate input name from new tool references.
 Save As keeps hidden tools closed and preserves their selected data.
+[Section 55](#55-mixed-workspace-review) checks a released workspace and
+a current save in the same Manager. Figures retain the correct scan for
+Refresh. Closing a hidden MeshTool after Save As releases its plots safely.
+The file picker and Reload use one rule for variable order.
 
 ## Milestones
 
@@ -2551,10 +2555,10 @@ failures found in this review. Section 54 removes one redundant field.
 | Tool and figure data | The [released MeshTool cases](../../tests/interactive/imagetool/manager/workspace/test_released.py) need the output ID and accepted settings to update each result independently. A graph result reference selects a saved array. A standalone tool still needs that array. A [figure snapshot](../../src/erlab/interactive/_figurecomposer/_tool.py) can deliberately differ from the live tool until the user refreshes it. |
 | Tool input name | The [save validator](../../src/erlab/interactive/imagetool/manager/_workspace/_controller.py) uses `input_name` to find the approval for a selected input. Removing it before validation lost the reference in a signed child tool. Section 54 checks pending saves and imports and removes the duplicate **after** validation. |
 
-**Recovery only.** An injected positional index of 1 for a single
-DataArray becomes the only array in the [standalone reader](../../src/erlab/interactive/imagetool/_mainwindow.py).
-The Manager declines to infer a graph origin. Both accept index 0.
-No released writer was identified that needs the nonzero case.
+**Recovery only.** At this point the [standalone reader](../../src/erlab/interactive/imagetool/_mainwindow.py)
+treated an injected position of 1 as the only DataArray. The Manager
+declined to infer a graph origin. No known release wrote a nonzero
+position. [Section 55](#55-mixed-workspace-review) fixes this discrepancy.
 
 **Verification.** 1,077 distinct repository cases passed locally on
 PyQt6, including all 12 released workspace cases. Separate temporary
@@ -2644,12 +2648,137 @@ passed. Five file tests require Linux or Windows and were skipped on
 macOS. Qt tests used PyQt6. CI covers both bindings. Ruff, mypy, package
 imports, the test partition and 375 local links in this plan passed.
 
+### 55. Mixed workspace review
+
+A figure can show the correct saved image and still refresh from the
+wrong scan. To expose this error, give two scans the same window ID and
+shape, but different values. Import the second workspace with its figure
+hidden. Save the combined workspace, delete the imported file and reopen.
+Change the imported scan to 20 through 31, then refresh the figure.
+Before the fix, Refresh returned 100 through 111 from the other scan.
+
+**Workspace import.** The [Manager](../../src/erlab/interactive/imagetool/manager/_lineage.py)
+now updates the [figure recipe](../../src/erlab/interactive/_figurecomposer/_model/_state.py)
+and the references to its saved arrays together. It reserves IDs for
+missing sources even if only an embedded snapshot refers to them. An
+unrelated import can no longer make a closed source available for Refresh.
+The [figure tests](../../tests/interactive/imagetool/manager/figurecomposer/test_manager_gallery.py)
+cover both referenced and embedded data. Import must leave a hidden
+figure's saved revisions on disk. The [released workspace tests](../../tests/interactive/imagetool/manager/workspace/test_released.py)
+check both import orders with a missing input from 3.30.1.
+
+**Closing a workspace.** Saving a hidden MeshTool can leave resize events
+for its plot buttons. Replacing the workspace could then call a deleted
+Qt view. [MeshTool](../../src/erlab/interactive/_mesh.py) clears the plots
+while the view is still available. The [regression test](../../tests/interactive/test_mesh.py)
+delivers deferred deletions after saving the hidden tool.
+
+**Opening and reloading a file.** The [file reader](../../src/erlab/_provenance/_files.py)
+and [variable picker](../../src/erlab/interactive/imagetool/viewer_state.py)
+use the same variable order and dimension checks. The picker reuses the
+prepared inputs. Reload returns the selected variable and its name
+together. For a known xarray DataArray reader, position 0 identifies
+the only array without opening the file. Any other saved position stays
+unresolved. The [recovery cases](../../tests/interactive/imagetool/test_imagetool.py)
+check that a failed Reload closes the reader and keeps the saved values.
+A different file, loader, selection or set of arguments in the recorded
+history prevents the reader from replacing that history.
+
+**Schema version.** The [3.21 writer](https://github.com/kmnhan/erlabpy/blob/9437485807b365bad566ee84f3f27edd3942f4a3/src/erlab/interactive/imagetool/manager/_mainwindow.py#L2498)
+saved schema 3 with [h5netcdf](https://github.com/kmnhan/erlabpy/blob/9437485807b365bad566ee84f3f27edd3942f4a3/src/erlab/interactive/imagetool/manager/_mainwindow.py#L2746).
+That writer can store one integer as a one-element array. Treating
+NumPy's conversion warning as an error also prevented a reconstructed
+schema 4 file with a pending fit from reopening. The [format reader](../../src/erlab/interactive/imagetool/manager/_workspace/_format.py)
+now extracts the value once per lookup. Opening, saving, importing and
+repairing a figure use the same rule. The [format test](../../tests/interactive/imagetool/manager/workspace/test_format.py)
+checks the array form and rejects a version with more than one value.
+
+**Shift.** [PR #687](https://github.com/kmnhan/erlabpy/pull/687)
+keeps valid samples beside a NaN. Its implementation also retains the
+name of the scan when a named array supplies the offsets. This removes
+the need to rename the result again. The [replay test](../../tests/interactive/imagetool/test_replay_graph.py)
+shifts the first dimension by zero and minus one sample in two different
+columns. It compares both the replay and the exported Python with
+explicit values, coordinates, dimension order, name and units.
+
+**Saving and compaction.** The [workspace writer](../../src/erlab/interactive/imagetool/manager/_workspace/_arrays.py)
+uses a checksum to find matching arrays within one save. It checks
+the dimensions, coordinates, data types and variable attributes before
+sharing storage. Two views with the same start address, shape, data
+type and strides already refer to the same bytes. For other views,
+the writer compares the bytes in bounded blocks. The [storage tests](../../tests/interactive/imagetool/manager/workspace/test_storage.py)
+force checksum collisions, including signed zeros, different NaN
+payloads, transposed views and overlapping slices. No checksum goes
+into the file or affects code approval.
+
+The [revision reader](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py)
+can retain a displayed calculation's inputs without rebuilding its
+description. Editors still receive a private copy. The [store tests](../../tests/interactive/imagetool/manager/workspace/test_store.py)
+use the same snapshot of exported readers as Compact Workspace. If a
+second reader needs the data after the snapshot, the data stays in the file.
+
+**Retired paths.** Excluding changes from main, this review removed
+1,608 lines and added 442 in `src/`. The history panel now walks selected
+Qt rows once in tree order. It leaves unopened branches unloaded. Tests
+use the real history, clipboard, console, operation dialogs and Figure
+Composer providers. The socket tests disable local dispatch in their
+fixture. The application no longer needs a switch for tests. The
+storage tests check NumPy arrays directly.
+
+The [fit plot tests](../../tests/interactive/imagetool/manager/figurecomposer/test_fit_plot.py)
+enter invalid values in both plots before changing one source. They check
+that only errors for removed fit components disappear. The [details panel](../../src/erlab/interactive/imagetool/manager/_metadata.py)
+always schedules updates through the Manager's idle queue.
+The [refresh tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+check the links on both sides of a tool that has to wait for an input.
+
+The [extension controller](../../src/erlab/interactive/imagetool/manager/_extensions/_execution.py)
+retains the worker and checks its job when Qt delivers the result.
+The [extension tests](../../tests/interactive/imagetool/manager/test_extensions.py)
+exercise shutdown, input reuse and delayed delivery. The controller
+no longer holds a separate reference to each active job. It also drops
+the unused command to remove one queued job.
+
+**Mixed checks.** All 32 temporary integration cases passed. The cases
+used both import orders and [five files](../../tests/interactive/imagetool/manager/workspace/released/README.md)
+written by 3.27.3, 3.29.1 and 3.30.1. They included missing inputs,
+a slice, duplicate IDs and tool outputs. Each workflow checked
+the values or the approval decision.
+
+- Close the scan behind a filtered Sort By and Coarsen group. Delete the
+  original workspace files. Reopen the combined result twice and run
+  Copy Full Code. Export an ImageTool, delete the combined files and run
+  its Python with the original scan.
+- Compare the accepted mesh and corrected scan before and after reopening.
+  Check the exported calculations after moving the outputs to the top
+  level. Check Fit2D parameters and standard errors in Figure Composer
+  before and after Refresh.
+- Import open and hidden figures. Check the next source as well as the
+  saved image. Remove a source and repeat with an unrelated scan.
+- Check signed and unsigned scripts in both orders before and after
+  Save As. Verify that review covers the new locations and that saving
+  after approval lets the combined file reopen without another review.
+
+The [approval tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py)
+check a script on a closed input. When the signed workspace opens first,
+adding the data from 3.30.1 leaves the script at its approved location.
+In reverse order, the imported script receives a new revision ID. That
+changes the signed record, so the Manager requires review. Unsigned code
+stays paused in both orders. This review leaves the approval rules intact.
+
+**Verification.** 8,773 repository cases passed locally. The Qt cases
+used PyQt6. Five file cases require Linux or Windows. This count
+excludes the temporary checks and repeated runs. Ruff, mypy, package imports,
+the test partition and 402 local links passed. CI checks PyQt6 and
+PySide6. See the [measurements](#measurements-for-section-55).
+
 ### Next compatibility work
 
-Before changing the default format, import a released workspace and a
-new save into the same Manager. Close the sources, save and reopen.
-Check the accepted tool results, exported code and approval records.
-Keep invalid positional indices in recovery coverage.
+Workspace schema 7 remains the default. Standalone files still contain
+their data and accepted results. The next decision is which released
+applications must be able to open new saves. Test those readers before
+removing records that they use. Continue to open files from supported
+releases. Development builds have no compatibility guarantee.
 
 ## Review priorities
 
@@ -2816,10 +2945,12 @@ the available records cannot prove what a calculation used.
 
 Use the [first audit](#37-compatibility-retirement-audit) and the
 [remaining reader review](#52-remaining-compatibility-retirement-review) to
-retire one writer at a time. Before changing the defaults, check that a
-new save and a workspace from a released version can coexist in one
-Manager. Recheck the affected fixtures, approval decisions and measurements
-as each reader moves to the graph.
+retire one writer at a time. The [mixed workspace review](#55-mixed-workspace-review)
+checks the current reader in both import orders. This establishes that it
+can combine the tested saves. An older reader can still need a description
+or array that the graph can reconstruct. Check that reader before removing
+a writer. Repeat the affected fixture, approval and resource checks when
+a reader changes.
 
 ## Verification and handoff
 
@@ -2856,6 +2987,78 @@ keeps that workload open. Measure new behavior by scaling and work performed.
 | Live updates | Grow both grids with filtering and Auto on and off. Report throughput, median, tail and worst cursor gaps. Coalesce superseded work and bound queued data. |
 | Persistence and release | Repeat save, reopen, refresh, cancel, failure and close in one process. Count unique buffers, reachable payloads, compacted file size, jobs and handles. Check peak and settled memory across processes. Retained resources must stabilize and release with the last owner. |
 | Registered extensions | Measure cold startup, warm reuse, active footprint and release separately. Start the worker on demand. Reuse it while settings match. Release it after five idle seconds or when its last owner closes. |
+
+### Measurements for section 55
+
+Compare main (`1e1a65303`), section 54 (`53231cc5b`) and the
+reviewed code (`8cf63844a`) before the schema attribute fix. Use the
+[benchmark setup](../../scripts/benchmarks/provenance/README.md)
+on the M1 Pro with 16 GiB of memory, Python 3.14.3 and offscreen PyQt6.
+The tables give the median and range across fresh processes.
+
+**History.** Create 800 items in the Manager history widget. Start a
+new root every fifth item and add the other four as successive children.
+Select the first 1, 5 or 800 items in reverse order. Check that
+`_selected_derivation_items()` returns those items in tree order. Time
+only that call with `timeit.repeat`. Use three repeats of 20 calls for
+the smaller selections and three single calls for all rows. Take the
+median per call. Repeat in three processes per revision. The
+[selection test](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
+also checks that selecting a row does not load its children.
+
+| Selection | Main | Section 54 | Section 55 |
+| --- | ---: | ---: | ---: |
+| Order 1 row, ms | 0.1907 (0.1886–0.2020) | 0.1901 (0.1883–0.2017) | 0.0005 (0.0005–0.0005) |
+| Order 5 rows, ms | 0.9629 (0.9447–1.0245) | 0.9588 (0.9484–0.9743) | 0.0188 (0.0187–0.0188) |
+| Order 800 rows, ms | 158.63 (156.56–169.67) | 157.16 (155.35–164.80) | 0.22 (0.22–0.23) |
+
+**Workspace.** Run the [persistence probe](../../scripts/benchmarks/provenance/persistence.py)
+with `--cycles 18 --footprint`. Alternate the three revisions in the order
+55, 54, main three times, then repeat in reverse order. Each process
+contributes its median time over 18 cycles after warm-up, its peak
+resident set size (RSS) and its final physical footprint after close.
+
+| Workload | Main | Section 54 | Section 55 |
+| --- | ---: | ---: | ---: |
+| Save, ms | 107.01 (100.34–110.73) | 108.17 (101.24–118.13) | 108.55 (101.64–113.73) |
+| Reopen, ms | 310.79 (297.59–324.48) | 307.49 (292.24–326.36) | 315.33 (289.55–327.74) |
+| Refresh, ms | 16.86 (15.54–17.55) | 11.85 (10.74–12.59) | 11.86 (10.63–12.33) |
+| Retry, ms | 30.99 (30.39–31.66) | 31.09 (28.27–32.24) | 27.66 (26.33–30.76) |
+| Peak RSS, MiB | 490.74 (469.97–565.02) | 466.23 (464.94–508.61) | 481.12 (464.78–503.19) |
+| Final footprint, MiB | 379.14 (376.45–489.20) | 379.66 (371.14–386.89) | 379.76 (376.67–383.00) |
+| Compacted bytes, range | 2,343,141–2,343,197 | 2,336,593–2,336,643 | 2,336,593–2,336,643 |
+
+Across the 324 measured cycles, each close released all tracked
+arrays, revisions and jobs. Each compacted file kept four objects.
+Section 55 ended every cycle with 37 open file descriptors. The
+median footprint after close differed from section 54 by 0.10 MiB.
+
+Median reopen time rose by 7.84 ms and median peak RSS rose by 14.89 MiB
+from section 54. The ranges overlap for both measures, as they do
+for save time. These runs cannot establish a slowdown or an increase
+in retained memory. Refresh remained faster than on main in every
+process. The history timings cover selection order alone.
+
+After the schema reader change (`a9a3668e2`), three more processes
+completed 18 cycles each. The median times were 100.16 ms to save,
+288.85 ms to reopen, 10.80 ms for Refresh and 27.26 ms to retry.
+The median footprint after close was 376.20 MiB. All 54 cycles
+released the tracked arrays, revisions and jobs. These extra runs
+are separate from the paired comparison.
+
+**Extension lifecycle.** Alternate sections 54 and 55 three times with
+the [extension probe](../../scripts/benchmarks/provenance/extensions.py).
+Each process checks the first calculation and 25 warm calls, then checks
+worker exit after idle time and when the last owner closes.
+
+| Measurement | Section 54 | Section 55 |
+| --- | ---: | ---: |
+| First call, ms | 1020.03 (993.50–1091.53) | 963.95 (958.06–989.62) |
+| Warm call, ms | 3.72 (3.53–4.26) | 3.08 (2.94–3.35) |
+| Active footprint increase, MiB | 153.55 (152.08–153.80) | 153.27 (153.13–153.41) |
+| Footprint change after close, MiB | −0.03 (−10.75 to −0.02) | 0.20 (−10.94 to 0.22) |
+| Exit while idle, s | 5.31 (5.28–5.33) | 5.32 (5.28–5.33) |
+| Exit on close, s | 0.28 (0.28–0.31) | 0.31 (0.28–0.33) |
 
 ### Measurements for section 36
 
