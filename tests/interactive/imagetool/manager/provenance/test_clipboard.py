@@ -1550,6 +1550,18 @@ def _reopen_history(sender, result, workspace, *, omit_all=False, omit_revision=
     return node
 
 
+def _application_rows(sender):
+    tree = sender.metadata_derivation_list
+    rows = []
+    for index in range(tree.conceptual_count()):
+        item = tree.conceptual_item(index)
+        assert item is not None
+        row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+        if isinstance(row, _ProvenanceDisplayRow) and row.application_id:
+            rows.append(index)
+    return rows
+
+
 def _replay_full_copy(sender, target, monkeypatch):
     copied = []
     with monkeypatch.context() as patch:
@@ -1746,14 +1758,7 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
         xr.testing.assert_identical(
             full["coarsened"], sorted_target.coarsen(z=2, boundary="trim").mean()
         )
-        tree = sender.metadata_derivation_list
-        rows = []
-        for index in range(tree.conceptual_count()):
-            item = tree.conceptual_item(index)
-            assert item is not None
-            row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
-            if isinstance(row, _ProvenanceDisplayRow) and row.application_id:
-                rows.append(index)
+        rows = _application_rows(sender)
         assert len(rows) == 3
         select_metadata_rows(sender, rows[:2])
         selected, payload = _replay_selected_copy(sender, target)
@@ -1764,6 +1769,94 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
         index = receiver.add_imagetool(window(target), show=False)
         xr.testing.assert_identical(
             _paste_copied_steps(receiver, index, payload), sorted_target
+        )
+
+
+@pytest.mark.parametrize("omit_history", [False, True], ids=["saved", "graph-only"])
+def test_copy_reopened_kspace_group_without_following_thin(
+    qtbot, anglemap, manager_context, tmp_path, omit_history
+) -> None:
+    from erlab.interactive.imagetool.dialogs import KspaceConversionDialog, ThinDialog
+
+    scan = anglemap.isel(alpha=slice(4), beta=slice(5), eV=slice(3)).rename("scan")
+    target = scan.copy(data=scan.data + 100).assign_coords(hv=41.0).rename("target")
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    def calibrate(data):
+        prepared = data.copy(deep=True)
+        prepared.kspace.analyzer_work_function = 4.7
+        prepared.kspace.set_normal(alpha=1.0, beta=-2.0, delta=0.0)
+        return prepared
+
+    expected = calibrate(target).kspace.convert(jacobian=True)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        dialog = KspaceConversionDialog(sender.get_imagetool(index).slicer_area)
+        qtbot.addWidget(dialog)
+        dialog._offset_spins["wf"].setValue(4.7)
+        dialog._set_normal_emission_spins((1.0, -2.0))
+        dialog.jacobian_check.setChecked(True)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        result = sender._node_for_target(1).uid
+        thin = ThinDialog(sender.get_imagetool(result).slicer_area)
+        qtbot.addWidget(thin)
+        thin.restore_transform_operation(
+            ThinOperation(mode="per_dim", factors={"eV": 2})
+        )
+        set_transform_launch_mode(thin, "replace")
+        thin.accept()
+        assert thin.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+        node = _reopen_history(
+            sender, result, tmp_path / "kspace.itws", omit_all=omit_history
+        )
+        rows = _application_rows(sender)
+        assert len(rows) == 4
+        select_metadata_rows(sender, rows[:2])
+        replay, _ = _replay_selected_copy(sender, target.copy(deep=True))
+        xr.testing.assert_identical(replay["data"], calibrate(target))
+        partial = manager_details_panel._provenance_step_clipboard_payload(
+            QtWidgets.QApplication.clipboard().mimeData()
+        )
+        assert partial is not None
+        assert [op.op for op in partial.operations] == [
+            "kspace_work_function",
+            "kspace_set_normal",
+        ]
+        assert all(op.group is None for op in partial.operations)
+
+        select_metadata_rows(sender, rows[:-1])
+        replay, payload = _replay_selected_copy(sender, target.copy(deep=True))
+        xr.testing.assert_identical(replay["converted"], expected)
+        assert node.imagetool is None
+
+    with manager_context() as receiver:
+        index = receiver.add_imagetool(window(target), show=False)
+        source = receiver._node_for_target(index).uid
+        result = receiver._operations.submit(
+            RenameOperation(name="target"),
+            {"data": Follow(source)},
+            placement="detach",
+            make_window=window,
+            output_name="renamed",
+        )
+        pasted = _paste_copied_steps(
+            receiver, receiver._node_for_target(result).index, payload
+        )
+        xr.testing.assert_identical(pasted, expected)
+        graph = receiver._operations.graph
+        assert len(graph.operation_group(result, graph.source_revision(result))) == 3
+        changed = target.copy(data=target.data + 50).assign_coords(hv=52.0)
+        receiver.get_imagetool(source).slicer_area.replace_source_data(changed)
+        graph.refresh(result)
+        xr.testing.assert_identical(
+            receiver._node_for_target(result).current_source_data(),
+            calibrate(changed).kspace.convert(jacobian=True),
         )
 
 

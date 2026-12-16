@@ -45,6 +45,7 @@ from erlab._provenance._model import (
     full_data,
     public_data,
     script,
+    stamp_operation_group,
 )
 from erlab._provenance._operations import (
     CoarsenOperation,
@@ -5263,9 +5264,13 @@ def test_imported_replacement_history_follows_the_imported_scan(
 
 @pytest.mark.parametrize("transfer", ["duplicate", "import"])
 @pytest.mark.parametrize("role", ["source", "displayed"])
-@pytest.mark.parametrize("omit_history", [False, True])
+@pytest.mark.parametrize(
+    ("omit_history", "grouped"),
+    [(False, False), (True, False), (True, True)],
+    ids=["saved", "graph", "graph-group"],
+)
 def test_transferred_transform_history_keeps_the_recorded_input(
-    manager_context, tmp_path, transfer, role, omit_history
+    manager_context, tmp_path, transfer, role, omit_history, grouped
 ) -> None:
     scan = xr.DataArray(
         np.arange(24.0).reshape(4, 6),
@@ -5278,6 +5283,8 @@ def test_transferred_transform_history_keeps_the_recorded_input(
     coarsen = CoarsenOperation(
         dim={"y": 2}, boundary="exact", side="left", coord_func="mean", reducer="mean"
     )
+    if grouped:
+        sort, coarsen = stamp_operation_group((sort, coarsen), kind="sorted_coarsen")
 
     def expected(data):
         if role == "displayed":
@@ -5331,8 +5338,15 @@ def test_transferred_transform_history_keeps_the_recorded_input(
         assert len(rows) == 2
         editor = manager._provenance_edit_controller
         first, last = [editor._display_spec_for_row(child, row) for row in rows]
-        assert first.operations == (sort,)
-        assert first.active_name == "sorted_data"
+        if grouped:
+            assert first == last
+            assert first.operations == (sort, coarsen)
+        else:
+            assert first.operations == (sort,)
+            assert first.active_name == "sorted_data"
+            assert last.operations == (coarsen,)
+            assert last.replay_inputs[0].revision_id == rows[0].application_id
+        assert last.active_name == "coarse_scan"
         operand = first.replay_inputs[0]
         assert operand.revision_id == (
             graph.source_revision(copied.uid)
@@ -5342,10 +5356,8 @@ def test_transferred_transform_history_keeps_the_recorded_input(
         assert operand.data_role == role
         if not omit_history:
             assert operand.node_uid == copied.uid
-        assert last.operations == (coarsen,)
-        assert last.active_name == "coarse_scan"
-        assert last.replay_inputs[0].revision_id == rows[0].application_id
 
+        original = graph.source_revision(result)
         updated = scan + 100
         area = manager.get_imagetool(1).slicer_area
         area.replace_source_data(updated)
@@ -5353,6 +5365,7 @@ def test_transferred_transform_history_keeps_the_recorded_input(
         graph.refresh(child_id)
         assert manager._operations.output_name(child_id) == "coarse_scan"
         xr.testing.assert_identical(child.current_source_data(), expected(updated))
+        assert graph.source_revision(result) == original
         xr.testing.assert_identical(
             manager._child_node(result).current_source_data(), expected(scan)
         )

@@ -372,14 +372,16 @@ class DataRevision:
 
     @property
     def history_output_name(self) -> str | None:
-        """Return the default name for an independent, single-input step."""
+        """Return the default result name for a step or the end of a group."""
         producer = self.producer
         if (
             isinstance(producer, Application)
-            and producer.operation.group is None
             and len(producer.inputs) == 1
             and producer.inputs[0][0] == "data"
         ):
+            marker = producer.operation.group
+            if marker is not None and marker.index != marker.size - 1:
+                return None
             return producer.operation._recorded_output_name()
         return None
 

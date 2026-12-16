@@ -1981,9 +1981,18 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
         xr.testing.assert_identical(graph.data(result), expected)
         ids = graph.operation_group("cut", result_step)
         assert len(ids) == len(expected_group)
+        if not ids:
+            return ids
+        applications, name = graph.history_block(result_step)
+        assert tuple(item.operation for item in applications) == expected_group
+        assert applications[0].inputs == (("data", source_id),)
+        assert name == "derived"
         for key, operation in zip(reversed(ids), reversed(expected_group), strict=True):
             assert graph.operation_group("cut", key) == ids
-            assert graph.history_output_name(key) is None
+            assert graph.editable_applications("cut", key) == applications
+            if key != ids[-1]:
+                assert graph.history_block(key) is None
+                assert graph.history_output_name(key) is None
             assert key == result_step
             applied = graph.revision(key).producer
             assert applied.operation == operation
@@ -2006,16 +2015,105 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
                 [HistoryChange("cut", first, "edit", group_operations=invalid)]
             )
     assert graph.revision_ids == before
-    graph.change_history([HistoryChange("cut", first, "edit", group_operations=long)])
+    graph.change_history([graph.operation_change("cut", first, long)])
     assert graph.is_stale("cut")
-    check(original[2::2].rename("edited"), start, long)
+    previous = check(original[2::2].rename("edited"), start, long)
     graph.refresh("cut")
     assert not graph.is_stale("cut")
+    # The dialog opened before Refresh. Its edit cannot replace the new group.
+    with pytest.raises(ValueError, match="Reopen the editor"):
+        graph.change_history([graph.operation_change("cut", previous[1], short)])
     ids = check(updated[2::2].rename("edited"), "updated", long)
-    graph.change_history([HistoryChange("cut", ids[1], "edit", group_operations=short)])
+    graph.change_history([graph.operation_change("cut", ids[1], short)])
     ids = check(updated[1:].rename("cut"), "updated", short)
     graph.change_history([HistoryChange("cut", ids[0], "delete")])
     check(updated, "updated", ())
+
+
+@pytest.mark.parametrize(("accepted", "pending"), [(3, 2), (2, 3), (1, 3), (3, 1)])
+def test_pending_tool_setup_keeps_displayed_group_and_next_input(
+    graph, accepted, pending
+):
+    from erlab._provenance._model import stamp_operation_group
+    from erlab._provenance._operations import (
+        IselOperation,
+        RenameOperation,
+        ThinOperation,
+    )
+
+    def group(size):
+        steps = (
+            ThinOperation(mode="global", factor=2),
+            IselOperation(kwargs={"x": slice(1, None)}),
+            RenameOperation(name="cut"),
+        )
+        return stamp_operation_group(steps[-size:], kind="selection")
+
+    scan = xr.DataArray(np.arange(12), dims="x")
+    graph.add_source("original", scan)
+    graph.add_source("next", scan + 100)
+    first, *rest = group(accepted)
+    graph.submit({"cut": Recipe.bind(first, Follow("original"))}, then=rest)
+    result = graph.current_revision("cut")
+    ids = graph.operation_group("cut", result)
+    assert len(ids) == accepted
+
+    graph.update_tool_output("cut", group(pending), {"data": Follow("next")})
+    assert graph.is_stale("cut")
+    applications, _ = graph.history_block(result)
+    assert set(graph.editable_history("cut")) == set(ids)
+    for key in ids:
+        assert graph.operation_group("cut", key) == ids
+        assert graph.editable_applications("cut", key) == applications
+
+    graph.change_history([graph.operation_change("cut", ids[0], group(2))])
+    expected = scan[1:].rename("cut")
+    xr.testing.assert_identical(graph.data(graph.current_revision("cut")), expected)
+    assert graph.followed_entries("cut") == {"next"}
+    xr.testing.assert_identical(graph.data(graph.refresh("cut")), expected + 100)
+
+
+def test_group_membership_follows_recorded_steps_on_each_branch(graph):
+    from erlab._provenance import EarlierStep, HistoryChange
+    from erlab._provenance._model import stamp_operation_group
+    from erlab._provenance._operations import IselOperation, RenameOperation
+
+    select, rename = stamp_operation_group(
+        (
+            IselOperation(kwargs={"x": slice(None, None, -1)}),
+            RenameOperation(name="reversed"),
+        ),
+        kind="selection",
+    )
+    # Two applications of the same marked operations feed one calculation.
+    branches = []
+    for name, offset in (("left", 0), ("right", 10)):
+        source = f"{name}_scan"
+        graph.add_source(source, xr.DataArray(np.arange(4) + offset, dims="x"))
+        graph.submit({name: Recipe.bind(select, Follow(source))}, then=(rename,))
+        last = graph.current_revision(name)
+        first = graph.revision(last).producer.inputs[0][1]
+        branches.append((first, last))
+    left, right = branches
+    graph.derive(
+        "total", Recipe.bind(Add(), EarlierStep(left[1]), other=EarlierStep(right[1]))
+    )
+    for branch in branches:
+        for member in branch:
+            assert graph.operation_group("total", member) == branch
+    graph.change_history([HistoryChange("total", left[0], "delete")])
+    assert graph.operation_group("total", right[0]) == right
+    np.testing.assert_array_equal(graph.data(graph.current_revision("total")), [13] * 4)
+
+    # Matching markers cannot join two independently managed entries.
+    graph.derive("start", Recipe.bind(select, Follow("left_scan")))
+    end = graph.derive("end", Recipe.bind(rename, Follow("start")))
+    assert graph.history_block(end) is None
+    assert graph.operation_group("end", end) == ()
+    with pytest.raises(ValueError, match="operation group"):
+        graph.editable_applications("end", end)
+    with pytest.raises(ValueError, match="operation group"):
+        graph.change_history([HistoryChange("end", end, "delete")])
 
 
 def test_reload_from_memory_keeps_the_source_checkpoint(graph):

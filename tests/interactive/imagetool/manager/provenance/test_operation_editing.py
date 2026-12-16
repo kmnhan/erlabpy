@@ -35,6 +35,7 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AffineCoordOperation,
     AssignAttrsOperation,
+    AssignScalarCoordOperation,
     ConcatOperation,
     DenoiseOperation,
     DivideByCoordOperation,
@@ -2642,9 +2643,14 @@ def test_manager_bound_shift_edit_rejects_invalid_dialog_selection(
 
 
 @pytest.mark.parametrize(
-    ("initial_override", "edited_override"),
-    [(True, True), (False, True), (True, False)],
-    ids=["keep-hv", "add-hv", "remove-hv"],
+    ("initial_override", "edited_override", "operation_type", "focus"),
+    [
+        (True, True, AssignScalarCoordOperation, "input_coordinates"),
+        (True, False, KspaceWorkFunctionOperation, "work_function"),
+        (False, True, KspaceSetNormalOperation, "normal_emission"),
+        (False, False, KspaceConvertOperation, "bounds_resolution"),
+    ],
+    ids=["keep-hv", "remove-hv-conflict", "add-hv-conflict", "use-scan-hv"],
 )
 def test_native_kspace_edit_and_delete_keep_following_transform(
     qtbot,
@@ -2654,6 +2660,8 @@ def test_native_kspace_edit_and_delete_keep_following_transform(
     anglemap,
     initial_override,
     edited_override,
+    operation_type,
+    focus,
 ):
     scan = anglemap.isel(alpha=slice(4), beta=slice(5), eV=slice(3)).rename("scan")
 
@@ -2695,7 +2703,7 @@ def test_native_kspace_edit_and_delete_keep_following_transform(
 
         monkeypatch.setattr(controller, "_show_failed", fail)
 
-        def conversion_row(operation_type):
+        def conversion_row(member_type):
             manager._set_metadata_node(child)
             return next(
                 row
@@ -2703,7 +2711,7 @@ def test_native_kspace_edit_and_delete_keep_following_transform(
                 if row.application_id is not None
                 and isinstance(
                     graph.revision(row.application_id).producer.operation,
-                    operation_type,
+                    member_type,
                 )
             )
 
@@ -2724,6 +2732,24 @@ def test_native_kspace_edit_and_delete_keep_following_transform(
         workspace = manager._workspace_controller
         path = tmp_path / "stale-momentum.itws"
         workspace.saving._save_workspace_document(path)
+        thin_id = graph.source_revision(uid)
+        ((_, converted),) = graph.revision(thin_id).producer.inputs
+        group = graph.operation_group(uid, converted)
+        if initial_override != edited_override:
+            # Change the group length with conflicting descriptions on disk.
+            extra = AssignAttrsOperation(attrs={"sample": "unrelated"})
+            members = tuple(graph.revision(key).producer.operation for key in group)
+            manifest = _current_workspace_manifest(path)
+            for record in manifest["provenance_revisions"]:
+                if record["revision_id"] in group:
+                    # Even a description with a matching suffix cannot add a step.
+                    other = (
+                        full_data(extra, *members)
+                        if record["revision_id"] == converted
+                        else full_data(extra)
+                    )
+                    record["provenance_spec"] = other.model_dump(mode="json")
+            _publish_workspace_manifest(path, manifest)
         assert workspace.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -2734,14 +2760,23 @@ def test_native_kspace_edit_and_delete_keep_following_transform(
         xr.testing.assert_identical(
             child.current_source_data(), expected(scan, 4.7, initial_override)
         )
-        row = conversion_row(
-            KspaceWorkFunctionOperation
-            if initial_override
-            else KspaceSetNormalOperation
+        manager._set_metadata_node(child)
+        rows = [item for item in child.derivation_display_rows if item.application_id]
+        assert [item.application_id for item in rows] == [*group, thin_id]
+        for member in rows[:-1]:
+            assert controller.can_edit_row(member) == (True, "")
+            assert controller.can_revert_row(member)[0] == (
+                member.application_id == converted
+            )
+        focused = []
+        monkeypatch.setattr(
+            imagetool_dialogs.KspaceConversionDialog,
+            "focus_operation_group_control",
+            lambda _editor, control: focused.append(control),
         )
-        assert controller.can_edit_row(row) == (True, "")
 
         def edit(editor):
+            assert focused == [focus]
             assert editor.is_provenance_edit_mode
             xr.testing.assert_identical(editor.data, scan)
             assert editor._input_coordinates_widget.resolved_values["hv"] == (
@@ -2758,7 +2793,7 @@ def test_native_kspace_edit_and_delete_keep_following_transform(
             return editor.result()
 
         monkeypatch.setattr(imagetool_dialogs.KspaceConversionDialog, "exec", edit)
-        controller.edit_row(row)
+        controller.edit_row(conversion_row(operation_type))
         assert graph.is_stale(uid)
         xr.testing.assert_identical(
             child.current_source_data(), expected(scan, 4.1, edited_override)

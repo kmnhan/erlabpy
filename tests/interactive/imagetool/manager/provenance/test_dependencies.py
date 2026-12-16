@@ -42,6 +42,7 @@ from erlab._provenance._model import (
     script_input_dependency_refs,
     script_inputs_dependency_refs,
     selection,
+    stamp_operation_group,
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
@@ -53,6 +54,7 @@ from erlab._provenance._operations import (
     QSelAggregationOperation,
     QSelOperation,
     ScriptCodeOperation,
+    TransposeOperation,
     UniformInterpolationOperation,
 )
 from erlab.interactive import _persistence_constants
@@ -7819,8 +7821,9 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         xr.testing.assert_identical(pinned.slicer_area.displayed_data, saved)
 
 
+@pytest.mark.parametrize("grouped", [False, True], ids=["selection", "group"])
 def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
-    manager_context, tmp_path, monkeypatch
+    manager_context, tmp_path, monkeypatch, grouped
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
@@ -7833,6 +7836,17 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
     )
     grid = scan.isel(x=[1, 3, 4], y=[0, 2]).rename("grid")
     changed = grid.assign_coords(x=[0.5, 1.5, 3.5])
+    crop = IselOperation(kwargs={"x": slice(0, 2)})
+    suffix = (
+        stamp_operation_group((crop, TransposeOperation()), kind="selection")
+        if grouped
+        else (crop,)
+    )
+
+    def selected_scan(target):
+        selected = scan.interp_like(target).isel(x=slice(0, 2))
+        return selected.T if grouped else selected
+
     with manager_context() as manager:
         for data in (scan, grid):
             manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
@@ -7846,10 +7860,10 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
             input_names=("counts", "coordinates"),
         )
         # Replace Current pins the original scan. Only the grid follows a window.
-        old = scan.interp_like(grid).isel(x=slice(0, 2))
+        old = selected_scan(grid)
         source.replace_with_detached_data(
             old,
-            spec.append_operations(IselOperation(kwargs={"x": slice(0, 2)})),
+            spec.append_operations(*suffix),
             replay_source_data=scan,
         )
         manager.get_imagetool(1).slicer_area.replace_source_data(changed)
@@ -7876,9 +7890,10 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
             assert graph.is_stale(result.uid)
             assert graph.followed_entries(result.uid) == {target.uid}
             bindings = [binding for _, binding, _ in graph.input_bindings(result.uid)]
-            assert isinstance(bindings[0], EarlierStep)
-            assert isinstance(bindings[1], Pin)
-            assert bindings[2] == Follow(target.uid)
+            assert len(bindings) == len(suffix) + 2
+            assert all(isinstance(item, EarlierStep) for item in bindings[:-2])
+            assert isinstance(bindings[-2], Pin)
+            assert bindings[-1] == Follow(target.uid)
 
         combined = tmp_path / "combined.itws"
         controller.saving._save_workspace_document(combined)
@@ -7896,9 +7911,16 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
 
         def check_result(target):
-            expected = scan.interp_like(target).isel(x=slice(0, 2))
+            expected = selected_scan(target)
             xr.testing.assert_identical(
                 result_window.slicer_area.displayed_data, expected
+            )
+            # The imported selection must keep the two-input step that precedes it.
+            rows = [row for row in second.derivation_display_rows if row.application_id]
+            assert len(rows) == len(suffix) + 1
+            assert isinstance(
+                graph.revision(rows[0].application_id).producer.operation,
+                InterpolationFromInputOperation,
             )
             inputs = {}
 

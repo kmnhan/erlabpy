@@ -39,7 +39,7 @@ from erlab._provenance._graph import (
     CheckpointStep,
     EvaluatedPreview,
     PreviewInput,
-    is_unary_group,
+    recorded_group,
 )
 from erlab._provenance._model import (
     FileDataSelection,
@@ -1485,30 +1485,10 @@ class _ManagedOperations:
             return spec
         if not isinstance(producer, Application) or not isinstance(bindings, Recipe):
             raise TypeError("The Manager expected an evaluated operation")
-        # History and clipboard editors need the complete conversion in one
-        # scope. Keep the exact graph edges, including the first scan binding.
-        operations = [producer.operation]
-        marker = producer.operation.group
-        if marker is not None and marker.size > 1 and marker.index == marker.size - 1:
-            first, setup = producer, bindings
-            while len(operations) < marker.size and isinstance(
-                setup.inputs[0][1], EarlierStep
-            ):
-                parent = earlier.get(first.inputs[0][1])
-                if parent is None:
-                    break
-                prior, previous = parent[0].producer, parent[1]
-                if not isinstance(prior, Application) or not isinstance(
-                    previous, Recipe
-                ):
-                    break
-                operations.append(prior.operation)
-                first, setup = prior, previous
-            operations.reverse()
-            if is_unary_group(operations):
-                producer, bindings = first, setup
-            else:
-                operations = [producer.operation]
+        group = recorded_group(producer, bindings, earlier.get)
+        result = producer.operation
+        if group:
+            producer, bindings = group[0]
         by_slot = dict(bindings.inputs)
         inputs = []
         for name, input_id in producer.inputs:
@@ -1544,10 +1524,10 @@ class _ManagedOperations:
                 operation=producer.operation,
                 input_bindings={slot: slot for slot, _ in producer.inputs[1:]},
             ),
-            *(ReplayStep(operation=operation) for operation in operations[1:]),
-            start_label=operations[-1].derivation_label(),
+            *(ReplayStep(operation=member.operation) for member, _ in group[1:]),
+            start_label=result.derivation_label(),
             # Editing a tuple selection can change the result from corrected to mesh.
-            active_name=operations[-1].preferred_replay_output_name() or output_name,
+            active_name=result.preferred_replay_output_name() or output_name,
             script_inputs=inputs,
             primary_input="data",
         )

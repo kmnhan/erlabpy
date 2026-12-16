@@ -441,6 +441,7 @@ class _OwnedApplication:
     applied: Application
     future: Recipe
     earlier: dict[str, EarlierStep]
+    pending_group_input: Binding | None
 
 
 @dataclass(frozen=True)
@@ -481,6 +482,62 @@ def is_unary_group(
     if any(not op.live_applicable or op.input_slots() for op in operations):
         return False
     return operation_group_range(operations, 0, kind=kind) == (0, len(operations))
+
+
+_Member = typing.TypeVar("_Member")
+
+
+def _group_members(
+    last: _Member,
+    operation: Callable[[_Member], ToolProvenanceOperation],
+    previous: Callable[[_Member], _Member | None],
+) -> tuple[_Member, ...]:
+    """Resolve one complete group along its recorded data edges, in execution order.
+
+    Copies can share marker IDs. Follow the actual branch, keeping each member's
+    own pending bindings when planning an edit.
+    """
+    marker = operation(last).group
+    if marker is None or marker.index != marker.size - 1:
+        return ()
+    members = [last]
+    while len(members) < marker.size:
+        parent = previous(members[-1])
+        if parent is None:
+            return ()
+        members.append(parent)
+    members.reverse()
+    if not is_unary_group(tuple(map(operation, members))):
+        return ()
+    return tuple(members)
+
+
+def recorded_group(
+    result: Application,
+    recipe: Recipe,
+    lookup: Callable[[str], tuple[DataRevision, Recipe | FileLoad] | None],
+) -> tuple[tuple[Application, Recipe], ...]:
+    """Read a group from staged or published revisions without opening checkpoints."""
+
+    def previous(
+        member: tuple[Application, Recipe],
+    ) -> tuple[Application, Recipe] | None:
+        applied, binding = member
+        if not isinstance(binding._captured.inputs[0][1], EarlierStep):
+            return None
+        parent = lookup(applied.inputs[0][1])
+        if parent is None:
+            return None
+        revision, source = parent
+        if not isinstance(revision.producer, Application) or not isinstance(
+            source, Recipe
+        ):
+            return None
+        return revision.producer, source
+
+    return _group_members(
+        (result, recipe), lambda member: member[0].operation, previous
+    )
 
 
 @dataclass(frozen=True)
@@ -730,14 +787,46 @@ class ProvenanceGraph:
     def revision(self, revision_id: str) -> DataRevision:
         return copy.deepcopy(self._revisions[revision_id].record)
 
-    def history_output_name(self, revision_id: str) -> str | None:
-        """Check the recorded operation without copying it or reading its array."""
+    def _history_record(self, revision_id: str) -> tuple[DataRevision, Recipe] | None:
         stored = self._revisions.get(revision_id)
         # Accepted tool previews have their own input descriptions. A display
         # can also end in a transpose that only restores the original axes.
-        if stored is None or stored.recipe is None or stored.display_filter is not None:
+        if (
+            stored is None
+            or not isinstance(stored.recipe, Recipe)
+            or stored.display_filter is not None
+        ):
             return None
-        return stored.record.history_output_name
+        return stored.record, stored.recipe
+
+    def _history_block(
+        self, revision_id: str
+    ) -> tuple[tuple[Application, ...], str] | None:
+        record = self._history_record(revision_id)
+        if record is None:
+            return None
+        revision, recipe = record
+        producer = revision.producer
+        name = revision.history_output_name
+        if not isinstance(producer, Application) or name is None:
+            return None
+        if producer.operation.group is None:
+            return (producer,), name
+        group = recorded_group(producer, recipe, self._history_record)
+        if not group:
+            return None
+        return tuple(application for application, _ in group), name
+
+    def history_block(
+        self, revision_id: str
+    ) -> tuple[tuple[Application, ...], str] | None:
+        """Return the independent step or complete group ending at this revision."""
+        return copy.deepcopy(self._history_block(revision_id))
+
+    def history_output_name(self, revision_id: str) -> str | None:
+        """Check for recorded history without copying operations or reading arrays."""
+        block = self._history_block(revision_id)
+        return block[1] if block is not None else None
 
     def retained_view_input(self, revision_id: str) -> str | None:
         """Find the accepted array used unchanged by a direct result window."""
@@ -1919,6 +2008,35 @@ class ProvenanceGraph:
         steps = self._display_steps(self._entries[entry_id])
         return steps[len(steps) // 2][0] if steps else None
 
+    @staticmethod
+    def _pending_group_input(applied: Application, future: Recipe) -> Binding | None:
+        """Find the external input when a tool has staged a different group."""
+        marker = getattr(applied.operation, "group", None)
+        if marker is None or marker.index != marker.size - 1:
+            return None
+        replacement = future._captured.operation.group
+        if (
+            replacement is None
+            or replacement.kind != marker.kind
+            or replacement == marker
+        ):
+            return None
+
+        def previous(recipe: Recipe) -> Recipe | None:
+            source = recipe._captured.inputs[0][1]
+            if not isinstance(source, EarlierStep) or source.pending is None:
+                return None
+            parent = source.pending.recipe
+            return parent if isinstance(parent, Recipe) else None
+
+        pending = _group_members(
+            future, lambda step: step._captured.operation, previous
+        )
+        if not pending:
+            return None
+        source = pending[0]._captured.inputs[0][1]
+        return source if isinstance(source, (Follow, Pin)) else None
+
     def _editable_steps(self, entry_id: str) -> Iterator[_OwnedApplication]:
         """Walk this entry's recorded applications in dependency order."""
         entry = self._entries[entry_id]
@@ -1931,12 +2049,21 @@ class ProvenanceGraph:
             key, future = pending.pop()
             if key in steps or not isinstance(future, Recipe):
                 continue
-            applied = self._revisions[key.revision_id].record.producer
+            stored = self._revisions[key.revision_id]
+            applied = stored.record.producer
             if not isinstance(applied, Application):
                 continue
+            # Pending tool steps have no results yet and may differ in number.
+            # Walk the recorded group and keep its next input on the final row.
+            staged = None
+            walk = future
+            if isinstance(stored.recipe, Recipe) and future is not stored.recipe:
+                staged = self._pending_group_input(applied, future)
+                if staged is not None:
+                    walk = stored.recipe
             used = dict(applied.inputs)
             earlier = {}
-            for slot, binding in future._captured.inputs:
+            for slot, binding in walk._captured.inputs:
                 if slot not in used:
                     continue
                 if isinstance(binding, Follow):
@@ -1965,7 +2092,7 @@ class ProvenanceGraph:
                     )
                 earlier[slot] = child
                 pending.append((child, parent))
-            steps[key] = _OwnedApplication(key, applied, future, earlier)
+            steps[key] = _OwnedApplication(key, applied, future, earlier, staged)
             order.add(key, *earlier.values())
         for key in order.static_order():
             if key in steps:
@@ -2049,39 +2176,68 @@ class ProvenanceGraph:
         if stored is None or not isinstance(stored.record.producer, Application):
             return
         marker = getattr(stored.record.producer.operation, "group", None)
-        if marker is None or marker.size == 1:
+        if marker is None:
             return
-        # Follow the recorded data edge back from the last member. Independent
-        # branches can be interleaved in the topological order or share an ID.
         owned: dict[EarlierStep, _OwnedApplication] = {}
+
+        def previous(item: _OwnedApplication) -> _OwnedApplication | None:
+            parent = item.earlier.get("data")
+            return owned.get(parent) if parent is not None else None
+
         for step in steps:
             owned[step.key] = step
             end = getattr(step.applied.operation, "group", None)
-            if end is None or end.id != marker.id or end.index != marker.size - 1:
+            if end is None or end.id != marker.id or end.size != marker.size:
                 continue
-            chain = [step]
-            while len(chain) < marker.size:
-                parent = chain[-1].earlier.get("data")
-                if parent is None or parent not in owned:
-                    break
-                chain.append(owned[parent])
-            chain.reverse()
-            if (
-                len(chain) == marker.size
-                and chain[marker.index].key.revision_id == revision_id
-                and is_unary_group(tuple(item.applied.operation for item in chain))
-            ):
-                yield tuple(chain)
+            chain = _group_members(step, lambda item: item.applied.operation, previous)
+            if chain and chain[marker.index].key.revision_id == revision_id:
+                yield chain
 
     def operation_group(self, entry_id: str, revision_id: str) -> tuple[str, ...]:
         """Find all recorded revision IDs of a complete edit group, in order."""
         groups = self._operation_groups(revision_id, self._editable_steps(entry_id))
         return tuple(step.key.revision_id for step in next(groups, ()))
 
+    def editable_applications(
+        self, entry_id: str, revision_id: str
+    ) -> tuple[Application, ...]:
+        """Read the whole calculation selected by any of its editable members."""
+        producer = self._revisions[revision_id].record.producer
+        if not isinstance(producer, Application):
+            raise TypeError("Expected a recorded application.")
+        if producer.operation.group is None:
+            return (copy.deepcopy(producer),)
+        groups = self._operation_groups(revision_id, self._editable_steps(entry_id))
+        group = next(groups, ())
+        if not group:
+            raise ValueError("The operation group changed. Reopen the editor.")
+        return copy.deepcopy(tuple(step.applied for step in group))
+
+    def operation_change(
+        self,
+        entry_id: str,
+        revision_id: str,
+        replacements: Sequence[ToolProvenanceOperation],
+    ) -> HistoryChange | None:
+        """Target the recorded calculation even if the new group changes size."""
+        # A refresh can replace the selected revision while the dialog is open.
+        # Keep its original edit type. change_history checks current ownership.
+        stored = self._revisions.get(revision_id)
+        if stored is None or not isinstance(stored.record.producer, Application):
+            raise ValueError("The displayed revision changed. Reopen the editor.")
+        if stored.record.producer.operation.group is not None:
+            return HistoryChange(
+                entry_id, revision_id, "edit", group_operations=tuple(replacements)
+            )
+        if len(replacements) == 1:
+            return HistoryChange(entry_id, revision_id, "edit", replacements[0])
+        return None
+
     @staticmethod
     def _group_edits(
         group: tuple[_OwnedApplication, ...],
         replacements: tuple[ToolProvenanceOperation, ...],
+        future: Binding,
     ) -> dict[EarlierStep, _EditedCalculation]:
         first, last = group[0], group[-1]
         marker = first.applied.operation.group
@@ -2093,7 +2249,6 @@ class ProvenanceGraph:
         # a distinct planning key until evaluation supplies its new revision ID.
         edits = {}
         used: Binding = Pin(first.applied.inputs[0][1])
-        future = first.future._captured.inputs[0][1]
         for index, replacement in enumerate(replacements):
             operation = copy.deepcopy(replacement)
             recorded = Recipe._from_snapshot(
@@ -2201,15 +2356,25 @@ class ProvenanceGraph:
             previous = dict(future._captured.inputs)
             if groups and change.action != "revert":
                 if group := groups.get(step.key):
+                    next_input = (
+                        step.pending_group_input
+                        or group[0].future._captured.inputs[0][1]
+                    )
                     if change.action == "delete":
                         removed[step.key] = (
                             Pin(group[0].applied.inputs[0][1]),
-                            group[0].future._captured.inputs[0][1],
+                            next_input,
                         )
                     else:
-                        edits.update(self._group_edits(group, change.group_operations))
+                        edits.update(
+                            self._group_edits(
+                                group, change.group_operations, next_input
+                            )
+                        )
                     continue
             elif step.key.revision_id == change.revision_id:
+                if not groups and getattr(applied.operation, "group", None) is not None:
+                    raise ValueError("The operation group changed. Reopen the editor.")
                 if change.action == "delete":
                     removed[step.key] = Pin(used["data"]), previous["data"]
                     continue

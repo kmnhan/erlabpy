@@ -1044,6 +1044,22 @@ def test_manager_provenance_editor_contract_rejects_group_without_matcher() -> N
     ) in errors
 
 
+def test_group_editor_kind_is_unique_across_operation_types() -> None:
+    class _OtherConversionDialog(imagetool_dialogs.KspaceConversionDialog):
+        __module__ = imagetool_dialogs.__name__
+        operation_types = (ScriptCodeOperation,)
+
+    try:
+        errors = provenance_editors._operation_editor_contract_errors()
+        assert any(
+            "_OtherConversionDialog" in error and "KspaceConversionDialog" in error
+            for error in errors
+        )
+    finally:
+        _OtherConversionDialog.operation_group_kind = None
+        _OtherConversionDialog.operation_types = ()
+
+
 def test_manager_provenance_editor_contract_rejects_mixed_editors() -> None:
     class _StandaloneScriptDialog(imagetool_dialogs.DataTransformDialog):
         __module__ = imagetool_dialogs.__name__

@@ -160,6 +160,9 @@ different calculation.
 Section 42 extends the reader to the remaining ungrouped transforms with
 one data input. Duplicate and import keep the result name and the choice
 of original or displayed values.
+Section 43 gives the graph sole responsibility for the membership and
+order of grouped transforms. Each step stays visible. Selecting any member
+of a momentum conversion opens the same editor at the corresponding control.
 
 ## Milestones
 
@@ -1653,7 +1656,7 @@ temporary files or writers. They do not change the workspace format.
 
 | Writer and saved information | Consequence of removal or required replacement |
 | --- | --- |
-| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 and 42 move independent transforms with one input to the graph for editing, [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py), Duplicate and import. Keep the writer for window labels and snapshots, groups, accepted filters, named inputs, older scripts and code approval. |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 43 move independent and grouped transforms with one input to the graph for editing, [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py), Duplicate and import. Keep the writer for window labels and snapshots, accepted filters, named inputs, older scripts and code approval. |
 | [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
 | Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
 | [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
@@ -1970,15 +1973,60 @@ cases, 199 tool and integration cases and 151 ImageTool, Manager and
 workspace cases. The Qt tests used PyQt6. Ruff, mypy, package imports,
 the test partition and all 287 local file links in this plan passed.
 
+### 43. Recorded history for grouped operations
+
+Convert to kspace records the calibration and the conversion separately.
+After a user applied Thin, reopening a workspace without the redundant
+descriptions could show only Thin. Selecting a photon energy override
+could also open the standalone coordinate editor.
+
+The [graph](../../src/erlab/_provenance/_graph.py) now resolves the group
+from the recorded data inputs. It follows the steps back from the final
+member and checks the group kind, ID, size and position of every member.
+Two branches can use the same group ID. A link to a separate window cannot
+join them. The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+uses this rule when it publishes results. The [history reader](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+and the [editor](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
+use it again after reopening a workspace. Reading the group requires no
+array access.
+
+- History shows one row per step. Edit and Delete apply to the whole
+  group. Revert can retain the complete group at its last row when later
+  steps exist. The [dialog](../../src/erlab/interactive/imagetool/dialogs.py)
+  validates the scientific settings, focuses the selected control and
+  builds the replacement operations. It cannot change which recorded
+  steps belong to the group.
+- The [editing cases](../../tests/interactive/imagetool/manager/provenance/test_operation_editing.py)
+  change the photon energy override while the scan is stale. Adding or
+  removing a step preserves Thin and the input for the next Refresh.
+  The [graph tests](../../tests/test_provenance_graph.py) also cover a
+  Refresh while the editor is open, independent branches with the same
+  markers and incomplete groups. When a tool adds or removes setup steps
+  before Refresh, Edit still starts from the displayed group. The next
+  Refresh uses the new input exactly once.
+- The [clipboard cases](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
+  execute the copied Python on a different scan. Copying only the
+  calibration steps removes their group markers. Copying the whole
+  conversion keeps it editable after Paste in a second Manager. Refresh
+  then uses the new scan's photon energy.
+- [Duplicate and import](../../tests/interactive/imagetool/manager/workspace/test_loading.py)
+  keep the input role and custom result name. Refresh updates only the
+  copied branch. A [released script](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+  can have a two-input interpolation before the group. Keep the full
+  script when its intermediate inputs have no separate history records.
+  The workspace format stays the same.
+
+Local checks covered 1,409 graph and replay cases, 931 Manager cases,
+382 workspace cases and 197 momentum conversion and integration cases.
+Qt tests used PyQt6. CI runs both Qt bindings. Ruff, mypy, package
+imports, the test partition and all 297 local links in this plan passed.
+
 ### Next work
 
-1. Read grouped operations as one editable calculation. Verify that
-   selecting any member shows the complete group. Copy it to a second
-   Manager and check the numerical result after Paste and Refresh.
-2. Handle accepted display filters and calculations with named inputs
+1. Handle accepted display filters and calculations with named inputs
    separately. Preserve the calculation order, each operand's role and
    the distinction between a fixed input and a closed live source.
-3. Preserve window labels and snapshots independently of the old
+2. Preserve window labels and snapshots independently of the old
    descriptions. Move saved and live code approval checks together
    before removing any more revision fields. Keep the section 35 fixtures
    and check the affected section 36 workloads before switching defaults.

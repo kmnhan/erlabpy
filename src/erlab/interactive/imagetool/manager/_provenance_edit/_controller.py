@@ -1558,11 +1558,6 @@ class _ProvenanceEditController:
         if action == "edit":
             dialog_match = _dialog_match_for_operation_ref(spec, ref)
             if dialog_match is not None:
-                if (dialog_match.start, dialog_match.stop) != (
-                    block_ref.start,
-                    block_ref.stop,
-                ):
-                    return None
                 dialog_cls = dialog_match.dialog_cls
             elif block_ref.stop - block_ref.start > 1:
                 return None
@@ -2118,33 +2113,19 @@ class _ProvenanceEditController:
                 revision = session.row.application_id
                 if revision is None:
                     legacy.append(session)
-                elif (
-                    action == "edit"
-                    and len(replacements) > 1
-                    and (
-                        self._manager._operations.graph.operation_group(
-                            session.node.uid, revision
-                        )
+                elif action == "edit":
+                    change = self._manager._operations.graph.operation_change(
+                        session.node.uid,
+                        revision,
+                        restamp_operation_groups(replacements),
                     )
-                ):
-                    native_changes.append(
-                        HistoryChange(
-                            session.node.uid,
-                            revision,
-                            action,
-                            group_operations=restamp_operation_groups(replacements),
-                        )
-                    )
-                elif action == "edit" and len(replacements) != 1:
-                    legacy.append(session)
+                    if change is None:
+                        legacy.append(session)
+                    else:
+                        native_changes.append(change)
                 else:
                     native_changes.append(
-                        HistoryChange(
-                            session.node.uid,
-                            revision,
-                            action,
-                            replacements[0] if replacements else None,
-                        )
+                        HistoryChange(session.node.uid, revision, action)
                     )
             candidates = self._row_candidates(
                 legacy,
@@ -3186,30 +3167,12 @@ class _ProvenanceEditController:
         )
         if replacements is None:
             return
-        if (
-            row.application_id is not None
-            and dialog_match.stop - dialog_match.start > 1
-        ):
-            self._manager._operations.graph.change_history(
-                (
-                    HistoryChange(
-                        node.uid,
-                        row.application_id,
-                        "edit",
-                        group_operations=tuple(replacements),
-                    ),
-                )
-            )
-            return
-        if (
-            row.application_id is not None
-            and dialog_match.stop - dialog_match.start == 1
-            and len(replacements) == 1
-        ):
-            self._manager._operations.graph.edit_application(
-                node.uid, row.application_id, replacements[0]
-            )
-            return
+        if row.application_id is not None:
+            graph = self._manager._operations.graph
+            change = graph.operation_change(node.uid, row.application_id, replacements)
+            if change is not None:
+                graph.change_history((change,))
+                return
         candidate = spec._replace_operation_range_ref(
             ref,
             dialog_match.start,
@@ -3735,33 +3698,22 @@ class _ProvenanceEditController:
         ref: _ProvenanceStepRef,
         dialog_match: _OperationDialogMatch,
     ) -> list[ToolProvenanceOperation] | None:
-        operations = tuple(spec.operations[dialog_match.start : dialog_match.stop])
-        if not operations:
-            raise ValueError("No provenance operations were provided for editing")
-        start_ref = _ProvenanceStepRef(
-            "operation",
-            operation_index=dialog_match.start,
-        )
         if row.application_id is not None:
             graph = self._manager._operations.graph
-            revisions = (
-                (row.application_id,)
-                if len(operations) == 1
-                else graph.operation_group(node.uid, row.application_id)
-            )
-            if len(revisions) != len(operations):
-                raise ValueError("The operation group changed. Reopen the editor.")
-            applications = tuple(
-                typing.cast("Application", graph.revision(key).producer)
-                for key in revisions
-            )
+            applications = graph.editable_applications(node.uid, row.application_id)
             operations = tuple(application.operation for application in applications)
-            prefix_data = graph.data(dict(applications[0].inputs)["data"])
+            prefix_data = graph.data(applications[0].inputs[0][1])
         else:
+            operations = spec.operations[dialog_match.start : dialog_match.stop]
+            if not operations:
+                raise ValueError("No provenance operations were provided for editing")
             prefix_data = self._native_edit_seed_data_without_replay(
                 node, spec, ref, dialog_match, operations
             )
         if prefix_data is None:
+            start_ref = _ProvenanceStepRef(
+                "operation", operation_index=dialog_match.start
+            )
             try:
                 prefix_data = self._replay_candidate_result(
                     node,

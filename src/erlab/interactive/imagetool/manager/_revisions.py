@@ -18,6 +18,7 @@ from erlab._provenance._checkpoint import (
     _copy_checkpoint_metadata,
     checkpoint_data,
 )
+from erlab._provenance._graph import is_unary_group
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -181,10 +182,13 @@ def _script_input_revision_ids(inputs: Iterable[ScriptInput]) -> frozenset[str]:
 
 def _transform_output_alias(spec: ToolProvenanceSpec | None) -> str | None:
     """Capture the name of a transform recorded outside the graph."""
-    if spec is None or spec.active_name is None or len(spec.steps) != 1:
+    if spec is None or spec.active_name is None or not spec.steps:
         return None
-    operation = spec.steps[0].operation
-    if operation.group is not None or operation.input_slots():
+    operation = spec.steps[-1].operation
+    if operation.group is not None:
+        if not is_unary_group(spec.operations):
+            return None
+    elif len(spec.steps) != 1 or operation.input_slots():
         return None
     default = operation._recorded_output_name()
     if default is None or default == spec.active_name:
@@ -612,45 +616,48 @@ class _ProvenanceRevisionStore:
 
     def _history_step(
         self, key: str
-    ) -> tuple[Application, str, ScriptInput | None] | None:
+    ) -> tuple[tuple[Application, ...], str, ScriptInput | None] | None:
         graph = self._graph() if self._graph is not None else None
-        if graph is None or (default := graph.history_output_name(key)) is None:
+        if graph is None or (block := graph.history_block(key)) is None:
             return None
-        application = typing.cast("Application", graph.revision(key).producer)
+        steps, default = block
         record = self._records.get(key)
         if record is None:
-            return application, default, None
+            return steps, default, None
         name = record.output_alias or default
         saved = record.provenance_spec
         if saved is None:
-            return application, name, None
+            return steps, name, None
 
-        # Imported workflows can store several operations in one script. Its
-        # named inputs and any inline sources belong to the full calculation.
-        operations = saved.operations
-        if (
-            len(operations) > 1
-            and operations[-1].model_dump_json()
-            == application.operation.model_dump_json()
-        ):
-            return None
+        # When importing a script, the graph creates intermediate revisions
+        # without separate records. Keep the full script for its named inputs
+        # and inline sources. A saved description cannot extend a native group.
+        slot, parent = steps[0].inputs[0]
+        if parent not in self._records:
+            operations = saved.operations
+            if len(operations) > len(steps) and all(
+                operation.model_dump_json() == step.operation.model_dump_json()
+                for operation, step in zip(
+                    operations[-len(steps) :], steps, strict=True
+                )
+            ):
+                return None
         # A matching edge can supply the original window label and snapshot.
         # Never substitute a live window or a pending Refresh binding.
         if len(saved.replay_inputs) != 1:
-            return application, name, None
+            return steps, name, None
         item = saved.replay_inputs[0]
-        slot, parent = application.inputs[0]
         if (
             item.name != slot
             or item.revision_id != parent
             or item.resolved_revision_id != parent
-            or item.data_role != application.data_role
+            or item.data_role != steps[0].data_role
             or item.source_spec is not None
             or item.provenance_spec is not None
         ):
-            return application, name, None
+            return steps, name, None
 
-        return application, name, item
+        return steps, name, item
 
     def output_name(self, key: str) -> str:
         """Keep a caller's output name for the same recorded calculation."""
@@ -662,11 +669,12 @@ class _ProvenanceRevisionStore:
         return "derived"
 
     def application_history(self, key: str) -> ToolProvenanceSpec | None:
-        """Describe one recorded application without expanding its input chain."""
+        """Describe one step or complete group without expanding its input chain."""
         step = self._history_step(key)
         if step is None:
             return None
-        application, name, item = step
+        applications, name, item = step
+        application = applications[0]
         slot, parent = application.inputs[0]
         if item is None:
             item = ScriptInput(
@@ -681,8 +689,8 @@ class _ProvenanceRevisionStore:
             graph is not None and graph.history_output_name(parent) is not None
         )
         return recipe(
-            ReplayStep(operation=application.operation),
-            start_label=application.operation.derivation_label(),
+            *(ReplayStep(operation=member.operation) for member in applications),
+            start_label=applications[-1].operation.derivation_label(),
             active_name=name,
             script_inputs=[
                 item.model_copy(update={"provenance_from_revision": linked})
