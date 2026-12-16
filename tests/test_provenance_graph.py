@@ -1163,6 +1163,59 @@ def test_reload_shares_live_producer_and_preserves_pinned_file_revision(file_gra
     assert len(reads) == 3
 
 
+def test_reload_checks_file_versions_across_selected_results(
+    file_graph, tmp_path, monkeypatch
+):
+    from erlab._provenance import FileLoad, FileVersion, Pin
+
+    graph, path, load, reads = file_graph
+    replacement = tmp_path / "next.nc"
+    other = tmp_path / "other.nc"
+    xr.DataArray([10, 20]).to_netcdf(replacement, engine="h5netcdf")
+    xr.DataArray([100, 200]).to_netcdf(other, engine="h5netcdf")
+    read = graph._read_file
+    swapping = False
+
+    def versioned_read(source, call):
+        if swapping and source.path == str(path) and reads.count(source.path) == 1:
+            replacement.replace(path)
+        version = FileVersion.capture(source.path)
+        return read(source, call), version
+
+    # Independent windows read the same path. The selected results also use
+    # a pinned copy of the first scan and a separate file.
+    monkeypatch.setattr(graph, "_read_file", versioned_read)
+    first = graph.derive("first", load)
+    graph.derive("second", load)
+    graph.derive("other", FileLoad(graph.file_source(str(other)), load.call))
+    graph.derive("A", Recipe.bind(Add(), Follow("first"), other=Pin(first)))
+    graph.derive("B", Recipe.bind(Add(), Follow("second"), other=Follow("other")))
+    before = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
+    revisions = graph.revision_ids
+    reads.clear()
+    swapping = True
+    published = set()
+    with pytest.raises(OSError, match="changed between reads") as error:
+        graph.reload("A", additional=("B",), reloaded_uids=published)
+    assert path.name in str(error.value)
+    assert reads.count(str(path)) == 2
+    assert not published
+    assert graph.revision_ids == revisions
+    assert {uid: graph.current_revision(uid) for uid in graph.entry_ids} == before
+
+    # Retry must be free to accept the new version. The pin stays at [1, 2].
+    swapping = False
+    reads.clear()
+    graph.reload("A", additional=("B",))
+    assert sorted(reads) == sorted([str(path), str(path), str(other)])
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("A")), xr.DataArray([11, 22])
+    )
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("B")), xr.DataArray([110, 220])
+    )
+
+
 def test_reload_closed_file_keeps_sibling_and_pin_at_recorded_version(file_graph):
     from erlab._provenance import Pin
 

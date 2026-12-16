@@ -443,6 +443,17 @@ class _Evaluation:
     previous: dict[str, str] = field(default_factory=dict)
     entries: dict[str, _EntryResult] = field(default_factory=dict)
     retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
+    _reload_versions: dict[str, FileVersion] | None = field(default=None, init=False)
+
+    def check_reload_version(self, version: FileVersion) -> None:
+        """Compare versions already captured by separate reads of one file."""
+        if self._reload_versions is None:
+            self._reload_versions = {version.path: version}
+        elif self._reload_versions.setdefault(version.path, version) != version:
+            raise OSError(
+                f"File {version.path!r} changed between reads. "
+                "Wait for the file to finish saving"
+            )
 
     def fork(
         self, destinations: Mapping[str, str]
@@ -3939,6 +3950,8 @@ class ProvenanceGraph:
                         f"Recorded input {recorded_file.path!r} changed during edit."
                     )
                 backing = recorded_file
+            if mode == "reload" and backing is not None:
+                result.check_reload_version(backing)
             data = checkpoint_data(array, backing=backing)
             producer = step
         else:

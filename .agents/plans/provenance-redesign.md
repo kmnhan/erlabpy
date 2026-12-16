@@ -181,6 +181,9 @@ A copy keeps its original inputs after the source windows close.
 Section 49 lets a saved ImageTool use the history of its source revision.
 Reopening a hidden result restores the calculation before applying any
 display filter. A standalone export still includes the full history.
+Section 50 prevents Reload from combining variables read from different
+versions of one file. If the versions disagree, the Manager keeps the
+previous result and the user can retry.
 
 ## Milestones
 
@@ -2402,6 +2405,59 @@ require Linux or Windows. The checks included targeted reruns after
 the fixtures changed. Qt tests used PyQt6. CI covers both bindings.
 Ruff, mypy, package imports, the test partition and 340 local links passed.
 
+### 50. Consistent file versions during Reload
+
+Add two variables from one Dataset and close both input windows. The
+first file contains 1 and 2 at the first pixel. A replacement contains
+10 and 20. If the file changes between reads, each read can succeed
+individually. The Manager previously accepted 21 as current. The two
+valid sums are 3 and 30.
+
+The [graph](../../src/erlab/_provenance/_graph.py) now compares the
+[file versions](../../src/erlab/_provenance/_checkpoint.py) already
+captured by the [reader](../../src/erlab/interactive/imagetool/manager/_operation_graph.py).
+The first versioned read in a Reload starts a table keyed by absolute
+file path. A different version of the same path stops evaluation before
+the Manager offers a destination or publishes any of the staged results.
+The table belongs to that evaluation. A retry starts with no entries.
+
+- The [Manager test](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+  replaces the file just before the second read. With both inputs closed,
+  the result keeps its data, revision, snapshot and update status. Retry
+  reads each variable once and gives 30.
+- The [graph test](../../tests/test_provenance_graph.py) checks two
+  selected results together. Independent files can have different
+  versions. A pinned input keeps its original values even when Reload
+  reads a newer version for a live input.
+- The comparison applies to new reads that supply a file version in
+  the same graph evaluation. Refresh uses accepted data. An unversioned
+  loader cannot provide this check. No file contents are hashed.
+
+#### Cost of the version check
+
+We alternated Phases 49 and 50 in six pairs of processes and reversed
+the order in three pairs. Each process used one local HDF5 Dataset
+with two 4 × 64 × 64 float64 variables. We timed Reload of one variable
+and of their sum, then repeated the sum with Dask storage chunks.
+Each process ran three warmups and 36 measured updates per case. The
+table gives the median and range of the six process medians in ms.
+
+| Reload | Phase 49 | Phase 50 |
+| --- | ---: | ---: |
+| One variable | 4.818 (4.747–4.920) | 4.818 (4.760–5.308) |
+| Sum of two variables | 9.828 (9.734–9.868) | 9.879 (9.794–9.959) |
+| Lazy sum | 8.692 (8.645–8.799) | 8.711 (8.564–9.361) |
+
+The timing ranges overlap. A separate count found the same number of
+loader calls, file status checks and HDF5 reads in both versions.
+The lazy sum read no signal values until requested. The check retains
+one version reference per distinct path and copies no arrays.
+
+Local checks passed for 1,836 distinct cases, including the graph,
+Manager dependencies, file relinking, console calculations and all 12
+released workspace cases. Qt tests used PyQt6. CI covers both bindings.
+Ruff, mypy, package imports, the test partition and 345 local links passed.
+
 ### Remaining compatibility work
 
 File and tool descriptions, released scripts with inline selections and
@@ -2430,13 +2486,9 @@ shows it is insufficient.
 
 Track these findings separately from the remaining ports.
 
-- **File Load editor.** Match recorded loaders with explicit chunk sizes.
+- **File Load editor (next).** Match recorded loaders with explicit chunk sizes.
   Offer only choices the graph can apply. Explain how to proceed when the
   selected loader is unavailable. Check both cases when editing File Load.
-- **Concurrent file replacement.** Two reads of different variables in one
-  Reload can see different versions of the same file if it changes between
-  reads. When revisiting file loading, check that staged reads of one origin
-  agree or discard the update. Independent files and pinned inputs are distinct.
 - **Numerical limits.** Keep `chunks="auto"` automatic. Distinguish differences
   due to automatic chunk selection, integer conversion above 2⁵³ or small
   filter rounding from a change in the operation, input or explicit settings.
@@ -2496,7 +2548,7 @@ to restore or replace it. A failed update leaves C₀ available.
 | History, Copy Full Code and workspace reopen | Use recorded applications and settings. A settings-only edit keeps recorded operands. An explicit edit can rebind an input and rebuild later steps on the selected branch. |
 | Refresh | Resolve current bindings and stale prerequisites in dependency order. Use the loaded file versions. Respect pins and evaluate shared producers once per request. |
 | Auto | Schedule eligible Refresh commands. Wait at a stale prerequisite with Auto off. Resume when the blocker clears. |
-| Reload and Replace | Allow requested file origins to advance. Stage all affected graph revisions and publish approved updates together. Use the same policy from the menu and dependency badge. |
+| Reload and Replace | Allow requested file origins to advance. Require new versioned reads of each path to agree. Stage all affected graph revisions and publish approved updates together. Use the same policy from the menu and dependency badge. |
 | Reload and Open as New | Keep the advanced inputs with the new calculation. Leave existing revisions and bindings intact. |
 | Cancel, failure or superseded work | Discard the staged changes. Preserve the last successful data, history and followers. |
 

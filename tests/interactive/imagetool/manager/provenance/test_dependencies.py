@@ -8165,6 +8165,60 @@ def _mixed_update_state(manager, nodes):
     )
 
 
+def test_reload_rejects_mixed_versions_of_one_dataset(
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    replacement = tmp_path / "replacement.h5"
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+    )
+    original = xr.Dataset({"a": scan + 1, "b": scan + 2})
+    updated = original * 10
+    original.to_netcdf(path, engine="h5netcdf")
+    updated.to_netcdf(replacement, engine="h5netcdf")
+
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished, timeout=10000):
+            accept_dialog(handler.start)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + tools[1], manager=True, execute=False)
+        total = manager._node_for_target(2)
+        # Closed inputs have no viewer to recheck their versions on publication.
+        manager.remove_imagetool(0)
+        manager.remove_imagetool(1)
+        select_tools(manager, [total.index])
+        graph = manager._operations.graph
+        before = _mixed_update_state(manager, [total])
+        revisions = graph.revision_ids
+        read_file = graph._read_file
+        reads = []
+
+        def read(source, call):
+            # The first variable has already passed its own file checks.
+            if len(reads) == 1:
+                replacement.replace(path)
+            reads.append(call.selection.value)
+            return read_file(source, call)
+
+        monkeypatch.setattr(graph, "_read_file", read)
+        accept_dialog(manager.reload_selected)
+        assert sorted(reads) == ["a", "b"]
+        assert graph.revision_ids == revisions
+        assert _mixed_update_state(manager, [total]) == before
+        xr.testing.assert_equal(total.current_source_data(), original.a + original.b)
+
+        manager.reload_selected()
+        assert sorted(reads[2:]) == ["a", "b"]
+        xr.testing.assert_equal(total.current_source_data(), updated.a + updated.b)
+
+
 def _open_mixed_sum(manager, qtbot, monkeypatch, path):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
