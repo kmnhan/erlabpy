@@ -2131,17 +2131,21 @@ def test_signed_workspace_materializes_unchanged_fit_payload(
         assert node.tool_window._document_trust == signed
 
 
+@pytest.mark.parametrize("hidden", [False, True], ids=["open", "pending"])
 def test_signed_workspace_materializes_child_parent_source_code(
-    qtbot, tmp_path, manager_context
+    qtbot, tmp_path, manager_context, hidden
 ) -> None:
     reset_saved_code_trust(domain="erlab.workspace")
     workspace_path = tmp_path / "signed-child-parent-source.itws"
+    # The saved model constrains the slope to twice the intercept.
+    child_data = xr.DataArray([2.0, 3.0], dims="y", name="child")
+    x = np.arange(5.0)
     parent_data = xr.DataArray(
-        np.arange(10.0).reshape(2, 5),
+        child_data.values[:, None] * (1 + 2 * x),
         dims=("y", "x"),
+        coords={"x": x},
         name="parent",
     )
-    child_data = xr.DataArray(np.arange(2.0), dims="y", name="child")
     source_spec = _model_fit_source_spec()
 
     with manager_context() as manager:
@@ -2151,45 +2155,68 @@ def test_signed_workspace_materializes_child_parent_source_code(
         child.set_script_inputs(
             (
                 ScriptInput(
-                    name="data",
+                    name="counts",
                     data_role="displayed",
                     source_spec=source_spec.model_dump(mode="json"),
                 ),
             ),
-            primary_input="data",
+            primary_input="counts",
         )
         parent_uid = manager._node_for_target(0).uid
         child_uid = manager.add_childtool(
-            child,
-            script_inputs={"data": 0},
-            show=True,
+            child, script_inputs={"counts": 0}, show=not hidden
         )
 
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
         references = json.loads(
             _current_workspace_payload_attrs(
                 workspace_path, f"0/childtools/{child_uid}"
-            )["tool_data_references"]
+            )[_persistence_constants.TOOL_DATA_REFERENCES_ATTR]
         )
-        reference = references[_persistence_constants.SAVED_TOOL_DATA_NAME]
+        key = _persistence_constants.SAVED_TOOL_DATA_NAME
+        reference = references[key]
         assert reference["kind"] == "manager_node"
-        assert reference["input_name"] == "data"
+        assert "input_name" not in reference
         assert reference["node_uid"] == parent_uid
         assert reference["data_role"] == "displayed"
         assert reference["source_spec"] == source_spec.model_dump(mode="json")
         assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+
+    original = workspace_code_trust_manifest(
+        _current_workspace_manifest(workspace_path)
+    )
+    locations = [entry.location for entry in original.entries]
+    assert any("/tool-inputs/0:counts/source/" in path for path in locations)
+    assert any(f"/tool-data-references/{key}/source/" in path for path in locations)
+
+    if hidden:
+        copied = tmp_path / "pending-copy.itws"
+        with manager_context() as manager:
+            assert _load_workspace(manager, workspace_path)
+            node = manager._child_node(child_uid)
+            assert node.pending_workspace_tool_payload is not None
+            manager._workspace_controller.saving._save_workspace_document(copied)
+            assert node.pending_workspace_tool_payload is not None
+        saved = workspace_code_trust_manifest(_current_workspace_manifest(copied))
+        assert saved.canonical_bytes() == original.canonical_bytes()
+        workspace_path.unlink()
+        workspace_path = copied
 
     with manager_context() as manager:
         assert _load_workspace(manager, workspace_path)
         signed = manager._workspace_state.code_trust
         assert _trust_uses_saved_signature(signed)
         node = manager._child_node(child_uid)
+        if hidden:
+            assert node.materialize_pending_workspace_payload()
 
         assert manager._workspace_state.code_trust == signed
         assert node.tool_window is not None
         assert node.tool_window._document_trust == signed
+        assert node.tool_window.primary_input == "counts"
+        assert node.tool_window.script_inputs[0].name == "counts"
         assert node.tool_window.script_inputs[0].parsed_source_spec() == source_spec
-        assert node.tool_window.tool_data.dims == ("y",)
+        xr.testing.assert_allclose(node.tool_window.tool_data, child_data)
 
 
 def test_workspace_code_trust_manifest_limits_selected_import_paths() -> None:

@@ -187,10 +187,11 @@ previous result and the user can retry.
 Section 51 keeps explicit chunk sizes when you edit File Load from
 History or File Details. The editor limits the choices to readers that
 can return the recorded array or named variable.
-Section 52 checks the remaining compatibility records against their
-readers. The Manager still needs the current writers.
+Section 52 identifies which compatibility records the readers still need.
 Section 53 keeps custom Python in code review and preserves the original
 input names and fixed selections in standalone exports after Refresh.
+Section 54 removes a duplicate input name from new tool references.
+Save As keeps hidden tools closed and preserves their selected data.
 
 ## Milestones
 
@@ -2503,10 +2504,10 @@ package imports, the test partition and 350 local plan links passed.
 
 ### 52. Remaining compatibility retirement review
 
-**Decision.** Keep the remaining writers and the current workspace
-format. Sections 47 to 49 already share history that the graph can
-reproduce exactly. The remaining records have readers outside the live
-graph. Section 53 addresses both failures found in this review.
+**Decision.** Keep the current workspace format. Sections 47 to 49
+already share history that the graph can reproduce exactly. The remaining
+records have readers outside the live graph. Section 53 addresses both
+failures found in this review. Section 54 removes one redundant field.
 
 #### Failures reproduced before section 53
 
@@ -2548,7 +2549,7 @@ graph. Section 53 addresses both failures found in this review.
 | Revision identity and arrays | The [import tests](../../tests/interactive/imagetool/manager/workspace/test_store.py) remove the owner, primary revision or explicit false checkpoint requirement one at a time. Each omission changes the meaning of a shared ID. Import must reject it before adopting any records. An optional checkpoint can still arrive later. Keep the object index for lazy reads and compaction. |
 | Distinct descriptions and approvals | Keep explicit null, custom labels and input producer flags that differ from a new projection. A later import can supply a previously missing producer. The [save tests](../../tests/interactive/imagetool/manager/workspace/test_saving.py) distinguish empty history from a matching history. The [trust tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py) check the original signed locations, including closed inputs. |
 | Tool and figure data | The [released MeshTool cases](../../tests/interactive/imagetool/manager/workspace/test_released.py) need the output ID and accepted settings to update each result independently. A graph result reference selects a saved array. A standalone tool still needs that array. A [figure snapshot](../../src/erlab/interactive/_figurecomposer/_tool.py) can deliberately differ from the live tool until the user refreshes it. |
-| Tool input name | The [save validator](../../src/erlab/interactive/imagetool/manager/_workspace/_controller.py) uses `input_name` to find the approval for a selected input. Removing it before validation lost the reference in a signed child tool. Omitting it **after** validation preserved the reference, signature, selection and restored data in that case. Only the serialized name is a candidate for removal. Check pending saves and imports before changing the [writer](../../src/erlab/interactive/utils.py). |
+| Tool input name | The [save validator](../../src/erlab/interactive/imagetool/manager/_workspace/_controller.py) uses `input_name` to find the approval for a selected input. Removing it before validation lost the reference in a signed child tool. Section 54 checks pending saves and imports and removes the duplicate **after** validation. |
 
 **Recovery only.** An injected positional index of 1 for a single
 DataArray becomes the only array in the [standalone reader](../../src/erlab/interactive/imagetool/_mainwindow.py).
@@ -2610,13 +2611,45 @@ transforms (335), and workspaces (479). Qt tests used PyQt6. CI covers
 both bindings. Ruff, mypy, package imports, the test partition and all
 372 local links in this plan passed.
 
+### 54. Tool input references
+
+When a tool uses a selection from a scan, the Manager can save a
+reference to that scan instead of another array. The [writer](../../src/erlab/interactive/utils.py)
+now omits `input_name` from new `manager_node` references after the
+Manager validates the selection. The script input still owns its name.
+The reference keeps the parent ID, snapshot token, data role and selection.
+
+For a fit with an input named `counts`, validation looks up approval
+under `tool-inputs/0:counts/source`. On reopen, the [3.30.1 reader](https://github.com/kmnhan/erlabpy/blob/dde71605a2ceea84b85d63781606a5f5dbc5c23f/src/erlab/interactive/utils.py#L6048-L6061)
+and the current reader use `tool-data-references/<item key>/source`.
+Both locations stay in the signed record. [Save As](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+can still copy an unchanged hidden tool without opening it. A copied
+record from a released version can retain the extra field.
+
+**Verification.** The [signed workspace tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py)
+restore the fitted values for both open and hidden tools. The approval
+record is identical after Save As. The [import test](../../tests/interactive/imagetool/manager/workspace/test_pending_persistence.py)
+uses two different scans with the same shape and the same original ID.
+After the original workspace is deleted, the copy restores the selection
+from the imported scan.
+
+Separate checks used a DerivativeTool saved by 3.30.1. Save As kept the
+hidden reference intact, including on import with a conflicting parent ID.
+Saving the open tool removed only the duplicate name from the reference.
+Both versions reopened the new file and restored the same 5 × 6 selection
+from the 7 × 9 scan.
+
+Locally, 1,624 workspace cases and 715 utility and Figure Composer cases
+passed. Five file tests require Linux or Windows and were skipped on
+macOS. Qt tests used PyQt6. CI covers both bindings. Ruff, mypy, package
+imports, the test partition and 375 local links in this plan passed.
+
 ### Next compatibility work
 
-1. Recheck the tool reference name after validation. Keep the selected
-   source and its approval location. Check pending saves and imports before
-   changing the writer. Treat invalid positional indices as recovery cases.
-2. Run the integration review before changing the default format. Recheck
-   closed sources, mixed imports, accepted tool results and code approval.
+Before changing the default format, import a released workspace and a
+new save into the same Manager. Close the sources, save and reopen.
+Check the accepted tool results, exported code and approval records.
+Keep invalid positional indices in recovery coverage.
 
 ## Review priorities
 

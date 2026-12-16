@@ -1433,6 +1433,69 @@ def test_generation_save_copies_pending_tools_without_construction(
             )
 
 
+def test_import_rebases_pending_tool_selection_before_save_as(
+    tmp_path, manager_context
+) -> None:
+    source = tmp_path / "selection.itws"
+    copied = tmp_path / "combined.itws"
+    scan = xr.DataArray(np.arange(20.0).reshape(5, 4), dims=("x", "y"), name="scan")
+    selected = scan.isel(x=slice(1, None))
+    spec = full_data(IselOperation(kwargs={"x": slice(1, None)}))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        original_uid = manager._node_for_target(0).uid
+        child = _AddedTimeChildTool(selected)
+        child.set_script_inputs(
+            (
+                ScriptInput(
+                    name="counts",
+                    data_role="source",
+                    source_spec=spec.model_dump(mode="json"),
+                ),
+            ),
+            primary_input="counts",
+        )
+        manager.add_childtool(child, script_inputs={"counts": 0}, show=False)
+        manager._workspace_controller.saving._save_workspace_document(source)
+
+    with manager_context() as manager:
+        # The same ID already belongs to a different scan with the same shape.
+        manager.add_imagetool(
+            itool(scan + 100, manager=False, execute=False),
+            uid=original_uid,
+            show=False,
+        )
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            source, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        parent = manager._node_for_target(1)
+        assert parent.uid != original_uid
+        (child_uid,) = parent._childtool_indices
+        node = manager._child_node(child_uid)
+        assert node.pending_workspace_tool_payload is not None
+        assert node.tool_script_inputs[0].node_uid == parent.uid
+        controller.saving._save_workspace_document(copied)
+        assert node.pending_workspace_tool_payload is not None
+        attrs = _current_workspace_payload_attrs(copied, f"1/childtools/{child_uid}")
+        references = json.loads(attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR])
+        reference = references[_persistence_constants.SAVED_TOOL_DATA_NAME]
+        assert "input_name" not in reference
+        assert reference["node_uid"] == parent.uid
+        assert reference["node_snapshot_token"] == parent.source_snapshot_token
+        assert reference["data_role"] == "source"
+        assert reference["source_spec"] == spec.model_dump(mode="json")
+
+    source.unlink()
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            copied, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager.get_childtool(child_uid)
+        assert restored.primary_input == "counts"
+        xr.testing.assert_identical(restored.tool_data, selected)
+
+
 def test_generation_save_embeds_pending_tool_data_after_source_removal(
     qtbot,
     tmp_path,

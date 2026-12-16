@@ -6049,6 +6049,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         validator = self._save_tool_data_reference_validator
         if validator is not None and not validator(payload, data):
             return None
+        if kind == "manager_node" and "input_name" in payload:
+            # Validation looks up approval by script input name. The saved
+            # reference uses the data item key for that lookup.
+            payload = payload.copy()
+            del payload["input_name"]
         return payload
 
     def _saved_tool_data_dataset(self) -> xr.Dataset:
