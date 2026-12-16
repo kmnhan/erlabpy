@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import gc
 import hashlib
 import itertools
@@ -937,8 +938,7 @@ def test_routine_dialog_rejects_a_source_reloaded_while_open(
             controller.catalog.model.extensions["scale.py"].source_hash
             != old_source_hash
         )
-        assert controller.execution.active is None
-        assert controller.execution.queued == ()
+        assert not controller.execution.uses_script("scale.py")
         assert critical_calls == [None]
 
 
@@ -2314,8 +2314,6 @@ def test_execution_controller_ignores_unknown_queue_callbacks(
             input_snapshot="snapshot",
         )
 
-        execution.remove_queued("missing")
-        assert execution.queued == ()
         result = extension_execution._ExtensionRoutineResult(
             job=job,
             output=None,
@@ -2323,7 +2321,7 @@ def test_execution_controller_ignores_unknown_queue_callbacks(
             status="discarded",
         )
         execution._finished(result)
-        assert execution.active is None
+        assert not execution.uses_script("scale.py")
 
 
 def test_extension_replay_reports_all_controller_result_states(
@@ -2395,7 +2393,7 @@ def test_extension_replay_reports_all_controller_result_states(
         execution._pending.clear()
 
         active_worker = execution._routine_worker(queued_job)
-        execution._active = (queued_job, active_worker)
+        execution._active = active_worker
         with pytest.raises(
             erlab.extensions.ExtensionExecutionError,
             match="background extension routines to finish",
@@ -6300,7 +6298,7 @@ def marker_loader(path: pathlib.Path) -> xr.DataArray:
             target=0,
         )
         qtbot.wait_until(started.exists, timeout=5000)
-        assert manager._extensions.execution.active is not None
+        assert manager._extensions.execution.uses_script("serialized.py")
 
         def invoke_loader() -> None:
             try:
@@ -6336,7 +6334,7 @@ def marker_loader(path: pathlib.Path) -> xr.DataArray:
                 loader_thread.join(timeout=5)
                 assert not loader_thread.is_alive()
         qtbot.wait_until(
-            lambda: manager._extensions.execution.active is None,
+            lambda: not manager._extensions.execution.uses_script("serialized.py"),
             timeout=5000,
         )
 
@@ -6415,8 +6413,7 @@ def must_not_run(data: xr.DataArray) -> xr.DataArray:
             parameters={},
             target=0,
         )
-        assert manager._extensions.execution.active is None
-        assert len(manager._extensions.execution.queued) == 1
+        assert manager._extensions.execution.uses_script("loader_first.py")
         current = manager._extensions.catalog.store.read().extensions["loader_first.py"]
         manager._extensions.catalog.store.update_script(
             "loader_first.py",
@@ -6429,7 +6426,7 @@ def must_not_run(data: xr.DataArray) -> xr.DataArray:
         qtbot.wait_until(lambda: not loader_thread.is_alive(), timeout=5000)
         loader_thread.join()
         qtbot.wait_until(
-            lambda: manager._extensions.execution.active is None,
+            lambda: not manager._extensions.execution.uses_script("loader_first.py"),
             timeout=5000,
         )
         assert len(loader_failures) == 1
@@ -6438,20 +6435,28 @@ def must_not_run(data: xr.DataArray) -> xr.DataArray:
         assert manager.ntools == 1
 
 
-def test_dispatched_routine_can_be_removed_before_worker_start(
-    manager_context,
-    tmp_path: pathlib.Path,
-) -> None:
-    class _BlockingTask(QtCore.QRunnable):
-        def __init__(self) -> None:
-            super().__init__()
-            self.started = threading.Event()
-            self.release = threading.Event()
+@contextlib.contextmanager
+def _block_extension_pool(execution):
+    """Hold the only thread until the queued input or script has changed."""
+    started = threading.Event()
+    release = threading.Event()
 
+    class BlockingTask(QtCore.QRunnable):
         def run(self) -> None:
-            self.started.set()
-            self.release.wait()
+            started.set()
+            release.wait()
 
+    execution._pool.start(BlockingTask())
+    try:
+        assert started.wait(timeout=5.0)
+        yield
+    finally:
+        release.set()
+
+
+def test_queued_routine_keeps_the_input_before_buffer_reuse(
+    manager_context, tmp_path: pathlib.Path, qtbot
+) -> None:
     script_path = tmp_path / "queued.py"
     _script(script_path)
 
@@ -6472,42 +6477,24 @@ def test_dispatched_routine_can_be_removed_before_worker_start(
             erlab.interactive.imagetool.ImageTool(producer, _in_manager=True),
             show=False,
         )
-        blocking_task = _BlockingTask()
-        manager._extensions.execution._pool.start(blocking_task)
-        if not blocking_task.started.wait(timeout=2.0):
-            blocking_task.release.set()
-            pytest.fail("The blocking extension task did not start")
-        try:
-            job_id = manager._extensions.execution.queue_routine(
+        execution = manager._extensions.execution
+        with _block_extension_pool(execution):
+            execution.queue_routine(
                 script_name="queued.py",
                 source_hash=source_hash,
                 routine_id="scale",
                 parameters={"scale": 2.0},
                 target=0,
             )
-
-            assert manager._extensions.execution.active is None
-            assert [job.job_id for job in manager._extensions.execution.queued] == [
-                job_id
-            ]
-            active = manager._extensions.execution._active
-            if active is None:
-                pytest.fail("The queued routine worker was not retained")
-            queued_worker = active[1]
-            # A producer may reuse its buffer before the worker takes this job.
+            assert execution.uses_script("queued.py")
             producer.values[...] = 99.0
             np.testing.assert_array_equal(
                 manager._node_for_target(0).data_for_role("displayed"), [1.0]
             )
-            np.testing.assert_array_equal(queued_worker.job.input_data, [1.0])
 
-            manager._extensions.execution.remove_queued(job_id)
-
-            assert queued_worker.done.is_set()
-            assert manager._extensions.execution.queued == ()
-            assert manager.ntools == 1
-        finally:
-            blocking_task.release.set()
+        qtbot.wait_until(lambda: not execution.uses_script("queued.py"), timeout=5000)
+        assert manager.ntools == 2
+        np.testing.assert_array_equal(manager._get_imagetool_data(1), [2.0])
 
 
 def test_readonly_routine_view_does_not_lock_the_original() -> None:
@@ -6662,16 +6649,6 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
     qtbot: pytest.QtBot,
     tmp_path: pathlib.Path,
 ) -> None:
-    class BlockingTask(QtCore.QRunnable):
-        def __init__(self) -> None:
-            super().__init__()
-            self.started = threading.Event()
-            self.release = threading.Event()
-
-        def run(self) -> None:
-            self.started.set()
-            self.release.wait()
-
     script_path = tmp_path / "original" / "scale.py"
     script_path.parent.mkdir()
     _script(script_path)
@@ -6692,12 +6669,7 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
         manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
         )
-        blocking_task = BlockingTask()
-        manager._extensions.execution._pool.start(blocking_task)
-        if not blocking_task.started.wait(timeout=2.0):
-            blocking_task.release.set()
-            pytest.fail("The blocking extension task did not start")
-        try:
+        with _block_extension_pool(manager._extensions.execution):
             manager._extensions.execution.queue_routine(
                 script_name="scale.py",
                 source_hash=source_hash,
@@ -6705,10 +6677,7 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
                 parameters={"scale": 3.0},
                 target=0,
             )
-            queued = manager._extensions.execution.queued
-            assert len(queued) == 1
-            assert queued[0].snapshot.registered_path == script_path.resolve()
-
+            assert manager._extensions.execution.uses_script("scale.py")
             relocated_path = tmp_path / "relocated" / "scale.py"
             relocated_path.parent.mkdir()
             script_path.replace(relocated_path)
@@ -6720,8 +6689,6 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
                 ),
             )
             manager._extensions.catalog.refresh()
-        finally:
-            blocking_task.release.set()
 
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
         xr.testing.assert_identical(manager._get_imagetool_data(1), data * 3.0)
@@ -6825,7 +6792,6 @@ def test_finished_routine_is_not_inserted_while_manager_closes(
         )
         node = manager._node_for_target(target)
         job = extension_execution._ExtensionRoutineJob(
-            job_id="closing-job",
             snapshot=snapshot,
             routine=routine,
             parameters={},
@@ -7013,23 +6979,39 @@ def load_data(path: Path) -> xr.DataArray:
         assert call.registered_path == script_path.resolve()
 
 
+@contextlib.contextmanager
+def _hold_first_routine(monkeypatch):
+    """Pause after the routine passes the worker's enablement check."""
+    from erlab.extensions import _routine
+
+    started = threading.Event()
+    release = threading.Event()
+    run = _routine.run_recorded_routine
+    calls = []
+
+    def blocked(*args, **kwargs):
+        calls.append(kwargs["routine_id"])
+        started.set()
+        if not release.wait(timeout=10):
+            raise TimeoutError("The routine was not released")
+        return run(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_routine, "run_recorded_routine", blocked)
+        try:
+            yield started, release, calls
+        finally:
+            release.set()
+
+
 def test_active_and_queued_routines_reject_a_disabled_source(
     manager_context,
     qtbot: pytest.QtBot,
     tmp_path: pathlib.Path,
+    monkeypatch,
 ) -> None:
-    script_path = tmp_path / "slow.py"
-    script_path.write_text(
-        """import time
-import xarray as xr
-from erlab.extensions import routine
-
-@routine(name="Slow")
-def slow(data: xr.DataArray, amount: float, delay: float = 0.0) -> xr.DataArray:
-    time.sleep(delay)
-    return data + amount
-"""
-    )
+    script_path = tmp_path / "scale.py"
+    _script(script_path)
     data = xr.DataArray(np.arange(3.0), dims="x")
 
     with manager_context() as manager:
@@ -7038,48 +7020,38 @@ def slow(data: xr.DataArray, amount: float, delay: float = 0.0) -> xr.DataArray:
         )
         _validate_and_enable(
             manager._extensions.catalog.store,
-            "slow.py",
+            "scale.py",
             expected_record_generation=(
-                catalog.extensions["slow.py"].record_generation
+                catalog.extensions["scale.py"].record_generation
             ),
         )
         manager._extensions.catalog.refresh()
         manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
         )
-        manager._extensions.execution.queue_routine(
-            script_name="slow.py",
-            source_hash=source_hash,
-            routine_id="slow",
-            parameters={"amount": 1.0, "delay": 0.2},
-            target=0,
-        )
-        manager._extensions.execution.queue_routine(
-            script_name="slow.py",
-            source_hash=source_hash,
-            routine_id="slow",
-            parameters={"amount": 2.0, "delay": 0.0},
-            target=0,
-        )
-        qtbot.wait_until(
-            lambda: manager._extensions.execution.active is not None,
-            timeout=2000,
-        )
-        current = manager._extensions.catalog.store.read().extensions["slow.py"]
-        manager._extensions.catalog.store.update_script(
-            "slow.py",
-            expected_record_generation=current.record_generation,
-            enabled=False,
-        )
-        manager._extensions.catalog.refresh()
-
-        qtbot.wait_until(
-            lambda: (
-                manager._extensions.execution.active is None
-                and not manager._extensions.execution.queued
-            ),
-            timeout=5000,
-        )
+        execution = manager._extensions.execution
+        with _hold_first_routine(monkeypatch) as (started, release, calls):
+            for scale in (2.0, 3.0):
+                execution.queue_routine(
+                    script_name="scale.py",
+                    source_hash=source_hash,
+                    routine_id="scale",
+                    parameters={"scale": scale},
+                    target=0,
+                )
+            assert started.wait(timeout=5)
+            current = manager._extensions.catalog.store.read().extensions["scale.py"]
+            manager._extensions.catalog.store.update_script(
+                "scale.py",
+                expected_record_generation=current.record_generation,
+                enabled=False,
+            )
+            manager._extensions.catalog.refresh()
+            release.set()
+            qtbot.wait_until(
+                lambda: not execution.uses_script("scale.py"), timeout=5000
+            )
+            assert calls == ["scale"]
         assert manager.ntools == 1
 
 
@@ -7329,13 +7301,13 @@ def slow(
         )
         try:
             qtbot.wait_until(started_path.exists, timeout=5000)
-            assert manager._extensions.execution.active is not None
+            assert manager._extensions.execution.uses_script("slow.py")
             manager._tool_graph.root_wrappers[0]._advance_snapshot_token()
         finally:
             release_path.touch()
 
         qtbot.wait_until(
-            lambda: manager._extensions.execution.active is None,
+            lambda: not manager._extensions.execution.uses_script("slow.py"),
             timeout=10000,
         )
         assert manager.ntools == 1
@@ -7393,10 +7365,7 @@ def invalid_shape(data: xr.DataArray) -> xr.DataArray:
             target=0,
         )
         qtbot.wait_until(
-            lambda: (
-                manager._extensions.execution.active is None
-                and not manager._extensions.execution.queued
-            ),
+            lambda: not manager._extensions.execution.uses_script("invalid_shape.py"),
             timeout=5000,
         )
 
@@ -8549,56 +8518,14 @@ def test_loader_import_failure_is_classified_as_a_source_failure(
     assert isinstance(exc_info.value.__cause__, RuntimeError)
 
 
-def test_remove_queued_discards_pending_job(
-    manager_context,
-    tmp_path: pathlib.Path,
-) -> None:
-    script_path = tmp_path / "queued.py"
-    _script(script_path)
-
-    with manager_context() as manager:
-        execution = manager._extensions.execution
-        catalog, source_hash = execution._catalog.store.register_script(script_path)
-        _validate_and_enable(
-            execution._catalog.store,
-            "queued.py",
-            expected_record_generation=(
-                catalog.extensions["queued.py"].record_generation
-            ),
-        )
-        job = execution._routine_job(
-            script_name="queued.py",
-            source_hash=source_hash,
-            routine_id="scale",
-            parameters={},
-            input_data=xr.DataArray([1.0]),
-            input_uid="input",
-            input_snapshot="snapshot",
-        )
-        execution._pending.append(job)
-
-        execution.remove_queued(job.job_id)
-
-        assert execution.queued == ()
-
-
 def test_shutdown_resolves_active_queued_and_blocking_extension_work(
     manager_context,
     tmp_path: pathlib.Path,
     qtbot: pytest.QtBot,
+    monkeypatch,
 ) -> None:
-    script_path = tmp_path / "slow.py"
-    script_path.write_text(
-        """import time
-import xarray as xr
-from erlab.extensions import routine
-
-@routine(name="Slow")
-def slow(data: xr.DataArray, delay: float = 0.4) -> xr.DataArray:
-    time.sleep(delay)
-    return data + 1.0
-"""
-    )
+    script_path = tmp_path / "scale.py"
+    _script(script_path)
     loader_descriptor = erlab.extensions.LoaderDescriptor(
         id="load_data",
         name="Load data",
@@ -8613,9 +8540,9 @@ def slow(data: xr.DataArray, delay: float = 0.4) -> xr.DataArray:
         catalog, source_hash = execution._catalog.store.register_script(script_path)
         _validate_and_enable(
             execution._catalog.store,
-            "slow.py",
+            "scale.py",
             expected_record_generation=(
-                catalog.extensions["slow.py"].record_generation
+                catalog.extensions["scale.py"].record_generation
             ),
         )
         execution._catalog.refresh()
@@ -8625,47 +8552,46 @@ def slow(data: xr.DataArray, delay: float = 0.4) -> xr.DataArray:
             ),
             show=False,
         )
-        execution.queue_routine(
-            script_name="slow.py",
-            source_hash=source_hash,
-            routine_id="slow",
-            parameters={"delay": 0.4},
-            target=0,
-        )
-        execution.queue_routine(
-            script_name="slow.py",
-            source_hash=source_hash,
-            routine_id="slow",
-            parameters={"delay": 0.4},
-            target=0,
-        )
-        qtbot.wait_until(lambda: execution.active is not None, timeout=2000)
+        with _hold_first_routine(monkeypatch) as (started, release, calls):
+            for scale in (2.0, 3.0):
+                execution.queue_routine(
+                    script_name="scale.py",
+                    source_hash=source_hash,
+                    routine_id="scale",
+                    parameters={"scale": scale},
+                    target=0,
+                )
+            assert started.wait(timeout=5)
 
-        call = _loader_call(
-            script_path,
-            loader_descriptor,
-            lambda *_args, **_kwargs: xr.DataArray([1.0]),
-            source=script_path.read_bytes(),
-        )
+            call = _loader_call(
+                script_path,
+                loader_descriptor,
+                lambda *_args, **_kwargs: xr.DataArray([1.0]),
+                source=script_path.read_bytes(),
+            )
 
-        def run_loader() -> None:
-            try:
-                execution.run_loader(call, tmp_path / "data.dat", {})
-            except Exception as error:
-                loader_errors.append(error)
+            def run_loader() -> None:
+                try:
+                    execution.run_loader(call, tmp_path / "data.dat", {})
+                except Exception as error:
+                    loader_errors.append(error)
+                finally:
+                    # Shutdown must wake this waiter before it joins the active worker.
+                    release.set()
 
-        loader_thread = threading.Thread(target=run_loader)
-        loader_thread.start()
-        qtbot.wait_until(lambda: bool(execution._blocking_tasks), timeout=2000)
+            loader_thread = threading.Thread(target=run_loader)
+            loader_thread.start()
+            qtbot.wait_until(lambda: bool(execution._blocking_tasks), timeout=2000)
 
-        execution.shutdown()
-        loader_thread.join(timeout=2.0)
+            execution.shutdown()
+            loader_thread.join(timeout=2.0)
 
         assert not loader_thread.is_alive()
         assert len(loader_errors) == 1
         assert "canceled during manager shutdown" in str(loader_errors[0])
-        assert execution.active is None
-        assert execution.queued == ()
+        assert not execution.uses_script("scale.py")
+        assert calls == ["scale"]
+        assert manager.ntools == 1
         assert execution._blocking_tasks == set()
         assert execution._shutdown_complete
 
@@ -10156,7 +10082,6 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
         routines=(routine,),
     )
     job = extension_execution._ExtensionRoutineJob(
-        job_id="job",
         snapshot=bad_snapshot,
         routine=routine,
         parameters={},
@@ -10205,8 +10130,7 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
             source_is_healthy=lambda *_args: True,
         )
         active_worker.signals.finished.connect(execution._finished_slot)
-        active_worker.signals.started.connect(execution._started_slot)
-        execution._active = (job, active_worker)
+        execution._active = active_worker
         validation_errors: list[tuple[str, str, str | None]] = []
         dialogs: list[None] = []
         starts: list[None] = []
@@ -10252,10 +10176,10 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
         execution._accepting = True
         execution._pending.append(job)
         execution.shutdown()
-        assert execution.queued == ()
+        assert not execution.uses_script(job.script_name)
 
 
-def test_completed_routine_can_be_removed_before_completion_is_delivered(
+def test_completed_routine_remains_in_use_until_gui_delivery(
     manager_context,
     tmp_path: pathlib.Path,
     qtbot: pytest.QtBot,
@@ -10277,7 +10201,7 @@ def test_completed_routine_can_be_removed_before_completion_is_delivered(
         target = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
         )
-        job_id = execution.queue_routine(
+        execution.queue_routine(
             script_name="scale.py",
             source_hash=source_hash,
             routine_id="scale",
@@ -10285,13 +10209,9 @@ def test_completed_routine_can_be_removed_before_completion_is_delivered(
             target=target,
         )
         assert execution._pool.waitForDone(5000)
-        assert execution._active is not None
-
-        # Completion is still queued on the GUI thread. Removing the job must not
-        # access a runnable that the pool has already destroyed.
-        execution.remove_queued(job_id)
-
-        qtbot.wait_until(lambda: execution._active is None, timeout=5000)
+        assert execution.uses_script("scale.py")
+        assert manager.ntools == 1
+        qtbot.wait_until(lambda: not execution.uses_script("scale.py"), timeout=5000)
         assert manager.ntools == 2
         xr.testing.assert_identical(manager._get_imagetool_data(1), data * 3.0)
 

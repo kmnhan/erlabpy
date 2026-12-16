@@ -15,7 +15,6 @@ import threading
 import time
 import traceback
 import typing
-import uuid
 from collections import deque
 
 import xarray as xr
@@ -193,7 +192,6 @@ def _resolve_execution_capability(
 class _ExtensionRoutineJob:
     """Pinned source and input identity for one queued routine call."""
 
-    job_id: str
     snapshot: _PinnedScript
     routine: RoutineDescriptor
     parameters: dict[str, typing.Any]
@@ -633,7 +631,6 @@ class _DecoratedLoaderAdapter(LoaderBase):
 
 
 class _ExtensionWorkerSignals(QtCore.QObject):
-    started = QtCore.Signal()
     finished = QtCore.Signal(object)
 
 
@@ -768,8 +765,7 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
         source_is_healthy: Callable[[str, str], bool],
     ) -> None:
         super().__init__()
-        # Cancellation can inspect this runnable after its result is queued for the
-        # GUI thread. The caller retains ownership so tryTake cannot use a deleted task.
+        # The Manager retains the worker until it handles completion or shuts down.
         self.setAutoDelete(False)
         self.job = job
         self.manager_session_id = manager_session_id
@@ -778,26 +774,6 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
         self.signals = _ExtensionWorkerSignals()
         self.result: _ExtensionRoutineResult | None = None
         self.done = threading.Event()
-        self._started = threading.Event()
-
-    @property
-    def started(self) -> bool:
-        """Return whether this job passed its queued-state enablement check."""
-        return self._started.is_set()
-
-    def discard_pending(self) -> None:
-        """Finish a job that the thread pool removed before execution."""
-        result = _ExtensionRoutineResult(
-            job=self.job,
-            output=None,
-            duration=0.0,
-            status="discarded",
-        )
-        self.result = result
-        try:
-            self.signals.finished.emit(result)
-        finally:
-            self.done.set()
 
     def run(self) -> None:
         started = time.perf_counter()
@@ -836,8 +812,6 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
                     },
                 )
                 return
-            self._started.set()
-            self.signals.started.emit()
             logger.info("Importing extension source", extra=fields)
             from erlab.extensions._routine import run_recorded_routine
 
@@ -925,7 +899,7 @@ class _ExtensionExecutionController(QtCore.QObject):
         self._pool.setMaxThreadCount(1)
         self._script_modules: dict[tuple[str, str, str], LoadedScript] = {}
         self._pending: deque[_ExtensionRoutineJob] = deque()
-        self._active: tuple[_ExtensionRoutineJob, _ExtensionRoutineWorker] | None = None
+        self._active: _ExtensionRoutineWorker | None = None
         self._replay_source_captures: list[_ReplaySourceCapture] = []
         self._blocking_tasks: set[
             _ExtensionLoaderWorker | _ExtensionValidationWorker
@@ -936,7 +910,6 @@ class _ExtensionExecutionController(QtCore.QObject):
         self._accepting = True
         self._shutdown_complete = False
         self._finished_slot = self._finished
-        self._started_slot = self._routine_started
 
     @property
     def validation_errors(self) -> dict[tuple[str, str], str]:
@@ -979,24 +952,14 @@ class _ExtensionExecutionController(QtCore.QObject):
                 if key not in current:
                     self._validation_errors.pop(key)
 
-    @property
-    def active(self) -> _ExtensionRoutineJob | None:
-        active = self._active
-        if active is None or not active[1].started:
-            return None
-        return active[0]
-
-    @property
-    def queued(self) -> tuple[_ExtensionRoutineJob, ...]:
-        active = self._active
-        dispatched = () if active is None or active[1].started else (active[0],)
-        return (*dispatched, *self._pending)
-
     def uses_script(self, script_name: str) -> bool:
         """Return whether this manager retains work for one registered script."""
         script_key = _script_name_key(script_name)
         active = self._active
-        if active is not None and _script_name_key(active[0].script_name) == script_key:
+        if (
+            active is not None
+            and _script_name_key(active.job.script_name) == script_key
+        ):
             return True
         if any(
             _script_name_key(job.script_name) == script_key for job in self._pending
@@ -1344,7 +1307,7 @@ class _ExtensionExecutionController(QtCore.QObject):
         routine_id: str,
         parameters: Mapping[str, typing.Any],
         target: int | str,
-    ) -> str:
+    ) -> None:
         if not self._accepting:
             raise RuntimeError("Extension execution is shutting down")
         node = self._manager._node_for_target(target)
@@ -1364,7 +1327,6 @@ class _ExtensionExecutionController(QtCore.QObject):
         self._pending.append(job)
         self.queue_changed.emit()
         self._start_next()
-        return job.job_id
 
     def run_operation(
         self, operation: ToolProvenanceOperation, data: xr.DataArray
@@ -1448,7 +1410,6 @@ class _ExtensionExecutionController(QtCore.QObject):
             )
         routine = typing.cast("RoutineDescriptor", resolution.descriptor)
         return _ExtensionRoutineJob(
-            job_id=uuid.uuid4().hex,
             snapshot=resolution.snapshot,
             routine=routine,
             parameters=dict(parameters),
@@ -1457,22 +1418,6 @@ class _ExtensionExecutionController(QtCore.QObject):
             input_data=input_data,
             settings=ExecutionSettings.capture() if settings is None else settings,
         )
-
-    @QtCore.Slot(str)
-    def remove_queued(self, job_id: str) -> None:
-        active = self._active
-        if (
-            active is not None
-            and active[0].job_id == job_id
-            and self._pool.tryTake(active[1])
-        ):
-            active[1].discard_pending()
-            return
-        kept = deque(job for job in self._pending if job.job_id != job_id)
-        if len(kept) == len(self._pending):
-            return
-        self._pending = kept
-        self.queue_changed.emit()
 
     def _routine_worker(self, job: _ExtensionRoutineJob) -> _ExtensionRoutineWorker:
         if self._routine_processes is None:
@@ -1494,8 +1439,7 @@ class _ExtensionExecutionController(QtCore.QObject):
             job = self._pending.popleft()
             worker = self._routine_worker(job)
             worker.signals.finished.connect(self._finished_slot)
-            worker.signals.started.connect(self._started_slot)
-            self._active = (job, worker)
+            self._active = worker
             self.queue_changed.emit()
             self._pool.start(worker)
             return
@@ -1504,10 +1448,9 @@ class _ExtensionExecutionController(QtCore.QObject):
     @QtCore.Slot(object)
     def _finished(self, result: _ExtensionRoutineResult) -> None:
         active = self._active
-        if active is None or active[0].job_id != result.job.job_id:
+        if active is None or active.job is not result.job:
             return
-        active[1].signals.finished.disconnect(self._finished_slot)
-        active[1].signals.started.disconnect(self._started_slot)
+        active.signals.finished.disconnect(self._finished_slot)
         self._active = None
         self._record_routine_result_health(result)
         if erlab.interactive.utils.qt_is_valid(self._manager):
@@ -1534,10 +1477,6 @@ class _ExtensionExecutionController(QtCore.QObject):
             self._set_validation_error(
                 result.job.script_name, result.job.source_hash, None
             )
-
-    @QtCore.Slot()
-    def _routine_started(self) -> None:
-        self.queue_changed.emit()
 
     def _insert_if_current(self, result: _ExtensionRoutineResult) -> None:
         node = self._manager._tool_graph.nodes.get(result.job.input_uid)
@@ -1653,9 +1592,7 @@ class _ExtensionExecutionController(QtCore.QObject):
             active = self._active
             if active is not None:
                 with contextlib.suppress(TypeError, RuntimeError):
-                    active[1].signals.finished.disconnect(self._finished_slot)
-                with contextlib.suppress(TypeError, RuntimeError):
-                    active[1].signals.started.disconnect(self._started_slot)
+                    active.signals.finished.disconnect(self._finished_slot)
                 self._active = None
         with self._blocking_tasks_lock:
             self._blocking_tasks.clear()
