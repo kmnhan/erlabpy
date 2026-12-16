@@ -137,6 +137,8 @@ displaying it and the graph can reproduce it for every remaining reader.
 Section 35 checks workspaces from three releases. Duplicated slices now
 follow their own parents. The source dialog explains when a tool needs
 to run again before its saved output can update.
+Section 36 compares performance and memory with the pre-redesign Manager.
+The default workspace format remains unchanged.
 
 ## Milestones
 
@@ -1582,12 +1584,35 @@ utility cases and 673 graph, replay and module cases passed. The GUI tests
 used PyQt6. Ruff, mypy, the import checks, test partition and all 210
 local file links in this plan passed.
 
+### 36. Performance and memory (measured workloads)
+
+Opening a versioned 32 GiB scan and inspecting its coordinates read no
+signal chunks. Selecting a single 16 MiB plane read four storage chunks.
+At 10,000 rows a dependency lookup took 1.13 µs. Updating the same small
+branch at 1,000 and 10,000 rows ran four calculations in both cases.
+No unrelated checkpoint opened.
+
+The [measurements](#measurements-for-section-36) cover these paths, live
+input pairs, workspace recovery after a failed save and registered routines.
+The [probes](../../scripts/benchmarks/provenance/README.md) run outside
+the test suite. They check results and resource use without imposing a
+timing threshold on CI. They use the existing reader and writer.
+The ranges for live throughput overlap. Keep the occasional long cursor
+gaps and peak process memory visible when changing the update path.
+
+Ten focused tests passed for graph updates, file-backed reads, cancellation
+and retry. The local GUI runs used PyQt6. Ruff, mypy, the import and test
+partition checks, all 217 local file links in this plan and the seven
+links in the probe instructions passed.
+
 ### Next work
 
-Phase 36 is the [performance and memory comparison](#performance-and-large-workspaces).
-Measure large graphs, chunked arrays, live updates, repeated saves and
-resource release against the baseline. Check the remaining compatibility
-readers, writers and approval decisions before changing the defaults.
+Audit the remaining workspace readers and writers before changing the
+defaults. For each compatibility record in section 33, identify what
+would be lost if the writer omitted it. Check the next update, history
+editing, transfer, missing inputs and approval after reopening. Retire
+records only after the last reader can use the graph. Keep the released
+workspaces in section 35 as regression cases.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
@@ -1762,10 +1787,11 @@ persists the recovered entries. The default format and compatibility
 records remain in place. Keep the original binding whenever
 the available records cannot prove what a calculation used.
 
-Before switching the default reader and writer, verify legacy fixtures, trust
-decisions and the complete performance comparison. Account for every remaining
-managed writer and reader. Retire redundant projections, input planners and
-revision bookkeeping as their final consumers move.
+Before switching the default reader and writer, account for every remaining
+managed writer and reader. Recheck the affected fixtures, trust decisions
+and measurements as the compatibility paths change. Retire redundant
+projections, input planners and revision bookkeeping as their final
+consumers move.
 
 ## Verification and handoff
 
@@ -1802,6 +1828,165 @@ keeps that workload open. Measure new behavior by scaling and work performed.
 | Live updates | Grow both grids with filtering and Auto on and off. Report throughput, median, tail and worst cursor gaps. Coalesce superseded work and bound queued data. |
 | Persistence and release | Repeat save, reopen, refresh, cancel, failure and close in one process. Count unique buffers, reachable payloads, compacted file size, jobs and handles. Check peak and settled memory across processes. Retained resources must stabilize and release with the last owner. |
 | Registered extensions | Measure cold startup, warm reuse, active footprint and release separately. Start the worker on demand. Reuse it while settings match. Release it after five idle seconds or when its last owner closes. |
+
+### Measurements for section 36
+
+The [commands and probes](../../scripts/benchmarks/provenance/README.md)
+compare pre-redesign main (`9b62b1e34`) with section 35 (`aa69a2c8f`).
+For each workload, alternate the versions three times in fresh processes.
+Repeat the live and six-cycle persistence runs in reverse order. The
+tables give the median and range across processes unless indicated.
+The machine was an M1 Pro with 16 GiB of memory. Both versions used
+Python 3.14.3, NumPy 2.3.5, xarray 2026.7.0, Dask 2026.8.0, pyqtgraph
+0.14.0 and PyQt6 with Qt 6.11.0 on the offscreen backend.
+
+#### Dependency lookup and Refresh
+
+The [graph probe](../../scripts/benchmarks/provenance/graph.py) repeats
+the index workload in section 33. Each query checks direct dependents,
+transitive dependence and status. The storage numbers cover the index
+alone. Both versions already have their window records and inputs.
+
+| Measurement | Main | Section 35 |
+| --- | ---: | ---: |
+| Index 1,000 rows, ms | 15.18 (15.17–17.95) | 0.51 (0.50–0.52) |
+| Index 10,000 rows, ms | 26.96 (26.34–26.97) | 5.59 (5.50–5.80) |
+| Query at 1,000 rows, µs | 1.85 (1.84–1.96) | 1.14 (1.13–1.15) |
+| Query at 10,000 rows, µs | 8.14 (8.11–8.21) | 1.13 (1.13–1.15) |
+| Peak and retained index memory at 10,000 rows, KiB | 3,817 and 3,738 | 434 and 103 |
+
+For the native graph, crop a scan, take the even and odd rows of the
+crop and concatenate them. Change the scan and refresh the result.
+At either workspace size the planner visited five distinct inputs.
+The shared crop ran once. No unrelated checkpoint opened. After an
+instrumented warm-up, the median of 16 updates took 0.45 ms (0.44–0.52)
+at 1,000 rows and 0.47 ms (0.45–0.47) at 10,000 rows.
+
+#### File-backed arrays
+
+The [array probe](../../scripts/benchmarks/provenance/arrays.py) opens a
+chunked float32 HDF5 volume and captures a Manager revision. The file
+stores one plane of a sparse volume. Each plane contains four 1,024 ×
+1,024 chunks. Inspecting the angle coordinate reads no additional signal
+chunks. Rendering measures conversion of the loaded plane to a Qt image.
+
+| Measurement | Main, 64 MiB | Section 35, 64 MiB | Section 35, 32 GiB |
+| --- | ---: | ---: | ---: |
+| Open and capture, ms | 45.34 (37.96–48.68) | 4.70 (4.32–4.71) | 5.27 (4.61–6.20) |
+| Signal chunks read at capture | 16 | 0 | 0 |
+| Signal stored eagerly, MiB | 64 | 0 | 0 |
+| Additional signal chunks for one plane | 0 | 4 | 4 |
+| Select and load the plane, ms | 0.05 (0.05–0.18) | 7.97 (7.92–10.08) | 11.58 (10.27–15.54) |
+| Render the plane, ms | 7.57 (7.17–7.90) | 7.15 (7.13–7.16) | 7.22 (7.04–7.30) |
+
+Main already held the entire small volume when the user selected the
+plane. On the large file a guard stopped main at a request outside the
+selected plane. There is no baseline timing for that size. The branch
+uses the captured file version to defer reads safely. Unversioned inputs
+still need a stable snapshot. This comparison excludes an initial cold
+disk read and a full-volume computation.
+
+#### Growing scans and target grids
+
+The [live probe](../../scripts/benchmarks/provenance/live.py) replaces
+both inputs of an interpolation in visible windows. After one warm-up,
+the scan grows from 49 × 32 to 72 × 32 and the grid from 33 × 16 to
+56 × 16. The filtered case subtracts the minimum along `x`. The probe
+compares the displayed values and coordinates with xarray after each
+pair. It requests a cursor move every 5 ms and measures the actual
+interval between moves.
+
+With Auto off, the result either waits for one final untimed update or
+updates explicitly after each pair. Main uses Reload and the branch uses
+Refresh. Both use data in memory. Only the branch has Auto for this
+detached result. Each Auto run published 24 correct updates. Sending
+three more pairs before processing events queued one result ID and
+published the last pair once.
+
+The rate includes replacing both inputs and dispatching Qt events.
+The last column gives the median gap, the 95th percentile and the worst
+gap in milliseconds. The first two are medians across six processes.
+The worst gap is the maximum across all six.
+
+| Update | Filter | Version | Pairs/s | Cursor gaps, ms |
+| --- | --- | --- | ---: | ---: |
+| At end | Off | Main | 16.0 (15.4–16.4) | 53.1 / 82.7 / 91.5 |
+| At end | Off | Section 35 | 15.8 (14.9–16.5) | 51.5 / 82.7 / 115.6 |
+| At end | On | Main | 15.3 (14.6–16.0) | 51.1 / 83.8 / 92.8 |
+| At end | On | Section 35 | 15.2 (14.6–15.5) | 47.7 / 84.0 / 108.5 |
+| Each pair | Off | Main | 10.7 (10.4–10.9) | 81.3 / 123.2 / 139.3 |
+| Each pair | Off | Section 35 | 10.3 (10.0–11.1) | 77.6 / 124.1 / 198.8 |
+| Each pair | On | Main | 10.2 (9.7–10.5) | 74.8 / 125.3 / 142.5 |
+| Each pair | On | Section 35 | 10.2 (9.5–10.6) | 75.0 / 125.0 / 229.1 |
+| Auto | Off | Section 35 | 10.4 (10.0–11.1) | 77.0 / 123.6 / 134.0 |
+| Auto | On | Section 35 | 10.1 (9.7–10.5) | 75.4 / 123.9 / 144.0 |
+
+The 198.8 and 229.1 ms gaps occurred in separate explicit updates.
+Repeating the comparison with the branch first gave maxima of 134.0
+and 132.2 ms in those modes. The cause of the two longer gaps is unknown.
+The offscreen probe cannot measure physical display latency.
+
+#### Workspace persistence and release
+
+The [persistence probe](../../scripts/benchmarks/provenance/persistence.py)
+opens a 4 × 256 × 256 float64 scan and nests an Aggregate mean along
+`z` with Auto off. Save and reopen, replace the source and refresh the
+child. Discard an unpublished save snapshot. Force one publication to fail,
+verify the previous generation and retry. Close the windows, collect
+garbage and compact the file. The cancellation check covers snapshot
+release. It does not drive a Cancel button.
+
+| Median of six cycles after warm-up | Main | Section 35 |
+| --- | ---: | ---: |
+| Save, ms | 102.62 (94.93–111.02) | 104.74 (99.49–126.61) |
+| Reopen, ms | 301.91 (286.67–328.32) | 307.01 (288.86–346.66) |
+| Refresh, ms | 16.15 (14.80–17.92) | 11.21 (10.42–13.53) |
+| Save after failure, ms | 29.95 (28.24–32.45) | 29.68 (28.92–35.99) |
+| Compacted bytes, range | 2,343,141–2,343,197 | 2,343,149–2,343,219 |
+
+Repeat in three new processes per version with 18 cycles after warm-up.
+Measure peak resident set size (RSS) over the process lifetime. Sample
+RSS and macOS physical footprint after close. The footprint includes
+memory that can leave the resident set under pressure.
+
+| Memory, MiB | Main | Section 35 |
+| --- | ---: | ---: |
+| Peak RSS, 6 cycles | 500.55 (497.95–508.09) | 503.79 (477.47–506.28) |
+| Final RSS, 6 cycles | 460.94 (452.92–497.78) | 503.66 (447.92–506.16) |
+| Peak RSS, 18 cycles | 476.44 (475.56–507.34) | 507.89 (507.09–511.86) |
+| Final RSS, 18 cycles | 472.52 (459.27–473.55) | 473.30 (454.36–511.72) |
+| Final footprint, 18 cycles | 378.89 (376.25–382.61) | 381.63 (381.10–384.78) |
+| Footprint change from warm-up, 18 cycles | 11.36 (6.52–16.39) | 9.61 (6.36–14.05) |
+
+Each cycle retained four workspace objects on disk. Across the two
+sampling points per cycle, the probe tracked eight NumPy array owners
+on main and four on the branch. Across 90 measured cycles per version,
+all 720 and 360 weak references respectively had expired after close.
+Both versions had 37 file descriptors, zero cached revision arrays and
+zero active save or collection jobs. The footprint varied by at most
+1.45 MiB on main and 0.55 MiB on the branch in the last five cycles.
+The branch had a higher median peak RSS in the long runs. The difference
+was smaller in the six-cycle runs and the ranges overlap. The measurements
+do not establish a reduction in total memory.
+
+#### Registered routines
+
+The [extension probe](../../scripts/benchmarks/provenance/extensions.py)
+computes the mean of a 256 × 256 float64 array along `x`. Main runs the
+routine in the Manager. The branch starts a separate interpreter on the
+first call and reuses it for the next 25 calls. The cost of isolation is
+visible at startup and while the worker remains active.
+
+| Measurement | Main | Section 35 |
+| --- | ---: | ---: |
+| First call, ms | 7.43 (6.84–10.33) | 1,025 (927–1,035) |
+| Warm median, ms | 3.05 (2.29–3.18) | 3.44 (3.30–3.46) |
+| Added active footprint, MiB | 0.20 (0.19–0.27) | 153.00 (152.94–153.53) |
+
+The worker exited 5.303 s (5.296–5.304) after the last call. The next call
+started another worker. Closing the execution controller released it in
+0.25 s (0.25–0.30). After either exit the Manager footprint was within
+−8.52 to +0.53 MiB of its initial value.
 
 ### Dependency and save measurements for section 33
 

@@ -1,0 +1,104 @@
+"""Measure replay of a registered routine and the lifetime of its interpreter."""
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+import psutil
+import xarray as xr
+from _memory import memory_mib
+from qtpy import QtWidgets
+
+from erlab.interactive.imagetool.manager._extensions import _execution
+from tests.conftest import manager_context
+
+_SCRIPT = """import os
+import xarray as xr
+from erlab.extensions import routine
+
+@routine(name="Mean")
+def average(data: xr.DataArray) -> xr.DataArray:
+    return data.mean("x").assign_attrs(pid=os.getpid())
+"""
+
+
+def _wait_for_exit(pid: int, start: float) -> float:
+    # The original implementation ran in the Manager process.
+    if pid == os.getpid():
+        return 0.0
+    while psutil.pid_exists(pid):
+        if time.perf_counter() - start > 10:
+            raise TimeoutError("The routine interpreter did not exit")
+        time.sleep(0.01)
+    return time.perf_counter() - start
+
+
+def _measure(manager, script: Path) -> dict:
+    extensions = manager._extensions
+    execution = extensions.execution
+    script.write_text(_SCRIPT)
+    catalog, digest = extensions.catalog.store.register_script(script)
+    execution.validate_script(
+        script.name,
+        digest,
+        expected_record_generation=catalog.extensions[script.name].record_generation,
+    )
+    extensions.catalog.refresh()
+    operation = _execution.ExtensionRoutineOperation(
+        script_name=script.name,
+        source_hash=digest,
+        routine_id="average",
+        routine_name="Mean",
+        parameters={},
+    )
+    data = xr.DataArray(
+        np.arange(256**2, dtype=float).reshape(256, 256), dims=("x", "y")
+    )
+    expected = data.mean("x")
+    initial = memory_mib({os.getpid()})
+    existing = {p.pid for p in psutil.Process().children()}
+    times = []
+    pids = set()
+    for _ in range(26):
+        start = time.perf_counter()
+        result = execution.run_operation(operation, data)
+        end = time.perf_counter()
+        times.append((end - start) * 1000)
+        xr.testing.assert_equal(result, expected)
+        pids.add(result.attrs["pid"])
+
+    (pid,) = pids
+    assert pid not in existing
+    active = memory_mib({os.getpid(), pid})
+    idle_seconds = _wait_for_exit(pid, end)
+    idle = memory_mib({os.getpid()})
+    result = execution.run_operation(operation, data)
+    xr.testing.assert_equal(result, expected)
+    start = time.perf_counter()
+    execution.shutdown()
+    close_seconds = _wait_for_exit(result.attrs["pid"], start)
+    return {
+        "isolated": pid != os.getpid(),
+        "cold_ms": times[0],
+        "warm_ms": float(np.median(times[1:])),
+        "warm_p90_ms": float(np.percentile(times[1:], 90)),
+        "memory": "footprint" if sys.platform == "darwin" else "RSS",
+        "active_delta_mib": active - initial,
+        "idle_delta_mib": idle - initial,
+        "closed_delta_mib": memory_mib({os.getpid()}) - initial,
+        "idle_seconds": idle_seconds,
+        "close_seconds": close_seconds,
+    }
+
+
+if __name__ == "__main__":
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    with tempfile.TemporaryDirectory() as directory:
+        os.environ["ERLAB_EXTENSION_CATALOG"] = directory
+        with manager_context.__wrapped__()() as manager:
+            measurements = _measure(manager, Path(directory) / "average.py")
+    print(json.dumps(measurements))
