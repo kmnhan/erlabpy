@@ -276,24 +276,7 @@ class _ManagedOperations:
             checkpoint=self.revisions._captured_data,
         )
         for old in document.entries.keys() & nodes.keys():
-            node = nodes[old]
-            self._bind_graph_entry(node)
-            if not node.is_imagetool:
-                self.reconcile_restored_tool(node)
-
-    def reconcile_restored_tool(self, node: _ManagedWindowNode) -> None:
-        """Invalidate a cached input when the tool restored an embedded result."""
-        tool = node.tool_window
-        if tool is None or node.uid not in self.graph:
-            return
-        # Older workspaces could embed a completed result while the graph
-        # still represented the raw input. Capture the result on first use.
-        if not self.graph.has_recorded_derivation(node.uid) and any(
-            node._workspace_tool_data_references.get(key, {}).get("kind")
-            != "graph_result"
-            for key in tool._accepted_result_items()
-        ):
-            self._tokens.pop(node.uid, None)
+            self._bind_graph_entry(nodes[old])
 
     def _bind_graph_entry(self, node: _ManagedWindowNode) -> None:
         uid = node.uid

@@ -6,6 +6,12 @@ The Manager must show these answers even after a workspace is reopened. A
 contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
+**Compatibility applies to released versions.** Test imports from released
+workspaces and files that the current code writes. Development builds
+provide no compatibility guarantee. Remove code and tests that serve only
+files from unreleased commits. A new format need not open in an earlier
+build.
+
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
 Shift uses the same sign for calculation and Python export. Twenty-three
@@ -1121,11 +1127,9 @@ restore an output from the wrong revision.
   set leaves earlier output windows on their recorded revisions. The
   [writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
   checks the result keys before saving references. Existing workspace
-  markers and standalone files keep their format. Older files can contain
-  a graph checkpoint for the raw input and an embedded result in the tool.
-  Opening the editor invalidates the cached input so the next save records
-  the actual result. This also applies to [hidden editors](../../src/erlab/interactive/imagetool/manager/_workspace/_pending.py)
-  when the user opens them.
+  markers and standalone files keep their format. Version 3.30.1 stored
+  the result in the editor. After the user opens the editor, the next
+  save moves that result into the graph without running the tool again.
 - [DenoiseTool](../../src/erlab/interactive/_dntool.py) and
   [MeshTool](../../src/erlab/interactive/_mesh.py) now use this shared
   path. The [contributor guide](../../docs/source/contributing/interactive-tools.md)
@@ -1714,10 +1718,9 @@ the correct data. Older references with the extra name remain readable.
   check the signature before and after a hidden window opens and deny
   execution after a conflicting import. The [figure tests](../../tests/interactive/imagetool/manager/figurecomposer/test_manager_gallery.py)
   cover primary and additional sources, older references and repair.
-- A hidden Thin and Aggregate result from `f21c9e08e` reopened and saved
+- A hidden Thin and Aggregate result reopened and saved
   with no checkpoint reads. Its encoded manifest attributes went from
-  3,523 to 2,704 bytes. The payload object ID stayed the same. Both this
-  branch and the previous commit reopened and refreshed the result.
+  3,523 to 2,704 bytes. The payload object ID stayed the same.
   These sizes describe the attributes of one result only.
 - Six [workspace cycles](../../scripts/benchmarks/provenance/persistence.py)
   included a failed save and retry in each cycle. No tracked signal arrays,
@@ -1737,12 +1740,9 @@ The [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.p
 still validates explicit IDs in older files.
 
 Two workspaces can assign the same window ID to different scans. For
-example, run Thin, replace its result with Aggregate and save. The previous
-development build (`fbdc5192b`) relied on the node's `current_revision_id`
-to find the recorded inputs during import. When it imports the new file
-into a workspace with matching window IDs, history can name the unrelated
-scan even though Refresh uses the imported scan. Use the updated importer
-for these files.
+example, run Thin, replace its result with Aggregate and save. When
+importing into a workspace with matching window IDs, both history and
+Refresh must use the imported scan.
 
 The [Manager](../../src/erlab/interactive/imagetool/manager/_lineage.py)
 now assigns the same window IDs to recorded inputs and graph bindings,
@@ -1762,15 +1762,13 @@ filtered input. That filter can stay deferred.
   check the recorded Thin input before and after opening the result and
   compare Refresh with the public calculation. The
   [save tests](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
-  cover explicit IDs, omitted IDs and a second import with a deferred filter.
+  check a second import with a deferred filter.
 - The [released workspace tests](../../tests/interactive/imagetool/manager/workspace/test_released.py)
   import a scan, a slice and an interpolation from a migrated duplicate.
   The target slice stays closed. Both shared and unrelated revisions keep
   the correct inputs through a second save, reopen and Refresh.
-- The Manager imported a file from `fbdc5192b` and a new copy in both orders. Each
-  result kept its own scan through another save, reopen and Refresh. The
-  graph and its three revision IDs stayed the same on the first save.
-  The two node records took 5,384 bytes in compact JSON, down from 5,498.
+- Omitting the duplicate source IDs reduced the two node records from
+  5,498 to 5,384 bytes in compact JSON.
   These sizes exclude the arrays and other workspace records.
 - Six [workspace cycles](../../scripts/benchmarks/provenance/persistence.py)
   each included a failed save and a retry. No tracked signal arrays, jobs
@@ -1799,9 +1797,7 @@ an export without a graph still need explicit settings.
 Replacing the corrected scan's data can remove its recipe and return
 updates to MeshTool. The [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
 initializes the callback from the saved graph before import assigns new
-window IDs. The previous development build (`ff639b607`) can open a new
-file with Auto enabled but lose that setting when the user replaces the
-data. Use the updated loader for this workflow. A failed workspace
+window IDs. A failed workspace
 replacement uses the backup's settings even if the rejected file has
 matching window IDs.
 
@@ -1815,12 +1811,12 @@ matching window IDs.
 - The [selection test](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
   verifies that a child with only a checkpoint retains both settings
   through Save As and follows the next change to its parent.
-- A file from `ff639b607` reopened and saved with both MeshTool outputs
+- A workspace reopened and saved with both MeshTool outputs
   hidden. The save reused both array objects and read no checkpoint
   arrays. The encoded attributes of the two outputs took 5,546 bytes in
   compact JSON, down from 5,891. These sizes exclude the data arrays.
-  With the updated loader, the next MeshTool calculation updated the
-  corrected scan after data replacement in both files.
+  The next MeshTool calculation updated the corrected scan after data
+  replacement.
 - Six [workspace cycles](../../scripts/benchmarks/provenance/persistence.py)
   included a failed save and retry in each cycle. No tracked signal
   arrays, jobs or cached revision arrays remained after close.
@@ -1842,10 +1838,9 @@ declare the names `thinned` and `aggregated`. The dialogs use the same
 names. For an ungrouped step with one data input, the
 [history reader](../../src/erlab/interactive/imagetool/manager/_revisions.py)
 uses the recorded operation and input revision. It can reuse a window
-label and snapshot for the same input. A caller's custom name also
-requires a matching operation. Without this metadata, the reader uses
-the default name and the exact saved input. It does not create a new
-live link to a window.
+label and snapshot for the same input. The reader uses the recorded
+output name or the operation's default. It keeps the exact saved
+input without creating a new live link to a window.
 
 The [editor](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
 can look up a selected operation by revision ID. The
@@ -1886,10 +1881,10 @@ reads the operation, input revision and choice of source or displayed
 values from the recorded [application](../../src/erlab/_provenance/_records.py).
 An edit can change what Refresh will do while the old result stays on
 screen. The [graph document](../../src/erlab/_provenance/_document.py)
-saves the recorded input role separately only when it differs from the
-saved recipe. Older files use the role in that recipe. Earlier development
-builds with a strict graph reader cannot open a revision with this new
-field.
+stores the input role on the revision. An omitted role means displayed
+values. The recipe independently selects the input for the next Refresh.
+The [importer](../../src/erlab/_provenance/_migration.py) reads the
+original role from a released workspace when it builds the graph.
 
 - Of the 62 [operation types](../../tests/interactive/imagetool/provenance_ports.csv),
   48 supply a default name. Mesh removal and fit parameter selection use
@@ -1902,7 +1897,9 @@ field.
   the operation's name where possible. Crop and Select can use the same
   selection operation. A new [revision record](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py)
   stores an optional output name only when it differs from the default.
-  Older files can supply it through a matching saved description.
+  For a workspace without a graph, checkpoint creation and import use
+  the same rule to read the name once from the saved transform. Native
+  history reads the name directly.
 - [Paste](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
   keeps a copied workflow's result name. Appending plain steps preserves
   the destination name. An older script can contain a whole interpolation
@@ -1915,13 +1912,18 @@ field.
   check the operation, exact input revision and result name across the
   transform matrix, both ROI actions, scalar Shift and edge correction.
   The [graph cases](../../tests/test_provenance_graph.py) change a pending
-  input from source to displayed, edit Thin and reopen before Refresh.
+  input between source and displayed in both directions. They edit Thin
+  and reopen the workspace before Refresh.
 - The [clipboard cases](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
   execute both forms of copied Python on a different scan. Paste repeats
   the coordinate edit and sort without the unselected reduction.
   The [transfer cases](../../tests/interactive/imagetool/manager/workspace/test_loading.py)
   remove the child's old descriptions, duplicate or import it and refresh
   only the new branch. Both input roles and the custom name survive.
+  The [import test](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+  checks two hidden selections from a workspace without a graph. One
+  already has a checkpoint. Both retain the name `cropped` and the
+  original source role through a second save and reopen.
 - Six [save and retry cycles](../../scripts/benchmarks/provenance/persistence.py)
   released all four tracked signal arrays, all background jobs and all
   cached revision arrays after each close.
@@ -1930,8 +1932,11 @@ field.
   Qt tests used PyQt6. The counts include focused reruns after updating
   the rollback tests to pass the optional output name. Five file tests
   require Linux or Windows. Ruff, repository-wide mypy, the package
-  import and test partition checks and all 279 local links in this plan
-  passed.
+  import and test partition checks passed.
+- After removing support for unreleased graph layouts, 1,396 graph and
+  replay cases, 483 Manager cases and 844 workspace cases passed locally.
+  These include all 12 cases that use workspaces from released versions.
+  The totals count each case once, including focused reruns.
 
 ### Next work
 
@@ -2121,9 +2126,9 @@ the available records cannot prove what a calculation used.
 
 Use the [compatibility audit](#37-compatibility-retirement-audit) to
 retire one writer at a time. Before changing the defaults, check that a
-new save and an older copy can coexist in one Manager. Recheck the
-affected fixtures, approval decisions and measurements as each reader
-moves to the graph.
+new save and a workspace from a released version can coexist in one
+Manager. Recheck the affected fixtures, approval decisions and measurements
+as each reader moves to the graph.
 
 ## Verification and handoff
 

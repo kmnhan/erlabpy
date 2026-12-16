@@ -179,6 +179,19 @@ def _script_input_revision_ids(inputs: Iterable[ScriptInput]) -> frozenset[str]:
     return frozenset(ids)
 
 
+def _transform_output_alias(spec: ToolProvenanceSpec | None) -> str | None:
+    """Capture the name of a transform recorded outside the graph."""
+    if spec is None or spec.active_name is None or len(spec.steps) != 1:
+        return None
+    operation = spec.steps[0].operation
+    if operation.group is not None or operation.input_slots():
+        return None
+    default = operation._recorded_output_name()
+    if default is None or default == spec.active_name:
+        return None
+    return spec.active_name
+
+
 class _ProvenanceRevisionStore:
     def __init__(self) -> None:
         self._records: dict[str, _ProvenanceRevision] = {}
@@ -211,7 +224,14 @@ class _ProvenanceRevisionStore:
         graph_owned: bool = False,
         output_alias: str | None = None,
     ) -> str:
-        revision_id = uuid.uuid4().hex if revision_id is None else revision_id
+        parsed_spec = parse_tool_provenance_spec(spec)
+        parsed_spec = self.normalize_provenance(parsed_spec)
+        if revision_id is None:
+            # A new checkpoint and a later import must agree on its metadata.
+            # Graph applications and restored records already supply their names.
+            revision_id = uuid.uuid4().hex
+            if output_alias is None:
+                output_alias = _transform_output_alias(parsed_spec)
         if (
             not revision_id
             or "/" in revision_id
@@ -225,8 +245,6 @@ class _ProvenanceRevisionStore:
             raise ValueError("Supply revision data or a checkpoint source, not both")
         if data is not None and not isinstance(data, xr.DataArray):
             raise TypeError("Revision data must be a DataArray")
-        parsed_spec = parse_tool_provenance_spec(spec)
-        parsed_spec = self.normalize_provenance(parsed_spec)
         owned_spec = None if parsed_spec is None else parsed_spec.model_copy(deep=True)
         checkpoint = None if source is None else _RevisionCheckpoint(source)
         protected = None
@@ -632,17 +650,6 @@ class _ProvenanceRevisionStore:
         ):
             return application, name, None
 
-        # Older files only have the name in the description. Compare encoded
-        # settings because NumPy index arrays do not have scalar equality.
-        if (
-            record.output_alias is None
-            and saved.active_name is not None
-            and saved.active_name != name
-            and len(operations) == 1
-            and operations[0].model_dump_json()
-            == application.operation.model_dump_json()
-        ):
-            name = saved.active_name
         return application, name, item
 
     def output_name(self, key: str) -> str:

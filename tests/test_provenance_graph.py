@@ -448,18 +448,28 @@ def test_document_preserves_ordered_slots_and_reads_checkpoints_on_demand(graph)
     assert len(reads) == 2
 
 
-def test_document_restores_legacy_average_as_qsel_mean(graph) -> None:
+def test_released_average_migrates_before_graph_capture(graph) -> None:
+    from erlab._provenance._code import _TUPLE_MARKER
     from erlab._provenance._document import GraphDocument
+    from erlab._provenance._migration import parse_legacy_history
     from erlab._provenance._operations import QSelAggregationOperation
 
     data = xr.DataArray([[1, 2], [4, 5]], dims=("x", "y"), coords={"x": [2, 6]})
     graph.add_source("A", data)
-    mean = QSelAggregationOperation(dims=("x",), func="mean")
+    history = parse_legacy_history(
+        {
+            "schema_version": 1,
+            "kind": "full_data",
+            "operations": [{"op": "average", "dims": {_TUPLE_MARKER: ["x"]}}],
+        }
+    )
+    (mean,) = history.operations
+    assert mean == QSelAggregationOperation(dims=("x",), func="mean")
     key = graph.derive("B", Recipe.bind(mean, Follow("A")))
     document = GraphDocument.capture(graph)
     payload = document.model_dump(mode="json")
     (call,) = payload["calculations"]
-    call["operation"] = {"op": "average", "dims": call["operation"]["dims"]}
+    assert call["operation"]["op"] == "qsel_aggregate"
 
     restored = ProvenanceGraph()
     GraphDocument.model_validate(payload).restore(
@@ -4255,7 +4265,10 @@ def test_normalize_has_independent_history_only_as_a_transform(graph):
     assert graph.history_output_name(display) is None
 
 
-def test_document_keeps_recorded_input_role_when_refresh_will_use_a_filter(graph):
+@pytest.mark.parametrize(
+    ("used", "future"), [("source", "displayed"), ("displayed", "source")]
+)
+def test_document_keeps_recorded_input_role_after_rebind(graph, used, future):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import NormalizeOperation, ThinOperation
 
@@ -4265,8 +4278,10 @@ def test_document_keeps_recorded_input_role_when_refresh_will_use_a_filter(graph
         "scan", NormalizeOperation(dims=("x",), mode="min")
     )
     thin = ThinOperation(mode="global", factor=2)
-    key = graph.derive("result", Recipe.bind(thin, Follow("scan", "source")))
-    graph.set_recipe("result", Recipe.bind(thin, Follow("scan", "displayed")))
+    inputs = {"source": source, "displayed": displayed}
+    scans = {"source": data, "displayed": data - data.min()}
+    key = graph.derive("result", Recipe.bind(thin, Follow("scan", used)))
+    graph.set_recipe("result", Recipe.bind(thin, Follow("scan", future)))
     edited = graph.edit_application(
         "result", key, ThinOperation(mode="global", factor=3)
     )
@@ -4282,15 +4297,15 @@ def test_document_keeps_recorded_input_role_when_refresh_will_use_a_filter(graph
         checkpoint=graph.data,
     )
     recorded = restored.revision(edited).producer
-    assert recorded.data_role == "source"
-    assert recorded.inputs == (("data", source),)
-    xr.testing.assert_identical(restored.data(edited), data.thin(3))
-    assert restored.entry("result").recipe.data_role == "displayed"
+    assert recorded.data_role == used
+    assert recorded.inputs == (("data", inputs[used]),)
+    xr.testing.assert_identical(restored.data(edited), scans[used].thin(3))
+    assert restored.entry("result").recipe.data_role == future
     refreshed = restored.refresh("result")
     applied = restored.revision(refreshed).producer
-    assert applied.data_role == "displayed"
-    assert applied.inputs == (("data", displayed),)
-    xr.testing.assert_identical(restored.data(refreshed), (data - data.min()).thin(3))
+    assert applied.data_role == future
+    assert applied.inputs == (("data", inputs[future]),)
+    xr.testing.assert_identical(restored.data(refreshed), scans[future].thin(3))
 
 
 def test_replace_uses_the_role_of_each_reference_to_the_destination(graph):

@@ -138,6 +138,7 @@ class LegacyGraph:
                 (slot, operand.revision) for slot, operand in operands.items()
             ),
             recipe=recipe,
+            data_role=data.role,
         )
         return LegacyInput(key, earlier=True)
 

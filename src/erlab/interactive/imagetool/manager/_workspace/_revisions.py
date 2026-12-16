@@ -23,6 +23,7 @@ from erlab.interactive.imagetool.manager._revisions import (
     _RevisionCheckpointSource,
     _script_input_revision_ids,
     _spec_revision_ids,
+    _transform_output_alias,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
@@ -304,11 +305,8 @@ def restore_revision_store(
         raise TypeError("Workspace provenance revisions must be a list")
     staged = store.stage()
     checkpoint_upgrades: dict[str, _RevisionCheckpointSource] = {}
-    parse_history = (
-        parse_legacy_history
-        if manifest.get("operation_graph") is None
-        else parse_tool_provenance_spec
-    )
+    legacy = manifest.get("operation_graph") is None
+    parse_history = parse_legacy_history if legacy else parse_tool_provenance_spec
     for entry in entries:
         if not isinstance(entry, Mapping):
             raise TypeError("Workspace provenance revision must be an object")
@@ -339,6 +337,8 @@ def restore_revision_store(
             raise TypeError("Workspace revision source owner must be a node UID")
         spec = store.normalize_provenance(parse_history(entry.get("provenance_spec")))
         output_alias = _validate_active_name(entry.get("output_alias"))
+        if legacy and output_alias is None:
+            output_alias = _transform_output_alias(spec)
         existing = staged.get(revision_id) or store.get(revision_id)
         if existing is not None:
             existing_metadata = revision_manifest_entry(existing)
@@ -353,15 +353,8 @@ def restore_revision_store(
             }
             if not primary_checkpoint_required:
                 loaded_metadata["primary_checkpoint_required"] = False
-            # Older writers kept the alias only in the description.
-            if output_alias is not None or existing.output_alias is not None:
-                previous = existing.provenance_spec
-                existing_metadata["output_alias"] = existing.output_alias or (
-                    previous.active_name if previous is not None else None
-                )
-                loaded_metadata["output_alias"] = output_alias or (
-                    spec.active_name if spec is not None else None
-                )
+            if output_alias is not None:
+                loaded_metadata["output_alias"] = output_alias
             # A saved refresh may keep only metadata for a revision that another
             # workspace still uses as an exact input. Import can restore that data,
             # but must never discard an existing checkpoint or change its recipe.

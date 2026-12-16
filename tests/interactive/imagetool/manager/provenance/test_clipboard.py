@@ -1524,9 +1524,7 @@ def test_manager_delete_invalid_script_step_rolls_back(
         assert manager._tool_graph.root_wrappers[index].provenance_spec == before_spec
 
 
-def _reopen_history(
-    sender, result, workspace, *, omit_all=False, omit_revision=None, omit_alias=False
-):
+def _reopen_history(sender, result, workspace, *, omit_all=False, omit_revision=None):
     """Remove compatibility descriptions from the saved file before reopening it."""
     sender.get_imagetool(result).hide()
     controller = sender._workspace_controller
@@ -1536,11 +1534,9 @@ def _reopen_history(
         with _edit_current_workspace_payload_attrs(workspace, path) as attrs:
             attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
             attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
-    if omit_all or omit_revision is not None or omit_alias:
+    if omit_all or omit_revision is not None:
         manifest = _current_workspace_manifest(workspace)
         for record in manifest["provenance_revisions"]:
-            if omit_alias:
-                record.pop("output_alias", None)
             if omit_all or record["revision_id"] == omit_revision:
                 record["provenance_spec"] = None
         _publish_workspace_manifest(workspace, manifest)
@@ -1682,9 +1678,8 @@ def test_paste_reopened_history_into_another_manager(
             )
 
 
-@pytest.mark.parametrize("saved_name", ["description", "alias"])
 def test_copy_reopened_selection_preserves_the_output_name(
-    manager_context, tmp_path, monkeypatch, saved_name
+    manager_context, tmp_path, monkeypatch
 ) -> None:
     scan = _provenance_paste_test_data("scan")
     target = (scan + 100).rename("target")
@@ -1703,13 +1698,7 @@ def test_copy_reopened_selection_preserves_the_output_name(
             make_window=window,
             output_name="cropped",
         )
-        _reopen_history(
-            sender,
-            result,
-            tmp_path / "selection.itws",
-            omit_all=saved_name == "alias",
-            omit_alias=saved_name == "description",
-        )
+        _reopen_history(sender, result, tmp_path / "selection.itws", omit_all=True)
         assert sender._operations.output_name(result) == "cropped"
         expected = target.isel(x=indices)
         replay = _replay_full_copy(sender, target, monkeypatch)

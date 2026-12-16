@@ -7669,21 +7669,27 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         source = manager._node_for_target(0)
-        shared = manager._lineage_controller._script_input_for_node(source, name="data")
+        shared = manager._lineage_controller._script_input_for_node(
+            source, name="data", data_role="source"
+        )
         for dim in scan.dims:
             indexer = {dim: slice(1, 3)}
             spec = script(
                 IselOperation(kwargs=indexer),
                 start_label=f"Select two {dim} values",
-                active_name="selected",
+                active_name="cropped",
                 primary_input="data",
                 script_inputs=(shared,),
             )
-            manager.add_imagetool(
+            index = manager.add_imagetool(
                 itool(scan.isel(indexer), manager=False, execute=False),
                 show=False,
                 provenance_spec=spec,
             )
+            # The first selection already has a saved checkpoint. The second
+            # has its name only on the hidden window.
+            if dim == "x":
+                manager._node_for_target(index).revision_id_for_role("source")
         controller = manager._workspace_controller
         older = tmp_path / "older.itws"
         manifest, _ = controller.saving._workspace_manifest()
@@ -7696,10 +7702,12 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
         imported, selected, sibling = (manager._node_for_target(i) for i in (3, 4, 5))
         for child in (selected, sibling):
             assert graph.has_recipe(child.uid)
+            assert manager._operations.output_name(child.uid) == "cropped"
             assert graph.followed_entries(child.uid) == {imported.uid}
             producer = graph.revision(graph.current_revision(child.uid)).producer
             assert isinstance(producer, Application)
-            assert producer.inputs == (("data", graph.current_revision(imported.uid)),)
+            assert producer.data_role == "source"
+            assert producer.inputs == (("data", graph.source_revision(imported.uid)),)
         tools = ToolsNamespace(manager)
         tools.itool(tools[selected.index] + 1, manager=True, execute=False)
         tools[imported.index].replace(scan + 10)
@@ -7715,6 +7723,11 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
             manager._node_for_target(i) for i in (3, 4, 5, 6)
         )
         assert older_result.imagetool is None
+        assert manager._operations.output_name(older_result.uid) == "cropped"
+        assert (
+            graph.revision(graph.source_revision(older_result.uid)).producer.data_role
+            == "source"
+        )
         assert graph.live_sources(older_result.uid) == (imported.uid,)
         assert graph.followed_entries(output.uid) == {older_result.uid}
         assert graph.is_stale(output.uid)

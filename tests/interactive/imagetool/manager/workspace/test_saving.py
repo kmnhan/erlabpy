@@ -256,18 +256,10 @@ def test_declared_result_saved_without_recipe_or_output_window(
     xr.testing.assert_identical(exported.error, error)
 
 
-@pytest.mark.parametrize(
-    ("visible", "legacy"),
-    [
-        (False, None),
-        (True, None),
-        (True, "embedded"),
-        (True, "cached_input"),
-        (False, "cached_input"),
-    ],
-)
+@pytest.mark.parametrize("visible", [False, True])
+@pytest.mark.parametrize("embedded", [False, True])
 def test_tool_result_checkpoint_before_first_output(
-    qtbot, tmp_path, manager_context, monkeypatch, visible, legacy
+    qtbot, tmp_path, manager_context, monkeypatch, visible, embedded
 ) -> None:
     from erlab.analysis.image.ml import _denoise
     from erlab.interactive._dntool import DenoiseTool
@@ -303,20 +295,15 @@ def test_tool_result_checkpoint_before_first_output(
 
         controller = manager._workspace_controller
         monkeypatch.setattr(_denoise, "_predict", unexpected)
-        if legacy:
-            # Older workspaces embedded the result before the first output opened.
+        if embedded:
+            # v3.30.1 stored the completed result in the editor payload.
             saved = tool.to_dataset()
             assert saved["denoised"].size
             with monkeypatch.context() as patch:
                 patch.setattr(manager._operations, "observe_preview", lambda _: False)
-                if legacy == "cached_input":
-                    manager._operations.observe(manager._child_node(uid))
-                    graph = manager._operations.graph
-                    xr.testing.assert_identical(
-                        graph.data(graph.current_revision(uid)), tool.tool_data
-                    )
                 patch.setattr(tool, "to_dataset", lambda: saved)
                 controller.saving._save_workspace_document(path)
+            assert "operation_graph" not in _current_workspace_manifest(path)
             assert controller.loading._load_workspace_file(
                 path, replace=True, associate=True, mark_dirty=False, select=False
             )
@@ -694,9 +681,8 @@ def test_workspace_keeps_live_selection_settings_for_a_graph_checkpoint(
         xr.testing.assert_identical(child.current_source_data(), (scan + 10).isel(z=1))
 
 
-@pytest.mark.parametrize("explicit_id", [False, True])
 def test_workspace_reimport_keeps_replaced_filter_virtual(
-    manager_context, tmp_path, monkeypatch, explicit_id
+    manager_context, tmp_path, monkeypatch
 ) -> None:
     scan = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"))
     path = tmp_path / "filtered.itws"
@@ -727,13 +713,9 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         assert graph.is_virtual(filtered)
         assert not store.has_data(filtered)
 
-        # Older writers repeated the source ID. Importing either form must
-        # leave the original filter under graph ownership.
+        # Import must leave the original filter under graph ownership.
         manifest = _current_workspace_manifest(path)
-        node = manifest["nodes"][0]
-        assert "current_revision_id" not in node
-        if explicit_id:
-            node["current_revision_id"] = graph.source_revision(uid)
+        assert "current_revision_id" not in manifest["nodes"][0]
         with monkeypatch.context() as patch:
             patch.setattr(
                 graph, "data", lambda key: pytest.fail(f"Read {key} during import")

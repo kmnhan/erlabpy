@@ -85,19 +85,14 @@ class _Filter(_Record):
     dims: tuple[ProvenanceHashable, ...]
 
 
-def _recipe_role(recipe: Recipe | FileLoad | None) -> ScriptInputDataRole:
-    return recipe.data_role if isinstance(recipe, Recipe) else "displayed"
-
-
 class _Revision(_Record):
     producer_id: _Id
     calculation: pydantic.NonNegativeInt | None
     operands: tuple[tuple[str, _Id], ...]
     recipe: pydantic.NonNegativeInt | None
-    # Most applications and their stored recipes use the same input role.
-    # A pending edit can change the role for the next Refresh only.
-    data_role: ScriptInputDataRole | None = pydantic.Field(
-        default=None, exclude_if=lambda value: value is None
+    # A pending edit can change the recipe without changing the recorded input.
+    data_role: ScriptInputDataRole = pydantic.Field(
+        default="displayed", exclude_if=lambda role: role == "displayed"
     )
     backing: FileVersion | None = None
     view: _Filter | None = None
@@ -219,8 +214,7 @@ class GraphDocument(_Record):
                 recipe=recipe(stored.recipe),
                 data_role=producer.data_role
                 if isinstance(producer, Application)
-                and producer.data_role != _recipe_role(stored.recipe)
-                else None,
+                else "displayed",
                 backing=stored.record.backing,
                 retain_result=isinstance(producer, Application)
                 and stored.record.checkpointed,
@@ -358,7 +352,7 @@ class GraphDocument(_Record):
                         for slot, value in saved_revision.operands
                     ),
                     ExecutionSettings.from_options(call.options),
-                    data_role=saved_revision.data_role or _recipe_role(stored_recipe),
+                    data_role=saved_revision.data_role,
                 )
             else:
                 producer = call
