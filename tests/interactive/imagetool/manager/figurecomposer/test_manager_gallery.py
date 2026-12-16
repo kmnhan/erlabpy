@@ -29,6 +29,7 @@ from erlab.interactive._figurecomposer import (
 )
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._figurecomposer import _collection
+from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
 from tests.interactive.imagetool.manager.figurecomposer._common import (
     _materialized_figure_tool,
     _restored_figure_composer_from_netcdf,
@@ -2350,7 +2351,7 @@ def test_manager_save_as_preserves_figure_source_snapshot(
 
 @pytest.mark.parametrize("embedded", [False, True], ids=["reference", "snapshot"])
 def test_imported_hidden_figure_refreshes_from_its_own_scan(
-    tmp_path, manager_context, embedded
+    tmp_path, manager_context, monkeypatch, embedded
 ) -> None:
     original = tmp_path / "figure.itws"
     combined = tmp_path / "combined.itws"
@@ -2373,9 +2374,15 @@ def test_imported_hidden_figure_refreshes_from_its_own_scan(
             itool(scan + 100, manager=False, execute=False), uid=saved_uid, show=False
         )
         controller = manager._workspace_controller
-        assert controller.loading._load_workspace_file(
-            original, replace=False, associate=False, mark_dirty=True, select=False
-        )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                _RevisionCheckpointSource,
+                "read_data",
+                lambda _self: pytest.fail("Import read a saved revision"),
+            )
+            assert controller.loading._load_workspace_file(
+                original, replace=False, associate=False, mark_dirty=True, select=False
+            )
         (figure_uid,) = manager._figure_uids()
         figure = manager._child_node(figure_uid)
         assert figure.pending_workspace_tool_payload is not None
