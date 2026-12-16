@@ -637,6 +637,14 @@ def _add_deferred_intermediate_managed_chain(
     return upstream, intermediate, target, target_uid
 
 
+def _assert_queued_refresh_chain(manager, source_uid, intermediate, target_uid):
+    intermediate_uid = manager._node_uid_from_window(intermediate)
+    assert intermediate_uid is not None
+    tracker = manager._dependency_tracker
+    assert tracker.source_refresh_queued(source_uid, intermediate_uid)
+    assert tracker.source_refresh_queued(intermediate_uid, target_uid)
+
+
 def test_elided_value_label_keeps_full_text_during_resize(qtbot) -> None:
     class _FallbackStyleLabel(manager_widgets._ElidedValueLabel):
         def style(self) -> QtWidgets.QStyle | None:
@@ -1688,7 +1696,9 @@ def test_deferred_managed_reload_resumes_selected_descendant(
             manager.reload_selected()
 
         assert parent.pending_inputs is not None
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        assert manager._dependency_tracker.source_refresh_queued(
+            parent_uid, descendant_uid
+        )
 
         parent.finish_deferred_update()
 
@@ -1696,7 +1706,7 @@ def test_deferred_managed_reload_resumes_selected_descendant(
         qtbot.wait_until(lambda: descendant.source_state == "fresh", timeout=5000)
         xr.testing.assert_equal(parent.tool_data, updated_data + weights)
         xr.testing.assert_equal(descendant.tool_data, updated_data + weights)
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
@@ -1704,7 +1714,6 @@ def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
 ) -> None:
     pending = {("unrelated", "dependent")}
     tracker = types.SimpleNamespace(
-        has_pending_source_refreshes=lambda: bool(pending),
         source_refresh_queued=lambda blocker, target: (blocker, target) in pending,
     )
     source = types.SimpleNamespace(
@@ -1942,7 +1951,7 @@ def test_deferred_live_managed_input_resumes_downstream_once(
             descendant_uid
         )
         assert source.pending_inputs is not None
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, source_uid, downstream, descendant_uid)
         assert source.update_calls == 1
         assert downstream.update_calls == 0
 
@@ -1966,7 +1975,7 @@ def test_deferred_live_managed_input_resumes_downstream_once(
         xr.testing.assert_identical(descendant.tool_data, expected)
         assert downstream.update_calls == 1
         assert descendant.update_calls == 1
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 @pytest.mark.parametrize("queued_update", ["deferred", "rejected"])
@@ -2085,7 +2094,7 @@ def test_deferred_managed_self_rerun_publication_order(
             xr.testing.assert_identical(source.tool_data, expected)
             xr.testing.assert_identical(named.tool_data, data + weights)
             xr.testing.assert_identical(fetch(tree_uid), data + weights)
-            assert not manager._dependency_tracker.has_pending_source_refreshes()
+            assert not manager._dependency_tracker._pending_source_refresh_targets
             return
 
         assert source._source_refresh_deferred is True
@@ -2113,7 +2122,7 @@ def test_deferred_managed_self_rerun_publication_order(
         assert len(tree_updates) == 1
         assert source_node.snapshot_token != initial_snapshot
         assert dirty_uids.count(source_uid) == 1
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 @pytest.mark.parametrize("manual_reload", [False, True])
@@ -2174,7 +2183,7 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
             assert source.update_calls == 1
             assert source.source_state == "stale"
             assert target.source_state == "stale"
-            assert not manager._dependency_tracker.has_pending_source_refreshes()
+            assert not manager._dependency_tracker._pending_source_refresh_targets
             return
 
         expected = latest + weights
@@ -2185,7 +2194,7 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
         xr.testing.assert_identical(source.tool_data, expected)
         xr.testing.assert_identical(target.tool_data, expected)
         assert source.update_calls == 2
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_deferred_reload_resumes_managed_target_after_intermediate_update(
@@ -2213,7 +2222,9 @@ def test_deferred_reload_resumes_managed_target_after_intermediate_update(
 
         assert not manager._lineage_controller._refresh_source_chain_to_uid(target_uid)
         assert upstream.pending_inputs is not None
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        upstream_uid = manager._node_uid_from_window(upstream)
+        assert upstream_uid is not None
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         upstream.finish_deferred_update()
 
@@ -2228,7 +2239,7 @@ def test_deferred_reload_resumes_managed_target_after_intermediate_update(
         xr.testing.assert_identical(target.tool_data, expected)
         assert intermediate.update_calls == 1
         assert target.update_calls == 1
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_deferred_abort_runs_newest_input_before_descendant_continuations(
@@ -2262,17 +2273,14 @@ def test_deferred_abort_runs_newest_input_before_descendant_continuations(
         qtbot.wait_until(lambda: upstream.update_calls == 1, timeout=5000)
         assert upstream._source_refresh_deferred is True
         assert not manager._lineage_controller._refresh_source_chain_to_uid(target_uid)
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         latest = (data + 200.0).rename("data")
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, latest)
         qtbot.wait_until(
-            lambda: (
-                upstream_uid
-                in manager._dependency_tracker._pending_source_refresh_targets.get(
-                    upstream_uid, set()
-                )
+            lambda: manager._dependency_tracker.source_refresh_queued(
+                upstream_uid, upstream_uid
             ),
             timeout=5000,
         )
@@ -2284,7 +2292,7 @@ def test_deferred_abort_runs_newest_input_before_descendant_continuations(
         assert upstream_node.snapshot_token == initial_snapshot
         assert intermediate.update_calls == 0
         assert target.update_calls == 0
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         upstream.finish_deferred_update()
 
@@ -2295,7 +2303,7 @@ def test_deferred_abort_runs_newest_input_before_descendant_continuations(
         xr.testing.assert_identical(target.tool_data, expected)
         assert intermediate.update_calls == 1
         assert target.update_calls == 1
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 @pytest.mark.parametrize("accept_close", [False, True])
@@ -2388,7 +2396,7 @@ def test_deferred_abort_discards_descendant_continuations_without_rerun(
         qtbot.wait_until(lambda: target.source_state == "stale", timeout=5000)
         assert not manager._lineage_controller._refresh_source_chain_to_uid(target_uid)
         assert upstream._source_refresh_deferred is True
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         upstream.abort_source_refresh()
 
@@ -2398,7 +2406,7 @@ def test_deferred_abort_discards_descendant_continuations_without_rerun(
         assert target.source_state == "stale"
         assert intermediate.update_calls == 0
         assert target.update_calls == 0
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_deferred_reload_clears_managed_target_after_intermediate_failure(
@@ -2425,7 +2433,9 @@ def test_deferred_reload_clears_managed_target_after_intermediate_failure(
         qtbot.wait_until(lambda: target.source_state == "stale", timeout=5000)
 
         assert not manager._lineage_controller._refresh_source_chain_to_uid(target_uid)
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        upstream_uid = manager._node_uid_from_window(upstream)
+        assert upstream_uid is not None
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         def fail_update(_inputs: Mapping[str, xr.DataArray]) -> None:
             raise RuntimeError("intermediate update failed")
@@ -2438,7 +2448,7 @@ def test_deferred_reload_clears_managed_target_after_intermediate_failure(
         )
         assert target.source_state == "unavailable"
         assert target.update_calls == 0
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_deferred_managed_input_failure_clears_descendant_continuation(
@@ -2497,7 +2507,7 @@ def test_deferred_managed_input_failure_clears_descendant_continuation(
         assert not manager._lineage_controller._refresh_source_chain_to_uid(
             descendant_uid
         )
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, source_uid, target, descendant_uid)
 
         def fail_update(_inputs: Mapping[str, xr.DataArray]) -> None:
             raise RuntimeError("target update failed")
@@ -2507,7 +2517,7 @@ def test_deferred_managed_input_failure_clears_descendant_continuation(
 
         qtbot.wait_until(lambda: target.source_state == "unavailable", timeout=5000)
         assert descendant.source_state == "unavailable"
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_failed_live_input_reload_does_not_detach_to_recorded_fallback(
@@ -3809,7 +3819,7 @@ def test_managed_reload_resumes_after_deferred_script_result_input(
         assert consumer.update_calls == 1
         assert derived_node.provenance_spec is not None
         assert derived_node.provenance_spec.replay_inputs[0].node_uid == source_uid
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_managed_multi_input_reload_refreshes_all_file_sources_once(
@@ -5319,7 +5329,7 @@ def test_manager_manual_nested_refresh_resumes_after_deferred_parent(
         qtbot.wait_until(lambda: leaf_node.source_state == "fresh", timeout=5000)
         xr.testing.assert_identical(parent_tool.tool_data, updated_root)
         xr.testing.assert_identical(fetch(leaf_uid), updated_root.isel(y=slice(0, 2)))
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_manager_meshtool_output_itools_use_distinct_output_ids(

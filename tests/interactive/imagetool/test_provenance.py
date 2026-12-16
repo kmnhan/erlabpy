@@ -5796,7 +5796,7 @@ def test_tool_provenance_roundtrip_correct_with_edge(shift_coords) -> None:
         reparsed_operation,
         CorrectWithEdgeOperation,
     )
-    xr.testing.assert_identical(reparsed_operation.decoded_edge_fit, edge_fit)
+    xr.testing.assert_identical(reparsed_operation._decode_edge_fit(), edge_fit)
 
     reparsed_spec = parse_tool_provenance_spec(payload)
     assert reparsed_spec is not None
@@ -5842,7 +5842,7 @@ def test_edge_correction_records_fermi_edge_model_polynomial():
     )
     fit = xr.Dataset({"modelfit_results": xr.DataArray(result)})
     operation = CorrectWithEdgeOperation.from_fit(fit, shift_coords=False)
-    assert operation.decoded_edge_fit == (0.05, -0.03, 0.01)
+    assert operation._decode_edge_fit() == (0.05, -0.03, 0.01)
     data = xr.DataArray(
         np.arange(28.0).reshape(4, 7),
         coords={"alpha": [-1.5, -0.5, 0.5, 1.5], "eV": np.linspace(-0.2, 0.2, 7)},
@@ -5872,7 +5872,7 @@ def test_tool_provenance_roundtrip_correct_with_edge_fit_dataset(
         location_prefix="operation",
     )
     assert entries == ()
-    decoded = reparsed_operation.decoded_edge_fit
+    decoded = reparsed_operation._decode_edge_fit()
     xr.testing.assert_identical(
         decoded.drop_vars("modelfit_results"),
         gold_fit_res.drop_vars("modelfit_results"),
@@ -9687,7 +9687,7 @@ def test_opaque_fit_result_decode_requires_explicit_authorization(
         operation.apply_with_inputs(_base_data(), {})
     assert calls == []
     with pytest.raises(PermissionError, match="not authorized"):
-        _ = operation.decoded_edge_fit
+        _ = operation._decode_edge_fit()
     entries = provenance_operation_code_trust_entries(
         operation,
         location_prefix="operation",
@@ -9774,7 +9774,7 @@ def test_fit_provenance_normalization_preserves_unauthorized_and_live_values(
     restored = parse_tool_provenance_spec(normalized[0])
     assert provenance_code_trust_entries(restored, location_prefix="fit") == ()
     xr.testing.assert_identical(
-        restored.operations[0].decoded_edge_fit.drop_vars("modelfit_results"),
+        restored.operations[0]._decode_edge_fit().drop_vars("modelfit_results"),
         results[0].drop_vars("modelfit_results"),
     )
 
@@ -10272,7 +10272,7 @@ def test_console_pattern_matches_public_parameter_aliases() -> None:
 
     assert isinstance(operation, CorrectWithEdgeOperation)
     assert not operation.shift_coords
-    xr.testing.assert_identical(operation.decoded_edge_fit, edge_fit)
+    xr.testing.assert_identical(operation._decode_edge_fit(), edge_fit)
 
 
 def test_console_pattern_matches_new_replayable_operations() -> None:

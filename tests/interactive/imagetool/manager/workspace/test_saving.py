@@ -92,6 +92,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _rich_workspace_attr_value,
     _write_transaction_test_workspace,
     add_source_childtool,
+    assert_numpy_backed,
 )
 
 
@@ -8676,7 +8677,7 @@ def test_manager_workspace_full_save_preserves_in_memory_backing_after_rebind(
         )
 
         saved_data = manager.get_imagetool(0).slicer_area._data
-        assert workspace_arrays.dataarray_is_numpy_backed(saved_data)
+        assert_numpy_backed(saved_data)
 
 
 def test_manager_workspace_load_keeps_visible_saved_data_in_memory(
@@ -8707,7 +8708,7 @@ def test_manager_workspace_load_keeps_visible_saved_data_in_memory(
         assert not loaded.data_chunked
         assert not loaded.data_file_backed
         assert loaded.data_loadable is False
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         restored = loaded.data
         assert not restored.values.flags.writeable
         np.testing.assert_array_equal(restored.values, data.values)

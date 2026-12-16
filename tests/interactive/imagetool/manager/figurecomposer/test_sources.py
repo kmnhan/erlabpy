@@ -3711,7 +3711,7 @@ def test_figure_composer_source_inspector_is_sources_tab_compact(
     assert not tool.source_panel.source_inspector.details_label.isVisibleTo(
         tool.source_panel.source_inspector
     )
-    assert tool.source_panel.source_inspector.details_html() == ""
+    assert tool.source_panel.source_inspector.details_label.text() == ""
     assert format_calls == []
     assert (
         tool.source_panel.source_detail_content.property(
@@ -3757,7 +3757,8 @@ def test_figure_composer_source_inspector_is_sources_tab_compact(
         is True
     )
     assert (
-        tool.source_panel.source_inspector.details_html() == "<p>formatted details</p>"
+        tool.source_panel.source_inspector.details_label.text()
+        == "<p>formatted details</p>"
     )
     assert format_calls == [(("eV", "kx"), {"show_size": True, "show_summary": False})]
     tool.source_panel.source_inspector.details_button.setChecked(False)
@@ -3797,7 +3798,7 @@ def test_figure_composer_source_inspector_details_show_coord_values(qtbot) -> No
     tool.editor_tabs.setCurrentWidget(tool.source_panel)
     tool.show()
     tool.source_panel.source_inspector.details_button.setChecked(True)
-    html = tool.source_panel.source_inspector.details_html()
+    html = tool.source_panel.source_inspector.details_label.text()
 
     assert "0 : 1 : 2" in html
     assert ">20</td>" in html
@@ -3848,7 +3849,8 @@ def test_figure_composer_source_inspector_details_fallback_is_metadata_only(
     tool.show()
     tool.source_panel.source_inspector.details_button.setChecked(True)
     assert (
-        tool.source_panel.source_inspector.details_html() == "<p>fallback details</p>"
+        tool.source_panel.source_inspector.details_label.text()
+        == "<p>fallback details</p>"
     )
     assert format_calls[-1] == {
         "show_size": True,
@@ -4009,8 +4011,10 @@ def test_figure_composer_source_inspector_uses_public_nonuniform_dims(qtbot) -> 
     tool.editor_tabs.setCurrentWidget(tool.source_panel)
     tool.show()
     tool.source_panel.source_inspector.details_button.setChecked(True)
-    assert "sample_temp_idx" not in tool.source_panel.source_inspector.details_html()
-    assert "sample_temp" in tool.source_panel.source_inspector.details_html()
+    assert (
+        "sample_temp_idx" not in tool.source_panel.source_inspector.details_label.text()
+    )
+    assert "sample_temp" in tool.source_panel.source_inspector.details_label.text()
 
 
 def test_figure_composer_source_inspector_tracks_source_tab_selection(qtbot) -> None:
@@ -4155,7 +4159,7 @@ def test_figure_composer_source_inspector_helper_edges(qtbot) -> None:
     assert not inspector.details_button.isEnabled()
 
     inspector._ensure_details_html()
-    assert inspector.details_html() == ""
+    assert inspector.details_label.text() == ""
 
 
 def test_figure_composer_source_inspector_target_fallbacks(qtbot) -> None:

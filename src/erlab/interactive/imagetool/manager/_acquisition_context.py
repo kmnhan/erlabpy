@@ -107,14 +107,6 @@ class AcquisitionContextField(pydantic.BaseModel):
     def key(self) -> tuple[_ContextFieldKind, str]:
         return self.kind, self.name
 
-    def with_value(self, value: typing.Any) -> typing.Self:
-        return type(self).from_value(
-            kind=self.kind,
-            name=self.name,
-            value=value,
-            replace_existing=self.replace_existing,
-        )
-
     def operation(self) -> ToolProvenanceOperation:
         value = self.decoded_value
         if self.kind == "attribute":

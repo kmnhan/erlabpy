@@ -90,6 +90,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _WorkspaceSweepFigureTool,
     _WorkspaceSweepToolState,
     add_source_childtool,
+    assert_numpy_backed,
 )
 
 
@@ -3486,7 +3487,7 @@ def test_manager_load_workspace_tool_dataset_materializes_reference(
 
         assert data.chunks is not None
         assert loaded_child.tool_data.chunks is None
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded_child.tool_data)
+        assert_numpy_backed(loaded_child.tool_data)
         xr.testing.assert_identical(
             loaded_child.tool_data, data.rename("child").compute()
         )
@@ -4599,7 +4600,7 @@ def test_manager_workspace_load_uses_h5py_fast_path(
             loader = manager._workspace_controller.loading
             assert loader.pending._materialize_pending_workspace_payload(node)
         loaded = manager.get_imagetool(0).slicer_area
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         assert not loaded.data_chunked
         assert not loaded.data_file_backed
         np.testing.assert_array_equal(loaded._data.values, data.values)
@@ -5011,7 +5012,7 @@ def test_manager_workspace_load_preserves_transposed_inverted_axis_limits(
         assert loaded.manual_limits == expected_limits
         _assert_manual_limits_view_ranges(loaded, expected_limits)
         assert loaded.axis_inversions == {"x": True}
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         np.testing.assert_array_equal(
             loaded._data.transpose(*data.dims).values, data.values
         )
@@ -5054,7 +5055,7 @@ def test_manager_workspace_load_h5py_fast_path_falls_back_per_payload(
             fname, replace=True, associate=True, mark_dirty=False, select=False
         )
         loaded = manager.get_imagetool(0).slicer_area
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         assert not loaded.data_chunked
         assert not loaded.data_file_backed
         assert loaded._data.coords["label"].item() == "sample"

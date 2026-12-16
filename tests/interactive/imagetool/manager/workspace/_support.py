@@ -23,6 +23,11 @@ from erlab._provenance._model import (
 from erlab.interactive import _persistence_constants
 
 
+def assert_numpy_backed(data: xr.DataArray) -> None:
+    """Check storage without forcing a lazy array to load."""
+    assert isinstance(data.variable._data, (np.ndarray, np.generic))
+
+
 def add_source_childtool(
     manager: typing.Any,
     tool: erlab.interactive.utils.ToolWindow,

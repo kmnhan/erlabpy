@@ -1300,11 +1300,6 @@ class _BatchFilterStub:
 def test_acquisition_context_coordinates_are_scalar_only(value) -> None:
     with pytest.raises(ValueError, match="Coordinates require a scalar value"):
         AcquisitionContextField.from_value(kind="coordinate", name="angle", value=value)
-    scalar_field = AcquisitionContextField.from_value(
-        kind="coordinate", name="angle", value=1.0
-    )
-    with pytest.raises(ValueError, match="Coordinates require a scalar value"):
-        scalar_field.with_value(value)
 
 
 def test_acquisition_context_values_are_serialization_stable() -> None:
@@ -1390,7 +1385,9 @@ def test_acquisition_context_dialog_commands_are_atomic(
         kind="attribute", name="sample", value="A"
     )
     run = AcquisitionContextField.from_value(kind="attribute", name="run", value=1)
-    changed_sample = sample.with_value("B")
+    changed_sample = AcquisitionContextField.from_value(
+        kind="attribute", name="sample", value="B"
+    )
 
     with manager_context() as manager:
         _add_batch_tools(qtbot, manager, _batch_data("scan"))
@@ -1486,7 +1483,9 @@ def test_acquisition_context_dialog_commands_are_atomic(
         assert warnings
         assert dialog._fields[0] == changed_sample
 
-        replacement = changed_sample.with_value("C")
+        replacement = AcquisitionContextField.from_value(
+            kind="attribute", name="sample", value="C"
+        )
         _AcceptedFieldDialog.next_field = replacement
         dialog._edit_field()
         assert dialog._fields[0] == replacement
@@ -1946,7 +1945,9 @@ def test_acquisition_context_collision_policy_and_incompatible_input_are_atomic(
         kind="coordinate", name="temperature", value=20.0
     )
     replace = keep.model_copy(update={"replace_existing": True})
-    identical = keep.with_value(12.0)
+    identical = AcquisitionContextField.from_value(
+        kind="coordinate", name="temperature", value=12.0
+    )
     incompatible_fields = (
         AcquisitionContextField.from_value(
             kind="attribute", name="sample", value="reference"

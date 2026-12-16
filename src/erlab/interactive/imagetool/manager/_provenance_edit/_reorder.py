@@ -392,12 +392,6 @@ class _ProvenanceReorderDialog(QtWidgets.QDialog):
             raise TypeError("Reorder dialog does not have a current step list")
         return widget
 
-    def view_for_section(
-        self,
-        section_ref: _ProvenanceReorderSectionRef,
-    ) -> _ProvenanceReorderListView:
-        return self._views_by_section[section_ref]
-
     @QtCore.Slot(int)
     def _set_current_scope(self, index: int) -> None:
         if 0 <= index < self.list_stack.count():

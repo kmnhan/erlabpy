@@ -273,7 +273,7 @@ def test_dependency_tracker_indexes_dependents_and_caches_status() -> None:
 
     tracker.queue_source_refresh("blocker-uid", "dependent-uid")
     tracker.clear_uid("dependent-uid")
-    assert not tracker.has_pending_source_refreshes()
+    assert not tracker._pending_source_refresh_targets
 
     tracker._source_uids_by_dependent["orphan-dependent"] = {"orphan-source"}
     tracker._remove_reverse_refs("orphan-dependent")

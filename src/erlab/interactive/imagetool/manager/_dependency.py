@@ -305,6 +305,3 @@ class _ManagerDependencyTracker:
                 target_uids.pop(target_uid, None)
                 if not target_uids:
                     self._pending_source_refresh_targets.pop(blocker_uid, None)
-
-    def has_pending_source_refreshes(self) -> bool:
-        return bool(self._pending_source_refresh_targets)

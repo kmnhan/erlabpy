@@ -66,6 +66,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _WorkspaceManagerReferenceFigureTool,
     _WorkspaceSweepFigureTool,
     add_source_childtool,
+    assert_numpy_backed,
 )
 
 
@@ -1889,7 +1890,7 @@ def test_manager_duplicate_pending_memory_uses_saved_payload(
 
         assert wrapper.pending_workspace_memory_payload is None
         duplicated = manager.get_imagetool(duplicate_index).slicer_area
-        assert workspace_arrays.dataarray_is_numpy_backed(duplicated._data)
+        assert_numpy_backed(duplicated._data)
         np.testing.assert_array_equal(duplicated._data.values, data.values)
 
 

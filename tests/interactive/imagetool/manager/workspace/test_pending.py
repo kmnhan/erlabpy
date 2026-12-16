@@ -77,6 +77,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _WorkspaceManagerReferenceFigureTool,
     _WorkspaceSweepChildTool,
     add_source_childtool,
+    assert_numpy_backed,
 )
 
 
@@ -2175,7 +2176,7 @@ def test_manager_workspace_file_backed_data_can_load_into_memory(
         assert slicer_area.data_loadable
         slicer_area._compute_chunked()
 
-        assert workspace_arrays.dataarray_is_numpy_backed(slicer_area._data)
+        assert_numpy_backed(slicer_area._data)
         assert not slicer_area.data_file_backed
 
 
@@ -2899,7 +2900,7 @@ def test_manager_get_imagetool_materializes_hidden_memory_payload(
         loaded = manager.get_imagetool(0).slicer_area
 
         assert wrapper.pending_workspace_memory_payload is None
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         np.testing.assert_array_equal(loaded._data.values, data.values)
 
 
@@ -3128,7 +3129,7 @@ def test_manager_active_filter_edit_materializes_hidden_memory_payload(
 
         assert wrapper.pending_workspace_memory_payload is None
         assert restored == [operation]
-        assert workspace_arrays.dataarray_is_numpy_backed(wrapper.slicer_area._data)
+        assert_numpy_backed(wrapper.slicer_area._data)
         np.testing.assert_array_equal(wrapper.slicer_area._data.values, data.values)
 
 
@@ -3173,7 +3174,7 @@ def test_manager_workspace_show_materializes_hidden_memory_payload(
         loaded = restored.slicer_area
         assert wrapper.pending_workspace_memory_payload is None
         assert loaded.data_loadable is False
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         np.testing.assert_array_equal(loaded._data.values, data.values)
         assert loaded.array_slicer.get_value(0, 1) == 3.0
 
@@ -3256,7 +3257,7 @@ def test_manager_workspace_child_tool_reference_materializes_only_child_data(
         assert loaded_child.tool_data.name == child_data.name
         assert loaded_child.tool_data.dims == child_data.dims
         assert loaded_child.tool_data.chunks is None
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded_child.tool_data)
+        assert_numpy_backed(loaded_child.tool_data)
         np.testing.assert_array_equal(loaded_child.tool_data.values, child_data.values)
 
 
@@ -3351,7 +3352,7 @@ def test_manager_workspace_tool_reference_materializes_without_opening_source(
         assert loaded_figure.tool_data.name == data.name
         assert loaded_figure.tool_data.dims == data.dims
         assert loaded_figure.tool_data.chunks is None
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded_figure.tool_data)
+        assert_numpy_backed(loaded_figure.tool_data)
         np.testing.assert_array_equal(loaded_figure.tool_data.values, data.values)
 
 

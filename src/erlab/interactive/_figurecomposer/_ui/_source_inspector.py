@@ -230,9 +230,6 @@ class SourceInspectorWidget(QtWidgets.QWidget):
     def source_name(self) -> str | None:
         return self._source_name
 
-    def details_html(self) -> str:
-        return self.details_label.text()
-
     def set_context(
         self,
         *,

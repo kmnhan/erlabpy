@@ -226,11 +226,6 @@ def set_workspace_xarray_sources(
         variable.encoding["source"] = target
 
 
-def dataarray_is_numpy_backed(data_array: xr.DataArray) -> bool:
-    """Return True when a DataArray is already backed by an in-memory ndarray."""
-    return isinstance(data_array.variable._data, (np.ndarray, np.generic))
-
-
 @functools.cache
 def ensure_workspace_hdf5_filters_registered() -> None:
     """Register HDF5 filters needed by compressed workspace files."""

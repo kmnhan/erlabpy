@@ -2552,7 +2552,7 @@ def test_manager_dntool_source_refresh_is_responsive_and_atomic(
             xr.testing.assert_identical(tool.result, previous_result)
             xr.testing.assert_identical(output.slicer_area.data, previous_result)
         qtbot.wait_until(
-            lambda: not manager._dependency_tracker.has_pending_source_refreshes()
+            lambda: not manager._dependency_tracker._pending_source_refresh_targets
         )
 
 
@@ -2654,7 +2654,7 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
             else:
                 xr.testing.assert_identical(tool.result, data * 2)
                 assert tool._result_provenance() == accepted_provenance
-            assert not manager._dependency_tracker.has_pending_source_refreshes()
+            assert not manager._dependency_tracker._pending_source_refresh_targets
             return
 
         qtbot.wait_until(lambda: len(calls) == 3 and not tool._busy)
@@ -2672,5 +2672,5 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
         assert not tool._source_refresh_deferred
         assert tool._input_state().pending is None
         qtbot.wait_until(
-            lambda: not manager._dependency_tracker.has_pending_source_refreshes()
+            lambda: not manager._dependency_tracker._pending_source_refresh_targets
         )

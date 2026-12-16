@@ -48,6 +48,7 @@ from tests.interactive.imagetool.manager.helpers import (
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_path,
     _request_workspace_save_as_and_wait,
+    assert_numpy_backed,
 )
 
 
@@ -2548,7 +2549,7 @@ def test_manager_pending_figure_source_reference_uses_saved_imagetool_dim_order(
         source = loaded_figure.source_data()[loaded_figure.tool_status.primary_source]
         assert source.dims == data.dims
         assert source.chunks is None
-        assert workspace_arrays.dataarray_is_numpy_backed(source)
+        assert_numpy_backed(source)
         np.testing.assert_array_equal(source.values, data.values)
         assert source_node.pending_workspace_memory_payload is not None
 

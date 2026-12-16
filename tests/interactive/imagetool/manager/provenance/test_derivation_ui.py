@@ -2629,7 +2629,9 @@ def test_manager_provenance_reorder_dialog_controls_and_drop_boundaries(
     assert dialog.list_stack.count() == len(sections)
     assert dialog.scope_combo.isVisible()
     first_view = dialog.current_view
-    second_view = dialog.view_for_section(sections[1].ref)
+    dialog.scope_combo.setCurrentIndex(1)
+    second_view = dialog.current_view
+    dialog.scope_combo.setCurrentIndex(0)
     assert isinstance(first_view, _ProvenanceReorderListView)
     assert first_view.reorder_model.rowCount() == len(sections[0].blocks)
     assert second_view.reorder_model.rowCount() == len(sections[1].blocks)

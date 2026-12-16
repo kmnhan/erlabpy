@@ -1817,10 +1817,6 @@ class CorrectWithEdgeOperation(_FitOperation):
         )
 
     @property
-    def decoded_edge_fit(self) -> xr.Dataset | tuple[float, ...]:
-        return self._decode_edge_fit()
-
-    @property
     def serialized_result(self) -> bool:
         return (
             isinstance(self.edge_fit, Mapping) and _FIT_DATASET_MARKER in self.edge_fit
