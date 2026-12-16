@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import typing
+from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 
 from erlab._provenance._calls import AssignmentOperation, CallOperation
@@ -71,35 +72,6 @@ def _file_input(
             return None
         spec = previous
     return key if store.has_data(key) else None
-
-
-def _named_input(
-    item: ScriptInput,
-    nodes: Mapping[str, _ManagedWindowNode],
-    store: _ProvenanceRevisionStore,
-) -> LegacyInput | None:
-    follow = item.node_uid if item.follow_source else None
-    if item.follow_source and (
-        (follow is not None and follow not in nodes)
-        or (follow is None and item.has_recorded_producer)
-    ):
-        # A missing or unsupported live input must never become a fixed value.
-        return None
-    resolved = item.resolved_revision_id
-    if not item.follow_source and resolved is not None and store.has_data(resolved):
-        # A fixed input already includes the saved selection and its settings.
-        return LegacyInput(resolved, role=item.data_role)
-    source = item.parsed_source_spec()
-    if source is not None and not all(map(_supported, source.operations)):
-        return None
-    key = item.revision_id
-    if key is None or not store.has_data(key):
-        # A resolved checkpoint already includes the saved selection.
-        key = resolved
-        if key is None or not store.has_data(key) or (source is not None and follow):
-            return None
-        source = None
-    return LegacyInput(key, follow, item.data_role, source)
 
 
 def _ordered_nodes(
@@ -187,19 +159,99 @@ def _eligible_window(node: _ManagedWindowNode) -> bool:
     )
 
 
+class _WindowRevisions:
+    """Match old window bindings to the checkpoints used by the imported graph."""
+
+    def __init__(
+        self, nodes: Mapping[str, _ManagedWindowNode], store: _ProvenanceRevisionStore
+    ) -> None:
+        self._nodes = nodes
+        self._store = store
+        self._keys = _known_revisions(nodes, store)
+        self._copies: dict[str, str] = {}
+        counts = Counter(self._keys.values())
+        self._shared = {key for key, count in counts.items() if count > 1}
+
+    def checkpoint(self, uid: str) -> str:
+        if uid in self._copies:
+            return self._copies[uid]
+        if uid not in self._keys:
+            self._keys[uid] = _revisions.capture_legacy_source(self._nodes[uid])
+        return self._keys[uid]
+
+    def result(self, uid: str) -> str:
+        # Duplicate used to share the child checkpoint across both trees.
+        # Each child needs its own recorded operands and live parent.
+        key = self.checkpoint(uid)
+        if key in self._shared:
+            key = self._store.checkpoint_for_owner(key, owner=uid)
+            self._copies[uid] = key
+        return key
+
+    def file_input(self, uid: str, spec: ToolProvenanceSpec) -> str | None:
+        # Only an unedited file can use the window itself as its raw input.
+        if spec.steps and uid not in self._keys:
+            return None
+        return _file_input(self._store, self.checkpoint(uid), spec)
+
+    def script_inputs(
+        self, spec: ToolProvenanceSpec, primary: str
+    ) -> dict[str, LegacyInput] | None:
+        """Recover a complete set of named inputs or leave the script unchanged."""
+        inputs = {}
+        for item in spec.replay_inputs:
+            operand = self._named_input(item)
+            if operand is None or item.name in inputs:
+                return None
+            inputs[item.name] = operand
+        required = {primary}
+        for step in spec.steps:
+            required.update(step.input_bindings.values())
+        return inputs if inputs.keys() == required else None
+
+    def _named_input(self, item: ScriptInput) -> LegacyInput | None:
+        follow = item.node_uid if item.follow_source else None
+        if item.follow_source and (
+            (follow is not None and follow not in self._nodes)
+            or (follow is None and item.has_recorded_producer)
+        ):
+            # A missing or unsupported live input must never become a fixed value.
+            return None
+        resolved = item.resolved_revision_id
+        if (
+            not item.follow_source
+            and resolved is not None
+            and self._store.has_data(resolved)
+        ):
+            # A fixed input already includes the saved selection and its settings.
+            return LegacyInput(resolved, role=item.data_role)
+        source = item.parsed_source_spec()
+        if source is not None and not all(map(_supported, source.operations)):
+            return None
+        key = item.revision_id
+        if key is None or not self._store.has_data(key):
+            # A resolved checkpoint already includes the saved selection.
+            key = resolved
+            if (
+                key is None
+                or not self._store.has_data(key)
+                or (source is not None and follow)
+            ):
+                return None
+            source = None
+        if follow is not None and key == self._keys.get(follow):
+            # Move only reads of this copy. A previous revision stays as recorded.
+            key = self.checkpoint(follow)
+        return LegacyInput(key, follow, item.data_role, source)
+
+
 def recover_legacy_graph(
     operations: _ManagedOperations, incoming: Iterable[_ManagedWindowNode]
 ) -> None:
     """Recover only calculations whose original inputs can be identified."""
     nodes = {node.uid: node for node in incoming if _eligible_window(node)}
-    store = operations.revisions
     graph = LegacyGraph()
-    keys = _known_revisions(nodes, store)
-
-    def checkpoint(uid: str) -> str:
-        if uid not in keys:
-            keys[uid] = _revisions.capture_legacy_source(nodes[uid])
-        return keys[uid]
+    revisions = _WindowRevisions(nodes, operations.revisions)
 
     stale: set[str] = set()
     participants: set[str] = set()
@@ -234,17 +286,12 @@ def recover_legacy_graph(
                 or not all(map(_supported, node.source_spec.operations))
             ):
                 continue
-            inputs = {"data": LegacyInput(checkpoint(parent), parent)}
+            inputs = {"data": LegacyInput(revisions.checkpoint(parent), parent)}
             primary = "data"
             steps = ReplayStep.from_source_spec(node.source_spec)
         elif spec.kind == "file" and not spec.replay_inputs:
-            if spec.steps and uid not in keys:
-                continue
             load = operations.legacy_file_origin(spec)
-            if (
-                load is None
-                or (raw := _file_input(store, checkpoint(uid), spec)) is None
-            ):
+            if load is None or (raw := revisions.file_input(uid, spec)) is None:
                 continue
             graph.checkpoint(raw, load)
             participants.add(uid)
@@ -260,35 +307,28 @@ def recover_legacy_graph(
         ):
             primary = spec.replay_primary_input
             steps = spec.steps
-            inputs = {
-                item.name: operand
-                for item in spec.replay_inputs
-                if (operand := _named_input(item, nodes, store)) is not None
-            }
-            required = {
-                primary,
-                *(name for step in steps for name in step.input_bindings.values()),
-            }
-            if required != inputs.keys() or len(inputs) != len(spec.replay_inputs):
+            named = revisions.script_inputs(spec, primary)
+            if named is None:
                 continue
+            inputs = named
         else:
             continue
-        key = checkpoint(uid)
+        key = revisions.checkpoint(uid)
         if any(key == operand.revision for operand in inputs.values()):
             continue
         for operand in inputs.values():
             if operand.follow is not None:
                 participants.add(operand.follow)
-                if checkpoint(operand.follow) != operand.revision:
+                if revisions.checkpoint(operand.follow) != operand.revision:
                     stale.add(uid)
-        graph.calculation(key, steps, primary, inputs)
+        graph.calculation(revisions.result(uid), steps, primary, inputs)
         participants.add(uid)
     if not participants:
         return
     for uid, node in nodes.items():
         if uid not in participants:
             continue
-        key = checkpoint(uid)
+        key = revisions.checkpoint(uid)
         graph.checkpoint(key)
         graph.entry(
             uid,

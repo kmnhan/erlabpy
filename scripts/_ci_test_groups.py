@@ -166,6 +166,7 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/workspace/test_platform_files.py",
         "tests/interactive/imagetool/manager/workspace/test_pending.py",
         "tests/interactive/imagetool/manager/workspace/test_pending_preview.py",
+        "tests/interactive/imagetool/manager/workspace/test_released.py",
         "tests/interactive/imagetool/manager/workspace/test_storage.py",
         "tests/interactive/imagetool/manager/workspace/test_store.py",
         "tests/interactive/imagetool/manager/workspace/test_trust.py",

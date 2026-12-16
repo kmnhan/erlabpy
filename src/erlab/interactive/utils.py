@@ -1376,7 +1376,7 @@ class _ToolSourceUpdateDialog(MessageDialog):
         self,
         parent: QtWidgets.QWidget | None,
         *,
-        state: typing.Literal["fresh", "stale", "unavailable"],
+        state: typing.Literal["fresh", "stale", "unavailable", "missing_result"],
         auto_update: bool,
     ) -> None:
         if state == "stale":
@@ -1384,6 +1384,13 @@ class _ToolSourceUpdateDialog(MessageDialog):
             informative_text = (
                 "The ImageTool or tool that created this item has changed. Update "
                 "now to use the latest compatible data."
+            )
+            icon_pixmap = QtWidgets.QStyle.StandardPixmap.SP_MessageBoxInformation
+        elif state == "missing_result":
+            text = "The parent tool has no result to use."
+            informative_text = (
+                "Run the calculation in the parent tool before updating this "
+                "ImageTool. You can still use the displayed data."
             )
             icon_pixmap = QtWidgets.QStyle.StandardPixmap.SP_MessageBoxInformation
         elif state == "unavailable":
@@ -4720,6 +4727,17 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         from erlab._provenance._settings import ExecutionSettings
 
         return ExecutionSettings()
+
+    def _output_needs_calculation(self, output_id: str) -> bool:
+        """Check for a missing accepted array without running deferred work."""
+        if self._pending_input_transaction is not None or self._deferred_restore_work:
+            return False
+        definition = self._image_output_definitions().get(output_id)
+        return (
+            definition is not None
+            and definition.result_key is not None
+            and not self._accepted_result_items()
+        )
 
     def _accepted_result_items(self) -> dict[str, xr.DataArray]:
         """Read a completed calculation without flushing deferred plots or fits."""

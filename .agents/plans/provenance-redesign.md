@@ -134,6 +134,9 @@ Section 33 identifies the compatibility records still needed for editing,
 transfer and saving. It also covers dependency lookups and save snapshots.
 Section 34 releases a previous filtered array when its last window stops
 displaying it and the graph can reproduce it for every remaining reader.
+Section 35 checks workspaces from three releases. Duplicated slices now
+follow their own parents. The source dialog explains when a tool needs
+to run again before its saved output can update.
 
 ## Milestones
 
@@ -1538,12 +1541,53 @@ to legacy capture and restore, all 830 cases in the focused rerun passed.
 The GUI tests used PyQt6. Ruff, mypy, the package import check, the test
 partition and all 205 local plan links passed.
 
+### 35. Released workspace compatibility (verified paths)
+
+Duplicate a scan with a refreshed slice in 3.30.1. Interpolate the second
+slice onto the first slice's grid. The older writer used a single revision
+ID for both slices. On import the second recipe overwrote the first.
+Refreshing either slice could then use the second scan.
+
+The [workspace importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py)
+now resolves the saved window IDs before it builds each calculation.
+The [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+keeps the original owner's revision and gives another calculation its own
+ID over the same checkpoint. The importer associates a named input with
+the copy only when the live window and the recorded revision both match.
+Fixed inputs and earlier reads keep their recorded values. The importer
+uses the available records without branching on the release number.
+
+The [compatibility tests](../../tests/interactive/imagetool/manager/workspace/test_released.py)
+open [five files from released writers](../../tests/interactive/imagetool/manager/workspace/released/README.md).
+They check the saved values and bindings again after Save As and reopen.
+
+| Saved workspace | Behavior |
+| --- | --- |
+| 3.27.3 Shift with a closed edge window | The edge has no checkpoint. Reload identifies the missing input. Copy Full Code reproduces the displayed shift when given the original edge. |
+| 3.29.1 slice with a missing scan file | The saved scan and slice remain available. When the file returns with a different grid, cancelling Reload preserves both revisions. Retrying updates both windows. |
+| 3.30.1 duplicated scan and slices | The parents can change independently. After a second save and reopen, the stale interpolation keeps its old values. Refresh uses the second slice as data and the first as its target. |
+| 3.30.1 interpolation with a closed grid | The saved grid supports editing, Copy Full Code and Reload. The missing window stays visible in the dependency status. Importing another copy keeps the scans separate. |
+| 3.30.1 MeshTool with changed settings | Both outputs keep their values and copied code. Opening the workspace runs no mesh removal. The [source dialog](../../src/erlab/interactive/imagetool/manager/_wrapper.py) explains that the parent needs a result. After recalculation, each output can update independently. |
+
+On the duplicate fixture, section 34 and section 35 both opened the
+original and saved files with zero checkpoint reads and zero arrays in
+the revision cache. On local HDF5 storage, Save As kept one slice dataset
+for the two revisions. The file grew from 98,233 to 100,426 bytes for
+the separate history. This small example checks sharing only.
+
+The local workspace run passed 1,566 cases. Five file tests require Linux
+or Windows. All seven released workspace cases passed in the final focused
+run, including the additional interpolation edit. Another 986 Manager and
+utility cases and 673 graph, replay and module cases passed. The GUI tests
+used PyQt6. Ruff, mypy, the import checks, test partition and all 210
+local file links in this plan passed.
+
 ### Next work
 
-Check released workspaces with missing inputs and older tool outputs.
-Confirm that the Manager can show the saved data, explain unavailable
-actions and preserve the history on a second save. Complete the performance
-comparison before changing the default reader and writer.
+Phase 36 is the [performance and memory comparison](#performance-and-large-workspaces).
+Measure large graphs, chunked arrays, live updates, repeated saves and
+resource release against the baseline. Check the remaining compatibility
+readers, writers and approval decisions before changing the defaults.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
@@ -1576,9 +1620,10 @@ Track these findings separately from the remaining ports.
   due to automatic chunk selection, integer conversion above 2⁵³ or small
   filter rounding from a change in the operation, input or explicit settings.
   Escalate a reproducible scientific error with a representative example.
-- **Older imports.** Verify that an imported script or slice retains its
-  recorded bindings. Repeat the cancellation and retry checks in section 31
-  with representative workspaces before changing the default reader.
+- **Older imports.** Sections 32 and 35 cover recorded inputs, independent
+  copies and cancellation with a restored file. Keep the compatibility
+  path for a tool output if its parent did not save the accepted result.
+  An output ID and the current editor settings cannot prove its origin.
 
 ## Behavior to preserve
 
@@ -1711,11 +1756,10 @@ work. Check for new callers of retired paths in the existing
 
 ### Older workspaces and the default switch
 
-Section 32 covers representative imports and their native round trip.
+Sections 32 and 35 cover constructed documents and released workspaces.
 Recovery runs in memory when a document has no graph. A subsequent save
 persists the recovered entries. The default format and compatibility
-records remain in place. Check released workspace fixtures in addition
-to the constructed older documents. Keep the original binding whenever
+records remain in place. Keep the original binding whenever
 the available records cannot prove what a calculation used.
 
 Before switching the default reader and writer, verify legacy fixtures, trust

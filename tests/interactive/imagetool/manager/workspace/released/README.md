@@ -1,0 +1,47 @@
+# Workspaces from released versions
+
+Each archive contains one Manager workspace saved with the indicated release.
+The inputs are small synthetic arrays. [The tests](../test_released.py) unpack
+a private copy and use the current reader. Keep the original files unchanged.
+To reproduce a case, use the corresponding release, save with the Manager,
+then compress the file with `gzip -n -9`. Window IDs, timestamps and HDF5
+layout can differ between runs.
+
+Use the name `scan` and coordinates that start at zero and increase by one
+unless specified below. Hide the windows before saving, except for MeshTool.
+
+## [v3.27.3](https://github.com/kmnhan/erlabpy/tree/868c4f68e2599ee4cba34fc37d59449e8eda83f8) (schema 6)
+
+- **missing-shift**. Create `np.arange(15.).reshape(3, 5)` on `(x, eV)` with
+  energies from −2 to 2. Open `edge = [0., 1., -1.]` along `x`. Shift the
+  scan along `eV` with this ImageTool and the default sign. Open the result
+  in a separate top-level window. Remove the edge before saving. The
+  workspace retains the reference to the edge without its values.
+
+## [v3.29.1](https://github.com/kmnhan/erlabpy/tree/97a992f38d3da82f6e209faea4b605e77eed97ff) (schema 7)
+
+- **slice**. Save `np.arange(120, dtype=np.float32).reshape(3, 5, 8)` on
+  `(z, x, y)` with `z = [3., 4., 5.]` and `units="counts"` as `scan-329.h5`.
+  Open the relative path through the Manager with `xr.load_dataarray` and
+  `engine="h5netcdf"`. Add `scan.isel(z=1)` as a child with Auto off.
+  The test supplies the missing file only after reopening the workspace.
+
+## [v3.30.1](https://github.com/kmnhan/erlabpy/tree/dde71605a2ceea84b85d63781606a5f5dbc5c23f) (schema 7)
+
+- **duplicate**. Start with `np.arange(24, dtype=np.float32).reshape(2, 3, 4)`
+  on `(z, x, y)` with `z = [10., 11.]`. Add `scan.isel(z=1)` as a child
+  with Auto off. Replace the scan with `scan + 1`, refresh the child, then
+  duplicate the parent. Interpolate the second slice onto the first slice's
+  grid in a separate window. Both input records use the same revision ID.
+- **missing-input**. Interpolate `np.arange(12.).reshape(3, 4)` on `(x, y)`
+  onto a window named `grid` with zeros at `x = [0.5, 1.5]` and
+  `y = [0.5, 1.5, 2.5]`. Use linear interpolation on both axes. Open the
+  result in a separate top-level window and remove the grid. The workspace
+  retains a checkpoint of the grid.
+- **tool-output**. With `x = np.arange(16)`, open
+  `(1. + x[:, None]) * np.tile([2., 1., 0.5, 1.], 4)` on `(alpha, eV)`.
+  Run MeshTool with peaks `(8, 8)`, `(8, 12)`, `(8, 4)`, order 1, no padding,
+  ROI half-width 1, `k=0.5`, feather 0, no edge correction and the constant
+  method. Open the corrected scan and the mesh. Change feather to 1 and
+  save without running the calculation again. The two output windows
+  retain the earlier values. The editor retains the new settings.

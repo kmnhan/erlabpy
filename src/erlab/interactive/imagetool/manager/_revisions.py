@@ -242,6 +242,19 @@ class _ProvenanceRevisionStore:
     def is_graph_owned(self, revision_id: str) -> bool:
         return revision_id in self._graph_owned
 
+    def checkpoint_for_owner(self, revision_id: str, *, owner: str) -> str:
+        """Keep the original owner's revision and share its values with other owners."""
+        record = self._records[revision_id]
+        if record.checkpoint is None:
+            raise ValueError("Cannot share a revision without a checkpoint")
+        if record.source_owner_uid == owner:
+            return revision_id
+        key = uuid.uuid4().hex
+        self._records[key] = replace(record, revision_id=key, source_owner_uid=owner)
+        if revision_id in self._data:
+            self._data[key] = self._data[revision_id]
+        return key
+
     def recover_display_ownership(
         self, displays: Iterable[str], other_roots: Iterable[str]
     ) -> None:

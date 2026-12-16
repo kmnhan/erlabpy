@@ -3596,6 +3596,31 @@ class _ManagedWindowNode(QtCore.QObject):
             self._set_source_state("stale")
             return False
 
+    def _source_update_dialog_state(
+        self,
+    ) -> _source_state_type | typing.Literal["missing_result"]:
+        """Explain a missing tool result without changing the saved source state."""
+        state = self.source_state
+        if (
+            state == "fresh"
+            or self._output_id is None
+            or self.parent_uid is None
+            or self.manager._operations.graph.has_recipe(self.uid)
+            or self.pending_workspace_payload is not None
+        ):
+            return state
+        parent = self.manager._tool_graph.nodes.get(self.parent_uid)
+        if parent is None or parent.pending_workspace_payload is not None:
+            return state
+        tool = parent.tool_window
+        if (
+            tool is not None
+            and parent.source_state == "fresh"
+            and tool._output_needs_calculation(self._output_id)
+        ):
+            return "missing_result"
+        return state
+
     def show_source_update_dialog(
         self, *, parent: QtWidgets.QWidget | None = None
     ) -> int:
@@ -3604,7 +3629,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
         dialog = erlab.interactive.utils._ToolSourceUpdateDialog(
             parent if parent is not None else self.manager,
-            state=self.source_state,
+            state=self._source_update_dialog_state(),
             auto_update=self.source_auto_update,
         )
         result = dialog.exec()
