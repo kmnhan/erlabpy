@@ -5,6 +5,7 @@ import gc
 import json
 import logging
 import pathlib
+import sys
 import tempfile
 import types
 import typing
@@ -1599,7 +1600,7 @@ def test_itool_state_spreadsheet_metadata_source_roundtrip(
 @pytest.mark.parametrize("index", [0, 1])
 @pytest.mark.parametrize("with_saved_provenance", [False, True])
 def test_itool_legacy_file_selection_restore_recovers_provenance(
-    qtbot, tmp_path: pathlib.Path, loader, index, with_saved_provenance
+    qtbot, tmp_path: pathlib.Path, loader, index, with_saved_provenance, monkeypatch
 ) -> None:
     file_path = tmp_path / "legacy-selection.h5"
     displayed = xr.DataArray(
@@ -1637,34 +1638,45 @@ def test_itool_legacy_file_selection_restore_recovers_provenance(
     restored = ImageTool.from_dataset(serialized)
     qtbot.addWidget(restored)
 
-    assert restored.slicer_area._load_func is not None
+    area = restored.slicer_area
+    assert area._load_func is not None
+    expected_selection = (
+        FileDataSelection(kind="parsed_index", value=index) if index else selection
+    )
+    assert area._load_func[2] == expected_selection
+    spec = restored.provenance_spec
+    if not index or with_saved_provenance:
+        assert spec is not None
+        assert spec.file_load_source.replay_call.selection == expected_selection
+    else:
+        assert spec is None
+
+    errors = []
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *_args: errors.append(sys.exception()),
+    )
+    changed = displayed + 100
+    changed.to_netcdf(file_path, engine="h5netcdf")
+    area.reload_act.trigger()
+    assert area._load_func[2] == expected_selection
     if index:
-        unresolved = FileDataSelection(kind="parsed_index", value=index)
-        assert restored.slicer_area._load_func[2] == unresolved
-        if with_saved_provenance:
-            assert (
-                restored.provenance_spec.file_load_source.replay_call.selection
-                == unresolved
-            )
-        else:
-            assert restored.provenance_spec is None
-        with pytest.raises(IndexError, match="out of range"):
-            restored.slicer_area._fetch_for_reload()
-        xarray.testing.assert_identical(restored.slicer_area._data, displayed)
+        assert len(errors) == 1
+        assert isinstance(errors[0], IndexError)
+        xarray.testing.assert_identical(area._data, displayed)
+        assert restored.provenance_spec == spec
         return
 
-    assert restored.slicer_area._load_func[2] == selection
-    assert restored.provenance_spec is not None
-    assert restored.provenance_spec.file_load_source is not None
-    assert restored.provenance_spec.file_load_source.replay_call is not None
-    assert restored.provenance_spec.file_load_source.replay_call.selection == selection
-    code = restored.provenance_spec.display_code()
+    assert not errors
+    xarray.testing.assert_identical(area._data, changed)
+    code = spec.display_code()
     assert code is not None
     assert "imagetool" not in code
     namespace: dict[str, typing.Any] = {}
     exec(code, namespace)  # noqa: S102
-    with namespace[restored.provenance_spec.active_name] as reloaded:
-        xarray.testing.assert_identical(reloaded, displayed)
+    with namespace[spec.active_name] as reloaded:
+        xarray.testing.assert_identical(reloaded, changed)
 
     restored.close()
     win.close()
