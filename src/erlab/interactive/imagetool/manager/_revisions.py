@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import typing
 import uuid
@@ -35,7 +36,14 @@ from erlab.interactive.imagetool._provenance._trust import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import (
+        Callable,
+        Collection,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
     from erlab._provenance import ProvenanceGraph
     from erlab._provenance._model import ToolProvenanceOperation
@@ -413,12 +421,13 @@ class _ProvenanceRevisionStore:
         roots: Iterable[str],
         source_owner_uids: Mapping[str, str] | None = None,
         fork_revisions: Iterable[str] = (),
+        graph_revisions: Collection[str] = (),
     ) -> Iterator[Mapping[str, str]]:
         """Publish normalized revisions and their dependents under new identities."""
-        records = {
-            record.revision_id: self._records[record.revision_id]
-            for record in self.reachable(roots)
-        }
+        # Imported graph entries are bound only after this remap. Their
+        # recorded inputs cannot depend on a window's current revision cache.
+        keys = self._reachable_ids(itertools.chain(roots, graph_revisions))
+        records = {key: self._records[key] for key in keys}
         normalized = {
             revision_id: (
                 None
@@ -433,6 +442,11 @@ class _ProvenanceRevisionStore:
             if spec != records[revision_id].provenance_spec
         }
         changed.update(records.keys() & set(fork_revisions))
+        if source_owner_uids:
+            for key in records.keys() & graph_revisions:
+                owner = records[key].source_owner_uid
+                if owner is not None and source_owner_uids.get(owner, owner) != owner:
+                    changed.add(key)
         dependents: dict[str, set[str]] = {}
         for revision_id, record in records.items():
             dependencies = set(_spec_revision_ids(normalized[revision_id]))

@@ -32,7 +32,7 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.plot_items as imagetool_plot_items
 import erlab.interactive.imagetool.viewer as imagetool_viewer
-from erlab._provenance import FileLoad
+from erlab._provenance import FileLoad, Follow
 from erlab._provenance._files import _serialize_loader_kwargs
 from erlab._provenance._model import (
     FileDataSelection,
@@ -51,8 +51,10 @@ from erlab._provenance._operations import (
     GaussianFilterOperation,
     ImageToolSelectionSourceBinding,
     IselOperation,
+    QSelAggregationOperation,
     RenameOperation,
     ScriptCodeOperation,
+    ThinOperation,
     TransposeOperation,
 )
 from erlab.interactive import _persistence_constants
@@ -5194,6 +5196,71 @@ def test_workspace_import_deduplicates_owned_revision_sources(
         original.unlink()
         xr.testing.assert_identical(
             manager._provenance_revisions.resolve_data(revision_id).compute(), expected
+        )
+
+
+@pytest.mark.parametrize("explicit_ids", [False, True])
+def test_imported_replacement_history_follows_the_imported_scan(
+    manager_context, tmp_path, explicit_ids
+) -> None:
+    scan = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5),
+        coords={"x": np.arange(3), "y": np.arange(4), "z": np.arange(5)},
+        name="scan",
+    )
+    path = tmp_path / "history.itws"
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        source = sender._node_for_target(index).uid
+        result = sender._operations.submit(
+            ThinOperation(mode="per_dim", factors={"z": 2}),
+            {"data": Follow(source)},
+            placement="detach",
+            make_window=window,
+            output_name="thinned",
+        )
+        sender._operations.submit(
+            QSelAggregationOperation(dims=("x",), func="mean"),
+            {"data": Follow(result)},
+            placement="replace",
+            destination=result,
+            make_window=window,
+            output_name="aggregated",
+        )
+        sender.get_imagetool(result).hide()
+        sender._workspace_controller.saving._save_workspace_document(path)
+
+    with manager_context() as manager:
+        manifest = _current_workspace_manifest(path)
+        for node in manifest["nodes"]:
+            uid = node["uid"]
+            manager.add_imagetool(window(scan + 100), uid=uid, show=False)
+            assert "current_revision_id" not in node
+            if explicit_ids:
+                node["current_revision_id"] = manifest["operation_graph"]["entries"][
+                    uid
+                ]["source"]
+        assert manager._workspace_controller.loading._from_h5py_workspace_file(
+            path, manifest, replace=False, mark_dirty=True
+        )
+        imported = manager._node_for_target(2)
+        aggregate = manager._node_for_target(3)
+        assert aggregate.imagetool is None
+        history = aggregate.provenance_spec
+        manager.get_imagetool(3)
+        assert aggregate.displayed_provenance_spec == history
+        thin_id = history.replay_inputs[0].producer_revision_id
+        thin = manager._provenance_revisions.get(thin_id)
+        assert thin.provenance_spec.replay_inputs[0].node_uid == imported.uid
+
+        manager.get_imagetool(2).slicer_area.replace_source_data(scan + 10)
+        manager._operations.graph.refresh(aggregate.uid)
+        xr.testing.assert_identical(
+            aggregate.current_source_data(), (scan + 10).thin(z=2).qsel.mean("x")
         )
 
 

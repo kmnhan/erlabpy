@@ -42,6 +42,8 @@ from erlab._provenance._operations import (
     ImageToolSelectionSourceBinding,
     InterpolationFromInputOperation,
     IselOperation,
+    NormalizeOperation,
+    QSelAggregationOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
 )
@@ -585,6 +587,7 @@ def test_manager_workspace_restores_revision_history_without_recipe_execution(
         assert manager._provenance_revisions.revision_ids == {first, second}
         assert second is not None
         manifest = _current_workspace_manifest(path)
+        assert "operation_graph" not in manifest
         assert manifest["nodes"][0]["current_revision_id"] == second
         assert {entry["revision_id"] for entry in manifest["provenance_revisions"]} == {
             first,
@@ -614,6 +617,89 @@ def test_manager_workspace_restores_revision_history_without_recipe_execution(
         assert all(
             record.checkpoint.source.file_path == str(path) for record in records
         )
+
+
+def test_workspace_keeps_revision_ids_without_an_equivalent_graph_binding(
+    manager_context, test_data
+) -> None:
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(test_data, manager=False, execute=False), show=False
+        )
+        uid = add_source_childtool(
+            manager, _AddedTimeChildTool(test_data), index, show=False
+        )
+        image = manager._node_for_target(index)
+        child = manager._child_node(uid)
+        manager._operations.observe(image)
+        manager._operations.observe(child)
+        graph = manager._operations.graph
+        child.current_revision_id = graph.source_revision(uid)
+        saving = manager._workspace_controller.saving
+
+        # A node export alone has no saved graph, even when the Manager has one.
+        exported = saving._workspace_node_manifest_entries()
+        assert exported[0]["current_revision_id"] == graph.source_revision(image.uid)
+
+        other = manager._provenance_revisions.add(test_data)
+        image.current_revision_id = other
+        manifest, _ = saving._workspace_manifest()
+        assert manifest["operation_graph"]["entries"][image.uid]["source"] != other
+        assert manifest["nodes"][0]["current_revision_id"] == other
+        assert manifest["nodes"][1]["current_revision_id"] == graph.source_revision(uid)
+
+
+@pytest.mark.parametrize("explicit_id", [False, True])
+def test_workspace_reimport_keeps_replaced_filter_virtual(
+    manager_context, tmp_path, monkeypatch, explicit_id
+) -> None:
+    scan = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"))
+    path = tmp_path / "filtered.itws"
+    with manager_context() as manager:
+        tool = itool(scan, manager=False, execute=False)
+        index = manager.add_imagetool(tool, show=False)
+        uid = manager._node_for_target(index).uid
+        tool.slicer_area._accept_display_filter(
+            NormalizeOperation(dims=("y",), mode="min")
+        )
+        filtered = manager._operations.graph.current_revision(uid)
+        manager._operations.submit(
+            QSelAggregationOperation(dims=("x",), func="mean"),
+            {"data": Follow(uid)},
+            placement="replace",
+            destination=uid,
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="aggregated",
+        )
+        tool.hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        assert graph.is_virtual(filtered)
+        assert not store.has_data(filtered)
+
+        # Older writers repeated the source ID. Importing either form must
+        # leave the original filter under graph ownership.
+        manifest = _current_workspace_manifest(path)
+        node = manifest["nodes"][0]
+        assert "current_revision_id" not in node
+        if explicit_id:
+            node["current_revision_id"] = graph.source_revision(uid)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                graph, "data", lambda key: pytest.fail(f"Read {key} during import")
+            )
+            assert controller.loading._from_h5py_workspace_file(
+                path, manifest, replace=False, mark_dirty=True
+            )
+        assert manager.ntools == 2
+        assert graph.is_virtual(filtered)
+        assert store.is_graph_owned(filtered)
+        assert not store.has_data(filtered)
 
 
 def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(

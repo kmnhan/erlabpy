@@ -120,6 +120,73 @@ def test_released_duplicate_follows_its_own_parent(
         )
 
 
+@pytest.mark.parametrize("shared_revisions", [False, True])
+def test_selected_import_of_migrated_duplicate_keeps_its_own_sources(
+    manager_context, tmp_path, monkeypatch, shared_revisions
+) -> None:
+    original = _released_workspace(tmp_path, "v3.30.1-duplicate")
+    saved = tmp_path / "migrated.itws"
+    combined = tmp_path / "combined.itws"
+    with manager_context() as manager:
+        _open(manager, original, associate=False)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(saved)
+        manifest = _current_workspace_manifest(saved)
+        nodes = manifest["nodes"]
+        assert all("current_revision_id" not in node for node in nodes)
+        if not shared_revisions:
+            # Unrelated windows can have the same IDs as the incoming windows.
+            manager.remove_all_tools()
+            other = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+            for node in nodes:
+                manager.add_imagetool(
+                    erlab.interactive.imagetool.ImageTool(other, _in_manager=True),
+                    uid=node["uid"],
+                    show=False,
+                )
+        existing = set(manager._tool_graph.nodes)
+        # Import the second scan, its slice and the interpolation. The target
+        # slice must stay closed even though its old ID exists in this Manager.
+        selected = {
+            node["path"] for node in nodes if node["path"].split("/")[0] in {"1", "2"}
+        }
+        with monkeypatch.context() as patch:
+            patch.setattr(_RevisionCheckpointSource, "read_data", _reject_read)
+            assert controller.loading._from_h5py_workspace_file(
+                saved, manifest, replace=False, mark_dirty=True, selected_paths=selected
+            )
+            scan, result = (
+                node
+                for node in manager._tool_graph.root_wrappers.values()
+                if node.uid not in existing
+            )
+            child = manager._child_node(scan._childtool_indices[0])
+            graph = manager._operations.graph
+            store = manager._provenance_revisions
+            assert graph.followed_entries(child.uid) == {scan.uid}
+            for node in (scan, child, result):
+                key = graph.source_revision(node.uid)
+                assert node.current_revision_id == key
+                assert store.get(key).source_owner_uid == node.uid
+            record = store.get(graph.current_revision(result.uid))
+            source, target = record.provenance_spec.replay_inputs
+            assert source.node_uid == child.uid
+            assert target.node_uid not in manager._tool_graph.nodes
+            assert store.get(target.revision_id).source_owner_uid == target.node_uid
+            assert graph.followed_entries(result.uid) == {child.uid, target.node_uid}
+            controller.saving._save_workspace_document(combined)
+            graph = _open(manager, combined)
+
+        assert manager.dependency_status_for_uid(result.uid) == "missing"
+        values = manager._node_for_target(scan.uid).current_source_data()
+        manager.get_imagetool(scan.uid).slicer_area.replace_source_data(values + 100)
+        graph.refresh(result.uid)
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(result.uid)),
+            (values + 100).isel(z=1).interp_like(values.isel(z=1)),
+        )
+
+
 def test_released_slice_reload_after_restoring_file(
     manager_context, tmp_path, monkeypatch
 ) -> None:

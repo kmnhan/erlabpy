@@ -233,6 +233,26 @@ class _ManagedOperations:
         self._tokens.clear()
         self.revisions.discard_unreachable(())
 
+    @contextmanager
+    def importing_entries(
+        self, document: GraphDocument, reserved_uids: Mapping[str, str]
+    ) -> Iterator[None]:
+        """Keep imported recipes from claiming the open graph's checkpoints."""
+        # Until the import reassigns revision IDs, a second copy of a result
+        # can name a virtual filter in the first copy. Its history is a graph
+        # projection, so it must not capture that filter as a legacy input.
+        pending = {
+            uid
+            for old, uid in reserved_uids.items()
+            if old in document.entries and document.entries[old].recipe is not None
+        }
+        pending.difference_update(self._installing)
+        self._installing.update(pending)
+        try:
+            yield
+        finally:
+            self._installing.difference_update(pending)
+
     def restore_document(
         self,
         document: GraphDocument,

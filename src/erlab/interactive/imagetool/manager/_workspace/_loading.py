@@ -1059,7 +1059,9 @@ class _WorkspaceLoader:
         workspace_path: str | os.PathLike[str] | None,
         manifest: Mapping[str, typing.Any] | None,
         profiler: _WorkspaceLoadProfiler,
-    ) -> Iterator[None]:
+        incoming_extension_state: _WorkspaceScriptState | None = None,
+        selected_paths: Collection[str] | None = None,
+    ) -> Iterator[dict[str, str]]:
         """Commit workspace nodes and their checkpoint sources together."""
         payload = None if manifest is None else manifest.get("operation_graph")
         incoming_graph = (
@@ -1130,7 +1132,18 @@ class _WorkspaceLoader:
                                 if manifest_link_id
                                 else uuid.uuid4().hex
                             )
-                        yield
+                        reserved = self._reserve_workspace_uids(
+                            manifest,
+                            incoming_extension_state,
+                            selected_paths=selected_paths,
+                        )
+                        if replace or incoming_graph is None:
+                            yield reserved
+                        else:
+                            with previous_operations.importing_entries(
+                                incoming_graph, reserved
+                            ):
+                                yield reserved
                 except BaseException:
                     with self._controller._workspace_load_context():
                         imported_roots = [
@@ -2113,7 +2126,7 @@ class _WorkspaceLoader:
         )
         collisions = incoming & operations.graph.revision_ids
         uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
-            targets, replace=replace, fork_revisions=collisions
+            targets, replace=replace, fork_revisions=collisions, document=document
         )
         nodes = {
             uid: self._manager._node_for_target(target)
@@ -2190,7 +2203,6 @@ class _WorkspaceLoader:
             raise ValueError("Workspace manifest has no loadable root nodes")
 
         loaded_targets_by_uid: dict[str, int | str] = {}
-        reserved_uids: dict[str, str] = {}
         child_paths: dict[str, list[str]] = {path: [] for path in entries_by_path}
         for path in entries_by_path:
             if "/childtools/" not in path:
@@ -2397,15 +2409,12 @@ class _WorkspaceLoader:
                 workspace_path=fname,
                 manifest=manifest,
                 profiler=profiler,
-            ),
+                incoming_extension_state=incoming_extension_state,
+                selected_paths=selected_paths,
+            ) as reserved_uids,
             maybe_guard,
         ):
             load_dialog_ref = workspace_load_dialog
-            reserved_uids = self._reserve_workspace_uids(
-                manifest,
-                incoming_extension_state,
-                selected_paths=selected_paths,
-            )
             if incoming_extension_state is not None:
                 incoming_extension_state = incoming_extension_state.copy()
                 incoming_extension_state.rebase_nodes(reserved_uids)
@@ -2611,7 +2620,6 @@ class _WorkspaceLoader:
                 else contextlib.nullcontext()
             )
             loaded_targets_by_uid: dict[str, int | str] = {}
-            reserved_uids: dict[str, str] = {}
             with (
                 erlab.interactive.utils.wait_dialog(
                     self._manager, "Loading workspace..."
@@ -2621,12 +2629,11 @@ class _WorkspaceLoader:
                     workspace_path=workspace_file_path,
                     manifest=manifest,
                     profiler=profiler,
-                ),
+                ) as reserved_uids,
                 maybe_guard,
             ):
                 if replace:
                     self._manager._workspace_state.extension_scripts.clear()
-                reserved_uids = self._reserve_workspace_uids(manifest)
                 root_item = (
                     None if dialog is None else dialog._tree_widget.invisibleRootItem()
                 )

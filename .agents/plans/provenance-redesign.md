@@ -142,6 +142,8 @@ Section 37 identifies duplicate fields and shows which records still
 protect copied calculations, saved results and code approval.
 Section 38 removes two duplicate fields from new writes. The workspace
 schema version remains unchanged.
+Section 39 uses the saved graph to restore the ImageTool source. Imported
+history and Refresh now refer to the same copy of a scan.
 
 ## Milestones
 
@@ -1629,7 +1631,7 @@ temporary files or writers. They do not change the workspace format.
 | --- | --- |
 | Omit `source` inside new Figure Composer `manager_node` references. Completed in section 38. | The recipe and variable key identify the source. The independent fit parameter snapshot stays fixed until the user refreshes the figure. |
 | Write one ImageTool history attribute. Completed in section 38. | Older writers repeated the same JSON in `manager_node_provenance_spec` and `itool_provenance_spec`. Removing both hid all three history rows before the window opened. |
-| Omit a node's `current_revision_id` only when the saved graph restores the same ImageTool source. | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) binds both source and displayed revisions on restore. The duplicate fixture kept independent parents after import, another save and Refresh. Loading just the interpolation kept both input IDs. The [older importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) still uses the saved revision ID to match a captured source. Keep the runtime binding. |
+| Omit a node's `current_revision_id` only when the saved graph restores the same ImageTool source. Completed in section 39. | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) binds both source and displayed revisions on restore. Import must also remap the recorded inputs before it binds the windows. The [older importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) still uses the saved revision ID to match a captured source. Keep the runtime binding. |
 | Omit `manager_node_source_state` and `manager_node_source_auto_update` only on children that retain their recipe. | The [wrapper](../../src/erlab/interactive/imagetool/manager/_wrapper.py) reads stale state and Auto from the graph. Fresh and stale MeshTool children retained their settings and updated separately. A child that uses an editor callback still needs its own state. Check exports that leave out the recipe first. |
 
 #### Records with active readers
@@ -1715,16 +1717,65 @@ the correct data. Older references with the extra name remain readable.
   released workspaces. Ruff, repository-wide mypy, the package import
   and test partition checks and all 243 local links in this plan passed.
 
+### 39. ImageTool source revisions in saved graphs
+
+The [workspace writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+omits `current_revision_id` from an ImageTool node when its value equals
+`source` in the saved graph entry. A filtered display can have a different
+revision. Tools, exports without a matching graph entry and nodes with a
+different source keep the explicit ID. The schema version stays the same.
+The [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+still validates explicit IDs in older files.
+
+Two workspaces can assign the same window ID to different scans. For
+example, run Thin, replace its result with Aggregate and save. The previous
+development build (`fbdc5192b`) relied on the node's `current_revision_id`
+to find the recorded inputs during import. When it imports the new file
+into a workspace with matching window IDs, history can name the unrelated
+scan even though Refresh uses the imported scan. Use the updated importer
+for these files.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_lineage.py)
+now assigns the same window IDs to recorded inputs and graph bindings,
+including inputs that the user leaves closed. The
+[revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+uses the incoming graph to find the affected histories before the Manager
+binds the windows. The [import path](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+also keeps a second copy of a recipe from claiming the first copy's
+filtered input. That filter can stay deferred.
+
+#### Verification
+
+- The [hidden window test](../../tests/interactive/imagetool/manager/workspace/test_pending.py)
+  checks both roles and their values through Save, Save As and two opens.
+  None of these steps reads a checkpoint array.
+- The [import tests](../../tests/interactive/imagetool/manager/workspace/test_loading.py)
+  check the recorded Thin input before and after opening the result and
+  compare Refresh with the public calculation. The
+  [save tests](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
+  cover explicit IDs, omitted IDs and a second import with a deferred filter.
+- The [released workspace tests](../../tests/interactive/imagetool/manager/workspace/test_released.py)
+  import a scan, a slice and an interpolation from a migrated duplicate.
+  The target slice stays closed. Both shared and unrelated revisions keep
+  the correct inputs through a second save, reopen and Refresh.
+- The Manager imported a file from `fbdc5192b` and a new copy in both orders. Each
+  result kept its own scan through another save, reopen and Refresh. The
+  graph and its three revision IDs stayed the same on the first save.
+  The two node records took 5,384 bytes in compact JSON, down from 5,498.
+  These sizes exclude the arrays and other workspace records.
+- Six [workspace cycles](../../scripts/benchmarks/provenance/persistence.py)
+  each included a failed save and a retry. No tracked signal arrays, jobs
+  or cached revision arrays remained after close.
+- All 1,538 local cases passed on PyQt6. Ruff, repository-wide mypy, the
+  package import and test partition checks and all 253 local links in
+  this plan passed.
+
 ### Next work
 
-1. Omit a node's `current_revision_id` only if the saved graph restores
-   the same ImageTool source. Keep the displayed revision distinct.
-   Test filtered inputs, selected imports, collisions with an older copy
-   and exports without a graph.
-2. Omit the child update settings only when the saved recipe restores
+1. Omit the child update settings only when the saved recipe restores
    stale state and Auto. Keep the settings for callbacks. Check partial
    exports and a second save after Refresh.
-3. Move the remaining history and approval readers in section 37 before
+2. Move the remaining history and approval readers in section 37 before
    changing revision metadata. Keep the section 35 fixtures and check
    the affected section 36 workloads before switching defaults.
 

@@ -892,10 +892,19 @@ class _WorkspaceSaver:
         # expression alone must not keep an extra checkpoint in the workspace.
         graph_ids: Collection[str] = ()
         if graph.entry_ids:
-            manifest["operation_graph"] = GraphDocument.capture(graph).model_dump(
-                mode="json"
-            )
-            graph_ids = manifest["operation_graph"]["revisions"]
+            saved = GraphDocument.capture(graph).model_dump(mode="json")
+            manifest["operation_graph"] = saved
+            graph_ids = saved["revisions"]
+            # The graph binds both ImageTool roles on restore. A filter can
+            # make the displayed revision differ from the source saved here.
+            for node in manifest["nodes"]:
+                if node["kind"] == "imagetool" and "current_revision_id" in node:
+                    entry = saved["entries"].get(node["uid"])
+                    if (
+                        entry is not None
+                        and entry["source"] == node["current_revision_id"]
+                    ):
+                        del node["current_revision_id"]
         revision_records = workspace_revisions.workspace_records(
             self._manager, graph_ids
         )

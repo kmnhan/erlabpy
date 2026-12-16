@@ -71,6 +71,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._document import GraphDocument
     from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
@@ -1385,6 +1386,7 @@ class _LineageController:
         *,
         replace: bool = False,
         fork_revisions: Collection[str] = (),
+        document: GraphDocument | None = None,
     ) -> tuple[dict[str, str], Mapping[str, str]]:
         uid_map: dict[str, str] = {}
         nodes = []
@@ -1397,6 +1399,11 @@ class _LineageController:
             if node.uid != saved_uid:
                 uid_map[saved_uid] = node.uid
         closed = self._provenance_source_uids(nodes) - loaded_targets_by_uid.keys()
+        if document is not None:
+            # An unselected window can still supply a recorded input. Give the
+            # graph and its history the same ID for each closed source.
+            closed.update(document.entries.keys() - loaded_targets_by_uid.keys())
+            closed.update(document.closed)
         for uid in closed:
             if replace and uid not in self._manager._tool_graph.nodes:
                 # Preserve signed revision locations when reopening the same document.
@@ -1407,7 +1414,10 @@ class _LineageController:
         if not fork_revisions and all(old == new for old, new in uid_map.items()):
             return uid_map, {}
         revision_ids = self._rebase_node_dependency_refs(
-            loaded_targets_by_uid.values(), uid_map, fork_revisions=fork_revisions
+            loaded_targets_by_uid.values(),
+            uid_map,
+            fork_revisions=fork_revisions,
+            graph_revisions=() if document is None else document.revisions.keys(),
         )
         return uid_map, revision_ids
 
@@ -1431,6 +1441,7 @@ class _LineageController:
         uid_map: Mapping[str, str],
         *,
         fork_revisions: Collection[str] = (),
+        graph_revisions: Collection[str] = (),
     ) -> Mapping[str, str]:
         """Rebase all framework and tool-owned references for selected nodes."""
         if not uid_map and not fork_revisions:
@@ -1461,7 +1472,7 @@ class _LineageController:
                 compact_roots.update(compact)
                 compact_roots.update(node.active_revision_ids())
 
-        if not compact_roots:
+        if not compact_roots and not graph_revisions:
             self._rebase_owned_node_uids(nodes, uid_map)
             return {}
 
@@ -1472,6 +1483,7 @@ class _LineageController:
             roots=compact_roots,
             source_owner_uids=uid_map,
             fork_revisions=fork_revisions,
+            graph_revisions=graph_revisions,
         ) as revision_ids:
             try:
                 for node in nodes:

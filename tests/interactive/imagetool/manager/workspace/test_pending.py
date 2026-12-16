@@ -46,7 +46,10 @@ from erlab._provenance._operations import (
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import replace_data
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+from erlab.interactive.imagetool.manager._revisions import (
+    _ProvenanceRevisionStore,
+    _RevisionCheckpointSource,
+)
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     select_child_tool,
@@ -64,6 +67,7 @@ if typing.TYPE_CHECKING:
     )
 from tests.interactive.imagetool.manager.workspace._support import (
     _AddedTimeChildTool,
+    _current_workspace_manifest,
     _current_workspace_manifest_entry,
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
@@ -2227,7 +2231,7 @@ def test_manager_workspace_load_keeps_hidden_memory_payload_pending(
 
 
 def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
-    tmp_path, manager_context
+    tmp_path, manager_context, monkeypatch
 ):
     values = xr.DataArray(
         np.arange(12.0).reshape(3, 4),
@@ -2243,8 +2247,9 @@ def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
         expected_display = tool.slicer_area.displayed_data
         assert not expected_display.identical(values)
         path = tmp_path / "filtered.itws"
-        manager._workspace_controller.saving._save_workspace_document(path)
-        assert manager._workspace_controller.loading._load_workspace_file(
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
         node = manager._node_for_target(0)
@@ -2257,11 +2262,37 @@ def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
         graph = manager._operations.graph
         assert node.imagetool is None
         assert graph.source_revision(node.uid) == source_id
-        assert graph.current_revision(node.uid) != source_id
+        displayed_id = graph.current_revision(node.uid)
+        assert displayed_id != source_id
+        assert node.current_revision_id == source_id
         xr.testing.assert_identical(graph.data(source_id), values)
-        xr.testing.assert_identical(
-            graph.data(graph.current_revision(node.uid)), expected_display
-        )
+        xr.testing.assert_identical(graph.data(displayed_id), expected_display)
+
+        # Once observed, the graph can restore both roles without opening the scan.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                _RevisionCheckpointSource,
+                "read_data",
+                lambda _: pytest.fail("Read a checkpoint while saving or reopening"),
+            )
+            for target in (path, tmp_path / "copy.itws"):
+                controller.saving._save_workspace_document(target)
+                manifest = _current_workspace_manifest(target)
+                assert "current_revision_id" not in manifest["nodes"][0]
+                entry = manifest["operation_graph"]["entries"][node.uid]
+                assert entry["source"] == source_id
+                assert entry["displayed"] == displayed_id
+                assert controller.loading._load_workspace_file(
+                    target, replace=True, associate=True, mark_dirty=False, select=False
+                )
+                node = manager._node_for_target(0)
+                assert node.imagetool is None
+                assert node.current_revision_id == source_id
+                assert set(node.active_revision_ids()) == {source_id, displayed_id}
+
+        xr.testing.assert_identical(node.data_for_role("source"), values)
+        xr.testing.assert_identical(node.data_for_role("displayed"), expected_display)
+        assert node.imagetool is None
 
 
 def test_legacy_hidden_source_defers_read_until_first_revision_save(
