@@ -163,6 +163,9 @@ of original or displayed values.
 Section 43 gives the graph sole responsibility for the membership and
 order of grouped transforms. Each step stays visible. Selecting any member
 of a momentum conversion opens the same editor at the corresponding control.
+Section 44 reads accepted display filters from the graph. A filter has
+one history row even when the user later transposes the scan. Editing
+or copying the filter preserves its original calculation order.
 
 ## Milestones
 
@@ -1656,7 +1659,7 @@ temporary files or writers. They do not change the workspace format.
 
 | Writer and saved information | Consequence of removal or required replacement |
 | --- | --- |
-| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 43 move independent and grouped transforms with one input to the graph for editing, [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py), Duplicate and import. Keep the writer for window labels and snapshots, accepted filters, named inputs, older scripts and code approval. |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 44 read single-input transforms, groups and accepted display filters from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Keep the writer for window labels and snapshots, named inputs, older scripts and code approval. |
 | [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
 | Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
 | [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
@@ -2021,15 +2024,67 @@ Local checks covered 1,409 graph and replay cases, 931 Manager cases,
 Qt tests used PyQt6. CI runs both Qt bindings. Ruff, mypy, package
 imports, the test partition and all 297 local links in this plan passed.
 
+### 44. Recorded history for accepted display filters
+
+Apply Thin, accept a Gaussian Filter and then use Coarsen on the displayed
+scan. Copy Full Code followed the recorded calculations. Copying all the
+history rows could omit Thin and the filter when the saved descriptions
+were missing. Even with those descriptions, the Manager could find two
+different calculations for the same selection and reject the copy.
+
+The [history reader](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+now links Normalize, Gaussian Filter and Boxcar Filter to the exact source
+revision that each filter used. The [graph](../../src/erlab/_provenance/_graph.py)
+reads these steps without opening arrays. A following operation can use
+the source directly or include the accepted filter once. Preview does
+not create a revision. Reset leaves the source and its recipe intact.
+An earlier result can still refer to the filtered values after Reset.
+
+- **Axis order.** Filtering a two-dimensional float32 scan along its
+  axes in reverse order can change the rounded result. After a transpose,
+  the [history rows](../../src/erlab/_provenance/_model.py) show the
+  user's transpose separately. The [clipboard](../../src/erlab/interactive/imagetool/manager/_details_panel.py)
+  includes both axis changes needed to replay the filter when the user
+  selects just that row. A layout change keeps a named result such as
+  `interpolated` in Copy Full Code.
+- **Editing.** The [editor](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
+  identifies an active filter by revision. Opening history keeps a hidden
+  window unloaded. Edit opens its [filter dialog](../../src/erlab/interactive/imagetool/dialogs.py)
+  with the accepted settings. Preview and OK use the original axis order.
+  When Replace Current has used a filter, the filter belongs to the
+  earlier calculation. Revert keeps both axis changes with it. Delete
+  removes both. Edit and Refresh retain the order for later steps.
+- **Verification.** The [Manager cases](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+  cover missing and conflicting descriptions, Preview, Undo, Redo and
+  Reset. The [clipboard cases](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
+  execute copied Python on a different scan and paste the selection into
+  a second Manager. The [graph cases](../../tests/test_provenance_graph.py)
+  check the calculation order after Refresh and reject checkpoint reads
+  during history inspection.
+
+The workspace format is unchanged. Keep the reader for released filtered
+windows that lack a recoverable graph and keep the source descriptions
+needed for standalone ImageTool files.
+
+Local checks passed for 2,971 distinct cases. These include 1,413 graph
+and replay cases, 1,053 Manager cases, 445 workspace cases and 60
+standalone ImageTool cases. The two transpose cases that failed in
+[Phase 43 CI](https://github.com/kmnhan/erlabpy/actions/runs/49744287865/job/153240218102)
+passed unchanged. Qt tests used PyQt6. CI covers both Qt bindings.
+Ruff, mypy, package imports, the test partition and all 306 local links
+in this plan passed.
+
 ### Next work
 
-1. Handle accepted display filters and calculations with named inputs
-   separately. Preserve the calculation order, each operand's role and
-   the distinction between a fixed input and a closed live source.
-2. Preserve window labels and snapshots independently of the old
-   descriptions. Move saved and live code approval checks together
-   before removing any more revision fields. Keep the section 35 fixtures
-   and check the affected section 36 workloads before switching defaults.
+1. **Phase 45.** Read named inputs for interpolation, Shift and Concatenate
+   from the recorded applications. Preserve operand order, the choice of
+   source or displayed values and the distinction between a fixed input
+   and a closed live source.
+2. **Phase 46.** Preserve window labels and snapshots independently of
+   the old descriptions. Move saved and live code approval checks together.
+3. **Phase 47.** Remove redundant revision descriptions once all readers
+   have moved. Check the section 35 fixtures and the affected section 36
+   workloads before switching defaults.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.

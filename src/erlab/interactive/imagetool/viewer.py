@@ -3787,21 +3787,27 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self.sigDataEdited.emit()
 
     def _accept_display_filter(
-        self, operation: ToolProvenanceOperation | None, *, reuse_preview: bool = False
+        self,
+        operation: ToolProvenanceOperation | DisplayFilter | None,
+        *,
+        reuse_preview: bool = False,
     ) -> None:
         """Accept a dialog result or reset the view in a single undo step."""
         view = None
         result = None
         if operation is not None:
+            view = (
+                operation
+                if isinstance(operation, DisplayFilter)
+                else DisplayFilter(operation, self._data.dims)
+            )
             if (
                 reuse_preview
-                and self._applied_filter is not None
-                and self._applied_filter.operation == operation
+                and self._applied_filter == view
                 and self._applied_filter_data is not None
             ):
-                view, result = self._applied_filter, self._applied_filter_data
+                result = self._applied_filter_data
             else:
-                view = DisplayFilter(operation, self._data.dims)
                 result = self._filter_operation_result_for_data(
                     self._data, view, tuple(self._rendered_data.dims)
                 )

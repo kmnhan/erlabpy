@@ -1433,6 +1433,15 @@ class _DetailsPanelController:
                     )
                 continue
             selected_refs[identity] = spec
+            if row.is_display_filter:
+                # Replay both axis changes with the filter. The user's own
+                # transpose is a separate selection in the source history.
+                for index, step in enumerate(spec.steps):
+                    replay = replace(
+                        row, replay_ref=replace(ref, operation_index=index)
+                    )
+                    selected.append((uid, spec, replay, step))
+                continue
             step = (
                 spec.steps[typing.cast("int", ref.operation_index)]
                 if spec.kind in {"script", "file"}

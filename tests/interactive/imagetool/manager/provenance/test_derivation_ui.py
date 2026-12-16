@@ -7253,6 +7253,141 @@ def test_filter_dialog_only_updates_display_followers(
         check_selection(changed)
 
 
+@pytest.mark.parametrize(
+    ("accepted", "replacement"),
+    [
+        (
+            NormalizeOperation(dims=("y",), mode="minmax"),
+            NormalizeOperation(dims=("x",), mode="min"),
+        ),
+        (
+            GaussianFilterOperation(sigma={"x": 1.0, "y": 1.5}),
+            GaussianFilterOperation(sigma={"x": 2.0, "y": 2.5}),
+        ),
+        (
+            BoxcarFilterOperation(size={"y": 3}, mode="constant", cval=-1.25),
+            BoxcarFilterOperation(size={"x": 5}, mode="reflect"),
+        ),
+    ],
+    ids=["normalize", "gaussian", "boxcar"],
+)
+@pytest.mark.parametrize(
+    ("transpose", "materialize"),
+    [(False, False), (True, False), (True, True)],
+    ids=["hidden", "transposed-hidden", "transposed-open"],
+)
+def test_edit_reopened_display_filter_from_recorded_history(
+    qtbot,
+    manager_context,
+    accept_dialog,
+    tmp_path,
+    accepted,
+    replacement,
+    transpose,
+    materialize,
+):
+    from erlab.interactive import _persistence_constants
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _current_workspace_manifest,
+        _edit_current_workspace_payload_attrs,
+        _publish_workspace_manifest,
+    )
+
+    scan = xr.DataArray(
+        np.random.default_rng(77).normal(size=(11, 25)).astype(np.float32),
+        dims=("x", "y"),
+        coords={"x": np.arange(11.0), "y": np.arange(25.0)},
+        name="scan",
+    )
+    raw = scan.thin(y=2)
+    source = raw.T if transpose else raw
+    displayed = accepted.apply(raw).transpose(*source.dims)
+    edited = replacement.apply(raw).transpose(*source.dims)
+    if transpose and isinstance(accepted, GaussianFilterOperation):
+        # Changing the axis order changes the rounding of both float32 filters.
+        assert not accepted.apply(source).identical(displayed)
+        assert not replacement.apply(source).identical(edited)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        thin = ThinDialog(manager.get_imagetool(0).slicer_area)
+        qtbot.addWidget(thin)
+        thin.restore_transform_operation(
+            ThinOperation(mode="per_dim", factors={"y": 2})
+        )
+        thin.launch_mode_combo.setCurrentIndex(
+            thin.launch_mode_combo.findData("detach")
+        )
+        thin.accept()
+        tool = manager.get_imagetool(1)
+        tool.slicer_area.apply_filter_operation(accepted)
+        if transpose:
+            tool.slicer_area.transpose_act.trigger()
+        tool.hide()
+        uid = manager._node_for_target(1).uid
+        shown = manager._operations.graph.current_revision(uid)
+
+        workspace = tmp_path / "filtered.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        # Exercise recovery with missing descriptions and one conflicting view.
+        with _edit_current_workspace_payload_attrs(workspace, "1") as attrs:
+            attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
+            attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+        manifest = _current_workspace_manifest(workspace)
+        records = {r["revision_id"]: r for r in manifest["provenance_revisions"]}
+        for record in records.values():
+            record["provenance_spec"] = None
+        if materialize:
+            records[shown]["provenance_spec"] = full_data(replacement).model_dump(
+                mode="json"
+            )
+        _publish_workspace_manifest(workspace, manifest)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+
+        node = manager._node_for_target(uid)
+        if materialize:
+            manager.get_imagetool(uid)
+        graph = manager._operations.graph
+        source_id = graph.source_revision(node.uid)
+        filter_id = graph.display_filter_revision(node.uid)
+        manager._set_metadata_node(node)
+        editor = manager._provenance_edit_controller
+        rows = [row for row in node.derivation_display_rows if row.application_id]
+        assert [row.application_id for row in rows[-2:]] == [source_id, filter_id]
+        row = rows[-1]
+        assert editor.can_edit_row(row) == (True, "")
+        assert (node.imagetool is not None) is materialize
+
+        def edit(dialog):
+            assert dialog.filter_operation() == accepted
+            xr.testing.assert_identical(dialog.slicer_area.displayed_data, displayed)
+            dialog.restore_filter_operation(replacement)
+            if not materialize:
+                dialog.preview_button.click()
+                xr.testing.assert_identical(
+                    dialog.slicer_area.main_image.current_data, edited
+                )
+            assert graph.current_revision(node.uid) == shown
+
+        accept_dialog(lambda: editor.edit_row(row), pre_call=edit)
+        assert graph.source_revision(node.uid) == source_id
+        assert (
+            graph.revision(graph.display_filter_revision(node.uid)).producer.operation
+            == replacement
+        )
+        area = node.slicer_area
+        xr.testing.assert_identical(area.displayed_data, edited)
+        area.undo_act.trigger()
+        xr.testing.assert_identical(area.displayed_data, displayed)
+        area.redo_act.trigger()
+        xr.testing.assert_identical(area.displayed_data, edited)
+        area.apply_filter_operation(None)
+        assert graph.current_revision(node.uid) == source_id
+        xr.testing.assert_identical(area.displayed_data, source)
+
+
 def test_filtered_interpolation_refresh_clear_and_copy(
     qtbot, interpolation_tools, monkeypatch
 ):

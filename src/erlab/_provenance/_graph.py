@@ -104,6 +104,51 @@ class _StoredRevision:
     parents: tuple[_StoredRevision, ...]
     display_filter: DisplayFilter | None = None
 
+    def display_applications(self, view: DisplayFilter) -> tuple[Application, ...]:
+        """Read the actual display steps, including any axis changes around the filter.
+
+        The window can have closed or consumed this display. Follow recorded
+        inputs only, without opening a checkpoint or using pending bindings.
+        """
+        result = self.record.producer
+        if not isinstance(result, Application):
+            return ()
+        if type(result.operation) is type(view.operation):
+            return (result,)
+        from erlab._provenance._operations import TransposeOperation
+
+        restore = result.operation
+        if not isinstance(restore, TransposeOperation) or restore.dims is None:
+            return ()
+        current = self
+        steps = [result]
+        for _ in range(2):
+            key = steps[-1].inputs[0][1]
+            parent = next(
+                (p for p in current.parents if p.record.revision_id == key), None
+            )
+            if parent is None or not isinstance(parent.record.producer, Application):
+                return ()
+            steps.append(parent.record.producer)
+            current = parent
+        _, filtered, setup = steps
+        if (
+            not isinstance(setup.operation, TransposeOperation)
+            or setup.operation.dims != view.input_dims
+            or type(filtered.operation) is not type(view.operation)
+        ):
+            return ()
+        return setup, filtered, result
+
+    def restore_display(self, previous: _StoredRevision) -> None:
+        """Keep the filter layout when replaying a display consumed by Replace."""
+        view = previous.display_filter
+        if view is not None and (steps := self.display_applications(view)):
+            applied = steps[len(steps) // 2]
+            self.display_filter = DisplayFilter(
+                applied.operation, view.input_dims, applied.execution
+            )
+
 
 @dataclass(frozen=True, eq=False, slots=True)
 class CapturedInput:
@@ -789,15 +834,26 @@ class ProvenanceGraph:
 
     def _history_record(self, revision_id: str) -> tuple[DataRevision, Recipe] | None:
         stored = self._revisions.get(revision_id)
-        # Accepted tool previews have their own input descriptions. A display
-        # can also end in a transpose that only restores the original axes.
-        if (
-            stored is None
-            or not isinstance(stored.recipe, Recipe)
-            or stored.display_filter is not None
-        ):
+        # Accepted tool previews have their own input descriptions.
+        if stored is None or not isinstance(stored.recipe, Recipe):
             return None
         return stored.record, stored.recipe
+
+    def has_display_filter(self, revision_id: str) -> bool:
+        """Check the recorded display, even after a later step consumes it."""
+        stored = self._revisions.get(revision_id)
+        return stored is not None and stored.display_filter is not None
+
+    def display_filter_index(
+        self, revision_id: str, operations: Sequence[ToolProvenanceOperation]
+    ) -> int | None:
+        """Identify the editable filter only in its complete recorded scope."""
+        if not self.has_display_filter(revision_id):
+            return None
+        block = self._history_block(revision_id)
+        if block is None or tuple(step.operation for step in block[0]) != operations:
+            return None
+        return len(operations) // 2
 
     def _history_block(
         self, revision_id: str
@@ -810,6 +866,10 @@ class ProvenanceGraph:
         name = revision.history_output_name
         if not isinstance(producer, Application) or name is None:
             return None
+        stored = self._revisions[revision_id]
+        if stored.display_filter is not None:
+            display = stored.display_applications(stored.display_filter)
+            return (display, name) if display else None
         if producer.operation.group is None:
             return (producer,), name
         group = recorded_group(producer, recipe, self._history_record)
@@ -820,7 +880,7 @@ class ProvenanceGraph:
     def history_block(
         self, revision_id: str
     ) -> tuple[tuple[Application, ...], str] | None:
-        """Return the independent step or complete group ending at this revision."""
+        """Read one transform, complete group or accepted display calculation."""
         return copy.deepcopy(self._history_block(revision_id))
 
     def history_output_name(self, revision_id: str) -> str | None:
@@ -2008,6 +2068,15 @@ class ProvenanceGraph:
         steps = self._display_steps(self._entries[entry_id])
         return steps[len(steps) // 2][0] if steps else None
 
+    def display_filter_for_edit(
+        self, entry_id: str, revision_id: str
+    ) -> DisplayFilter | None:
+        """Only the current display uses the live viewer for preview and undo."""
+        if revision_id != self.display_filter_revision(entry_id):
+            return None
+        view = self._revisions[self.current_revision(entry_id)].display_filter
+        return copy.deepcopy(view)
+
     @staticmethod
     def _pending_group_input(applied: Application, future: Recipe) -> Binding | None:
         """Find the external input when a tool has staged a different group."""
@@ -2312,6 +2381,22 @@ class ProvenanceGraph:
             entry_id, revision_id, "edit", file_load=FileLoad(source, call)
         )
 
+    def _filter_layouts(
+        self, revision_id: str, steps: Sequence[_OwnedApplication]
+    ) -> Iterator[tuple[_OwnedApplication, ...]]:
+        """Include both layout steps when removing or retaining an earlier filter."""
+        for last in steps:
+            middle = last.earlier.get("data")
+            if middle is None or middle.revision_id != revision_id:
+                continue
+            stored = self._revisions[last.key.revision_id]
+            view = stored.display_filter
+            if view is None or len(stored.display_applications(view)) != 3:
+                continue
+            owned = {step.key: step for step in steps}
+            filtered = owned[middle]
+            yield owned[filtered.earlier["data"]], filtered, last
+
     def _history_edits(
         self, change: HistoryChange
     ) -> dict[EarlierStep, _EditedCalculation] | _RetainedCalculation:
@@ -2340,6 +2425,12 @@ class ProvenanceGraph:
             group[-1].key: group
             for group in self._operation_groups(change.revision_id, steps)
         }
+        if change.action != "edit":
+            for layout in self._filter_layouts(change.revision_id, steps):
+                last = layout[-1]
+                if change.action == "revert":
+                    return _RetainedCalculation(last.key.revision_id, last.future)
+                groups[last.key] = layout
         if change.group_operations and (not groups or change.action != "edit"):
             raise ValueError("The operation group changed. Reopen the editor.")
         if change.action == "revert" and any(
@@ -3338,6 +3429,7 @@ class ProvenanceGraph:
                 else result.values[edited][0]
             )
             stored = result.revisions[key]
+            stored.restore_display(self._revisions[edited.revision_id])
             rebuilt.add(key)
             if isinstance(edit.next, FileLoad):
                 stored.recipe = edit.next
@@ -3809,6 +3901,14 @@ class ProvenanceGraph:
             checkpoint=data if isinstance(step, FileLoad) else None,
             backing=backing,
         )
+        if mode != "displayed":
+            # A previous display can also become the source after Revert.
+            previous = (
+                self._revisions[self.current_revision(binding.entry_id)]
+                if isinstance(binding, Follow)
+                else result.sources[binding.revision_id]
+            )
+            result.revisions[revision_id].restore_display(previous)
         result.values[binding] = (revision_id, data)
 
     def _stage_revision(

@@ -2558,6 +2558,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 else provenance_spec.display_rows(
                     _result_revision=display_revision,
                     _editable_history=history,
+                    _display_filter_index=graph.display_filter_index,
                     _lazy_script_inputs=True,
                     _input_history=input_history,
                     source_label_resolver=source_label_resolver,

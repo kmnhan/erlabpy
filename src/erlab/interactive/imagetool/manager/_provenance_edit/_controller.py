@@ -17,6 +17,7 @@ import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
+from erlab._provenance._graph import DisplayFilter
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -3154,8 +3155,13 @@ class _ProvenanceEditController:
         dialog_match = _dialog_match_for_operation_ref(spec, ref)
         if dialog_match is None:
             raise RuntimeError("No editing dialog is available for this step")
-        if not row.script_input_path and self._active_filter_ref(node, spec) == ref:
-            self._edit_active_filter(node, operation, dialog_match.dialog_cls)
+        active: DisplayFilter | ToolProvenanceOperation | None = None
+        if row.application_id is not None:
+            active = graph.display_filter_for_edit(node.uid, row.application_id)
+        elif not row.script_input_path and self._active_filter_ref(node, spec) == ref:
+            active = operation
+        if active is not None:
+            self._edit_active_filter(node, active, dialog_match.dialog_cls)
             return
 
         replacements = self._edited_native_operations(
@@ -3921,7 +3927,7 @@ class _ProvenanceEditController:
     def _edit_active_filter(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
-        operation: ToolProvenanceOperation,
+        operation: ToolProvenanceOperation | DisplayFilter,
         dialog_cls: type[dialogs._DataManipulationDialog],
     ) -> None:
         if not node.materialize_pending_workspace_payload():
@@ -3934,7 +3940,10 @@ class _ProvenanceEditController:
         ):
             raise RuntimeError("Active display filter is not editable")
         dialog = dialog_cls(node.slicer_area)
-        dialog.restore_filter_operation(operation)
+        if isinstance(operation, DisplayFilter):
+            dialog._restore_display_filter(operation)
+        else:
+            dialog.restore_filter_operation(operation)
         if dialog.exec() == int(QtWidgets.QDialog.DialogCode.Accepted):
             self._manager._update_info(uid=node.uid)
 

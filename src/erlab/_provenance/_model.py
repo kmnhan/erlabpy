@@ -169,6 +169,7 @@ class _ProvenanceDisplayRow:
     revision_id: str | None = None
     application_id: str | None = None
     edit_owner_uid: str | None = None
+    is_display_filter: bool = False
     _children_factory: Callable[[], tuple[_ProvenanceDisplayRow, ...]] | None = field(
         default=None, compare=False, repr=False
     )
@@ -4151,6 +4152,10 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         _result_revision: str | None = None,
         _edit_owner_uid: str | None = None,
         _editable_history: dict[str, HistoryStep] | None = None,
+        _display_filter_index: Callable[
+            [str, Sequence[ToolProvenanceOperation]], int | None
+        ]
+        | None = None,
     ) -> list[_ProvenanceDisplayRow]:
         """Return streamlined derivation rows for UI, editing, and copy-code output.
 
@@ -4170,6 +4175,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 _result_revision=_result_revision,
                 _edit_owner_uid=_edit_owner_uid,
                 _editable_history=_editable_history,
+                _display_filter_index=_display_filter_index,
             )
         # Bind rows to their exact revisions before hiding display-only steps.
         # A spec can include older operations recorded before the native graph.
@@ -4250,6 +4256,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                             else _edit_owner_uid
                         ),
                         _editable_history=_editable_history,
+                        _display_filter_index=_display_filter_index,
                     )
                     if nested_rows and revision_id is not None:
                         final_index = next(
@@ -4300,7 +4307,17 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                     _children_factory=children_factory,
                 )
 
-            displayed_operations = self._streamlined_operation_refs(operations)
+            # A display scope contains just the filter and its optional axis
+            # conversions. Only the user's filter has a row of its own.
+            filter_index = (
+                _display_filter_index(_result_revision, operations)
+                if _result_revision is not None and _display_filter_index is not None
+                else None
+            )
+            if filter_index is not None:
+                displayed_operations = ((filter_index, operations[filter_index]),)
+            else:
+                displayed_operations = self._streamlined_operation_refs(operations)
             if self.primary_input is not None:
                 primary_index = next(
                     index
@@ -4348,6 +4365,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                         operation.derivation_entry(),
                         application_id=applications.get(operation_index),
                         edit_owner_uid=_edit_owner_uid,
+                        is_display_filter=filter_index is not None,
                         edit_ref=(
                             None
                             if (

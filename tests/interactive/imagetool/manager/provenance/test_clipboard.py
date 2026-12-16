@@ -35,6 +35,7 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AffineCoordOperation,
     AssignAttrsOperation,
+    BoxcarFilterOperation,
     CoarsenOperation,
     DivideByCoordOperation,
     GaussianFilterOperation,
@@ -43,6 +44,7 @@ from erlab._provenance._operations import (
     KspaceConvertOperation,
     KspaceSetNormalOperation,
     KspaceWorkFunctionOperation,
+    NormalizeOperation,
     QSelAggregationOperation,
     RenameOperation,
     ScriptCodeOperation,
@@ -1772,6 +1774,125 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
         )
 
 
+def _check_transposed_filter_copy(sender, target, operation, full_copy):
+    # Only the user's transpose has its own row. Copying the filter includes
+    # the two changes in axis order needed to reproduce its calculation.
+    display = (
+        TransposeOperation(dims=target.dims),
+        operation,
+        TransposeOperation(dims=target.T.dims),
+    )
+    assert full_copy.operations[2:-1] == display
+    rows = _application_rows(sender)
+    assert len(rows) == 4  # Thin, Transpose, Gaussian Filter, Coarsen
+    select_metadata_rows(sender, [rows[2]])
+    thinned = target.thin(x=2)
+    replay, _ = _replay_selected_copy(sender, thinned.T)
+    selected = manager_details_panel._provenance_step_clipboard_payload(
+        QtWidgets.QApplication.clipboard().mimeData()
+    )
+    assert selected is not None
+    assert selected.operations == display
+    xr.testing.assert_identical(
+        replay[selected.active_name], operation.apply(thinned).T
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "omit_history"),
+    [("displayed", False), ("displayed", True), ("source", True)],
+    ids=["displayed-saved", "displayed-graph", "source-graph"],
+)
+@pytest.mark.parametrize(
+    "operation",
+    [
+        NormalizeOperation(dims=("x",), mode="min"),
+        BoxcarFilterOperation(size={"y": 3}),
+        GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5}),
+    ],
+    ids=["normalize", "boxcar", "gaussian-transposed"],
+)
+def test_copy_reopened_transform_after_display_filter(
+    manager_context, tmp_path, monkeypatch, operation, role, omit_history
+) -> None:
+    rng = np.random.default_rng(77)
+    scan = xr.DataArray(
+        rng.normal(size=(22, 14)).astype(np.float32),
+        dims=("x", "y"),
+        coords={"x": np.arange(22.0), "y": np.arange(14.0)},
+        name="scan",
+    )
+    target = scan.copy(data=rng.normal(size=scan.shape).astype(np.float32)).rename(
+        "target"
+    )
+    # Filtering these float32 values after swapping the axes changes rounding.
+    transpose = isinstance(operation, GaussianFilterOperation)
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    def expected(data):
+        thinned = data.thin(x=2)
+        if role == "displayed":
+            thinned = operation.apply(thinned)
+        if transpose:
+            thinned = thinned.T
+        return thinned.coarsen(y=2).mean()
+
+    expected_target = expected(target)
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        result = sender._operations.submit(
+            ThinOperation(mode="per_dim", factors={"x": 2}),
+            {"data": Follow(sender._node_for_target(index).uid)},
+            placement="detach",
+            make_window=window,
+            output_name="thinned",
+        )
+        area = sender.get_imagetool(result).slicer_area
+        area.apply_filter_operation(operation)
+        if transpose:
+            area.transpose_act.trigger()
+        sender._operations.submit(
+            CoarsenOperation(
+                dim={"y": 2},
+                boundary="exact",
+                side="left",
+                coord_func="mean",
+                reducer="mean",
+            ),
+            {"data": Follow(result, role)},
+            placement="replace",
+            destination=result,
+            make_window=window,
+            output_name="coarsened",
+        )
+        xr.testing.assert_identical(area.displayed_data, expected(scan))
+        node = _reopen_history(
+            sender, result, tmp_path / "filtered.itws", omit_all=omit_history
+        )
+        replay = _replay_full_copy(sender, target, monkeypatch)
+        xr.testing.assert_identical(replay["coarsened"], expected_target)
+        sender.metadata_derivation_list.selectAll()
+        replay, payload = _replay_selected_copy(sender, target)
+        xr.testing.assert_identical(replay["coarsened"], expected_target)
+        # Subtracting the minimum twice can yield the same array as doing it once.
+        copied = manager_details_panel._provenance_step_clipboard_payload(
+            QtWidgets.QApplication.clipboard().mimeData()
+        )
+        assert copied is not None
+        assert copied.operations.count(operation) == (1 if role == "displayed" else 0)
+        if transpose and role == "displayed":
+            _check_transposed_filter_copy(sender, target, operation, copied)
+        assert node.imagetool is None
+
+    with manager_context() as receiver:
+        index = receiver.add_imagetool(window(target), show=False)
+        xr.testing.assert_identical(
+            _paste_copied_steps(receiver, index, payload), expected_target
+        )
+
+
 @pytest.mark.parametrize("omit_history", [False, True], ids=["saved", "graph-only"])
 def test_copy_reopened_kspace_group_without_following_thin(
     qtbot, anglemap, manager_context, tmp_path, omit_history
@@ -2223,7 +2344,6 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
 def test_paste_shift_keeps_the_selected_input_role(
     qtbot, manager_context, native, console
 ):
-    from erlab._provenance._operations import NormalizeOperation
     from erlab.interactive.imagetool.dialogs import ShiftDialog
 
     scan = xr.DataArray(

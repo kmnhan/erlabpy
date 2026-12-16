@@ -184,11 +184,11 @@ def _transform_output_alias(spec: ToolProvenanceSpec | None) -> str | None:
     """Capture the name of a transform recorded outside the graph."""
     if spec is None or spec.active_name is None or not spec.steps:
         return None
+    # A layout edit can append a transpose to an existing named result.
     operation = spec.steps[-1].operation
-    if operation.group is not None:
-        if not is_unary_group(spec.operations):
-            return None
-    elif len(spec.steps) != 1 or operation.input_slots():
+    if operation.input_slots() or (
+        operation.group is not None and not is_unary_group(spec.operations)
+    ):
         return None
     default = operation._recorded_output_name()
     if default is None or default == spec.active_name:
@@ -621,6 +621,10 @@ class _ProvenanceRevisionStore:
         if graph is None or (block := graph.history_block(key)) is None:
             return None
         steps, default = block
+        if graph.has_display_filter(key):
+            # The saved display description includes the source calculation.
+            # Link that source once, keeping its output name and exact revision.
+            return steps, self.output_name(steps[0].inputs[0][1]), None
         record = self._records.get(key)
         if record is None:
             return steps, default, None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
 import functools
 import math
 import operator
@@ -122,6 +123,7 @@ __all__ = [
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, Sequence
 
+    from erlab._provenance._graph import DisplayFilter
     from erlab.interactive.imagetool.manager import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
     from erlab.interactive.imagetool.plot_items import ItoolPolyLineROI
@@ -1232,6 +1234,7 @@ class DataFilterDialog(_DataManipulationDialog):
             dialog_parent=dialog_parent,
         )
         self._previewed: bool = False
+        self._editing_filter: DisplayFilter | None = None
         self._starting_filter_revision = slicer_area.accepted_filter_revision
         self._starting_applied_func = slicer_area._applied_func
 
@@ -1251,6 +1254,11 @@ class DataFilterDialog(_DataManipulationDialog):
         operation = self.slicer_area._accepted_filter_provenance_operation
         if operation is not None:
             self.restore_filter_operation(operation)
+
+    def _restore_display_filter(self, view: DisplayFilter) -> None:
+        """Edit an accepted view in its original calculation order."""
+        self._editing_filter = view
+        self.restore_filter_operation(view.operation)
 
     def restore_filter_operation(
         self,
@@ -1273,12 +1281,22 @@ class DataFilterDialog(_DataManipulationDialog):
                 "to apply accepted filters."
             )
         operation = self.filter_operation()
+        view = (
+            dataclasses.replace(self._editing_filter, operation=operation)
+            if self._editing_filter is not None and operation is not None
+            else None
+        )
         if preview:
-            self.slicer_area.apply_filter_operation(operation, preview=True)
+            if view is None:
+                self.slicer_area.apply_filter_operation(operation, preview=True)
+            else:
+                self.slicer_area._apply_recorded_filter(
+                    view, update=True, emit_edited=False, preview=True
+                )
             self._previewed = True
         else:
             self.slicer_area._accept_display_filter(
-                operation, reuse_preview=self._previewed
+                view if view is not None else operation, reuse_preview=self._previewed
             )
 
     @QtCore.Slot()

@@ -4351,16 +4351,130 @@ def test_input_roles_track_only_changes_to_the_selected_data(graph):
     assert graph.data(graph.refresh("sum")).item() == 150
 
 
-def test_normalize_has_independent_history_only_as_a_transform(graph):
+def test_normalize_history_distinguishes_transform_and_display(graph):
     from erlab._provenance._operations import NormalizeOperation
 
-    graph.add_source("scan", xr.DataArray([2.0, 3.0], dims="x"))
+    source = graph.add_source("scan", xr.DataArray([2.0, 3.0], dims="x"))
     normalize = NormalizeOperation(dims=("x",), mode="min")
     result = graph.derive("result", Recipe.bind(normalize, Follow("scan")))
     display = graph.set_display_operation("scan", normalize)
     xr.testing.assert_identical(graph.data(result), graph.data(display))
-    assert graph.history_output_name(result) == "derived"
-    assert graph.history_output_name(display) is None
+    assert not graph.has_display_filter(result)
+    assert graph.has_display_filter(display)
+    for key in (result, display):
+        assert graph.history_output_name(key) == "derived"
+        (application,), _ = graph.history_block(key)
+        assert application.operation == normalize
+        assert application.inputs == (("data", source),)
+
+
+def test_recorded_display_history_keeps_original_order_after_reset(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._operations import GaussianFilterOperation, ThinOperation
+
+    data = xr.DataArray(
+        np.random.default_rng(77).normal(size=(11, 13)).astype(np.float32),
+        dims=("x", "y"),
+        coords={"x": np.arange(11.0), "y": np.arange(13.0)},
+    )
+    source = graph.add_source("scan", data.T)
+    operation = GaussianFilterOperation(sigma={"x": 1.0, "y": 1.5})
+    view = DisplayFilter(operation, data.dims)
+    shown = graph.set_display_operation("scan", view)
+    graph.derive(
+        "child", Recipe.bind(ThinOperation(mode="global", factor=2), Follow("scan"))
+    )
+    graph.set_display_operation("scan", None)
+    assert graph.is_stale("child")
+    assert graph.is_virtual(shown)
+
+    def unexpected_read(key):
+        pytest.fail(f"Reading filter history opened checkpoint {key}")
+
+    restored = ProvenanceGraph()
+    GraphDocument.capture(graph).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=unexpected_read,
+    )
+    assert not restored.has_display_filter(restored.current_revision("scan"))
+    assert restored.has_display_filter(shown)
+    steps, _ = restored.history_block(shown)
+    assert steps[0].inputs == (("data", source),)
+    assert tuple(step.operation for step in steps) == view.steps(data.T.dims)
+    assert restored.revision(restored.current_revision("child")).producer.inputs == (
+        ("data", shown),
+    )
+
+
+@pytest.mark.parametrize("action", ["edit", "revert", "delete"])
+def test_consumed_display_keeps_its_axes_during_history_changes(graph, action):
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._operations import GaussianFilterOperation, ThinOperation
+
+    scan = xr.DataArray(
+        np.random.default_rng(77).normal(size=(22, 13)).astype(np.float32),
+        dims=("x", "y"),
+        coords={"x": np.arange(22.0), "y": np.arange(13.0)},
+    )
+    graph.add_source("scan", scan.T)
+    first = ThinOperation(mode="per_dim", factors={"x": 2})
+    last = ThinOperation(mode="per_dim", factors={"y": 2})
+    graph.derive("result", Recipe.bind(first, Follow("scan")))
+    operation = GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5})
+    view = DisplayFilter(operation, scan.dims)
+    graph.set_display_operation("result", view)
+    graph.replace("result", Recipe.bind(last, Follow("result")))
+
+    def filter_revision():
+        return next(
+            key
+            for key, step in graph.editable_history("result").items()
+            if step.operation_type is GaussianFilterOperation
+        )
+
+    graph.refresh("result")
+    key = filter_revision()
+    assert graph.display_filter_for_edit("result", key) is None
+    replacement = GaussianFilterOperation(sigma={"x": 3.0, "y": 2.0})
+    graph.change_history(
+        [
+            HistoryChange(
+                "result", key, action, replacement if action == "edit" else None
+            )
+        ]
+    )
+    raw = scan.thin(x=2)
+    for refresh in (False, True):
+        if refresh:
+            graph.refresh("result")
+        current = graph.current_revision("result")
+        if action == "delete":
+            assert len(graph.editable_history("result")) == 2
+            expected = raw.T.thin(y=2)
+        else:
+            active = replacement if action == "edit" else operation
+            expected = active.apply(raw).T
+            shown = current
+            if action == "edit":
+                expected = expected.thin(y=2)
+                shown = graph.revision(current).producer.inputs[0][1]
+            steps, _ = graph.history_block(shown)
+            assert len(steps) == 3
+            assert steps[1].operation == active
+            assert (
+                graph.display_filter_index(
+                    shown, tuple(step.operation for step in steps)
+                )
+                == 1
+            )
+            assert graph.display_filter_index(shown, (active,)) is None
+        xr.testing.assert_identical(graph.data(current), expected)
 
 
 @pytest.mark.parametrize(
