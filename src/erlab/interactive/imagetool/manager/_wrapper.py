@@ -2551,7 +2551,7 @@ class _ManagedWindowNode(QtCore.QObject):
                     )
                 )
         else:
-            provenance_spec = self.passive_displayed_provenance_spec
+            provenance_spec = operations.history_spec(self)
             rows = (
                 []
                 if provenance_spec is None

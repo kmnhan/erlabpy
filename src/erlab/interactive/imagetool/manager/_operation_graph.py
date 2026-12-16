@@ -823,10 +823,35 @@ class _ManagedOperations:
         record = self.revisions.get(self.graph.current_revision(uid))
         return record.provenance_spec if record is not None else None
 
+    def current_history(self, node: _ManagedWindowNode) -> str | None:
+        """Return the displayed revision while the window still matches the graph."""
+        uid = node.uid
+        if (
+            self.graph.has_recorded_derivation(uid)
+            and self._tokens.get(uid) == node.snapshot_token
+            and uid not in self._installing
+        ):
+            return self.graph.current_revision(uid)
+        return None
+
+    def history_spec(
+        self, node: _ManagedWindowNode, *, passive: bool = True
+    ) -> ToolProvenanceSpec | None:
+        """Read history without opening a hidden window or changing saved metadata."""
+        key = self.current_history(node)
+        if (
+            key is not None
+            and (spec := self.revisions.application_history(key)) is not None
+        ):
+            return spec
+        if passive:
+            return node.passive_displayed_provenance_spec
+        return node.displayed_provenance_spec
+
     def input_history(
         self, item: ScriptInput, *, history: Mapping[str, HistoryStep]
     ) -> ToolProvenanceSpec | None:
-        """Resolve an owned file load even if the workspace lacks its projection."""
+        """Resolve a recorded input, including an owned file with no projection."""
         key = item.revision_id
         if (
             key is not None
@@ -849,10 +874,7 @@ class _ManagedOperations:
             if output_id is None
             else dict(self.graph.entry(uid).outputs)[output_id]
         )
-        record = self.revisions.get(key)
-        if record is not None and record.provenance_spec is not None:
-            return record.provenance_spec.active_name or "derived"
-        return "derived"
+        return self.revisions.output_name(key)
 
     def installing(self, uid: str) -> bool:
         return uid in self._installing
@@ -1661,11 +1683,16 @@ class _ManagedOperations:
     ) -> None:
         uid = update.entry_id
         node = self.manager._tool_graph.nodes.get(uid)
-        name = (
-            destination.output_name
-            if destination is not None
-            else self.output_name(uid)
-        )
+        default = update.revision.history_output_name
+        if destination is not None:
+            name = destination.output_name
+        elif default is not None and default != self.graph.history_output_name(
+            self.graph.source_revision(uid)
+        ):
+            # Paste can change the last operation of the existing window.
+            name = default
+        else:
+            name = self.output_name(uid)
         # An edited or refreshed step can have no window of its own. Its row
         # needs the recorded inputs while the graph owns the calculated array.
         earlier = {item[0].revision_id: item for item in update.earlier}
@@ -1673,7 +1700,9 @@ class _ManagedOperations:
             key = revision.revision_id
             if key in self.revisions:
                 continue
-            projection = self._legacy_projection(revision, bindings, name, earlier)
+            projection = self._legacy_projection(
+                revision, bindings, revision.history_output_name or name, earlier
+            )
             track_revision(key)
             self.revisions.add(
                 revision_id=key,

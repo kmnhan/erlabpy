@@ -1646,6 +1646,7 @@ def test_manager_multi_provenance_expansion_keeps_deferred_nodes_passive(
     qtbot.addWidget(tree)
     manager = types.SimpleNamespace(
         metadata_derivation_list=tree,
+        _operations=edit_controller._manager._operations,
         _tool_graph=types.SimpleNamespace(nodes=nodes),
         _provenance_edit_controller=edit_controller,
     )
@@ -7550,6 +7551,7 @@ def test_edit_submitted_operation_with_its_regular_dialog(
         output_name="averaged",
     )
     result = manager._node_for_target(uid)
+    assert manager._operations.output_name(uid) == "averaged"
     manager._set_metadata_node(result)
     graph = manager._operations.graph
     revision = graph.source_revision(uid)
@@ -7579,6 +7581,7 @@ def test_edit_submitted_operation_with_its_regular_dialog(
     )
     assert graph.source_revision(uid) != revision
     assert graph.followed_entries(uid) == {source.uid}
+    assert manager._operations.output_name(uid) == "averaged"
     xr.testing.assert_identical(result.slicer_area.displayed_data, raw.qsel.sum("y"))
 
 

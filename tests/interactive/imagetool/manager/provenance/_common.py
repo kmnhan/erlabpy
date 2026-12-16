@@ -15,7 +15,6 @@ import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.utils
-from erlab._provenance import ProvenanceGraph
 from erlab._provenance._files import _register_local_callable_loader
 from erlab._provenance._model import (
     FileLoadSource,
@@ -34,6 +33,7 @@ from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.dialogs import SelectionDialog
 from erlab.interactive.imagetool.manager._lineage import _InputResolutionPlan
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
@@ -327,7 +327,7 @@ def _fake_edit_controller(
     manager = QtWidgets.QWidget()
     manager.__dict__.update(
         _metadata_node_uid=metadata_uid,
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
+        _operations=_ManagedOperations(typing.cast("typing.Any", manager), revisions),
         _provenance_revisions=revisions,
         _tool_graph=types.SimpleNamespace(nodes=graph_nodes),
         _selected_imagetool_targets=lambda: selected_targets,

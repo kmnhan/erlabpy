@@ -2325,7 +2325,7 @@ class AggregateDialog(DataTransformDialog):
     title = "Aggregate Over Dimensions"
     enable_copy = True
     operation_types = (QSelAggregationOperation,)
-    _graph_output_name = "aggregated"
+    _graph_output_name = QSelAggregationOperation.history_output_name
 
     def setup_widgets(self) -> None:
         dim_group = QtWidgets.QGroupBox("Dimensions")
@@ -4729,7 +4729,7 @@ class ThinDialog(DataTransformDialog):
     title = "Thin Data"
     enable_copy = True
     operation_types = (ThinOperation,)
-    _graph_output_name = "thinned"
+    _graph_output_name = ThinOperation.history_output_name
 
     def setup_widgets(self) -> None:
         self._source_data = self.data

@@ -15,7 +15,7 @@ import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab._provenance import Follow, ProvenanceGraph
+from erlab._provenance import Follow, Recipe
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -43,6 +43,7 @@ from erlab._provenance._operations import (
     KspaceSetNormalOperation,
     KspaceWorkFunctionOperation,
     QSelAggregationOperation,
+    RenameOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
     SortByOperation,
@@ -50,6 +51,7 @@ from erlab._provenance._operations import (
     ThinOperation,
     TransposeOperation,
 )
+from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _kspace_conversion, itool
 from erlab.interactive.imagetool._provenance._execution import (
     replay_file_provenance,
@@ -58,6 +60,7 @@ from erlab.interactive.imagetool._provenance._execution import (
 from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
 from erlab.interactive.imagetool.manager import replace_data
 from erlab.interactive.imagetool.manager._console import ToolsNamespace
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
@@ -82,6 +85,11 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _provenance_paste_test_data,
     _set_provenance_steps_clipboard,
 )
+from tests.interactive.imagetool.manager.workspace._support import (
+    _current_workspace_manifest,
+    _edit_current_workspace_payload_attrs,
+    _publish_workspace_manifest,
+)
 
 
 @pytest.fixture
@@ -99,7 +107,6 @@ def derivation_panel(qtbot, monkeypatch):
         manager = types.SimpleNamespace(
             metadata_derivation_list=tree,
             next_inputs_box=next_inputs,
-            _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
             _metadata_node_uid=None,
             _tool_graph=(
                 types.SimpleNamespace(
@@ -126,6 +133,8 @@ def derivation_panel(qtbot, monkeypatch):
                 _has_recorded_script_input=lambda _input: False,
             ),
         )
+        manager._operations = _ManagedOperations(typing.cast("typing.Any", manager))
+        manager._provenance_revisions = manager._operations.revisions
         controller = manager_details_panel._DetailsPanelController(
             typing.cast("typing.Any", manager)
         )
@@ -1058,18 +1067,16 @@ def test_manager_unavailable_replay_details_skip_replayable_script_inputs() -> N
         passive_displayed_provenance_spec=spec,
         derivation_display_rows=spec.display_rows(),
     )
+    manager = types.SimpleNamespace(
+        _provenance_revisions=store,
+        _tool_graph=types.SimpleNamespace(nodes={}),
+        _lineage_controller=types.SimpleNamespace(
+            _has_recorded_script_input=lambda _input: False
+        ),
+    )
+    manager._operations = _ManagedOperations(typing.cast("typing.Any", manager), store)
     controller = manager_details_panel._DetailsPanelController(
-        typing.cast(
-            "typing.Any",
-            types.SimpleNamespace(
-                _provenance_revisions=store,
-                _tool_graph=types.SimpleNamespace(nodes={}),
-                _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-                _lineage_controller=types.SimpleNamespace(
-                    _has_recorded_script_input=lambda _input: False
-                ),
-            ),
-        )
+        typing.cast("typing.Any", manager)
     )
 
     details = controller._unavailable_replay_code_details(
@@ -1516,7 +1523,13 @@ def test_manager_delete_invalid_script_step_rolls_back(
         assert manager._tool_graph.root_wrappers[index].provenance_spec == before_spec
 
 
-def test_paste_reopened_history_into_another_manager(manager_context, tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("omitted_history", "live_target"),
+    [(None, False), ("intermediate", False), ("all", False), ("all", True)],
+)
+def test_paste_reopened_history_into_another_manager(
+    manager_context, tmp_path, monkeypatch, omitted_history, live_target
+) -> None:
     scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
     target = (scan + 100).rename("target")
     expected = target.thin(z=2).qsel.mean("x")
@@ -1535,6 +1548,8 @@ def test_paste_reopened_history_into_another_manager(manager_context, tmp_path) 
             make_window=window,
             output_name="thinned",
         )
+        graph = sender._operations.graph
+        thin_id = graph.source_revision(result)
         sender._operations.submit(
             QSelAggregationOperation(dims=("x",), func="mean"),
             {"data": Follow(result)},
@@ -1543,16 +1558,50 @@ def test_paste_reopened_history_into_another_manager(manager_context, tmp_path) 
             make_window=window,
             output_name="aggregated",
         )
+        # The next Refresh will sum. History and both forms of Copy must
+        # reproduce the mean that the user can still see.
+        graph.set_auto(result, enabled=False)
+        graph.set_recipe(
+            result,
+            Recipe(
+                QSelAggregationOperation(dims=("x",), func="sum"),
+                graph.entry(result).recipe.inputs,
+            ),
+        )
+        sender.get_imagetool(result).hide()
         workspace = tmp_path / "history.itws"
         controller = sender._workspace_controller
         controller.saving._save_workspace_document(workspace)
+        if omitted_history == "all":
+            path = str(sender._node_for_target(result).index)
+            with _edit_current_workspace_payload_attrs(workspace, path) as attrs:
+                attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
+                attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+        if omitted_history is not None:
+            manifest = _current_workspace_manifest(workspace)
+            for record in manifest["provenance_revisions"]:
+                if omitted_history == "all" or record["revision_id"] == thin_id:
+                    record["provenance_spec"] = None
+            _publish_workspace_manifest(workspace, manifest)
         assert controller.loading._load_workspace_file(
             workspace, replace=True, associate=True, mark_dirty=False, select=False
         )
-        sender.get_imagetool(result)
+        graph = sender._operations.graph
+        assert graph.is_stale(result)
+        assert sender._operations.output_name(result) == "aggregated"
+        node = sender._node_for_target(result)
         sender.tree_view.clearSelection()
-        select_tools(sender, [sender._node_for_target(result).index])
+        select_tools(sender, [node.index])
         sender._update_info()
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            sender._details_panel, "_checkpoint_name", lambda *_: "data"
+        )
+        sender._copy_full_derivation_code()
+        replay = _exec_generated_code(copied.pop(), {"data": target})
+        xr.testing.assert_identical(replay["aggregated"], expected)
+
         sender.metadata_derivation_list.selectAll()
         clipboard = QtWidgets.QApplication.clipboard()
         clipboard.clear()
@@ -1561,18 +1610,48 @@ def test_paste_reopened_history_into_another_manager(manager_context, tmp_path) 
         assert payload
         replay = _exec_generated_code(clipboard.text(), {"data": target})
         xr.testing.assert_identical(replay["aggregated"], expected)
+        assert node.imagetool is None
+        graph.refresh(result)
+        xr.testing.assert_identical(
+            node.current_source_data(), scan.thin(z=2).qsel.sum("x")
+        )
 
     # The receiving Manager has no access to the sender's intermediate revision.
     with manager_context() as receiver:
         index = receiver.add_imagetool(window(target), show=False)
-        select_tools(receiver, [index])
+        source = receiver._node_for_target(index).uid
+        destination = source
+        if live_target:
+            destination = receiver._operations.submit(
+                RenameOperation(name="target"),
+                {"data": Follow(source)},
+                placement="detach",
+                make_window=window,
+                output_name="renamed",
+            )
+        select_tools(receiver, [receiver._node_for_target(destination).index])
         mime = QtCore.QMimeData()
         mime.setData(mime_type, payload)
         QtWidgets.QApplication.clipboard().setMimeData(mime)
         receiver._paste_provenance_steps_from_clipboard()
         xr.testing.assert_identical(
-            receiver._node_for_target(index).current_source_data(), expected
+            receiver._node_for_target(destination).current_source_data(), expected
         )
+        if live_target:
+            path = tmp_path / "pasted.itws"
+            workspace = receiver._workspace_controller
+            workspace.saving._save_workspace_document(path)
+            assert workspace.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            assert receiver._operations.output_name(destination) == "aggregated"
+            changed = (target + 50).rename("new scan")
+            receiver.get_imagetool(source).slicer_area.replace_source_data(changed)
+            receiver._operations.graph.refresh(destination)
+            xr.testing.assert_identical(
+                receiver._node_for_target(destination).current_source_data(),
+                changed.rename("target").thin(z=2).qsel.mean("x"),
+            )
 
 
 def test_manager_copy_paste_structured_provenance_steps(

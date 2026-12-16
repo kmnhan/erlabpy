@@ -406,7 +406,7 @@ class _DetailsPanelController:
         same_node = self._manager._metadata_node_uid == node.uid
         self._metadata_multi_node_uids = ()
         self._set_notes_node(node)
-        displayed_spec = node.passive_displayed_provenance_spec
+        displayed_spec = self._manager._operations.history_spec(node)
         if displayed_spec is None and node.tool_window is not None:
             displayed_spec = node.displayed_provenance_spec
         self._manager._metadata_full_code_available = (
@@ -744,7 +744,7 @@ class _DetailsPanelController:
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
     ) -> list[_ProvenanceDisplayRow]:
-        spec = node.passive_displayed_provenance_spec
+        spec = self._manager._operations.history_spec(node)
         rows = [
             self._current_derivation_display_row(
                 row,
@@ -910,11 +910,9 @@ class _DetailsPanelController:
                 node = self._manager._tool_graph.nodes.get(uid)
                 if node is None:
                     return
+                spec = self._manager._operations.history_spec(node)
                 current_rows = tuple(
-                    self._current_derivation_display_row(
-                        child_row,
-                        node.passive_displayed_provenance_spec,
-                    )
+                    self._current_derivation_display_row(child_row, spec)
                     for child_row in target_row.materialized_children()
                 )
                 rows_by_node.append((node, current_rows))
@@ -1342,7 +1340,10 @@ class _DetailsPanelController:
                         if item.name != primary_input:
                             primary_chain = False
                             break
-                    current = self._manager._provenance_revisions.input_history(item)
+                    if depth + 1 < len(relative_path):
+                        current = self._manager._provenance_revisions.input_history(
+                            item
+                        )
                 if (
                     primary_chain
                     and input_name is not None
@@ -1352,6 +1353,8 @@ class _DetailsPanelController:
                     )
                 ):
                     input_scopes[input_name] = index
+                    if len(input_scopes) == len(selected_spec.replay_inputs):
+                        break
             selected.append(SelectedProvenanceScope(selected_spec, input_scopes))
         return selected
 
@@ -1363,7 +1366,7 @@ class _DetailsPanelController:
             return (
                 selected_provenance_code(
                     scopes,
-                    input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                    input_provenance_resolver=self._manager._provenance_revisions.history_producer,
                 )
                 or None
             )
@@ -1624,7 +1627,8 @@ class _DetailsPanelController:
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
                 "version": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
                 "provenance_spec": self._manager._provenance_revisions.portable_spec(
-                    payload.spec
+                    payload.spec,
+                    input_provenance_resolver=self._manager._provenance_revisions.history_producer,
                 ).model_dump(mode="json"),
                 "source_manager_id": payload.source_manager_id,
             },

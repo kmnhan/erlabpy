@@ -55,6 +55,7 @@ from erlab.interactive.imagetool.manager import fetch
 from erlab.interactive.imagetool.manager._console import ToolNamespace
 from erlab.interactive.imagetool.manager._details_panel import _DetailsPanelController
 from erlab.interactive.imagetool.manager._dialogs import _ConcatDialog, _StoreDialog
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
@@ -4956,11 +4957,9 @@ def test_manager_reload_raw_self_replacement_uses_captured_input(
 
 
 def test_unavailable_replay_code_details_lists_unique_labels_and_fallback() -> None:
-    controller = _DetailsPanelController(
-        types.SimpleNamespace(
-            _operations=types.SimpleNamespace(graph=ProvenanceGraph())
-        )
-    )
+    manager = types.SimpleNamespace()
+    manager._operations = _ManagedOperations(manager)
+    controller = _DetailsPanelController(manager)
     start_entry = DerivationEntry("Start from data", None, False)
     unavailable_entry = DerivationEntry("Opaque step", None, False)
 

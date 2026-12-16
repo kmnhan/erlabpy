@@ -63,6 +63,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
+from erlab.interactive import _persistence_constants
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive._mesh import MeshTool
@@ -104,6 +105,11 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _provenance_paste_test_data,
     _set_aggregate,
     _set_provenance_steps_clipboard,
+)
+from tests.interactive.imagetool.manager.workspace._support import (
+    _current_workspace_manifest,
+    _edit_current_workspace_payload_attrs,
+    _publish_workspace_manifest,
 )
 
 
@@ -351,6 +357,79 @@ def test_legacy_history_keeps_filtered_input_after_graph_closes(
         assert not manager._operations.graph.has_revision(filtered)
         store = manager._provenance_revisions
         xr.testing.assert_identical(store.resolve_data(filtered), normalize.apply(scan))
+
+
+def test_reopened_replacement_edits_the_recorded_thin_input(
+    qtbot, accept_dialog, manager_context, tmp_path
+) -> None:
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
+    updated = (scan + 100).rename("scan")
+    with manager_context() as manager:
+        source = itool(scan, manager=False, execute=False)
+        manager.add_imagetool(source, show=False)
+        thin = imagetool_dialogs.ThinDialog(source.slicer_area)
+        qtbot.addWidget(thin)
+        thin.restore_transform_operation(
+            ThinOperation(mode="per_dim", factors={"z": 2})
+        )
+        set_transform_launch_mode(thin, "detach")
+        thin.accept()
+        node = manager._node_for_target(1)
+        graph = manager._operations.graph
+        thin_id = graph.source_revision(node.uid)
+        aggregate = imagetool_dialogs.AggregateDialog(node.slicer_area)
+        qtbot.addWidget(aggregate)
+        _set_aggregate(aggregate, dims=("x",), func="mean")
+        set_transform_launch_mode(aggregate, "replace")
+        aggregate.accept()
+        aggregate_id = graph.source_revision(node.uid)
+        source.slicer_area.replace_source_data(updated)
+        manager.get_imagetool(1).hide()
+
+        path = tmp_path / "stale.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(path)
+        # Contradict both compatibility histories. The graph still records the
+        # two operations and the scan that was used before the replacement.
+        other = full_data(AssignAttrsOperation(attrs={"sample": "unrelated"}))
+        manifest = _current_workspace_manifest(path)
+        for record in manifest["provenance_revisions"]:
+            if record["revision_id"] in (thin_id, aggregate_id):
+                record["provenance_spec"] = other.model_dump(mode="json")
+        _publish_workspace_manifest(path, manifest)
+        with _edit_current_workspace_payload_attrs(path, "1") as attrs:
+            attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = (
+                other.model_dump_json()
+            )
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._node_for_target(1)
+        graph = manager._operations.graph
+        manager._set_metadata_node(node)
+        rows = [row for row in node.derivation_display_rows if row.application_id]
+        assert [row.application_id for row in rows] == [thin_id, aggregate_id]
+        assert node.imagetool is None
+        editor = manager._provenance_edit_controller
+        assert all(editor.can_edit_row(row)[0] for row in rows)
+
+        def change_factor(dialog):
+            assert dialog.factor_spins["z"].value() == 2
+            dialog.factor_spins["z"].setValue(3)
+
+        accept_dialog(lambda: editor.edit_row(rows[0]), pre_call=change_factor)
+        xr.testing.assert_identical(
+            node.current_source_data(), scan.thin(z=3).qsel.mean("x")
+        )
+        assert manager._operations.output_name(node.uid) == "aggregated"
+        assert graph.is_stale(node.uid)
+        edited = [row for row in node.derivation_display_rows if row.application_id]
+        thin_history = editor._display_spec_for_row(node, edited[0])
+        assert thin_history.active_name == "thinned"
+        graph.refresh(node.uid)
+        xr.testing.assert_identical(
+            node.current_source_data(), updated.thin(z=3).qsel.mean("x")
+        )
 
 
 def test_filtered_replacement_edit_and_paste_after_reopen(

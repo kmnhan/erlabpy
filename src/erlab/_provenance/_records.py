@@ -366,6 +366,19 @@ class DataRevision:
     checkpointed: bool
     backing: FileVersion | None = None
 
+    @property
+    def history_output_name(self) -> str | None:
+        """Return the default name for an independent, single-input step."""
+        producer = self.producer
+        if (
+            isinstance(producer, Application)
+            and producer.operation.group is None
+            and len(producer.inputs) == 1
+            and producer.inputs[0][0] == "data"
+        ):
+            return producer.operation.history_output_name
+        return None
+
 
 @dataclass(frozen=True)
 class ImageToolEntry:

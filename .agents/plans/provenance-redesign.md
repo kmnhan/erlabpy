@@ -146,6 +146,9 @@ Section 39 uses the saved graph to restore the ImageTool source. Imported
 history and Refresh now refer to the same copy of a scan.
 Section 40 saves Auto and stale state once for a child ImageTool with a
 recipe. An editor can take over updates again after a data replacement.
+Section 41 restores Thin and Aggregate history from the calculations that
+produced the displayed data, even when the next Refresh will use a
+different calculation.
 
 ## Milestones
 
@@ -1640,7 +1643,7 @@ temporary files or writers. They do not change the workspace format.
 
 | Writer and saved information | Consequence of removal or required replacement |
 | --- | --- |
-| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | The history editor, duplicate and [clipboard](../../src/erlab/interactive/imagetool/manager/_details_panel.py) need the entire recorded input chain. Omitting the last description also changed the copied output name from `aggregated` to `derived`. Derive names, editable rows and portable inputs from recorded applications before removing these descriptions. Never substitute the next Refresh bindings. |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Section 41 resolves the Thin and Aggregate failure for the history editor and [clipboard](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Other operations, Duplicate, custom names and code approval still need saved descriptions. Preserve the entire recorded input chain before retiring this writer. |
 | [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
 | Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
 | [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
@@ -1822,14 +1825,60 @@ matching window IDs.
   repository-wide mypy, the package import and test partition checks
   and all 259 local links in this plan passed.
 
+### 41. Recorded history for Thin and Aggregate
+
+Thin keeps three of five planes. Aggregate then takes the mean along
+`x`. If the next Refresh will take the sum, the reopened history and
+both forms of Copy still describe the mean. Paste applies both steps
+to the receiving scan. Section 37 describes how a missing intermediate
+description used to drop Thin.
+
+The [operations](../../src/erlab/_provenance/_operations/_analysis.py)
+declare the names `thinned` and `aggregated`. The dialogs use the same
+names. For an ungrouped step with one data input, the
+[history reader](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+uses the recorded operation and input revision. It can reuse a window
+label and snapshot for the same input. A caller's custom name also
+requires a matching operation. Without this metadata, the reader uses
+the default name and the exact saved input. It does not create a new
+live link to a window.
+
+The [editor](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
+can look up a selected operation by revision ID. The
+[clipboard](../../src/erlab/interactive/imagetool/manager/_details_panel.py)
+includes the selected calculations so that another Manager can use
+them after the sender closes. The Manager still writes the compatibility
+descriptions. The workspace format and code approval checks are unchanged.
+
+#### Verification
+
+- The [clipboard cases](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
+  omit the intermediate description or all compatibility history in a
+  test workspace. The tests execute the Python from Copy Full Code and
+  Copy on a different scan. The result window stays hidden.
+  A pasted calculation in a second workspace still follows its own input
+  after reopening and refreshing.
+- The [editing case](../../tests/interactive/imagetool/manager/provenance/test_operation_editing.py)
+  supplies conflicting descriptions. Changing the Thin factor from two
+  to three uses the original scan. Refresh then uses the changed scan.
+- Six [save and retry cycles](../../scripts/benchmarks/provenance/persistence.py)
+  released all tracked signal arrays, jobs and cached revision arrays
+  after close.
+- Local checks passed on PyQt6 across 1,393 graph and replay cases,
+  1,582 workspace cases and 1,170 Manager cases, including focused
+  reruns after updating the test fixtures. Five file tests require
+  Linux or Windows. Ruff, repository-wide mypy, the package import and
+  test partition checks and all 266 local links in this plan passed.
+
 ### Next work
 
-1. Start with the Thin and Aggregate case in section 37. Read output
-   names, editable history and copied steps from the recorded applications.
-   Check copied Python and Paste in another Manager after reopen.
-2. Move the remaining history and code approval readers before changing
-   revision metadata. Keep the section 35 fixtures and check the affected
-   section 36 workloads before switching defaults.
+1. Extend the same reader to other ungrouped transforms with one data
+   input. Verify names and source roles on Duplicate and import. Test
+   grouped operations, display filters and named inputs separately.
+2. Preserve custom names and window metadata independently of the old
+   descriptions. Move the saved and live code approval checks together
+   before removing any more revision fields. Keep the section 35 fixtures
+   and check the affected section 36 workloads before switching defaults.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.

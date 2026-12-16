@@ -730,6 +730,11 @@ class ProvenanceGraph:
     def revision(self, revision_id: str) -> DataRevision:
         return copy.deepcopy(self._revisions[revision_id].record)
 
+    def history_output_name(self, revision_id: str) -> str | None:
+        """Check the recorded operation without copying it or reading its array."""
+        stored = self._revisions.get(revision_id)
+        return stored.record.history_output_name if stored is not None else None
+
     def retained_view_input(self, revision_id: str) -> str | None:
         """Find the accepted array used unchanged by a direct result window."""
         stored = self._revisions.get(revision_id)

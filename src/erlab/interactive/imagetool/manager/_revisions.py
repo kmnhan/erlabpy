@@ -24,6 +24,7 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     _normalize_legacy_script_input,
     parse_tool_provenance_spec,
+    recipe,
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
@@ -45,7 +46,7 @@ if typing.TYPE_CHECKING:
         Sequence,
     )
 
-    from erlab._provenance import ProvenanceGraph
+    from erlab._provenance import Application, ProvenanceGraph
     from erlab._provenance._model import ToolProvenanceOperation
 
 
@@ -582,11 +583,91 @@ class _ProvenanceRevisionStore:
             }
         )
 
-    def input_history(self, item: ScriptInput) -> ToolProvenanceSpec | None:
-        return item.resolved_provenance_spec(self.input_producer)
+    def _history_step(
+        self, key: str
+    ) -> tuple[Application, str, ScriptInput | None] | None:
+        graph = self._graph() if self._graph is not None else None
+        if graph is None or (name := graph.history_output_name(key)) is None:
+            return None
+        application = typing.cast("Application", graph.revision(key).producer)
+        record = self._records.get(key)
+        saved = record.provenance_spec if record is not None else None
+        # A matching edge can supply the original window label and snapshot.
+        # Never substitute a live window or a pending Refresh binding.
+        if saved is not None and len(saved.replay_inputs) == 1:
+            item = saved.replay_inputs[0]
+            slot, parent = application.inputs[0]
+            if (
+                item.name == slot
+                and item.revision_id == item.resolved_revision_id == parent
+                and item.source_spec is None
+                and item.provenance_spec is None
+            ):
+                if (
+                    saved.active_name is not None
+                    and saved.active_name != name
+                    and saved.operations == (application.operation,)
+                ):
+                    name = saved.active_name
+                return application, name, item
+        return application, name, None
 
-    def portable_spec(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+    def output_name(self, key: str) -> str:
+        """Keep a caller's output name for the same recorded calculation."""
+        if (step := self._history_step(key)) is not None:
+            return step[1]
+        record = self._records.get(key)
+        if record is not None and record.provenance_spec is not None:
+            return record.provenance_spec.active_name or "derived"
+        return "derived"
+
+    def application_history(self, key: str) -> ToolProvenanceSpec | None:
+        """Describe one recorded application without expanding its input chain."""
+        step = self._history_step(key)
+        if step is None:
+            return None
+        application, name, item = step
+        slot, parent = application.inputs[0]
+        if item is None:
+            item = ScriptInput(
+                name=slot,
+                revision_id=parent,
+                resolved_revision_id=parent,
+                follow_source=False,
+            )
+        graph = self._graph() if self._graph is not None else None
+        linked = self.has_provenance(parent) or (
+            graph is not None and graph.history_output_name(parent) is not None
+        )
+        return recipe(
+            ReplayStep(operation=application.operation),
+            start_label=application.operation.derivation_label(),
+            active_name=name,
+            script_inputs=[
+                item.model_copy(update={"provenance_from_revision": linked})
+            ],
+            primary_input=slot,
+        )
+
+    def history_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        """Keep portable inputs inline and follow local references by revision ID."""
+        key = item.producer_revision_id
+        if key is not None and (spec := self.application_history(key)) is not None:
+            return spec
+        return self.input_producer(item)
+
+    def input_history(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        return item.resolved_provenance_spec(self.history_producer)
+
+    def portable_spec(
+        self,
+        spec: ToolProvenanceSpec,
+        *,
+        input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+        | None = None,
+    ) -> ToolProvenanceSpec:
         """Include referenced producers for a consumer outside this revision store."""
+        resolve = input_provenance_resolver or self.input_producer
 
         def expand(
             current: ToolProvenanceSpec, path: frozenset[str]
@@ -596,7 +677,7 @@ class _ProvenanceRevisionStore:
                 revision = item.producer_revision_id
                 if revision is not None and revision in path:
                     raise ValueError("Cycle in recorded input provenance")
-                producer = self.input_producer(item)
+                producer = resolve(item)
                 if producer is not None:
                     producer = expand(
                         producer, path if revision is None else path | {revision}

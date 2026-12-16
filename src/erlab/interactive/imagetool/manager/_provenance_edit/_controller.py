@@ -2407,9 +2407,7 @@ class _ProvenanceEditController:
     ) -> ToolProvenanceSpec | None:
         if row.scope == "source":
             return node.displayed_source_spec
-        if passive:
-            return node.passive_displayed_provenance_spec
-        return node.displayed_provenance_spec
+        return self._manager._operations.history_spec(node, passive=passive)
 
     def _display_spec_for_row(
         self,
@@ -2418,10 +2416,23 @@ class _ProvenanceEditController:
         *,
         passive: bool = False,
     ) -> ToolProvenanceSpec | None:
+        # A selected sequence can contain many nested steps. Read each
+        # recorded row once instead of walking every prefix from the root.
+        operations = self._manager._operations
+        if (
+            row.application_id is not None
+            and row.scope == "display"
+            and row.script_input_path
+            and row.replay_ref is not None
+            and row.replay_ref.operation_index == 0
+            and operations.current_history(node) is not None
+        ):
+            recorded = operations.revisions.application_history(row.application_id)
+            if recorded is not None:
+                return recorded
         spec = self._root_display_spec_for_row(node, row, passive=passive)
         if spec is None or not row.script_input_path:
             return spec
-        operations = self._manager._operations
         if (
             row.application_id is not None
             and row.replay_ref is not None

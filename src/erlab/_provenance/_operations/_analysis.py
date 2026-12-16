@@ -592,6 +592,7 @@ class ShiftFromInputOperation(_BaseShiftOperation):
 
 class QSelAggregationOperation(CallOperation):
     op: typing.Literal["qsel_aggregate"] = "qsel_aggregate"
+    history_output_name: typing.ClassVar[str] = "aggregated"
     batch_available: typing.ClassVar[bool] = True
     dims: ProvenanceHashableTuple
     func: typing.Literal["mean", "min", "max", "sum"] = "mean"
@@ -1449,6 +1450,7 @@ class ReductionOperation(CallOperation):
 
 class ThinOperation(CallOperation):
     op: typing.Literal["thin"] = "thin"
+    history_output_name: typing.ClassVar[str] = "thinned"
     batch_available: typing.ClassVar[bool] = True
     mode: typing.Literal["global", "per_dim"]
     factor: int | None = None
