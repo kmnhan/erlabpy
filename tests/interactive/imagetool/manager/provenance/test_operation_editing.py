@@ -14,7 +14,7 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
-from erlab._provenance import Application, FileLoad, Follow
+from erlab._provenance import Application, FileLoad, Follow, Pin
 from erlab._provenance._model import (
     DerivationEntry,
     OperationGroupMarker,
@@ -104,6 +104,7 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _manager_provenance_file_spec,
     _manager_replay_file_spec,
     _provenance_paste_test_data,
+    _reopen_history,
     _set_aggregate,
     _set_provenance_steps_clipboard,
 )
@@ -889,6 +890,78 @@ def test_manager_edit_concat_preserves_bound_inputs(
             )
 
 
+def test_edit_reopened_concat_keeps_fixed_and_closed_inputs(
+    accept_dialog, manager_context, monkeypatch, tmp_path
+) -> None:
+    scan = _provenance_paste_test_data("scan").isel(z=0, drop=True)
+    inputs = [scan, scan + 10, scan + 20]
+    with manager_context() as manager:
+        for data in inputs:
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        select_tools(manager, [0, 1, 2])
+
+        def replace_second(dialog):
+            dialog._result_combo.setCurrentIndex(
+                dialog._result_combo.findData(dialog._RESULT_REPLACE)
+            )
+            dialog._replace_target_combo.setCurrentIndex(
+                dialog._replace_target_combo.findData(1)
+            )
+
+        accept_dialog(manager.concat_action.trigger, pre_call=replace_second)
+        first, result, last = (manager._node_for_target(i) for i in range(3))
+        updated = scan + 30
+        last.slicer_area.replace_source_data(updated)
+        manager.remove_imagetool(last.index)
+        result = _reopen_history(
+            manager, result.uid, tmp_path / "concat.itws", omit_all=True
+        )
+        graph = manager._operations.graph
+        revision = graph.source_revision(result.uid)
+        recorded = graph.revision(revision).producer
+        row = next(
+            row
+            for row in result.derivation_display_rows
+            if row.application_id == revision
+        )
+        editor = manager._provenance_edit_controller
+        assert editor.can_edit_row(row) == (True, "")
+        assert result.imagetool is None
+        monkeypatch.setattr(
+            editor, "_show_failed", lambda _, exc: pytest.fail(str(exc))
+        )
+        accept_dialog(
+            lambda: editor.edit_row(row),
+            pre_call=lambda dialog: dialog._dim_line.setText("run"),
+        )
+        edited = graph.revision(graph.source_revision(result.uid)).producer
+        assert edited.operation.dim == "run"
+        assert edited.inputs == recorded.inputs
+        history = manager._operations.history_spec(result)
+        assert [
+            (item.node_uid, item.follow_source, item.data_role)
+            for item in history.replay_inputs
+        ] == [
+            (first.uid, True, "source"),
+            (None, False, "source"),
+            (last.uid, True, "source"),
+        ]
+        assert graph.entry(result.uid).recipe.inputs == (
+            ("data", Follow(first.uid, "source")),
+            ("other_0", Pin(dict(recorded.inputs)["other_0"])),
+            ("other_1", Follow(last.uid, "source")),
+        )
+        assert graph.is_stale(result.uid)
+        xr.testing.assert_identical(
+            result.current_source_data(), xr.concat(inputs, **edited.operation.kwargs)
+        )
+        graph.refresh(result.uid)
+        xr.testing.assert_identical(
+            result.current_source_data(),
+            xr.concat([*inputs[:2], updated], **edited.operation.kwargs),
+        )
+
+
 def test_manager_concat_editor_keeps_complete_operation_groups() -> None:
     concat, selection_operation = stamp_operation_group(
         (ConcatOperation(input_count=2, dim="scan"), IselOperation(kwargs={"x": 0})),
@@ -1190,9 +1263,11 @@ def managed_bound_shift(qtbot, manager_context):
         yield manager, source, offset, manager._node_for_target(2), data, offsets
 
 
-@pytest.mark.parametrize("offset_change", ["recalibrated", "closed", "explicit_rebind"])
+@pytest.mark.parametrize(
+    "offset_change", ["recalibrated", "closed", "reopened", "explicit_rebind"]
+)
 def test_native_shift_edit_uses_recorded_offset(
-    managed_bound_shift, monkeypatch, offset_change
+    managed_bound_shift, monkeypatch, offset_change, tmp_path
 ) -> None:
     manager, source, offset, result, data, offsets = managed_bound_shift
     graph = manager._operations.graph
@@ -1205,8 +1280,13 @@ def test_native_shift_edit_uses_recorded_offset(
         updated_offsets = updated_offsets.assign_coords(x=offsets.x + 1)
     offset.slicer_area.replace_source_data(updated_offsets)
     updated_shift = graph.source_revision(offset.uid)
-    if offset_change == "closed":
+    if offset_change in {"closed", "reopened"}:
         manager.remove_imagetool(offset.index)
+    if offset_change == "reopened":
+        result = _reopen_history(
+            manager, result.uid, tmp_path / "shift.itws", omit_all=True
+        )
+        graph = manager._operations.graph
     assert graph.is_stale(result.uid)
     manager._set_metadata_node(result)
     row = next(
@@ -1215,6 +1295,13 @@ def test_native_shift_edit_uses_recorded_offset(
         if row.application_id == original_revision
     )
     assert manager._provenance_edit_controller.can_edit_row(row)[0]
+    if offset_change == "reopened":
+        assert result.imagetool is None
+    monkeypatch.setattr(
+        manager._provenance_edit_controller,
+        "_show_failed",
+        lambda _, exc: pytest.fail(str(exc)),
+    )
 
     def edit(dialog: imagetool_dialogs.ShiftDialog) -> int:
         assert dialog.uses_recorded_shift
@@ -1252,7 +1339,7 @@ def test_native_shift_edit_uses_recorded_offset(
     assert graph.is_stale(result.uid) != rebound
     assert graph.followed_entries(result.uid) == {source.uid, offset.uid}
     assert dict(graph.next_inputs(result.uid))["shift"] == updated_shift
-    if offset_change == "closed":
+    if offset_change in {"closed", "reopened"}:
         assert offset.uid not in graph
         assert manager._operations.update(result.uid)
         xr.testing.assert_identical(
@@ -1775,6 +1862,62 @@ def test_manager_edit_interpolation_modes_and_target_binding(
                 source.current_source_data(),
                 crop.apply(data.interp(eV=manual_values, method="nearest")),
             )
+
+
+@pytest.mark.parametrize("reselect", [False, True])
+def test_edit_hidden_interpolation_uses_recorded_coordinates_until_reselected(
+    qtbot, manager_context, monkeypatch, tmp_path, reselect
+) -> None:
+    scan = _provenance_paste_test_data("scan").isel(z=0, drop=True)
+    target = scan.isel(x=[0, 2]).assign_coords(x=[0.25, 1.75])
+    with manager_context() as manager:
+        for data in (scan, target):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source, grid = (manager._node_for_target(i) for i in (0, 1))
+        create = imagetool_dialogs.InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(create)
+        create.target_tabs.setCurrentIndex(1)
+        create.target_tool_selector.set_current_uid(grid.uid)
+        set_transform_launch_mode(create, "detach")
+        create.accept()
+        assert create.result() == QtWidgets.QDialog.DialogCode.Accepted
+        updated = target.assign_coords(x=[0.75, 1.25])
+        grid.slicer_area.replace_source_data(updated)
+        result = _reopen_history(
+            manager, 2, tmp_path / "interp.itws", omit_all=not reselect
+        )
+        graph = manager._operations.graph
+        row = next(
+            row
+            for row in result.derivation_display_rows
+            if row.application_id == graph.source_revision(result.uid)
+        )
+        editor = manager._provenance_edit_controller
+        assert editor.can_edit_row(row) == (True, "")
+        assert result.imagetool is None
+
+        def edit(dialog):
+            xr.testing.assert_identical(dialog._target_data(), target)
+            if reselect:
+                dialog.target_tool_selector.set_current_uid(grid.uid)
+                xr.testing.assert_identical(dialog._target_data(), updated)
+            dialog.method_combo.setCurrentText("nearest")
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(
+            editor, "_show_failed", lambda _, exc: pytest.fail(str(exc))
+        )
+        monkeypatch.setattr(imagetool_dialogs.InterpolationDialog, "exec", edit)
+        editor.edit_row(row)
+        assert graph.is_stale(result.uid) != reselect
+        xr.testing.assert_identical(
+            result.current_source_data(),
+            scan.interp_like(updated if reselect else target, method="nearest"),
+        )
+        graph.refresh(result.uid)
+        xr.testing.assert_identical(
+            result.current_source_data(), scan.interp_like(updated, method="nearest")
+        )
 
 
 def test_manager_edit_interpolation_retains_recorded_target(

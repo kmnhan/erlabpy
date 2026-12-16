@@ -5354,8 +5354,7 @@ def test_transferred_transform_history_keeps_the_recorded_input(
             else graph.current_revision(copied.uid)
         )
         assert operand.data_role == role
-        if not omit_history:
-            assert operand.node_uid == copied.uid
+        assert operand.node_uid == copied.uid
 
         original = graph.source_revision(result)
         updated = scan + 100

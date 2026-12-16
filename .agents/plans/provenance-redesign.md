@@ -166,6 +166,9 @@ of a momentum conversion opens the same editor at the corresponding control.
 Section 44 reads accepted display filters from the graph. A filter has
 one history row even when the user later transposes the scan. Editing
 or copying the filter preserves its original calculation order.
+Section 45 reads each input of Interpolate, Shift and Concatenate from
+the recorded calculation. Two scans can use the same input name in
+different steps. Copied Python keeps the scans separate.
 
 ## Milestones
 
@@ -1659,7 +1662,7 @@ temporary files or writers. They do not change the workspace format.
 
 | Writer and saved information | Consequence of removal or required replacement |
 | --- | --- |
-| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 44 read single-input transforms, groups and accepted display filters from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Keep the writer for window labels and snapshots, named inputs, older scripts and code approval. |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 45 read transforms, groups, accepted display filters and named inputs from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Keep the writer for window labels and snapshots, imported names, older scripts and code approval. |
 | [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
 | Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
 | [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
@@ -2074,15 +2077,70 @@ passed unchanged. Qt tests used PyQt6. CI covers both Qt bindings.
 Ruff, mypy, package imports, the test partition and all 306 local links
 in this plan passed.
 
+### 45. Recorded history for named inputs
+
+Thin two different scans, concatenate them and copy all three steps.
+Both Thin steps called their input `data`. Copied Python could use the
+first scan twice. The [clipboard](../../src/erlab/interactive/imagetool/manager/_details_panel.py)
+now passes the input revision of each selected branch to the
+[code generator](../../src/erlab/interactive/imagetool/_provenance/_graph.py).
+Different scans get distinct names, such as `data` and `data_2`. A
+repeated use of the same scan keeps its place in the argument list.
+
+- **Recorded inputs.** Each [application](../../src/erlab/_provenance/_records.py)
+  records the revision, the choice of source or displayed values and the
+  window ID for each input that followed a window. A fixed input has no
+  window ID. Closing a window leaves its recorded ID intact. The recipe
+  separately determines which inputs Refresh will use. A pending change
+  can select a different grid or a different view of the same scan.
+- **Editing.** The [editor](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
+  uses the original coordinates and offsets for Interpolate and Shift,
+  including after reopening a hidden result. Selecting the same ImageTool
+  again uses its current grid. Editing Concatenate preserves its recipe.
+  When Delete connects an earlier input directly to another operation,
+  the [graph](../../src/erlab/_provenance/_graph.py) preserves the input
+  view for both the displayed calculation and the next Refresh.
+- **Copy and Paste.** Pasting Concatenate onto a filtered scan uses the
+  source or the displayed values according to the copied step. The
+  [clipboard tests](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
+  run copied Python for separate branches, successive shifts with
+  different offsets and a stack with a repeated scan. The
+  [editor tests](../../tests/interactive/imagetool/manager/provenance/test_operation_editing.py)
+  replace the second scan, close the third and change the stack dimension.
+  Refresh retains the fixed second scan and uses the last values from
+  the closed window.
+- **Storage.** The [graph document](../../src/erlab/_provenance/_document.py)
+  replaces the single input role in the development format with per-input
+  records. The [released workspace reader](../../src/erlab/_provenance/_migration.py)
+  imports the same information from older scripts. The
+  [history reader](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+  and writer share one conversion to named inputs. Matching descriptions
+  can supply original variable names, labels and window snapshots. An
+  older script can be the only record of how the user selected a grid.
+  Keep that script when it matches the fixed checkpoint. Refresh uses
+  the selected grid once. The code approval path stays in place.
+
+The [graph tests](../../tests/test_provenance_graph.py) copy and import a
+calculation with a pending input change. Reading the recorded inputs
+opens no checkpoints. With 1,000 and 10,000 entries, the section 36
+graph probe visited five inputs and ran four calculations per update.
+Six save, reopen, Refresh and retry cycles released all tracked signal
+arrays, jobs and cached revision arrays after close.
+
+Local checks covered 3,152 distinct cases, including 1,416 graph and
+replay cases and 1,736 Manager, console and workspace cases. The
+[input tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+include a grid selected in an older script and two imports of a stale
+interpolation. Qt tests used PyQt6. CI covers both bindings. Ruff,
+mypy, package imports, the test partition and all 318 local links in
+this plan passed.
+
 ### Next work
 
-1. **Phase 45.** Read named inputs for interpolation, Shift and Concatenate
-   from the recorded applications. Preserve operand order, the choice of
-   source or displayed values and the distinction between a fixed input
-   and a closed live source.
-2. **Phase 46.** Preserve window labels and snapshots independently of
-   the old descriptions. Move saved and live code approval checks together.
-3. **Phase 47.** Remove redundant revision descriptions once all readers
+1. **Phase 46.** Preserve window labels, imported input names and
+   snapshots independently of the old descriptions. Move saved and live
+   code approval checks together.
+2. **Phase 47.** Remove redundant revision descriptions once all readers
    have moved. Check the section 35 fixtures and the affected section 36
    workloads before switching defaults.
 

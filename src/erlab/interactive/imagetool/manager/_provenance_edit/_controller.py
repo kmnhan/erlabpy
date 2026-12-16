@@ -901,7 +901,11 @@ class _ProvenanceEditController:
             and spec.steps[0].legacy_context is None
             and isinstance(
                 spec.steps[0].operation,
-                (InterpolationFromInputOperation, ShiftFromInputOperation),
+                (
+                    ConcatOperation,
+                    InterpolationFromInputOperation,
+                    ShiftFromInputOperation,
+                ),
             )
         )
 
@@ -910,43 +914,45 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         spec: ToolProvenanceSpec,
     ) -> bool:
-        """Keep the destination's own inputs when pasting a live two-input step."""
+        """Keep the destination's own inputs when pasting a live multi-input step."""
         if not self._is_bound_transform(spec):
             return False
         step = spec.steps[0]
         operation = step.operation
-        (slot,) = operation.input_slots()
         inputs = {item.name: item for item in spec.replay_inputs}
         primary = inputs.get(spec.replay_primary_input or "")
-        other = inputs.get(step.input_bindings.get(slot, ""))
         if (
             primary is None
             or primary.source_spec is not None
             or primary.provenance_spec is not None
-            or other is None
-            or not other.follow_source
-            or other.source_spec is not None
         ):
             return False
-        source = self._manager._lineage_controller._live_script_input_node(
-            other, target_node_uid=node.uid
-        )
-        if source is None or not source.is_imagetool:
-            raise ValueError(
-                "Open and refresh the other ImageTool, then copy the step again."
+        bindings = {"data": Follow(node.uid, primary.data_role)}
+        for slot in operation.input_slots():
+            other = inputs.get(step.input_bindings.get(slot, ""))
+            if (
+                other is None
+                or not other.follow_source
+                or other.source_spec is not None
+            ):
+                return False
+            source = self._manager._lineage_controller._live_script_input_node(
+                other, target_node_uid=node.uid
             )
-        if self._manager._dependency_tracker.transitively_depends_on(
-            source.uid, node.uid
-        ):
-            raise ValueError(
-                "This step would create a cycle. Choose another ImageTool."
-            )
+            if source is None or not source.is_imagetool:
+                raise ValueError(
+                    "Open and refresh the other ImageTool, then copy the step again."
+                )
+            if self._manager._dependency_tracker.transitively_depends_on(
+                source.uid, node.uid
+            ):
+                raise ValueError(
+                    "This step would create a cycle. Choose another ImageTool."
+                )
+            bindings[slot] = Follow(source.uid, other.data_role)
         self._manager._operations.submit(
             operation,
-            {
-                "data": Follow(node.uid, primary.data_role),
-                slot: Follow(source.uid, other.data_role),
-            },
+            bindings,
             placement="replace",
             destination=node.uid,
             make_window=erlab.interactive.imagetool.ImageTool,
@@ -1322,7 +1328,7 @@ class _ProvenanceEditController:
             if "shift" not in spec.steps[row.edit_ref.operation_index].input_bindings:
                 return False, "This bound shift step has no shift input."
         bound_interpolation = isinstance(operation, InterpolationFromInputOperation)
-        if bound_interpolation:
+        if bound_interpolation and row.application_id is None:
             if spec.kind != "script" or row.edit_ref.operation_index is None:
                 return False, "This bound interpolation step is not editable."
             if "target" not in spec.steps[row.edit_ref.operation_index].input_bindings:
@@ -3134,6 +3140,9 @@ class _ProvenanceEditController:
             replacement = self._edited_concat_operation(operation)
             if replacement is None:
                 return
+            if row.application_id is not None:
+                graph.edit_application(node.uid, row.application_id, replacement)
+                return
             candidate = spec._replace_operation_ref(ref, (replacement,))
             root_candidate = self._root_candidate_for_row(node, row, candidate)
             self._validate_and_replace(
@@ -3221,35 +3230,31 @@ class _ProvenanceEditController:
         ref: _ProvenanceStepRef,
         operation: InterpolationOperation | InterpolationFromInputOperation,
     ) -> None:
-        if ref.operation_index is None or node.imagetool is None:
-            raise RuntimeError("The interpolation target is not available")
-        target_name = (
-            spec.steps[ref.operation_index].input_bindings.get("target")
-            if isinstance(operation, InterpolationFromInputOperation)
-            else None
-        )
-        current_input = next(
-            (item for item in spec.replay_inputs if item.name == target_name), None
-        )
-        if (
-            isinstance(operation, InterpolationFromInputOperation)
-            and current_input is None
-        ):
-            raise RuntimeError("The interpolation step has no target input")
-        graph = self._manager._operations.graph
         revision = row.application_id
-        applied = (
-            typing.cast("Application", graph.revision(revision).producer)
-            if revision is not None
-            else None
-        )
-        prefix_data = (
-            graph.data(dict(applied.inputs)["data"])
-            if applied is not None
-            else self._replay_candidate_result(
+        if ref.operation_index is None or (revision is None and node.imagetool is None):
+            raise RuntimeError("The interpolation target is not available")
+        graph = self._manager._operations.graph
+        target_name = None
+        current_input = None
+        if revision is None:
+            if isinstance(operation, InterpolationFromInputOperation):
+                target_name = spec.steps[ref.operation_index].input_bindings.get(
+                    "target"
+                )
+                current_input = next(
+                    (item for item in spec.replay_inputs if item.name == target_name),
+                    None,
+                )
+                if current_input is None:
+                    raise RuntimeError("The interpolation step has no target input")
+            prefix_data = self._replay_candidate_result(
                 node, row.scope, spec._prefix_before_ref(ref)
             ).data
-        )
+        else:
+            applied = graph.revision(revision).producer
+            if not isinstance(applied, Application):
+                raise RuntimeError("The recorded interpolation step is not available")
+            prefix_data = graph.data(dict(applied.inputs)["data"])
         temp_tool = erlab.interactive.imagetool.ImageTool(prefix_data)
         temp_tool.hide()
         dialog: dialogs.InterpolationDialog | None = None
@@ -3262,11 +3267,13 @@ class _ProvenanceEditController:
                 provenance_edit_manager_target=(self._manager, node.uid),
             )
             if isinstance(operation, InterpolationFromInputOperation):
-                bound_input = typing.cast("ScriptInput", current_input)
-                lineage = self._manager._lineage_controller
-                if applied is not None:
+                if revision is not None:
+                    # Selecting the same window again must use its current grid.
+                    # Start with only the coordinates from this calculation.
                     recorded_data = graph.data(dict(applied.inputs)["target"])
                 else:
+                    bound_input = typing.cast("ScriptInput", current_input)
+                    lineage = self._manager._lineage_controller
                     recorded_data = lineage._rebuild_script_provenance(
                         script(
                             start_label="Use recorded interpolation target",
@@ -3278,7 +3285,7 @@ class _ProvenanceEditController:
                     ).data
                 dialog.restore_manager_target(
                     operation,
-                    bound_input.node_uid,
+                    None if current_input is None else current_input.node_uid,
                     recorded_data=recorded_data,
                 )
             else:
@@ -3291,7 +3298,7 @@ class _ProvenanceEditController:
             if isinstance(replacement, InterpolationFromInputOperation):
                 selected_uid = dialog.target_tool_selector.current_uid
                 if selected_uid is None:
-                    if current_input is None:
+                    if not isinstance(operation, InterpolationFromInputOperation):
                         raise TypeError("Select a compatible target ImageTool")
                 else:
                     dialog._candidate_data(self._manager, selected_uid, prefix_data)
@@ -3309,11 +3316,9 @@ class _ProvenanceEditController:
             temp_tool.close()
             temp_tool.deleteLater()
 
-        if applied is not None and revision is not None:
+        if revision is not None:
             changed = {}
-            if selected_uid is not None and (
-                current_input is None or current_input.node_uid != selected_uid
-            ):
+            if selected_uid is not None:
                 self._manager._operations.observe(
                     self._manager._node_for_target(selected_uid)
                 )
@@ -3463,10 +3468,10 @@ class _ProvenanceEditController:
         ref: _ProvenanceStepRef,
         operation: ShiftFromInputOperation,
     ) -> None:
-        if ref.operation_index is None or node.imagetool is None:
+        revision = row.application_id
+        if ref.operation_index is None or (revision is None and node.imagetool is None):
             raise RuntimeError("The bound shift target is not available")
         graph = self._manager._operations.graph
-        revision = row.application_id
         if revision is None:
             step = spec.steps[ref.operation_index]
             shift_name = step.input_bindings.get("shift")

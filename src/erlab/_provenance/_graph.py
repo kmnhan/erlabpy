@@ -35,9 +35,11 @@ from erlab._provenance._records import (
     Follow,
     HistoryStep,
     ImageToolEntry,
+    InputOrigin,
     PendingRecipe,
     Pin,
     Recipe,
+    _fixed_origins,
     check_id,
     check_output_id,
 )
@@ -171,7 +173,7 @@ class CapturedCalculation:
     _operation: ToolProvenanceOperation
     inputs: tuple[CapturedInput | CapturedCalculation, ...]
     execution: ExecutionSettings
-    data_role: ScriptInputDataRole
+    source_slots: tuple[str, ...]
 
     def __init__(
         self,
@@ -179,18 +181,26 @@ class CapturedCalculation:
         inputs: tuple[CapturedInput | CapturedCalculation, ...],
         execution: ExecutionSettings | None = None,
         *,
-        data_role: ScriptInputDataRole = "displayed",
+        source_slots: tuple[str, ...] = (),
     ) -> None:
         if len(inputs) != 1 + len(operation.input_slots()):
             raise ValueError("Expected one operand per operation input")
         object.__setattr__(self, "_operation", copy.deepcopy(operation))
         object.__setattr__(self, "inputs", tuple(inputs))
         object.__setattr__(self, "execution", execution or ExecutionSettings.capture())
-        primary = inputs[0]
+        slots = ("data", *operation.input_slots())
         object.__setattr__(
             self,
-            "data_role",
-            primary.role if isinstance(primary, CapturedInput) else data_role,
+            "source_slots",
+            tuple(
+                slot
+                for slot, operand in zip(slots, inputs, strict=True)
+                if (
+                    operand.role == "source"
+                    if isinstance(operand, CapturedInput)
+                    else slot in source_slots
+                )
+            ),
         )
 
     @property
@@ -330,7 +340,7 @@ def _share_producer(
             else:
                 key = (
                     step._captured.inputs,
-                    step.data_role,
+                    step._captured.origins,
                     step._captured.execution,
                     _setting_key(step._captured.operation),
                 )
@@ -474,6 +484,14 @@ class _Evaluation:
                     inputs.append((slot, binding))
                 if tuple(inputs) != recipe._captured.inputs:
                     stored.recipe = recipe._with_inputs(tuple(inputs))
+                    # The fork owns these steps. A copied operand no longer
+                    # represents a live read from the original window.
+                    stored.record = replace(
+                        stored.record,
+                        producer=replace(
+                            producer, origins=stored.recipe._captured.origins
+                        ),
+                    )
         return {
             uid: self.revisions[output.source[0]].recipe
             for uid, output in self.entries.items()
@@ -1160,13 +1178,18 @@ class ProvenanceGraph:
     ) -> _StoredRevision:
         check_id(revision_id)
         recipe = Recipe(
-            operation, (("data", binding),), execution=execution, data_role=data_role
+            operation,
+            (("data", binding),),
+            execution=execution,
+            origins=(InputOrigin("data", data_role),)
+            if data_role != "displayed"
+            else (),
         )
         application = Application(
             recipe._captured.operation,
             (("data", parent.record.revision_id),),
             recipe._captured.execution,
-            data_role=recipe.data_role,
+            origins=recipe._captured.origins,
         )
         # Future inputs of an edited earlier step can differ from every recorded
         # operand. A later edit can consume this revision after its entry moves.
@@ -1862,13 +1885,15 @@ class ProvenanceGraph:
                 step._operation,
                 bindings,
                 execution=step.execution,
-                data_role=step.data_role,
+                origins=tuple(
+                    InputOrigin(slot, "source") for slot in step.source_slots
+                ),
             )
             producer = Application(
                 recipe._captured.operation,
                 used,
                 recipe._captured.execution,
-                data_role=recipe.data_role,
+                origins=recipe._captured.origins,
             )
             key = self._stage_revision(result, recipe, producer)
             resolved[step] = key, EarlierStep(key)
@@ -2324,13 +2349,13 @@ class ProvenanceGraph:
                 operation,
                 (("data", used),),
                 execution=last.applied.execution,
-                data_role=first.applied.data_role if index == 0 else "displayed",
+                origins=first.applied.origins if index == 0 else (),
             )
             pending = Recipe._from_snapshot(
                 operation,
                 (("data", future),),
                 execution=last.future._captured.execution,
-                data_role=first.future.data_role if index == 0 else "displayed",
+                origins=first.future._captured.origins if index == 0 else (),
             )
             key = (
                 last.key
@@ -2406,7 +2431,7 @@ class ProvenanceGraph:
             if file is not None and file.revision_id == change.revision_id:
                 return file
         edits: dict[EarlierStep, _EditedCalculation] = {}
-        removed: dict[EarlierStep, tuple[Pin, Binding]] = {}
+        removed: dict[EarlierStep, tuple[_OwnedApplication, Binding]] = {}
         source = EarlierStep(self.source_revision(change.entry_id))
         edited_file = None
         if change.file_load is not None:
@@ -2452,10 +2477,7 @@ class ProvenanceGraph:
                         or group[0].future._captured.inputs[0][1]
                     )
                     if change.action == "delete":
-                        removed[step.key] = (
-                            Pin(group[0].applied.inputs[0][1]),
-                            next_input,
-                        )
+                        removed[step.key] = group[0], next_input
                     else:
                         edits.update(
                             self._group_edits(
@@ -2467,7 +2489,7 @@ class ProvenanceGraph:
                 if not groups and getattr(applied.operation, "group", None) is not None:
                     raise ValueError("The operation group changed. Reopen the editor.")
                 if change.action == "delete":
-                    removed[step.key] = Pin(used["data"]), previous["data"]
+                    removed[step.key] = step, previous["data"]
                     continue
                 if change.action == "revert":
                     # Keep the selected operation and discard its successors.
@@ -2484,7 +2506,7 @@ class ProvenanceGraph:
                         for slot in slots
                     ),
                     execution=applied.execution,
-                    data_role=applied.data_role,
+                    origins=applied.origins,
                 )
                 pending = Recipe._from_snapshot(
                     recorded._captured.operation,
@@ -2493,7 +2515,7 @@ class ProvenanceGraph:
                         for slot in slots
                     ),
                     execution=future._captured.execution,
-                    data_role=future.data_role,
+                    origins=future._captured.origins,
                 )
                 edits[step.key] = _EditedCalculation(recorded, pending)
                 continue
@@ -2518,10 +2540,19 @@ class ProvenanceGraph:
                 recorded_inputs: dict[str, Binding] = {
                     slot: Pin(key) for slot, key in applied.inputs
                 }
+                origins = {item.slot: item for item in applied.origins}
                 next_inputs = dict(future._captured.inputs)
+                next_origins = {item.slot: item for item in future._captured.origins}
                 for slot, key in affected.items():
                     if key in removed:
-                        recorded_inputs[slot], next_inputs[slot] = removed[key]
+                        # Bypass the removed step. Its primary input can now
+                        # supply a named argument, with a different view on Refresh.
+                        skipped, next_inputs[slot] = removed[key]
+                        recorded_inputs[slot] = Pin(skipped.applied.inputs[0][1])
+                        origins[slot] = replace(
+                            skipped.applied.origin("data"), slot=slot
+                        )
+                        next_origins[slot] = InputOrigin(slot, skipped.future.data_role)
                     else:
                         recorded_inputs[slot] = key
                         next_inputs[slot] = EarlierStep(
@@ -2531,15 +2562,20 @@ class ProvenanceGraph:
                     applied.operation,
                     tuple(recorded_inputs.items()),
                     execution=applied.execution,
-                    data_role=applied.data_role,
+                    origins=tuple(origins.values()),
                 )
-                pending = future._with_inputs(tuple(next_inputs.items()))
+                pending = Recipe._from_snapshot(
+                    future._captured.operation,
+                    tuple(next_inputs.items()),
+                    execution=future._captured.execution,
+                    origins=tuple(next_origins.values()),
+                )
                 edits[step.key] = _EditedCalculation(recorded, pending)
         if source in removed:
             # Deleting the last step restores the preceding calculation.
-            pin, binding = removed[source]
+            skipped, binding = removed[source]
             return _RetainedCalculation(
-                pin.revision_id,
+                skipped.applied.inputs[0][1],
                 self._earlier_recipe(binding)
                 if isinstance(binding, EarlierStep)
                 else None,
@@ -3512,7 +3548,7 @@ class ProvenanceGraph:
                 applied.operation,
                 inputs,
                 execution=applied.execution,
-                data_role=applied.data_role,
+                origins=_fixed_origins(applied.origins),
             )
             closed[key] = EarlierStep(key, PendingRecipe(recorded))
         return closed[self._bound_revision(binding)]
@@ -3869,7 +3905,7 @@ class ProvenanceGraph:
                 step._captured.operation,
                 inputs,
                 step._captured.execution,
-                data_role=step.data_role,
+                origins=step._captured.origins,
             )
             values = dict(result.values[source] for _, source in step._captured.inputs)
             # Capture mutable results before the next step or the viewer uses them.

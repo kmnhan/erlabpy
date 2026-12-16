@@ -51,6 +51,12 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._model import ToolProvenanceOperation
 
 
+class _InputLabel(typing.NamedTuple):
+    name: str
+    label: str
+    snapshot: str | None
+
+
 @dataclass(frozen=True)
 class _RevisionCheckpointSource:
     file_path: str
@@ -186,9 +192,7 @@ def _transform_output_alias(spec: ToolProvenanceSpec | None) -> str | None:
         return None
     # A layout edit can append a transpose to an existing named result.
     operation = spec.steps[-1].operation
-    if operation.input_slots() or (
-        operation.group is not None and not is_unary_group(spec.operations)
-    ):
+    if operation.group is not None and not is_unary_group(spec.operations):
         return None
     default = operation._recorded_output_name()
     if default is None or default == spec.active_name:
@@ -616,7 +620,7 @@ class _ProvenanceRevisionStore:
 
     def _history_step(
         self, key: str
-    ) -> tuple[tuple[Application, ...], str, ScriptInput | None] | None:
+    ) -> tuple[tuple[Application, ...], str, ToolProvenanceSpec | None] | None:
         graph = self._graph() if self._graph is not None else None
         if graph is None or (block := graph.history_block(key)) is None:
             return None
@@ -636,7 +640,7 @@ class _ProvenanceRevisionStore:
         # When importing a script, the graph creates intermediate revisions
         # without separate records. Keep the full script for its named inputs
         # and inline sources. A saved description cannot extend a native group.
-        slot, parent = steps[0].inputs[0]
+        _, parent = steps[0].inputs[0]
         if parent not in self._records:
             operations = saved.operations
             if len(operations) > len(steps) and all(
@@ -646,22 +650,46 @@ class _ProvenanceRevisionStore:
                 )
             ):
                 return None
-        # A matching edge can supply the original window label and snapshot.
-        # Never substitute a live window or a pending Refresh binding.
-        if len(saved.replay_inputs) != 1:
-            return steps, name, None
-        item = saved.replay_inputs[0]
-        if (
-            item.name != slot
-            or item.revision_id != parent
-            or item.resolved_revision_id != parent
-            or item.data_role != steps[0].data_role
-            or item.source_spec is not None
-            or item.provenance_spec is not None
-        ):
-            return steps, name, None
+        return steps, name, saved
 
-        return steps, name, item
+    @staticmethod
+    def _history_labels(
+        application: Application, saved: ToolProvenanceSpec | None
+    ) -> dict[str, _InputLabel] | None:
+        """Match saved labels to recorded edges. Keep older inline selections whole."""
+        if saved is None or not saved.steps or saved.replay_primary_input is None:
+            return {}
+        names = {"data": saved.replay_primary_input, **saved.steps[0].input_bindings}
+        items = {item.name: item for item in saved.replay_inputs}
+        if (
+            len(items) != len(application.inputs)
+            or set(names.values()) != items.keys()
+            or names.keys() != dict(application.inputs).keys()
+        ):
+            return {}
+        labels = {}
+        inline_selection = False
+        for origin, parent in application.recorded_inputs():
+            slot = origin.slot
+            item = items[names[slot]]
+            if (
+                item.data_role != origin.role
+                or item.node_uid != origin.entry_id
+                or item.resolved_revision_id not in (None, parent)
+            ):
+                return {}
+            if item.source_spec is not None:
+                # A fixed checkpoint can hold the selected values, while the
+                # original script alone records how to select them from the scan.
+                if item.follow_source or item.resolved_revision_id != parent:
+                    return {}
+                inline_selection = True
+            elif item.revision_id != parent or item.provenance_spec is not None:
+                return {}
+            labels[slot] = _InputLabel(item.name, item.label, item.node_snapshot_token)
+        if inline_selection and saved.operations == (application.operation,):
+            return None
+        return labels
 
     def output_name(self, key: str) -> str:
         """Keep a caller's output name for the same recorded calculation."""
@@ -677,29 +705,50 @@ class _ProvenanceRevisionStore:
         step = self._history_step(key)
         if step is None:
             return None
-        applications, name, item = step
+        applications, name, saved = step
+        labels = self._history_labels(applications[0], saved)
+        if labels is None:
+            return None
+        return self.describe_applications(applications, name, labels)
+
+    def describe_applications(
+        self,
+        applications: tuple[Application, ...],
+        name: str,
+        labels: Mapping[str, _InputLabel],
+    ) -> ToolProvenanceSpec:
+        """Use the same recorded edges for the history panel and saved descriptions."""
         application = applications[0]
-        slot, parent = application.inputs[0]
-        if item is None:
+        graph = self._graph() if self._graph is not None else None
+        inputs = []
+        bindings = {}
+        for origin, parent in application.recorded_inputs():
+            slot = origin.slot
+            label = labels.get(slot) or _InputLabel(slot, slot, None)
             item = ScriptInput(
-                name=slot,
+                name=label.name,
+                label=label.label,
+                node_uid=origin.entry_id,
+                node_snapshot_token=label.snapshot,
                 revision_id=parent,
                 resolved_revision_id=parent,
-                follow_source=False,
-                data_role=application.data_role,
+                follow_source=origin.entry_id is not None,
+                data_role=origin.role,
+                provenance_from_revision=self.has_provenance(parent)
+                or (
+                    graph is not None and graph.history_output_name(parent) is not None
+                ),
             )
-        graph = self._graph() if self._graph is not None else None
-        linked = self.has_provenance(parent) or (
-            graph is not None and graph.history_output_name(parent) is not None
-        )
+            inputs.append(item)
+            if slot != "data":
+                bindings[slot] = item.name
         return recipe(
-            *(ReplayStep(operation=member.operation) for member in applications),
+            ReplayStep(operation=application.operation, input_bindings=bindings),
+            *(ReplayStep(operation=member.operation) for member in applications[1:]),
             start_label=applications[-1].operation.derivation_label(),
             active_name=name,
-            script_inputs=[
-                item.model_copy(update={"provenance_from_revision": linked})
-            ],
-            primary_input=slot,
+            script_inputs=inputs,
+            primary_input=inputs[0].name,
         )
 
     def history_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None:

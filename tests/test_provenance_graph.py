@@ -4520,6 +4520,77 @@ def test_document_keeps_recorded_input_role_after_rebind(graph, used, future):
     xr.testing.assert_identical(restored.data(refreshed), scans[future].thin(3))
 
 
+@pytest.mark.parametrize(
+    ("used", "future"), [("source", "displayed"), ("displayed", "source")]
+)
+def test_named_history_keeps_its_own_view_and_window_until_refresh(graph, used, future):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._operations import ConcatOperation, NormalizeOperation
+
+    scan = xr.DataArray([2.0, 3.0], dims="x")
+    first = graph.add_source("first", scan)
+    for uid, values in (("old", scan + 5), ("new", scan + 10)):
+        graph.add_source(uid, values)
+        graph.set_display_operation(uid, NormalizeOperation(dims=("x",), mode="min"))
+    operation = ConcatOperation(input_count=2, dim="run")
+    original = graph.derive(
+        "stack", Recipe.bind(operation, Follow("first"), other_0=Follow("old", used))
+    )
+    other = graph.revision(original).producer.inputs[1][1]
+    graph.set_recipe(
+        "stack", Recipe.bind(operation, Follow("first"), other_0=Follow("new", future))
+    )
+    edited = graph.edit_application(
+        "stack", original, ConcatOperation(input_count=2, dim="repeat")
+    )
+    # The old window is present only in the recorded calculation.
+    EntryBranch(graph, {"old": "copied", "stack": "copy"}).attach({})
+    restored = ProvenanceGraph()
+    reads = []
+
+    def checkpoint(key):
+        reads.append(key)
+        return graph.data(key)
+
+    document = GraphDocument.capture(graph)
+    GraphDocument.model_validate_json(document.model_dump_json()).restore(
+        restored,
+        open_entries={uid: uid + "_import" for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=checkpoint,
+    )
+    for uid, recorded_window in (
+        ("stack_import", "old_import"),
+        ("copy_import", "copied_import"),
+    ):
+        revision = restored.current_revision(uid)
+        assert (revision == edited) == (uid == "stack_import")
+        (applied,), name = restored.history_block(revision)
+        assert name == "derived"
+        assert applied.inputs == (("data", first), ("other_0", other))
+        assert applied.origin("other_0").role == used
+        assert applied.origin("other_0").entry_id == recorded_window
+        assert dict(restored.entry(uid).recipe.inputs)["other_0"] == Follow(
+            "new_import", future
+        )
+    assert not reads
+    selected = {"source": scan + 5, "displayed": scan - scan.min()}
+    xr.testing.assert_identical(
+        restored.data(edited), xr.concat([scan, selected[used]], dim="repeat")
+    )
+    refreshed = restored.refresh("copy_import")
+    (applied,), _ = restored.history_block(refreshed)
+    assert applied.origin("other_0").role == future
+    assert applied.origin("other_0").entry_id == "new_import"
+    selected["source"] = scan + 10
+    xr.testing.assert_identical(
+        restored.data(refreshed), xr.concat([scan, selected[future]], dim="repeat")
+    )
+
+
 def test_replace_uses_the_role_of_each_reference_to_the_destination(graph):
     graph.add_source("input", xr.DataArray(2))
     graph.derive("result", Recipe.bind(Scale(3), Follow("input")))
@@ -4697,6 +4768,29 @@ def test_deleting_the_only_operation_restores_its_input_checkpoint(graph):
     assert graph.entry("result").recipe is None
     assert graph.source_revision("signal") == original
     xr.testing.assert_identical(graph.data(original), xr.DataArray(3))
+
+
+def test_delete_reconnects_a_fixed_source_as_a_named_input(graph):
+    from erlab._provenance import HistoryChange, Pin
+
+    signal = graph.add_source("signal", xr.DataArray(3))
+    graph.add_source("offset", xr.DataArray(4))
+    first = graph.replace("signal", Recipe.bind(Scale(2), Follow("signal", "source")))
+    graph.replace(
+        "signal", Recipe.bind(Add(), Follow("offset"), other=Follow("signal"))
+    )
+    graph.change_history([HistoryChange("signal", first, "delete")])
+    assert dict(graph.entry("signal").recipe.inputs)["other"] == Pin(signal)
+
+    def check(key):
+        applied = graph.revision(key).producer
+        assert applied.origin("other").role == "source"
+        assert applied.origin("other").entry_id is None
+        assert dict(applied.inputs)["other"] == signal
+        xr.testing.assert_identical(graph.data(key), xr.DataArray(7))
+
+    check(graph.source_revision("signal"))
+    check(graph.refresh("signal"))
 
 
 @pytest.mark.parametrize("child_first", [False, True])

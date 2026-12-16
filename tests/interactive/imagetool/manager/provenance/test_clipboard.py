@@ -37,6 +37,7 @@ from erlab._provenance._operations import (
     AssignAttrsOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
+    ConcatOperation,
     DivideByCoordOperation,
     GaussianFilterOperation,
     InterpolationFromInputOperation,
@@ -54,7 +55,6 @@ from erlab._provenance._operations import (
     ThinOperation,
     TransposeOperation,
 )
-from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _kspace_conversion, itool
 from erlab.interactive.imagetool._provenance._execution import (
     replay_file_provenance,
@@ -86,12 +86,8 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _legacy_two_input_spec,
     _manager_replay_file_spec,
     _provenance_paste_test_data,
+    _reopen_history,
     _set_provenance_steps_clipboard,
-)
-from tests.interactive.imagetool.manager.workspace._support import (
-    _current_workspace_manifest,
-    _edit_current_workspace_payload_attrs,
-    _publish_workspace_manifest,
 )
 
 
@@ -1526,32 +1522,6 @@ def test_manager_delete_invalid_script_step_rolls_back(
         assert manager._tool_graph.root_wrappers[index].provenance_spec == before_spec
 
 
-def _reopen_history(sender, result, workspace, *, omit_all=False, omit_revision=None):
-    """Remove compatibility descriptions from the saved file before reopening it."""
-    sender.get_imagetool(result).hide()
-    controller = sender._workspace_controller
-    controller.saving._save_workspace_document(workspace)
-    if omit_all:
-        path = str(sender._node_for_target(result).index)
-        with _edit_current_workspace_payload_attrs(workspace, path) as attrs:
-            attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
-            attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
-    if omit_all or omit_revision is not None:
-        manifest = _current_workspace_manifest(workspace)
-        for record in manifest["provenance_revisions"]:
-            if omit_all or record["revision_id"] == omit_revision:
-                record["provenance_spec"] = None
-        _publish_workspace_manifest(workspace, manifest)
-    assert controller.loading._load_workspace_file(
-        workspace, replace=True, associate=True, mark_dirty=False, select=False
-    )
-    node = sender._node_for_target(result)
-    sender.tree_view.clearSelection()
-    select_tools(sender, [node.index])
-    sender._update_info()
-    return node
-
-
 def _application_rows(sender):
     tree = sender.metadata_derivation_list
     rows = []
@@ -2337,6 +2307,183 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
             erlab.analysis.transform.shift(target_data, -updated_shift, along="eV"),
         )
         assert manager.dependency_status_for_uid(target_node.uid) == "current"
+
+
+def _history_window(data):
+    return itool(data, manager=False, execute=False)
+
+
+def test_copy_concat_of_selected_thin_inputs(manager_context):
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(2, 6),
+        dims=("y", "x"),
+        coords={"y": [0, 1], "x": np.arange(6)},
+        name="spectrum",
+    )
+
+    with manager_context() as manager:
+        uids = []
+        for data in (scan, scan + 20):
+            index = manager.add_imagetool(_history_window(data), show=False)
+            uid = manager._operations.submit(
+                ThinOperation(mode="per_dim", factors={"x": 2}),
+                {"data": Follow(manager._node_for_target(index).uid)},
+                placement="detach",
+                make_window=_history_window,
+                output_name="thinned",
+            )
+            uids.append(uid)
+        operation = ConcatOperation(input_count=3, dim="y")
+        result = manager._operations.submit(
+            operation,
+            {
+                "data": Follow(uids[0]),
+                "other_0": Follow(uids[1]),
+                "other_1": Follow(uids[0]),
+            },
+            placement="detach",
+            make_window=_history_window,
+            output_name="derived",
+        )
+        select_tools(manager, [manager._node_for_target(result).index])
+        manager._update_info()
+        tree = manager.metadata_derivation_list
+        select_metadata_rows(manager, list(range(tree.conceptual_count())))
+        code = manager._selected_derivation_code()
+        assert code
+        # Each Thin step calls its input "data". The third branch reuses
+        # the first scan. Only the second branch needs a new caller input.
+        copied = _exec_generated_code(code, {"data": scan, "data_2": scan + 20})
+        xr.testing.assert_identical(
+            copied["derived"],
+            xr.concat(
+                [scan.thin(x=2), (scan + 20).thin(x=2), scan.thin(x=2)],
+                **operation.kwargs,
+            ),
+        )
+
+
+@pytest.mark.parametrize("role", ["source", "displayed"])
+@pytest.mark.parametrize("native", [True, False], ids=["graph", "plain"])
+def test_copy_reopened_concat_preserves_repeated_inputs(
+    manager_context, tmp_path, monkeypatch, role, native
+):
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("y", "x"),
+        coords={"y": [0, 1], "x": [0, 1, 2]},
+        name="spectrum",
+    )
+    first, second, target = scan + 10, scan + 20, scan + 100
+
+    with manager_context() as manager:
+        for data in (first, second, scan):
+            manager.add_imagetool(_history_window(data), show=False)
+        operation = ConcatOperation(input_count=4, dim="y")
+        slots = ("data", *operation.input_slots())
+        # Use a different order from the Manager and include the same scan twice.
+        result = manager._operations.submit(
+            operation,
+            {
+                slot: Follow(manager._node_for_target(index).uid, role)
+                for slot, index in zip(slots, (2, 1, 0, 1), strict=True)
+            },
+            placement="detach",
+            make_window=_history_window,
+            output_name="derived",
+        )
+        node = _reopen_history(manager, result, tmp_path / "concat.itws", omit_all=True)
+        (row,) = _application_rows(manager)
+        select_metadata_rows(manager, [row])
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.clear()
+        manager._copy_selected_derivation_code()
+        payload = manager_details_panel._provenance_step_clipboard_payload(
+            clipboard.mimeData()
+        )
+        assert payload is not None
+        assert payload.steps[0].input_bindings == {
+            slot: slot for slot in operation.input_slots()
+        }
+        assert [item.data_role for item in payload.spec.replay_inputs] == [role] * 4
+        assert node.imagetool is None
+        filtered = target - target.min("x")
+        data = target if role == "source" else filtered
+        expected = xr.concat([data, second, first, second], **operation.kwargs)
+        copied = _exec_generated_code(
+            clipboard.text(),
+            {"data": data, "other_0": second, "other_1": first, "other_2": second},
+        )
+        xr.testing.assert_identical(copied["derived"], expected)
+
+        if native:
+            index = manager.next_idx
+            tools = ToolsNamespace(manager)
+            tools.itool(tools[2] + 100)
+        else:
+            index = manager.add_imagetool(_history_window(target), show=False)
+        manager.get_imagetool(index).slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        manager.tree_view.clearSelection()
+        select_tools(manager, [index])
+        manager._update_info()
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **kwargs: pytest.fail(str(exc)),
+        )
+        manager._paste_provenance_steps_from_clipboard()
+        destination = manager._node_for_target(index)
+        xr.testing.assert_identical(destination.current_source_data(), expected)
+        if native:
+            graph = manager._operations.graph
+            xr.testing.assert_identical(
+                graph.data(graph.refresh(destination.uid)), expected
+            )
+
+
+def test_copy_reopened_successive_shifts_keeps_both_corrections(
+    manager_context, tmp_path
+):
+    scan = xr.DataArray(
+        np.arange(27.0).reshape(3, 9),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.arange(9.0)},
+    )
+    first = xr.DataArray([0.0, 1.0, -1.0], dims="x", coords={"x": scan.x})
+    second = first + 1
+
+    with manager_context() as manager:
+        for data in (scan, first, second):
+            manager.add_imagetool(_history_window(data), show=False)
+        uid = manager._node_for_target(0).uid
+        for index in (1, 2):
+            manager._operations.submit(
+                ShiftFromInputOperation(along="eV", negate=False),
+                {
+                    "data": Follow(uid),
+                    "shift": Follow(manager._node_for_target(index).uid),
+                },
+                placement="replace",
+                destination=uid,
+                make_window=_history_window,
+                output_name="shifted",
+            )
+        _reopen_history(manager, uid, tmp_path / "shifts.itws", omit_all=True)
+        rows = _application_rows(manager)
+        assert len(rows) == 2
+        select_metadata_rows(manager, rows)
+        code = manager._selected_derivation_code()
+        assert code
+        copied = _exec_generated_code(
+            code, {"data": scan, "shift": first, "shift_2": second}
+        )
+        expected = erlab.analysis.transform.shift(scan, first, along="eV")
+        xr.testing.assert_identical(
+            copied["shifted"],
+            erlab.analysis.transform.shift(expected, second, along="eV"),
+        )
 
 
 @pytest.mark.parametrize("native", [True, False], ids=["graph", "plain"])

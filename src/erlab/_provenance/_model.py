@@ -1079,7 +1079,7 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     batch_available: typing.ClassVar[bool] = False
     statement_mutates_input: typing.ClassVar[bool] = False
     replay_intermediate_name: typing.ClassVar[str | None] = None
-    # A single-input application can describe its own Manager history row.
+    # Applications with a result name can describe their own Manager history row.
     history_output_name: typing.ClassVar[str | None] = None
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = ()
     group: OperationGroupMarker | None = pydantic.Field(

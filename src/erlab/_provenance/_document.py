@@ -26,6 +26,7 @@ from erlab._provenance._records import (
     FileSource,
     Follow,
     ImageToolEntry,
+    InputOrigin,
     PendingRecipe,
     Pin,
     Recipe,
@@ -75,8 +76,8 @@ class _Load(_Record):
 class _Recipe(_Record):
     calculation: pydantic.NonNegativeInt
     inputs: tuple[tuple[str, _Bound], ...]
-    data_role: ScriptInputDataRole = pydantic.Field(
-        default="displayed", exclude_if=lambda role: role == "displayed"
+    source_slots: tuple[str, ...] = pydantic.Field(
+        default=(), exclude_if=lambda slots: not slots
     )
 
 
@@ -91,8 +92,8 @@ class _Revision(_Record):
     operands: tuple[tuple[str, _Id], ...]
     recipe: pydantic.NonNegativeInt | None
     # A pending edit can change the recipe without changing the recorded input.
-    data_role: ScriptInputDataRole = pydantic.Field(
-        default="displayed", exclude_if=lambda role: role == "displayed"
+    origins: tuple[tuple[str, ScriptInputDataRole, _Id | None], ...] = pydantic.Field(
+        default=(), exclude_if=lambda items: not items
     )
     backing: FileVersion | None = None
     view: _Filter | None = None
@@ -194,10 +195,13 @@ class GraphDocument(_Record):
                     _Recipe(
                         calculation=calculation(step),
                         inputs=inputs,
-                        data_role=step.data_role
+                        source_slots=tuple(
+                            item.slot
+                            for item in step._captured.origins
+                            if item.entry_id is None and item.role == "source"
+                        )
                         if isinstance(step, Recipe)
-                        and not isinstance(step._captured.inputs[0][1], Follow)
-                        else "displayed",
+                        else (),
                     )
                 )
             return recipe_ids[key]
@@ -212,9 +216,11 @@ class GraphDocument(_Record):
                 calculation=None if producer is None else calculation(producer),
                 operands=producer.inputs if isinstance(producer, Application) else (),
                 recipe=recipe(stored.recipe),
-                data_role=producer.data_role
+                origins=tuple(
+                    (item.slot, item.role, item.entry_id) for item in producer.origins
+                )
                 if isinstance(producer, Application)
-                else "displayed",
+                else (),
                 backing=stored.record.backing,
                 retain_result=isinstance(producer, Application)
                 and stored.record.checkpointed,
@@ -282,17 +288,20 @@ class GraphDocument(_Record):
                 calculations.append(saved)
         recipes: list[Recipe | FileLoad] = []
 
+        def window(uid: str) -> str:
+            # Earlier calculations can refer to a window with no live followers.
+            if uid not in uid_map:
+                uid_map[uid] = entry_ids.get(uid) or uuid.uuid4().hex
+            return uid_map[uid]
+
         def binding(value: _Bound) -> Binding:
             if value[0] == "pin":
                 return Pin(revision(value[1]))
             if value[0] == "follow" or value[0] == "output":
-                uid = value[1]
-                if uid not in uid_map:
-                    # A historical recipe can mention a window with no live followers.
-                    uid_map[uid] = entry_ids.get(uid) or uuid.uuid4().hex
+                uid = window(value[1])
                 if value[0] == "output":
-                    return Follow(uid_map[uid], output_id=value[2])
-                return Follow(uid_map[uid], value[2])
+                    return Follow(uid, output_id=value[2])
+                return Follow(uid, value[2])
             pending = value[2]
             return EarlierStep(
                 revision(value[1]),
@@ -311,20 +320,23 @@ class GraphDocument(_Record):
                 inputs = tuple(
                     (slot, binding(value)) for slot, value in saved_recipe.inputs
                 )
+                origins = tuple(
+                    InputOrigin(slot, "source") for slot in saved_recipe.source_slots
+                )
                 if index in captured_calls:
                     captured_step = captured_calls[index]._captured
                     recipe = Recipe._from_snapshot(
                         captured_step.operation,
                         inputs,
                         execution=captured_step.execution,
-                        data_role=saved_recipe.data_role,
+                        origins=origins,
                     )
                 else:
                     recipe = Recipe(
                         step.operation,
                         inputs,
                         execution=ExecutionSettings.from_options(step.options),
-                        data_role=saved_recipe.data_role,
+                        origins=origins,
                     )
                     captured_calls[index] = recipe
                 recipes.append(recipe)
@@ -352,11 +364,16 @@ class GraphDocument(_Record):
                         for slot, value in saved_revision.operands
                     ),
                     ExecutionSettings.from_options(call.options),
-                    data_role=saved_revision.data_role,
+                    origins=tuple(
+                        InputOrigin(
+                            slot, role, window(uid) if uid is not None else None
+                        )
+                        for slot, role, uid in saved_revision.origins
+                    ),
                 )
             else:
                 producer = call
-                if saved_revision.operands:
+                if saved_revision.operands or saved_revision.origins:
                     raise ValueError("A workspace checkpoint has extra operands")
             backing = saved_revision.backing
             if (

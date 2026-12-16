@@ -128,7 +128,11 @@ class LegacyGraph:
                 inputs=tuple(
                     (slot, operand.binding) for slot, operand in operands.items()
                 ),
-                data_role=data.role,
+                source_slots=tuple(
+                    slot
+                    for slot, item in operands.items()
+                    if item.role == "source" and item.follow is None
+                ),
             )
         )
         document.revisions[key] = _Revision(
@@ -138,7 +142,11 @@ class LegacyGraph:
                 (slot, operand.revision) for slot, operand in operands.items()
             ),
             recipe=recipe,
-            data_role=data.role,
+            origins=tuple(
+                (slot, item.role, item.follow)
+                for slot, item in operands.items()
+                if item.role == "source" or item.follow is not None
+            ),
         )
         return LegacyInput(key, earlier=True)
 

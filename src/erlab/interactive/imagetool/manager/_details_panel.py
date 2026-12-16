@@ -1355,7 +1355,19 @@ class _DetailsPanelController:
                     input_scopes[input_name] = index
                     if len(input_scopes) == len(selected_spec.replay_inputs):
                         break
-            selected.append(SelectedProvenanceScope(selected_spec, input_scopes))
+            # Paste replaces the primary input. Code still needs its recorded
+            # identity when several selected branches call their input "data".
+            primary_revision = next(
+                (
+                    item.resolved_revision_id or item.revision_id
+                    for item in prefix.replay_inputs
+                    if item.name == selected_spec.replay_primary_input
+                ),
+                None,
+            )
+            selected.append(
+                SelectedProvenanceScope(selected_spec, input_scopes, primary_revision)
+            )
         return selected
 
     def _selected_derivation_code(self) -> str | None:

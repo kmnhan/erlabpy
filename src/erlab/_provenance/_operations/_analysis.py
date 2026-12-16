@@ -302,6 +302,7 @@ class ConcatOperation(CallOperation):
     """Concatenate the current array and ordered, separately bound input arrays."""
 
     op: typing.Literal["concat"] = "concat"
+    history_output_name: typing.ClassVar[str] = "derived"
     live_applicable: typing.ClassVar[bool] = False
     input_count: int = pydantic.Field(strict=True, ge=2)
     dim: str = pydantic.Field(strict=True, min_length=1)
@@ -585,6 +586,7 @@ class ShiftFromInputOperation(_BaseShiftOperation):
     """Shift data by a separately recorded provenance input."""
 
     op: typing.Literal["shift_from_input"] = "shift_from_input"
+    history_output_name: typing.ClassVar[str] = "shifted"
     live_applicable: typing.ClassVar[bool] = False
 
     def input_slots(self) -> tuple[str, ...]:
@@ -805,6 +807,7 @@ class InterpolationOperation(CallOperation):
 
 class InterpolationFromInputOperation(CallOperation):
     op: typing.Literal["interpolate_from_input"] = "interpolate_from_input"
+    history_output_name: typing.ClassVar[str] = "interpolated"
     live_applicable: typing.ClassVar[bool] = False
     dimensions: NullableProvenanceHashableTuple = None
     method: typing.Literal["linear", "nearest"] = "linear"

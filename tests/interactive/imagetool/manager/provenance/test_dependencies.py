@@ -7821,6 +7821,73 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         xr.testing.assert_identical(pinned.slicer_area.displayed_data, saved)
 
 
+@pytest.mark.parametrize("fixed", [False, True], ids=["live", "selection"])
+def test_imported_named_history_keeps_operand_names_and_roles(
+    manager_context, tmp_path, fixed
+):
+    scan = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    grid = scan.isel(x=[0, 2, 4])
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        spec = _legacy_two_input_spec(
+            manager,
+            (0, 1),
+            InterpolationFromInputOperation(),
+            active_name="aligned",
+            input_names=("counts", "coordinates"),
+            data_role="source",
+        )
+        if fixed:
+            # A saved selection can have a checkpoint but no graph of its own.
+            target = manager._node_for_target(1)
+            selected = selection(IselOperation(kwargs={"x": slice(1, None)}))
+            item = manager._lineage_controller._script_input_for_node(
+                target,
+                name="coordinates",
+                data_role="source",
+                source_spec=selected,
+                detached_input_uid=target.uid,
+            )
+            grid = grid.isel(x=slice(1, None))
+            selected_id = manager._provenance_revisions.add(grid)
+            item = item.model_copy(update={"resolved_revision_id": selected_id})
+            spec = spec.with_replay_inputs((spec.replay_inputs[0], item))
+        manager.add_imagetool(
+            itool(scan.interp_like(grid), manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        controller = manager._workspace_controller
+        for name in ("original", "converted"):
+            workspace = tmp_path / f"{name}.itws"
+            controller.saving._save_workspace_document(workspace)
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            source, target, result = (manager._node_for_target(i) for i in range(3))
+            graph = manager._operations.graph
+            window = result.imagetool
+            history = manager._operations.history_spec(result)
+            assert history.active_name == "aligned"
+            assert history.replay_primary_input == "counts"
+            assert history.steps[0].input_bindings == {"target": "coordinates"}
+            assert [
+                (item.node_uid, item.data_role) for item in history.replay_inputs
+            ] == [(source.uid, "source"), (None if fixed else target.uid, "source")]
+            if fixed:
+                coordinates = history.replay_inputs[1]
+                assert coordinates.parsed_source_spec() == selected
+                assert coordinates.resolved_revision_id == selected_id
+                assert dict(graph.entry(result.uid).recipe.inputs)["target"] == Pin(
+                    selected_id
+                )
+                xr.testing.assert_identical(graph.data(selected_id), grid)
+            assert result.imagetool is window
+        refreshed = graph.refresh(result.uid)
+        xr.testing.assert_identical(graph.data(refreshed), scan.interp_like(grid))
+
+
 @pytest.mark.parametrize("grouped", [False, True], ids=["selection", "group"])
 def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
     manager_context, tmp_path, monkeypatch, grouped
@@ -8443,6 +8510,10 @@ def test_input_details_and_dependents_follow_a_pending_rebind(
             assert tracker.transitively_depends_on(uid, alternate.uid)
             assert not tracker.transitively_depends_on(uid, previous.uid)
             assert tracker.source_uids(uid) == (source.uid, alternate.uid)
+            history = manager._operations.history_spec(output)
+            primary, other = history.replay_inputs
+            assert (primary.node_uid, other.node_uid) == (source.uid, previous.uid)
+            assert other.revision_id == graph.current_revision(previous.uid)
             manager._set_metadata_node(output)
             assert (
                 f"ImageTool {alternate.index}"
@@ -8763,6 +8834,17 @@ def test_console_concat_keeps_repeated_inputs(manager_context, test_data):
         assert isinstance(application, Application)
         a, b = graph.current_revision(first), graph.current_revision(second)
         assert application.inputs == (("data", a), ("other_0", b), ("other_1", a))
+        history = manager._provenance_revisions.application_history(
+            graph.current_revision(result)
+        )
+        assert (
+            tuple((item.name, item.revision_id) for item in history.replay_inputs)
+            == application.inputs
+        )
+        assert history.steps[0].input_bindings == {
+            "other_0": "other_0",
+            "other_1": "other_1",
+        }
         xr.testing.assert_identical(
             manager.get_imagetool(2).slicer_area.data,
             xr.concat([scan, scan + 5, scan], dim=xr.IndexVariable("scan", [0, 1, 2])),
@@ -8887,6 +8969,13 @@ def test_managed_submission_uses_shift_source_roles_and_explicit_destination(
             "data",
             graph.source_revision(source.uid),
         )
+        history = manager._operations.history_spec(output)
+        primary, shift_input = history.replay_inputs
+        assert primary.data_role == shift_input.data_role == "source"
+        assert shift_input.follow_source == (placement != "replace")
+        assert shift_input.node_uid == (None if placement == "replace" else offset.uid)
+        assert history.steps[0].input_bindings == {"shift": shift_input.name}
+        xr.testing.assert_identical(graph.data(shift_input.revision_id), offsets)
         # Clearing a display-only filter leaves the raw input unchanged.
         source.slicer_area.apply_filter_operation(None)
         assert not graph.is_stale(uid)

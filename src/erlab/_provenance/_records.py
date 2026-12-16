@@ -13,7 +13,7 @@ from erlab._provenance._checkpoint import editable_data
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     from erlab._provenance._checkpoint import FileVersion
     from erlab._provenance._model import (
@@ -127,12 +127,51 @@ class _Settings(typing.Generic[_T]):
         )
 
 
+@dataclass(frozen=True, slots=True)
+class InputOrigin:
+    """The window and view used for one slot. An omitted slot is a fixed display."""
+
+    slot: str
+    role: ScriptInputDataRole
+    entry_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.role not in ("source", "displayed"):
+            raise ValueError(f"Unknown ImageTool input role {self.role!r}")
+        if self.entry_id is not None:
+            check_id(self.entry_id)
+
+
+def _fixed_origins(origins: tuple[InputOrigin, ...]) -> tuple[InputOrigin, ...]:
+    """Keep source choices when a recipe stops following the original windows."""
+    return tuple(
+        InputOrigin(item.slot, "source") for item in origins if item.role == "source"
+    )
+
+
+def _input_origins(
+    inputs: tuple[tuple[str, Binding], ...],
+    recorded: tuple[InputOrigin, ...],
+) -> tuple[InputOrigin, ...]:
+    """Give a new window choice priority over a previously recorded input."""
+    if not recorded and len(inputs) == 1 and not isinstance(inputs[0][1], Follow):
+        return ()
+    previous = {origin.slot: origin for origin in recorded}
+    origins = []
+    for slot, binding in inputs:
+        if isinstance(binding, Follow):
+            origins.append(InputOrigin(slot, binding.role, binding.entry_id))
+        elif slot in previous:
+            origins.append(previous[slot])
+    return tuple(origins)
+
+
 @dataclass(frozen=True)
 class _RecipeData:
     execution: ExecutionSettings
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, Binding], ...]
-    data_role: ScriptInputDataRole
+    origins: tuple[InputOrigin, ...]
 
 
 @dataclass(frozen=True, init=False)
@@ -145,13 +184,13 @@ class Recipe:
         inputs: tuple[tuple[str, Binding], ...],
         *,
         execution: ExecutionSettings | None = None,
-        data_role: ScriptInputDataRole = "displayed",
+        origins: tuple[InputOrigin, ...] = (),
     ) -> None:
         self._set_snapshot(
             copy.deepcopy(operation),
             copy.deepcopy(inputs),
             execution or ExecutionSettings.capture(),
-            data_role,
+            origins,
         )
 
     def _set_snapshot(
@@ -159,22 +198,21 @@ class Recipe:
         operation: ToolProvenanceOperation,
         inputs: tuple[tuple[str, Binding], ...],
         execution: ExecutionSettings,
-        data_role: ScriptInputDataRole,
+        origins: tuple[InputOrigin, ...],
     ) -> None:
         from erlab._provenance._calls import WorkerCallOperation
 
         _check_slots(operation, tuple(slot for slot, _ in inputs))
-        primary = inputs[0][1]
-        if isinstance(primary, Follow):
-            data_role = primary.role
-        elif data_role not in ("source", "displayed"):
-            raise ValueError(f"Unknown ImageTool input role {data_role!r}")
         if isinstance(operation, WorkerCallOperation):
             execution = operation.effective_settings(execution)
         object.__setattr__(
             self,
             "_settings",
-            _Settings(_RecipeData(execution, operation, inputs, data_role)),
+            _Settings(
+                _RecipeData(
+                    execution, operation, inputs, _input_origins(inputs, origins)
+                )
+            ),
         )
 
     @classmethod
@@ -184,11 +222,11 @@ class Recipe:
         inputs: tuple[tuple[str, Binding], ...],
         *,
         execution: ExecutionSettings,
-        data_role: ScriptInputDataRole = "displayed",
+        origins: tuple[InputOrigin, ...] = (),
     ) -> Recipe:
         """Bind an operation and operands already owned by the graph."""
         result = cls.__new__(cls)
-        result._set_snapshot(operation, inputs, execution, data_role)
+        result._set_snapshot(operation, inputs, execution, origins)
         return result
 
     @property
@@ -213,14 +251,17 @@ class Recipe:
     @property
     def data_role(self) -> ScriptInputDataRole:
         """Which data to use when rebinding this step after Replace."""
-        return self._captured.data_role
+        return next(
+            (item.role for item in self._captured.origins if item.slot == "data"),
+            "displayed",
+        )
 
     def _with_inputs(self, inputs: tuple[tuple[str, Binding], ...]) -> Recipe:
         return self._from_snapshot(
             self._captured.operation,
             inputs,
             execution=self._captured.execution,
-            data_role=self.data_role,
+            origins=_fixed_origins(self._captured.origins),
         )
 
     @classmethod
@@ -242,13 +283,11 @@ class Application:
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, str], ...]
     execution: ExecutionSettings = field(default_factory=ExecutionSettings.capture)
-    data_role: ScriptInputDataRole = "displayed"
+    origins: tuple[InputOrigin, ...] = ()
 
     def __post_init__(self) -> None:
         from erlab._provenance._calls import WorkerCallOperation
 
-        if self.data_role not in ("source", "displayed"):
-            raise ValueError(f"Unknown ImageTool input role {self.data_role!r}")
         if isinstance(self.operation, WorkerCallOperation):
             settings = self.operation.effective_settings(self.execution)
             object.__setattr__(self, "execution", settings)
@@ -260,6 +299,26 @@ class Application:
         _check_slots(self.operation, tuple(slot for slot, _ in self.inputs))
         for _, node in self.inputs:
             check_id(node)
+        if self.origins:
+            slots = {item.slot for item in self.origins}
+            if len(slots) != len(self.origins) or not slots.issubset(dict(self.inputs)):
+                raise ValueError("Recorded origins must refer to distinct input slots")
+
+    def recorded_inputs(self) -> Iterator[tuple[InputOrigin, str]]:
+        """Pair each revision with its own window and view in argument order."""
+        origins = {item.slot: item for item in self.origins}
+        for slot, key in self.inputs:
+            yield origins.get(slot) or InputOrigin(slot, "displayed"), key
+
+    def origin(self, slot: str) -> InputOrigin:
+        for item in self.origins:
+            if item.slot == slot:
+                return item
+        return InputOrigin(slot, "displayed")
+
+    @property
+    def data_role(self) -> ScriptInputDataRole:
+        return self.origin("data").role
 
     @property
     def is_source_view(self) -> bool:
@@ -273,7 +332,7 @@ class Application:
             self.operation,
             tuple((name, Pin(key)) for name, key in self.inputs),
             execution=self.execution,
-            data_role=self.data_role,
+            origins=_fixed_origins(self.origins),
         )
 
     @property
@@ -374,11 +433,7 @@ class DataRevision:
     def history_output_name(self) -> str | None:
         """Return the default result name for a step or the end of a group."""
         producer = self.producer
-        if (
-            isinstance(producer, Application)
-            and len(producer.inputs) == 1
-            and producer.inputs[0][0] == "data"
-        ):
+        if isinstance(producer, Application):
             marker = producer.operation.group
             if marker is not None and marker.index != marker.size - 1:
                 return None

@@ -28,6 +28,7 @@ from erlab._provenance._model import (
     full_data,
     recipe,
 )
+from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool import itool
@@ -39,7 +40,15 @@ from erlab.interactive.imagetool.manager._provenance_edit import (
 )
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import _ProvenanceReplayResult
-from tests.interactive.imagetool.manager.helpers import legacy_script_inputs
+from tests.interactive.imagetool.manager.helpers import (
+    legacy_script_inputs,
+    select_tools,
+)
+from tests.interactive.imagetool.manager.workspace._support import (
+    _current_workspace_manifest,
+    _edit_current_workspace_payload_attrs,
+    _publish_workspace_manifest,
+)
 
 _register_local_callable_loader(xr.load_dataarray)
 
@@ -60,6 +69,32 @@ def _authorize_local_edit(
 ):
     del edited_entries
     yield _authorize_execution(entries)
+
+
+def _reopen_history(sender, result, workspace, *, omit_all=False, omit_revision=None):
+    """Remove compatibility descriptions from the saved file before reopening it."""
+    sender.get_imagetool(result).hide()
+    controller = sender._workspace_controller
+    controller.saving._save_workspace_document(workspace)
+    if omit_all:
+        path = str(sender._node_for_target(result).index)
+        with _edit_current_workspace_payload_attrs(workspace, path) as attrs:
+            attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
+            attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+    if omit_all or omit_revision is not None:
+        manifest = _current_workspace_manifest(workspace)
+        for record in manifest["provenance_revisions"]:
+            if omit_all or record["revision_id"] == omit_revision:
+                record["provenance_spec"] = None
+        _publish_workspace_manifest(workspace, manifest)
+    assert controller.loading._load_workspace_file(
+        workspace, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    node = sender._node_for_target(result)
+    sender.tree_view.clearSelection()
+    select_tools(sender, [node.index])
+    sender._update_info()
+    return node
 
 
 def _legacy_two_input_spec(

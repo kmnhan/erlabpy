@@ -109,6 +109,7 @@ def _memoized_input_provenance_resolver(
 class SelectedProvenanceScope(typing.NamedTuple):
     spec: ToolProvenanceSpec
     input_scopes: Mapping[str, int]
+    primary_revision_id: str | None = None
 
 
 class _NotebookBinding(typing.NamedTuple):
@@ -4089,11 +4090,11 @@ def selected_provenance_code(
                 )
                 reserved_names.update(accesses | stores)
 
-    def capture_name(public_name: str) -> str:
-        candidate = f"{public_name}_input"
+    def reserve_name(base: str) -> str:
+        candidate = base
         suffix = 2
         while candidate in reserved_names:
-            candidate = f"{public_name}_input_{suffix}"
+            candidate = f"{base}_{suffix}"
             suffix += 1
         reserved_names.add(candidate)
         return candidate
@@ -4140,6 +4141,7 @@ def selected_provenance_code(
         previous for scope in scopes for previous in scope.input_scopes.values()
     }
     captures: dict[_NotebookBinding, str] = {}
+    caller_names: dict[str, dict[str, str]] = {}
     scope_codes: list[str] = []
     latest_opaque_scope = -1
     deferred_reads: set[str] = set()
@@ -4169,7 +4171,7 @@ def selected_provenance_code(
         ):
             return binding.name
         if binding not in captures:
-            captures[binding] = capture_name(public_name)
+            captures[binding] = reserve_name(f"{public_name}_input")
         return captures[binding]
 
     for index, (scope, spec) in enumerate(zip(scopes, notebook_specs, strict=True)):
@@ -4198,10 +4200,12 @@ def selected_provenance_code(
         for item in scope.spec.replay_inputs:
             if item.name in explicit_bindings:
                 continue
+            revision = item.resolved_revision_id or item.revision_id
+            if item.name == spec.primary_input:
+                revision = scope.primary_revision_id or revision
             recorded = (
                 item.node_uid is not None
-                or item.revision_id is not None
-                or item.resolved_revision_id is not None
+                or revision is not None
                 or item.node_snapshot_token is not None
                 or item.source_spec is not None
                 or item.provenance_spec is not None
@@ -4211,8 +4215,16 @@ def selected_provenance_code(
                     "Selected notebook input crosses an opaque namespace import "
                     "or dynamic access"
                 )
+            # Slot names are local to an operation. Two selected branches
+            # can both call their scan "data" and read different revisions.
+            caller = item.name
+            if revision is not None:
+                names = caller_names.setdefault(item.name, {})
+                if revision not in names:
+                    names[revision] = reserve_name(item.name) if names else item.name
+                caller = names[revision]
             explicit_bindings[item.name] = (
-                _NotebookBinding(None, item.name)
+                _NotebookBinding(None, caller)
                 if recorded
                 else logical_namespace.get(item.name, current_binding(item.name))
             )

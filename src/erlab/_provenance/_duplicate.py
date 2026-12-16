@@ -52,6 +52,11 @@ class EntryBranch:
         """Find the historical recipes and dependents that need new window bindings."""
         changed: set[str] = set()
         for stored in self.records:
+            producer = stored.record.producer
+            if isinstance(producer, Application) and any(
+                origin.entry_id in self.entry_ids for origin in producer.origins
+            ):
+                changed.add(stored.record.revision_id)
             pending = [stored.recipe]
             while pending:
                 recipe = pending.pop()
@@ -129,6 +134,12 @@ class EntryBranch:
             if isinstance(producer, Application):
                 producer = replace(
                     producer,
+                    origins=tuple(
+                        replace(item, entry_id=self.entry_ids[item.entry_id])
+                        if item.entry_id is not None and item.entry_id in self.entry_ids
+                        else item
+                        for item in producer.origins
+                    ),
                     inputs=tuple(
                         (slot, ids.get(key, key)) for slot, key in producer.inputs
                     ),

@@ -41,14 +41,7 @@ from erlab._provenance._graph import (
     PreviewInput,
     recorded_group,
 )
-from erlab._provenance._model import (
-    FileDataSelection,
-    FileLoadSource,
-    FileReplayCall,
-    ReplayStep,
-    ScriptInput,
-    recipe,
-)
+from erlab._provenance._model import FileDataSelection, FileLoadSource, FileReplayCall
 from erlab._provenance._operations import (
     ChunkOperation,
     ComputeOperation,
@@ -59,7 +52,10 @@ from erlab._provenance._operations import (
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
 )
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+from erlab.interactive.imagetool.manager._revisions import (
+    _InputLabel,
+    _ProvenanceRevisionStore,
+)
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
@@ -75,6 +71,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._files import _LoadFunc
     from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import (
+        ScriptInput,
         ScriptInputDataRole,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
@@ -1332,7 +1329,11 @@ class _ManagedOperations:
                 else:
                     operands.append(captured)
             calculation = CapturedCalculation(
-                operation, tuple(operands), data_role=inputs["data"].role
+                operation,
+                tuple(operands),
+                source_slots=tuple(
+                    slot for slot, b in inputs.items() if b.role == "source"
+                ),
             )
             result = Application(operation, tuple(keys), calculation.execution).apply(
                 {key: self.revisions._captured_data(key) for _, key in keys}
@@ -1486,51 +1487,21 @@ class _ManagedOperations:
         if not isinstance(producer, Application) or not isinstance(bindings, Recipe):
             raise TypeError("The Manager expected an evaluated operation")
         group = recorded_group(producer, bindings, earlier.get)
-        result = producer.operation
-        if group:
-            producer, bindings = group[0]
-        by_slot = dict(bindings.inputs)
-        inputs = []
-        for name, input_id in producer.inputs:
-            # A pending recipe can drop an input that this calculation used.
-            binding = by_slot.get(name)
-            uid = binding.entry_id if isinstance(binding, Follow) else None
-            role: ScriptInputDataRole = (
-                producer.data_role
-                if name == "data"
-                else binding.role
-                if isinstance(binding, Follow)
-                else "displayed"
-            )
-            node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
-            label = "" if node is None else node.display_text.strip()
-            inputs.append(
-                ScriptInput(
-                    name=name,
-                    label=label or name,
-                    node_uid=uid if node is not None else None,
-                    node_snapshot_token=node.snapshot_token_for_role(role)
-                    if node is not None
-                    else None,
-                    follow_source=node is not None,
-                    revision_id=input_id,
-                    resolved_revision_id=input_id,
-                    data_role=role,
-                    provenance_from_revision=self.revisions.has_provenance(input_id),
+        applications = tuple(step for step, _ in group) if group else (producer,)
+        labels = {}
+        for origin in applications[0].origins:
+            if origin.entry_id is None:
+                continue
+            node = self.manager._tool_graph.nodes.get(origin.entry_id)
+            if node is not None:
+                labels[origin.slot] = _InputLabel(
+                    origin.slot,
+                    node.display_text.strip() or origin.slot,
+                    node.snapshot_token_for_role(origin.role),
                 )
-            )
-        return recipe(
-            ReplayStep(
-                operation=producer.operation,
-                input_bindings={slot: slot for slot, _ in producer.inputs[1:]},
-            ),
-            *(ReplayStep(operation=member.operation) for member, _ in group[1:]),
-            start_label=result.derivation_label(),
-            # Editing a tuple selection can change the result from corrected to mesh.
-            active_name=result.preferred_replay_output_name() or output_name,
-            script_inputs=inputs,
-            primary_input="data",
-        )
+        # Editing a tuple selection can change the result from corrected to mesh.
+        name = producer.operation.preferred_replay_output_name() or output_name
+        return self.revisions.describe_applications(applications, name, labels)
 
     @contextmanager
     def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[None]:
