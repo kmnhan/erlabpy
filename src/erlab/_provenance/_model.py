@@ -1475,6 +1475,10 @@ class ToolProvenanceOperation(pydantic.BaseModel):
             return expression
         return _assignment_code(output_name, expression)
 
+    def _recorded_output_name(self) -> str | None:
+        """Name a single recorded transform that can supply its own history."""
+        return self.history_output_name
+
     def preferred_replay_output_name(self) -> str | None:
         """Return a semantic output name when this operation changes value kind.
 

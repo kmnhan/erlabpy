@@ -62,6 +62,7 @@ from erlab._provenance._operations import (
     RotateOperation,
     ScriptCodeOperation,
     SelOperation,
+    ShiftOperation,
     SortByOperation,
     SqueezeOperation,
     SwapDimsOperation,
@@ -4403,6 +4404,18 @@ def test_aggregate_replace_keeps_live_interpolation(qtbot, manager_context):
         )
 
 
+def _assert_transform_history(manager, revision, output_name=None):
+    producer = manager._operations.graph.revision(revision).producer
+    history = manager._provenance_revisions.application_history(revision)
+    assert history is not None
+    assert history.operations == (producer.operation,)
+    (item,) = history.replay_inputs
+    assert ((item.name, item.revision_id),) == producer.inputs
+    if output_name is not None:
+        assert history.active_name == output_name
+    return producer
+
+
 def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
@@ -4473,7 +4486,9 @@ def test_edge_correction_uses_fitted_polynomial(
             result = source
         graph = manager._operations.graph
         uid = result.uid
-        recorded = graph.revision(graph.source_revision(uid)).producer
+        recorded = _assert_transform_history(
+            manager, graph.source_revision(uid), "corrected"
+        )
         assert isinstance(recorded.operation, CorrectWithEdgeOperation)
         assert isinstance(recorded.operation.edge_fit, tuple)
         xr.testing.assert_identical(graph.data(recorded.inputs[0][1]), displayed)
@@ -5285,7 +5300,9 @@ def test_roi_submits_filtered_scan_and_edits_saved_vertices(
         assert graph.current_revision(source.uid) == recorded
 
     def check(first, input_id, scan, *, edited=False):
-        producer = graph.revision(graph.source_revision(result.uid)).producer
+        producer = _assert_transform_history(
+            manager, graph.source_revision(result.uid), name
+        )
         assert producer.inputs == (("data", input_id),)
         assert producer.operation.required_coords == ("x", "y")
         if action == "path":
@@ -5340,6 +5357,30 @@ def test_roi_submits_filtered_scan_and_edits_saved_vertices(
     graph.refresh(result.uid)
     assert not graph.is_stale(result.uid)
     check(0.0, graph.current_revision(source.uid), area.displayed_data, edited=True)
+
+
+def test_scalar_shift_records_the_displayed_input(
+    qtbot, interpolation_tools, monkeypatch
+):
+    manager, source, _ = interpolation_tools
+    area = source.slicer_area
+    area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+    displayed = area.displayed_data
+    dialog = ShiftDialog(area)
+    qtbot.addWidget(dialog)
+    operation = ShiftOperation(shift=0.5, negate=True, along="x", cval=0.0)
+    dialog.restore_transform_operation(operation)
+    dialog.launch_mode_combo.setCurrentIndex(dialog.launch_mode_combo.findData("nest"))
+    dialog.accept()
+    (uid,) = source._childtool_indices
+    graph = manager._operations.graph
+    producer = _assert_transform_history(manager, graph.source_revision(uid), "shifted")
+    assert producer.operation == operation
+    assert producer.inputs == (("data", graph.current_revision(source.uid)),)
+    expected = erlab.analysis.transform.shift(displayed, -0.5, along="x", cval=0.0)
+    result = manager._child_node(uid)
+    xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
+    _assert_transform_copy(manager, result, "shifted", expected, monkeypatch)
 
 
 def _transform_call_target(operation):
@@ -5852,9 +5893,11 @@ def test_transform_submits_displayed_input_once(
             result = manager._child_node(child_uid)
         else:
             result = manager._node_for_target(index)
-        revision = graph.source_revision(result.uid)
+        revision = output = graph.source_revision(result.uid)
         for step in reversed(operations):
-            producer = graph.revision(revision).producer
+            producer = _assert_transform_history(
+                manager, revision, output_name if revision == output else None
+            )
             assert producer.operation == step
             ((slot, revision),) = producer.inputs
             assert slot == "data"
@@ -6217,11 +6260,11 @@ def test_batch_rotate_failure_keeps_every_window(
             raise OSError("Could not register the second window")
         return add_child(tool, parent, **kwargs)
 
-    def fail_second(revision_id, data, spec, owner):
+    def fail_second(revision_id, data, spec, owner, **kwargs):
         installed.append(owner)
         if len(installed) == 2:
             raise OSError("Could not save the second result")
-        adopt(revision_id, data, spec, owner)
+        adopt(revision_id, data, spec, owner, **kwargs)
 
     errors = Mock()
     changed = Mock()
@@ -6945,7 +6988,7 @@ def test_failed_interpolation_publication_removes_only_uncommitted_window(
     graph = manager._operations.graph
     registered = []
 
-    def reject_checkpoint(revision_id, protected, spec, owner):
+    def reject_checkpoint(revision_id, protected, spec, owner, **kwargs):
         registered.append(owner)
         assert owner in manager._tool_graph.nodes
         raise OSError("Result storage unavailable")
@@ -7023,7 +7066,7 @@ def test_failed_history_edit_restores_the_display_and_releases_new_steps(
     store = manager._provenance_revisions
     previous = store.revision_ids
 
-    def reject_result(*args):
+    def reject_result(*args, **kwargs):
         # The edited interpolation precedes the visible transposed result.
         assert store.revision_ids - previous
         raise OSError("Cannot store the result")
@@ -7694,10 +7737,10 @@ def test_shared_history_edit_keeps_each_live_interpolation(
         ]
         adopt = store.adopt_result
 
-        def fail_second(revision_id, data, spec, owner):
+        def fail_second(revision_id, data, spec, owner, **kwargs):
             if owner == targets[1][0]:
                 raise OSError("Could not install the second result")
-            adopt(revision_id, data, spec, owner)
+            adopt(revision_id, data, spec, owner, **kwargs)
 
         errors = []
         monkeypatch.setattr(store, "adopt_result", fail_second)

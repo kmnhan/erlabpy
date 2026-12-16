@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 
+from erlab._provenance._code import _validate_active_name
 from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import parse_tool_provenance_spec
 from erlab.interactive import _persistence_constants
@@ -160,6 +161,8 @@ def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any
     }
     if not record.primary_checkpoint_required:
         entry["primary_checkpoint_required"] = False
+    if record.output_alias is not None:
+        entry["output_alias"] = record.output_alias
     return entry
 
 
@@ -335,6 +338,7 @@ def restore_revision_store(
         if source_owner_uid is not None and not isinstance(source_owner_uid, str):
             raise TypeError("Workspace revision source owner must be a node UID")
         spec = store.normalize_provenance(parse_history(entry.get("provenance_spec")))
+        output_alias = _validate_active_name(entry.get("output_alias"))
         existing = staged.get(revision_id) or store.get(revision_id)
         if existing is not None:
             existing_metadata = revision_manifest_entry(existing)
@@ -349,6 +353,15 @@ def restore_revision_store(
             }
             if not primary_checkpoint_required:
                 loaded_metadata["primary_checkpoint_required"] = False
+            # Older writers kept the alias only in the description.
+            if output_alias is not None or existing.output_alias is not None:
+                previous = existing.provenance_spec
+                existing_metadata["output_alias"] = existing.output_alias or (
+                    previous.active_name if previous is not None else None
+                )
+                loaded_metadata["output_alias"] = output_alias or (
+                    spec.active_name if spec is not None else None
+                )
             # A saved refresh may keep only metadata for a revision that another
             # workspace still uses as an exact input. Import can restore that data,
             # but must never discard an existing checkpoint or change its recipe.
@@ -369,6 +382,7 @@ def restore_revision_store(
             source_owner_uid=source_owner_uid,
             source=source,
             primary_checkpoint_required=primary_checkpoint_required,
+            output_alias=output_alias,
         )
     _validate_producer_references(staged, store)
     store.merge(staged)

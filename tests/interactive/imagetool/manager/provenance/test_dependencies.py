@@ -8272,8 +8272,8 @@ def test_graph_refresh_through_legacy_script_with_stale_input(
             )
             raise OSError("Failed to install the last result")
 
-        def fail_last_row(revision_id, array, spec, owner):
-            adopt(revision_id, array, spec, owner)
+        def fail_last_row(revision_id, array, spec, owner, **kwargs):
+            adopt(revision_id, array, spec, owner, **kwargs)
             if owner == output.uid:
                 fail_after_install()
 

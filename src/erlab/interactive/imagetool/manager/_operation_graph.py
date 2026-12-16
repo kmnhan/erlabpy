@@ -1269,6 +1269,26 @@ class _ManagedOperations:
             finally:
                 self._placements.pop(uid, None)
 
+    def paste_operations(
+        self,
+        uid: str,
+        operations: tuple[ToolProvenanceOperation, ...],
+        *,
+        output_name: str | None,
+    ) -> None:
+        """Use a copied workflow's name and keep the window name for plain steps."""
+        if output_name is None:
+            self.graph.append_operations(uid, operations, input_role="displayed")
+            return
+        node = self.manager._node_for_target(uid)
+        self._placements[uid] = _Placement(
+            None, None, output_name, output_id=node.output_id
+        )
+        try:
+            self.graph.append_operations(uid, operations, input_role="displayed")
+        finally:
+            self._placements.pop(uid, None)
+
     def _replace_parent_bound_child(
         self,
         node: _ManagedWindowNode,
@@ -1513,7 +1533,7 @@ class _ManagedOperations:
             binding = by_slot.get(name)
             uid = binding.entry_id if isinstance(binding, Follow) else None
             role: ScriptInputDataRole = (
-                bindings.data_role
+                producer.data_role
                 if name == "data"
                 else binding.role
                 if isinstance(binding, Follow)
@@ -1683,16 +1703,11 @@ class _ManagedOperations:
     ) -> None:
         uid = update.entry_id
         node = self.manager._tool_graph.nodes.get(uid)
-        default = update.revision.history_output_name
-        if destination is not None:
-            name = destination.output_name
-        elif default is not None and default != self.graph.history_output_name(
-            self.graph.source_revision(uid)
-        ):
-            # Paste can change the last operation of the existing window.
-            name = default
-        else:
-            name = self.output_name(uid)
+        name = (
+            destination.output_name
+            if destination is not None
+            else self.output_name(uid)
+        )
         # An edited or refreshed step can have no window of its own. Its row
         # needs the recorded inputs while the graph owns the calculated array.
         earlier = {item[0].revision_id: item for item in update.earlier}
@@ -1810,8 +1825,17 @@ class _ManagedOperations:
                 )
                 self.manager.tree_view.refresh(uid)
         if update.revision.revision_id not in self.revisions:
+            # Crop and Select can use the same operation with different names.
+            default = update.revision.history_output_name
+            active = spec.active_name if spec is not None else None
             self.revisions.adopt_result(
-                update.revision.revision_id, update.data, spec, uid
+                update.revision.revision_id,
+                update.data,
+                spec,
+                uid,
+                output_alias=active
+                if default is not None and active != default
+                else None,
             )
         if update.source_changed:
             node.restore_current_revision_id(update.revision.revision_id)

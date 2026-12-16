@@ -47,6 +47,7 @@ from erlab._provenance._model import (
     script,
 )
 from erlab._provenance._operations import (
+    CoarsenOperation,
     ExtensionRoutineOperation,
     GaussianFilterOperation,
     ImageToolSelectionSourceBinding,
@@ -54,6 +55,7 @@ from erlab._provenance._operations import (
     QSelAggregationOperation,
     RenameOperation,
     ScriptCodeOperation,
+    SortByOperation,
     ThinOperation,
     TransposeOperation,
 )
@@ -79,6 +81,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
     _edit_current_workspace_payload_attrs,
+    _publish_workspace_manifest,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
     _workspace_test_file_spec,
@@ -5261,6 +5264,103 @@ def test_imported_replacement_history_follows_the_imported_scan(
         manager._operations.graph.refresh(aggregate.uid)
         xr.testing.assert_identical(
             aggregate.current_source_data(), (scan + 10).thin(z=2).qsel.mean("x")
+        )
+
+
+@pytest.mark.parametrize("transfer", ["duplicate", "import"])
+@pytest.mark.parametrize("role", ["source", "displayed"])
+@pytest.mark.parametrize("omit_history", [False, True])
+def test_transferred_transform_history_keeps_the_recorded_input(
+    manager_context, tmp_path, transfer, role, omit_history
+) -> None:
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+    )
+    path = tmp_path / "transforms.itws"
+    smoothing = GaussianFilterOperation(sigma={"x": 0.8})
+    sort = SortByOperation(variables=("x",), ascending=False)
+    coarsen = CoarsenOperation(
+        dim={"y": 2}, boundary="exact", side="left", coord_func="mean", reducer="mean"
+    )
+
+    def expected(data):
+        if role == "displayed":
+            data = smoothing.apply(data)
+        return data.sortby("x", ascending=False).coarsen(y=2).mean()
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        source.slicer_area.apply_filter_operation(smoothing)
+        result = manager._operations.submit(
+            sort,
+            {"data": Follow(source.uid, role)},
+            then=(coarsen,),
+            placement="nest",
+            destination=source.uid,
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="coarse_scan",
+        )
+        manager.get_imagetool(result).hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        if omit_history:
+            # Keep the filter on the scan. Remove the child's two descriptions.
+            with _edit_current_workspace_payload_attrs(
+                path, f"0/childtools/{result}"
+            ) as attrs:
+                attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR)
+            manifest = _current_workspace_manifest(path)
+            for entry in manifest["provenance_revisions"]:
+                if entry["source_owner_uid"] == result:
+                    entry["provenance_spec"] = None
+            _publish_workspace_manifest(path, manifest)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        if transfer == "duplicate":
+            manager.duplicate_imagetool(0)
+        else:
+            assert controller.loading._load_workspace_file(
+                path, replace=False, associate=False, mark_dirty=True, select=False
+            )
+
+        graph = manager._operations.graph
+        copied = manager._node_for_target(1)
+        (child_id,) = copied._childtool_indices
+        child = manager._child_node(child_id)
+        assert graph.followed_entries(child_id) == {copied.uid}
+        assert graph.source_revision(copied.uid) != graph.current_revision(copied.uid)
+        rows = [row for row in child.derivation_display_rows if row.application_id]
+        assert len(rows) == 2
+        editor = manager._provenance_edit_controller
+        first, last = [editor._display_spec_for_row(child, row) for row in rows]
+        assert first.operations == (sort,)
+        assert first.active_name == "sorted_data"
+        operand = first.replay_inputs[0]
+        assert operand.revision_id == (
+            graph.source_revision(copied.uid)
+            if role == "source"
+            else graph.current_revision(copied.uid)
+        )
+        assert operand.data_role == role
+        if not omit_history:
+            assert operand.node_uid == copied.uid
+        assert last.operations == (coarsen,)
+        assert last.active_name == "coarse_scan"
+        assert last.replay_inputs[0].revision_id == rows[0].application_id
+
+        updated = scan + 100
+        area = manager.get_imagetool(1).slicer_area
+        area.replace_source_data(updated)
+        area.apply_filter_operation(smoothing)
+        graph.refresh(child_id)
+        assert manager._operations.output_name(child_id) == "coarse_scan"
+        xr.testing.assert_identical(child.current_source_data(), expected(updated))
+        xr.testing.assert_identical(
+            manager._child_node(result).current_source_data(), expected(scan)
         )
 
 

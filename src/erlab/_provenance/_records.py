@@ -242,10 +242,13 @@ class Application:
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, str], ...]
     execution: ExecutionSettings = field(default_factory=ExecutionSettings.capture)
+    data_role: ScriptInputDataRole = "displayed"
 
     def __post_init__(self) -> None:
         from erlab._provenance._calls import WorkerCallOperation
 
+        if self.data_role not in ("source", "displayed"):
+            raise ValueError(f"Unknown ImageTool input role {self.data_role!r}")
         if isinstance(self.operation, WorkerCallOperation):
             settings = self.operation.effective_settings(self.execution)
             object.__setattr__(self, "execution", settings)
@@ -270,6 +273,7 @@ class Application:
             self.operation,
             tuple((name, Pin(key)) for name, key in self.inputs),
             execution=self.execution,
+            data_role=self.data_role,
         )
 
     @property
@@ -376,7 +380,7 @@ class DataRevision:
             and len(producer.inputs) == 1
             and producer.inputs[0][0] == "data"
         ):
-            return producer.operation.history_output_name
+            return producer.operation._recorded_output_name()
         return None
 
 

@@ -142,6 +142,8 @@ def _item_key(key) -> bool:
 class SetItemOperation(AssignmentOperation):
     """Assign a literal value or the array from another recorded calculation."""
 
+    history_output_name: typing.ClassVar[str] = "derived"
+
     op: typing.Literal["set_item"] = "set_item"
     key: pydantic.JsonValue
     value: pydantic.JsonValue
@@ -226,6 +228,7 @@ class SetItemOperation(AssignmentOperation):
 
 
 class _SelectionOperation(CallOperation):
+    history_output_name: typing.ClassVar[str] = "selected"
     batch_available: typing.ClassVar[bool] = True
     method: typing.ClassVar[str]
     kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
@@ -332,6 +335,7 @@ class SortCoordOrderOperation(ToolProvenanceOperation):
 
 class SortByOperation(CallOperation):
     op: typing.Literal["sortby"] = "sortby"
+    history_output_name: typing.ClassVar[str] = "sorted_data"
     batch_available: typing.ClassVar[bool] = True
     variables: ProvenanceHashableTuple
     ascending: bool = True
@@ -398,6 +402,7 @@ class SortByOperation(CallOperation):
 
 class SelectCoordOperation(CallOperation):
     op: typing.Literal["select_coord"] = "select_coord"
+    history_output_name: typing.ClassVar[str] = "coordinate"
     coord_name: ProvenanceHashable
     # Older records only specified a name, with xarray's usual lookup rules.
     associated_dims: NullableProvenanceHashableTuple = pydantic.Field(
@@ -422,6 +427,7 @@ class SelectCoordOperation(CallOperation):
 
 class ComputeOperation(ArrayMethodOperation):
     op: typing.Literal["compute"] = "compute"
+    history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "compute"
 
     def arguments(self) -> tuple[()]:
@@ -434,6 +440,7 @@ class ComputeOperation(ArrayMethodOperation):
 class Float64Operation(ArrayMethodOperation):
     """Convert a calculated result to the numeric type used by ImageTool."""
 
+    history_output_name: typing.ClassVar[str] = "derived"
     op: typing.Literal["float64"] = "float64"
     method: typing.ClassVar[str] = "astype"
 
@@ -446,6 +453,7 @@ class Float64Operation(ArrayMethodOperation):
 
 class ChunkOperation(CallOperation):
     op: typing.Literal["chunk"] = "chunk"
+    history_output_name: typing.ClassVar[str] = "derived"
     chunks: typing.Literal["auto"] | ProvenanceMapping
     auto_options: dict[str, str | float] = pydantic.Field(default_factory=dict)
 
@@ -513,6 +521,7 @@ class ChunkOperation(CallOperation):
 
 
 class TransposeOperation(ArrayMethodOperation):
+    history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "transpose"
 
     op: typing.Literal["transpose"] = "transpose"
@@ -551,6 +560,7 @@ class TransposeOperation(ArrayMethodOperation):
 
 class SqueezeOperation(CallOperation):
     op: typing.Literal["squeeze"] = "squeeze"
+    history_output_name: typing.ClassVar[str] = "squeezed"
     batch_available: typing.ClassVar[bool] = True
     dims: NullableProvenanceHashableTuple = None
     drop: bool = False
@@ -605,6 +615,7 @@ class SqueezeOperation(CallOperation):
 
 
 class RenameOperation(ArrayMethodOperation):
+    history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "rename"
 
     op: typing.Literal["rename"] = "rename"

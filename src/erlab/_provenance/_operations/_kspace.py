@@ -32,6 +32,7 @@ if typing.TYPE_CHECKING:
 
 class KspaceConfigurationOperation(CallOperation):
     op: typing.Literal["kspace_configuration"] = "kspace_configuration"
+    history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -56,6 +57,7 @@ class KspaceConfigurationOperation(CallOperation):
 
 class KspaceWorkFunctionOperation(MetadataSetterOperation):
     op: typing.Literal["kspace_work_function"] = "kspace_work_function"
+    history_output_name: typing.ClassVar[str] = "derived"
     work_function: float
 
     def derivation_label(self) -> str:
@@ -69,6 +71,7 @@ class KspaceWorkFunctionOperation(MetadataSetterOperation):
 
 class KspaceInnerPotentialOperation(MetadataSetterOperation):
     op: typing.Literal["kspace_inner_potential"] = "kspace_inner_potential"
+    history_output_name: typing.ClassVar[str] = "derived"
     inner_potential: float
 
     def derivation_label(self) -> str:
@@ -82,6 +85,7 @@ class KspaceInnerPotentialOperation(MetadataSetterOperation):
 
 class KspaceSetNormalOperation(MetadataSetterOperation):
     op: typing.Literal["kspace_set_normal"] = "kspace_set_normal"
+    history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -117,6 +121,7 @@ class KspaceSetNormalOperation(MetadataSetterOperation):
 
 class KspaceConvertOperation(CallOperation):
     op: typing.Literal["kspace_convert"] = "kspace_convert"
+    history_output_name: typing.ClassVar[str] = "converted"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -192,6 +197,7 @@ def _validate_roi_dimensions(
 
 class SliceAlongPathOperation(CallOperation):
     op: typing.Literal["slice_along_path"] = "slice_along_path"
+    history_output_name: typing.ClassVar[str] = "path_slice"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
             target="erlab.analysis.interpolate.slice_along_path",
@@ -249,6 +255,7 @@ class SliceAlongPathOperation(CallOperation):
 
 class MaskWithPolygonOperation(CallOperation):
     op: typing.Literal["mask_with_polygon"] = "mask_with_polygon"
+    history_output_name: typing.ClassVar[str] = "masked"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
             target="erlab.analysis.mask.mask_with_polygon",

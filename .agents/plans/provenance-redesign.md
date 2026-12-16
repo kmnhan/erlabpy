@@ -11,8 +11,9 @@ views affected by a graph Reload. Concatenate keeps the selected input order.
 Shift uses the same sign for calculation and Python export. Twenty-three
 transforms and three display filters use the graph for one window or a
 batch of selected rows. For example, accepting a filter changes the
-input for the next Select Data update. Shift with an offset ImageTool
-still uses the original values. A slice or mask from a region of interest
+input for the next Select Data update. A scalar Shift uses the displayed
+values. Shift with an offset ImageTool uses the original values of both
+windows. A slice or mask from a region of interest
 (ROI) keeps the recorded vertices in axis coordinates when a grid changes.
 New Window and Open Associated Coordinate keep the choices made on the
 plot. Moving the cursor later leaves the saved selection unchanged.
@@ -65,7 +66,7 @@ selects its inputs and publishes the result?
 | Interpolate → From ImageTool | One public `interp_like` call | Submits the displayed scan and target to the graph. |
 | Interpolate → Custom Grid | `era.interpolate.interp` keeps the target values and their order. | Submits each displayed scan. Refresh uses the same target grid. |
 | Interpolate Uniform Grid | `era.interpolate.interp_uniform` keeps the point count for each axis. | Refresh uses the first and last coordinates of each current scan. |
-| Shift | One call uses the recorded scalar or the signed offset array | With an offset ImageTool, submits both source arrays before display filtering. |
+| Shift | One call uses the recorded scalar or the signed offset array. | A scalar shifts the displayed scan. An offset ImageTool binds both source arrays before display filtering. |
 | Concatenate | One ordered `xr.concat` call | Submits each unfiltered input in order. The destination is independent of that order. |
 | Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The dialog submits each displayed input. A batch publishes together. Replacing a legacy child preserves its parent binding. |
 | Sort By | One `DataArray.sortby` call keeps key order and direction | Submits each displayed input. Refresh sorts the current coordinates. |
@@ -149,6 +150,9 @@ recipe. An editor can take over updates again after a data replacement.
 Section 41 restores Thin and Aggregate history from the calculations that
 produced the displayed data, even when the next Refresh will use a
 different calculation.
+Section 42 extends the reader to the remaining ungrouped transforms with
+one data input. Duplicate and import keep the result name and the choice
+of original or displayed values.
 
 ## Milestones
 
@@ -1643,7 +1647,7 @@ temporary files or writers. They do not change the workspace format.
 
 | Writer and saved information | Consequence of removal or required replacement |
 | --- | --- |
-| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Section 41 resolves the Thin and Aggregate failure for the history editor and [clipboard](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Other operations, Duplicate, custom names and code approval still need saved descriptions. Preserve the entire recorded input chain before retiring this writer. |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 and 42 move independent transforms with one input to the graph for editing, [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py), Duplicate and import. Keep the writer for window labels and snapshots, groups, accepted filters, named inputs, older scripts and code approval. |
 | [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
 | Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
 | [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
@@ -1870,13 +1874,75 @@ descriptions. The workspace format and code approval checks are unchanged.
   Linux or Windows. Ruff, repository-wide mypy, the package import and
   test partition checks and all 266 local links in this plan passed.
 
+### 42. Recorded history for single-input transforms
+
+Apply a filter to a scan, sort the original values and average adjacent
+points. Duplicate the scan and its result. The copy must still use the
+original values. If the user chose the filtered values instead, the copy
+must apply the filter once. Refresh follows the copied scan in both cases.
+
+The [history reader](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+reads the operation, input revision and choice of source or displayed
+values from the recorded [application](../../src/erlab/_provenance/_records.py).
+An edit can change what Refresh will do while the old result stays on
+screen. The [graph document](../../src/erlab/_provenance/_document.py)
+saves the recorded input role separately only when it differs from the
+saved recipe. Older files use the role in that recipe. Earlier development
+builds with a strict graph reader cannot open a revision with this new
+field.
+
+- Of the 62 [operation types](../../tests/interactive/imagetool/provenance_ports.csv),
+  48 supply a default name. Mesh removal and fit parameter selection use
+  the selected output. Edge correction checks for a serialized fit before
+  it supplies a name. The [graph](../../src/erlab/_provenance/_graph.py)
+  checks for one data input, an independent operation and a recipe.
+  A console calculation can use Normalize as a transform. A display
+  filter and an accepted tool preview keep their own history.
+- The [dialogs](../../src/erlab/interactive/imagetool/dialogs.py) use
+  the operation's name where possible. Crop and Select can use the same
+  selection operation. A new [revision record](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py)
+  stores an optional output name only when it differs from the default.
+  Older files can supply it through a matching saved description.
+- [Paste](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
+  keeps a copied workflow's result name. Appending plain steps preserves
+  the destination name. An older script can contain a whole interpolation
+  and selection with two named inputs. Its last selection alone cannot
+  describe that calculation. The reader keeps the complete script.
+
+#### Verification
+
+- The [dialog cases](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py)
+  check the operation, exact input revision and result name across the
+  transform matrix, both ROI actions, scalar Shift and edge correction.
+  The [graph cases](../../tests/test_provenance_graph.py) change a pending
+  input from source to displayed, edit Thin and reopen before Refresh.
+- The [clipboard cases](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
+  execute both forms of copied Python on a different scan. Paste repeats
+  the coordinate edit and sort without the unselected reduction.
+  The [transfer cases](../../tests/interactive/imagetool/manager/workspace/test_loading.py)
+  remove the child's old descriptions, duplicate or import it and refresh
+  only the new branch. Both input roles and the custom name survive.
+- Six [save and retry cycles](../../scripts/benchmarks/provenance/persistence.py)
+  released all four tracked signal arrays, all background jobs and all
+  cached revision arrays after each close.
+- Local checks passed for 1,395 graph and replay cases, 1,264 Manager
+  cases, 1,591 workspace cases and 119 standalone ImageTool cases.
+  Qt tests used PyQt6. The counts include focused reruns after updating
+  the rollback tests to pass the optional output name. Five file tests
+  require Linux or Windows. Ruff, repository-wide mypy, the package
+  import and test partition checks and all 279 local links in this plan
+  passed.
+
 ### Next work
 
-1. Extend the same reader to other ungrouped transforms with one data
-   input. Verify names and source roles on Duplicate and import. Test
-   grouped operations, display filters and named inputs separately.
-2. Preserve custom names and window metadata independently of the old
-   descriptions. Move the saved and live code approval checks together
+1. Read grouped operations as one editable calculation. Verify that
+   selecting any member shows the complete group. Copy it to a second
+   Manager and check the numerical result after Paste and Refresh.
+2. Handle accepted display filters and calculations with named inputs
+   separately. Preserve the calculation order, each operand's role and
+   the distinction between a fixed input and a closed live source.
+3. Preserve window labels and snapshots independently of the old
+   descriptions. Move saved and live code approval checks together
    before removing any more revision fields. Keep the section 35 fixtures
    and check the affected section 36 workloads before switching defaults.
 

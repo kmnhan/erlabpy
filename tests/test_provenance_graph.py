@@ -1973,6 +1973,7 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
         assert len(ids) == len(expected_group)
         for key, operation in zip(reversed(ids), reversed(expected_group), strict=True):
             assert graph.operation_group("cut", key) == ids
+            assert graph.history_output_name(key) is None
             assert key == result_step
             applied = graph.revision(key).producer
             assert applied.operation == operation
@@ -3539,6 +3540,8 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
 
     accept("first", 0.0)
     output = graph.derive("output", Recipe.bind(transpose, Follow("editor")))
+    assert graph.history_output_name("first") is None
+    assert graph.history_output_name(output) == "derived"
     accept("second", 2.0)
     assert graph.is_stale("output")
     graph.remove_entry("editor")
@@ -4238,6 +4241,56 @@ def test_input_roles_track_only_changes_to_the_selected_data(graph):
     assert graph.next_inputs("sum") == expected_inputs
     assert graph.data(graph.reload("raw_copy")).item() == 30
     assert graph.data(graph.refresh("sum")).item() == 150
+
+
+def test_normalize_has_independent_history_only_as_a_transform(graph):
+    from erlab._provenance._operations import NormalizeOperation
+
+    graph.add_source("scan", xr.DataArray([2.0, 3.0], dims="x"))
+    normalize = NormalizeOperation(dims=("x",), mode="min")
+    result = graph.derive("result", Recipe.bind(normalize, Follow("scan")))
+    display = graph.set_display_operation("scan", normalize)
+    xr.testing.assert_identical(graph.data(result), graph.data(display))
+    assert graph.history_output_name(result) == "derived"
+    assert graph.history_output_name(display) is None
+
+
+def test_document_keeps_recorded_input_role_when_refresh_will_use_a_filter(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import NormalizeOperation, ThinOperation
+
+    data = xr.DataArray(np.arange(2.0, 10.0), dims="x")
+    source = graph.add_source("scan", data)
+    displayed = graph.set_display_operation(
+        "scan", NormalizeOperation(dims=("x",), mode="min")
+    )
+    thin = ThinOperation(mode="global", factor=2)
+    key = graph.derive("result", Recipe.bind(thin, Follow("scan", "source")))
+    graph.set_recipe("result", Recipe.bind(thin, Follow("scan", "displayed")))
+    edited = graph.edit_application(
+        "result", key, ThinOperation(mode="global", factor=3)
+    )
+
+    restored = ProvenanceGraph()
+    document = GraphDocument.capture(graph)
+    GraphDocument.model_validate_json(document.model_dump_json()).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    recorded = restored.revision(edited).producer
+    assert recorded.data_role == "source"
+    assert recorded.inputs == (("data", source),)
+    xr.testing.assert_identical(restored.data(edited), data.thin(3))
+    assert restored.entry("result").recipe.data_role == "displayed"
+    refreshed = restored.refresh("result")
+    applied = restored.revision(refreshed).producer
+    assert applied.data_role == "displayed"
+    assert applied.inputs == (("data", displayed),)
+    xr.testing.assert_identical(restored.data(refreshed), (data - data.min()).thin(3))
 
 
 def test_replace_uses_the_role_of_each_reference_to_the_destination(graph):

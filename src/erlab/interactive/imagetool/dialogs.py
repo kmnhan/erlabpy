@@ -975,12 +975,14 @@ class DataTransformDialog(_DataManipulationDialog):
             )
         return manager, target
 
-    # Single-input dialogs opt into graph submission with their output name.
+    # A dialog that combines steps can name the whole result, e.g. Crop.
     _graph_output_name: typing.ClassVar[str | None] = None
 
     @property
     def graph_output_name(self) -> str | None:
         """Name the result selected for this submission."""
+        if self._graph_output_name is None and len(self.operation_types) == 1:
+            return self.operation_types[0].history_output_name
         return self._graph_output_name
 
     def _make_transform_window(
@@ -2235,7 +2237,6 @@ class KspaceConversionDialog(DataTransformDialog):
 class RotationDialog(DataTransformDialog):
     enable_copy = True
     operation_types = (RotateOperation,)
-    _graph_output_name = "rotated"
 
     @property
     def _rotate_params(self) -> dict[str, typing.Any]:
@@ -2325,7 +2326,6 @@ class AggregateDialog(DataTransformDialog):
     title = "Aggregate Over Dimensions"
     enable_copy = True
     operation_types = (QSelAggregationOperation,)
-    _graph_output_name = QSelAggregationOperation.history_output_name
 
     def setup_widgets(self) -> None:
         dim_group = QtWidgets.QGroupBox("Dimensions")
@@ -2739,7 +2739,7 @@ class _SelectionRow:
 
 class SelectionDialog(DataTransformDialog):
     title = "Select Data"
-    _graph_output_name = "selected"
+    _graph_output_name = IselOperation.history_output_name
     enable_copy = True
     operation_types = (
         IselOperation,
@@ -3017,7 +3017,7 @@ class InterpolationDialog(DataTransformDialog):
     enable_copy = True
     operation_types = (InterpolationOperation, InterpolationFromInputOperation)
     batch_operation_types = (InterpolationOperation,)
-    _graph_output_name = "interpolated"
+    _graph_output_name = InterpolationOperation.history_output_name
 
     def __init__(
         self,
@@ -3735,7 +3735,6 @@ class _UniformInterpolationDialog(DataTransformDialog):
     title = "Interpolate Uniform Grid"
     enable_copy = True
     operation_types = (UniformInterpolationOperation,)
-    _graph_output_name = "interpolated"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
@@ -3850,7 +3849,6 @@ class _ImageDerivativeDialog(_ImageTransformDialog):
     title = "Image Derivative"
     enable_copy = True
     operation_types = (ImageDerivativeOperation,)
-    _graph_output_name = "result"
     _METHODS: typing.ClassVar[tuple[tuple[str, str], ...]] = (
         ("diffn", "Derivative"),
         ("scaled_laplace", "Scaled Laplace"),
@@ -3996,7 +3994,6 @@ class _DenoiseDialog(_ImageTransformDialog):
     title = "Denoise"
     enable_copy = True
     operation_types = (DenoiseOperation,)
-    _graph_output_name = "denoised"
 
     def setup_widgets(self) -> None:
         self.along_combo = QtWidgets.QComboBox()
@@ -4287,7 +4284,6 @@ class SortByDialog(DataTransformDialog):
     title = "Sort By"
     enable_copy = True
     operation_types = (SortByOperation,)
-    _graph_output_name = "sorted_data"
 
     def setup_widgets(self) -> None:
         source_data = self.data
@@ -4464,7 +4460,6 @@ class LeadingEdgeDialog(DataTransformDialog):
     title = "Leading Edge"
     enable_copy = True
     operation_types = (LeadingEdgeOperation,)
-    _graph_output_name = "leading_edge"
 
     def setup_widgets(self) -> None:
         self.dim_combo = QtWidgets.QComboBox()
@@ -4562,7 +4557,6 @@ class CoarsenDialog(DataTransformDialog):
     title = "Coarsen"
     enable_copy = True
     operation_types = (CoarsenOperation,)
-    _graph_output_name = "coarsened"
 
     def setup_widgets(self) -> None:
         dim_group = QtWidgets.QGroupBox("Dimensions")
@@ -4729,7 +4723,6 @@ class ThinDialog(DataTransformDialog):
     title = "Thin Data"
     enable_copy = True
     operation_types = (ThinOperation,)
-    _graph_output_name = ThinOperation.history_output_name
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
@@ -4877,7 +4870,6 @@ class SqueezeDialog(DataTransformDialog):
     title = "Squeeze Dimensions"
     enable_copy = True
     operation_types = (SqueezeOperation,)
-    _graph_output_name = "squeezed"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
@@ -4991,7 +4983,6 @@ class SymmetrizeDialog(DataTransformDialog):
     title = "Symmetrize"
     enable_copy = True
     operation_types = (SymmetrizeOperation,)
-    _graph_output_name = "symmetrized"
 
     def setup_widgets(self) -> None:
         dim_group = QtWidgets.QGroupBox("Mirror plane")
@@ -5116,7 +5107,6 @@ class SymmetrizeNfoldDialog(DataTransformDialog):
     title = "Rotational Symmetrize"
     enable_copy = True
     operation_types = (SymmetrizeNfoldOperation,)
-    _graph_output_name = "symmetrized"
 
     @property
     def _params(self) -> dict[str, typing.Any]:
@@ -5240,10 +5230,7 @@ class EdgeCorrectionDialog(DataTransformDialog):
 
     @property
     def graph_output_name(self) -> str | None:
-        # A saved model still needs the document owner's approval on replay.
-        if self.source_transform_operation().serialized_result:
-            return None
-        return "corrected"
+        return self.source_transform_operation()._recorded_output_name()
 
     def process_data(self, data: xr.DataArray) -> xr.DataArray:
         operation = self.source_transform_operation()
@@ -5924,7 +5911,6 @@ class DivideByCoordDialog(DataTransformDialog):
     title = "Divide by Coordinate"
     enable_copy = True
     operation_types = (DivideByCoordOperation,)
-    _graph_output_name = "divided"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
@@ -6305,7 +6291,6 @@ class SwapDimsDialog(DataTransformDialog):
     title = "Swap Dimensions"
     enable_copy = True
     operation_types = (SwapDimsOperation,)
-    _graph_output_name = "swapped"
 
     def setup_widgets(self) -> None:
         self._source_data = self.data
@@ -6422,7 +6407,6 @@ class RenameDimsCoordsDialog(DataTransformDialog):
     title = "Rename Coordinates and Dimensions"
     enable_copy = True
     operation_types = (RenameDimsCoordsOperation,)
-    _graph_output_name = "renamed"
 
     def setup_widgets(self) -> None:
         data = self.data
@@ -6557,7 +6541,7 @@ class RenameDimsCoordsDialog(DataTransformDialog):
 
 class AssignCoordsDialog(DataTransformDialog):
     title = "Coordinate Editor"
-    _graph_output_name = "edited"
+    _graph_output_name = AffineCoordOperation.history_output_name
     operation_types = (
         AffineCoordOperation,
         AssignCoordsOperation,
@@ -7057,7 +7041,6 @@ def _attr_values_equal(left: typing.Any, right: typing.Any) -> bool:
 class AssignAttrsDialog(DataTransformDialog):
     title = "Attribute Editor"
     operation_types = (AssignAttrsOperation,)
-    _graph_output_name = "updated"
 
     def setup_widgets(self) -> None:
         self._original_attrs = dict(self.data.attrs)
@@ -7323,7 +7306,6 @@ class _ROIDialog(DataTransformDialog):
 class ROIPathDialog(_ROIDialog):
     title = "Slice Along ROI Path"
     operation_types = (SliceAlongPathOperation,)
-    _graph_output_name = "path_slice"
 
     def setup_widgets(self) -> None:
         self._step_spin = erlab.interactive.utils.BetterSpinBox(
@@ -7385,7 +7367,6 @@ class ROIPathDialog(_ROIDialog):
 class ROIMaskDialog(_ROIDialog):
     title = "Mask with ROI"
     operation_types = (MaskWithPolygonOperation,)
-    _graph_output_name = "masked"
 
     def setup_widgets(self) -> None:
         self._invert_check = QtWidgets.QCheckBox("Invert Mask")

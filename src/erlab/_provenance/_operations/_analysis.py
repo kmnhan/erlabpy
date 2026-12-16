@@ -68,6 +68,8 @@ def _require_integer_mapping(value: typing.Any, *, field_name: str) -> typing.An
 class _ArrayOperator(CallOperation):
     """Order operands for Python operators and NumPy universal functions."""
 
+    history_output_name: typing.ClassVar[str] = "derived"
+
     scalar: (
         pydantic.StrictBool | pydantic.StrictInt | pydantic.StrictFloat | complex | None
     ) = None
@@ -159,6 +161,8 @@ class ArithmeticOperation(_ArrayOperator):
 
 class ClipOperation(CallOperation):
     """Clip an array to scalar bounds."""
+
+    history_output_name: typing.ClassVar[str] = "derived"
 
     op: typing.Literal["clip"] = "clip"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -344,6 +348,8 @@ class ConcatOperation(CallOperation):
 class DenoiseOperation(CallOperation):
     """Record the inputs for machine learning denoising."""
 
+    history_output_name: typing.ClassVar[str] = "denoised"
+
     op: typing.Literal["denoise"] = "denoise"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -417,6 +423,7 @@ class DenoiseOperation(CallOperation):
 
 class RotateOperation(CallOperation):
     op: typing.Literal["rotate"] = "rotate"
+    history_output_name: typing.ClassVar[str] = "rotated"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -553,6 +560,8 @@ class _BaseShiftOperation(CallOperation):
 class ShiftOperation(_BaseShiftOperation):
     """Shift data by one recorded scalar value along one dimension."""
 
+    history_output_name: typing.ClassVar[str] = "shifted"
+
     op: typing.Literal["shift"] = "shift"
     shift: float
 
@@ -646,6 +655,7 @@ class QSelAggregationOperation(CallOperation):
 
 class InterpolationOperation(CallOperation):
     op: typing.Literal["interpolate"] = "interpolate"
+    history_output_name: typing.ClassVar[str] = "interpolated"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -838,6 +848,8 @@ class InterpolationFromInputOperation(CallOperation):
 class UniformInterpolationOperation(CallOperation):
     """Interpolate dimensions over their current coordinate bounds."""
 
+    history_output_name: typing.ClassVar[str] = "interpolated"
+
     op: typing.Literal["uniform_interpolation"] = "uniform_interpolation"
     replay_intermediate_name: typing.ClassVar[str] = "processed_data"
     batch_available: typing.ClassVar[bool] = True
@@ -884,6 +896,7 @@ class UniformInterpolationOperation(CallOperation):
 
 class LeadingEdgeOperation(CallOperation):
     op: typing.Literal["leading_edge"] = "leading_edge"
+    history_output_name: typing.ClassVar[str] = "leading_edge"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -921,6 +934,7 @@ class LeadingEdgeOperation(CallOperation):
 
 class DivideByCoordOperation(CallOperation):
     op: typing.Literal["divide_by_coord"] = "divide_by_coord"
+    history_output_name: typing.ClassVar[str] = "divided"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -943,6 +957,7 @@ class DivideByCoordOperation(CallOperation):
 
 class GaussianFilterOperation(CallOperation):
     op: typing.Literal["gaussian_filter"] = "gaussian_filter"
+    history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -975,6 +990,7 @@ class BoxcarFilterOperation(CallOperation):
     """Apply a coordinate-preserving boxcar filter along selected dimensions."""
 
     op: typing.Literal["boxcar_filter"] = "boxcar_filter"
+    history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -1020,6 +1036,8 @@ class BoxcarFilterOperation(CallOperation):
 class FillNaOperation(ArrayMethodOperation):
     """Replace missing values with a scalar through the public xarray API."""
 
+    history_output_name: typing.ClassVar[str] = "derived"
+
     op: typing.Literal["fillna"] = "fillna"
     method: typing.ClassVar[str] = "fillna"
     value: float = 0.0
@@ -1049,6 +1067,8 @@ _IMAGE_DERIVATIVE_KWARGS: dict[str, frozenset[str]] = {
 
 class ImageDerivativeOperation(CallOperation):
     """Apply one of the public image-derivative functions."""
+
+    history_output_name: typing.ClassVar[str] = "result"
 
     op: typing.Literal["image_derivative"] = "image_derivative"
     batch_available: typing.ClassVar[bool] = True
@@ -1138,7 +1158,7 @@ class ImageDerivativeOperation(CallOperation):
         )
 
     def preferred_replay_output_name(self) -> str:
-        return "result"
+        return self.history_output_name
 
     def preferred_replay_input_name(self) -> str:
         return "processed_data"
@@ -1261,12 +1281,16 @@ class RemoveMeshOperation(TupleOutputOperation):
     def preferred_replay_output_name(self) -> str:
         return self.output
 
+    def _recorded_output_name(self) -> str:
+        return self.preferred_replay_output_name()
+
     def preferred_replay_input_name(self) -> str:
         return "mesh_data"
 
 
 class NormalizeOperation(CallOperation):
     op: typing.Literal["normalize"] = "normalize"
+    history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -1297,6 +1321,7 @@ class NormalizeOperation(CallOperation):
 
 class CoarsenOperation(CallOperation):
     op: typing.Literal["coarsen"] = "coarsen"
+    history_output_name: typing.ClassVar[str] = "coarsened"
     batch_available: typing.ClassVar[bool] = True
     dim: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
     boundary: str
@@ -1386,6 +1411,8 @@ class CoarsenOperation(CallOperation):
 
 class ReductionOperation(CallOperation):
     """Reduce a DataArray along named dimensions using xarray's defaults or options."""
+
+    history_output_name: typing.ClassVar[str] = "derived"
 
     op: typing.Literal["reduction"] = "reduction"
     method: str
@@ -1503,6 +1530,7 @@ class ThinOperation(CallOperation):
 
 class SymmetrizeOperation(CallOperation):
     op: typing.Literal["symmetrize"] = "symmetrize"
+    history_output_name: typing.ClassVar[str] = "symmetrized"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -1549,6 +1577,7 @@ class SymmetrizeOperation(CallOperation):
 
 class SymmetrizeNfoldOperation(CallOperation):
     op: typing.Literal["symmetrize_nfold"] = "symmetrize_nfold"
+    history_output_name: typing.ClassVar[str] = "symmetrized"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -1739,6 +1768,10 @@ class CorrectWithEdgeOperation(_FitOperation):
     )
     edge_fit: typing.Any
     shift_coords: bool = True
+
+    def _recorded_output_name(self) -> str | None:
+        # Keep serialized fit models on the document owner's approval path.
+        return None if self.serialized_result else "corrected"
 
     @classmethod
     def from_fit(cls, fit: xr.Dataset, *, shift_coords: bool) -> typing.Self:

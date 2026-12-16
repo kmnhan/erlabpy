@@ -552,6 +552,28 @@ def test_revision_import_merges_optional_checkpoint_without_changing_recipe(
     assert restored.get(revision).provenance_spec == full_data()
 
 
+def test_revision_import_validates_names_and_accepts_older_descriptions():
+    registry = _ProvenanceRevisionStore()
+    spec = script(start_label="Crop", active_name="cropped")
+    key = registry.add(spec=spec, output_alias="cropped")
+    entry = workspace_revisions.revision_manifest_entry(registry.get(key))
+
+    def restore(record):
+        workspace_revisions.restore_revision_store(
+            registry, {"provenance_revisions": [record]}, "incoming.itws"
+        )
+
+    assert entry.pop("output_alias") == "cropped"
+    restore(entry)
+    with pytest.raises(
+        ValueError, match="Conflicting workspace provenance revision ID"
+    ):
+        restore({**entry, "output_alias": "another_name"})
+    with pytest.raises(ValueError, match="identifier"):
+        restore({**entry, "output_alias": "not a name"})
+    assert registry.get(key).output_alias == "cropped"
+
+
 def test_completed_save_does_not_restore_released_refresh_checkpoint():
     registry = _ProvenanceRevisionStore()
     old = registry.add(xr.DataArray([1.0]))

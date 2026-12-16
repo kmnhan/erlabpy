@@ -733,7 +733,11 @@ class ProvenanceGraph:
     def history_output_name(self, revision_id: str) -> str | None:
         """Check the recorded operation without copying it or reading its array."""
         stored = self._revisions.get(revision_id)
-        return stored.record.history_output_name if stored is not None else None
+        # Accepted tool previews have their own input descriptions. A display
+        # can also end in a transpose that only restores the original axes.
+        if stored is None or stored.recipe is None or stored.display_filter is not None:
+            return None
+        return stored.record.history_output_name
 
     def retained_view_input(self, revision_id: str) -> str | None:
         """Find the accepted array used unchanged by a direct result window."""
@@ -980,7 +984,11 @@ class ProvenanceGraph:
         if binding.revision_id == revision_id:
             return
         stored = self._record_unary(
-            self._revisions[binding.revision_id], revision_id, operation, binding
+            self._revisions[binding.revision_id],
+            revision_id,
+            operation,
+            binding,
+            data_role=input_role,
         )
         self._publish_adopted(
             entry_id,
@@ -999,13 +1007,17 @@ class ProvenanceGraph:
         binding: Binding,
         *,
         execution: ExecutionSettings | None = None,
+        data_role: ScriptInputDataRole = "displayed",
     ) -> _StoredRevision:
         check_id(revision_id)
-        recipe = Recipe(operation, (("data", binding),), execution=execution)
+        recipe = Recipe(
+            operation, (("data", binding),), execution=execution, data_role=data_role
+        )
         application = Application(
             recipe._captured.operation,
             (("data", parent.record.revision_id),),
             recipe._captured.execution,
+            data_role=recipe.data_role,
         )
         # Future inputs of an edited earlier step can differ from every recorded
         # operand. A later edit can consume this revision after its entry moves.
@@ -1704,7 +1716,10 @@ class ProvenanceGraph:
                 data_role=step.data_role,
             )
             producer = Application(
-                recipe._captured.operation, used, recipe._captured.execution
+                recipe._captured.operation,
+                used,
+                recipe._captured.execution,
+                data_role=recipe.data_role,
             )
             key = self._stage_revision(result, recipe, producer)
             resolved[step] = key, EarlierStep(key)
@@ -1829,6 +1844,7 @@ class ProvenanceGraph:
         *,
         execution: ExecutionSettings | None = None,
         is_cancelled: Callable[[], bool] | None = None,
+        input_role: ScriptInputDataRole = "displayed",
     ) -> None:
         """Keep intermediate revisions in history and publish only the last step."""
         stored = (
@@ -1839,8 +1855,14 @@ class ProvenanceGraph:
             _check_cancelled(is_cancelled)
             key = uuid.uuid4().hex
             stored = self._record_unary(
-                stored, key, operation, binding, execution=execution
+                stored,
+                key,
+                operation,
+                binding,
+                execution=execution,
+                data_role=input_role,
             )
+            input_role = "displayed"
             application = typing.cast("Application", stored.record.producer)
             data = protected_data(application.apply({binding.revision_id: data}))
             result.revisions[key] = stored
@@ -1872,6 +1894,7 @@ class ProvenanceGraph:
             data,
             operations,
             execution=ExecutionSettings.capture(),
+            input_role=input_role,
         )
         if input_role == "source":
             self._restore_history_display(
@@ -2074,12 +2097,16 @@ class ProvenanceGraph:
         for index, replacement in enumerate(replacements):
             operation = copy.deepcopy(replacement)
             recorded = Recipe._from_snapshot(
-                operation, (("data", used),), execution=last.applied.execution
+                operation,
+                (("data", used),),
+                execution=last.applied.execution,
+                data_role=first.applied.data_role if index == 0 else "displayed",
             )
             pending = Recipe._from_snapshot(
                 operation,
                 (("data", future),),
                 execution=last.future._captured.execution,
+                data_role=first.future.data_role if index == 0 else "displayed",
             )
             key = (
                 last.key
@@ -2201,6 +2228,7 @@ class ProvenanceGraph:
                         for slot in slots
                     ),
                     execution=applied.execution,
+                    data_role=applied.data_role,
                 )
                 pending = Recipe._from_snapshot(
                     recorded._captured.operation,
@@ -2247,6 +2275,7 @@ class ProvenanceGraph:
                     applied.operation,
                     tuple(recorded_inputs.items()),
                     execution=applied.execution,
+                    data_role=applied.data_role,
                 )
                 pending = future._with_inputs(tuple(next_inputs.items()))
                 edits[step.key] = _EditedCalculation(recorded, pending)
@@ -3226,7 +3255,7 @@ class ProvenanceGraph:
                 applied.operation,
                 inputs,
                 execution=applied.execution,
-                data_role=typing.cast("Recipe", self._revisions[key].recipe).data_role,
+                data_role=applied.data_role,
             )
             closed[key] = EarlierStep(key, PendingRecipe(recorded))
         return closed[self._bound_revision(binding)]
@@ -3580,7 +3609,10 @@ class ProvenanceGraph:
                 for slot, source in step._captured.inputs
             )
             producer = Application(
-                step._captured.operation, inputs, step._captured.execution
+                step._captured.operation,
+                inputs,
+                step._captured.execution,
+                data_role=step.data_role,
             )
             values = dict(result.values[source] for _, source in step._captured.inputs)
             # Capture mutable results before the next step or the viewer uses them.

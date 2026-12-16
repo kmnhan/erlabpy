@@ -34,6 +34,7 @@ if typing.TYPE_CHECKING:
 
 class SwapDimsOperation(CallOperation):
     op: typing.Literal["swap_dims"] = "swap_dims"
+    history_output_name: typing.ClassVar[str] = "swapped"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -67,6 +68,7 @@ class SwapDimsOperation(CallOperation):
 
 class RenameDimsCoordsOperation(CallOperation):
     op: typing.Literal["rename_dims_coords"] = "rename_dims_coords"
+    history_output_name: typing.ClassVar[str] = "renamed"
     batch_available: typing.ClassVar[bool] = True
     mapping: ProvenanceHashableMapping = pydantic.Field(default_factory=dict)
 
@@ -99,6 +101,7 @@ class RenameDimsCoordsOperation(CallOperation):
 
 class AffineCoordOperation(CallOperation):
     op: typing.Literal["affine_coord"] = "affine_coord"
+    history_output_name: typing.ClassVar[str] = "edited"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
             target="erlab.analysis.transform.affine_coord",
@@ -176,6 +179,8 @@ class AffineCoordOperation(CallOperation):
 
 class _CoordinateDataOperation(CallOperation):
     """Keep list-based records readable and retain the dtype of typed arrays."""
+
+    history_output_name: typing.ClassVar[str] = "edited"
 
     batch_available: typing.ClassVar[bool] = True
     dtype: str | None = pydantic.Field(
@@ -317,6 +322,7 @@ class AssignScalarCoordOperation(_CoordinateDataOperation):
 
 class DropScalarCoordsOperation(CallOperation):
     op: typing.Literal["drop_scalar_coords"] = "drop_scalar_coords"
+    history_output_name: typing.ClassVar[str] = "edited"
     batch_available: typing.ClassVar[bool] = True
     names: ProvenanceHashableTuple = pydantic.Field(min_length=1)
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -421,6 +427,7 @@ class AssignCoord1DOperation(_CoordinateValuesOperation):
 
 class AssignAttrsOperation(CallOperation):
     op: typing.Literal["assign_attrs"] = "assign_attrs"
+    history_output_name: typing.ClassVar[str] = "updated"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(dataarray_method="assign_attrs", kwargs_field="attrs"),

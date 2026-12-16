@@ -85,11 +85,20 @@ class _Filter(_Record):
     dims: tuple[ProvenanceHashable, ...]
 
 
+def _recipe_role(recipe: Recipe | FileLoad | None) -> ScriptInputDataRole:
+    return recipe.data_role if isinstance(recipe, Recipe) else "displayed"
+
+
 class _Revision(_Record):
     producer_id: _Id
     calculation: pydantic.NonNegativeInt | None
     operands: tuple[tuple[str, _Id], ...]
     recipe: pydantic.NonNegativeInt | None
+    # Most applications and their stored recipes use the same input role.
+    # A pending edit can change the role for the next Refresh only.
+    data_role: ScriptInputDataRole | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     backing: FileVersion | None = None
     view: _Filter | None = None
     retain_result: bool = pydantic.Field(
@@ -208,6 +217,10 @@ class GraphDocument(_Record):
                 calculation=None if producer is None else calculation(producer),
                 operands=producer.inputs if isinstance(producer, Application) else (),
                 recipe=recipe(stored.recipe),
+                data_role=producer.data_role
+                if isinstance(producer, Application)
+                and producer.data_role != _recipe_role(stored.recipe)
+                else None,
                 backing=stored.record.backing,
                 retain_result=isinstance(producer, Application)
                 and stored.record.checkpointed,
@@ -328,6 +341,11 @@ class GraphDocument(_Record):
             key = revision(old)
             index = saved_revision.calculation
             call = None if index is None else calculations[index]
+            stored_recipe = (
+                None
+                if saved_revision.recipe is None
+                else recipes[saved_revision.recipe]
+            )
             producer: Application | FileLoad | None
             if isinstance(call, _Call):
                 captured = captured_calls.get(index) if index is not None else None
@@ -340,6 +358,7 @@ class GraphDocument(_Record):
                         for slot, value in saved_revision.operands
                     ),
                     ExecutionSettings.from_options(call.options),
+                    data_role=saved_revision.data_role or _recipe_role(stored_recipe),
                 )
             else:
                 producer = call
@@ -354,11 +373,6 @@ class GraphDocument(_Record):
                 raise ValueError("Workspace file version refers to a different path")
             checkpointed = (
                 not isinstance(producer, Application) or saved_revision.retain_result
-            )
-            stored_recipe = (
-                None
-                if saved_revision.recipe is None
-                else recipes[saved_revision.recipe]
             )
             view = saved_revision.view
             if view is not None and not isinstance(producer, Application):

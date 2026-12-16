@@ -35,6 +35,7 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AffineCoordOperation,
     AssignAttrsOperation,
+    CoarsenOperation,
     DivideByCoordOperation,
     GaussianFilterOperation,
     InterpolationFromInputOperation,
@@ -1523,6 +1524,64 @@ def test_manager_delete_invalid_script_step_rolls_back(
         assert manager._tool_graph.root_wrappers[index].provenance_spec == before_spec
 
 
+def _reopen_history(
+    sender, result, workspace, *, omit_all=False, omit_revision=None, omit_alias=False
+):
+    """Remove compatibility descriptions from the saved file before reopening it."""
+    sender.get_imagetool(result).hide()
+    controller = sender._workspace_controller
+    controller.saving._save_workspace_document(workspace)
+    if omit_all:
+        path = str(sender._node_for_target(result).index)
+        with _edit_current_workspace_payload_attrs(workspace, path) as attrs:
+            attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
+            attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+    if omit_all or omit_revision is not None or omit_alias:
+        manifest = _current_workspace_manifest(workspace)
+        for record in manifest["provenance_revisions"]:
+            if omit_alias:
+                record.pop("output_alias", None)
+            if omit_all or record["revision_id"] == omit_revision:
+                record["provenance_spec"] = None
+        _publish_workspace_manifest(workspace, manifest)
+    assert controller.loading._load_workspace_file(
+        workspace, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    node = sender._node_for_target(result)
+    sender.tree_view.clearSelection()
+    select_tools(sender, [node.index])
+    sender._update_info()
+    return node
+
+
+def _replay_full_copy(sender, target, monkeypatch):
+    copied = []
+    with monkeypatch.context() as patch:
+        patch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        patch.setattr(sender._details_panel, "_checkpoint_name", lambda *_: "data")
+        sender._copy_full_derivation_code()
+    return _exec_generated_code(copied.pop(), {"data": target})
+
+
+def _replay_selected_copy(sender, target):
+    clipboard = QtWidgets.QApplication.clipboard()
+    clipboard.clear()
+    sender._details_panel._copy_selected_derivation_code()
+    mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+    payload = bytes(clipboard.mimeData().data(mime_type))
+    assert payload
+    return _exec_generated_code(clipboard.text(), {"data": target}), payload
+
+
+def _paste_copied_steps(receiver, index, payload):
+    select_tools(receiver, [index])
+    mime = QtCore.QMimeData()
+    mime.setData(manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME, payload)
+    QtWidgets.QApplication.clipboard().setMimeData(mime)
+    receiver._paste_provenance_steps_from_clipboard()
+    return receiver._node_for_target(index).current_source_data()
+
+
 @pytest.mark.parametrize(
     ("omitted_history", "live_target"),
     [(None, False), ("intermediate", False), ("all", False), ("all", True)],
@@ -1533,7 +1592,6 @@ def test_paste_reopened_history_into_another_manager(
     scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
     target = (scan + 100).rename("target")
     expected = target.thin(z=2).qsel.mean("x")
-    mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
 
     def window(data):
         return itool(data, manager=False, execute=False)
@@ -1568,47 +1626,21 @@ def test_paste_reopened_history_into_another_manager(
                 graph.entry(result).recipe.inputs,
             ),
         )
-        sender.get_imagetool(result).hide()
-        workspace = tmp_path / "history.itws"
-        controller = sender._workspace_controller
-        controller.saving._save_workspace_document(workspace)
-        if omitted_history == "all":
-            path = str(sender._node_for_target(result).index)
-            with _edit_current_workspace_payload_attrs(workspace, path) as attrs:
-                attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
-                attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
-        if omitted_history is not None:
-            manifest = _current_workspace_manifest(workspace)
-            for record in manifest["provenance_revisions"]:
-                if omitted_history == "all" or record["revision_id"] == thin_id:
-                    record["provenance_spec"] = None
-            _publish_workspace_manifest(workspace, manifest)
-        assert controller.loading._load_workspace_file(
-            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        node = _reopen_history(
+            sender,
+            result,
+            tmp_path / "history.itws",
+            omit_all=omitted_history == "all",
+            omit_revision=thin_id if omitted_history == "intermediate" else None,
         )
         graph = sender._operations.graph
         assert graph.is_stale(result)
         assert sender._operations.output_name(result) == "aggregated"
-        node = sender._node_for_target(result)
-        sender.tree_view.clearSelection()
-        select_tools(sender, [node.index])
-        sender._update_info()
-        copied = []
-        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
-        monkeypatch.setattr(
-            sender._details_panel, "_checkpoint_name", lambda *_: "data"
-        )
-        sender._copy_full_derivation_code()
-        replay = _exec_generated_code(copied.pop(), {"data": target})
+        replay = _replay_full_copy(sender, target, monkeypatch)
         xr.testing.assert_identical(replay["aggregated"], expected)
 
         sender.metadata_derivation_list.selectAll()
-        clipboard = QtWidgets.QApplication.clipboard()
-        clipboard.clear()
-        sender._details_panel._copy_selected_derivation_code()
-        payload = bytes(clipboard.mimeData().data(mime_type))
-        assert payload
-        replay = _exec_generated_code(clipboard.text(), {"data": target})
+        replay, payload = _replay_selected_copy(sender, target)
         xr.testing.assert_identical(replay["aggregated"], expected)
         assert node.imagetool is None
         graph.refresh(result)
@@ -1629,13 +1661,9 @@ def test_paste_reopened_history_into_another_manager(
                 make_window=window,
                 output_name="renamed",
             )
-        select_tools(receiver, [receiver._node_for_target(destination).index])
-        mime = QtCore.QMimeData()
-        mime.setData(mime_type, payload)
-        QtWidgets.QApplication.clipboard().setMimeData(mime)
-        receiver._paste_provenance_steps_from_clipboard()
+        index = receiver._node_for_target(destination).index
         xr.testing.assert_identical(
-            receiver._node_for_target(destination).current_source_data(), expected
+            _paste_copied_steps(receiver, index, payload), expected
         )
         if live_target:
             path = tmp_path / "pasted.itws"
@@ -1652,6 +1680,102 @@ def test_paste_reopened_history_into_another_manager(
                 receiver._node_for_target(destination).current_source_data(),
                 changed.rename("target").thin(z=2).qsel.mean("x"),
             )
+
+
+@pytest.mark.parametrize("saved_name", ["description", "alias"])
+def test_copy_reopened_selection_preserves_the_output_name(
+    manager_context, tmp_path, monkeypatch, saved_name
+) -> None:
+    scan = _provenance_paste_test_data("scan")
+    target = (scan + 100).rename("target")
+    indices = np.array([0, 2])
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        source = sender._node_for_target(index).uid
+        result = sender._operations.submit(
+            IselOperation(kwargs={"x": indices}),
+            {"data": Follow(source)},
+            placement="detach",
+            make_window=window,
+            output_name="cropped",
+        )
+        _reopen_history(
+            sender,
+            result,
+            tmp_path / "selection.itws",
+            omit_all=saved_name == "alias",
+            omit_alias=saved_name == "description",
+        )
+        assert sender._operations.output_name(result) == "cropped"
+        expected = target.isel(x=indices)
+        replay = _replay_full_copy(sender, target, monkeypatch)
+        xr.testing.assert_identical(replay["cropped"], expected)
+        sender.metadata_derivation_list.selectAll()
+        replay, _ = _replay_selected_copy(sender, target)
+        xr.testing.assert_identical(replay["cropped"], expected)
+
+
+def test_copy_reopened_coordinate_steps_without_the_final_reduction(
+    manager_context, tmp_path, monkeypatch
+) -> None:
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0), hv=21.2)
+    target = (scan + 100).rename("target").assign_coords(hv=40.0)
+    # The offset comes from the receiving scan. The sort reverses the data
+    # after the coordinate changes direction.
+    sorted_target = target.assign_coords(z=target.hv - target.z).sortby("z")
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        result = sender._operations.submit(
+            AffineCoordOperation(
+                coord_name="z", scale=-1.0, offset=0.0, offset_coord="hv"
+            ),
+            {"data": Follow(sender._node_for_target(index).uid, role="source")},
+            then=(
+                SortByOperation(variables=("z",)),
+                CoarsenOperation(
+                    dim={"z": 2},
+                    boundary="trim",
+                    side="left",
+                    coord_func="mean",
+                    reducer="mean",
+                ),
+            ),
+            placement="detach",
+            make_window=window,
+            output_name="coarsened",
+        )
+        node = _reopen_history(sender, result, tmp_path / "coords.itws", omit_all=True)
+        full = _replay_full_copy(sender, target, monkeypatch)
+        xr.testing.assert_identical(
+            full["coarsened"], sorted_target.coarsen(z=2, boundary="trim").mean()
+        )
+        tree = sender.metadata_derivation_list
+        rows = []
+        for index in range(tree.conceptual_count()):
+            item = tree.conceptual_item(index)
+            assert item is not None
+            row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+            if isinstance(row, _ProvenanceDisplayRow) and row.application_id:
+                rows.append(index)
+        assert len(rows) == 3
+        select_metadata_rows(sender, rows[:2])
+        selected, payload = _replay_selected_copy(sender, target)
+        xr.testing.assert_identical(selected["sorted_data"], sorted_target)
+        assert node.imagetool is None
+
+    with manager_context() as receiver:
+        index = receiver.add_imagetool(window(target), show=False)
+        xr.testing.assert_identical(
+            _paste_copied_steps(receiver, index, payload), sorted_target
+        )
 
 
 def test_manager_copy_paste_structured_provenance_steps(

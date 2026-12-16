@@ -272,6 +272,9 @@ class FitParameterSelectionOperation(CallOperation):
     def preferred_replay_output_name(self) -> str:
         return "parameter_stderr" if self.output == "stderr" else "parameter_values"
 
+    def _recorded_output_name(self) -> str:
+        return self.preferred_replay_output_name()
+
     def derivation_label(self) -> str:
         label = {
             "value": "values",

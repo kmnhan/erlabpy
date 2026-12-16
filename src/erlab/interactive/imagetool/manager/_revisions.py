@@ -75,6 +75,7 @@ class _ProvenanceRevision:
     source_owner_uid: str | None = None
     checkpoint: _RevisionCheckpoint | None = None
     primary_checkpoint_required: bool = True
+    output_alias: str | None = None
 
     @property
     def checkpoint_object_id(self) -> str:
@@ -208,6 +209,7 @@ class _ProvenanceRevisionStore:
         primary_checkpoint_required: bool = True,
         backing: FileVersion | None = None,
         graph_owned: bool = False,
+        output_alias: str | None = None,
     ) -> str:
         revision_id = uuid.uuid4().hex if revision_id is None else revision_id
         if (
@@ -238,6 +240,7 @@ class _ProvenanceRevisionStore:
             source_owner_uid=source_owner_uid,
             checkpoint=checkpoint,
             primary_checkpoint_required=primary_checkpoint_required,
+            output_alias=output_alias,
         )
         if not graph_owned and self._graph_owned:
             self.claim_graph_inputs(parsed_spec, primary_revision_id)
@@ -333,10 +336,16 @@ class _ProvenanceRevisionStore:
         protected: xr.DataArray,
         spec: ToolProvenanceSpec | None,
         owner: str,
+        *,
+        output_alias: str | None = None,
     ) -> None:
         """Share graph-owned data with legacy readers under the same revision ID."""
         self.add(
-            spec=spec, revision_id=revision_id, source_owner_uid=owner, graph_owned=True
+            spec=spec,
+            revision_id=revision_id,
+            source_owner_uid=owner,
+            graph_owned=True,
+            output_alias=output_alias,
         )
         self.attach_checkpoint(revision_id, protected)
 
@@ -587,30 +596,54 @@ class _ProvenanceRevisionStore:
         self, key: str
     ) -> tuple[Application, str, ScriptInput | None] | None:
         graph = self._graph() if self._graph is not None else None
-        if graph is None or (name := graph.history_output_name(key)) is None:
+        if graph is None or (default := graph.history_output_name(key)) is None:
             return None
         application = typing.cast("Application", graph.revision(key).producer)
         record = self._records.get(key)
-        saved = record.provenance_spec if record is not None else None
+        if record is None:
+            return application, default, None
+        name = record.output_alias or default
+        saved = record.provenance_spec
+        if saved is None:
+            return application, name, None
+
+        # Imported workflows can store several operations in one script. Its
+        # named inputs and any inline sources belong to the full calculation.
+        operations = saved.operations
+        if (
+            len(operations) > 1
+            and operations[-1].model_dump_json()
+            == application.operation.model_dump_json()
+        ):
+            return None
         # A matching edge can supply the original window label and snapshot.
         # Never substitute a live window or a pending Refresh binding.
-        if saved is not None and len(saved.replay_inputs) == 1:
-            item = saved.replay_inputs[0]
-            slot, parent = application.inputs[0]
-            if (
-                item.name == slot
-                and item.revision_id == item.resolved_revision_id == parent
-                and item.source_spec is None
-                and item.provenance_spec is None
-            ):
-                if (
-                    saved.active_name is not None
-                    and saved.active_name != name
-                    and saved.operations == (application.operation,)
-                ):
-                    name = saved.active_name
-                return application, name, item
-        return application, name, None
+        if len(saved.replay_inputs) != 1:
+            return application, name, None
+        item = saved.replay_inputs[0]
+        slot, parent = application.inputs[0]
+        if (
+            item.name != slot
+            or item.revision_id != parent
+            or item.resolved_revision_id != parent
+            or item.data_role != application.data_role
+            or item.source_spec is not None
+            or item.provenance_spec is not None
+        ):
+            return application, name, None
+
+        # Older files only have the name in the description. Compare encoded
+        # settings because NumPy index arrays do not have scalar equality.
+        if (
+            record.output_alias is None
+            and saved.active_name is not None
+            and saved.active_name != name
+            and len(operations) == 1
+            and operations[0].model_dump_json()
+            == application.operation.model_dump_json()
+        ):
+            name = saved.active_name
+        return application, name, item
 
     def output_name(self, key: str) -> str:
         """Keep a caller's output name for the same recorded calculation."""
@@ -634,6 +667,7 @@ class _ProvenanceRevisionStore:
                 revision_id=parent,
                 resolved_revision_id=parent,
                 follow_source=False,
+                data_role=application.data_role,
             )
         graph = self._graph() if self._graph is not None else None
         linked = self.has_provenance(parent) or (

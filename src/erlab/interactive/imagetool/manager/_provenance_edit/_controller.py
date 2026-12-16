@@ -1009,12 +1009,18 @@ class _ProvenanceEditController:
                 where="validating the pasted script provenance steps",
             )
             return
-        self._paste_structured_steps(node, operations)
+        self._paste_structured_steps(
+            node,
+            operations,
+            output_name=spec.active_name if live_steps is not None else None,
+        )
 
     def _paste_structured_steps(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         operations: tuple[ToolProvenanceOperation, ...],
+        *,
+        output_name: str | None = None,
     ) -> None:
         graph = self._manager._operations.graph
         if graph.has_recipe(node.uid) and all(
@@ -1022,7 +1028,9 @@ class _ProvenanceEditController:
             and not provenance_operation_requires_code_trust(operation)
             for operation in operations
         ):
-            graph.append_operations(node.uid, operations, input_role="displayed")
+            self._manager._operations.paste_operations(
+                node.uid, operations, output_name=output_name
+            )
             return
         if node.parent_uid is not None and node.displayed_source_spec is not None:
             candidate = node.displayed_source_spec.append_replacement_operations(
