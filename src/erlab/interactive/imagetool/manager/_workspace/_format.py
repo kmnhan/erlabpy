@@ -26,6 +26,8 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._model import ToolProvenanceSpec
+
 logger = logging.getLogger(__name__)
 
 
@@ -290,6 +292,52 @@ def _is_workspace_internal_group_name(name: typing.Any) -> bool:
             _persistence_constants.WORKSPACE_TRANSACTION_GROUP_PREFIX,
         )
     )
+
+
+def _imagetool_history_json(spec: ToolProvenanceSpec | None) -> str | None:
+    """Use the same history encoding for new and reused payloads."""
+    return None if spec is None else json.dumps(spec.model_dump(mode="json"))
+
+
+def _set_imagetool_provenance_attrs(
+    attrs: MutableMapping[typing.Any, typing.Any], spec: ToolProvenanceSpec | None
+) -> None:
+    """Keep one history for the Manager and ImageTool, including hidden windows."""
+    attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+    key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    history = _imagetool_history_json(spec)
+    if history is None:
+        attrs.pop(key, None)
+    else:
+        attrs[key] = history
+
+
+def _reused_imagetool_manifest_attrs(
+    payload: list[list[dict[str, typing.Any]]], spec: ToolProvenanceSpec | None
+) -> list[list[dict[str, typing.Any]]]:
+    """Update history without decoding unrelated metadata or changing an older save."""
+    legacy_key = _serialization.encode_attr_key(
+        _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+    )
+    key = _serialization.encode_attr_key(
+        _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    )
+    history = _imagetool_history_json(spec)
+    expected = None if history is None else _serialization.encode_attr_value(history)
+    current = None
+    has_legacy = False
+    for name, value in payload:
+        if name == legacy_key:
+            has_legacy = True
+        elif name == key:
+            current = value
+    if not has_legacy and current == expected:
+        return payload
+
+    updated = [item for item in payload if item[0] not in (legacy_key, key)]
+    if expected is not None:
+        updated.append([key, expected])
+    return updated
 
 
 def _workspace_manifest_attrs(

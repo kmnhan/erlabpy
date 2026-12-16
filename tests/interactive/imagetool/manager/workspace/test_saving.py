@@ -38,6 +38,7 @@ from erlab._provenance._model import (
     script,
 )
 from erlab._provenance._operations import (
+    AssignAttrsOperation,
     ImageToolSelectionSourceBinding,
     InterpolationFromInputOperation,
     IselOperation,
@@ -991,8 +992,9 @@ def test_manager_workspace_normalizes_legacy_seed_on_load_and_save(
         attrs = workspace_format._restore_workspace_manifest_attrs(
             saved["nodes"][0]["payload_attrs"]
         )
+        assert _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR not in attrs
         saved_spec = json.loads(
-            attrs[_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR]
+            attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR]
         )
         assert saved_spec["script_inputs"][0]["revision_id"] == seed_id
         assert saved_spec["script_inputs"][0]["node_snapshot_token"] is None
@@ -1117,6 +1119,54 @@ def test_workspace_save_preserves_watched_root_replay(
         )
 
 
+@pytest.mark.parametrize("legacy", ["same", "different", "invalid"])
+def test_reused_imagetool_payload_keeps_one_history(
+    tmp_path, manager_context, legacy
+) -> None:
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"), name="scan")
+    history = full_data(AssignAttrsOperation(attrs={"sample": "gold"}))
+    manager_key = _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+    itool_key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    path = tmp_path / "history.itws"
+    with manager_context() as manager:
+        tool = itool(history.apply(data), manager=False, execute=False)
+        manager.add_imagetool(tool, show=False, provenance_spec=history)
+        tool.hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        object_id = _current_workspace_manifest(path)["nodes"][0]["payload_object_id"]
+        with _edit_current_workspace_payload_attrs(path) as attrs:
+            assert manager_key not in attrs
+            attrs[manager_key] = attrs[itool_key]
+            if legacy == "different":
+                attrs[itool_key] = full_data().model_dump_json()
+            elif legacy == "invalid":
+                attrs[manager_key] = "{"
+
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._node_for_target(0)
+        assert node.imagetool is None
+        assert node.provenance_spec == history
+        assert manager_key not in node.pending_workspace_payload_attrs
+
+        # No edits. Even an identical legacy copy must leave the active manifest.
+        controller.saving._save_workspace_document(path)
+        assert node.imagetool is None
+        assert (
+            _current_workspace_manifest(path)["nodes"][0]["payload_object_id"]
+            == object_id
+        )
+        attrs = _current_workspace_payload_attrs(path)
+        assert manager_key not in attrs
+        assert json.loads(attrs[itool_key]) == history.model_dump(mode="json")
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager.get_imagetool(0).provenance_spec == history
+
+
 def test_workspace_adoption_normalizes_legacy_seed_before_pure_save(
     qtbot, tmp_path, test_data, manager_context
 ) -> None:
@@ -1156,10 +1206,10 @@ def test_workspace_adoption_normalizes_legacy_seed_before_pure_save(
         xr.testing.assert_identical(node.data_for_role("source"), test_data + 1)
         manifest = _current_workspace_manifest(path)
         assert manifest["nodes"][0]["payload_object_id"] == object_id
+        attrs = _current_workspace_payload_attrs(path)
+        assert _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR not in attrs
         saved_spec = json.loads(
-            _current_workspace_payload_attrs(path)[
-                _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
-            ]
+            attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR]
         )
         assert saved_spec == spec.model_dump(mode="json")
         revision_ids = manager._provenance_revisions.revision_ids

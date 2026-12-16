@@ -1611,15 +1611,15 @@ def test_manager_workspace_figure_sources_save_as_references(
 
         tree = manager._workspace_controller.saving._to_datatree()
         try:
-            ds = typing.cast(
-                "xr.DataTree", tree[f"figures/{figure_uid}/tool"]
-            ).to_dataset(inherit=False)
+            figure = typing.cast("xr.DataTree", tree[f"figures/{figure_uid}/tool"])
+            ds = figure.to_dataset(inherit=False)
             references = json.loads(
                 ds.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR]
             )
 
             assert _persistence_constants.SAVED_TOOL_DATA_NAME in references
             assert "second" in references
+            assert all("source" not in ref for ref in references.values())
             assert ds[_persistence_constants.SAVED_TOOL_DATA_NAME].size == 0
             assert ds["second"].size == 0
             assert workspace_arrays._workspace_dataset_can_write_h5py(ds)
@@ -1652,13 +1652,25 @@ def test_manager_workspace_figure_sources_save_as_references(
             )
             assert saved_ds is not None
             assert "second" in saved_ds
+            assert (
+                FigureComposerTool._saved_tool_data_references(saved_ds) == references
+            )
 
             manager.remove_all_tools()
             qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
 
+            # Older writers repeated each source name inside its reference.
+            references[_persistence_constants.SAVED_TOOL_DATA_NAME]["source"] = "first"
+            references["second"]["source"] = "second"
+            figure.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
+                references
+            )
             assert manager._from_datatree(
                 tree, replace=True, mark_dirty=False, select=False
             )
+            legacy = _materialized_figure_tool(manager, figure_uid)
+            xr.testing.assert_identical(legacy.source_data()["first"], first)
+            xr.testing.assert_identical(legacy.source_data()["second"], second)
             manager.remove_all_tools()
             qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
             assert manager._workspace_controller.loading._load_workspace_file(
@@ -1780,6 +1792,7 @@ def test_manager_workspace_save_repairs_embedded_figure_sources(
             references = FigureComposerTool._saved_tool_data_references(saved)
             assert len(references) == 2
             for reference in references.values():
+                assert "source" not in reference
                 source_node = manager._tool_graph.nodes[reference["node_uid"]]
                 assert reference["node_snapshot_token"] == source_node.snapshot_token
             assert saved.attrs["tool_state"] == saved_states[uid]

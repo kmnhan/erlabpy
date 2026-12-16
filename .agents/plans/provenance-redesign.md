@@ -140,7 +140,8 @@ to run again before its saved output can update.
 Section 36 compares performance and memory with the pre-redesign Manager.
 Section 37 identifies duplicate fields and shows which records still
 protect copied calculations, saved results and code approval.
-The default workspace format remains unchanged.
+Section 38 removes two duplicate fields from new writes. The workspace
+schema version remains unchanged.
 
 ## Milestones
 
@@ -1622,12 +1623,12 @@ executes the selected Python and sends the structured steps to a fresh
 Manager after the first one closes. The other omission checks below used
 temporary files or writers. They do not change the workspace format.
 
-#### Candidates for smaller records
+#### Decisions on smaller records
 
-| New writes to consider | Evidence and limit |
+| Change | Evidence and limit |
 | --- | --- |
-| Omit `source` inside a Figure Composer `manager_node` reference. | The [figure writer](../../src/erlab/interactive/_figurecomposer/_tool.py) and [repair code](../../src/erlab/interactive/imagetool/manager/_workspace/_figure_repair.py) repeat the name. The recipe and variable key identify the source. The [resolver](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py) needs the node ID, data role and snapshot token. Keep those checks. The independent fit parameter snapshot stays fixed until the user refreshes the figure. |
-| Write one ImageTool history attribute. | The [workspace writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py) writes the same JSON to `manager_node_provenance_spec` and `itool_provenance_spec`. Keep the latter for ImageTool. Read both spellings from older files. Preserve the existing precedence and approval checks if they differ. Removing both hid all three history rows before the window opened. |
+| Omit `source` inside new Figure Composer `manager_node` references. Completed in section 38. | The recipe and variable key identify the source. The independent fit parameter snapshot stays fixed until the user refreshes the figure. |
+| Write one ImageTool history attribute. Completed in section 38. | Older writers repeated the same JSON in `manager_node_provenance_spec` and `itool_provenance_spec`. Removing both hid all three history rows before the window opened. |
 | Omit a node's `current_revision_id` only when the saved graph restores the same ImageTool source. | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) binds both source and displayed revisions on restore. The duplicate fixture kept independent parents after import, another save and Refresh. Loading just the interpolation kept both input IDs. The [older importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) still uses the saved revision ID to match a captured source. Keep the runtime binding. |
 | Omit `manager_node_source_state` and `manager_node_source_auto_update` only on children that retain their recipe. | The [wrapper](../../src/erlab/interactive/imagetool/manager/_wrapper.py) reads stale state and Auto from the graph. Fresh and stale MeshTool children retained their settings and updated separately. A child that uses an editor callback still needs its own state. Check exports that leave out the recipe first. |
 
@@ -1651,9 +1652,9 @@ one change to the writer. The Manager history attribute was omitted in
 as controls. Both runs passed. Omitting the Thin description instead
 made the clipboard test fail with five planes instead of three.
 
-A save that changed only metadata dropped
-the duplicate attribute from the active manifest, reused all five payload
-objects and reopened with the same history without reading a checkpoint.
+A save that changed only metadata dropped the duplicate attribute from
+the active manifest and reused all five payload objects. The workspace
+reopened with the same history without reading a checkpoint.
 The mixed script example kept the same approval data after removing the
 duplicate, opening a hidden window and saving again.
 
@@ -1669,19 +1670,61 @@ the same probes as modules inside each revision's archive. All five ran
 against both revisions. Repository-wide mypy, Ruff, the package import
 check and the test partition check passed.
 
+### 38. One ImageTool history and shorter figure references
+
+New workspace saves use `itool_provenance_spec` for both the ImageTool
+window and the Manager. The [writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+applies the same rule to visible windows, hidden windows and DataTree
+exports. For a reused array, the [manifest update](../../src/erlab/interactive/imagetool/manager/_workspace/_format.py)
+removes the old Manager copy without decoding unrelated attributes or
+rewriting the array. The original HDF5 object and older generations can
+still contain both copies. The active manifest supplies the current history.
+
+The [reader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+accepts either name. If an older file contains both, a valid Manager
+history still takes precedence. An invalid Manager value falls back to
+the ImageTool value. [Code approval](../../src/erlab/interactive/imagetool/manager/_workspace/_trust.py)
+checks both saved descriptions independently of that choice. An import
+with conflicting scripts cannot use the earlier signature to run code.
+Revision descriptions and live source selections remain separate.
+
+[Figure Composer](../../src/erlab/interactive/_figurecomposer/_tool.py)
+and [workspace repair](../../src/erlab/interactive/imagetool/manager/_workspace/_figure_repair.py)
+omit the repeated `source` name in new `manager_node` references. The
+recipe identifies the primary source. Each additional array uses its
+variable name. The node ID, data role and snapshot token still identify
+the correct data. Older references with the extra name remain readable.
+
+#### Verification
+
+- The [save tests](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
+  cover identical, conflicting and invalid older copies. The
+  [approval tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py)
+  check the signature before and after a hidden window opens and deny
+  execution after a conflicting import. The [figure tests](../../tests/interactive/imagetool/manager/figurecomposer/test_manager_gallery.py)
+  cover primary and additional sources, older references and repair.
+- A hidden Thin and Aggregate result from `f21c9e08e` reopened and saved
+  with no checkpoint reads. Its encoded manifest attributes went from
+  3,523 to 2,704 bytes. The payload object ID stayed the same. Both this
+  branch and the previous commit reopened and refreshed the result.
+  These sizes describe the attributes of one result only.
+- Six [workspace cycles](../../scripts/benchmarks/provenance/persistence.py)
+  included a failed save and retry in each cycle. No tracked signal arrays,
+  jobs or cached revision arrays remained after close.
+- All 895 local cases passed on PyQt6, including all seven cases with
+  released workspaces. Ruff, repository-wide mypy, the package import
+  and test partition checks and all 243 local links in this plan passed.
+
 ### Next work
 
-1. Remove the repeated source name from new Figure Composer references
-   in both the writer and the repair path. Keep reading older references.
-   Test primary and additional sources, missing inputs and stale snapshots.
-2. Write one ImageTool history attribute. Check visible, hidden and reused
-   payloads, old files with either or both attributes, selected imports,
-   Paste and signed code. A metadata change must not copy an array.
-3. Treat the source revision ID and child update settings separately.
-   Require a matching saved graph entry for the ID and a retained recipe
-   for the settings. Check graph-free exports, filtered inputs, callbacks
-   and mixed imports before omitting either.
-4. Move the remaining history and approval readers in section 37 before
+1. Omit a node's `current_revision_id` only if the saved graph restores
+   the same ImageTool source. Keep the displayed revision distinct.
+   Test filtered inputs, selected imports, collisions with an older copy
+   and exports without a graph.
+2. Omit the child update settings only when the saved recipe restores
+   stale state and Auto. Keep the settings for callbacks. Check partial
+   exports and a second save after Refresh.
+3. Move the remaining history and approval readers in section 37 before
    changing revision metadata. Keep the section 35 fixtures and check
    the affected section 36 workloads before switching defaults.
 

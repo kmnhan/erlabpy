@@ -2998,9 +2998,9 @@ def test_manager_provenance_reorder_dialog_is_transactional(
         )
 
         tree = manager._workspace_controller.saving._to_datatree()
-        saved_spec = json.loads(
-            tree["0/imagetool"].attrs["manager_node_provenance_spec"]
-        )
+        attrs = tree["0/imagetool"].attrs
+        assert "manager_node_provenance_spec" not in attrs
+        saved_spec = json.loads(attrs["itool_provenance_spec"])
         assert [step["operation"]["op"] for step in saved_spec["steps"]] == [
             "normalize",
             "assign_attrs",

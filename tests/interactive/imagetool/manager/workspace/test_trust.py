@@ -80,8 +80,10 @@ from tests.interactive.imagetool.manager.helpers import (
     show_legacy_script_result,
 )
 from tests.interactive.imagetool.manager.workspace._support import (
+    _current_workspace_manifest,
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
+    _edit_current_workspace_payload_attrs,
     _request_workspace_save_as_and_wait,
     add_source_childtool,
 )
@@ -2468,6 +2470,54 @@ def test_workspace_code_trust_manifest_includes_live_python_provenance(
     assert manifest.entries[0].feature == "erlab.provenance.script-code"
 
 
+def test_signed_imagetool_history_checks_conflicting_legacy_copy(
+    tmp_path, manager_context, monkeypatch
+) -> None:
+    monkeypatch.setattr(workspace_trust, "workspace_path_is_trusted", lambda _: False)
+    workspace = tmp_path / "history.itws"
+    data = xr.DataArray(np.arange(3.0), dims="x", name="data")
+    code = "derived = data + 1"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=_script_source(code),
+            replay_source_data=data,
+            show=False,
+        )
+        original = current_workspace_code_trust_manifest(manager)
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+
+    manager_key = _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+    itool_key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    assert manager_key not in _current_workspace_payload_attrs(workspace)
+    saved = workspace_code_trust_manifest(_current_workspace_manifest(workspace))
+    assert saved.entries == original.entries
+    with manager_context() as manager:
+        assert _load_workspace(manager, workspace)
+        assert manager._node_for_target(0).imagetool is None
+        assert current_workspace_code_trust_manifest(manager).entries == saved.entries
+        manager.get_imagetool(0)
+        assert current_workspace_code_trust_manifest(manager).entries == saved.entries
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+
+    # An older file can contain two different scripts at the same location.
+    # The Manager copy wins on load, but both must pass the approval check.
+    other = "derived = data + 99"
+    with _edit_current_workspace_payload_attrs(workspace) as attrs:
+        attrs[manager_key] = attrs[itool_key]
+        attrs[itool_key] = attrs[itool_key].replace(code, other)
+    changed = workspace_code_trust_manifest(_current_workspace_manifest(workspace))
+    assert {entry.code for entry in changed.entries} == {code, other}
+    with manager_context() as manager:
+        assert _load_workspace(manager, workspace, replace=False)
+        assert not document_trust_is_trusted(manager._workspace_state.code_trust)
+        manager.get_imagetool(0)
+        assert current_workspace_code_trust_manifest(manager).entries == saved.entries
+        controller = manager._workspace_controller
+        assert controller.issue_code_execution_capability(saved.entries) is None
+
+
 def test_workspace_manifest_deduplicates_saved_imagetool_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3074,7 +3124,7 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         controller.saving._save_workspace_document(workspace)
         saved = json.loads(
             _current_workspace_payload_attrs(workspace, "2")[
-                _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+                _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
             ]
         )
         assert saved["steps"][0]["operation"]["op"] == "script_code"
@@ -3101,7 +3151,7 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         manager._workspace_controller.saving._save_workspace_document(workspace)
         saved = json.loads(
             _current_workspace_payload_attrs(workspace, "2")[
-                _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+                _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
             ]
         )
         assert saved["steps"][0]["operation"]["op"] == "concat"

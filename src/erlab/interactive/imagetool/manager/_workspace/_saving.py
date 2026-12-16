@@ -30,7 +30,6 @@ from erlab._provenance._document import GraphDocument
 from erlab._provenance._files import _serialize_loader_kwargs
 from erlab.interactive import _persistence_constants, _qt_state
 from erlab.interactive._code_trust import document_trust_has_trusted_lineage
-from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool.manager._widgets import (
     _strip_workspace_modified_placeholder,
 )
@@ -40,9 +39,8 @@ from erlab.interactive.imagetool.manager._wrapper import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
-    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive._options.schema import WorkspaceCompressionMode
     from erlab.interactive.imagetool.manager._extensions._models import (
         _WorkspaceScriptRequirement,
@@ -62,20 +60,6 @@ from erlab.interactive.imagetool.manager._workspace._format import (
 
 logger = logging.getLogger(__name__)
 _WORKSPACE_SAVE_SUFFIX_ERROR = "ImageTool workspace documents must be saved as .itws"
-
-
-def _set_imagetool_provenance_attrs(
-    attrs: MutableMapping[typing.Any, typing.Any], spec: ToolProvenanceSpec | None
-) -> None:
-    encoded = None if spec is None else json.dumps(spec.model_dump(mode="json"))
-    for key in (
-        _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR,
-        _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,
-    ):
-        if encoded is None:
-            attrs.pop(key, None)
-        else:
-            attrs[key] = encoded
 
 
 @dataclass(frozen=True)
@@ -593,7 +577,7 @@ class _WorkspaceSaver:
         persistence = node.persistence_view()
         provenance_spec = persistence.provenance_spec
         if kind == "imagetool":
-            _set_imagetool_provenance_attrs(ds.attrs, provenance_spec)
+            workspace_format._set_imagetool_provenance_attrs(ds.attrs, provenance_spec)
         else:
             ds.attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
         if isinstance(node, _ImageToolWrapper) and node.source_input_ndim is not None:
@@ -1294,7 +1278,9 @@ class _WorkspaceSaver:
         attrs["itool_name"] = node.name
         attrs["itool_title"] = node.name
 
-        _set_imagetool_provenance_attrs(attrs, node.persistence_provenance_spec)
+        workspace_format._set_imagetool_provenance_attrs(
+            attrs, node.persistence_provenance_spec
+        )
 
         if isinstance(node, _ImageToolWrapper):
             if node.source_input_ndim is None:
@@ -1849,36 +1835,9 @@ class _WorkspaceSaver:
                         serialized_dataset_ids.add(id(dataset))
             if attrs_payload is not None:
                 if kind == "imagetool" and not needs_current_attrs:
-                    provenance_spec = node.persistence_provenance_spec
-                    provenance_attrs: dict[str, typing.Any] = {}
-                    _set_imagetool_provenance_attrs(provenance_attrs, provenance_spec)
-                    for key in (
-                        _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR,
-                        _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,
-                    ):
-                        encoded_key = _serialization.encode_attr_key(key)
-                        current = next(
-                            (
-                                item[1]
-                                for item in attrs_payload
-                                if item[0] == encoded_key
-                            ),
-                            None,
-                        )
-                        expected = (
-                            _serialization.encode_attr_value(provenance_attrs[key])
-                            if key in provenance_attrs
-                            else None
-                        )
-                        if current != expected:
-                            attrs = workspace_format._restore_workspace_manifest_attrs(
-                                attrs_payload
-                            )
-                            _set_imagetool_provenance_attrs(attrs, provenance_spec)
-                            attrs_payload = workspace_format._workspace_manifest_attrs(
-                                attrs
-                            )
-                            break
+                    attrs_payload = workspace_format._reused_imagetool_manifest_attrs(
+                        attrs_payload, node.persistence_provenance_spec
+                    )
                 entry["payload_attrs"] = attrs_payload
 
             if can_reuse_object:

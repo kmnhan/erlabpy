@@ -28,6 +28,7 @@ NONE_TOOL_DATA_NAME = "<none-value>"
 
 # ImageTool and Manager provenance metadata.
 MANAGER_LIVE_SOURCE_SPEC_ATTR = "manager_node_live_source_spec"
+# Older workspaces can store a separate Manager copy of ImageTool history.
 MANAGER_PROVENANCE_SPEC_ATTR = "manager_node_provenance_spec"
 ITOOL_PROVENANCE_SPEC_ATTR = "itool_provenance_spec"
 

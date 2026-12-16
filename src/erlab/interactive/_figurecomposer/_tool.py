@@ -4969,7 +4969,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             return None
         payload: dict[str, typing.Any] = {
             "kind": "manager_node",
-            "source": source.name,
             "node_uid": source.node_uid,
         }
         if source.node_snapshot_token is not None:

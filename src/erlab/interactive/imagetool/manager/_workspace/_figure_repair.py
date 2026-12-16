@@ -330,7 +330,6 @@ class _WorkspaceFigureRepair:
                     stored = None
                 references[variable_name] = {
                     "kind": "manager_node",
-                    "source": source.name,
                     "node_uid": source.node_uid,
                     "node_snapshot_token": source_node.snapshot_token,
                     "data_role": source.data_role,

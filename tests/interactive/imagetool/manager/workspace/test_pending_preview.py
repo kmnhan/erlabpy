@@ -75,6 +75,7 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
             wrapper
         )
         assert attrs["itool_name"] == "pending-name"
+        assert "manager_node_provenance_spec" not in attrs
         assert attrs["manager_node_note"] == "remember this"
         assert attrs["manager_node_kind"] == "imagetool"
         assert attrs["manager_node_source_input_ndim"] == 2

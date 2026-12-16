@@ -239,6 +239,34 @@ def _workspace_payload_attrs_h5py(
         return workspace_arrays._h5py_attrs_to_dict(obj.attrs)
 
 
+def _workspace_imagetool_history(
+    attrs: Mapping[typing.Any, typing.Any], *, has_graph: bool
+) -> ToolProvenanceSpec | None:
+    # Older files can have two different histories. Keep the Manager's
+    # precedence here. Approval inspects both in the original manifest.
+    parse = parse_tool_provenance_spec if has_graph else parse_legacy_history
+    for key in (
+        _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR,
+        _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,
+    ):
+        raw = attrs.get(key)
+        if raw is None:
+            continue
+        try:
+            spec = parse(json.loads(raw))
+        except Exception:
+            logger.warning(
+                "Ignoring invalid %s for node %s",
+                key,
+                attrs.get("manager_node_uid"),
+                exc_info=True,
+            )
+            continue
+        if spec is not None:
+            return spec
+    return None
+
+
 def _workspace_provenance_file_stems(
     spec: ToolProvenanceSpec | None,
 ) -> tuple[str, ...]:
@@ -1175,33 +1203,13 @@ class _WorkspaceLoader:
     ) -> int | str:
         with _workspace_load_stage(profiler, "imagetool metadata restore"):
             uid = ds.attrs.get("manager_node_uid")
-            provenance_spec = ds.attrs.get(
-                _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
-            )
             live_source_spec = ds.attrs.get(
                 _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR
             )
             live_source_binding = ds.attrs.get("manager_node_live_source_binding")
-            parse_provenance_spec = parse_tool_provenance_spec
-            parse_history = (
-                parse_legacy_history
-                if self._incoming_graph is None
-                else parse_provenance_spec
+            parsed_provenance_spec = _workspace_imagetool_history(
+                ds.attrs, has_graph=self._incoming_graph is not None
             )
-            parsed_provenance_spec = None
-            if provenance_spec is not None:
-                try:
-                    provenance_payload = typing.cast(
-                        "Mapping[str, typing.Any]",
-                        json.loads(provenance_spec),
-                    )
-                    parsed_provenance_spec = parse_history(provenance_payload)
-                except Exception:
-                    logger.warning(
-                        "Ignoring invalid saved manager provenance for node %s",
-                        uid,
-                        exc_info=True,
-                    )
             parsed_source_spec = None
             if live_source_spec is not None:
                 try:
@@ -1210,7 +1218,7 @@ class _WorkspaceLoader:
                         json.loads(live_source_spec),
                     )
                     parsed_source_spec = require_live_source_spec(
-                        parse_provenance_spec(source_payload)
+                        parse_tool_provenance_spec(source_payload)
                     )
                 except Exception:
                     logger.warning(
@@ -1233,15 +1241,6 @@ class _WorkspaceLoader:
                         uid,
                         exc_info=True,
                     )
-            if parsed_provenance_spec is None:
-                saved_itool_spec = ds.attrs.get(
-                    _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
-                )
-                if saved_itool_spec is not None:
-                    with contextlib.suppress(TypeError, ValueError):
-                        parsed_provenance_spec = parse_history(
-                            json.loads(saved_itool_spec)
-                        )
             seed_id = None
             if (
                 _persistence_constants.WORKSPACE_REPLAY_SOURCE_BLOB_NAME in ds
@@ -1259,11 +1258,9 @@ class _WorkspaceLoader:
             )
             if parsed_provenance_spec is not None:
                 ds = ds.copy(deep=False)
-                saved_spec = json.dumps(parsed_provenance_spec.model_dump(mode="json"))
-                ds.attrs[_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR] = (
-                    saved_spec
+                workspace_format._set_imagetool_provenance_attrs(
+                    ds.attrs, parsed_provenance_spec
                 )
-                ds.attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = saved_spec
             saved_uid = self._workspace_saved_uid_from_dataset(ds)
             kwargs: dict[str, typing.Any] = {
                 "uid": (

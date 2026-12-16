@@ -2545,7 +2545,6 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             "manager_node_snapshot_token",
             "manager_node_source_snapshot_token",
             "manager_node_added_at",
-            "manager_node_provenance_spec",
             "manager_node_source_input_ndim",
             "manager_node_watched_varname",
             "manager_node_watched_uid",
@@ -2557,6 +2556,7 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             "manager_node_source_state",
             "manager_node_source_auto_update",
         } <= set(root_payload)
+        assert "manager_node_provenance_spec" not in root_payload
         assert root_payload["manager_node_watched_connected"] is False
         assert root_payload["manager_node_source_input_ndim"] == root_data.ndim
         assert root_payload["itool_state"]["filter_operation"] == (
