@@ -525,8 +525,14 @@ def test_fit_source_changes_discard_only_removed_component_input_errors(
         ),
     )
     qtbot.addWidget(tool)
-    _select_operation_rows(tool, (0,))
     editor = tool.operation_editor
+    _select_operation_rows(tool, (1,))
+    editor.select_section("fit_data")
+    _set_text(editor.current_page, "figureComposerFitPlotDataMarkersize", "-1")
+    other_operation = tool.tool_status.operations[1]
+    assert editor.has_input_error(other_operation)
+
+    _select_operation_rows(tool, (0,))
     editor.select_section("fit_components")
     page = _component_page(editor, "peak_")
     _set_text(page, "figureComposerFitPlotComponentLineLinewidth", "invalid")
@@ -535,14 +541,7 @@ def test_fit_source_changes_discard_only_removed_component_input_errors(
     _set_text(page, "figureComposerFitPlotComponentLineLinewidth", "invalid")
     editor.select_section("fit_data")
     _set_text(editor.current_page, "figureComposerFitPlotDataLinewidth", "invalid")
-    color = editor.current_page.findChild(
-        QtWidgets.QLineEdit, "figureComposerFitPlotDataColor"
-    )
-    editor.record_input_error(color.parentWidget(), FigureComposerInputError("color"))
-    other_operation = tool.tool_status.operations[1]
-    editor.set_input_errors(
-        editor._input_errors | {other_operation.operation_id: {"unrelated": "error"}}
-    )
+    _set_text(editor.current_page, "figureComposerFitPlotDataAlpha", "1.5")
     editor.select_section("sources")
     _activate_combo(
         editor.source_controls, "figureComposerFitPlotSourceCombo", "edc_fit"
@@ -568,18 +567,23 @@ def test_fit_source_changes_discard_only_removed_component_input_errors(
     assert set(editor._input_errors[operation.operation_id]) == {
         "figureComposerFitPlotComponentLine:bg_:Linewidth",
         "figureComposerFitPlotDataLinewidth",
-        "figureComposerFitPlotDataColor",
+        "figureComposerFitPlotDataAlpha",
     }
-    assert editor._input_errors[other_operation.operation_id] == {"unrelated": "error"}
+    assert set(editor._input_errors[other_operation.operation_id]) == {
+        "figureComposerFitPlotDataMarkersize"
+    }
     assert editor.has_input_error(tool.tool_status.operations[0])
     editor.select_section("fit_components")
     page = _component_page(editor, "bg_")
     _set_text(page, "figureComposerFitPlotComponentLineLinewidth", "2")
     editor.select_section("fit_data")
     _set_text(editor.current_page, "figureComposerFitPlotDataLinewidth", "2")
-    _set_text(editor.current_page, "figureComposerFitPlotDataColor", "red")
+    _set_text(editor.current_page, "figureComposerFitPlotDataAlpha", "0.7")
     assert not editor.has_input_error(tool.tool_status.operations[0])
-    editor.clear_input_errors((other_operation.operation_id,))
+    _select_operation_rows(tool, (1,))
+    editor.select_section("fit_data")
+    _set_text(editor.current_page, "figureComposerFitPlotDataMarkersize", "4")
+    assert not editor.has_input_error(other_operation)
     _render(tool)
 
 

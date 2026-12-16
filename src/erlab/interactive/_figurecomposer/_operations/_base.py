@@ -122,12 +122,6 @@ def _empty_source_editor(
     return
 
 
-def _empty_code_lines(
-    _tool: FigureComposerTool, _operation: FigureOperationState
-) -> list[str]:
-    return []
-
-
 def _no_invalid_target(
     _context: FigureRecipeContext, _operation: FigureOperationState
 ) -> bool:
@@ -136,9 +130,3 @@ def _no_invalid_target(
 
 def _uses_no_source_section(_operation: FigureOperationState) -> bool:
     return False
-
-
-def _empty_section_summary(
-    _tool: FigureComposerTool, _key: str, _operation: FigureOperationState
-) -> str:
-    return ""

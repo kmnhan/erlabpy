@@ -969,7 +969,6 @@ def test_figure_composer_plot_slices_panel_helpers_cover_style_contract(
     assert plot_slices_model._panel_line_kw_argument(tool, operation) == [
         [{"linewidth": 1.5, "color": "red"}, {"linewidth": 1.5, "color": "blue"}]
     ]
-    assert plot_slices_model._has_panel_line_kw_overrides(tool, operation)
     norm_argument = plot_slices_model._panel_norm_argument(tool, operation)
     assert isinstance(norm_argument, list)
     assert plot_slices_codegen._panel_norm_uses_matplotlib_colors(tool, operation)

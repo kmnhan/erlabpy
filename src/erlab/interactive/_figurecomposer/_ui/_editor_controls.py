@@ -53,23 +53,6 @@ class EditorControlAdapter(abc.ABC):
     def set_mixed(self, mixed: bool) -> None:
         """Put the control into or out of its mixed-value presentation."""
 
-    def mixed_row_widget(
-        self, *, mixed: bool, parent: QtWidgets.QWidget | None = None
-    ) -> QtWidgets.QWidget:
-        """Return the widget that should be inserted into a form row."""
-        if not mixed:
-            return self.widget
-        container = QtWidgets.QWidget(parent or self.widget.parentWidget())
-        layout = QtWidgets.QHBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        marker = QtWidgets.QLabel(MIXED_VALUES_TEXT, container)
-        marker.setObjectName("figureComposerMixedValueMarker")
-        marker.setEnabled(False)
-        layout.addWidget(self.widget, 1)
-        layout.addWidget(marker)
-        return container
-
 
 class LineEditControlAdapter(EditorControlAdapter):
     """Adapter for single-line text edits."""

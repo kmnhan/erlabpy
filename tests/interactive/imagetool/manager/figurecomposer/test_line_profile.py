@@ -2888,9 +2888,6 @@ def test_figure_composer_label_helper_edges() -> None:
     assert figurecomposer_labels.label_coord_placeholder_name("") == "field"
     assert figurecomposer_labels.label_coord_placeholder_name("1 eV") == "_1_eV"
     assert figurecomposer_labels.label_coord_placeholder_name("class") == "class_"
-    assert figurecomposer_labels._explicit_field_names("{{x}} {sample_temp:.1f}") == {
-        "sample_temp"
-    }
 
     profile = xr.DataArray(
         [1.0],
@@ -2908,6 +2905,9 @@ def test_figure_composer_label_helper_edges() -> None:
     assert context["number"] == 3
     assert context["source"] == "map"
     assert context["sample_temp"] == 20.0
+    assert figurecomposer_labels.labels_from_text(
+        "{{x}} {sample_temp:.1f}", (context,)
+    ) == ("{x} 20.0",)
     assert context["value"] == 20.0
     spaced_profile = xr.DataArray(
         [1.0],
