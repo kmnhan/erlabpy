@@ -898,8 +898,9 @@ class _WorkspaceSaver:
         # The saved graph already selected the reachable revisions. A console
         # expression alone must not keep an extra checkpoint in the workspace.
         graph_ids: Collection[str] = ()
-        if graph.entry_ids:
-            saved = GraphDocument.capture(graph).model_dump(mode="json")
+        document = GraphDocument.capture(graph) if graph.entry_ids else None
+        if document is not None:
+            saved = document.model_dump(mode="json")
             manifest["operation_graph"] = saved
             graph_ids = saved["revisions"]
             # The graph binds both ImageTool roles on restore. A filter can
@@ -915,10 +916,9 @@ class _WorkspaceSaver:
         revision_records = workspace_revisions.workspace_records(
             self._manager, graph_ids
         )
-        manifest["provenance_revisions"] = [
-            workspace_revisions.revision_manifest_entry(record)
-            for record in revision_records
-        ]
+        manifest["provenance_revisions"] = (
+            workspace_revisions.revision_manifest_entries(revision_records, document)
+        )
         return manifest, revision_records
 
     def _workspace_metadata_snapshot(self) -> dict[str, typing.Any]:

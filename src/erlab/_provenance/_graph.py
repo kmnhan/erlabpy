@@ -107,40 +107,22 @@ class _StoredRevision:
     display_filter: DisplayFilter | None = None
 
     def display_applications(self, view: DisplayFilter) -> tuple[Application, ...]:
-        """Read the actual display steps, including any axis changes around the filter.
+        current = self
 
-        The window can have closed or consumed this display. Follow recorded
-        inputs only, without opening a checkpoint or using pending bindings.
-        """
+        def parent(key: str) -> Application | None:
+            nonlocal current
+            stored = next(
+                (p for p in current.parents if p.record.revision_id == key), None
+            )
+            if stored is None or not isinstance(stored.record.producer, Application):
+                return None
+            current = stored
+            return stored.record.producer
+
         result = self.record.producer
         if not isinstance(result, Application):
             return ()
-        if type(result.operation) is type(view.operation):
-            return (result,)
-        from erlab._provenance._operations import TransposeOperation
-
-        restore = result.operation
-        if not isinstance(restore, TransposeOperation) or restore.dims is None:
-            return ()
-        current = self
-        steps = [result]
-        for _ in range(2):
-            key = steps[-1].inputs[0][1]
-            parent = next(
-                (p for p in current.parents if p.record.revision_id == key), None
-            )
-            if parent is None or not isinstance(parent.record.producer, Application):
-                return ()
-            steps.append(parent.record.producer)
-            current = parent
-        _, filtered, setup = steps
-        if (
-            not isinstance(setup.operation, TransposeOperation)
-            or setup.operation.dims != view.input_dims
-            or type(filtered.operation) is not type(view.operation)
-        ):
-            return ()
-        return setup, filtered, result
+        return recorded_display(result, view, parent)
 
     def restore_display(self, previous: _StoredRevision) -> None:
         """Keep the filter layout when replaying a display consumed by Replace."""
@@ -576,6 +558,32 @@ def _group_members(
     if not is_unary_group(tuple(map(operation, members))):
         return ()
     return tuple(members)
+
+
+def recorded_display(
+    result: Application,
+    view: DisplayFilter,
+    lookup: Callable[[str], Application | None],
+) -> tuple[Application, ...]:
+    """Read an accepted filter and any axis changes around it from recorded edges."""
+    if type(result.operation) is type(view.operation):
+        return (result,)
+    from erlab._provenance._operations import TransposeOperation
+
+    restore = result.operation
+    if not isinstance(restore, TransposeOperation) or restore.dims is None:
+        return ()
+    filtered = lookup(result.inputs[0][1])
+    if filtered is None or type(filtered.operation) is not type(view.operation):
+        return ()
+    setup = lookup(filtered.inputs[0][1])
+    if (
+        setup is None
+        or not isinstance(setup.operation, TransposeOperation)
+        or setup.operation.dims != view.input_dims
+    ):
+        return ()
+    return setup, filtered, result
 
 
 def recorded_group(

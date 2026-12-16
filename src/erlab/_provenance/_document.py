@@ -9,7 +9,13 @@ from graphlib import TopologicalSorter
 import pydantic
 
 from erlab._provenance._checkpoint import FileVersion  # noqa: TC001 - Pydantic field
-from erlab._provenance._graph import DisplayFilter, ProvenanceGraph, _StoredRevision
+from erlab._provenance._graph import (
+    DisplayFilter,
+    ProvenanceGraph,
+    _group_members,
+    _StoredRevision,
+    recorded_display,
+)
 from erlab._provenance._model import (
     FileReplayCall,
     ProvenanceHashable,
@@ -125,6 +131,62 @@ class GraphDocument(_Record):
     revisions: dict[_Id, _Revision]
     entries: dict[_Id, _Entry]
     closed: dict[_Id, dict[_Id, _Id]]
+
+    def _application(self, key: str) -> Application | None:
+        """Read the recorded call before the importer assigns new IDs."""
+        saved = self.revisions.get(key)
+        if saved is None or saved.calculation is None or saved.recipe is None:
+            return None
+        call = self.calculations[saved.calculation]
+        if not isinstance(call, _Call):
+            return None
+        return Application(
+            call.operation,
+            saved.operands,
+            ExecutionSettings.from_options(call.options),
+            origins=tuple(InputOrigin(*origin) for origin in saved.origins),
+        )
+
+    def history_applications(self, key: str) -> tuple[Application, ...]:
+        """Read a saved step, edit group or display without a checkpoint or window."""
+        result = self._application(key)
+        if result is None:
+            return ()
+        view = self.revisions[key].view
+        if view is not None:
+            return recorded_display(
+                result,
+                DisplayFilter(view.operation, view.dims, result.execution),
+                self._application,
+            )
+        # Only the final member describes the complete group. Earlier
+        # revisions carry their own single step for a direct reference.
+        marker = result.operation.group
+        if marker is None or marker.index != marker.size - 1:
+            return (result,)
+
+        # This read precedes validation of the complete graph on import.
+        seen = {key}
+
+        def previous(member: tuple[str, Application]) -> tuple[str, Application] | None:
+            current, applied = member
+            recipe = self.revisions[current].recipe
+            inputs = () if recipe is None else self.recipes[recipe].inputs
+            if not inputs or inputs[0][1][0] != "earlier":
+                return None
+            parent = applied.inputs[0][1]
+            if parent in seen:
+                raise ValueError("Cycle in recorded operation group")
+            seen.add(parent)
+            step = self._application(parent)
+            return None if step is None else (parent, step)
+
+        return tuple(
+            step
+            for _, step in _group_members(
+                (key, result), lambda item: item[1].operation, previous
+            )
+        )
 
     def file_calls(self) -> Iterator[FileReplayCall]:
         for calculation in self.calculations:

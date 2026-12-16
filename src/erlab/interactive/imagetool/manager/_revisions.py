@@ -238,6 +238,43 @@ def _imported_input_labels(spec: ToolProvenanceSpec | None) -> _InputLabels:
     return tuple(labels)
 
 
+def describe_applications(
+    applications: tuple[Application, ...],
+    name: str,
+    labels: Mapping[str, _InputLabel],
+    has_provenance: Callable[[str], bool],
+) -> ToolProvenanceSpec:
+    """Describe a calculation from its recorded inputs in the live or saved graph."""
+    application = applications[0]
+    inputs = []
+    bindings = {}
+    for origin, parent in application.recorded_inputs():
+        slot = origin.slot
+        label = labels.get(slot) or _InputLabel(slot, slot, None)
+        item = ScriptInput(
+            name=label.name,
+            label=label.label,
+            node_uid=origin.entry_id,
+            node_snapshot_token=label.snapshot,
+            revision_id=parent,
+            resolved_revision_id=parent,
+            follow_source=origin.entry_id is not None,
+            data_role=origin.role,
+            provenance_from_revision=has_provenance(parent),
+        )
+        inputs.append(item)
+        if slot != "data":
+            bindings[slot] = item.name
+    return recipe(
+        ReplayStep(operation=application.operation, input_bindings=bindings),
+        *(ReplayStep(operation=member.operation) for member in applications[1:]),
+        start_label=applications[-1].operation.derivation_label(),
+        active_name=name,
+        script_inputs=inputs,
+        primary_input=inputs[0].name,
+    )
+
+
 class _ProvenanceRevisionStore:
     def __init__(self) -> None:
         self._records: dict[str, _ProvenanceRevision] = {}
@@ -758,38 +795,14 @@ class _ProvenanceRevisionStore:
         labels: Mapping[str, _InputLabel],
     ) -> ToolProvenanceSpec:
         """Use the same recorded edges for the history panel and saved descriptions."""
-        application = applications[0]
         graph = self._graph() if self._graph is not None else None
-        inputs = []
-        bindings = {}
-        for origin, parent in application.recorded_inputs():
-            slot = origin.slot
-            label = labels.get(slot) or _InputLabel(slot, slot, None)
-            item = ScriptInput(
-                name=label.name,
-                label=label.label,
-                node_uid=origin.entry_id,
-                node_snapshot_token=label.snapshot,
-                revision_id=parent,
-                resolved_revision_id=parent,
-                follow_source=origin.entry_id is not None,
-                data_role=origin.role,
-                provenance_from_revision=self.has_provenance(parent)
-                or (
-                    graph is not None and graph.history_output_name(parent) is not None
-                ),
+
+        def has_provenance(key: str) -> bool:
+            return self.has_provenance(key) or (
+                graph is not None and graph.history_output_name(key) is not None
             )
-            inputs.append(item)
-            if slot != "data":
-                bindings[slot] = item.name
-        return recipe(
-            ReplayStep(operation=application.operation, input_bindings=bindings),
-            *(ReplayStep(operation=member.operation) for member in applications[1:]),
-            start_label=applications[-1].operation.derivation_label(),
-            active_name=name,
-            script_inputs=inputs,
-            primary_input=inputs[0].name,
-        )
+
+        return describe_applications(applications, name, labels, has_provenance)
 
     def history_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None:
         """Keep portable inputs inline and follow local references by revision ID."""

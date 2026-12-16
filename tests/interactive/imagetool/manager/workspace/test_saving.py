@@ -36,6 +36,7 @@ from erlab._provenance._model import (
     full_data,
     parse_tool_provenance_spec,
     script,
+    stamp_operation_group,
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
@@ -46,6 +47,7 @@ from erlab._provenance._operations import (
     QSelAggregationOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
+    ThinOperation,
 )
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import FigureComposerTool, FigureSourceState
@@ -690,9 +692,8 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         tool = itool(scan, manager=False, execute=False)
         index = manager.add_imagetool(tool, show=False)
         uid = manager._node_for_target(index).uid
-        tool.slicer_area._accept_display_filter(
-            NormalizeOperation(dims=("y",), mode="min")
-        )
+        normalize = NormalizeOperation(dims=("y",), mode="min")
+        tool.slicer_area._accept_display_filter(normalize)
         filtered = manager._operations.graph.current_revision(uid)
         manager._operations.submit(
             QSelAggregationOperation(dims=("x",), func="mean"),
@@ -712,10 +713,17 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         store = manager._provenance_revisions
         assert graph.is_virtual(filtered)
         assert not store.has_data(filtered)
+        assert store.application_history(filtered).operations == (normalize,)
 
         # Import must leave the original filter under graph ownership.
         manifest = _current_workspace_manifest(path)
         assert "current_revision_id" not in manifest["nodes"][0]
+        record = next(
+            item
+            for item in manifest["provenance_revisions"]
+            if item["revision_id"] == filtered
+        )
+        assert "provenance_spec" not in record
         with monkeypatch.context() as patch:
             patch.setattr(
                 graph, "data", lambda key: pytest.fail(f"Read {key} during import")
@@ -727,6 +735,88 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         assert graph.is_virtual(filtered)
         assert store.is_graph_owned(filtered)
         assert not store.has_data(filtered)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_workspace_reuses_graph_history_on_import_and_resave(
+    manager_context, tmp_path, grouped
+) -> None:
+    scan = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5),
+        coords={"x": np.arange(3), "y": np.arange(4), "z": np.arange(5)},
+        name="scan",
+    )
+    path = tmp_path / "profile.itws"
+    resaved = tmp_path / "resaved.itws"
+    thin = ThinOperation(mode="per_dim", factors={"z": 2})
+    mean = QSelAggregationOperation(dims=("x",), func="mean")
+    if grouped:
+        thin, mean = stamp_operation_group((thin, mean), kind="thin_and_average")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        result = manager._operations.submit(
+            thin,
+            {"data": Follow(source.uid, "source")},
+            then=(mean,),
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="profile",
+        )
+        graph = manager._operations.graph
+        result_id = graph.source_revision(result)
+        thin_id = graph.revision(result_id).producer.inputs[0][1]
+        source_id = graph.source_revision(source.uid)
+        label = source.display_text
+        token = source.source_snapshot_token
+        manager.get_imagetool(result).hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+
+        # The original Manager still holds the full descriptions when it
+        # imports the same revisions from the smaller workspace.
+        assert controller.loading._load_workspace_file(
+            path, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        imported = manager._node_for_target(3)
+        manager.get_imagetool(2).slicer_area.replace_source_data(scan + 100)
+        graph.refresh(imported.uid)
+        xr.testing.assert_identical(
+            imported.current_source_data(), (scan + 100).thin(z=2).qsel.mean("x")
+        )
+        assert graph.source_revision(result) == result_id
+
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        store = manager._provenance_revisions
+        last = store.application_history(result_id)
+        assert last.active_name == "profile"
+        if grouped:
+            assert last.operations == (thin, mean)
+            first = last
+        else:
+            assert last.operations == (mean,)
+            assert last.replay_inputs[0].revision_id == thin_id
+            first = store.application_history(thin_id)
+            assert first.operations == (thin,)
+        operand = first.replay_inputs[0]
+        assert operand.revision_id == source_id
+        assert (operand.label, operand.node_snapshot_token) == (label, token)
+        controller.saving._save_workspace_document(resaved)
+
+    for saved in (path, resaved):
+        manifest = _current_workspace_manifest(saved)
+        records = {
+            item["revision_id"]: item for item in manifest["provenance_revisions"]
+        }
+        assert records[source_id]["checkpoint_object_id"] is not None
+        assert records[thin_id]["checkpoint_object_id"] is None
+        assert "provenance_spec" not in records[thin_id]
+        assert "provenance_spec" not in records[result_id]
+        assert records[result_id]["source_owner_uid"] == result
+        assert records[thin_id]["input_labels"]["data"] == ["data", label, token]
+        assert records[result_id]["output_alias"] == "profile"
 
 
 def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
@@ -779,18 +869,24 @@ def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
         qtbot.wait_until(lambda: graph.is_stale(uids[-1]))
         workspace = tmp_path / "shared.itws"
         manager._workspace_controller.saving._save_workspace_document(workspace)
+        manifest = _current_workspace_manifest(workspace)
         records = {
-            record["revision_id"]: record
-            for record in _current_workspace_manifest(workspace)["provenance_revisions"]
+            entry["revision_id"]: entry for entry in manifest["provenance_revisions"]
         }
+        saved_graph = manifest["operation_graph"]
+        calls = saved_graph["calculations"]
+        serialized = operation.model_dump(mode="json")
         for index, revision in enumerate(ids[2:], start=2):
-            spec = parse_tool_provenance_spec(records[revision]["provenance_spec"])
-            assert [item.resolved_revision_id for item in spec.replay_inputs] == ids[
-                index - 2 : index
+            assert "provenance_spec" not in records[revision]
+            step = saved_graph["revisions"][revision]
+            assert step["operands"] == [
+                ["data", ids[index - 2]],
+                ["target", ids[index - 1]],
             ]
-            assert spec.operations == (operation,)
-        serialized = json.dumps([records[key]["provenance_spec"] for key in ids])
-        assert serialized.count('"op": "interpolate_from_input"') == applications
+            assert calls[step["calculation"]]["operation"] == serialized
+        assert (
+            sum(call.get("operation") == serialized for call in calls) == applications
+        )
 
         assert manager._workspace_controller.loading._load_workspace_file(
             workspace, replace=True, associate=True, mark_dirty=False, select=False

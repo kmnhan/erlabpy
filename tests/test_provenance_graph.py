@@ -2116,6 +2116,25 @@ def test_group_membership_follows_recorded_steps_on_each_branch(graph):
         graph.change_history([HistoryChange("end", end, "delete")])
 
 
+def test_saved_group_rejects_a_cycle_before_graph_restore(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._model import stamp_operation_group
+    from erlab._provenance._operations import IselOperation, RenameOperation
+
+    select, rename = stamp_operation_group(
+        (IselOperation(kwargs={"x": slice(1, None)}), RenameOperation(name="tail")),
+        kind="selection",
+    )
+    graph.add_source("scan", xr.DataArray(np.arange(4), dims="x"))
+    graph.submit({"result": Recipe.bind(select, Follow("scan"))}, then=(rename,))
+    key = graph.current_revision("result")
+    payload = GraphDocument.capture(graph).model_dump(mode="json")
+    payload["revisions"][key]["operands"][0][1] = key
+    document = GraphDocument.model_validate(payload)
+    with pytest.raises(ValueError, match="Cycle in recorded operation group"):
+        document.history_applications(key)
+
+
 def test_reload_from_memory_keeps_the_source_checkpoint(graph):
     a = graph.add_source("A", xr.DataArray(1))
     b = graph.derive("B", Recipe.bind(Scale(2), Follow("A")))

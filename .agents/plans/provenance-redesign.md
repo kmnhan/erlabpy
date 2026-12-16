@@ -172,6 +172,10 @@ different steps. Copied Python keeps the scans separate.
 Section 46 keeps input names, window labels and snapshots with the
 calculation that used them. Code review includes a closed script while
 a saved result still depends on it.
+Section 47 removes duplicate descriptions from the workspace revision
+table. The reader restores them before it compares revisions or assigns
+new window IDs. Descriptions that supply additional history or signed
+code stay in the file.
 
 ## Milestones
 
@@ -1665,7 +1669,7 @@ temporary files or writers. They do not change the workspace format.
 
 | Writer and saved information | Consequence of removal or required replacement |
 | --- | --- |
-| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 45 read transforms, groups, accepted display filters and named inputs from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Section 46 records input labels separately. Keep descriptions that supply a calculation, a selection or a signed code location. Section 47 checks which other descriptions the writer can omit. |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 45 read transforms, groups, accepted display filters and named inputs from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Section 46 records input labels separately. Section 47 omits exact duplicates and keeps descriptions that supply a calculation, a selection or a signed code location. |
 | [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
 | Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
 | [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
@@ -2181,12 +2185,75 @@ replay cases and 1,874 Manager, console and workspace cases. Qt tests
 used PyQt6. CI covers both bindings. Ruff, mypy, package imports, the
 test partition and all 324 local links in this plan passed.
 
-### Next work
+### 47. Smaller workspace revision records
 
-**Phase 47.** Stop writing a revision description only when the graph and
-saved input labels reproduce its history and all signed code locations
-remain intact. Check the section 35 fixtures and the affected section 36
-workloads before switching defaults.
+Thin a scan along `z`, take the mean along `x` and save the result as
+`profile`. The workspace used to repeat both operations in the revision
+table. The saved graph already identifies each calculation and its inputs.
+The table now supplies the names, labels, snapshots and checkpoint
+references. On import, each copy can follow its own scan and still show
+the original calculation.
+
+- **Save.** The [writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+  omits `provenance_spec` from a revision only if the
+  [shared conversion](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py)
+  reproduces its serialized description exactly and the description
+  owns no signed code. An explicit null still means the revision has no
+  description. A workspace without a graph keeps its descriptions.
+  The window history and array storage format are unchanged.
+- **Reopen and import.** The [graph document](../../src/erlab/_provenance/_document.py)
+  reads the recorded inputs before the Manager assigns new IDs. A group
+  uses the same membership and order checks as live history. A display
+  filter includes its source and any axis changes around the filter.
+  The reader restores the descriptions in memory before comparing shared
+  revisions. This lets the original Manager import its own saved file.
+  A different calculation under the same ID still fails the comparison.
+- **Code approval.** A filter over a stored script can have its own signed
+  copy of that script. Both locations stay in the file. The
+  [approval tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py)
+  remove the signed filter description and verify that reopening fails
+  before the Manager installs a window or a revision.
+
+In a chain of five interpolations, each result used the previous two
+windows. The revision table contained seven records. Omitting the five
+duplicate descriptions reduced its compact JSON from 6,729 to 1,945
+bytes. Reopening and saving again gave the same sizes. This comparison
+excludes arrays and window settings. The
+[save tests](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
+check the direct input revisions and execute the copied Python.
+
+The section 36 persistence probe ran six cycles after warm-up in each
+of six processes per version. We alternated the versions and reversed
+the starting order halfway through. Each time below is the median of
+the six process medians. Each memory value is the median of the six
+process peaks. Parentheses give the range across processes.
+
+| Measurement | Phase 46 | Phase 47 |
+| --- | ---: | ---: |
+| Save (ms) | 107.10 (102.82–109.36) | 106.94 (104.23–111.82) |
+| Reopen (ms) | 309.59 (302.79–318.20) | 313.14 (302.51–322.29) |
+| Refresh (ms) | 11.30 (10.77–12.00) | 11.76 (10.97–12.28) |
+| Retry (ms) | 29.88 (28.76–31.56) | 29.76 (28.85–30.70) |
+| Peak resident memory (MiB) | 507.28 (485.42–606.22) | 507.05 (500.12–511.84) |
+
+Both versions released all 144 tracked signal arrays. No jobs or cached
+revision arrays remained after close. The graph probe visited five inputs
+and ran four calculations at both 1,000 and 10,000 entries. Capturing the
+32 GiB scan read no signal chunks. Selecting one 16 MiB plane read four.
+
+Local checks passed for 4,095 distinct cases. The 1,610 workspace cases
+included all 12 checks of released files. Five other file tests require
+Linux or Windows and were skipped on macOS. Qt tests used PyQt6. CI
+covers both bindings. Ruff, mypy, package imports, the test partition
+and all 329 local links in this plan passed.
+
+### Remaining compatibility work
+
+The writer still keeps file and tool descriptions, older scripts with
+inline selections and descriptions that differ from the graph. The
+in-memory copies still support partial imports, transfers and older
+readers. Before removing one, check the last consumer after its source
+window closes.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.

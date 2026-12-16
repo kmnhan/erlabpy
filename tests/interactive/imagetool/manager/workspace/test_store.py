@@ -18,8 +18,9 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from erlab._provenance import ProvenanceGraph
+from erlab._provenance import Follow, ProvenanceGraph, Recipe
 from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -35,6 +36,7 @@ from erlab._provenance._operations import (
     IselOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
+    ThinOperation,
 )
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import itool
@@ -566,7 +568,9 @@ def test_revision_import_validates_saved_output_names():
     def restore(record, *, legacy=False):
         manifest = {"provenance_revisions": [record]}
         if not legacy:
-            manifest["operation_graph"] = {}
+            manifest["operation_graph"] = GraphDocument.capture(
+                ProvenanceGraph()
+            ).model_dump(mode="json")
         workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
 
     restore(entry)
@@ -599,7 +603,12 @@ def test_revision_input_labels_round_trip_and_conflicts():
     def restore():
         workspace_revisions.restore_revision_store(
             restored,
-            {"operation_graph": {}, "provenance_revisions": [entry]},
+            {
+                "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
+                    mode="json"
+                ),
+                "provenance_revisions": [entry],
+            },
             "incoming.itws",
         )
 
@@ -630,7 +639,9 @@ def test_revision_input_labels_round_trip_and_conflicts():
 def test_revision_import_rejects_invalid_input_labels(labels):
     registry = _ProvenanceRevisionStore()
     manifest = {
-        "operation_graph": {},
+        "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
+            mode="json"
+        ),
         "provenance_revisions": [
             {"revision_id": "scan"},
             {"revision_id": "aligned", "input_labels": labels},
@@ -643,8 +654,6 @@ def test_revision_import_rejects_invalid_input_labels(labels):
 
 @pytest.mark.parametrize("slot", ["data", "unknown"])
 def test_revision_input_labels_must_match_the_graph(slot):
-    from erlab._provenance import Follow, Recipe
-    from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import InterpolationFromInputOperation
 
     graph = ProvenanceGraph()
@@ -675,6 +684,43 @@ def test_revision_input_labels_must_match_the_graph(slot):
             document=document,
         )
     assert not registry.revision_ids
+
+
+def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts():
+    graph = ProvenanceGraph()
+    graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))
+    thin = ThinOperation(mode="per_dim", factors={"x": 2})
+    graph.derive("result", Recipe.bind(thin, Follow("scan")))
+    key = graph.current_revision("result")
+    document = GraphDocument.capture(graph)
+    registry = _ProvenanceRevisionStore()
+    registry.bind_graph(graph)
+    spec = registry.application_history(key)
+    registry.add(revision_id=key, spec=spec)
+    record = registry.get(key)
+    compact = workspace_revisions.revision_manifest_entries((record,), document)
+    assert "provenance_spec" not in compact[0]
+
+    # The graph records the same operation, but it cannot supply a custom label.
+    other = spec.model_copy(update={"start_label": "Thin the reference scan"})
+    (complete,) = workspace_revisions.revision_manifest_entries(
+        (_ProvenanceRevision(key, other),), document
+    )
+    assert complete["provenance_spec"] == other.model_dump(mode="json")
+
+    payload = document.model_dump(mode="json")
+    manifest = {"operation_graph": payload, "provenance_revisions": compact}
+    workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
+    # The same ID must still reject a different recorded calculation.
+    index = payload["revisions"][key]["calculation"]
+    payload["calculations"][index]["operation"] = ThinOperation(
+        mode="per_dim", factors={"x": 3}
+    ).model_dump(mode="json")
+    with pytest.raises(
+        ValueError, match="Conflicting workspace provenance revision ID"
+    ):
+        workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
+    assert registry.get(key) == record
 
 
 def test_completed_save_does_not_restore_released_refresh_checkpoint():

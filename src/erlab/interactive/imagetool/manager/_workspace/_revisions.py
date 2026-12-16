@@ -9,11 +9,17 @@ from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 
 from erlab._provenance._code import _validate_active_name
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._migration import parse_legacy_history
-from erlab._provenance._model import parse_tool_provenance_spec
+from erlab._provenance._model import (
+    compose_full_provenance,
+    full_data,
+    parse_tool_provenance_spec,
+)
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._provenance._trust import (
+    provenance_operation_requires_code_trust,
     provenance_requires_code_trust,
 )
 from erlab.interactive.imagetool.manager._revisions import (
@@ -27,6 +33,7 @@ from erlab.interactive.imagetool.manager._revisions import (
     _script_input_revision_ids,
     _spec_revision_ids,
     _transform_output_alias,
+    describe_applications,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
@@ -45,8 +52,8 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
-    from erlab._provenance._document import GraphDocument
     from erlab._provenance._graph import ProvenanceGraph
+    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
@@ -186,17 +193,24 @@ def _read_input_labels(
     return tuple(labels)
 
 
-def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any]:
+def revision_manifest_entry(
+    record: _ProvenanceRevision, *, from_graph: bool = False
+) -> dict[str, typing.Any]:
     spec = record.provenance_spec
     entry: dict[str, typing.Any] = {
         "revision_id": record.revision_id,
         "checkpoint_object_id": (
             record.checkpoint_object_id if record.checkpoint is not None else None
         ),
-        "provenance_spec": (None if spec is None else spec.model_dump(mode="json")),
         "primary_revision_id": record.primary_revision_id,
         "source_owner_uid": record.source_owner_uid,
     }
+    # An explicit null is a checkpoint without a description. An absent
+    # field delegates the description to the saved calculation.
+    if not from_graph:
+        entry["provenance_spec"] = (
+            None if spec is None else spec.model_dump(mode="json")
+        )
     if not record.primary_checkpoint_required:
         entry["primary_checkpoint_required"] = False
     if record.output_alias is not None:
@@ -206,6 +220,102 @@ def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any
             slot: list(label) for slot, label in record.input_labels
         }
     return entry
+
+
+def _graph_description(
+    document: GraphDocument,
+    record: _ProvenanceRevision,
+    descriptions: Mapping[str, ToolProvenanceSpec | None],
+) -> ToolProvenanceSpec | None:
+    """Reproduce the compatibility description from the recorded calculation."""
+    key = record.revision_id
+    steps = document.history_applications(key)
+    if not steps:
+        return None
+    if document.revisions[key].view is not None:
+        # A display includes its source script. Rebuilding it must never add
+        # a signed code location that was absent during workspace review.
+        source = steps[0].inputs[0][1]
+        spec = compose_full_provenance(
+            descriptions.get(source), full_data(*(step.operation for step in steps))
+        )
+        return None if provenance_requires_code_trust(spec) else spec
+
+    # A direct recipe has no seed code or inline sources. Only operations
+    # can own code here. Referenced inputs keep their own signed locations.
+    name = record.output_alias or steps[-1].operation._recorded_output_name()
+    if name is None or any(
+        provenance_operation_requires_code_trust(step.operation) for step in steps
+    ):
+        return None
+    return describe_applications(
+        steps, name, dict(record.input_labels), descriptions.__contains__
+    )
+
+
+def revision_manifest_entries(
+    records: tuple[_ProvenanceRevision, ...], document: GraphDocument | None
+) -> list[dict[str, typing.Any]]:
+    """Omit only descriptions that the workspace reader reproduces exactly."""
+    if document is None:
+        return [revision_manifest_entry(record) for record in records]
+    descriptions = {
+        row.revision_id: row.provenance_spec
+        for row in records
+        if row.provenance_spec is not None
+    }
+    entries = []
+    for record in records:
+        spec = record.provenance_spec
+        from_graph = False
+        if spec is not None and record.revision_id in document.revisions:
+            projected = _graph_description(document, record, descriptions)
+            # Compare the persisted values, including serialized NaNs.
+            from_graph = (
+                projected is not None
+                and projected.model_dump_json() == spec.model_dump_json()
+            )
+        entries.append(revision_manifest_entry(record, from_graph=from_graph))
+    return entries
+
+
+def _restore_graph_descriptions(
+    records: dict[str, _ProvenanceRevision],
+    omitted: set[str],
+    document: GraphDocument,
+) -> None:
+    """Resolve original IDs before conflict checks, partial imports and rebinding."""
+    descriptions = {
+        key: row.provenance_spec
+        for key, row in records.items()
+        if row.provenance_spec is not None or key in omitted
+    }
+
+    def restore(key: str) -> None:
+        record = records[key]
+        spec = _graph_description(document, record, descriptions)
+        if spec is None:
+            raise ValueError(
+                "Cannot restore workspace history from the recorded calculation"
+            )
+        descriptions[key] = spec
+        records[key] = replace(record, provenance_spec=spec)
+
+    # Direct recipes need only input IDs. A display also needs the complete
+    # source description, including any previously accepted filter.
+    displays: TopologicalSorter[str] = TopologicalSorter()
+    for key in omitted:
+        if document.revisions[key].view is None:
+            restore(key)
+            continue
+        displays.add(key)
+        steps = document.history_applications(key)
+        if steps:
+            parent = steps[0].inputs[0][1]
+            if parent in omitted and document.revisions[parent].view is not None:
+                displays.add(key, parent)
+    for key in displays.static_order():
+        restore(key)
 
 
 def revision_object_writes(
@@ -334,21 +444,24 @@ def _validate_producer_references(
         raise ValueError("Cycle in workspace provenance revision producers") from exc
 
 
-def restore_revision_store(
+def _read_revision_records(
     store: _ProvenanceRevisionStore,
     manifest: Mapping[str, typing.Any],
     path: str | os.PathLike[str],
     *,
     document: GraphDocument | None = None,
     source_access: Callable[[str | os.PathLike[str]], object] | None = None,
-) -> None:
+) -> dict[str, _ProvenanceRevision]:
     entries = manifest.get("provenance_revisions", [])
     if not isinstance(entries, list):
         raise TypeError("Workspace provenance revisions must be a list")
-    staged = store.stage()
-    checkpoint_upgrades: dict[str, _RevisionCheckpointSource] = {}
-    legacy = manifest.get("operation_graph") is None
+    graph = manifest.get("operation_graph")
+    legacy = graph is None
+    if document is None and graph is not None:
+        document = GraphDocument.model_validate(graph)
     parse_history = parse_legacy_history if legacy else parse_tool_provenance_spec
+    records: dict[str, _ProvenanceRevision] = {}
+    omitted: set[str] = set()
     for entry in entries:
         if not isinstance(entry, Mapping):
             raise TypeError("Workspace provenance revision must be an object")
@@ -389,21 +502,52 @@ def restore_revision_store(
             )
         elif legacy:
             labels = _imported_input_labels(spec)
-        existing = staged.get(revision_id) or store.get(revision_id)
+        if (
+            document is not None
+            and revision_id in document.revisions
+            and "provenance_spec" not in entry
+        ):
+            omitted.add(revision_id)
+        if revision_id in records:
+            raise ValueError("Conflicting workspace provenance revision ID")
+        records[revision_id] = _ProvenanceRevision(
+            revision_id,
+            spec,
+            primary_revision_id=primary,
+            source_owner_uid=source_owner_uid,
+            checkpoint=None if source is None else _RevisionCheckpoint(source),
+            primary_checkpoint_required=primary_checkpoint_required,
+            output_alias=output_alias,
+            input_labels=labels,
+        )
+    if omitted and document is not None:
+        _restore_graph_descriptions(records, omitted, document)
+    return records
+
+
+def restore_revision_store(
+    store: _ProvenanceRevisionStore,
+    manifest: Mapping[str, typing.Any],
+    path: str | os.PathLike[str],
+    *,
+    document: GraphDocument | None = None,
+    source_access: Callable[[str | os.PathLike[str]], object] | None = None,
+) -> None:
+    """Validate and merge the incoming revision table as a single transaction."""
+    records = _read_revision_records(
+        store, manifest, path, document=document, source_access=source_access
+    )
+    staged = store.stage()
+    checkpoint_upgrades: dict[str, _RevisionCheckpointSource] = {}
+    # Drop each parsed record as soon as the store owns its settings.
+    while records:
+        revision_id, record = records.popitem()
+        source = None if record.checkpoint is None else record.checkpoint.source
+        existing = store.get(revision_id)
         if existing is not None:
             existing_metadata = revision_manifest_entry(existing)
-            loaded_metadata = revision_manifest_entry(
-                _ProvenanceRevision(
-                    revision_id,
-                    spec,
-                    primary_revision_id=primary,
-                    source_owner_uid=source_owner_uid,
-                    checkpoint=None if source is None else _RevisionCheckpoint(source),
-                    primary_checkpoint_required=primary_checkpoint_required,
-                    output_alias=output_alias,
-                    input_labels=labels,
-                )
-            )
+            loaded_metadata = revision_manifest_entry(record)
+            checkpoint_id = loaded_metadata["checkpoint_object_id"]
             # A saved refresh may keep only metadata for a revision that another
             # workspace still uses as an exact input. Import can restore that data,
             # but must never discard an existing checkpoint or change its recipe.
@@ -418,14 +562,14 @@ def restore_revision_store(
                 checkpoint_upgrades[revision_id] = source
             continue
         staged.add(
-            spec=spec,
+            spec=record.provenance_spec,
             revision_id=revision_id,
-            primary_revision_id=primary,
-            source_owner_uid=source_owner_uid,
+            primary_revision_id=record.primary_revision_id,
+            source_owner_uid=record.source_owner_uid,
             source=source,
-            primary_checkpoint_required=primary_checkpoint_required,
-            output_alias=output_alias,
-            input_labels=labels,
+            primary_checkpoint_required=record.primary_checkpoint_required,
+            output_alias=record.output_alias,
+            input_labels=record.input_labels,
         )
     _validate_producer_references(staged, store)
     store.merge(staged)

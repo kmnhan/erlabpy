@@ -1693,9 +1693,18 @@ class _ManagedOperations:
                 update,
             )
             track_revision(key)
+            # An intermediate group member can use the final result name.
+            alias = None
+            if (
+                isinstance(revision.producer, Application)
+                and projection.active_name
+                != revision.producer.operation._recorded_output_name()
+            ):
+                alias = projection.active_name
             self.revisions.add(
                 revision_id=key,
                 spec=projection,
+                output_alias=alias,
                 source_owner_uid=uid,
                 graph_owned=True,
                 input_labels=labels,

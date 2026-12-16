@@ -325,8 +325,67 @@ def test_workspace_review_follows_saved_node_order(tmp_path, manager_context):
         assert workspace_code_trust_manifest(_current_workspace_manifest(path)) == live
 
 
+def test_workspace_review_keeps_script_signed_on_filtered_revision(
+    tmp_path, manager_context
+):
+    from erlab._provenance._operations import GaussianFilterOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "filtered-script.itws"
+    data = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    code = "derived = data + 1"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=_script_source(code),
+            replay_source_data=data,
+            show=False,
+        )
+        node = manager._node_for_target(0)
+        node.slicer_area.apply_filter_operation(
+            GaussianFilterOperation(sigma={"x": 0.5})
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2)
+        graph = manager._operations.graph
+        display_id = graph.current_revision(node.uid)
+        assert graph.has_display_filter(display_id)
+        # The graph can reproduce the filter, but its saved description
+        # also signs the source script at this revision's own location.
+        live = current_workspace_code_trust_manifest(manager)
+        assert any(
+            entry.location.startswith(f"revisions/{display_id}/provenance/")
+            and entry.code == code
+            for entry in live.entries
+        )
+        manager._workspace_controller.saving._save_workspace_document(path)
+        saved = _current_workspace_manifest(path)
+        assert workspace_code_trust_manifest(saved) == live
+
+    with manager_context() as manager:
+        assert _load_workspace(manager, path)
+        assert current_workspace_code_trust_manifest(manager) == live
+
+    # A missing description requests reconstruction. The loader must not
+    # recreate the script at a location absent from the saved review.
+    display = next(
+        record
+        for record in saved["provenance_revisions"]
+        if record["revision_id"] == display_id
+    )
+    del display["provenance_spec"]
+    assert workspace_code_trust_manifest(saved) != live
+    _publish_workspace_manifest(path, saved)
+    with manager_context() as manager:
+        with pytest.raises(ValueError, match="workspace history"):
+            _load_workspace(manager, path)
+        assert not manager._provenance_revisions.revision_ids
+        assert not manager._tool_graph.nodes
+
+
+@pytest.mark.parametrize("omit_node_history", [False, True])
 def test_workspace_review_keeps_closed_script_and_pending_fit(
-    tmp_path, manager_context, monkeypatch
+    tmp_path, manager_context, monkeypatch, omit_node_history
 ):
     from erlab._provenance import Follow, Recipe
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
@@ -367,16 +426,21 @@ def test_workspace_review_keeps_closed_script_and_pending_fit(
         )
         manager._workspace_controller.saving._save_workspace_document(path)
 
-    # A graph calculation needs no repeated description to retain its producers.
-    with _edit_current_workspace_payload_attrs(path, "1") as attrs:
-        attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
-        attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
     saved = _current_workspace_manifest(path)
-    for record in saved["provenance_revisions"]:
-        if record["revision_id"] == result_id:
-            record["provenance_spec"] = None
-    _publish_workspace_manifest(path, saved)
+    revisions = {
+        record["revision_id"]: record for record in saved["provenance_revisions"]
+    }
+    # The recorded addition has no executable content. Its closed source
+    # still owns the signed script, even with a different fit pending.
+    assert "provenance_spec" not in revisions[result_id]
+    assert revisions[script_id]["provenance_spec"] is not None
     assert workspace_code_trust_manifest(saved) == live
+    if omit_node_history:
+        # Review also works when only the graph refers to the closed source.
+        with _edit_current_workspace_payload_attrs(path, "1") as attrs:
+            attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
+            attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+        assert workspace_code_trust_manifest(_current_workspace_manifest(path)) == live
 
     def unexpected_read(*_args):
         pytest.fail("Code review read a workspace checkpoint")
