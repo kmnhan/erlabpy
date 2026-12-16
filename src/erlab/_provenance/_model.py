@@ -616,14 +616,22 @@ def _operation_is(operation: ToolProvenanceOperation, *operation_names: str) -> 
     return getattr(operation, "op", None) in operation_names
 
 
+class _UnknownOperation(ValueError):
+    """Distinguish a missing operation from invalid arguments to a known one."""
+
+    def __init__(self, op: str) -> None:
+        self.operation = op
+        super().__init__(
+            f"Unknown provenance operation {op!r}; "
+            f"expected one of {sorted(_OPERATION_TYPES)}"
+        )
+
+
 def _operation_type(op: str) -> type[ToolProvenanceOperation]:
     _ensure_operation_catalog_loaded()
     operation_type = _OPERATION_TYPES.get(op)
     if operation_type is None:
-        raise ValueError(
-            f"Unknown provenance operation {op!r}; "
-            f"expected one of {sorted(_OPERATION_TYPES)}"
-        )
+        raise _UnknownOperation(op)
     return operation_type
 
 

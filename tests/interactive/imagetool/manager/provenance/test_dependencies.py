@@ -20,7 +20,14 @@ import erlab.interactive.imagetool.manager._dependency as manager_dependency
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab._provenance import Application, FileLoad, Follow, ProvenanceGraph
+from erlab._provenance import (
+    Application,
+    EarlierStep,
+    FileLoad,
+    Follow,
+    Pin,
+    ProvenanceGraph,
+)
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -38,7 +45,9 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
+    BoxcarFilterOperation,
     GaussianFilterOperation,
+    InterpolationFromInputOperation,
     InterpolationOperation,
     IselOperation,
     QSelAggregationOperation,
@@ -87,6 +96,7 @@ from tests.interactive.imagetool.manager.helpers import (
 )
 from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_execution,
+    _legacy_two_input_spec,
     _seed_fit2d_param_results,
     _set_selection_point,
     _set_selection_range,
@@ -7659,18 +7669,21 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         source = manager._node_for_target(0)
-        spec = script(
-            IselOperation(kwargs={"x": slice(1, 3)}),
-            start_label="Select two rows",
-            active_name="selected",
-            primary_input="data",
-            script_inputs=(
-                manager._lineage_controller._script_input_for_node(source, name="data"),
-            ),
-        )
-        manager.add_imagetool(
-            itool(cut, manager=False, execute=False), show=False, provenance_spec=spec
-        )
+        shared = manager._lineage_controller._script_input_for_node(source, name="data")
+        for dim in scan.dims:
+            indexer = {dim: slice(1, 3)}
+            spec = script(
+                IselOperation(kwargs=indexer),
+                start_label=f"Select two {dim} values",
+                active_name="selected",
+                primary_input="data",
+                script_inputs=(shared,),
+            )
+            manager.add_imagetool(
+                itool(scan.isel(indexer), manager=False, execute=False),
+                show=False,
+                provenance_spec=spec,
+            )
         controller = manager._workspace_controller
         older = tmp_path / "older.itws"
         assert "operation_graph" not in controller.saving._workspace_manifest()
@@ -7678,18 +7691,27 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
         assert controller.loading._load_workspace_file(
             older, replace=False, associate=False, mark_dirty=True, select=False
         )
+        graph = manager._operations.graph
+        imported, selected, sibling = (manager._node_for_target(i) for i in (3, 4, 5))
+        for child in (selected, sibling):
+            assert graph.has_recipe(child.uid)
+            assert graph.followed_entries(child.uid) == {imported.uid}
+            producer = graph.revision(graph.current_revision(child.uid)).producer
+            assert isinstance(producer, Application)
+            assert producer.inputs == (("data", graph.current_revision(imported.uid)),)
         tools = ToolsNamespace(manager)
-        tools.itool(tools[3] + 1, manager=True, execute=False)
-        tools[2].replace(scan + 10)
+        tools.itool(tools[selected.index] + 1, manager=True, execute=False)
+        tools[imported.index].replace(scan + 10)
         combined = tmp_path / "combined.itws"
-        manager._node_for_target(3).hide()
+        selected.hide()
+        sibling.hide()
         controller.saving._save_workspace_document(combined)
         assert controller.loading._load_workspace_file(
             combined, replace=True, associate=True, mark_dirty=False, select=False
         )
         graph = manager._operations.graph
-        imported, older_result, output = (
-            manager._node_for_target(i) for i in (2, 3, 4)
+        imported, older_result, sibling, output = (
+            manager._node_for_target(i) for i in (3, 4, 5, 6)
         )
         assert older_result.imagetool is None
         assert graph.live_sources(older_result.uid) == (imported.uid,)
@@ -7697,14 +7719,199 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
         assert graph.is_stale(output.uid)
         assert manager._operations.update(output.uid, reload=reload)
         assert not graph.is_stale(output.uid)
+        assert graph.is_stale(sibling.uid)
+        assert sibling.imagetool is None
         xr.testing.assert_equal(output.slicer_area.displayed_data, cut + 11)
         xr.testing.assert_equal(
             manager.get_imagetool(1).slicer_area.displayed_data, cut
         )
 
 
+@pytest.mark.parametrize("resolved", [False, True])
+def test_imported_filtered_input_keeps_live_and_detached_selections(
+    manager_context, tmp_path, resolved
+):
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(5, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(5.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    rows = IselOperation(kwargs={"x": slice(1, 4)})
+    columns = IselOperation(kwargs={"y": slice(0, 2)})
+    raw = scan.isel(x=slice(1, 4), y=slice(0, 2))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        source.slicer_area.apply_filter_operation(BoxcarFilterOperation(size={"y": 3}))
+        saved = source.slicer_area.displayed_data.isel(x=slice(1, 4), y=slice(0, 2))
+        assert not saved.equals(raw)
+        for detached in (None, source.uid):
+            item = manager._lineage_controller._script_input_for_node(
+                source,
+                name="data",
+                source_spec=selection(rows),
+                detached_input_uid=detached,
+            )
+            if resolved and detached is not None:
+                selected = source.slicer_area.displayed_data.isel(x=slice(1, 4))
+                selected_id = manager._provenance_revisions.add(selected)
+                item = item.model_copy(update={"resolved_revision_id": selected_id})
+            spec = script(
+                columns,
+                start_label="Select two columns",
+                active_name="selected",
+                primary_input="data",
+                script_inputs=(item,),
+            )
+            manager.add_imagetool(
+                itool(saved, manager=False, execute=False),
+                show=False,
+                provenance_spec=spec,
+            )
+        controller = manager._workspace_controller
+        path = tmp_path / "filtered.itws"
+        assert "operation_graph" not in controller.saving._workspace_manifest()
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source, live, pinned = (manager._node_for_target(i) for i in range(3))
+        graph = manager._operations.graph
+        assert not graph.has_recipe(live.uid)
+        (binding,) = live.provenance_spec.replay_inputs
+        assert binding.follow_source
+        assert binding.node_uid == source.uid
+        assert binding.data_role == "displayed"
+        assert graph.has_recipe(pinned.uid)
+        assert not graph.followed_entries(pinned.uid)
+        if resolved:
+            assert graph.entry(pinned.uid).recipe.inputs == (
+                ("data", Pin(selected_id)),
+            )
+        for result in (live, pinned):
+            window = manager.get_imagetool(result.index)
+            xr.testing.assert_identical(window.slicer_area.displayed_data, saved)
+
+        manager.get_imagetool(0).slicer_area.apply_filter_operation(
+            None, emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        assert manager.dependency_status_for_uid(live.uid) == "changed"
+        assert live.reload_source_data()
+        xr.testing.assert_identical(live.slicer_area.displayed_data, raw)
+        assert manager._operations.update(pinned.uid)
+        xr.testing.assert_identical(pinned.slicer_area.displayed_data, saved)
+
+
+def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
+    manager_context, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(6, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(6.0), "y": np.arange(4.0)},
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    grid = scan.isel(x=[1, 3, 4], y=[0, 2]).rename("grid")
+    changed = grid.assign_coords(x=[0.5, 1.5, 3.5])
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        spec = _legacy_two_input_spec(
+            manager,
+            (0, 1),
+            InterpolationFromInputOperation(),
+            active_name="interpolated",
+            detached_input_uid=source.uid,
+            input_names=("counts", "coordinates"),
+        )
+        # Replace Current pins the original scan. Only the grid follows a window.
+        old = scan.interp_like(grid).isel(x=slice(0, 2))
+        source.replace_with_detached_data(
+            old,
+            spec.append_operations(IselOperation(kwargs={"x": slice(0, 2)})),
+            replay_source_data=scan,
+        )
+        manager.get_imagetool(1).slicer_area.replace_source_data(changed)
+        manager._flush_idle_work(force=True)
+        assert manager.dependency_status_for_uid(source.uid) == "changed"
+        controller = manager._workspace_controller
+        older = tmp_path / "interpolation.itws"
+        assert "operation_graph" not in controller.saving._workspace_manifest()
+        controller.saving._save_workspace_document(older)
+        for replace in (True, False):
+            assert controller.loading._load_workspace_file(
+                older,
+                replace=replace,
+                associate=replace,
+                mark_dirty=not replace,
+                select=False,
+            )
+        graph = manager._operations.graph
+        for index in (0, 2):
+            result = manager._node_for_target(index)
+            target = manager._node_for_target(index + 1)
+            assert graph.has_recipe(result.uid)
+            assert graph.is_stale(result.uid)
+            assert graph.followed_entries(result.uid) == {target.uid}
+            bindings = [binding for _, binding, _ in graph.input_bindings(result.uid)]
+            assert isinstance(bindings[0], EarlierStep)
+            assert isinstance(bindings[1], Pin)
+            assert bindings[2] == Follow(target.uid)
+
+        combined = tmp_path / "combined.itws"
+        controller.saving._save_workspace_document(combined)
+        assert controller.loading._load_workspace_file(
+            combined, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        first, second = (manager._node_for_target(i) for i in (0, 2))
+        assert graph.is_stale(first.uid)
+        assert graph.is_stale(second.uid)
+        assert graph.current_revision(first.uid) != graph.current_revision(second.uid)
+        result_window = manager.get_imagetool(second.index)
+        tools = ToolsNamespace(manager)
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+
+        def check_result(target):
+            expected = scan.interp_like(target).isel(x=slice(0, 2))
+            xr.testing.assert_identical(
+                result_window.slicer_area.displayed_data, expected
+            )
+            inputs = {}
+
+            def checkpoint(key, _reserved):
+                name = f"input_{len(inputs)}"
+                inputs[name] = tools.checkpoint(key)
+                return name
+
+            monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+            manager._set_metadata_node(second)
+            manager._metadata_copy_full_action.trigger()
+            assert len(inputs) == 2
+            replay = _exec_generated_code(copied.pop(), inputs)
+            xr.testing.assert_identical(replay["interpolated"], expected)
+
+        check_result(grid)
+        assert manager._operations.update(second.uid)
+        assert not graph.is_stale(second.uid)
+        check_result(changed)
+        assert graph.is_stale(first.uid)
+        xr.testing.assert_identical(
+            manager.get_imagetool(0).slicer_area.displayed_data, old
+        )
+
+
 @pytest.mark.parametrize("command", ["refresh", "reload"])
-def test_graph_update_through_a_legacy_script(manager_context, qtbot, command):
+def test_graph_update_through_a_legacy_script(
+    manager_context, qtbot, command, tmp_path, monkeypatch
+):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
@@ -7716,6 +7923,13 @@ def test_graph_update_through_a_legacy_script(manager_context, qtbot, command):
             (0,),
             operation_label="Double",
             operation_code="derived = data_0 * 2",
+        )
+        controller = manager._workspace_controller
+        older = tmp_path / "recorded_code.itws"
+        assert "operation_graph" not in controller.saving._workspace_manifest()
+        controller.saving._save_workspace_document(older)
+        assert controller.loading._load_workspace_file(
+            older, replace=True, associate=True, mark_dirty=False, select=False
         )
         tools = ToolsNamespace(manager)
         tools.itool(tools[script_index] + 3, manager=True, execute=False)
@@ -7732,6 +7946,16 @@ def test_graph_update_through_a_legacy_script(manager_context, qtbot, command):
         assert graph.is_stale(legacy.uid)
         assert graph.is_stale(output.uid)
         assert graph.auto_blockers(output.uid) == {legacy.uid}
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                controller, "issue_code_execution_capability", lambda *_a, **_kw: None
+            )
+            assert not manager._operations.update(
+                output.uid, reload=command == "reload"
+            )
+        assert graph.is_stale(legacy.uid)
+        assert graph.is_stale(output.uid)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, data * 2 + 3)
         assert manager._operations.update(output.uid, reload=command == "reload")
         assert not graph.is_stale(output.uid)
         assert not graph.is_stale(legacy.uid)

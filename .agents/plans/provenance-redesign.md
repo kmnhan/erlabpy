@@ -47,6 +47,10 @@ If a calculation uses a file both directly and through an older script,
 Reload reads the file once for both branches. If the calculation fails or
 the user cancels, all three windows keep their previous data. A watched
 input contributes the last scan that the Manager accepted from the notebook.
+Opening an older workspace can recover a file load, a selection or a
+calculation with named inputs. The Manager uses saved values on open. A
+later Reload can read a changed file. Each imported copy follows its own
+windows.
 
 ## Migration status
 
@@ -97,6 +101,7 @@ selects its inputs and publishes the result?
 | Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
 | Console calculations | Operators, NumPy functions and supported xarray and ERLab calls use shared operations. | Each read captures a displayed revision. A result can use two revisions of the same window. |
 | Console publication | A window can receive an existing result, a recorded item assignment or an independent array. | A calculation opens or replaces a window without running again. A plain array starts a checkpoint. |
+| Older workspaces | Recover a calculation only from saved operations and identifiable inputs. | Save the recovered graph with the workspace. Keep explicit live inputs separate from the revisions used to produce the displayed data. |
 | Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
@@ -123,6 +128,7 @@ migrated paths. The Manager still exports compatibility records and accepts
 legacy inputs. Refresh and Reload stage older script and selection inputs
 with the requested graph result. Section 31 describes the publication
 boundary and the separate acceptance of background jobs.
+Section 32 covers recovery from workspaces that predate graph records.
 
 ## Milestones
 
@@ -1370,15 +1376,76 @@ provenance tests, 569 Manager and console tests, 80 derivative tests and
 need Linux or Windows. The HTML build, Ruff, mypy, package import check,
 test partition and local plan links passed.
 
+### 32. Recovering calculations from older workspaces (verified paths)
+
+Suppose you interpolate a scan onto a second window's grid and then crop
+the result. The grid changes before you save the workspace. On import,
+the crop still shows the values calculated with the old grid. Copy Full
+Code uses that grid. Refresh uses the new grid and keeps the original
+scan fixed. Importing the workspace twice gives each copy its own grid
+and result. Refreshing one copy leaves the other stale.
+
+- The [workspace loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+  reassigns colliding window and revision IDs before it restores the
+  dependencies. A saved graph takes precedence. For older documents,
+  the [importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py)
+  checks the recorded operations, input roles, revision IDs and snapshot
+  tokens. It processes parents first. Tree placement alone creates no edge.
+- The [conversion](../../src/erlab/_provenance/_migration.py) supplies
+  the same [document reader](../../src/erlab/_provenance/_document.py)
+  used for native graphs. An `Application` records the actual operands.
+  Its `Recipe` follows an explicit live window, pins a fixed input or
+  rebuilds an earlier step. A fixed input uses its resolved checkpoint if
+  one survives. Otherwise its recorded selection runs once on the raw input.
+  A fresh child with an explicit parent selection uses the graph for
+  subsequent updates. A stale child without its earlier parent revision
+  keeps its old binding.
+- A supported xarray load must identify one array, a Dataset variable or
+  a DataTree node and variable. A position in a Dataset cannot establish
+  the variable name. A transformed file needs its original checkpoint and
+  a matching chain of edits. The current file cannot prove the contents
+  of an earlier revision. Opening the document neither reads that file
+  nor claims a verified file version.
+- A hidden ImageTool can supply its
+  [checkpoint](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py)
+  from the saved payload. No window or signal array is needed to register it.
+  Save writes an independent revision. Revert binds the original revision
+  before publishing the change, so Save As can release the old workspace.
+- An unrecognized operation in an older history leaves the saved data
+  and a label with the operation name. It provides no executable recipe.
+  The same rule applies to an unknown producer inside a named input.
+  Stored Python, extensions, operations that require approval, and legacy
+  replay contexts retain their existing review and execution paths.
+  A live input outside the supported set stays on the compatibility path.
+  It must never silently become a fixed input.
+
+The [loading tests](../../tests/interactive/imagetool/manager/workspace/test_loading.py)
+change a file before opening the old document, then compare saved values,
+operation order, Refresh and Reload across a second save. The
+[dependency tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+execute copied Python before and after Refresh, check independent imports
+and shared inputs, and deny execution of an older script. The
+[pending window tests](../../tests/interactive/imagetool/manager/workspace/test_pending.py)
+check deferred reads. The [approval tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py)
+check that Save As preserves the locations of stored code. They also check
+Revert with and without an outstanding save snapshot.
+
+The broad local runs passed 673 graph, replay and module tests, 1,024
+Manager provenance tests, 569 Manager and console tests and 1,555 workspace
+tests. Five file tests require Linux or Windows. The GUI tests used PyQt6.
+After the changes to approval handling and fixed selections, 25 focused
+cases and a further run of 173 workspace and wrapper checks passed.
+The HTML build, Ruff, mypy, package import check, test partition and
+all 187 local plan links passed.
+
 ### Next work
 
-Use representative older workspaces to check which file origins, selections,
-named inputs and checkpoints the importer can recover. Compare the values,
-history and code approval decisions after import, save and reopen. Keep
-unknown steps descriptive and preserve their surviving values. Identify
-the final consumers of each compatibility record before removing it.
-Complete the performance comparison before changing the default reader
-and writer.
+Trace the remaining compatibility readers and writers. Start with older
+filtered inputs, missing or closed producers and tool outputs. Check which
+records the history editor, dependency tracker, clipboard and workspace
+writer still need. Retire a decision only after its last caller uses the
+graph. Complete the performance comparison before changing the default
+reader and writer.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
@@ -1553,12 +1620,12 @@ work. Check for new callers of retired paths in the existing
 
 ### Older workspaces and the default switch
 
-Implement one-way migration last. First verify the native round trip with a
-stale result, shared ancestors, pending windows and separate copies of the
-same imported workflow. Then import representative old workspaces. Recover
-only evidenced file origins, operations, bindings, placement and checkpoints.
-Preserve surviving values and descriptive history when a calculation is
-unknown. Never infer a data dependency from tree placement.
+Section 32 covers representative imports and their native round trip.
+Recovery runs in memory when a document has no graph. A subsequent save
+persists the recovered entries. The default format and compatibility
+records remain in place. Check released workspace fixtures in addition
+to the constructed older documents. Keep the original binding whenever
+the available records cannot prove what a calculation used.
 
 Before switching the default reader and writer, verify legacy fixtures, trust
 decisions and the complete performance comparison. Account for every remaining

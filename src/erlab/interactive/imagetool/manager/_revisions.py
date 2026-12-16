@@ -52,6 +52,7 @@ class _RevisionCheckpointSource:
     group_path: str
     reader: Callable[[str, str], xr.DataArray]
     ownership: object | None = None
+    is_revision_group: bool = True
 
     def read_data(self) -> xr.DataArray:
         return self.reader(self.file_path, self.group_path)
@@ -569,14 +570,15 @@ class _ProvenanceRevisionStore:
         The returned wrapper owns a reference to the captured arrays, so removing
         or rebinding the revision cannot invalidate a pending save. The save path
         must only read array values. Mutable replay consumers use ``resolve_data``.
-        File-backed checkpoints are copied from their saved group instead.
+        Saved revision groups can be copied directly. A legacy ImageTool group
+        needs conversion to the revision format on the first save.
         """
-        record = self._records[revision_id]
-        if record.checkpoint is None:
+        checkpoint = self._records[revision_id].checkpoint
+        if checkpoint is None:
             raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
-        if record.checkpoint.source is not None:
+        if checkpoint.source is not None and checkpoint.source.is_revision_group:
             raise ValueError("File-backed checkpoints must use their saved group")
-        return _copy_checkpoint_metadata(self._data[revision_id])
+        return _copy_checkpoint_metadata(self._captured_data(revision_id))
 
     def reachable(self, revision_ids: Iterable[str]) -> tuple[_ProvenanceRevision, ...]:
         pending = list(revision_ids)

@@ -30,6 +30,7 @@ import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
 from erlab._provenance._document import GraphDocument
 from erlab._provenance._files import _deserialize_loader_kwargs, _file_path_stem
+from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import (
     ScriptInputDataRole,
     ToolProvenanceSpec,
@@ -54,6 +55,9 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 from erlab.interactive.imagetool.manager._workspace._format import (
     _require_itws_workspace_path,
+)
+from erlab.interactive.imagetool.manager._workspace._migration import (
+    recover_legacy_graph,
 )
 from erlab.interactive.imagetool.manager._workspace._state import _WorkspaceScriptState
 
@@ -1179,6 +1183,11 @@ class _WorkspaceLoader:
             )
             live_source_binding = ds.attrs.get("manager_node_live_source_binding")
             parse_provenance_spec = parse_tool_provenance_spec
+            parse_history = (
+                parse_legacy_history
+                if self._incoming_graph is None
+                else parse_provenance_spec
+            )
             parsed_provenance_spec = None
             if provenance_spec is not None:
                 try:
@@ -1186,7 +1195,7 @@ class _WorkspaceLoader:
                         "Mapping[str, typing.Any]",
                         json.loads(provenance_spec),
                     )
-                    parsed_provenance_spec = parse_provenance_spec(provenance_payload)
+                    parsed_provenance_spec = parse_history(provenance_payload)
                 except Exception:
                     logger.warning(
                         "Ignoring invalid saved manager provenance for node %s",
@@ -1230,7 +1239,7 @@ class _WorkspaceLoader:
                 )
                 if saved_itool_spec is not None:
                     with contextlib.suppress(TypeError, ValueError):
-                        parsed_provenance_spec = parse_provenance_spec(
+                        parsed_provenance_spec = parse_history(
                             json.loads(saved_itool_spec)
                         )
             seed_id = None
@@ -2100,20 +2109,25 @@ class _WorkspaceLoader:
         operations = self._manager._operations
         lineage = self._manager._lineage_controller
         document = self._incoming_graph
-        if document is None:
-            lineage._rebase_loaded_workspace_dependency_refs(targets, replace=replace)
-            return
-        collisions = document.revisions.keys() & operations.graph.revision_ids
+        incoming = (
+            self._revision_load_roots or set()
+            if document is None
+            else document.revisions.keys()
+        )
+        collisions = incoming & operations.graph.revision_ids
         uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
             targets, replace=replace, fork_revisions=collisions
         )
-        # Some virtual graph revisions have no legacy metadata to rebase.
-        ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}
-        ids.update(revision_map)
         nodes = {
             uid: self._manager._node_for_target(target)
             for uid, target in targets.items()
         }
+        if document is None:
+            recover_legacy_graph(operations, nodes.values())
+            return
+        # Some virtual graph revisions have no legacy metadata to rebase.
+        ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}
+        ids.update(revision_map)
         operations.restore_document(document, nodes, uid_map, ids)
 
     def _from_h5py_workspace_file(

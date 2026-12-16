@@ -311,8 +311,12 @@ class _ManagedOperations:
         spec = node.provenance_spec
         if spec is None or spec.kind != "file" or spec.steps or node.has_source_binding:
             return None
+        return self.legacy_file_origin(spec)
+
+    def legacy_file_origin(self, spec: ToolProvenanceSpec) -> FileLoad | None:
+        """Use only a structured, unambiguous single-array selection."""
         source = spec.file_load_source
-        if source is None or (call := source.replay_call) is None:
+        if source is None or not source.path or (call := source.replay_call) is None:
             return None
         target = call.target.replace(":", ".")
         if call.kind != "callable" or target not in _SUPPORTED_CALLABLE_LOADERS:
@@ -328,6 +332,13 @@ class _ManagedOperations:
             call = call.model_copy(
                 update={"selection": FileDataSelection(kind="dataarray")}
             )
+        expected = {
+            "dataarray": "dataarray",
+            "dataset": "dataset_variable",
+            "datatree": "datatree_variable",
+        }
+        if call.selection.kind != expected.get(target.rsplit("_", 1)[-1]):
+            return None
         return FileLoad(self.graph.file_source(source.path), call)
 
     def observe_preview(self, node: _ManagedWindowNode) -> bool:

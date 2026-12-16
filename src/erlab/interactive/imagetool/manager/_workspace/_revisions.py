@@ -8,9 +8,13 @@ from collections.abc import Mapping
 from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 
+from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import parse_tool_provenance_spec
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
+from erlab.interactive.imagetool._provenance._trust import (
+    provenance_requires_code_trust,
+)
 from erlab.interactive.imagetool.manager._revisions import (
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
@@ -21,10 +25,14 @@ from erlab.interactive.imagetool.manager._revisions import (
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
+from erlab.interactive.imagetool.manager._workspace._pending import (
+    _PendingWorkspacePayloads,
+)
 from erlab.interactive.imagetool.manager._workspace._storage import (
     _WorkspaceObjectWrite,
 )
 from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
+from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
 if typing.TYPE_CHECKING:
     import os
@@ -34,6 +42,57 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance._graph import ProvenanceGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
+
+
+def capture_legacy_source(node: _ManagedWindowNode) -> str:
+    """Capture a source revision without opening a hidden ImageTool."""
+    pending = node.pending_workspace_memory_payload
+    store = node.manager._provenance_revisions
+    spec = node.provenance_for_role("source")
+    # Keep executable metadata at the location reviewed by the user. The
+    # row still owns its history, including any inline producer descriptions.
+    if spec is not None and provenance_requires_code_trust(spec):
+        spec = None
+    if pending is None:
+        return store.add(
+            node.data_for_role("source"),
+            spec,
+            source_owner_uid=node.uid,
+            graph_owned=True,
+        )
+
+    path, group = pending
+    attrs = node.pending_workspace_payload_attrs
+    name = node.name or None
+    source_input_ndim = (
+        node.source_input_ndim if isinstance(node, _ImageToolWrapper) else None
+    )
+
+    def read_source(file_path: str, group_path: str) -> xr.DataArray:
+        opened = workspace_arrays.open_workspace_dataset(
+            file_path, group_path, chunks={}
+        )
+        return _PendingWorkspacePayloads._workspace_imagetool_source_data_from_payload(
+            opened,
+            attrs=attrs,
+            name=name,
+            source_input_ndim=source_input_ndim,
+            data_role="source",
+        )
+
+    return store.add(
+        spec=spec,
+        source_owner_uid=node.uid,
+        graph_owned=True,
+        source=_RevisionCheckpointSource(
+            str(path),
+            group,
+            read_source,
+            node.manager._workspace_controller._workspace_document_access(path),
+            is_revision_group=False,
+        ),
+    )
 
 
 def retained_revision_ids(
@@ -97,7 +156,7 @@ def revision_object_writes(
         checkpoint = record.checkpoint
         if checkpoint is None:
             continue
-        if checkpoint.source is not None:
+        if checkpoint.source is not None and checkpoint.source.is_revision_group:
             writes.append(
                 _WorkspaceObjectWrite(
                     record.checkpoint_object_id,
@@ -223,6 +282,11 @@ def restore_revision_store(
         raise TypeError("Workspace provenance revisions must be a list")
     staged = store.stage()
     checkpoint_upgrades: dict[str, _RevisionCheckpointSource] = {}
+    parse_history = (
+        parse_legacy_history
+        if manifest.get("operation_graph") is None
+        else parse_tool_provenance_spec
+    )
     for entry in entries:
         if not isinstance(entry, Mapping):
             raise TypeError("Workspace provenance revision must be an object")
@@ -251,9 +315,7 @@ def restore_revision_store(
         source_owner_uid = entry.get("source_owner_uid")
         if source_owner_uid is not None and not isinstance(source_owner_uid, str):
             raise TypeError("Workspace revision source owner must be a node UID")
-        spec = store.normalize_provenance(
-            parse_tool_provenance_spec(entry.get("provenance_spec"))
-        )
+        spec = store.normalize_provenance(parse_history(entry.get("provenance_spec")))
         existing = staged.get(revision_id) or store.get(revision_id)
         if existing is not None:
             existing_metadata = revision_manifest_entry(existing)

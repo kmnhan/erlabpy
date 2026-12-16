@@ -23,6 +23,7 @@ import erlab.interactive.imagetool.manager._workspace._arrays as workspace_array
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._loading as workspace_loading
 import erlab.interactive.imagetool.manager._workspace._pending as workspace_pending
+import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.imagetool.viewer as imagetool_viewer
 from erlab._provenance._files import _register_local_callable_loader
@@ -2253,6 +2254,59 @@ def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
         xr.testing.assert_identical(graph.data(source_id), values)
         xr.testing.assert_identical(
             graph.data(graph.current_revision(node.uid)), expected_display
+        )
+
+
+def test_legacy_hidden_source_defers_read_until_first_revision_save(
+    manager_context, tmp_path, monkeypatch
+):
+    values = xr.DataArray(
+        np.arange(3.0).reshape(3, 1),
+        dims=("x", "y"),
+        coords={"x": [0, 1, 2], "y": [0]},
+        name="scan",
+    )
+    path = tmp_path / "legacy.itws"
+    group = "0/imagetool"
+    payload = values.T.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
+    assert workspace_arrays._write_workspace_dataset_group_h5py(path, group, payload)
+    state = {
+        "slice": {"dims": list(values.dims)},
+        "filter_operation": BoxcarFilterOperation(size={"x": 3}).model_dump(
+            mode="json"
+        ),
+    }
+    with manager_context() as manager:
+        node = manager_wrapper._ImageToolWrapper(
+            manager, 0, "legacy", None, name=values.name, source_input_ndim=1
+        )
+        node.set_pending_workspace_memory_payload(
+            path, group, payload_attrs={"itool_state": json.dumps(state)}
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                workspace_arrays,
+                "open_workspace_dataset",
+                lambda *_args, **_kwargs: pytest.fail("Read during capture"),
+            )
+            revision = workspace_revisions.capture_legacy_source(node)
+        assert node.imagetool is None
+        node.clear_pending_workspace_payload()
+        store = manager._provenance_revisions
+        (write,) = workspace_revisions.revision_object_writes(
+            store, store.reachable((revision,))
+        )
+        assert write.dataset is not None
+        assert write.dataset[_persistence_constants.ITOOL_DATA_NAME].chunks is not None
+        saved = tmp_path / "saved.itws"
+        assert workspace_arrays._write_workspace_dataset_group_h5py(
+            saved, write.object_id, write.dataset.compute()
+        )
+        actual = workspace_revisions._read_revision_checkpoint(
+            str(saved), write.object_id
+        )
+        xr.testing.assert_identical(
+            actual, values.assign_attrs(_erlab_promoted_from_1d_source=True)
         )
 
 

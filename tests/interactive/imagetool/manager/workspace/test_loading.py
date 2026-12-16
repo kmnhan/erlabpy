@@ -32,21 +32,28 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.plot_items as imagetool_plot_items
 import erlab.interactive.imagetool.viewer as imagetool_viewer
+from erlab._provenance import FileLoad
 from erlab._provenance._files import _serialize_loader_kwargs
 from erlab._provenance._model import (
     FileDataSelection,
+    FileLoadSource,
+    FileReplayCall,
     ScriptInput,
     ToolProvenanceSpec,
     compose_full_provenance,
+    file_load,
     full_data,
+    public_data,
     script,
 )
 from erlab._provenance._operations import (
     ExtensionRoutineOperation,
     GaussianFilterOperation,
     ImageToolSelectionSourceBinding,
+    IselOperation,
     RenameOperation,
     ScriptCodeOperation,
+    TransposeOperation,
 )
 from erlab.interactive import _persistence_constants
 from erlab.interactive.angle_calculator._state import AngleCalculatorState
@@ -59,6 +66,9 @@ from erlab.interactive.imagetool.manager._dialogs import (
 )
 from erlab.interactive.imagetool.manager._extensions._models import (
     _WorkspaceScriptRequirement,
+)
+from erlab.interactive.imagetool.manager._workspace._trust import (
+    current_workspace_code_trust_manifest,
 )
 from tests.interactive.imagetool.manager.helpers import adopt_workspace_path
 from tests.interactive.imagetool.manager.workspace._support import (
@@ -3085,6 +3095,301 @@ def test_manager_workspace_load_selection_skips_unchecked_figures(
 
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         assert figure_uid not in manager._tool_graph.nodes
+
+
+@pytest.mark.parametrize("transformed", [False, True])
+def test_workspace_migrates_legacy_file_and_slice(
+    tmp_path, manager_context, transformed
+):
+    path = tmp_path / "scan.h5"
+    scan = xr.DataArray(
+        np.arange(24, dtype=np.float32).reshape(2, 3, 4),
+        dims=("z", "x", "y"),
+        coords={"z": [10.0, 11.0], "x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    scan.to_netcdf(path, engine="h5netcdf")
+    older = tmp_path / "older.itws"
+    saved = tmp_path / "migrated.itws"
+    steps = (
+        (TransposeOperation(dims=("z", "y", "x")), RenameOperation(name="view"))
+        if transformed
+        else ()
+    )
+    selection = IselOperation(kwargs={"z": 1})
+
+    def view(data):
+        return data.transpose("z", "y", "x").rename("view") if transformed else data
+
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        origin = _workspace_test_file_spec(path)
+        spec = origin.append_operations(*steps) if transformed else origin
+        manager.add_imagetool(
+            itool(view(scan), manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        source = manager._node_for_target(0)
+        if transformed:
+            # Store the old file input and the result in its saved axis order.
+            store = manager._provenance_revisions
+            raw = store.add(scan, origin, source_owner_uid=source.uid)
+            source.current_revision_id = store.add(
+                view(scan), spec, primary_revision_id=raw, source_owner_uid=source.uid
+            )
+        xr.testing.assert_identical(source.current_source_data(), view(scan))
+        child_uid = manager.add_imagetool_child(
+            itool(view(scan).isel(z=1), manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=public_data(selection),
+            source_auto_update=False,
+        )
+        source.hide()
+        manager._child_node(child_uid).hide()
+        approvals = current_workspace_code_trust_manifest(manager).canonical_bytes()
+        controller.saving._save_workspace_document(older)
+        manifest = _current_workspace_manifest(older)
+        assert "operation_graph" not in manifest
+        if transformed:
+            assert any(
+                record["primary_revision_id"]
+                for record in manifest["provenance_revisions"]
+            )
+
+        # The file has already changed by the time the workspace opens.
+        changed = scan.copy(data=scan.values + 42)
+        changed.to_netcdf(path, engine="h5netcdf")
+        for workspace in (older, saved):
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            source = manager._node_for_target(0)
+            child = manager._child_node(child_uid)
+            assert child.imagetool is None
+            assert (
+                current_workspace_code_trust_manifest(manager).canonical_bytes()
+                == approvals
+            )
+            graph = manager._operations.graph
+            assert graph.has_recipe(source.uid)
+            assert graph.followed_entries(child_uid) == {source.uid}
+            assert not child.has_source_binding
+            assert not graph.entry(child_uid).auto
+            lineage = graph.recorded_lineage(graph.current_revision(child_uid))
+            assert isinstance(lineage[0].producer, FileLoad)
+            assert lineage[0].producer.call.selection.kind == "dataarray"
+            assert lineage[0].backing is None
+            assert [record.producer.operation for record in lineage[1:]] == [
+                *steps,
+                selection,
+            ]
+            xr.testing.assert_identical(graph.data(lineage[0].revision_id), scan)
+            xr.testing.assert_identical(
+                graph.data(lineage[-1].revision_id), view(scan).isel(z=1)
+            )
+            if workspace == older:
+                controller.saving._save_workspace_document(saved)
+                assert "operation_graph" in _current_workspace_manifest(saved)
+
+        graph.refresh(child_uid)
+        xr.testing.assert_identical(child.current_source_data(), view(scan).isel(z=1))
+        graph.reload(child_uid)
+        xr.testing.assert_identical(source.current_source_data(), view(changed))
+        xr.testing.assert_identical(
+            child.current_source_data(), view(changed).isel(z=1)
+        )
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_workspace_migrates_only_named_legacy_dataset_variable(
+    tmp_path, manager_context, named
+):
+    path = tmp_path / "multi.h5"
+    selected = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    # The saved position is ambiguous because the Dataset order can change.
+    changed = (selected + 2).rename("scan")
+    xr.Dataset({"other": selected + 100, "scan": changed}).to_netcdf(
+        path, engine="h5netcdf"
+    )
+    selection = (
+        FileDataSelection(kind="dataset_variable", value="scan")
+        if named
+        else FileDataSelection(kind="parsed_index", value=0)
+    )
+    spec = file_load(
+        start_label="Load source",
+        # The old code text alone cannot establish a structured selection.
+        seed_code=f"derived = xr.load_dataset({str(path)!r})['scan']",
+        file_load_source=FileLoadSource(
+            path=str(path),
+            loader_label="xarray.load_dataset",
+            loader_text="xarray.load_dataset",
+            kwargs_text="",
+            replay_call=FileReplayCall(
+                kind="callable",
+                target="xarray.load_dataset",
+                selection=selection,
+            ),
+        ),
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(selected, manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        controller = manager._workspace_controller
+        older = tmp_path / "older.itws"
+        controller.saving._save_workspace_document(older)
+        assert "operation_graph" not in _current_workspace_manifest(older)
+        assert controller.loading._load_workspace_file(
+            older, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source = manager._node_for_target(0)
+        graph = manager._operations.graph
+        assert graph.has_recipe(source.uid) == named
+        xr.testing.assert_identical(
+            manager.get_imagetool(0).slicer_area.displayed_data, selected
+        )
+        if named:
+            graph.reload(source.uid)
+            xr.testing.assert_identical(source.current_source_data(), changed)
+        else:
+            assert source.provenance_spec == spec
+
+
+def test_workspace_legacy_transform_without_input_keeps_saved_data(
+    tmp_path, manager_context
+):
+    path = tmp_path / "scan.h5"
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"), name="scan"
+    )
+    # The raw scan was never checkpointed. The current file cannot prove its values.
+    (scan + 10).to_netcdf(path, engine="h5netcdf")
+    spec = _workspace_test_file_spec(path).append_operations(
+        IselOperation(kwargs={"z": 1})
+    )
+    selected = scan.isel(z=1)
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(selected, manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        controller = manager._workspace_controller
+        older = tmp_path / "older.itws"
+        controller.saving._save_workspace_document(older)
+        manifest = _current_workspace_manifest(older)
+        assert "operation_graph" not in manifest
+        assert not manifest["provenance_revisions"]
+        assert controller.loading._load_workspace_file(
+            older, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source = manager._node_for_target(0)
+        assert not manager._operations.graph.has_recipe(source.uid)
+        assert source.provenance_spec == spec
+        xr.testing.assert_identical(source.current_source_data(), selected)
+
+
+def test_workspace_migrates_only_fresh_explicit_parent_links(tmp_path, manager_context):
+    path = tmp_path / "scan.h5"
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"), name="scan"
+    )
+    scan.to_netcdf(path, engine="h5netcdf")
+    origin = _workspace_test_file_spec(path)
+    selection = public_data(IselOperation(kwargs={"z": 1}))
+    selected = scan.isel(z=1)
+    previous = selected.copy(data=selected.values + 100)
+    older = tmp_path / "older.itws"
+    saved = tmp_path / "migrated.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(scan, manager=False, execute=False),
+            show=False,
+            provenance_spec=origin,
+        )
+
+        def add_child(data, **kwargs):
+            return manager.add_imagetool_child(
+                itool(data, manager=False, execute=False), 0, show=False, **kwargs
+            )
+
+        # This child shares the file and tree location only.
+        placed = add_child(scan, provenance_spec=origin)
+        fresh = add_child(selected, source_spec=selection)
+        stale = add_child(previous, source_spec=selection, source_state="stale")
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(older)
+        manifest = _current_workspace_manifest(older)
+        assert "operation_graph" not in manifest
+        assert not manifest["provenance_revisions"]
+
+        for workspace in (older, saved):
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            parent = manager._node_for_target(0)
+            graph = manager._operations.graph
+            assert manager._child_node(placed).parent_uid == parent.uid
+            assert not graph.followed_entries(placed)
+            assert graph.followed_entries(fresh) == {parent.uid}
+            child = manager._child_node(stale)
+            assert child.source_state == "stale"
+            assert child.source_spec == selection
+            assert not graph.has_recipe(stale)
+            xr.testing.assert_identical(child.current_source_data(), previous)
+            if workspace == older:
+                controller.saving._save_workspace_document(saved)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_workspace_keeps_unknown_operation_as_descriptive_history(
+    tmp_path, manager_context, nested
+):
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    older = tmp_path / "unknown.itws"
+    saved = tmp_path / "migrated.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        manager._node_for_target(0).hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(older)
+        payload = script(
+            RenameOperation(name="scan"), start_label="Calibrated scan"
+        ).model_dump(mode="json")
+        payload["steps"][0]["operation"] = {"op": "retired_calibration"}
+        if nested:
+            history = payload
+            payload = script(
+                start_label="Saved selection",
+                root_input=ScriptInput(name="scan", follow_source=False),
+            ).model_dump(mode="json")
+            payload["root_input"]["provenance_spec"] = history
+        with _edit_current_workspace_payload_attrs(older) as attrs:
+            attrs[_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR] = json.dumps(
+                payload
+            )
+        for workspace in (older, saved):
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            node = manager._node_for_target(0)
+            assert not manager._operations.graph.has_recipe(node.uid)
+            spec = node.provenance_spec
+            if nested:
+                spec = spec.root_input.parsed_provenance_spec()
+            assert "Calibrated scan" in spec.start_label
+            assert "retired_calibration" in spec.start_label
+            assert not spec.steps
+            assert spec.derivation_code() is None
+            xr.testing.assert_identical(node.current_source_data(), data)
+            if workspace == older:
+                controller.saving._save_workspace_document(saved)
 
 
 def test_manager_workspace_load_migrates_legacy_manual_title_to_data_name(

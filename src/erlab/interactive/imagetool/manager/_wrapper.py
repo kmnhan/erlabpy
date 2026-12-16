@@ -2155,6 +2155,14 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def bind_graph_source(self, revision_id: str) -> None:
         """Expose the graph's current source without starting a legacy history."""
+        if self._source_spec is not None and self.manager._operations.graph.has_recipe(
+            self.uid
+        ):
+            # Keep the saved description, but let the graph alone follow the
+            # parent. Otherwise a source change can apply the selection twice.
+            self._provenance_spec = self.provenance_spec
+            self._source_spec = None
+            self._mark_provenance_changed()
         self._legacy_source_history_id = None
         self._revision_ids_by_role["source"] = (self.source_snapshot_token, revision_id)
 
@@ -3015,9 +3023,10 @@ class _ManagedWindowNode(QtCore.QObject):
         bind_revision_before_refresh = restored_revision_id is not None or bool(
             metadata_operations
         )
-        self._advance_snapshot_token(
-            defer_refresh=not propagate_descendants or bind_revision_before_refresh
-        )
+        # Publish only after the source revision is bound. Otherwise the graph
+        # can capture a second checkpoint for the same restored values.
+        if not self._suspend_snapshot_token_updates:
+            self._stage_snapshot_token()
         if restored_revision_id is not None:
             self.restore_current_revision_id(restored_revision_id)
         elif metadata_operations:
@@ -3032,6 +3041,10 @@ class _ManagedWindowNode(QtCore.QObject):
         else:
             self.revision_id_for_role(
                 "source", primary_checkpoint_required=primary_checkpoint_required
+            )
+        if not self._suspend_snapshot_token_updates:
+            self._publish_snapshot_token(
+                defer_refresh=not propagate_descendants or bind_revision_before_refresh
             )
         self._set_source_state(state)
         self.manager._mark_node_data_dirty(self.uid)

@@ -988,6 +988,42 @@ def test_fit_provenance_approval_preserves_saved_revision_history(
             )
 
 
+def test_legacy_selection_does_not_relocate_stored_python(tmp_path, manager_context):
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    original = tmp_path / "script.itws"
+    saved = tmp_path / "saved.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data * 2, _in_manager=True),
+            provenance_spec=script(
+                start_label="Double",
+                seed_code="derived = data * 2",
+                active_name="derived",
+            ),
+            show=False,
+        )
+        cut = {"x": slice(1, None)}
+        child = manager.add_imagetool_child(
+            ImageTool((data * 2).isel(cut), _in_manager=True),
+            0,
+            source_spec=selection(IselOperation(kwargs=cut)),
+            show=False,
+        )
+        controller = manager._workspace_controller
+        manifest = current_workspace_code_trust_manifest(manager)
+        assert manifest.has_executable_code
+        controller.saving._save_workspace_document(original)
+        for path in (original, saved):
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            restored = current_workspace_code_trust_manifest(manager)
+            assert restored.canonical_bytes() == manifest.canonical_bytes()
+            assert not manager._operations.graph.has_recipe(child)
+            if path == original:
+                controller.saving._save_workspace_document(saved)
+
+
 @pytest.mark.parametrize("retain_snapshot", [False, True])
 def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
     qtbot, tmp_path, monkeypatch, manager_context, retain_snapshot
@@ -1083,6 +1119,9 @@ def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
             )
             assert editor.can_revert_row(row)[0]
             editor.revert_row(row)
+            graph = manager._operations.graph
+            assert graph.source_revision(node.uid) == original_revision_id
+            assert graph.current_revision(node.uid) == original_revision_id
             assert node.current_revision_id == original_revision_id
             xr.testing.assert_identical(node.current_source_data(), data)
             assert not document_trust_is_trusted(manager._workspace_state.code_trust)

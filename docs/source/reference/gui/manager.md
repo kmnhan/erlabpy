@@ -166,6 +166,15 @@ grid from disk. A closed calculation can be rebuilt this way only if all its
 inputs lead to closed files. An input fixed at an earlier revision stays fixed.
 
 ```{versionchanged} 3.31.0
+Suppose you open an older workspace after the scan file has changed.
+The Manager shows the saved scan and its results. If the workspace
+identifies the file, the selected array and the steps that produced a slice,
+{guilabel}`Refresh` can repeat the selection on the scan in memory.
+{guilabel}`Reload Data` reads the file again. The Manager does not guess
+which variable to load from its position in a Dataset. If a saved operation
+is no longer available, the Manager keeps the saved values and shows the
+operation name in the history.
+
 Suppose an older script doubles a scan and you add the scan to that result
 in the console. {guilabel}`Refresh` calculates the sum from the current scan.
 {guilabel}`Reload Data` reads the file once for both calculations. If a change
