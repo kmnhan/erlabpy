@@ -3600,12 +3600,19 @@ def test_manager_reload_script_derived_target_honors_trust_cancel(
         start_label="Run script",
         active_name="derived",
     )
-    node = types.SimpleNamespace(uid="node", imagetool=object(), provenance_spec=spec)
+    node = types.SimpleNamespace(
+        uid="node",
+        imagetool=object(),
+        is_imagetool=True,
+        has_source_binding=False,
+        provenance_spec=spec,
+    )
 
     def rebuild(*_args, **_kwargs):
         raise manager_widgets._TrustedProvenanceReplayCancelled
 
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
         _dependency_tracker=types.SimpleNamespace(),
         _workspace_controller=types.SimpleNamespace(
             local_provenance_change=lambda **_kwargs: contextlib.nullcontext()
@@ -3634,9 +3641,11 @@ def test_manager_reload_script_derived_target_rejects_non_imagetool_result(
     node = types.SimpleNamespace(
         uid="node",
         imagetool=object(),
+        is_imagetool=True,
+        has_source_binding=False,
         display_text="Scan",
         provenance_spec=spec,
-        current_source_data=lambda: xr.DataArray([1.0], dims=("x",)),
+        data_for_role=lambda _role: xr.DataArray([1.0], dims=("x",)),
     )
     result = types.SimpleNamespace(
         data=xr.DataArray(np.ones((2, 2)), dims=("x", "y")),
@@ -3644,6 +3653,7 @@ def test_manager_reload_script_derived_target_rejects_non_imagetool_result(
     )
     dialogs: list[str] = []
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
         _dependency_tracker=types.SimpleNamespace(),
         _workspace_controller=types.SimpleNamespace(
             local_provenance_change=lambda **_kwargs: contextlib.nullcontext()
