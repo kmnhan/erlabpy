@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import hashlib
 import json
 import math
 import os
 import pathlib
 import threading
 import typing
+import zlib
 
 import h5netcdf
 import hdf5plugin
@@ -1341,35 +1341,31 @@ class _WorkspaceDatasetSharing:
     """
 
     def __init__(self) -> None:
-        self._datasets: dict[bytes, list[tuple[str, xr.Dataset]]] = {}
+        self._datasets: dict[int, list[tuple[str, xr.Dataset]]] = {}
 
     @staticmethod
-    def _blocks(values: np.ndarray) -> Iterator[bytes]:
-        for block in np.nditer(
-            values,
-            flags=["external_loop", "buffered", "zerosize_ok"],
-            op_flags=[["readonly"]],
-            order="C",
-            buffersize=max(1, (1 << 20) // max(1, values.dtype.itemsize)),
-        ):
-            yield typing.cast("np.ndarray", block).tobytes()
-
-    @classmethod
-    def _key(cls, ds: xr.Dataset) -> bytes | None:
+    def _key(ds: xr.Dataset) -> int | None:
         if any(
             not variable._in_memory or variable.dtype.kind not in "biufcSU"
             for variable in ds.variables.values()
         ) or not _workspace_dataset_can_write_h5py(ds):
             return None
-        digest = hashlib.sha256()
+        # This checksum only selects candidates within one save. A match
+        # still requires the full metadata and byte comparison in _equal.
+        checksum = 0
         for name in sorted(ds.variables, key=str):
             variable = ds.variables[name]
-            digest.update(
-                repr((name, variable.dims, variable.shape, variable.dtype.str)).encode()
-            )
-            for block in cls._blocks(np.asarray(variable.data)):
-                digest.update(block)
-        return digest.digest()
+            layout = (name, variable.dims, variable.shape, variable.dtype.str)
+            checksum = zlib.crc32(repr(layout).encode(), checksum)
+            for block in np.nditer(
+                np.asarray(variable.data),
+                flags=["external_loop", "buffered", "zerosize_ok"],
+                op_flags=[["readonly"]],
+                order="C",
+                buffersize=max(1, (1 << 20) // max(1, variable.dtype.itemsize)),
+            ):
+                checksum = zlib.crc32(np.ascontiguousarray(block), checksum)
+        return checksum
 
     @staticmethod
     def _equal(left: xr.Dataset, right: xr.Dataset) -> bool:
@@ -1387,10 +1383,19 @@ class _WorkspaceDatasetSharing:
                 or not utils.dict_equiv(variable.attrs, other.attrs)
             ):
                 return False
+            # A window and its revision can have separate NumPy views of
+            # the same bytes. Both views stay alive during this comparison.
+            first = np.asarray(variable.data)
+            second = np.asarray(other.data)
+            if (
+                first.ctypes.data == second.ctypes.data
+                and first.strides == second.strides
+            ):
+                continue
             # Iterate together to align blocks even when array strides differ.
             # Compare bytes to preserve signed zero and NaN payloads.
             for a, b in np.nditer(
-                [np.asarray(variable.data), np.asarray(other.data)],
+                [first, second],
                 flags=["external_loop", "buffered", "zerosize_ok"],
                 op_flags=[["readonly"], ["readonly"]],
                 order="C",
@@ -1405,7 +1410,7 @@ class _WorkspaceDatasetSharing:
         target: typing.Any,
         path: str,
         ds: xr.Dataset,
-        key: bytes,
+        key: int,
         *,
         variables_from: str | None = None,
     ) -> bool:
@@ -1430,7 +1435,7 @@ class _WorkspaceDatasetSharing:
             return True
         return False
 
-    def remember(self, key: bytes, path: str, ds: xr.Dataset) -> None:
+    def remember(self, key: int, path: str, ds: xr.Dataset) -> None:
         self._datasets.setdefault(key, []).append((path, ds))
 
 

@@ -191,7 +191,19 @@ def test_workspace_shares_variables_without_sharing_owner_metadata(
 
 
 @pytest.mark.parametrize(
-    "difference", ["values", "coords", "attrs", "zero", "nan", "shape", "dtype", "dims"]
+    "difference",
+    [
+        "values",
+        "coords",
+        "attrs",
+        "zero",
+        "nan",
+        "shape",
+        "dtype",
+        "dims",
+        "offset",
+        "strides",
+    ],
 )
 def test_workspace_sharing_verifies_data_and_metadata_after_hash_match(
     tmp_path, monkeypatch, difference
@@ -208,7 +220,14 @@ def test_workspace_sharing_verifies_data_and_metadata_after_hash_match(
     elif difference == "coords":
         second.coords["x"] = [0, 2]
     elif difference == "attrs":
+        second = first.copy(deep=False)
         second["x"].attrs["units"] = "mm"
+    elif difference == "offset":
+        values = np.arange(5.0)
+        first[name].data = values[:4].reshape(2, 2)
+        second[name].data = values[1:].reshape(2, 2)
+    elif difference == "strides":
+        second[name].data = first[name].data.T
     elif difference == "zero":
         second[name].values[0, 0] = -0.0
     elif difference == "nan":
@@ -222,7 +241,7 @@ def test_workspace_sharing_verifies_data_and_metadata_after_hash_match(
     monkeypatch.setattr(
         workspace_arrays._WorkspaceDatasetSharing,
         "_key",
-        staticmethod(lambda _ds: b"x"),
+        staticmethod(lambda _ds: 0),
     )
     with workspace_store.WorkspaceStore(
         tmp_path / "different.itws", create=True
@@ -271,6 +290,15 @@ def test_workspace_sharing_compares_values_in_bounded_blocks(monkeypatch):
     assert block_sizes
     assert max(block_sizes) <= 1 << 20
     assert len(block_sizes) > len(first.variables)
+
+    # A saved window can view the same memory as its revision. Metadata
+    # still matters, but there is no need to compare the scan to itself.
+    block_sizes.clear()
+    scan = first.drop_vars(["x", "y"])
+    view = scan.copy(deep=False)
+    view[_persistence_constants.ITOOL_DATA_NAME].data = values.view()
+    assert workspace_arrays._WorkspaceDatasetSharing._equal(scan, view)
+    assert not block_sizes
 
 
 def test_workspace_sharing_does_not_materialize_lazy_arrays(monkeypatch):
