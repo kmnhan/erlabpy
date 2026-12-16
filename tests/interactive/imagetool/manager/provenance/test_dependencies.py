@@ -7748,6 +7748,10 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
 def test_imported_filtered_input_keeps_live_and_detached_selections(
     manager_context, tmp_path, resolved
 ):
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
     scan = xr.DataArray(
         np.arange(20.0).reshape(5, 4),
         dims=("x", "y"),
@@ -7786,6 +7790,15 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
                 show=False,
                 provenance_spec=spec,
             )
+        if resolved:
+            # Splitting a signed producer from a later transform would give
+            # the reviewed code a new owner.
+            manager.add_imagetool(
+                itool(saved.T, manager=False, execute=False),
+                show=False,
+                provenance_spec=spec.append_operations(TransposeOperation()),
+            )
+        trusted = current_workspace_code_trust_manifest(manager).canonical_bytes()
         controller = manager._workspace_controller
         path = tmp_path / "filtered.itws"
         manifest, _ = controller.saving._workspace_manifest()
@@ -7793,6 +7806,9 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         controller.saving._save_workspace_document(path)
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert (
+            current_workspace_code_trust_manifest(manager).canonical_bytes() == trusted
         )
         source, live, pinned = (manager._node_for_target(i) for i in range(3))
         graph = manager._operations.graph
@@ -7807,6 +7823,10 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
             assert graph.entry(pinned.uid).recipe.inputs == (
                 ("data", Pin(selected_id)),
             )
+            transposed = manager._node_for_target(3)
+            assert not graph.has_recipe(transposed.uid)
+            replay = _exec_generated_code(transposed.derivation_code, {"data": scan})
+            xr.testing.assert_identical(replay["selected"], saved.T)
         for result in (live, pinned):
             window = manager.get_imagetool(result.index)
             xr.testing.assert_identical(window.slicer_area.displayed_data, saved)
@@ -7818,8 +7838,43 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         assert manager.dependency_status_for_uid(live.uid) == "changed"
         assert live.reload_source_data()
         xr.testing.assert_identical(live.slicer_area.displayed_data, raw)
+        before = current_workspace_code_trust_manifest(manager).canonical_bytes()
         assert manager._operations.update(pinned.uid)
         xr.testing.assert_identical(pinned.slicer_area.displayed_data, saved)
+        if resolved:
+            (recorded,) = manager._operations.history_spec(pinned).replay_inputs
+            assert recorded.parsed_source_spec() == selection(rows)
+            assert recorded.resolved_revision_id == selected_id
+            assert (
+                current_workspace_code_trust_manifest(manager).canonical_bytes()
+                == before
+            )
+            replay = _exec_generated_code(pinned.derivation_code, {"data": scan})
+            xr.testing.assert_identical(replay["selected"], saved)
+
+
+def _named_interpolation(manager, scan, grid, *, source_spec=None):
+    for data in (scan, grid):
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+    spec = _legacy_two_input_spec(
+        manager,
+        (0, 1),
+        InterpolationFromInputOperation(),
+        active_name="aligned",
+        input_names=("counts", "coordinates"),
+        data_role="source",
+    )
+    if source_spec is None:
+        return spec
+    target = manager._node_for_target(1)
+    item = manager._lineage_controller._script_input_for_node(
+        target,
+        name="coordinates",
+        data_role="source",
+        source_spec=source_spec,
+        detached_input_uid=target.uid,
+    )
+    return spec.with_replay_inputs((spec.replay_inputs[0], item))
 
 
 @pytest.mark.parametrize("fixed", [False, True], ids=["live", "selection"])
@@ -7829,27 +7884,13 @@ def test_imported_named_history_keeps_operand_names_and_roles(
     scan = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
     grid = scan.isel(x=[0, 2, 4])
     with manager_context() as manager:
-        for data in (scan, grid):
-            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
-        spec = _legacy_two_input_spec(
-            manager,
-            (0, 1),
-            InterpolationFromInputOperation(),
-            active_name="aligned",
-            input_names=("counts", "coordinates"),
-            data_role="source",
+        selected = selection(IselOperation(kwargs={"x": slice(1, None)}))
+        spec = _named_interpolation(
+            manager, scan, grid, source_spec=selected if fixed else None
         )
         if fixed:
             # A saved selection can have a checkpoint but no graph of its own.
-            target = manager._node_for_target(1)
-            selected = selection(IselOperation(kwargs={"x": slice(1, None)}))
-            item = manager._lineage_controller._script_input_for_node(
-                target,
-                name="coordinates",
-                data_role="source",
-                source_spec=selected,
-                detached_input_uid=target.uid,
-            )
+            item = spec.replay_inputs[1]
             grid = grid.isel(x=slice(1, None))
             selected_id = manager._provenance_revisions.add(grid)
             item = item.model_copy(update={"resolved_revision_id": selected_id})
@@ -7912,11 +7953,126 @@ def test_imported_named_history_keeps_operand_names_and_roles(
         updated = manager._operations.history_spec(result)
         assert updated.replay_primary_input == "counts"
         assert updated.steps[0].input_bindings == {"target": "coordinates"}
-        if not fixed:
+        if fixed:
+            assert updated.replay_inputs[1] == coordinates
+            replay = _exec_generated_code(
+                result.derivation_code,
+                {"counts": scan, "coordinates": scan.isel(x=[0, 2, 4])},
+            )
+            xr.testing.assert_identical(replay["aligned"], scan.interp_like(grid))
+        else:
             assert (
                 updated.replay_inputs[1].node_snapshot_token
                 == target.source_snapshot_token
             )
+
+
+def _add_interpolation_with_selected_grid(manager, scan, grid, *later_steps):
+    spec = _named_interpolation(
+        manager,
+        scan,
+        grid,
+        source_spec=selection(IselOperation(kwargs={"x": slice(1, None)})),
+    )
+    if later_steps:
+        spec = spec.append_operations(*later_steps)
+    # The released writer also records a producer for the selected checkpoint.
+    rebuilt = manager._lineage_controller._rebuild_script_provenance(spec)
+    rebuilt.commit_revisions(manager._provenance_revisions)
+    manager.add_imagetool(
+        itool(rebuilt.data, manager=False, execute=False),
+        show=False,
+        provenance_spec=rebuilt.provenance_spec,
+    )
+
+
+def test_fixed_selection_survives_refresh_edit_and_standalone_export(
+    manager_context, tmp_path, qtbot
+):
+    scan = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    grid = scan.isel(x=[0, 2, 4])
+    original = tmp_path / "original.itws"
+    saved = tmp_path / "edited.itws"
+    exported = tmp_path / "aligned.h5"
+    with manager_context() as manager:
+        _add_interpolation_with_selected_grid(manager, scan, grid)
+        result = _reopen_history(manager, 2, original)
+        graph = manager._operations.graph
+        fixed = manager._operations.history_spec(result).replay_inputs[1]
+        assert fixed.revision_id != fixed.resolved_revision_id
+        refreshed = graph.refresh(result.uid)
+        assert manager._operations.history_spec(result).replay_inputs[1] == fixed
+        operation = InterpolationFromInputOperation(method="nearest")
+        edited = graph.edit_application(result.uid, refreshed, operation)
+        xr.testing.assert_identical(
+            graph.data(edited), scan.interp_like(grid.isel(x=slice(1, None)))
+        )
+        result = _reopen_history(manager, 2, saved)
+        assert manager._operations.history_spec(result).replay_inputs[1] == fixed
+        manager.get_imagetool(2).to_file(exported)
+
+        # Rebinding the same argument to the live grid must use the entire grid.
+        graph = manager._operations.graph
+        target = manager._node_for_target(1)
+        manager._operations.observe(target)
+        rebound = graph.edit_application(
+            result.uid,
+            graph.current_revision(result.uid),
+            operation,
+            changed_inputs={"target": Follow(target.uid)},
+        )
+        current = manager._operations.history_spec(result).replay_inputs[1]
+        assert current.node_uid == target.uid
+        assert current.source_spec is None
+        xr.testing.assert_identical(graph.data(rebound), scan.interp_like(grid))
+
+    original.unlink()
+    saved.unlink()
+    tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(tool)
+    code = tool.provenance_spec.display_code()
+    counts = scan * 10
+    coordinates = grid.assign_coords(x=[0.25, 1.25, 3.75])
+    expected = counts.interp_like(coordinates.isel(x=slice(1, None)), method="nearest")
+    inputs = {"counts": counts, "coordinates": coordinates}
+    for namespace in (inputs, {**inputs, "data": scan}):
+        replay = _exec_generated_code(code, namespace)
+        xr.testing.assert_identical(replay["aligned"], expected)
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["crop", "group"])
+def test_imported_interpolation_keeps_named_selection_before_later_steps(
+    manager_context, tmp_path, grouped
+):
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(5, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(5.0), "y": np.arange(4.0)},
+    )
+    grid = scan.isel(x=[0, 2, 4])
+    crop = IselOperation(kwargs={"y": slice(0, 2)})
+    suffix = (
+        stamp_operation_group((crop, TransposeOperation()), kind="selection")
+        if grouped
+        else (crop,)
+    )
+    with manager_context() as manager:
+        _add_interpolation_with_selected_grid(manager, scan, grid, *suffix)
+        result = _reopen_history(manager, 2, tmp_path / "original.itws")
+        counts = scan + 10
+        expected = counts.interp_like(grid.isel(x=slice(1, None))).isel(y=slice(0, 2))
+        if grouped:
+            expected = expected.T
+        # Repeated Refresh can use the same earlier interpolation recipe.
+        # A saved graph must also retain its input names after reopening.
+        for stage in ("import", "refresh", "reopen"):
+            if stage == "reopen":
+                result = _reopen_history(manager, 2, tmp_path / "converted.itws")
+            manager._operations.graph.refresh(result.uid)
+            replay = _exec_generated_code(
+                result.derivation_code, {"counts": counts, "coordinates": grid}
+            )
+            xr.testing.assert_identical(replay["aligned"], expected)
 
 
 def test_interpolation_edit_keeps_recorded_grid_snapshot_until_refresh(

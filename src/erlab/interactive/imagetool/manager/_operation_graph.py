@@ -841,6 +841,13 @@ class _ManagedOperations:
         key = self.current_history(node)
         if (
             key is not None
+            and node.is_imagetool
+            and not self.revisions.has_provenance(key)
+            and self.revisions.fixed_selections(key, window=node.provenance_spec)
+        ):
+            return node.provenance_spec
+        if (
+            key is not None
             and (spec := self.revisions.application_history(key)) is not None
         ):
             return spec
@@ -1490,18 +1497,38 @@ class _ManagedOperations:
             self._release_unused_inputs(sources)
         return tuple(recipes)
 
-    def _record_input_labels(
+    def _previous_selections(self, uid: str, previous: str) -> dict[str, ScriptInput]:
+        # A signed inline producer stays on its original row. Only consult
+        # that row if it still owns the revision being replaced.
+        window = None
+        if not self.revisions.has_provenance(previous):
+            node = self.manager._tool_graph.nodes.get(uid)
+            if (
+                node is not None
+                and node.is_imagetool
+                and self.graph.has_recipe(uid)
+                and self.graph.source_revision(uid) == previous
+            ):
+                window = node.provenance_spec
+        return self.revisions.fixed_selections(previous, window=window)
+
+    def _record_inputs(
         self,
         applications: tuple[Application, ...],
+        bindings: Recipe,
         revision_id: str,
         update: EvaluatedEntry,
-    ) -> dict[str, _InputLabel]:
-        """Keep names across edits and copy snapshots only for the same inputs."""
+    ) -> tuple[dict[str, _InputLabel], dict[str, ScriptInput]]:
+        """Keep names across edits and copy selections only for the same inputs."""
         previous = update.previous.get(revision_id)
         old = dict(self.revisions.input_labels(previous)) if previous else {}
+        saved = self._previous_selections(update.entry_id, previous) if previous else {}
         unchanged = (
-            set(self.graph.history_inputs(previous)) if previous and old else set()
+            set(self.graph.history_inputs(previous))
+            if previous and (old or saved)
+            else set()
         )
+        selections = {}
         # Console expressions can outlive their windows. A group reads its
         # external operands in the first application.
         first = applications[1].inputs[0][1] if len(applications) > 1 else revision_id
@@ -1516,9 +1543,12 @@ class _ManagedOperations:
                 )
                 continue
             label = old.get(slot)
-            if label is not None and (origin, key) in unchanged:
-                labels[slot] = label
-                continue
+            if (origin, key) in unchanged:
+                if slot in saved and (slot, Pin(key)) in bindings.inputs:
+                    selections[slot] = saved[slot]
+                if label is not None:
+                    labels[slot] = label
+                    continue
             name = label.name if label is not None else slot
             uid = origin.entry_id
             node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
@@ -1530,7 +1560,7 @@ class _ManagedOperations:
                 )
             elif name != slot:
                 labels[slot] = _InputLabel(name, name, None)
-        return labels
+        return labels, selections
 
     def _legacy_projection(
         self,
@@ -1551,12 +1581,18 @@ class _ManagedOperations:
             raise TypeError("The Manager expected an evaluated operation")
         group = recorded_group(producer, bindings, earlier.get)
         applications = tuple(step for step, _ in group) if group else (producer,)
-        labels = self._record_input_labels(applications, revision.revision_id, update)
+        labels, selections = self._record_inputs(
+            applications,
+            group[0][1] if group else bindings,
+            revision.revision_id,
+            update,
+        )
         # Editing a tuple selection can change the result from corrected to mesh.
         name = producer.operation.preferred_replay_output_name() or output_name
-        return self.revisions.describe_applications(applications, name, labels), tuple(
-            labels.items()
+        spec = self.revisions.describe_applications(
+            applications, name, labels, selections=selections
         )
+        return spec, tuple(labels.items())
 
     @contextmanager
     def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[None]:

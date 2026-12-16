@@ -1550,6 +1550,40 @@ def test_tool_provenance_discards_saved_cosmetic_coordinate_sorting() -> None:
     assert "sort_coord_order" not in str(spec.model_dump(mode="json"))
 
 
+@pytest.mark.parametrize("label", ["Double", "Sort coordinates to parent order"])
+def test_saved_script_discards_only_the_released_coordinate_cleanup(label) -> None:
+    double = "derived = derived * 2"
+    offset = "derived = derived + 1"
+    sort = "derived = erlab.utils.array.sort_coord_order(derived, data.coords.keys())"
+    spec = parse_tool_provenance_spec(
+        {
+            "schema_version": 3,
+            "kind": "script",
+            "start_label": "Run saved script",
+            "seed_code": "derived = data",
+            "active_name": "derived",
+            "steps": [
+                {"operation": {"op": "script_code", "label": step_label, "code": code}}
+                for step_label, code in (
+                    (label, double),
+                    ("Sort coordinates to parent order", sort),
+                    ("Offset", offset),
+                    ("Custom order", sort),
+                )
+            ],
+        }
+    )
+    assert spec is not None
+    entries = provenance_code_trust_entries(spec, location_prefix="provenance")
+    assert [entry.code for entry in entries] == [double, offset, sort]
+
+    data = xr.DataArray([1, 2], dims="x")
+    code = spec.display_code()
+    assert code is not None
+    namespace = _exec_generated_code(code, {"data": data, "erlab": erlab})
+    xr.testing.assert_identical(namespace["derived"], xr.DataArray([3, 5], dims="x"))
+
+
 @pytest.mark.parametrize(
     "value",
     [

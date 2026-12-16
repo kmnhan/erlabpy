@@ -188,8 +188,9 @@ Section 51 keeps explicit chunk sizes when you edit File Load from
 History or File Details. The editor limits the choices to readers that
 can return the recorded array or named variable.
 Section 52 checks the remaining compatibility records against their
-readers. Keep the current writers. Fix the loss of custom Python steps
-and the change in exported input names before removing more history.
+readers. The Manager still needs the current writers.
+Section 53 keeps custom Python in code review and preserves the original
+input names and fixed selections in standalone exports after Refresh.
 
 ## Milestones
 
@@ -2505,9 +2506,9 @@ package imports, the test partition and 350 local plan links passed.
 **Decision.** Keep the remaining writers and the current workspace
 format. Sections 47 to 49 already share history that the graph can
 reproduce exactly. The remaining records have readers outside the live
-graph. This review adds regression tests. The findings below are open.
+graph. Section 53 addresses both failures found in this review.
 
-#### Findings that affect results
+#### Failures reproduced before section 53
 
 1. **A label can erase a Python step.** In a saved script, double
    `[1, 2]` and then add one. Executing the generated Python gives
@@ -2560,20 +2561,61 @@ probes used the 3.30.1 writer, altered one record at a time or ran
 generated Python with independent inputs. The failures described above
 are outside the passing test count. CI covers both Qt bindings.
 
+### 53. Custom Python and fixed selections
+
+**Saved Python.** The [parser](../../src/erlab/_provenance/_model.py)
+recognizes the old coordinate cleanup only when both the label and the
+generated assignment match. The schema-v2 reader still recognizes the
+typed coordinate sort. The script normalizer now updates only script steps.
+The [parser tests](../../tests/interactive/imagetool/test_provenance.py)
+check the code presented for approval and execute the generated Python.
+With either label, doubling `[1, 2]` and adding one gives `[3, 5]`. A custom
+step that uses the same assignment under another label also stays in review.
+
+**Fixed inputs.** A scan named `counts` uses the grid
+`coordinates.isel(x=slice(1, None))`. The graph reads the selected
+checkpoint. Standalone Python needs the original `coordinates` and the
+selection. The [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+checks the saved operations and operands against the recorded calculation.
+The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+keeps the raw revision, selection and selected revision together only
+while the same argument and data role still use that fixed checkpoint.
+The [history description](../../src/erlab/interactive/imagetool/manager/_revision_history.py)
+uses the current operation settings. Changing the interpolation method
+keeps the selection. Choosing the live grid uses all its coordinates.
+
+A released script can append a crop or a group to the interpolation.
+Refresh can reuse the original interpolation recipe on each update.
+The [importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py)
+records its named inputs on that first calculation when the file supplies
+only a final description. This record contains no array. Reviewed inline
+Python stays on its original window. If a fixed selection and later steps
+would put that Python on a separate revision, the Manager retains the
+original script and its update path. The workspace format is unchanged.
+
+**Verification.** The [Manager tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+cover a selected checkpoint with and without its own producer, repeated
+Refresh, a grouped crop and transpose, Edit, rebinding and Save As.
+They compare approval records for a filtered input and run the exported
+Python with different counts and grid coordinates after Manager shutdown
+and workspace deletion. In a workspace written by 3.30.1, the displayed
+interpolation, Manager **Copy Full Code** and standalone Python all gave
+`[2, 4]` before and after Refresh and after reopening. Defining an unrelated
+`data` did not change the result. Two more 3.30.1 workspaces confirmed
+that cropped exports kept both names with and without the fixed selection.
+
+All 2,792 distinct local cases passed. They covered the graph and replay
+(1,420), editing and history (558), dependencies, clipboard and restored
+transforms (335), and workspaces (479). Qt tests used PyQt6. CI covers
+both bindings. Ruff, mypy, package imports, the test partition and all
+372 local links in this plan passed.
+
 ### Next compatibility work
 
-1. **Phase 53. Preserve user Python and fixed selections.** Recognize the
-   exact released cleanup assignment. Keep the typed coordinate operation
-   with the schema-v2 reader. Check approval inventory and execute the
-   generated code for both labels. Preserve the original raw revision,
-   selection and selected revision only while the same input slot still
-   uses that fixed checkpoint. Apply the selection once. Test a different
-   input, Refresh, Save As and standalone export after Manager shutdown.
-2. Recheck the tool reference name after validation. Keep the selected
-   source and its approval location. Remove the unreachable non-script
-   fallback in `_normalize_script_code_operations` when changing that reader.
-   Treat invalid positional indices as recovery cases.
-3. Run the integration review before changing the default format. Recheck
+1. Recheck the tool reference name after validation. Keep the selected
+   source and its approval location. Check pending saves and imports before
+   changing the writer. Treat invalid positional indices as recovery cases.
+2. Run the integration review before changing the default format. Recheck
    closed sources, mixed imports, accepted tool results and code approval.
 
 ## Review priorities

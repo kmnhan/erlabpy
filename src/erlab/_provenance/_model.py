@@ -135,6 +135,9 @@ FileLoadSourceStatus: typing.TypeAlias = typing.Literal[
 _DEFAULT_REPLAY_SEED_CODE = "derived = data"
 _PROMOTED_1D_SOURCE_ATTR = "_erlab_promoted_from_1d_source"
 _SORT_COORD_ORDER_DERIVATION_LABEL = "Sort coordinates to parent order"
+_SORT_COORD_ORDER_DERIVATION_CODE = (
+    "derived = erlab.utils.array.sort_coord_order(derived, data.coords.keys())"
+)
 
 
 @dataclass(frozen=True)
@@ -2005,8 +2008,12 @@ def _is_legacy_coord_order_cleanup(
     """Identify cosmetic coordinate sorting retained only for saved-data parsing."""
     if _operation_is(operation, "sort_coord_order"):
         return True
-    return _operation_is(operation, "script_code") and (
-        operation.derivation_entry().label == _SORT_COORD_ORDER_DERIVATION_LABEL
+    if not _operation_is(operation, "script_code"):
+        return False
+    entry = operation.derivation_entry()
+    return (
+        entry.label == _SORT_COORD_ORDER_DERIVATION_LABEL
+        and entry.code == _SORT_COORD_ORDER_DERIVATION_CODE
     )
 
 
@@ -2088,16 +2095,14 @@ def _normalize_script_code_operations(
     operations = tuple(normalized_operations)
     if operations == spec.operations:
         return spec
-    if spec.kind in {"script", "file"}:
-        return spec.model_copy(
-            update={
-                "steps": tuple(
-                    step.model_copy(update={"operation": operation})
-                    for step, operation in zip(spec.steps, operations, strict=True)
-                )
-            }
-        )
-    return spec.model_copy(update={"source_operations": operations})
+    return spec.model_copy(
+        update={
+            "steps": tuple(
+                step.model_copy(update={"operation": operation})
+                for step, operation in zip(spec.steps, operations, strict=True)
+            )
+        }
+    )
 
 
 def _normalize_legacy_concat_script(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:

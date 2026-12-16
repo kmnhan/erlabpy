@@ -8,11 +8,13 @@ from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 
 from erlab._provenance._calls import AssignmentOperation, CallOperation
+from erlab._provenance._graph import is_unary_group
 from erlab._provenance._migration import LegacyGraph, LegacyInput
 from erlab._provenance._model import ReplayStep, _SourceViewOperation
 from erlab._provenance._operations import ExtensionRoutineOperation
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
+    provenance_requires_code_trust,
 )
 from erlab.interactive.imagetool.manager._workspace import _revisions
 from erlab.interactive.imagetool.manager._workspace._pending import (
@@ -198,6 +200,18 @@ class _WindowRevisions:
         self, spec: ToolProvenanceSpec, primary: str
     ) -> dict[str, LegacyInput] | None:
         """Recover a complete set of named inputs or leave the script unchanged."""
+        if (
+            len(spec.steps) > 1
+            and any(
+                not item.follow_source and item.source_spec is not None
+                for item in spec.replay_inputs
+            )
+            and not is_unary_group(spec.operations)
+            and provenance_requires_code_trust(spec)
+        ):
+            # A fixed selection with reviewed code can stay on the original
+            # row. Splitting it across revisions would move its approval.
+            return None
         inputs = {}
         for item in spec.replay_inputs:
             operand = self._named_input(item)
@@ -321,7 +335,10 @@ def recover_legacy_graph(
                 participants.add(operand.follow)
                 if revisions.checkpoint(operand.follow) != operand.revision:
                     stale.add(uid)
-        graph.calculation(revisions.result(uid), steps, primary, inputs)
+        result = revisions.result(uid)
+        graph.calculation(result, steps, primary, inputs)
+        if node.source_spec is None and len(steps) > 1 and spec.replay_inputs:
+            operations.revisions.record_script_inputs(graph.document, result, owner=uid)
         participants.add(uid)
     if not participants:
         return

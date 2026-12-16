@@ -25,6 +25,7 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
     _normalize_legacy_script_input,
+    operation_group_range,
     parse_tool_provenance_spec,
 )
 from erlab._provenance._operations import (
@@ -33,6 +34,7 @@ from erlab._provenance._operations import (
     ScriptCodeOperation,
 )
 from erlab.interactive.imagetool._provenance._trust import (
+    provenance_requires_code_trust,
     remap_script_input_provenance,
     script_replay_source_input_names,
 )
@@ -58,6 +60,7 @@ if typing.TYPE_CHECKING:
     )
 
     from erlab._provenance import Application, ProvenanceGraph
+    from erlab._provenance._document import GraphDocument
     from erlab._provenance._model import ToolProvenanceOperation
 
 
@@ -220,8 +223,12 @@ def _transform_output_alias(spec: ToolProvenanceSpec | None) -> str | None:
         return None
     # A layout edit can append a transpose to an existing named result.
     operation = spec.steps[-1].operation
-    if operation.group is not None and not is_unary_group(spec.operations):
-        return None
+    if operation.group is not None:
+        # A released calculation can end in a complete group after a named step.
+        operations = spec.operations
+        group = operation_group_range(operations, len(operations) - 1)
+        if group is None or not is_unary_group(operations[group[0] :]):
+            return None
     default = operation._recorded_output_name()
     if default is None or default == spec.active_name:
         return None
@@ -460,6 +467,13 @@ class _ProvenanceRevisionStore:
         input_labels: _InputLabels = (),
     ) -> None:
         """Share graph-owned data with legacy readers under the same revision ID."""
+        # As on import, keep reviewed inline producers at their window location.
+        if (
+            spec is not None
+            and any(item.source_spec is not None for item in spec.replay_inputs)
+            and provenance_requires_code_trust(spec)
+        ):
+            spec = None
         self.add(
             spec=spec,
             revision_id=revision_id,
@@ -738,26 +752,30 @@ class _ProvenanceRevisionStore:
                 )
             ):
                 return None
-        if self._has_inline_selection(steps, saved):
+        has_selection = any(
+            item.source_spec is not None for item in saved.replay_inputs
+        )
+        if has_selection and self._matching_inputs(steps, saved):
             return None
         return steps, name, record.input_labels
 
     @staticmethod
-    def _has_inline_selection(
+    def _matching_inputs(
         steps: tuple[Application, ...], saved: ToolProvenanceSpec
-    ) -> bool:
-        """Keep a released script when only it describes an already selected input."""
+    ) -> dict[str, ScriptInput]:
+        """Check a released description against the operations and their operands."""
         if (
-            len(steps) != 1
-            or len(saved.steps) != 1
-            or not any(item.source_spec is not None for item in saved.replay_inputs)
-            or saved.steps[0].operation.model_dump_json()
-            != steps[0].operation.model_dump_json()
+            not steps
+            or len(saved.steps) != len(steps)
+            or any(
+                recorded.operation.model_dump_json() != step.operation.model_dump_json()
+                for recorded, step in zip(saved.steps, steps, strict=True)
+            )
         ):
-            return False
+            return {}
         items = _script_inputs_by_slot(saved)
         if items.keys() != dict(steps[0].inputs).keys():
-            return False
+            return {}
         for origin, parent in steps[0].recorded_inputs():
             item = items[origin.slot]
             if (
@@ -765,13 +783,75 @@ class _ProvenanceRevisionStore:
                 or item.node_uid != origin.entry_id
                 or item.resolved_revision_id not in (None, parent)
             ):
-                return False
+                return {}
             if item.source_spec is not None:
-                if item.follow_source or item.resolved_revision_id != parent:
-                    return False
-            elif item.revision_id != parent or item.provenance_spec is not None:
-                return False
-        return True
+                if (
+                    item.follow_source
+                    or item.node_uid is not None
+                    or item.resolved_revision_id != parent
+                ):
+                    return {}
+            elif item.revision_id != parent:
+                return {}
+        return items
+
+    def record_script_inputs(
+        self, document: GraphDocument, result: str, *, owner: str
+    ) -> None:
+        """Give the first calculation of a released script its named operands."""
+        saved = self._records[result]._history
+        if not isinstance(saved, ToolProvenanceSpec) or not saved.replay_inputs:
+            return
+        # A later crop or group has no record of the original inputs. Follow
+        # the imported data edges back to the calculation that consumes them.
+        key = result
+        remaining = len(saved.steps)
+        while steps := document.history_applications(key):
+            remaining -= len(steps)
+            if remaining <= 0:
+                break
+            key = steps[0].inputs[0][1]
+        if remaining or not steps or key in self._records:
+            return
+        name = steps[-1].operation._recorded_output_name()
+        if name is None:
+            return
+        prefix = saved.model_copy(
+            update={"steps": saved.steps[: len(steps)], "active_name": name}
+        )
+        if not self._matching_inputs(steps, prefix):
+            return
+        if provenance_requires_code_trust(prefix):
+            return
+        # Refresh can use this same earlier step many times. It needs the
+        # description but no extra copy of the original or selected array.
+        self.add(
+            revision_id=key,
+            spec=prefix,
+            source_owner_uid=owner,
+            graph_owned=True,
+            input_labels=_imported_input_labels(prefix),
+        )
+
+    def fixed_selections(
+        self, key: str, *, window: ToolProvenanceSpec | None = None
+    ) -> dict[str, ScriptInput]:
+        """Read selected operands from their revision or the original signed row."""
+        record = self._records.get(key)
+        if record is None:
+            return {}
+        saved = record._history if record._history is not None else window
+        if not isinstance(saved, ToolProvenanceSpec):
+            return {}
+        if not any(item.source_spec is not None for item in saved.replay_inputs):
+            return {}
+        graph = self._graph() if self._graph is not None else None
+        if graph is None:
+            return {}
+        items = self._matching_inputs(graph._history_applications(key), saved)
+        return {
+            slot: item for slot, item in items.items() if item.source_spec is not None
+        }
 
     def input_labels(self, key: str) -> _InputLabels:
         """Look up the recorded presentation without copying a description."""
@@ -800,6 +880,8 @@ class _ProvenanceRevisionStore:
         applications: tuple[Application, ...],
         name: str,
         labels: Mapping[str, _InputLabel],
+        *,
+        selections: Mapping[str, ScriptInput] | None = None,
     ) -> ToolProvenanceSpec:
         """Use the same recorded edges for the history panel and saved descriptions."""
         graph = self._graph() if self._graph is not None else None
@@ -809,7 +891,9 @@ class _ProvenanceRevisionStore:
                 graph is not None and graph.history_output_name(key) is not None
             )
 
-        return describe_applications(applications, name, labels, has_provenance)
+        return describe_applications(
+            applications, name, labels, has_provenance, selections=selections
+        )
 
     def history_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None:
         """Keep portable inputs inline and follow local references by revision ID."""

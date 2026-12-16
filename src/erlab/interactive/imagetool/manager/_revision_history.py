@@ -41,6 +41,8 @@ def describe_applications(
     name: str,
     labels: Mapping[str, _InputLabel],
     has_provenance: Callable[[str], bool],
+    *,
+    selections: Mapping[str, ScriptInput] | None = None,
 ) -> ToolProvenanceSpec:
     """Describe a calculation from its recorded inputs in the live or saved graph."""
     application = applications[0]
@@ -49,17 +51,23 @@ def describe_applications(
     for origin, parent in application.recorded_inputs():
         slot = origin.slot
         label = labels.get(slot) or _InputLabel(slot, slot, None)
-        item = ScriptInput(
-            name=label.name,
-            label=label.label,
-            node_uid=origin.entry_id,
-            node_snapshot_token=label.snapshot,
-            revision_id=parent,
-            resolved_revision_id=parent,
-            follow_source=origin.entry_id is not None,
-            data_role=origin.role,
-            provenance_from_revision=has_provenance(parent),
-        )
+        # The graph consumes the selected checkpoint. Standalone Python needs
+        # the raw input and its selection for as long as that edge stays fixed.
+        saved = selections.get(slot) if selections else None
+        if saved is not None:
+            item = saved.model_copy(deep=True)
+        else:
+            item = ScriptInput(
+                name=label.name,
+                label=label.label,
+                node_uid=origin.entry_id,
+                node_snapshot_token=label.snapshot,
+                revision_id=parent,
+                resolved_revision_id=parent,
+                follow_source=origin.entry_id is not None,
+                data_role=origin.role,
+                provenance_from_revision=has_provenance(parent),
+            )
         inputs.append(item)
         if slot != "data":
             bindings[slot] = item.name
