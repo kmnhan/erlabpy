@@ -236,12 +236,13 @@ def test_captured_input_trust_inventory_matches_replay_bindings() -> None:
 
 def test_concrete_bound_input_operation_replays_without_stored_code() -> None:
     data = xr.DataArray(
-        np.arange(6.0).reshape(2, 3),
-        dims=("y", "x"),
+        [[np.nan, 3.0], [1.0, 4.0], [2.0, np.nan]],
+        dims=("x", "y"),
         coords={"y": [0, 1], "x": [0.0, 1.0, 2.0]},
-        name="data",
+        name="intensity",
+        attrs={"units": "counts"},
     )
-    shift_data = xr.DataArray([0.0, 1.0], dims="y", coords={"y": [0, 1]})
+    shift_data = xr.DataArray([0.0, 1.0], dims="y", coords={"y": [0, 1]}, name="offset")
     operation = ShiftFromInputOperation(along="x", negate=True)
     spec = script(
         start_label="Shift ImageTool data",
@@ -270,7 +271,8 @@ def test_concrete_bound_input_operation_replays_without_stored_code() -> None:
     assert operation_node.payload["input_bindings"] == (
         ("shift", operation_node.parents[2]),
     )
-    expected = erlab.analysis.transform.shift(data, -shift_data, along="x")
+    # The negative one-sample shift keeps the valid count next to the NaN.
+    expected = data.copy(data=np.array([[np.nan, 4.0], [1.0, np.nan], [2.0, np.nan]]))
     xr.testing.assert_identical(execute_replay_graph(graph), expected)
 
     display_graph = compile_replay_graph(reparsed, display=True)
