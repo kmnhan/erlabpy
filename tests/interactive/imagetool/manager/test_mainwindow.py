@@ -4734,7 +4734,13 @@ def test_aggregate_placements_retain_one_raw_source_checkpoint(
         assert (raw_id != displayed_id) == filtered
         assert lineage[-1].producer.inputs == (("data", displayed_id),)
         assert np.shares_memory(store._data[raw_id].data, raw.data)
-        assert np.shares_memory(store._data[displayed_id].data, displayed.data)
+        retained = {raw_id}
+        if filtered and launch_mode == "replace":
+            assert graph.is_virtual(displayed_id)
+            assert not store.has_data(displayed_id)
+        else:
+            assert np.shares_memory(store._data[displayed_id].data, displayed.data)
+            retained.add(displayed_id)
         assert not np.shares_memory(store._data[raw_id].data, source.data)
         xr.testing.assert_identical(graph.data(displayed_id), displayed)
         provenance = target.provenance_spec
@@ -4750,7 +4756,7 @@ def test_aggregate_placements_retain_one_raw_source_checkpoint(
             assert other.provenance_spec == provenance
         assert {
             key for key, data in store._data.items() if data.shape == original.shape
-        } == {raw_id, displayed_id}
+        } == retained
 
         source.values[...] = -100.0
         xr.testing.assert_identical(store.resolve_data(raw_id), original)

@@ -179,6 +179,7 @@ class _ManagedOperations:
         self.graph = ProvenanceGraph(
             read_file=_read_file,
             install=self._install,
+            release_display=self.revisions.release_display,
             schedule_auto=self._schedule_auto,
             plan_checkpoint=self._plan_checkpoint,
             checkpoint_sources=lambda uid: (
@@ -190,6 +191,7 @@ class _ManagedOperations:
                 )
             ),
         )
+        self.revisions.bind_graph(self.graph)
         self._tokens: dict[str, str] = {}
         self._placements: dict[str, _Placement] = {}
         self._installing: set[str] = set()
@@ -1582,6 +1584,10 @@ class _ManagedOperations:
         installed = {update.entry_id for update in updates}
         for update in updates:
             uid = update.entry_id
+            key = update.revision.revision_id
+            if self.graph.can_replay_display(key):
+                # Revert can make a previous filter the window's source again.
+                self.revisions.attach_checkpoint(key, update.data)
             if update.revision.revision_id in self._pending_checkpoints:
                 self.revisions.claim_graph_inputs(
                     self.manager._node_for_target(uid).provenance_spec

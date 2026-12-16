@@ -1808,6 +1808,62 @@ def test_manager_nonuniform_transform_children_refresh_from_public_data(
         )
 
 
+@pytest.mark.parametrize("legacy_capture", [False, True], ids=["graph", "legacy"])
+def test_filtered_replacement_releases_only_unclaimed_display(
+    manager_context, legacy_capture
+) -> None:
+    from dask.callbacks import Callback
+
+    from erlab._provenance import Follow
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        dims=("x", "y"),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+    ).chunk({"x": 2})
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(scan, manager=False, execute=False, auto_compute=False), show=False
+        )
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        normalize = NormalizeOperation(dims=("x",), mode="min")
+        node.slicer_area._accept_display_filter(normalize)
+        filtered = graph.current_revision(node.uid)
+        assert store._captured_data(filtered).chunks is not None
+        if legacy_capture:
+            assert node.revision_id_for_role("displayed") == filtered
+
+        graph.adopt_checkpoint("second", filtered, graph.data(filtered))
+        manager._operations.submit(
+            IselOperation(kwargs={"x": slice(0, 2)}),
+            {"data": Follow(node.uid, role="displayed")},
+            placement="replace",
+            destination=node.uid,
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="cropped",
+        )
+        assert graph.current_revision(node.uid) != filtered
+        assert not graph.is_virtual(filtered)
+        assert store.has_data(filtered)
+
+        computations = []
+        with Callback(start=lambda _graph: computations.append(None)):
+            with store.retain((filtered,)):
+                graph.remove_entry("second")
+                assert graph.is_virtual(filtered)
+                assert store.has_data(filtered)
+            assert store.has_data(filtered) is legacy_capture
+            assert filtered in store
+        assert not computations
+        expected = normalize.apply(scan)
+        xr.testing.assert_identical(graph.data(filtered), expected)
+        if legacy_capture:
+            xr.testing.assert_identical(store.resolve_data(filtered), expected)
+
+
 def test_manager_transform_launch_modes_refresh_nested_and_detached(
     qtbot,
     monkeypatch,

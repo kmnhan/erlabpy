@@ -584,7 +584,7 @@ class _ProvenanceEditController:
         def resolve_recorded(script_input: ScriptInput) -> ResolvedReplayInput | None:
             if (
                 script_input.revision_id is not None
-                and self._manager._provenance_revisions.has_data(
+                and self._manager._provenance_revisions.can_resolve(
                     script_input.revision_id
                 )
             ):
@@ -1407,17 +1407,21 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         if not row.on_primary_chain:
             return False, "Open or edit this input to change its history."
-        if row.replay_ref.kind == "file_load" and row.application_id is not None:
-            if row.application_id == self._manager._operations.graph.current_revision(
-                node.uid
+        if row.application_id is not None:
+            # Checking a graph action must not bind its inputs to a legacy owner.
+            graph = self._manager._operations.graph
+            if row.application_id in (
+                graph.current_revision(node.uid),
+                graph.display_filter_revision(node.uid),
             ):
                 return False, "Already at this provenance step."
+            group = graph.operation_group(node.uid, row.application_id)
+            if group and group[-1] != row.application_id:
+                return (
+                    False,
+                    "Revert is available from the final row in this operation group.",
+                )
             return True, ""
-        if row.application_id is not None and (
-            row.application_id
-            == self._manager._operations.graph.display_filter_revision(node.uid)
-        ):
-            return False, "Already at this provenance step."
         recorded = self._recorded_revision_for_row(node, row)
         if recorded is not None:
             current = self._root_display_spec_for_row(node, row, passive=True)

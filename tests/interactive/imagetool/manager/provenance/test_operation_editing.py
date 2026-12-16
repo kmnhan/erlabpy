@@ -14,7 +14,7 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
-from erlab._provenance import Application, FileLoad
+from erlab._provenance import Application, FileLoad, Follow
 from erlab._provenance._model import (
     DerivationEntry,
     OperationGroupMarker,
@@ -101,7 +101,9 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _legacy_two_input_spec,
     _manager_provenance_file_spec,
     _manager_replay_file_spec,
+    _provenance_paste_test_data,
     _set_aggregate,
+    _set_provenance_steps_clipboard,
 )
 
 
@@ -223,6 +225,230 @@ def test_recorded_restore_reuses_checkpoint_without_orphan(
         xr.testing.assert_identical(
             child.current_public_data(), original.qsel.mean("x")
         )
+
+
+@pytest.mark.parametrize("reopen_result", [False, True])
+def test_reopened_filters_support_open_input_and_revert(
+    manager_context, monkeypatch, tmp_path, reopen_result
+) -> None:
+    scan = _provenance_paste_test_data("scan").isel(z=0, drop=True)
+    normalize = NormalizeOperation(dims=("x",), mode="min")
+    with manager_context() as manager:
+        uids = []
+        for data in (scan, scan * 2):
+            index = manager.add_imagetool(
+                itool(data, manager=False, execute=False), show=False
+            )
+            node = manager._node_for_target(index)
+            node.slicer_area._accept_display_filter(normalize)
+            uids.append(node.uid)
+        first, second = uids
+        path = tmp_path / "active.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        primary = graph.current_revision(first)
+        other = graph.current_revision(second)
+        manager._operations.submit(
+            ConcatOperation(input_count=2, dim="series"),
+            {"data": Follow(first), "other_0": Follow(second)},
+            placement="replace",
+            destination=first,
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="combined",
+        )
+        assert not store.has_data(primary)
+        if reopen_result:
+            workspace.saving._save_workspace_document(path)
+            assert workspace.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            graph = manager._operations.graph
+            store = manager._provenance_revisions
+        manager.get_imagetool(second).slicer_area._accept_display_filter(None)
+        assert not store.has_data(other)
+        node = manager._node_for_target(first)
+        manager._set_metadata_node(node)
+        editor = manager._provenance_edit_controller
+        rows = node.derivation_display_rows
+        operand = rows[-1].materialized_children()[0]
+        row = next(row for row in rows if row.application_id == primary)
+        with monkeypatch.context() as patch:
+            patch.setattr(graph, "data", lambda key: pytest.fail(f"Read {key}"))
+            assert editor.can_open_input_row(operand)[0]
+            assert editor.can_revert_row(row)[0]
+            assert not editor.can_revert_row(rows[-1])[0]
+        editor.open_input_row(operand)
+        opened = manager._node_for_target(manager._tool_graph.next_index - 1)
+        xr.testing.assert_identical(
+            opened.current_public_data(), normalize.apply(scan * 2)
+        )
+        assert not store.has_data(other)
+
+        manager._set_metadata_node(node)
+        monkeypatch.setattr(editor, "_confirm_revert", lambda: True)
+        editor.revert_row(row)
+        assert graph.source_revision(first) == primary
+        assert store.has_data(primary)
+        xr.testing.assert_identical(store.resolve_data(primary), normalize.apply(scan))
+        if reopen_result:
+            manager._operations.submit(
+                ThinOperation(mode="per_dim", factors={"y": 2}),
+                {"data": Follow(first)},
+                placement="replace",
+                destination=first,
+                make_window=lambda data: itool(data, manager=False, execute=False),
+                output_name="thinned",
+            )
+            assert not store.has_data(primary)
+        else:
+            assert node.revision_id_for_role("source") == primary
+            assert not store.is_graph_owned(primary)
+
+
+@pytest.mark.parametrize("capture_before_reset", [True, False])
+def test_legacy_history_keeps_filtered_input_after_graph_closes(
+    manager_context, tmp_path, capture_before_reset
+) -> None:
+    scan = _provenance_paste_test_data("scan")
+    normalize = NormalizeOperation(dims=("x",), mode="min")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        node.slicer_area._accept_display_filter(normalize)
+        filtered = manager._operations.graph.current_revision(node.uid)
+        result = manager._operations.submit(
+            QSelAggregationOperation(dims=("z",)),
+            {"data": Follow(node.uid)},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="aggregated",
+        )
+        if not capture_before_reset:
+            node.slicer_area._accept_display_filter(None)
+            assert not manager._provenance_revisions.has_data(filtered)
+
+        # An independent window can take over the recorded inputs at either point.
+        child = manager._node_for_target(result)
+        manager.add_imagetool(
+            itool(child.current_public_data(), manager=False, execute=False),
+            provenance_spec=child.provenance_spec,
+            show=False,
+        )
+        assert manager._provenance_revisions.has_data(filtered)
+        workspace = manager._workspace_controller
+        path = tmp_path / "shared.itws"
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        manager.remove_imagetool(1)
+        manager.remove_imagetool(0)
+        assert not manager._operations.graph.has_revision(filtered)
+        store = manager._provenance_revisions
+        xr.testing.assert_identical(store.resolve_data(filtered), normalize.apply(scan))
+
+
+def test_filtered_replacement_edit_and_paste_after_reopen(
+    qtbot, accept_dialog, manager_context, monkeypatch, tmp_path
+) -> None:
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source_uid = manager._node_for_target(0).uid
+        uid = manager._operations.submit(
+            ThinOperation(mode="per_dim", factors={"z": 2}),
+            {"data": Follow(source_uid, role="displayed")},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        node = manager._node_for_target(uid)
+        graph = manager._operations.graph
+        original = graph.current_revision(source_uid)
+        normalize = NormalizeOperation(dims=("y",), mode="min")
+        node.slicer_area.apply_filter_operation(normalize)
+        filtered = graph.current_revision(uid)
+        dialog = imagetool_dialogs.AggregateDialog(node.slicer_area)
+        qtbot.addWidget(dialog)
+        _set_aggregate(dialog, dims=("x",), func="mean")
+        set_transform_launch_mode(dialog, "replace")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        revision = graph.source_revision(uid)
+        assert graph.revision(revision).producer.inputs == (("data", filtered),)
+        assert not manager._provenance_revisions.has_data(filtered)
+        assert filtered not in manager._provenance_revisions._data
+
+        workspace = tmp_path / "filtered.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        area = manager.get_imagetool(uid).slicer_area
+        node = manager._node_for_target(uid)
+        graph = manager._operations.graph
+        assert graph.is_virtual(filtered)
+        assert not manager._provenance_revisions.has_data(filtered)
+        displayed = normalize.apply(scan.thin(z=2))
+        xr.testing.assert_identical(graph.data(filtered), displayed)
+        xr.testing.assert_identical(area.displayed_data, displayed.qsel.mean("x"))
+
+        manager._set_metadata_node(node)
+        editor = manager._provenance_edit_controller
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == revision
+        )
+        assert editor.can_edit_row(row) == (True, "")
+        accept_dialog(
+            lambda: editor.edit_row(row),
+            pre_call=lambda dialog: _set_aggregate(dialog, dims=("x",), func="sum"),
+        )
+        edited = displayed.qsel.sum("x")
+        xr.testing.assert_identical(area.displayed_data, edited)
+
+        updated = (scan**2).rename(scan.name)
+        manager.get_imagetool(source_uid).slicer_area.replace_source_data(updated)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [node.index])
+        manager._update_info()
+        _set_provenance_steps_clipboard(
+            (AssignAttrsOperation(attrs={"units": "counts"}),)
+        )
+        manager._metadata_paste_steps_action.trigger()
+        expected = edited.assign_attrs(units="counts")
+        xr.testing.assert_identical(area.displayed_data, expected)
+        assert graph.followed_entries(uid) == {source_uid}
+        assert graph.is_stale(uid)
+
+        copied = []
+        inputs = []
+
+        def checkpoint(key, _reserved):
+            inputs.append(key)
+            return "scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._metadata_copy_full_action.trigger()
+        assert inputs == [original]
+        (code,) = copied
+        replay = _exec_generated_code(code, {"scan": scan})
+        xr.testing.assert_identical(replay["aggregated"], expected)
+
+        graph.refresh(uid)
+        refreshed = normalize.apply(updated.thin(z=2)).qsel.sum("x")
+        xr.testing.assert_identical(
+            area.displayed_data, refreshed.assign_attrs(units="counts")
+        )
+        assert not graph.is_stale(uid)
 
 
 def test_manager_provenance_native_transform_edit_mode_uses_dialog_operations(

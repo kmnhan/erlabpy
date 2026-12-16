@@ -251,7 +251,7 @@ class GraphDocument(_Record):
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
         graph._write_generation()
-        staged = ProvenanceGraph()
+        staged = ProvenanceGraph(release_display=graph._release_display)
         uid_map = {
             key: (open_entries.get(key) or entry_ids.get(key) or uuid.uuid4().hex)
             for key in (*self.entries, *self.closed)

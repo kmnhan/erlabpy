@@ -602,6 +602,7 @@ class ProvenanceGraph:
         | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
         source_became_stale: Callable[[str], None] | None = None,
+        release_display: Callable[[str], None] | None = None,
         install: Callable[[tuple[EvaluatedEntry, ...]], AbstractContextManager[None]]
         | None = None,
     ) -> None:
@@ -628,6 +629,7 @@ class ProvenanceGraph:
         self._plan_checkpoint = plan_checkpoint
         self._checkpoint_sources = checkpoint_sources
         self._source_became_stale = source_became_stale
+        self._release_display = release_display
         self._schedule_auto = schedule_auto
         self._auto_pending: dict[str, None] = {}
         self._auto_scheduled = False
@@ -678,6 +680,14 @@ class ProvenanceGraph:
 
     def has_revision(self, revision_id: str) -> bool:
         return revision_id in self._revisions
+
+    def can_replay_display(self, revision_id: str) -> bool:
+        stored = self._revisions.get(revision_id)
+        return (
+            stored is not None
+            and stored.display_filter is not None
+            and not stored.record.checkpointed
+        )
 
     def current_revision(self, entry_id: str) -> str:
         return self._entries[entry_id].revision_id
@@ -1277,6 +1287,10 @@ class ProvenanceGraph:
         if visible is None:
             visible = _VisibleRevision(self._revisions[key], data)
             self._displayed[key] = visible
+            # A later operation can keep the calculation alive long after the
+            # last window stops displaying its values.
+            if self._release_display is not None and self.can_replay_display(key):
+                weakref.finalize(visible, self._release_display, key).atexit = False
         return visible
 
     def _bind_entry(

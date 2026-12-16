@@ -527,12 +527,12 @@ class _LineageController:
         store = self._manager._provenance_revisions
         if prefer_recorded_revision or not script_input.follow_source:
             resolved_id = script_input.resolved_revision_id
-            if resolved_id is not None and store.has_data(resolved_id):
+            if resolved_id is not None and store.can_resolve(resolved_id):
                 return ResolvedReplayInput(
                     store.resolve_data(resolved_id), script_input, "resolved"
                 )
             raw_id = script_input.revision_id
-            if raw_id is not None and store.has_data(raw_id):
+            if raw_id is not None and store.can_resolve(raw_id):
                 raw = script_input
                 if raw.fallback_role == "resolved":
                     record = store.get(raw_id)
@@ -554,7 +554,7 @@ class _LineageController:
         if node is None:
             if not script_input.has_recorded_producer:
                 raw_id = script_input.revision_id
-                if raw_id is not None and store.has_data(raw_id):
+                if raw_id is not None and store.can_resolve(raw_id):
                     return ResolvedReplayInput(
                         store.resolve_data(raw_id), script_input, "raw"
                     )
@@ -574,10 +574,10 @@ class _LineageController:
     ) -> tuple[xr.DataArray, ScriptInput] | None:
         store = self._manager._provenance_revisions
         resolved_id = script_input.resolved_revision_id
-        if resolved_id is not None and store.has_data(resolved_id):
+        if resolved_id is not None and store.can_resolve(resolved_id):
             return store.resolve_data(resolved_id), script_input
         revision_id = script_input.revision_id
-        if revision_id is None or not store.has_data(revision_id):
+        if revision_id is None or not store.can_resolve(revision_id):
             return None
         data = store.resolve_data(revision_id)
         source_spec = script_input.parsed_source_spec()
@@ -593,7 +593,7 @@ class _LineageController:
     ) -> bool:
         return any(
             revision_id is not None
-            and self._manager._provenance_revisions.has_data(revision_id)
+            and self._manager._provenance_revisions.can_resolve(revision_id)
             for revision_id in (
                 script_input.resolved_revision_id,
                 script_input.revision_id,
@@ -638,7 +638,7 @@ class _LineageController:
                     or item.node_uid in live_uids
                     or (
                         item.revision_id is not None
-                        and self._manager._provenance_revisions.has_data(
+                        and self._manager._provenance_revisions.can_resolve(
                             item.revision_id
                         )
                         and (
@@ -683,7 +683,7 @@ class _LineageController:
                 if (
                     (
                         item.revision_id is not None
-                        and self._manager._provenance_revisions.has_data(
+                        and self._manager._provenance_revisions.can_resolve(
                             item.revision_id
                         )
                         and (
@@ -838,7 +838,7 @@ class _LineageController:
         ) -> str | None:
             if (
                 script_input.revision_id is not None
-                and self._manager._provenance_revisions.has_data(
+                and self._manager._provenance_revisions.can_resolve(
                     script_input.revision_id
                 )
                 and (

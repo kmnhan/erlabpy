@@ -132,6 +132,8 @@ boundary and the separate acceptance of background jobs.
 Section 32 covers recovery from workspaces that predate graph records.
 Section 33 identifies the compatibility records still needed for editing,
 transfer and saving. It also covers dependency lookups and save snapshots.
+Section 34 releases a previous filtered array when its last window stops
+displaying it and the graph can reproduce it for every remaining reader.
 
 ## Milestones
 
@@ -1496,14 +1498,52 @@ focused rerun passed. After the coordinate change, 458 checks passed,
 including file round trips with spaces in coordinate names. Ruff, mypy,
 the package import check, test partition and local plan links passed.
 
+### 34. Filtered displays and recorded inputs (verified paths)
+
+Normalize a scan, then use Aggregate to replace the window with a mean.
+The mean still depends on the normalized scan. The graph can reproduce
+that scan from the original values and the recorded filter. Previously
+the Manager also kept the full filtered array and wrote it to disk.
+
+- The [graph](../../src/erlab/_provenance/_graph.py) tracks the lifetime
+  of the displayed values separately from the history. The last window
+  to release a replayable filter lets the [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+  release its checkpoint. A second window or a temporary rollback owner
+  can still hold the data. A permanent source or accepted tool result
+  keeps its own checkpoint.
+- History and Paste keep the revision ID, operation, settings and recorded
+  inputs. Checking an action reads no array. Open Input can request an
+  editable copy from the graph. Revert makes the selected values available
+  as a checkpoint again. A legacy window that needs an independent history
+  can claim an existing checkpoint or capture a replayed filter before
+  the last graph owner closes.
+- On reopen, the [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+  checks which other windows, selections and tool inputs need the saved
+  values. A native follower's description of the same graph edge does not
+  give it a second claim. This check uses metadata and the imported IDs.
+  The workspace format is unchanged.
+
+The [editing tests](../../tests/interactive/imagetool/manager/provenance/test_operation_editing.py)
+cover Open Input, Revert, repeated replacement, legacy ownership, editing
+Aggregate, Paste on a stale result, execution of Copy Full Code and
+Refresh after reopen. The [shared display tests](../../tests/interactive/imagetool/manager/provenance/test_restore_transforms.py)
+check that releasing the second window and a rollback reference starts
+no Dask work. The [placement tests](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+check that Nest and Detach retain the original filtered display.
+
+Across local runs, 673 graph, replay and module cases, 1,033 Manager
+provenance cases, 569 Manager and console cases and 1,560 workspace
+cases passed. Five file tests require Linux or Windows. After the changes
+to legacy capture and restore, all 830 cases in the focused rerun passed.
+The GUI tests used PyQt6. Ruff, mypy, the package import check, the test
+partition and all 205 local plan links passed.
+
 ### Next work
 
-Trace a filtered replacement through history editing, Paste, replay and
-reopen. Identify the last reader of the previous displayed checkpoint.
-Measure retained bytes and file size with NumPy and Dask before retiring
-that checkpoint. Check released workspaces with missing inputs and older
-tool outputs. Complete the performance comparison before changing the
-default reader and writer.
+Check released workspaces with missing inputs and older tool outputs.
+Confirm that the Manager can show the saved data, explain unavailable
+actions and preserve the history on a second save. Complete the performance
+comparison before changing the default reader and writer.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
@@ -1525,13 +1565,6 @@ shows it is insufficient.
 
 Track these findings separately from the remaining ports.
 
-- **Filtered inputs.** Repeated Aggregate results share the Manager's
-  protected NumPy buffers. A filtered replacement can keep the previous
-  display in the [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
-  even when the graph can replay the filter from the raw input. Before
-  releasing that buffer, check which legacy readers still need it. Measure
-  retained bytes and workspace size after replacement and after close for
-  NumPy and Dask inputs. Verify editing and replay across workspace reopen.
 - **File Load editor.** Match recorded loaders with explicit chunk sizes.
   Offer only choices the graph can apply. Explain how to proceed when the
   selected loader is unavailable. Check both cases when editing File Load.
@@ -1782,6 +1815,45 @@ All 432 tracked buffers per version were released across the 36-cycle
 runs. Process memory varied too much to claim a general reduction.
 The snapshot measurements exclude disk writes, live acquisition and
 arrays larger than available RAM.
+
+### Filtered replacement measurements for section 34
+
+Use the same machine and environment as section 33. Open a 4 × 384 × 384
+float64 scan of random values. Normalize along the last dimension by
+subtracting the minimum. In the Aggregate dialog, select the mean over
+the first dimension and replace the window. Save a new workspace, close
+the window and save a new empty workspace. Repeat with Dask chunks of
+4 × 128 × 128 and automatic loading disabled.
+
+Each version ran in three fresh processes. The order of the versions
+rotated. Each process discarded the first run for each backend.
+The table gives the median of the three process medians. Each process
+ran six measured cycles per backend. Times in parentheses give the range
+of the three medians. Replacement includes the dialog's acceptance and
+publication. Saving includes writing a new file.
+
+| Measurement | Main `9b62b1e34` | Section 33 `3208be05f` | Section 34 |
+| --- | --- | --- | --- |
+| NumPy replacement, ms | 24.38 (22.48–24.84) | 23.34 (23.17–25.79) | 23.35 (22.71–24.83) |
+| NumPy save, ms | 41.81 (40.42–45.67) | 66.33 (64.76–73.37) | 42.80 (42.54–45.70) |
+| NumPy workspace, MiB | 4.845 | 8.713 | 4.844 |
+| Dask replacement, ms | 104.18 (98.85–106.85) | 98.91 (98.42–108.70) | 98.48 (96.52–106.95) |
+| Dask save, ms | 86.88 (83.56–89.69) | 91.94 (88.89–103.15) | 81.99 (74.30–88.65) |
+| Dask workspace, MiB | 5.779 | 9.485 | 5.688 |
+
+The revision store held 5.625 MiB of array values on main, 10.125 MiB
+in section 33 and 5.625 MiB in section 34 after each replacement.
+The 4.5 MiB difference is one filtered scan. Main stored eager arrays for
+both backends. Sections 33 and 34 kept Dask checkpoints chunked. For Dask
+these sizes describe the logical arrays. They do not measure resident
+memory. All three versions started eight Dask computations per Dask
+replacement and none per NumPy replacement.
+
+After save and close, all 252 tracked array objects across the three
+versions were released. Each store held zero array bytes and each new
+empty workspace occupied 9,242 bytes. An existing workspace can still
+contain older generations. These measurements do not cover compaction,
+the cost of explicitly replaying a filter or long acquisition sessions.
 
 ### Verification of the first three milestones
 
