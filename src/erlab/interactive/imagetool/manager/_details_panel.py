@@ -105,28 +105,8 @@ class _ProvenanceStepsClipboardPayload:
         ) + self.spec.steps
 
     @property
-    def active_name(self) -> str:
-        return self.spec.active_name or "derived"
-
-    @property
-    def primary_input(self) -> str | None:
-        return self.spec.replay_primary_input
-
-    @property
-    def script_inputs(self) -> tuple[ScriptInput, ...]:
-        return tuple(
-            item for item in self.spec.replay_inputs if item.name != self.primary_input
-        )
-
-    @property
     def operations(self) -> tuple[ToolProvenanceOperation, ...]:
         return tuple(step.operation for step in self.steps)
-
-    @property
-    def contains_script(self) -> bool:
-        return any(
-            isinstance(operation, ScriptCodeOperation) for operation in self.operations
-        )
 
 
 def _provenance_step_clipboard_payload(
@@ -442,7 +422,7 @@ class _DetailsPanelController:
                 self._manager.metadata_derivation_list._clear_contents_safely()
                 for row in self._current_derivation_display_rows(node):
                     item = self._metadata_derivation_item(row)
-                    self._manager.metadata_derivation_list.addItem(item)
+                    self._manager.metadata_derivation_list.addTopLevelItem(item)
                     self._restore_metadata_derivation_item_state(
                         item,
                         row,
@@ -616,7 +596,7 @@ class _DetailsPanelController:
                         row,
                         target_rows=target_rows,
                     )
-                    self._manager.metadata_derivation_list.addItem(item)
+                    self._manager.metadata_derivation_list.addTopLevelItem(item)
                     self._restore_metadata_derivation_item_state(
                         item,
                         row,
@@ -1256,11 +1236,20 @@ class _DetailsPanelController:
         self._manager.metadata_group.updateGeometry()
 
     def _selected_derivation_items(self) -> list[QtWidgets.QTreeWidgetItem]:
-        items = typing.cast(
-            "list[QtWidgets.QTreeWidgetItem]",
-            list(self._manager.metadata_derivation_list.selectedItems()),
+        tree = self._manager.metadata_derivation_list
+        items = tree.selectedItems()
+        if len(items) < 2:
+            return items
+        # Qt walks the materialized items in tree order, including selected
+        # children of collapsed rows. Unopened branches stay unloaded.
+        iterator = QtWidgets.QTreeWidgetItemIterator(
+            tree, QtWidgets.QTreeWidgetItemIterator.IteratorFlag.Selected
         )
-        return sorted(items, key=self._manager.metadata_derivation_list.display_order)
+        ordered = []
+        while (item := iterator.value()) is not None:
+            ordered.append(item)
+            iterator += 1
+        return ordered
 
     def _selected_derivation_scopes(
         self,

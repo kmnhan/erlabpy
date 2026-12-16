@@ -1679,7 +1679,9 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
 
     from erlab._provenance._operations import ConcatOperation, IselOperation
     from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     graph, path, load, reads = file_graph
     original_hash = hashlib.sha256(path.read_bytes()).digest()
@@ -1708,8 +1710,11 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
             and hashlib.sha256(path.read_bytes()).digest() == original_hash
         )
 
-    code = full_code(
-        graph, c0, output_name="cut", source_names={a0: "sample"}, verify_file=verified
+    code = _emit_recorded_lineage(
+        graph.recorded_lineage(c0),
+        output_name="cut",
+        source_names={a0: "sample"},
+        verify_file=verified,
     )
     namespace = {"sample": graph.data(a0)}
     exec(code, namespace)  # noqa: S102
@@ -1720,9 +1725,8 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
     with pytest.raises(OSError, match="has changed"):
         exec(code, {"sample": graph.data(a0)})  # noqa: S102
     with pytest.raises(ReplayGraphError, match=f0):
-        full_code(
-            graph,
-            c0,
+        _emit_recorded_lineage(
+            graph.recorded_lineage(c0),
             output_name="cut",
             source_names={a0: "sample"},
             verify_file=verified,
@@ -1732,15 +1736,16 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
     with pytest.raises(OSError, match="unavailable"):
         exec(code, {"sample": graph.data(a0)})  # noqa: S102
     with pytest.raises(ReplayGraphError, match=f0):
-        full_code(
-            graph,
-            c0,
+        _emit_recorded_lineage(
+            graph.recorded_lineage(c0),
             output_name="cut",
             source_names={a0: "sample"},
             verify_file=verified,
         )
-    code = full_code(
-        graph, c0, output_name="cut", source_names={a0: "sample", f0: "original_scan"}
+    code = _emit_recorded_lineage(
+        graph.recorded_lineage(c0),
+        output_name="cut",
+        source_names={a0: "sample", f0: "original_scan"},
     )
     namespace = {"sample": graph.data(a0), "original_scan": graph.data(f0)}
     exec(code, namespace)  # noqa: S102
@@ -1750,25 +1755,34 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
 
 def test_full_code_requires_unambiguous_checkpoint_names(graph):
     from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     a = graph.add_source("A", xr.DataArray(1))
     b = graph.add_source("B", xr.DataArray(2))
     c = graph.derive("C", Recipe.bind(Add(), Follow("A"), other=Follow("B")))
     with pytest.raises(ValueError, match="Distinct revisions"):
-        full_code(graph, c, output_name="result", source_names={a: "data", b: "data"})
+        _emit_recorded_lineage(
+            graph.recorded_lineage(c),
+            output_name="result",
+            source_names={a: "data", b: "data"},
+        )
     with pytest.raises(ValueError, match="Distinct revisions"):
-        full_code(
-            graph,
-            c,
+        _emit_recorded_lineage(
+            graph.recorded_lineage(c),
             output_name="result",
             source_names={a: "mu", b: "\N{FULLWIDTH LATIN SMALL LETTER M}u"},
         )
     with pytest.raises(ValueError, match="recorded origins"):
-        full_code(graph, c, output_name="result", source_names={c: "result"})
+        _emit_recorded_lineage(
+            graph.recorded_lineage(c), output_name="result", source_names={c: "result"}
+        )
     with pytest.raises(ReplayGraphError, match=a):
-        full_code(graph, a, output_name="result")
-    code = full_code(graph, a, output_name="result", source_names={a: "source"})
+        _emit_recorded_lineage(graph.recorded_lineage(a), output_name="result")
+    code = _emit_recorded_lineage(
+        graph.recorded_lineage(a), output_name="result", source_names={a: "source"}
+    )
     namespace = {"source": graph.data(a)}
     exec(code, namespace)  # noqa: S102
     xr.testing.assert_identical(namespace["result"], graph.data(a))
@@ -1848,7 +1862,9 @@ def test_full_code_shares_dask_import_across_automatic_chunks(graph):
     import dask
 
     from erlab._provenance._operations import ChunkOperation
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     scan = xr.DataArray(np.arange(288).reshape(24, 12), dims=("x", "y"))
     source = graph.add_source("scan", scan)
@@ -1863,8 +1879,10 @@ def test_full_code_shares_dask_import_across_automatic_chunks(graph):
             input_role="source",
         )
     revision = graph.current_revision("result")
-    code = full_code(
-        graph, revision, source_names={source: "dask"}, output_name="dask_"
+    code = _emit_recorded_lineage(
+        graph.recorded_lineage(revision),
+        source_names={source: "dask"},
+        output_name="dask_",
     )
     namespace = {"dask": scan}
     exec(code, namespace)  # noqa: S102
@@ -1880,7 +1898,9 @@ def test_full_code_preserves_a_shared_auxiliary_input(graph):
         ConcatOperation,
         KspaceWorkFunctionOperation,
     )
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     data = xr.DataArray([1, 2], dims="x", attrs={"analyzer_work_function": 3.0})
     a = graph.add_source("A", data)
@@ -1896,7 +1916,14 @@ def test_full_code_preserves_a_shared_auxiliary_input(graph):
         ),
     )
     ns = {"sample": graph.data(a)}
-    exec(full_code(graph, c, source_names={a: "sample"}, output_name="combined"), ns)  # noqa: S102
+    exec(  # noqa: S102
+        _emit_recorded_lineage(
+            graph.recorded_lineage(c),
+            source_names={a: "sample"},
+            output_name="combined",
+        ),
+        ns,
+    )
     xr.testing.assert_identical(ns["combined"], graph.data(c))
     xr.testing.assert_identical(ns["sample"], data)
 
@@ -1911,7 +1938,9 @@ def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, monkeypatch, s
         KspaceSetNormalOperation,
         KspaceWorkFunctionOperation,
     )
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     data = xr.DataArray(
         np.arange(27.0).reshape(3, 3, 3),
@@ -1959,9 +1988,8 @@ def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, monkeypatch, s
         xr.testing.assert_identical(graph.data(input_revision), angles)
         namespace = {"angles": angles.copy(deep=True)}
         with xr.set_options(keep_attrs=False):
-            code = full_code(
-                graph,
-                result,
+            code = _emit_recorded_lineage(
+                graph.recorded_lineage(result),
                 source_names={input_revision: "angles"},
                 output_name="momentum",
             )
@@ -2383,8 +2411,7 @@ def test_edit_file_load_uses_recorded_version_and_keeps_live_inputs(
     change = graph.file_load_change("scan", initial_file, str(path), call("second"))
     assert change is not None
     graph.change_history((change,))
-    file = graph.owned_file_load("scan")
-    assert file is not None
+    (file,) = graph.owned_file_loads("scan")
     assert file.revision_id != initial_file
     assert file.backing == original_version
     assert reads == [(original_version, "first"), (original_version, "second")]
@@ -2428,8 +2455,7 @@ def test_edit_file_load_uses_recorded_version_and_keeps_live_inputs(
     )
     assert change is not None
     graph.change_history((change,))
-    rebound = graph.owned_file_load("scan")
-    assert rebound is not None
+    (rebound,) = graph.owned_file_loads("scan")
     assert rebound.backing == FileVersion.capture(new_path)
     expected = 10 * original["first"]
     if transformed:
@@ -2452,7 +2478,7 @@ def test_edit_file_load_in_an_owned_auxiliary_input(file_graph):
     new_values.to_netcdf(path, engine="h5netcdf")
     graph.reload("original", choose_destination=lambda _updates: "fork")
     (auxiliary,) = graph.owned_file_loads("fork")
-    assert graph.owned_file_load("fork") is None
+    assert auxiliary.revision_id != graph.source_revision("fork")
     assert auxiliary.revision_id in graph.editable_history("fork")
     assert auxiliary.revision_id != grid
 
@@ -2699,7 +2725,9 @@ def test_versioned_copy_keeps_unchunked_selected_variable_and_cast_lazy(
 
     from erlab._provenance import FileLoad, FileVersion
     from erlab._provenance._model import FileDataSelection, FileReplayCall
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     path = tmp_path / "counts.nc"
     counts = xr.DataArray(np.arange(12, dtype=np.int16), dims="x", name="counts")
@@ -2723,8 +2751,10 @@ def test_versioned_copy_keeps_unchunked_selected_variable_and_cast_lazy(
         file_load=FileLoad(graph.file_source(str(path)), call),
         backing=version,
     )
-    code = full_code(
-        graph, "original", output_name="measured", verify_file=lambda _: True
+    code = _emit_recorded_lineage(
+        graph.recorded_lineage("original"),
+        output_name="measured",
+        verify_file=lambda _: True,
     )
     assert "measured = erlab.io.read_file_version(\n" in code
     assert "\n    xarray.open_dataset," in code
@@ -2758,7 +2788,9 @@ def test_recorded_file_code_distinguishes_none_and_tuple_variable_keys(
 
     from erlab._provenance import FileLoad, FileVersion
     from erlab._provenance._model import FileDataSelection, FileReplayCall
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     path = tmp_path / "names.nc"
     values = xr.Dataset({"raw": ("x", [3.0, 4.0]), "clean": ("x", [1.0, 2.0])})
@@ -2792,7 +2824,11 @@ def test_recorded_file_code_distinguishes_none_and_tuple_variable_keys(
             backing=version,
         )
         codes.append(
-            full_code(graph, entry, output_name="measured", verify_file=lambda _: True)
+            _emit_recorded_lineage(
+                graph.recorded_lineage(entry),
+                output_name="measured",
+                verify_file=lambda _: True,
+            )
         )
     monkeypatch.setattr(xr, "open_dataset", restore_keys)
     arrays = []
@@ -2848,7 +2884,9 @@ def test_xarray_loader_does_not_pin_only_the_container_of_multifile_data(
     from erlab._provenance._files import _capture_loader_file
     from erlab._provenance._model import FileDataSelection, FileReplayCall
     from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     path = tmp_path / "container.h5"
     other = tmp_path / "values.h5"
@@ -2887,9 +2925,15 @@ def test_xarray_loader_does_not_pin_only_the_container_of_multifile_data(
         file_load=FileLoad(graph.file_source(str(path)), call),
     )
     with pytest.raises(ReplayGraphError, match="Supply a notebook name"):
-        full_code(graph, "old_file", output_name="sample", verify_file=lambda _: True)
-    code = full_code(
-        graph, "old_file", output_name="sample", source_names={"old_file": "saved"}
+        _emit_recorded_lineage(
+            graph.recorded_lineage("old_file"),
+            output_name="sample",
+            verify_file=lambda _: True,
+        )
+    code = _emit_recorded_lineage(
+        graph.recorded_lineage("old_file"),
+        output_name="sample",
+        source_names={"old_file": "saved"},
     )
     with h5py.File(path, "r+") as f:
         f["values"][:] = values + 2
@@ -3525,7 +3569,9 @@ def test_call_keeps_nested_input_references_distinct_from_literals():
 
 def test_recorded_code_preserves_each_steps_settings():
     from erlab._provenance._operations import NormalizeOperation
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     graph = ProvenanceGraph()
     source = xr.DataArray([1.0, 3.0], dims="x", attrs={"unit": "count"})
@@ -3535,9 +3581,8 @@ def test_recorded_code_preserves_each_steps_settings():
             "B", Recipe.bind(NormalizeOperation(dims=("x",)), Follow("A"))
         )
     with xr.set_options(keep_attrs=False):
-        code = full_code(
-            graph,
-            normalized,
+        code = _emit_recorded_lineage(
+            graph.recorded_lineage(normalized),
             output_name="result",
             source_names={original: "input_data"},
         )
@@ -3566,9 +3611,8 @@ def test_recorded_code_preserves_each_steps_settings():
             assert not current.attrs
             assert graph.is_virtual(edited)
             xr.testing.assert_identical(graph.data(edited), expected)
-            code = full_code(
-                graph,
-                edited,
+            code = _emit_recorded_lineage(
+                graph.recorded_lineage(edited),
                 output_name="result",
                 source_names={original: "input_data"},
             )

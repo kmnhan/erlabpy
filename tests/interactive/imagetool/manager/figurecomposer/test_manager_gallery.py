@@ -40,6 +40,7 @@ from tests.interactive.imagetool.manager.helpers import (
     activate_widget_shortcut,
     adopt_workspace_path,
     copy_full_code_for_uid,
+    metadata_items,
     select_child_tool,
     select_tools,
     trigger_menu_action,
@@ -1371,8 +1372,6 @@ def test_manager_copy_full_code_for_file_backed_figure_composer_sources(
         select_child_tool(manager, figure_uid)
         manager._update_info(uid=figure_uid)
         assert manager.metadata_derivation_list.topLevelItemCount() == 4
-        assert manager.metadata_derivation_list.count() == 4
-        assert manager.metadata_derivation_list.conceptual_count() == 6
         child_counts: list[int] = []
         for row in range(manager.metadata_derivation_list.topLevelItemCount()):
             item = manager.metadata_derivation_list.topLevelItem(row)
@@ -1562,7 +1561,7 @@ def test_manager_copy_full_code_for_memory_figure_reports_unavailable(
         manager.tree_view.clearSelection()
         select_child_tool(manager, figure_uid)
         manager._update_info(uid=figure_uid)
-        assert manager.metadata_derivation_list.conceptual_count() == 3
+        assert len(metadata_items(manager.metadata_derivation_list)) == 3
 
         copied: list[str] = []
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)

@@ -2335,25 +2335,6 @@ class _WorkspaceController:
             return "discard"
         return "cancel"
 
-    def _run_after_dirty_workspace_saved_or_discarded(
-        self,
-        action_text: str,
-        continuation: Callable[[], bool | None],
-        *,
-        native: bool = True,
-    ) -> bool:
-        choice = self._dirty_workspace_save_choice(action_text)
-        if choice == "cancel":
-            return False
-        if choice in {"clean", "discard"}:
-            return bool(continuation())
-
-        def _continue_after_save(save_succeeded: bool) -> None:
-            if save_succeeded and not self._manager.is_workspace_modified:
-                continuation()
-
-        return self.save(native=native, on_finished=_continue_after_save)
-
     def _show_legacy_workspace_upgrade_message(
         self, fname: str | os.PathLike[str]
     ) -> None:

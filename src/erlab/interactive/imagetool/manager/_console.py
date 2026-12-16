@@ -1181,19 +1181,6 @@ class ToolsNamespace:
             nodes.append(child)
         return nodes
 
-    def _image_parent_node(
-        self, node: _ManagedWindowNode
-    ) -> _ImageToolWrapper | _ManagedWindowNode | None:
-        parent_uid = node.parent_uid
-        while parent_uid is not None:
-            parent = self._manager._tool_graph.nodes.get(parent_uid)
-            if parent is None:
-                return None
-            if parent.is_imagetool:
-                return parent
-            parent_uid = parent.parent_uid
-        return None
-
     def _node_label(
         self, node: _ImageToolWrapper | _ManagedWindowNode, *, include_name: bool
     ) -> str:

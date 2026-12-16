@@ -565,14 +565,6 @@ def test_workspace_storage_rejects_changed_publication_and_nonworkspace_recovery
     workspace_storage._recover_workspace_transactions(path)
 
 
-def test_open_workspace_h5_file_for_update_uses_legacy_path(tmp_path) -> None:
-    path = tmp_path / "legacy.h5"
-    with workspace_storage._open_workspace_h5_file_for_update(path) as h5_file:
-        h5_file.attrs["updated"] = True
-    with h5py.File(path, "r") as h5_file:
-        assert h5_file.attrs["updated"]
-
-
 def test_workspace_recovery_discards_prepared_legacy_transaction(tmp_path) -> None:
     fname = tmp_path / "prepared.itws"
     _write_transaction_test_workspace(fname)
@@ -656,10 +648,10 @@ def test_workspace_recovery_restores_legacy_attribute_backups(tmp_path) -> None:
         txn_group, _pending_root, _backup_root = _create_legacy_transaction(
             h5_file, "attrs", status="committing"
         )
-        workspace_storage._write_workspace_attr_backup(txn_group, 0, "/", h5_file.attrs)
-        workspace_storage._write_workspace_attr_backup(
-            txn_group, 1, "0/imagetool", h5_file["0/imagetool"].attrs
-        )
+        for index, target in enumerate(("/", "0/imagetool")):
+            backup = txn_group.create_group(f"attr_backups/{index}")
+            backup.attrs["target_path"] = target
+            backup.create_group("attrs").attrs.update(h5_file[target].attrs)
         workspace_arrays._replace_h5_attrs(
             h5_file.attrs, _transaction_test_root_attrs(delta_save_count=1)
         )

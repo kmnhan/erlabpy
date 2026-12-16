@@ -362,6 +362,8 @@ class _ResolvedLoadFunc:
         self, file_path: Path, *, assign: str, backing: FileVersion | None = None
     ) -> str | None:
         """Return user-facing Python that reloads the same selected file data."""
+        if not erlab.utils.misc._is_valid_identifier(assign):
+            raise ValueError("assign must be a valid Python identifier")
         if self.selection.kind == "parsed_index" or not self.loader_expr:
             return None
 
@@ -844,25 +846,6 @@ def _resolve_load_func(
     )
 
 
-def _load_code_from_file_details(
-    file_path: Path,
-    load_func: _LoadFunc | None,
-    *,
-    assign: str = "data",
-    source_input_dtype: np.dtype[typing.Any] | str | None = None,
-) -> str | None:
-    """Generate replay code for loading one ImageTool data source from a file."""
-    if not erlab.utils.misc._is_valid_identifier(assign):
-        raise ValueError("assign must be a valid Python identifier")
-    resolved = _resolve_load_func(
-        load_func,
-        source_input_dtype=source_input_dtype,
-    )
-    if resolved is None:
-        return None
-    return resolved.load_code(file_path, assign=assign)
-
-
 def _fallback_load_source_label_and_text(
     load_func: _LoadFunc | None,
 ) -> tuple[str, str]:
@@ -872,16 +855,6 @@ def _fallback_load_source_label_and_text(
     if isinstance(loader, str):
         return "Loader", loader
     return "Load Function", repr(loader)
-
-
-def _load_source_label_and_text(
-    load_func: _LoadFunc | None,
-) -> tuple[str, str]:
-    """Return a user-facing loader label and value for metadata display."""
-    resolved = _resolve_load_func(load_func)
-    if resolved is not None:
-        return resolved.loader_label, resolved.loader_text
-    return _fallback_load_source_label_and_text(load_func)
 
 
 def _load_source_details(

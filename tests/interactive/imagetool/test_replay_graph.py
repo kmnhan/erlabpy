@@ -119,7 +119,6 @@ from erlab.interactive.imagetool._provenance._graph import (
     emit_replay_code,
     script_inputs_code,
     selected_provenance_code,
-    selected_steps_code,
     selected_steps_spec,
 )
 from erlab.interactive.imagetool._provenance._trust import (
@@ -142,6 +141,13 @@ def _exec_generated_code(
     namespace = dict(namespace_items or {})
     exec(code, namespace, namespace)  # noqa: S102
     return namespace
+
+
+def _selected_steps_code(steps, *, input_name, output_name, input_alias=None) -> str:
+    spec = selected_steps_spec(
+        steps, input_name=input_name, output_name=output_name, input_alias=input_alias
+    )
+    return selected_provenance_code((SelectedProvenanceScope(spec, {}),))
 
 
 def _selected_script_scope(
@@ -732,7 +738,7 @@ def test_compose_parent_into_concrete_recipe_primary_input(
     expected = erlab.analysis.transform.shift(data, shift_data, along="x")
     rebuilt, _ = rebuild_script_provenance(composed)
     xr.testing.assert_identical(rebuilt, expected)
-    code = composed.derivation_code()
+    code = composed.display_code()
     assert code is not None
     namespace = _exec_generated_code(code)
     xr.testing.assert_identical(namespace["shifted"], expected)
@@ -801,7 +807,7 @@ def test_compose_concrete_recipe_with_concrete_descendants() -> None:
         {"data": data, "first_shift": first_shift},
     )
     xr.testing.assert_identical(processed_result, expected_processed)
-    processed_code = processed.derivation_code()
+    processed_code = processed.display_code()
     assert processed_code is not None
     processed_namespace = _exec_generated_code(
         processed_code,
@@ -810,7 +816,7 @@ def test_compose_concrete_recipe_with_concrete_descendants() -> None:
     xr.testing.assert_identical(processed_namespace["derived"], expected_processed)
 
     expected_nested = erlab.analysis.transform.shift(first, second_shift, along="x")
-    nested_code = nested.derivation_code()
+    nested_code = nested.display_code()
     assert nested_code is not None
     nested_namespace = _exec_generated_code(
         nested_code,
@@ -3803,7 +3809,7 @@ def test_replay_graph_handles_structured_script_operations(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     assert ".qsel.mean" in code
     namespace = _exec_generated_code(code)
     xr.testing.assert_identical(namespace["avg"], data.qsel.mean("alpha"))
@@ -3839,7 +3845,7 @@ def test_replay_graph_emits_structured_script_operation_without_identity_relays(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     lines = code.splitlines()
 
     assert not any(line.startswith("_itool_replay_") for line in lines)
@@ -4009,7 +4015,7 @@ def test_replay_graph_shares_structured_console_alias_prefixes(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     graph = compile_replay_graph(spec, trusted_user_code=True)
 
     assert code.count("xr.load_dataarray") == 1
@@ -4864,7 +4870,7 @@ def test_replay_graph_preserves_user_restore_named_function(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
     assert "def _restore_image_tool_dimensions_2(array):" not in code
@@ -5274,7 +5280,7 @@ def test_replay_graph_uses_existing_console_alias_for_script_code(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code, {"era": erlab.analysis})
 
     assert "era = erlab.analysis" not in code
@@ -5314,7 +5320,7 @@ def test_replay_graph_uses_existing_console_alias_for_structured_code(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
     assert "era = erlab.analysis" not in code
@@ -5344,7 +5350,7 @@ def test_replay_graph_keeps_structurally_distinct_file_loads() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count("xr.load_dataarray") == 2
 
@@ -5371,7 +5377,7 @@ def test_replay_graph_reuses_shared_loader_setup() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count("erlab.io.set_loader('example')") == 1
     assert code.count("erlab.io.load") == 2
@@ -5404,7 +5410,7 @@ def test_replay_graph_reemits_stateful_setup_after_loader_change() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count("erlab.io.set_loader('alpha')") == 2
     assert code.count("erlab.io.set_loader('beta')") == 1
@@ -5439,7 +5445,7 @@ def test_replay_graph_does_not_merge_operations_with_different_contexts() -> Non
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count(".isel") == 2
 
@@ -5465,7 +5471,7 @@ def test_replay_graph_script_nodes_are_not_deduplicated() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code, {"xr": xr})
 
     assert code.count("xr.DataArray") == 2
@@ -5769,7 +5775,7 @@ def test_replay_graph_allows_for_loop_with_script_input() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code, {"np": np, "xr": xr})
 
     assert "for profile in profiles:" in code
@@ -5833,7 +5839,7 @@ def test_replay_graph_allows_comprehension_with_script_input_source(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
     assert "for profile in profiles" in code
@@ -5866,7 +5872,7 @@ def test_replay_graph_display_emits_user_code_blocked_by_replay_allowlist(
     with pytest.raises(ReplayGraphError, match="unsupported Import"):
         compile_replay_graph(spec)
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
     assert "import os" in code
@@ -6748,7 +6754,9 @@ def test_recorded_code_requires_the_applied_extension_version(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from erlab._provenance import FileLoad, FileVersion, ProvenanceGraph
-    from erlab.interactive.imagetool._provenance._recorded_code import full_code
+    from erlab.interactive.imagetool._provenance._recorded_code import (
+        _emit_recorded_lineage,
+    )
 
     script_path = tmp_path / "loader.py"
     script_path.write_text(
@@ -6783,9 +6791,8 @@ def test_recorded_code_requires_the_applied_extension_version(
     revision = graph.derive("scan", FileLoad(graph.file_source(str(data_path)), call))
 
     def copy_code():
-        return full_code(
-            graph,
-            revision,
+        return _emit_recorded_lineage(
+            graph.recorded_lineage(revision),
             output_name="scan",
             verify_file=lambda _revision: data_path.read_text() == "5",
         )
@@ -7125,7 +7132,7 @@ def test_selected_steps_code_preserves_script_inputs_and_function_scope(
         ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
     )
 
-    code = selected_steps_code(
+    code = _selected_steps_code(
         steps, input_name="data", output_name="result", input_alias=input_alias
     )
     namespace = {"data": source, "reference": reference}
@@ -8252,7 +8259,7 @@ def test_selected_code_keeps_eager_comprehension_binding_order(
             )
         )
         if composed
-        else selected_steps_code(
+        else _selected_steps_code(
             consumer.spec.steps, input_name="prepared", output_name="result"
         )
     )
@@ -8656,7 +8663,7 @@ def test_script_name_validation_does_not_create_bindings(code: str) -> None:
 
 
 def test_selected_steps_code_keeps_definition_time_bindings() -> None:
-    code = selected_steps_code(
+    code = _selected_steps_code(
         (
             ReplayStep(
                 operation=ScriptCodeOperation(
@@ -9277,7 +9284,7 @@ def test_selected_notebook_scopes_reject_protected_external_input_names(
         ),
     )
     with pytest.raises(ReplayGraphError, match="conflicts with a replay global"):
-        selected_steps_code(steps, input_name=input_name, output_name="result")
+        _selected_steps_code(steps, input_name=input_name, output_name="result")
 
 
 def test_selected_notebook_scopes_ignore_local_bindings_when_capturing_outputs() -> (
@@ -9375,7 +9382,7 @@ def test_selected_notebook_scopes_reject_opaque_import_across_bound_values() -> 
         )
 
     source = xr.DataArray([10.0])
-    code = selected_steps_code(
+    code = _selected_steps_code(
         (
             ReplayStep(
                 operation=ScriptCodeOperation(
@@ -9467,7 +9474,7 @@ def test_selected_notebook_scopes_share_module_prologues() -> None:
 def test_selected_steps_code_preserves_input_named_like_output() -> None:
     source = xr.DataArray([8.0])
     reference = xr.DataArray([2.0])
-    code = selected_steps_code(
+    code = _selected_steps_code(
         (
             ReplayStep(
                 operation=ScriptCodeOperation(
@@ -9501,7 +9508,7 @@ def test_selected_steps_code_preserves_input_before_effectful_property(
             return 1.0
 
     namespace["trigger"] = Trigger()
-    code = selected_steps_code(
+    code = _selected_steps_code(
         (
             ReplayStep(
                 operation=ScriptCodeOperation(

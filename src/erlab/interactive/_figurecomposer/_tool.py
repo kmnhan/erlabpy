@@ -86,7 +86,6 @@ from erlab.interactive._figurecomposer._model._sources import (
     _default_plot_operation,
     _default_setup_for_data,
     _selected_data,
-    _source_display_label,
     _source_has_selection,
     _source_name,
     _source_selection,
@@ -1853,9 +1852,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         """Synchronize the complete source panel from document state."""
         selected_names = set(self.source_panel.selected_names())
         current_name = self.source_panel.current_name()
-        source_by_name = {
-            source.name: source for source in self._document.recipe.sources
-        }
         used_sources = self._document.sources_used_by_recipe()
         rows: list[FigureSourceRow] = []
         shown: set[str] = set()
@@ -1865,7 +1861,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             rows.append(
                 FigureSourceRow(
                     name=name,
-                    display=_source_display_label(source, name),
                     tooltip=self._source_tooltip(name),
                     data=self._document.source_data.get(name),
                     missing=not self._source_payload_available(name),
@@ -1880,10 +1875,9 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             rows.append(
                 FigureSourceRow(
                     name=name,
-                    display=_source_display_label(source_by_name.get(name), name),
                     tooltip=self._source_tooltip(name),
                     data=self._document.source_data.get(name),
-                    missing=name not in source_by_name,
+                    missing=True,
                     kind=source_payload_kind(payload),
                     payload_label=self._source_type_label(source_payload_kind(payload)),
                     used=name in used_sources,
@@ -3207,9 +3201,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             if operation.operation_id in selected_ids
         )
 
-    def _operation_duplicate_possible(self) -> bool:
-        return bool(self._selected_operation_indices())
-
     def _operation_move_possible(self, offset: int) -> bool:
         indices = self._selected_operation_indices()
         return self._document.can_move_operations(
@@ -3945,10 +3936,10 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
 
         self._update_operations_by_ids(operation_ids, update_operation)
 
-    def _source_display_name(self, name: str) -> str:
-        sources = self._document.source_by_name()
-        source = sources.get(name)
-        return _source_display_label(source, name)
+    @staticmethod
+    def _source_display_name(name: str) -> str:
+        """Use the recipe alias in source controls and plot labels."""
+        return name
 
     def _source_display_names(self, names: Sequence[str]) -> tuple[str, ...]:
         return tuple(self._source_display_name(name) for name in names)
@@ -3979,13 +3970,8 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         return tuple(lines)
 
     def _source_tooltip(self, name: str) -> str:
-        source = self._document.source_by_name().get(name)
         data = self._document.source_data.get(name)
-        metadata = (
-            source_metadata_tooltip(source, name, data)
-            if data is not None
-            else _source_display_label(source, name)
-        )
+        metadata = source_metadata_tooltip(name, data) if data is not None else name
         lines = [metadata, *self._source_detail_context_lines(name)]
         if self._source_refresh_available(name):
             lines.append("Can refresh from the linked tool")
@@ -4335,14 +4321,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         self.sigInfoChanged.emit()
         self._write_state()
 
-    @QtCore.Slot()
-    def _move_current_operation_up(self) -> None:
-        self._move_current_operation(-1)
-
-    @QtCore.Slot()
-    def _move_current_operation_down(self) -> None:
-        self._move_current_operation(1)
-
     def add_operation(self, operation: FigureOperationState) -> None:
         """Append an operation to the recipe."""
         index = self._document.append_operation(operation)
@@ -4470,14 +4448,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             else None
         )
         return result
-
-    def add_fit_sources(
-        self,
-        sources: Sequence[FigureSourceState],
-        fit_source_data: Mapping[str, FigureFitSourceSnapshot],
-    ) -> FigureSourceAddResult:
-        """Add captured fit results through the registered source lifecycle."""
-        return self.add_source_payloads(sources, fit_source_data)
 
     def add_sources(
         self,
@@ -5838,28 +5808,3 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             active_name="fig",
             script_inputs=script_inputs,
         )
-
-    def set_missing_sources(self, names: set[str]) -> None:
-        if not self._document.discard_source_data(names):
-            return
-        self._refresh_source_list()
-        self._update_source_section()
-        self._maybe_redraw_plot()
-        self.sigInfoChanged.emit()
-
-    def refresh_from_sources(self, source_data: Mapping[str, xr.DataArray]) -> None:
-        result = self._document.refresh_sources(source_data)
-        if result.skipped:
-            self._set_source_panel_status(
-                "Could not refresh source data for: "
-                + ", ".join(f"{name} ({detail})" for name, detail in result.skipped)
-            )
-        elif result:
-            self._set_source_panel_status(None)
-        if not result:
-            self._refresh_source_controls()
-            return
-        self._refresh_source_list()
-        self._update_source_section()
-        self._maybe_redraw_plot()
-        self.sigInfoChanged.emit()

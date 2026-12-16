@@ -496,7 +496,7 @@ def test_tool_graph_structural_mutation_helpers_update_caches() -> None:
     child_order.reverse()
     assert parent._childtool_indices == ["second", "first"]
 
-    graph.remove_child_rows("parent", 0, 1)
+    graph.remove_child_references("parent", ("second",))
     assert parent._childtool_indices == ["first"]
 
     figure = types.SimpleNamespace(
@@ -1695,7 +1695,7 @@ def test_treeview(qtbot, accept_dialog, test_data) -> None:
     )
 
 
-def test_childtool_remove_after_tree_clear(
+def test_childtool_remove_during_tree_reset(
     qtbot,
     test_data,
     manager_context: Callable[
@@ -1723,11 +1723,10 @@ def test_childtool_remove_after_tree_clear(
             timeout=5000,
         )
 
-        manager.tree_view.clear_imagetools()
-        assert manager._tool_graph.displayed_indices == []
-
-        # Child destruction callbacks can arrive after top-level rows are reset.
-        manager._remove_childtool(uid)
+        # Child destruction callbacks can arrive while the parent row is absent.
+        with manager.tree_view.bulk_remove_reset((0,)):
+            assert manager._tool_graph.displayed_indices == []
+            manager._remove_childtool(uid)
         qtbot.wait_until(
             lambda: uid not in manager._tool_graph.root_wrappers[0]._childtools,
             timeout=5000,
@@ -2349,8 +2348,8 @@ def test_tool_provenance_spec_is_cached_between_tool_signals(
         assert child_node.displayed_provenance_spec is provenance
         assert child_node.displayed_provenance_spec is provenance
         assert calls == [False, True]
-        _ = child_node.derivation_code
-        _ = child_node.derivation_code
+        child_node._derivation_replay_graph()
+        child_node._derivation_replay_graph()
         assert calls == [False, True, True, True]
         initial_rows = child_node.derivation_display_rows
 
@@ -2530,8 +2529,8 @@ def test_manager_signals_do_not_restart_interaction_delay(
 
         activity_calls: list[None] = []
         monkeypatch.setattr(
-            manager,
-            "_note_interaction_activity",
+            manager._interaction_gate,
+            "note_activity",
             lambda: activity_calls.append(None),
         )
 
@@ -2905,7 +2904,7 @@ def test_manager_idle_queue_deduplicates_and_waits_for_idle(
         manager._interaction_gate.set_quiet_interval(1)
         calls: list[str] = []
 
-        manager._note_interaction_activity()
+        manager._interaction_gate.note_activity()
         manager._queue_idle_work(("test", "work"), lambda: calls.append("old"))
         manager._queue_idle_work(("test", "work"), lambda: calls.append("new"))
 
@@ -2926,7 +2925,7 @@ def test_manager_idle_queue_stops_when_activity_resumes(
 
         def first_callback() -> None:
             calls.append("first")
-            manager._note_interaction_activity()
+            manager._interaction_gate.note_activity()
 
         manager._queue_idle_work(("test", "first"), first_callback)
         manager._queue_idle_work(("test", "second"), lambda: calls.append("second"))
@@ -2967,7 +2966,7 @@ def test_manager_work_batch_defers_replaced_work(
 
         if forced:
             gate.set_quiet_interval(60_000)
-            manager._note_interaction_activity()
+            manager._interaction_gate.note_activity()
         manager._queue_idle_work(("test", "first"), replace_second_callback)
         manager._queue_idle_work(
             ("test", "second"),
@@ -3054,7 +3053,7 @@ def test_manager_work_batch_defers_same_callback_replacement(
 
         if forced:
             gate.set_quiet_interval(60_000)
-            manager._note_interaction_activity()
+            manager._interaction_gate.note_activity()
         manager._queue_idle_work(("test", "first"), replace_second_callback)
         manager._queue_idle_work(("test", "second"), second_callback)
 
@@ -3191,7 +3190,7 @@ def test_childtool_update_burst_rebuilds_selected_details_once(
             lambda _uid: None,
         )
         manager._interaction_gate.set_quiet_interval(60_000)
-        manager._note_interaction_activity()
+        manager._interaction_gate.note_activity()
 
         child_node = manager._child_node(uid)
         child_node._handle_tool_info_changed()
@@ -3225,15 +3224,15 @@ def test_manager_interaction_gate_tracks_key_and_editor_focus_events(
         )
         QtWidgets.QApplication.sendEvent(manager, key_event)
 
-        assert manager._interaction_active
-        qtbot.wait_until(lambda: not manager._interaction_active, timeout=1000)
+        assert manager._interaction_gate.is_active
+        qtbot.wait_until(lambda: not manager._interaction_gate.is_active, timeout=1000)
 
         edit = QtWidgets.QLineEdit(manager)
         qtbot.addWidget(edit)
         focus_event = QtGui.QFocusEvent(QtCore.QEvent.Type.FocusIn)
         QtWidgets.QApplication.sendEvent(edit, focus_event)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
 
 
 def _send_mouse_event(
@@ -3275,13 +3274,13 @@ def test_manager_interaction_gate_waits_for_mouse_button_release(
         manager._queue_idle_work(("test", "mouse-hold"), lambda: calls.append("done"))
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
         assert manager._interaction_gate.pending_keys == (("test", "mouse-hold"),)
 
         qtbot.mouseRelease(spin, QtCore.Qt.MouseButton.LeftButton)
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_waits_for_double_click_release(
@@ -3321,7 +3320,7 @@ def test_manager_interaction_gate_waits_for_double_click_release(
         )
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
 
         _send_mouse_event(
@@ -3331,7 +3330,7 @@ def test_manager_interaction_gate_waits_for_double_click_release(
             QtCore.Qt.MouseButton.NoButton,
         )
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_keeps_hold_until_outside_release(
@@ -3364,7 +3363,7 @@ def test_manager_interaction_gate_keeps_hold_until_outside_release(
         )
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
 
         _send_mouse_event(
@@ -3374,7 +3373,7 @@ def test_manager_interaction_gate_keeps_hold_until_outside_release(
             QtCore.Qt.MouseButton.NoButton,
         )
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 @pytest.mark.parametrize(
@@ -3417,7 +3416,7 @@ def test_manager_interaction_gate_cancels_lost_mouse_hold(
         QtWidgets.QApplication.sendEvent(event_target, QtCore.QEvent(cancel_event_type))
 
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_releases_hold_with_registered_window(
@@ -3452,12 +3451,12 @@ def test_manager_interaction_gate_releases_hold_with_registered_window(
         manager._unregister_interaction_window(unrelated_root)
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
 
         manager._unregister_interaction_window(held_root)
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_releases_hold_when_window_is_deleted(
@@ -3492,7 +3491,7 @@ def test_manager_interaction_gate_releases_hold_when_window_is_deleted(
 
         assert not erlab.interactive.utils.qt_is_valid(held_root)
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
         manager._unregister_interaction_window(held_root)
 
 
@@ -3533,7 +3532,7 @@ def test_manager_interaction_gate_tracks_each_pressed_mouse_button(
         )
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
 
         _send_mouse_event(
@@ -3543,7 +3542,7 @@ def test_manager_interaction_gate_tracks_each_pressed_mouse_button(
             QtCore.Qt.MouseButton.NoButton,
         )
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_skips_membership_for_irrelevant_events(

@@ -148,7 +148,7 @@ def test_manager_discovers_and_refreshes_multiple_nonfit_outputs(
         xr.testing.assert_identical(composer.source_data()[source.name], data + 2.0)
         assert composer.source_states()[0].provider_selection == {"scale": 1.0}
 
-        assert workflow._add_imagetool_sources_to_figure(figure_uid, (second,))
+        assert workflow._add_figure_sources_from_targets(figure_uid, (second,))
         assert {item.provider_id for item in composer.source_states()} == {
             "first",
             "second",
@@ -732,7 +732,7 @@ def test_manager_fit_workflows_skip_unavailable_targets(qtbot, manager_context, 
                     show=False,
                 )
             else:
-                assert manager._figure_workflows._add_fit_targets_to_figure(
+                assert manager._figure_workflows._add_figure_sources_from_targets(
                     figure_uid, targets
                 )
         composer = manager._child_node(figure_uid).tool_window
@@ -1108,7 +1108,7 @@ def test_manager_fit_sources_replay_refresh_and_retain_snapshot(
         assert FigureSourceTarget(fit_uid, "fit") in picker.selected_targets()
         empty_uid = manager.create_empty_figure(show=False)
         empty = manager._child_node(empty_uid).tool_window
-        assert manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert manager._figure_workflows._add_figure_sources_from_targets(
             empty_uid, (FigureSourceTarget(fit_uid, "fit"),)
         )
         assert empty.source_states()[0].kind == "fit"
@@ -1123,7 +1123,7 @@ def test_manager_fit_sources_replay_refresh_and_retain_snapshot(
         assert drag_composer._add_sources_from_mime(mime)
         assert drag_composer.source_states()[0].kind == "fit"
         assert not drag_composer.tool_status.operations
-        assert manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert manager._figure_workflows._add_figure_sources_from_targets(
             drag_uid, (0,)
         )
         for source_kind in ("array", "fit"):

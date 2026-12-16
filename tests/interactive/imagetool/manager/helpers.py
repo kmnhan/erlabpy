@@ -473,11 +473,24 @@ def manager_preview_pixmap(manager: ImageToolManager) -> QtGui.QPixmap:
     return manager.preview_widget._pixmapitem.pixmap()
 
 
+def metadata_items(
+    tree: QtWidgets.QTreeWidget, *, expand: bool = True
+) -> list[QtWidgets.QTreeWidgetItem]:
+    """Read history in tree order, opening lazy branches through Qt."""
+    iterator = QtWidgets.QTreeWidgetItemIterator(tree)
+    items = []
+    while (item := iterator.value()) is not None:
+        items.append(item)
+        if expand and item.childIndicatorPolicy() == (
+            QtWidgets.QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator
+        ):
+            item.setExpanded(True)
+        iterator += 1
+    return items
+
+
 def metadata_derivation_texts(manager: ImageToolManager) -> list[str]:
-    return [
-        manager.metadata_derivation_list.conceptual_item(row).text(0)
-        for row in range(manager.metadata_derivation_list.conceptual_count())
-    ]
+    return [item.text(0) for item in metadata_items(manager.metadata_derivation_list)]
 
 
 def metadata_detail_map(manager: ImageToolManager) -> dict[str, str]:
@@ -500,12 +513,8 @@ def metadata_detail_labels(manager: ImageToolManager) -> list[str]:
 def select_metadata_rows(
     manager: ImageToolManager, rows: list[int], clear: bool = True
 ) -> None:
-    items = [
-        item
-        for row in rows
-        if (item := manager.metadata_derivation_list.conceptual_item(row)) is not None
-    ]
-    select_metadata_items(manager, items, clear=clear)
+    items = metadata_items(manager.metadata_derivation_list)
+    select_metadata_items(manager, [items[row] for row in rows], clear=clear)
 
 
 def select_metadata_items(
@@ -673,15 +682,10 @@ def copy_full_code_for_uid(
     manager._update_info(uid=uid)
     menu = manager._build_metadata_derivation_menu()
     assert menu is not None
-    node = manager._node_for_target(uid)
-    assert node.derivation_code, (
-        manager._details_panel._unavailable_replay_code_traceback(node)
-        or manager._details_panel._unavailable_replay_code_details(node)
-    )
     trigger_menu_action(menu, manager._metadata_copy_full_action)
     assert not unexpected_prompts, (
         "Copy Full Code unexpectedly requested a source variable for "
         f"node {unexpected_prompts[0]!r}"
     )
-    assert copied
+    assert copied, f"Copy Full Code did not produce code for {uid!r}"
     return copied[-1]

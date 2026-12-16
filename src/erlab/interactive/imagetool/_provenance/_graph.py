@@ -4372,29 +4372,6 @@ def _selected_notebook_spec(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
     )
 
 
-def selected_steps_code(
-    steps: Sequence[ReplayStep],
-    *,
-    input_name: str,
-    output_name: str,
-    input_alias: str | None = None,
-) -> str:
-    """Emit selected operations with explicit notebook input variables."""
-    return selected_provenance_code(
-        (
-            SelectedProvenanceScope(
-                selected_steps_spec(
-                    steps,
-                    input_name=input_name,
-                    output_name=output_name,
-                    input_alias=input_alias,
-                ),
-                {},
-            ),
-        )
-    )
-
-
 def script_inputs_code(
     script_inputs: Sequence[typing.Any],
     *,

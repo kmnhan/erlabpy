@@ -118,19 +118,6 @@ def _source_label(data: xr.DataArray) -> str:
     return str(data.name)
 
 
-def _source_display_label(
-    source: FigureSourceState | None, name: str, *, disambiguate: bool = False
-) -> str:
-    """Return the user-facing source alias."""
-    del source, disambiguate
-    return name
-
-
-def _source_display_tooltip(source: FigureSourceState | None, name: str) -> str:
-    del source
-    return f"Alias: {name}"
-
-
 def _valid_source_variable(name: str) -> str:
     if not erlab.utils.misc._is_valid_identifier(name):
         raise ValueError(f"Figure source name {name!r} is not a valid variable name")

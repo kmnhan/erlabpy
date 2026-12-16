@@ -2265,13 +2265,6 @@ class ProvenanceGraph:
             return _RetainedCalculation(revision_id, recipe)
         return None
 
-    def owned_file_load(self, entry_id: str) -> DataRevision | None:
-        """Return the recorded file load on an entry's owned history."""
-        if entry_id not in self._entries:
-            return None
-        file = self._primary_file_history(entry_id)
-        return None if file is None else self.revision(file.revision_id)
-
     def _owned_file_load_ids(
         self, entry_id: str, steps: Iterable[_OwnedApplication]
     ) -> tuple[str, ...]:

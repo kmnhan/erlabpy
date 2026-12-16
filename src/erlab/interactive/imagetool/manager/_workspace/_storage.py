@@ -1022,14 +1022,6 @@ class _WorkspaceDocumentLockInfo:
     pid: int | None
 
 
-@contextlib.contextmanager
-def _open_workspace_h5_file_for_update(
-    fname: str | os.PathLike[str],
-) -> Iterator[typing.Any]:
-    with workspace_arrays._workspace_file_lock(fname), h5py.File(fname, "a") as h5_file:
-        yield h5_file
-
-
 def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -1150,16 +1142,6 @@ def _workspace_txn_attr_target(h5_file, target_path: str):
     if group_path not in h5_file:
         return None
     return h5_file[group_path].attrs
-
-
-def _write_workspace_attr_backup(
-    txn_group, index: int, target_path: str, attrs
-) -> None:
-    backup_group = txn_group.require_group("attr_backups").create_group(str(index))
-    backup_group.attrs["target_path"] = target_path
-    attrs_group = backup_group.create_group("attrs")
-    for key, value in attrs.items():
-        attrs_group.attrs[key] = value
 
 
 def _restore_workspace_attr_backups(h5_file, txn_group) -> None:

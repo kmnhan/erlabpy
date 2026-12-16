@@ -1673,7 +1673,7 @@ def test_fit_plot_add_source_button_requests_source(qtbot, fit_snapshot, accepte
         assert kinds == ("fit",)
         requests.append(True)
         if accepted:
-            tool.add_fit_sources(
+            tool.add_source_payloads(
                 (FigureSourceState(name="other_fit", kind="fit"),),
                 {"other_fit": fit_snapshot},
             )
@@ -1864,7 +1864,7 @@ def test_fit_parameters_add_source(qtbot, fit_snapshot, accepted):
     def add_source(kinds):
         requests.append(kinds)
         if accepted:
-            tool.add_fit_sources(
+            tool.add_source_payloads(
                 (FigureSourceState(name="other_fit", kind="fit"),),
                 {"other_fit": fit_snapshot},
             )

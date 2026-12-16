@@ -563,13 +563,6 @@ def _encode_provenance_hashable(value: typing.Any) -> typing.Any:
     return normalized
 
 
-def _is_identifier_string_mapping(value: Mapping[typing.Any, typing.Any]) -> bool:
-    return all(
-        isinstance(key, str) and key.isidentifier() and not keyword.iskeyword(key)
-        for key in value
-    )
-
-
 def _redact_opaque_fit_results(value: typing.Any) -> typing.Any:
     """Return a display-safe copy that never decodes an opaque fit result."""
     if isinstance(value, Mapping):
@@ -3302,17 +3295,6 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         return self.source_operations
 
     @property
-    def script_context_bindings(self) -> tuple[_ScriptContextBinding, ...]:
-        """Compatibility projection of explicit replay-step context names."""
-        if self.kind != "script":
-            return ()
-        return tuple(
-            _ScriptContextBinding(operation_index=index, names=step.context_names)
-            for index, step in enumerate(self.steps)
-            if step.context_names
-        )
-
-    @property
     def is_live_source(self) -> bool:
         return self.kind in {"full_data", "public_data", "selection"} and all(
             operation.live_applicable and not operation.input_slots()
@@ -4064,20 +4046,6 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             data = erlab.utils.array.sort_coord_order(data, parent_data.coords.keys())
         return data
 
-    def derivation_entries(self) -> list[DerivationEntry]:
-        entries: list[DerivationEntry] = [self._start_entry()]
-        if self.kind == "script":
-            entries.extend(
-                DerivationEntry(
-                    f"Use {_script_input_reference_text(script_input)}",
-                    None,
-                    False,
-                )
-                for script_input in self.script_inputs
-            )
-        entries.extend(operation.derivation_entry() for operation in self.operations)
-        return entries
-
     def _generated_replay_graph(
         self,
         *,
@@ -4118,29 +4086,6 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         else:
             return graph, output_name
 
-    def _generated_code(
-        self,
-        *,
-        parent_data: xr.DataArray | None = None,
-    ) -> str | None:
-        """Return concise public code that represents the recorded workflow."""
-        from erlab.interactive.imagetool._provenance._graph import (
-            ReplayGraphError,
-            emit_replay_code,
-        )
-
-        compiled = self._generated_replay_graph(parent_data=parent_data)
-        if compiled is None:
-            return None
-        graph, output_name = compiled
-        try:
-            return emit_replay_code(graph, output_name=output_name) or None
-        except ReplayGraphError:
-            return None
-
-    def derivation_code(self) -> str | None:
-        return self._generated_code()
-
     def display_rows(
         self,
         *,
@@ -4164,8 +4109,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     ) -> list[_ProvenanceDisplayRow]:
         """Return streamlined derivation rows for UI, editing, and copy-code output.
 
-        The display path hides internal ImageTool normalization steps while keeping the
-        recorded replay steps available through :meth:`derivation_entries`.
+        The display hides internal ImageTool normalization steps. The recorded
+        operations remain available through :attr:`operations`.
         """
         if self.root_input is not None:
             return self.as_bound_script().display_rows(
@@ -4420,27 +4365,25 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         )
         return rows
 
-    def display_entries(
-        self,
-        *,
-        parent_data: xr.DataArray | None = None,
-        source_label_resolver: Callable[[ScriptInput], str] | None = None,
-    ) -> list[DerivationEntry]:
-        """Return streamlined derivation entries for UI and copy-code output."""
-        return [
-            row.entry
-            for row in self.display_rows(
-                parent_data=parent_data, source_label_resolver=source_label_resolver
-            )
-        ]
-
     def display_code(self, *, parent_data: xr.DataArray | None = None) -> str | None:
         """Return representative public code for UI and clipboard actions.
 
         The display path omits user-facing no-ops, ImageTool normalization, and
         defensive copies. Structured provenance retains exact replay behavior.
         """
-        return self._generated_code(parent_data=parent_data)
+        from erlab.interactive.imagetool._provenance._graph import (
+            ReplayGraphError,
+            emit_replay_code,
+        )
+
+        compiled = self._generated_replay_graph(parent_data=parent_data)
+        if compiled is None:
+            return None
+        graph, output_name = compiled
+        try:
+            return emit_replay_code(graph, output_name=output_name) or None
+        except ReplayGraphError:
+            return None
 
 
 def parse_tool_provenance_spec(

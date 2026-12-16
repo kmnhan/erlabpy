@@ -71,7 +71,9 @@ from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionSt
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
+    metadata_items,
     select_child_tool,
+    select_metadata_items,
     select_metadata_rows,
     select_tools,
     set_transform_launch_mode,
@@ -257,9 +259,9 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     assert payload.steps == (
         ReplayStep(operation=QSelAggregationOperation(dims=("z",))),
     )
-    assert payload.active_name == "derived"
-    assert payload.primary_input is None
-    assert payload.script_inputs == ()
+    assert payload.spec.active_name == "derived"
+    assert payload.spec.replay_primary_input is None
+    assert payload.spec.replay_inputs == ()
     assert payload.source_manager_id is None
 
     canonical_payload = {
@@ -296,15 +298,15 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     assert v1_payload.steps == (
         ReplayStep(operation=QSelAggregationOperation(dims=("z",))),
     )
-    assert v1_payload.primary_input is None
-    assert v1_payload.script_inputs == ()
+    assert v1_payload.spec.replay_primary_input is None
+    assert v1_payload.spec.replay_inputs == ()
     assert v1_payload.source_manager_id is None
 
     text_mime_data = QtCore.QMimeData()
     text_mime_data.setText(json.dumps({**valid_payload, "active_name": "result"}))
     payload = manager_details_panel._provenance_step_clipboard_payload(text_mime_data)
     assert payload is not None
-    assert payload.active_name == "result"
+    assert payload.spec.active_name == "result"
 
     plain_text_mime_data = QtCore.QMimeData()
     plain_text_mime_data.setText("derived = data")
@@ -556,7 +558,7 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
     payload = controller._selected_derivation_step_payload()
     assert payload is not None
     assert payload.steps == (bound_step,)
-    assert payload.primary_input == "data"
+    assert payload.spec.replay_primary_input == "data"
 
 
 def test_manager_metadata_derivation_rows_render_as_tree(derivation_panel) -> None:
@@ -617,26 +619,17 @@ def test_manager_metadata_derivation_rows_render_as_tree(derivation_panel) -> No
         sibling_item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
         is sibling_row
     )
-    assert derivation_list.count() == 3
-    assert derivation_list.conceptual_count() == 3
-    assert derivation_list.item(0) is parent_item
-    assert derivation_list.item(1) is child_item
-    assert derivation_list.item(2) is sibling_item
-    assert derivation_list.item(3) is None
-    assert derivation_list.conceptual_item(0) is parent_item
-    assert derivation_list.conceptual_item(1) is child_item
-    assert derivation_list.conceptual_item(2) is sibling_item
-    assert derivation_list.conceptual_item(3) is None
-    assert derivation_list.row(parent_item) == 0
-    assert derivation_list.row(child_item) == 1
-    assert derivation_list.row(sibling_item) == 2
-    assert derivation_list.conceptual_row(parent_item) == 0
-    assert derivation_list.conceptual_row(child_item) == 1
-    assert derivation_list.conceptual_row(sibling_item) == 2
-    assert derivation_list.display_order(child_item) == 1
-    assert derivation_list.display_order(QtWidgets.QTreeWidgetItem(["orphan"])) == -1
-    derivation_list.setUniformItemSizes(True)
-    assert derivation_list.uniformRowHeights()
+    derivation_list.setSelectionMode(
+        QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+    )
+    for item in (sibling_item, child_item, parent_item):
+        item.setSelected(True)
+    parent_item.setExpanded(False)
+    assert controller._selected_derivation_items() == [
+        parent_item,
+        child_item,
+        sibling_item,
+    ]
 
 
 def test_manager_metadata_derivation_tree_populates_only_expanded_branches(
@@ -674,8 +667,7 @@ def test_manager_metadata_derivation_tree_populates_only_expanded_branches(
 
     root_item = derivation_list.topLevelItem(0)
     assert root_item is not None
-    assert derivation_list.count() == 1
-    assert derivation_list.conceptual_count() == 101
+    assert derivation_list.topLevelItemCount() == 1
     assert root_item.childCount() == 0
     assert editability_checks == [row]
 
@@ -792,7 +784,7 @@ def test_manager_metadata_derivation_refresh_uses_stable_cache_key(
     assert derivation_list.topLevelItem(0) is not original_item
 
 
-def test_manager_metadata_row_mapping_keeps_collapsed_rows_consistent(
+def test_manager_metadata_selection_does_not_load_collapsed_rows(
     derivation_panel,
 ) -> None:
     materialization_calls = 0
@@ -823,21 +815,20 @@ def test_manager_metadata_row_mapping_keeps_collapsed_rows_consistent(
 
     sibling_item = derivation_list.topLevelItem(1)
     assert sibling_item is not None
-    assert derivation_list.display_order(sibling_item) == 1
-    assert materialization_calls == 0
-    sibling_row_index = derivation_list.row(sibling_item)
-    assert sibling_row_index == 1
-    assert derivation_list.item(sibling_row_index) is sibling_item
-    assert materialization_calls == 0
-
-    sibling_conceptual_row = derivation_list.conceptual_row(sibling_item)
-    assert sibling_conceptual_row == 2
-    assert materialization_calls == 1
-    assert parent_row._materialized_children_cache is not None
     parent_item = derivation_list.topLevelItem(0)
     assert parent_item is not None
+    sibling_item.setSelected(True)
+    assert controller._selected_derivation_items() == [sibling_item]
+    derivation_list.setSelectionMode(
+        QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+    )
+    parent_item.setSelected(True)
+    assert controller._selected_derivation_items() == [parent_item, sibling_item]
+    assert materialization_calls == 0
     assert parent_item.childCount() == 0
-    assert derivation_list.conceptual_item(sibling_conceptual_row) is sibling_item
+
+    parent_item.setExpanded(True)
+    assert parent_item.childCount() == 1
     assert materialization_calls == 1
 
 
@@ -866,7 +857,7 @@ def test_metadata_derivation_tree_repopulates_with_plain_qt_items(qtbot) -> None
         assert type(parent_item) is QtWidgets.QTreeWidgetItem
         assert type(child_item) is QtWidgets.QTreeWidgetItem
         parent_item.addChild(child_item)
-        derivation_list.addItem(parent_item)
+        derivation_list.addTopLevelItem(parent_item)
         derivation_list.setCurrentItem(child_item)
         child_item.setSelected(True)
         parent_item.setExpanded(True)
@@ -1525,9 +1516,7 @@ def test_manager_delete_invalid_script_step_rolls_back(
 def _application_rows(sender):
     tree = sender.metadata_derivation_list
     rows = []
-    for index in range(tree.conceptual_count()):
-        item = tree.conceptual_item(index)
-        assert item is not None
+    for index, item in enumerate(metadata_items(tree)):
         row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
         if isinstance(row, _ProvenanceDisplayRow) and row.application_id:
             rows.append(index)
@@ -1764,7 +1753,7 @@ def _check_transposed_filter_copy(sender, target, operation, full_copy):
     assert selected is not None
     assert selected.operations == display
     xr.testing.assert_identical(
-        replay[selected.active_name], operation.apply(thinned).T
+        replay[selected.spec.active_name], operation.apply(thinned).T
     )
 
 
@@ -2014,7 +2003,6 @@ def test_manager_copy_paste_structured_provenance_steps(
         )
         assert payload is not None
         assert payload.operations == source_operations
-        assert not payload.contains_script
         assert clipboard.mimeData().hasFormat(
             manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
         )
@@ -2046,9 +2034,11 @@ def test_manager_copy_paste_structured_provenance_steps(
 
         dest_node = manager._tool_graph.root_wrappers[dest_index]
         assert dest_node.displayed_provenance_spec is not None
-        assert dest_node.displayed_provenance_spec.script_context_bindings == ()
+        assert all(
+            not step.context_names for step in dest_node.displayed_provenance_spec.steps
+        )
         replay_namespace = _exec_generated_code(
-            dest_node.displayed_provenance_spec.derivation_code(),
+            dest_node.displayed_provenance_spec.display_code(),
             {"data": dest_base.copy(deep=True)},
         )
         replayed = replay_namespace["derived"]
@@ -2112,7 +2102,7 @@ def test_manager_copied_nonuniform_steps_use_physical_inputs(
         replay_spec = script(
             start_label="Replay copied steps",
             seed_code="derived = data",
-            active_name=payload.active_name,
+            active_name=payload.spec.active_name,
             steps=payload.steps,
         )
         xr.testing.assert_identical(
@@ -2221,11 +2211,11 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         manager._update_info(uid=source_child_uid)
         operation_rows = [
             index
-            for index in range(manager.metadata_derivation_list.conceptual_count())
+            for index, item in enumerate(
+                metadata_items(manager.metadata_derivation_list)
+            )
             if (
-                (item := manager.metadata_derivation_list.conceptual_item(index))
-                is not None
-                and isinstance(
+                isinstance(
                     row := item.data(
                         0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
                     ),
@@ -2251,10 +2241,12 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         assert payload.steps[0].operation.negate is True
         assert payload.steps[0].operation.along == "eV"
         assert payload.steps[0].input_bindings == {"shift": shift_name}
-        assert payload.primary_input == "data"
-        assert [item.name for item in payload.script_inputs] == [shift_name]
+        assert payload.spec.replay_primary_input == "data"
+        assert {item.name for item in payload.spec.replay_inputs} == {
+            "data",
+            shift_name,
+        }
         assert payload.source_manager_id == manager._manager_record.internal_id
-        assert not payload.contains_script
         assert not any(
             isinstance(item, ScriptCodeOperation) for item in payload.operations
         )
@@ -2348,7 +2340,7 @@ def test_copy_concat_of_selected_thin_inputs(manager_context):
         select_tools(manager, [manager._node_for_target(result).index])
         manager._update_info()
         tree = manager.metadata_derivation_list
-        select_metadata_rows(manager, list(range(tree.conceptual_count())))
+        select_metadata_items(manager, metadata_items(tree))
         code = manager._selected_derivation_code()
         assert code
         # Each Thin step calls its input "data". The third branch reuses
@@ -2530,9 +2522,8 @@ def test_paste_shift_keeps_the_selected_input_role(
         tree = manager.metadata_derivation_list
         (index,) = [
             index
-            for index in range(tree.conceptual_count())
-            if (item := tree.conceptual_item(index)) is not None
-            and (
+            for index, item in enumerate(metadata_items(tree))
+            if (
                 row := item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             )
             and row.application_id == shifted
@@ -2543,11 +2534,9 @@ def test_paste_shift_keeps_the_selected_input_role(
             QtWidgets.QApplication.clipboard().mimeData()
         )
         assert payload is not None
-        primary = next(
-            item
-            for item in payload.spec.replay_inputs
-            if item.name == payload.primary_input
-        )
+        inputs = {item.name: item for item in payload.spec.replay_inputs}
+        primary = inputs.pop(payload.spec.replay_primary_input)
+        (shift_name,) = inputs
         assert primary.node_uid is None
         assert primary.revision_id is None
         assert primary.data_role == ("displayed" if console else "source")
@@ -2565,9 +2554,9 @@ def test_paste_shift_keeps_the_selected_input_role(
         expected = erlab.analysis.transform.shift(expected_input, offsets, along="eV")
         copied = _exec_generated_code(
             QtWidgets.QApplication.clipboard().text(),
-            {primary.name: expected_input, payload.script_inputs[0].name: offsets},
+            {primary.name: expected_input, shift_name: offsets},
         )
-        xr.testing.assert_identical(copied[payload.active_name], expected)
+        xr.testing.assert_identical(copied[payload.spec.active_name], expected)
         manager.tree_view.clearSelection()
         select_tools(manager, [3])
         manager._update_info()
@@ -2635,11 +2624,11 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         manager._update_info(uid=child_uid)
         rows = [
             index
-            for index in range(manager.metadata_derivation_list.conceptual_count())
+            for index, item in enumerate(
+                metadata_items(manager.metadata_derivation_list)
+            )
             if (
-                (item := manager.metadata_derivation_list.conceptual_item(index))
-                is not None
-                and isinstance(
+                isinstance(
                     row := item.data(
                         0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
                     ),
@@ -2665,7 +2654,6 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         assert payload is not None
         assert payload.steps[0].operation == operation
         assert payload.steps[0].input_bindings == {"target": "target"}
-        assert not payload.contains_script
         expected = operation.apply_with_inputs(destination, {"target": grid})
         copied = _exec_generated_code(
             QtWidgets.QApplication.clipboard().text(),
@@ -2757,9 +2745,8 @@ def test_copied_interpolation_uses_file_backed_target_history_in_another_manager
         tree = manager.metadata_derivation_list
         (row_index,) = [
             index
-            for index in range(tree.conceptual_count())
-            if (item := tree.conceptual_item(index)) is not None
-            and (
+            for index, item in enumerate(metadata_items(tree))
+            if (
                 row := item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             )
             and row.edit_ref is not None
@@ -2895,9 +2882,9 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             ((), {"prepared": prepared, "correction": correction}, "shifted", expected),
         ):
             rows = []
-            for index in range(manager.metadata_derivation_list.conceptual_count()):
-                item = manager.metadata_derivation_list.conceptual_item(index)
-                assert item is not None
+            for index, item in enumerate(
+                metadata_items(manager.metadata_derivation_list)
+            ):
                 row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
                 if (
                     isinstance(row, _ProvenanceDisplayRow)
@@ -2929,10 +2916,11 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             clipboard.mimeData()
         )
         assert payload is not None
-        assert payload.primary_input == "prepared"
+        assert payload.spec.replay_primary_input == "prepared"
         assert payload.steps[0].input_bindings == {"shift": "correction"}
-        assert payload.script_inputs[0].revision_id == captured_revision
-        assert not payload.script_inputs[0].follow_source
+        inputs = {item.name: item for item in payload.spec.replay_inputs}
+        assert inputs["correction"].revision_id == captured_revision
+        assert not inputs["correction"].follow_source
 
         select_metadata_rows(manager, separate_branch_rows)
         separate_code = manager._selected_derivation_code()
@@ -3096,9 +3084,7 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         select_tools(manager, [source])
         manager._update_info()
         rows = []
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -3124,7 +3110,7 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         assert [operation.model_dump_json() for operation in payload.operations] == [
             operation.model_dump_json() for operation in (*operations, outer_operation)
         ]
-        assert payload.active_name == active_name
+        assert payload.spec.active_name == active_name
         selected_spec = payload.spec
         assert [
             operation.model_dump_json() for operation in selected_spec.operations
@@ -3140,13 +3126,17 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
                 primary_input.provenance_spec
             )
             assert selected_spec.operations == (operation,)
+        extra_inputs = {
+            item.name: item
+            for item in payload.spec.replay_inputs
+            if item.name != payload.spec.replay_primary_input
+        }
         if alias_seed:
-            assert payload.script_inputs == ()
+            assert not extra_inputs
         else:
             bound_name = payload.steps[-1].input_bindings["shift"]
-            assert len(payload.script_inputs) == 1
-            captured_input = payload.script_inputs[0]
-            assert captured_input.name == bound_name
+            assert extra_inputs.keys() == {bound_name}
+            captured_input = extra_inputs[bound_name]
             assert captured_input.revision_id == correction_revision
             assert not captured_input.follow_source
 
@@ -3253,9 +3243,7 @@ def test_manager_copied_branches_keep_display_order(
         select_tools(manager, [source])
         manager._update_info()
         rows = []
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -3343,9 +3331,7 @@ def test_manager_copied_nested_scopes_preserve_outputs_across_generated_aliases(
         select_tools(manager, [source_index])
         manager._update_info()
         rows = []
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -3413,9 +3399,9 @@ def test_manager_copied_nested_scopes_publish_swapped_inputs_together(
         select_tools(manager, [index])
         manager._update_info()
         rows = []
-        for row_index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(row_index)
-            assert item is not None
+        for row_index, item in enumerate(
+            metadata_items(manager.metadata_derivation_list)
+        ):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -3478,9 +3464,9 @@ def test_manager_copied_bound_operation_runs_selected_input_history_first(
         select_tools(manager, [index])
         manager._update_info()
         rows = []
-        for row_index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(row_index)
-            assert item is not None
+        for row_index, item in enumerate(
+            metadata_items(manager.metadata_derivation_list)
+        ):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -3555,9 +3541,7 @@ def test_manager_copied_auxiliary_precedes_reused_bound_input(
         manager._update_info()
         rows = []
         auxiliary_selected = False
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if not isinstance(row, _ProvenanceDisplayRow) or row.replay_ref is None:
                 continue
@@ -4135,7 +4119,6 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
             "kspace_set_normal",
         ]
         assert all(operation.group is None for operation in partial_operations)
-        assert not partial_payload.contains_script
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, partial_child_uid)
@@ -4146,8 +4129,9 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
         assert partial_node.displayed_source_spec.operations == partial_operations
         manager._update_info(uid=partial_child_uid)
         for row_index in (1, 2):
-            row_item = manager.metadata_derivation_list.item(row_index)
-            assert row_item is not None
+            row_item = metadata_items(manager.metadata_derivation_list, expand=False)[
+                row_index
+            ]
             row = row_item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             assert isinstance(row, _ProvenanceDisplayRow)
             editable, reason = manager._provenance_edit_controller.can_edit_row(row)
@@ -4171,7 +4155,6 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
         )
         assert payload is not None
         assert payload.operations == source_operations
-        assert not payload.contains_script
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)
@@ -4203,8 +4186,9 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
         select_child_tool(manager, child_uid)
         manager._update_info(uid=child_uid)
         for row_index in (1, 2, 3):
-            row_item = manager.metadata_derivation_list.item(row_index)
-            assert row_item is not None
+            row_item = metadata_items(manager.metadata_derivation_list, expand=False)[
+                row_index
+            ]
             row = row_item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             assert isinstance(row, _ProvenanceDisplayRow)
             editable, reason = manager._provenance_edit_controller.can_edit_row(row)
@@ -4333,7 +4317,6 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         )
         assert payload is not None
         assert payload.operations == script_operations
-        assert payload.contains_script
         copied = _exec_generated_code(
             QtWidgets.QApplication.clipboard().text(), {"data": data}
         )
@@ -4353,7 +4336,7 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         xr.testing.assert_identical(child_tool.slicer_area._data, expected)
         assert child_node.source_spec is None
         assert child_node.source_auto_update is False
-        pasted_code = child_node.displayed_provenance_spec.derivation_code()
+        pasted_code = child_node.displayed_provenance_spec.display_code()
         assert pasted_code is not None
         replay_namespace = _exec_generated_code(
             pasted_code,
@@ -4507,12 +4490,9 @@ def test_manager_paste_script_steps_replays_from_current_output_name(
         assert primary.provenance_spec is not None
         destination_spec = ToolProvenanceSpec.model_validate(primary.provenance_spec)
         assert destination_spec.operations == dest_base_spec.operations
-        assert [
-            binding.model_dump(mode="json")
-            for binding in pasted_spec.script_context_bindings
-        ] == [{"operation_index": 0, "names": ["derived"]}]
+        assert pasted_spec.steps[0].context_names == ("derived",)
 
-        code = dest_node.displayed_provenance_spec.derivation_code()
+        code = dest_node.displayed_provenance_spec.display_code()
         assert code is not None
         assert "Start from current ImageTool data" not in code
         assert "derived = derived" not in code

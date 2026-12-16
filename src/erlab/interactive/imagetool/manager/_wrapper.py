@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from erlab._provenance._code import _replace_code_identifiers
 from erlab._provenance._model import (
-    DerivationEntry,
     ScriptInput,
     ScriptInputDataRole,
     ToolProvenanceSpec,
@@ -1387,10 +1386,6 @@ class _ManagedWindowNode(QtCore.QObject):
         return text, data_size
 
     @property
-    def tree_uid_text(self) -> str:
-        return self.uid
-
-    @property
     def created_time(self) -> datetime.datetime:
         return self._created_time
 
@@ -2489,12 +2484,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._advance_snapshot_token()
 
     @property
-    def derivation_entries(
-        self,
-    ) -> list[DerivationEntry]:
-        return [row.entry for row in self.derivation_display_rows]
-
-    @property
     def derivation_display_rows(
         self,
     ) -> tuple[_ProvenanceDisplayRow, ...]:
@@ -2619,10 +2608,6 @@ class _ManagedWindowNode(QtCore.QObject):
         )
 
     @property
-    def derivation_lines(self) -> list[str]:
-        return [entry.label for entry in self.derivation_entries]
-
-    @property
     def _derivation_provenance_spec(self) -> ToolProvenanceSpec | None:
         if self.tool_window is not None:
             return self._tool_provenance_spec(
@@ -2652,22 +2637,6 @@ class _ManagedWindowNode(QtCore.QObject):
         return provenance_spec._generated_replay_graph(
             input_provenance_resolver=self.manager._provenance_revisions.input_producer
         )
-
-    @property
-    def derivation_code(self) -> str | None:
-        from erlab.interactive.imagetool._provenance._graph import (
-            ReplayGraphError,
-            emit_replay_code,
-        )
-
-        compiled = self._derivation_replay_graph()
-        if compiled is None:
-            return None
-        graph, output_name = compiled
-        try:
-            return emit_replay_code(graph, output_name=output_name) or None
-        except ReplayGraphError:
-            return None
 
     def add_child_reference(self, uid: str, window: QtWidgets.QWidget | None) -> None:
         if uid not in self._childtool_indices:

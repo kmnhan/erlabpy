@@ -1534,7 +1534,7 @@ def test_fit2d_run_fit(qtbot, exp_decay_model, monkeypatch) -> None:
     assert not warnings
     assert not errors
 
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert "modelfit" in code
     assert ".isel(" in code
 
@@ -1596,14 +1596,14 @@ def test_fit2d_weighted_fit_broadcasts_uncertainty(
         "sigma": uncertainty,
         "xr": xr,
     }
-    exec(win._copy_code_full(), unnormalized_namespace)  # noqa: S102
+    exec(win.copy_code(), unnormalized_namespace)  # noqa: S102
     unnormalized_replay = unnormalized_namespace["result"]
     for result in unnormalized_replay.modelfit_results.compute().values:
         np.testing.assert_allclose(result.weights, 1.0 / uncertainty.values)
 
     win.normalize_check.setChecked(True)
     namespace = dict(unnormalized_namespace)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert "input_uncertainty" not in code
     exec(code, namespace)  # noqa: S102
     replayed = namespace["result"]
@@ -2893,7 +2893,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(win._copy_code_full(), namespace)  # noqa: S102
+    exec(win.copy_code(), namespace)  # noqa: S102
     xr.testing.assert_identical(
         namespace["result"].modelfit_weights,
         weighted_fit_ds.modelfit_weights,
@@ -2919,7 +2919,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(win._copy_code_full(), normalized_namespace)  # noqa: S102
+    exec(win.copy_code(), normalized_namespace)  # noqa: S102
     for idx, result in enumerate(
         normalized_namespace["result"].modelfit_results.compute().values
     ):
@@ -2964,7 +2964,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(y_weighted._copy_code_full(), y_weighted_namespace)  # noqa: S102
+    exec(y_weighted.copy_code(), y_weighted_namespace)  # noqa: S102
     xr.testing.assert_identical(
         y_weighted_namespace["result"].modelfit_weights,
         y_weighted_fit_ds.modelfit_weights.isel(y=slice(1, 3)),
@@ -3014,7 +3014,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "crop_weights": crop_weights,
         "xr": xr,
     }
-    exec(cropped._copy_code_full(), cropped_namespace)  # noqa: S102
+    exec(cropped.copy_code(), cropped_namespace)  # noqa: S102
     xr.testing.assert_identical(
         cropped_namespace["result"].modelfit_weights,
         crop_weights.sel(x=slice(-0.5, 0.5)).rename("modelfit_weights"),
@@ -4235,7 +4235,7 @@ def test_fit2d_refit_after_peak_shape_change(qtbot, monkeypatch, operation) -> N
     # exact seed for every slice so both executions have identical inputs.
     seed_params = tool._params.copy()
     tool._params_full = [seed_params.copy() for _ in tool._params_full]
-    code = tool._copy_code_full()
+    code = tool.copy_code()
     namespace = _exec_generated_code(
         code, data=data, erlab=erlab, era=erlab.analysis, np=np, xr=xr, lmfit=lmfit
     )
@@ -4498,7 +4498,7 @@ def test_fit2d_saved_custom_model_accepts_original_and_copies_code(qtbot, kind) 
     assert tool._build_full_copy_prelude(warn=False)
     seed = tool._params.copy()
     tool._params_full = [seed.copy() for _ in range(2)]
-    code = tool._copy_code_full()
+    code = tool.copy_code()
     namespace = _exec_generated_code(code, saved=decoded, model=model, np=np, xr=xr)
     expected = data.xlm.modelfit(
         "x",
@@ -4721,7 +4721,7 @@ def test_fit2d_mixed_slice_ranges_copy_and_output_provenance(
     assert current_spec is not None
     current_code = current_spec.display_code()
     assert current_code is not None
-    copied_code = win._copy_code_full()
+    copied_code = win.copy_code()
     assert copied_code
 
     for code in (current_code, copied_code):
@@ -4767,7 +4767,7 @@ def test_fit2d_mixed_slice_ranges_copy_and_output_provenance(
         "era": erlab.analysis,
         "xr": xr,
     }
-    exec(win._copy_code_full(), namespace)  # noqa: S102
+    exec(win.copy_code(), namespace)  # noqa: S102
     xr.testing.assert_identical(
         namespace["result"].modelfit_weights,
         direct_weights.rename("modelfit_weights"),
@@ -4940,7 +4940,7 @@ def test_fit2d_copy_code_full_inconsistent_expr_warning(qtbot, monkeypatch) -> N
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 
@@ -4962,7 +4962,7 @@ def test_fit2d_copy_code_full_missing_fit_warning(qtbot, monkeypatch) -> None:
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 
@@ -4990,7 +4990,7 @@ def test_fit2d_copy_code_full_inconsistent_params_warning(qtbot, monkeypatch) ->
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 

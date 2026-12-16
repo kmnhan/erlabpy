@@ -128,15 +128,6 @@ def _dialog_batch_available(dialog_cls: _BatchDialogType) -> bool:
     )
 
 
-def _batch_operation_dialog_classes() -> tuple[_BatchDialogType, ...]:
-    return tuple(
-        dialog_cls
-        for _category, dialog_classes in _BATCH_OPERATION_CATEGORIES
-        for dialog_cls in dialog_classes
-        if _dialog_batch_available(dialog_cls)
-    )
-
-
 class _BatchOperationDialog(QtWidgets.QDialog):
     def __init__(self, manager: ImageToolManager) -> None:
         super().__init__(manager)
@@ -1994,24 +1985,6 @@ class _ChooseFromDataTreeDialog(QtWidgets.QDialog):
                         self._tree_widget.addTopLevelItem(item)
             self._tree_widget.expandAll()
 
-    def imagetool_selected(self, index: int) -> bool:
-        """Return whether the ImageTool at the given index is selected."""
-        out = False
-        item = self._tree_widget.topLevelItem(index)
-        if item is not None:  # pragma: no branch
-            out = item.checkState(0) != QtCore.Qt.CheckState.Unchecked
-        return out
-
-    def childtool_selected(self, parent_index: int, child_index: int) -> bool:
-        """Return whether the child tool at the given indices is selected."""
-        out = False
-        parent_item = self._tree_widget.topLevelItem(parent_index)
-        if parent_item is not None:  # pragma: no branch
-            child_item = parent_item.child(child_index)
-            if child_item is not None:  # pragma: no branch
-                out = child_item.checkState(0) == QtCore.Qt.CheckState.Checked
-        return out
-
     @QtCore.Slot(QtWidgets.QTreeWidgetItem, int)
     def _on_item_changed(self, item: QtWidgets.QTreeWidgetItem, column: int) -> None:
         if column != 0:
@@ -2293,32 +2266,6 @@ class _ChooseFromWorkspaceManifestDialog(QtWidgets.QDialog):
             if item is not None:
                 _collect(item)
         return selected
-
-    def item_for_path(self, path: str) -> QtWidgets.QTreeWidgetItem | None:
-        root = self._tree_widget.invisibleRootItem()
-        if root is None:
-            return None
-
-        def _find(item: QtWidgets.QTreeWidgetItem) -> QtWidgets.QTreeWidgetItem | None:
-            if item.data(0, QtCore.Qt.ItemDataRole.UserRole) == path:
-                return item
-            for i in range(item.childCount()):
-                child = item.child(i)
-                if child is None:
-                    continue
-                found = _find(child)
-                if found is not None:
-                    return found
-            return None
-
-        for i in range(root.childCount()):
-            item = root.child(i)
-            if item is None:
-                continue
-            found = _find(item)
-            if found is not None:
-                return found
-        return None
 
     @QtCore.Slot(QtWidgets.QTreeWidgetItem, int)
     def _on_item_changed(self, item: QtWidgets.QTreeWidgetItem, column: int) -> None:

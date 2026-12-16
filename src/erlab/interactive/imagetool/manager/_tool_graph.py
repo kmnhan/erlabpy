@@ -304,10 +304,6 @@ class _ManagerToolGraph:
         del self.displayed_indices[row : row + count]
         self._structure_changed()
 
-    def clear_root_order(self) -> None:
-        self.displayed_indices.clear()
-        self._structure_changed()
-
     def replace_root_order(self, indices: Iterable[int]) -> None:
         """Replace the displayed root order when it changed."""
         replacement = list(indices)
@@ -319,10 +315,6 @@ class _ManagerToolGraph:
     def move_root_rows(self, moves: Iterable[tuple[int, int]]) -> None:
         for src, dest in moves:
             self.displayed_indices.insert(dest, self.displayed_indices.pop(src))
-        self._structure_changed()
-
-    def remove_child_rows(self, parent_uid: str, row: int, count: int) -> None:
-        del self.nodes[parent_uid]._childtool_indices[row : row + count]
         self._structure_changed()
 
     def move_child_rows(

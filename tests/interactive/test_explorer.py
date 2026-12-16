@@ -10,6 +10,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._base as manager_base
+import erlab.interactive.imagetool.manager._server as manager_server
 from erlab.interactive.explorer._base_explorer import (
     _IGOR_PRO_MIME_TYPES,
     _PREVIEW_WORKER_STOP_TIMEOUT_MS,
@@ -427,10 +428,12 @@ def test_explorer_general(
         qtbot.wait_until(lambda: manager.ntools == 4, timeout=20000)
 
         # Show single in manager with socket
-        erlab.interactive.imagetool.manager._always_use_socket = True
-        explorer.to_manager()
-        qtbot.wait_until(lambda: manager.ntools == 5, timeout=20000)
-        erlab.interactive.imagetool.manager._always_use_socket = False
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                manager_server, "_direct_manager_for_target", lambda _target: None
+            )
+            explorer.to_manager()
+            qtbot.wait_until(lambda: manager.ntools == 5, timeout=20000)
 
         # Reload data in manager
         # Choose tool 3

@@ -89,6 +89,7 @@ from tests.interactive.imagetool.manager.helpers import (
     menu_map_by_object_name,
     metadata_derivation_texts,
     metadata_detail_map,
+    metadata_items,
     select_child_tool,
     select_metadata_rows,
     select_tools,
@@ -4835,10 +4836,7 @@ def test_manager_metadata_uses_streamlined_child_derivation(
         assert len(displayed_spec.script_inputs) == 1
         assert displayed_spec.script_inputs[0].node_uid == parent_node.uid
 
-        start_item = manager.metadata_derivation_list.conceptual_item(0)
-        input_item = manager.metadata_derivation_list.conceptual_item(1)
-        assert start_item is not None
-        assert input_item is not None
+        start_item, input_item = metadata_items(manager.metadata_derivation_list)[:2]
         start_row = start_item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE)
         input_row = input_item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE)
         assert isinstance(start_row, _ProvenanceDisplayRow)
@@ -4922,7 +4920,7 @@ def test_manager_nested_imagetool_refresh_updates_descendant_dependency(
         grandchild_node = manager._child_node(grandchild_uid)
         assert grandchild_node.provenance_spec is not None
         assert "slice(0, 2)" in typing.cast(
-            "str", grandchild_node.provenance_spec.derivation_code()
+            "str", grandchild_node.provenance_spec.display_code()
         )
 
         root_node.set_detached_provenance(
@@ -4935,13 +4933,13 @@ def test_manager_nested_imagetool_refresh_updates_descendant_dependency(
         qtbot.wait_until(
             lambda: (
                 grandchild_node.provenance_spec is not None
-                and grandchild_node.provenance_spec.derivation_code() is not None
+                and grandchild_node.provenance_spec.display_code() is not None
                 and "slice(1, 3)"
-                in typing.cast("str", grandchild_node.provenance_spec.derivation_code())
+                in typing.cast("str", grandchild_node.provenance_spec.display_code())
             ),
             timeout=5000,
         )
-        code = typing.cast("str", grandchild_node.provenance_spec.derivation_code())
+        code = typing.cast("str", grandchild_node.provenance_spec.display_code())
         assert ".isel(x=slice(1, 3))" in code
         assert ".isel(x=slice(0, 2))" not in code
         namespace = {"data": base}
@@ -5893,8 +5891,7 @@ def test_manager_batch_selection_replace_qsel_remains_editable(
         select_tools(manager, [0])
         manager._update_info()
         # The graph also shows the saved input above the two selection steps.
-        history = manager.metadata_derivation_list
-        select_metadata_rows(manager, [history.conceptual_count() - 2])
+        select_metadata_rows(manager, [-2])
         selected_row = manager._selected_derivation_row()
         assert selected_row is not None
         assert manager._provenance_edit_controller.can_edit_row(selected_row) == (
@@ -5914,7 +5911,7 @@ def test_manager_batch_selection_replace_qsel_remains_editable(
         )
 
         manager._update_info()
-        select_metadata_rows(manager, [history.conceptual_count() - 1])
+        select_metadata_rows(manager, [-1])
         selected_row = manager._selected_derivation_row()
         assert selected_row is not None
         assert manager._provenance_edit_controller.can_edit_row(selected_row) == (
@@ -7095,7 +7092,7 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
             dialog.dim_checks["x"].setChecked(True)
             set_transform_launch_mode(dialog, "nest")
 
-        accept_dialog(parent_tool.mnb._average, pre_call=_nest_average)
+        accept_dialog(parent_tool.mnb._aggregate, pre_call=_nest_average)
 
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
@@ -7255,11 +7252,11 @@ def test_manager_replace_current_sets_provenance_on_provenance_free_root(
             dialog.dim_checks["x"].setChecked(True)
             set_transform_launch_mode(dialog, "replace")
 
-        accept_dialog(root_tool.mnb._average, pre_call=_replace_average)
+        accept_dialog(root_tool.mnb._aggregate, pre_call=_replace_average)
 
         assert root.source_spec is None
         assert root.provenance_spec is not None
-        derivation_code = root.provenance_spec.derivation_code()
+        derivation_code = root.provenance_spec.display_code()
         assert derivation_code.count("aggregated =") == 1
         namespace = _exec_generated_code(
             derivation_code,
@@ -7382,7 +7379,7 @@ def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
             dialog.dim_checks["x"].setChecked(True)
             set_transform_launch_mode(dialog, "replace")
 
-        accept_dialog(child_tool.mnb._average, pre_call=_replace_average)
+        accept_dialog(child_tool.mnb._aggregate, pre_call=_replace_average)
 
         filtered = operation.apply(data)
         expected = filtered.qsel.mean("x")
@@ -7460,7 +7457,7 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
         root = manager._tool_graph.root_wrappers[0]
         root_tool = manager.get_imagetool(0)
         assert root.provenance_spec is not None
-        assert root.provenance_spec.display_entries()[0].label == (
+        assert root.provenance_spec.display_rows()[0].entry.label == (
             "Load data from file 'scan.h5'"
         )
 
@@ -7468,7 +7465,7 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
             dialog.dim_checks["alpha"].setChecked(True)
             set_transform_launch_mode(dialog, "replace")
 
-        accept_dialog(root_tool.mnb._average, pre_call=_replace_average)
+        accept_dialog(root_tool.mnb._aggregate, pre_call=_replace_average)
 
         graph = manager._operations.graph
         source, result = graph.recorded_lineage(graph.current_revision(root.uid))
@@ -7744,6 +7741,15 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
         )
 
 
+def _replay_node_history(node, inputs):
+    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+
+    graph, output_name = node._derivation_replay_graph()
+    return _exec_generated_code(
+        emit_replay_code(graph, output_name=output_name), inputs
+    )
+
+
 @pytest.mark.parametrize("resolved", [False, True])
 def test_imported_filtered_input_keeps_live_and_detached_selections(
     manager_context, tmp_path, resolved
@@ -7825,7 +7831,7 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
             )
             transposed = manager._node_for_target(3)
             assert not graph.has_recipe(transposed.uid)
-            replay = _exec_generated_code(transposed.derivation_code, {"data": scan})
+            replay = _replay_node_history(transposed, {"data": scan})
             xr.testing.assert_identical(replay["selected"], saved.T)
         for result in (live, pinned):
             window = manager.get_imagetool(result.index)
@@ -7849,7 +7855,7 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
                 current_workspace_code_trust_manifest(manager).canonical_bytes()
                 == before
             )
-            replay = _exec_generated_code(pinned.derivation_code, {"data": scan})
+            replay = _replay_node_history(pinned, {"data": scan})
             xr.testing.assert_identical(replay["selected"], saved)
 
 
@@ -7955,8 +7961,8 @@ def test_imported_named_history_keeps_operand_names_and_roles(
         assert updated.steps[0].input_bindings == {"target": "coordinates"}
         if fixed:
             assert updated.replay_inputs[1] == coordinates
-            replay = _exec_generated_code(
-                result.derivation_code,
+            replay = _replay_node_history(
+                result,
                 {"counts": scan, "coordinates": scan.isel(x=[0, 2, 4])},
             )
             xr.testing.assert_identical(replay["aligned"], scan.interp_like(grid))
@@ -8069,8 +8075,8 @@ def test_imported_interpolation_keeps_named_selection_before_later_steps(
             if stage == "reopen":
                 result = _reopen_history(manager, 2, tmp_path / "converted.itws")
             manager._operations.graph.refresh(result.uid)
-            replay = _exec_generated_code(
-                result.derivation_code, {"counts": counts, "coordinates": grid}
+            replay = _replay_node_history(
+                result, {"counts": counts, "coordinates": grid}
             )
             xr.testing.assert_identical(replay["aligned"], expected)
 

@@ -7782,7 +7782,6 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
             self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
             self._tool_graph = _ManagerToolGraph(self._handle_node_change)
             self._metadata_node_uid: str | None = None
             self._dependency_tracker = _ManagerDependencyTracker(
@@ -7863,9 +7862,6 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
         def _release_retired_window(self, widget: QtWidgets.QWidget) -> None:
             with contextlib.suppress(ValueError):
                 self.retired_windows.remove(widget)
-
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
 
         def _queue_idle_work(
             self,
@@ -7966,7 +7962,6 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     assert node.source_state == "stale"
     assert node.source_auto_update is True
     assert node.has_source_binding is True
-    assert node.tree_uid_text == "child"
     with pytest.raises(TypeError, match="Window transfer"):
         node.take_window()
 
@@ -8074,7 +8069,6 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
             self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
             self._tool_graph = _ManagerToolGraph()
             self._provenance_revisions = _ProvenanceRevisionStore()
             self._metadata_node_uid: str | None = None
@@ -8169,9 +8163,6 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
             with contextlib.suppress(ValueError):
                 self.retired_windows.remove(widget)
 
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
-
         def _queue_idle_work(
             self,
             _key: typing.Hashable,
@@ -8265,7 +8256,10 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
 
     node.window = None
     node.set_detached_provenance(display_spec, replay_source_data=None)
-    assert node.derivation_lines == ["Start from data", "Use output"]
+    assert [row.entry.label for row in node.derivation_display_rows] == [
+        "Start from data",
+        "Use output",
+    ]
     node._handle_tool_data_changed()
     node.show()
 
@@ -8339,7 +8333,6 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
             self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
 
         def _update_info(self, *, uid: str) -> None:
             self.updated.append(uid)
@@ -8384,9 +8377,6 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
             self, widget: QtWidgets.QWidget | None
         ) -> None:
             self.unregistered_interaction_windows.append(widget)
-
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
 
         def _queue_idle_work(
             self,
@@ -8475,9 +8465,9 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
     assert not model.hasChildren(nonzero_column_index)
     assert model.mimeTypes() == [_MIME, _FIGURE_SOURCE_MIME, "text/plain"]
     with pytest.raises(KeyError):
-        model._childtool_uid(0, "missing-parent")
+        model._childtool_uids("missing-parent")
 
-    assert model._childtool(model.createIndex(0, 0, "child"), "parent") is child_node
+    assert model._childtool_uids("parent")[0] == "child"
     assert not model._row_index("orphan").isValid()
     assert model.data(child_index, QtCore.Qt.ItemDataRole.DisplayRole) == ""
     assert model.data(child_index, _TOOL_TYPE_ROLE) == "persistent-dummy"

@@ -427,11 +427,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         # validated view used for slicing. The two share values by default and detach
         # only when a write needs isolation.
 
-        # If the following flag is True, `self._data` shares memory with a user-provided
-        # array. It turns False when pre-processing or validations cause the data to
-        # detach from the original array.
-        self._data_shares_external_values: bool = False
-
         # If the following flag is True, `self._data` shares memory with
         # `self._rendered_data`. It turns False when user actions such as a call to
         # `self.apply_func` cause the data to detach.
@@ -1345,7 +1340,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.array_slicer._protect_values = True
         memo: _BufferMemo = {}
         self._data = protected_data(self._data, memo=memo)
-        self._data_shares_external_values = False
         if self._applied_filter_data is not None:
             self._applied_filter_data = protected_data(
                 self._applied_filter_data, memo=memo
@@ -1646,16 +1640,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             )
 
     @staticmethod
-    def _owned_values_copy(darr: xr.DataArray) -> typing.Any:
-        """Return a writable owned copy of the underlying values buffer."""
-        values = darr.data
-        if getattr(values, "chunks", None) is not None and hasattr(values, "compute"):
-            return values.compute()
-        if hasattr(values, "copy"):
-            return values.copy()
-        return np.array(values, copy=True)
-
-    @staticmethod
     def _replace_data_values(darr: xr.DataArray, values: typing.Any) -> None:
         """Swap a DataArray onto a new values buffer without changing coords/dims."""
         darr._variable = darr.variable.copy(deep=False, data=values)
@@ -1688,61 +1672,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if update:
             self.refresh_all(only_plots=True)
             self.lock_levels(self.levels_locked)
-
-    def _set_source_item(self, key, value, *, emit_signals: bool = True) -> None:
-        """Safely update a subset of the public source array in place."""
-        if self._in_manager:
-            # Assignment is the managed edit boundary. Build the new revision before
-            # changing the viewer so a failed assignment leaves its filter intact.
-            edited = self._data.copy(
-                deep=False, data=self._owned_values_copy(self._data)
-            )
-            edited[key] = value
-            self._data = protected_data(edited)
-            self._file_input = None
-            self._applied_func = None
-            self._applied_filter = None
-            self._applied_filter_data = None
-            self._restore_obj_from_source(update=True)
-            self._set_accepted_filter(None, None)
-            if emit_signals:
-                self.sigSourceDataChanged.emit()
-                self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
-                self.sigDataEdited.emit()
-            return
-
-        need_restore = (
-            self._applied_func is not None or not self._obj_shares_data_values
-        )
-        self._applied_func = None
-        self._applied_filter = None
-        self._applied_filter_data = None
-        self._set_accepted_filter(None, None)
-        restored_obj = False
-
-        if self._data_shares_external_values:
-            self._replace_data_values(self._data, self._owned_values_copy(self._data))
-            self._data_shares_external_values = False
-            if self._obj_shares_data_values:
-                self._restore_obj_from_source(update=False)
-                restored_obj = True
-
-        if need_restore and not restored_obj:
-            self._restore_obj_from_source(update=False)
-
-        updated = False
-        try:
-            self._data[key] = value
-            self._file_input = None
-            updated = True
-        finally:
-            self.array_slicer.clear_val_cache()
-            self.refresh_all(only_plots=True)
-            self.lock_levels(self.levels_locked)
-            if updated and emit_signals:
-                self.sigSourceDataChanged.emit()
-                self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
-                self.sigDataEdited.emit()
 
     @property
     def undoable(self) -> bool:
@@ -2781,14 +2710,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
             if _file_backing is None
             else _FileInput(_file_backing, call, data.name, data.dims)
         )
-        shares_external_values = True
-        if hasattr(self, "_data") and data is self._data:
-            shares_external_values = False
         data = data.copy(deep=False)
 
         if data.dtype not in (np.float32, np.float64):
             data = data.astype(np.float64)
-            shares_external_values = False
 
         if not rad2deg:
             source = data
@@ -2810,7 +2735,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             < erlab.interactive.options.model.io.dask.compute_threshold
         ):
             source = source.compute()
-            shares_external_values = False
             if data_resource_closer is not None:
                 data_resource_closer()
                 data_resource_closer = None
@@ -2819,9 +2743,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             protected_data(source) if self._in_manager else source.copy(deep=False)
         )
         self._data_resource_closer = data_resource_closer
-        self._data_shares_external_values = (
-            shares_external_values and not self._in_manager
-        )
         self._obj_shares_data_values = True
         self._applied_func = None
         self._applied_filter = None

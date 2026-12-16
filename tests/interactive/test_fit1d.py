@@ -3777,55 +3777,6 @@ def test_fit1d_fit_step_paint_widgets_skip_invalid_entries(qtbot) -> None:
     assert sum(widget is duplicate for widget in widgets) == 1
 
 
-def test_fit1d_fit_progress_paint_widgets_skip_invalid_entries(qtbot) -> None:
-    win = erlab.interactive.ftool(_make_1d_data(), execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit1DTool)
-
-    win.redchi_value = object()
-    duplicate = win.bic_value
-    win.fit_multi_button = duplicate
-
-    widgets = win._fit_progress_paint_widgets()
-
-    assert all(isinstance(widget, QtWidgets.QWidget) for widget in widgets)
-    assert sum(widget is duplicate for widget in widgets) == 1
-
-
-def test_fit1d_request_fit_progress_paint_repaints_visible_widgets(
-    qtbot, monkeypatch
-) -> None:
-    win = erlab.interactive.ftool(_make_1d_data(), execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit1DTool)
-
-    events: list[str] = []
-
-    class _PaintWidget(QtWidgets.QWidget):
-        def __init__(self, name: str, *, visible: bool = True) -> None:
-            super().__init__()
-            self._name = name
-            self._visible = visible
-
-        def repaint(self) -> None:
-            events.append(self._name)
-
-        def isVisible(self) -> bool:
-            return self._visible
-
-    widgets = (
-        _PaintWidget("visible"),
-        _PaintWidget("hidden", visible=False),
-    )
-    for widget in widgets:
-        qtbot.addWidget(widget)
-    monkeypatch.setattr(win, "_fit_progress_paint_widgets", lambda: widgets)
-
-    win._request_fit_progress_paint()
-
-    assert events == ["visible"]
-
-
 def test_fit1d_set_fit_ds_updates_without_param_changed_signal(
     qtbot, monkeypatch
 ) -> None:

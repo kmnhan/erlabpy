@@ -6603,7 +6603,7 @@ def test_manager_workspace_save_during_active_interaction_uses_dirty_state(
         adopt_workspace_path(manager, fname)
         manager._workspace_controller._mark_workspace_clean()
 
-        manager._note_interaction_activity()
+        manager._interaction_gate.note_activity()
         manager._workspace_controller._mark_node_state_dirty(uid)
 
         assert manager.is_workspace_modified

@@ -4318,31 +4318,6 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             if widget.isVisible():
                 widget.repaint()
 
-    def _fit_progress_paint_widgets(self) -> tuple[QtWidgets.QWidget, ...]:
-        widgets: list[QtWidgets.QWidget] = []
-        for candidate in (
-            self.elapsed_value,
-            self.nfev_out_value,
-            self.redchi_value,
-            self.rsq_value,
-            self.aic_value,
-            self.bic_value,
-            self.fit_multi_button,
-        ):
-            widget: object = candidate
-            if (
-                isinstance(widget, QtWidgets.QWidget)
-                and erlab.interactive.utils.qt_is_valid(widget)
-                and not any(widget is existing for existing in widgets)
-            ):
-                widgets.append(widget)
-        return tuple(widgets)
-
-    def _request_fit_progress_paint(self) -> None:
-        for widget in self._fit_progress_paint_widgets():
-            if widget.isVisible():
-                widget.repaint()
-
     def _fit_multi_sequence_active(self) -> bool:
         return self._fit_multi_total is not None
 

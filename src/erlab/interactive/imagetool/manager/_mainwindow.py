@@ -228,7 +228,7 @@ class ImageToolManager(_ImageToolManagerBase):
     _sigReloadLinkers = QtCore.Signal()  #: Emitted when linker state needs refreshing
 
     _sigDataReplaced = QtCore.Signal()  #: :meta private:
-    # Signal emitted when data is replaced in the manager, for testing purposes.
+    # Source selectors use this signal to refresh their choices after replacement.
 
     _sigReplyData = QtCore.Signal(object)  #: :meta private:
     # Signal emitted to reply data requests.
@@ -998,7 +998,7 @@ class ImageToolManager(_ImageToolManagerBase):
         self.metadata_derivation_list.setTextElideMode(
             QtCore.Qt.TextElideMode.ElideRight
         )
-        self.metadata_derivation_list.setUniformItemSizes(True)
+        self.metadata_derivation_list.setUniformRowHeights(True)
         self.metadata_derivation_list.setAlternatingRowColors(False)
         self.metadata_derivation_list.copy_requested.connect(
             self._copy_selected_derivation_code
@@ -1622,12 +1622,6 @@ class ImageToolManager(_ImageToolManagerBase):
     @QtCore.Slot()
     def _create_empty_figure_from_action(self) -> None:
         self.create_empty_figure()
-
-    def _choose_figure_append_target(
-        self, operation: FigureOperationState | None
-    ) -> tuple[str, FigureAxesSelectionState] | None:
-        """Choose the destination figure and axes for an external tool workflow."""
-        return self._figure_workflows._prompt_append_figure_target(operation)
 
     def _configure_figure_tool(
         self,
@@ -2269,13 +2263,6 @@ class ImageToolManager(_ImageToolManagerBase):
         key = id(window)
         if self._retired_windows.get(key) is window:
             self._retired_windows.pop(key)
-
-    def _note_interaction_activity(self) -> None:
-        self._interaction_gate.note_activity()
-
-    @property
-    def _interaction_active(self) -> bool:
-        return self._interaction_gate.is_active
 
     def _queue_idle_work(
         self,

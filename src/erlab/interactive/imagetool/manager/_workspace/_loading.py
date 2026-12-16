@@ -587,12 +587,6 @@ class _WorkspaceLoader:
             ),
         )
 
-    @staticmethod
-    def _workspace_imagetool_payload_data(ds: xr.Dataset) -> xr.DataArray:
-        if _persistence_constants.ITOOL_DATA_NAME not in ds:
-            raise ValueError("Pending workspace payload has no ImageTool data")
-        return ds[_persistence_constants.ITOOL_DATA_NAME]
-
     def _workspace_tool_reference_source_data(
         self,
         target: int | str,
@@ -2948,7 +2942,7 @@ class _WorkspaceLoader:
         if state.saved_manifest is not None and pathlib.Path(fname) == state.path:
             return state.saved_manifest
         manifest = None
-        store = getattr(self._controller, "_workspace_store", None)
+        store = self._controller._workspace_store
         if (
             store is not None
             and not store.closed

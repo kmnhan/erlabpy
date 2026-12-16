@@ -97,7 +97,6 @@ from erlab.interactive.imagetool.manager._acquisition_context import (
 )
 from erlab.interactive.imagetool.manager._details_panel import _DetailsPanelController
 from erlab.interactive.imagetool.manager._dialogs import (
-    _batch_operation_dialog_classes,
     _BatchOperationDialog,
     _ConcatDialog,
     _RenameDialog,
@@ -3728,8 +3727,7 @@ def test_metadata_editor_preflights_every_target(
         )
 
 
-def test_batch_operation_metadata_matches_launcher() -> None:
-    dialog_classes = _batch_operation_dialog_classes()
+def _assert_batch_operation_metadata(dialog_classes) -> None:
     batch_operation_types = [
         dialog_cls.operation_types
         if dialog_cls.batch_operation_types is None
@@ -4479,7 +4477,7 @@ def test_batch_dialog_categories_and_target_checks_update_manager_selection(
                 top_item.child(child_index).data(0, QtCore.Qt.ItemDataRole.UserRole)
                 for child_index in range(top_item.childCount())
             )
-        assert set(_batch_operation_dialog_classes()) == set(rendered_dialogs)
+        _assert_batch_operation_metadata(rendered_dialogs)
 
         assert dialog._launch_button is not None
         assert not dialog._launch_button.isEnabled()
@@ -10334,7 +10332,7 @@ def test_manager_interpolation_dialog_refreshes_selected_target(
         dialog.target_coords_table.item(0, 0).setCheckState(
             QtCore.Qt.CheckState.Checked
         )
-        assert dialog._selected_target_dimensions is None
+        assert dialog._target_dimensions is None
         assert dialog.source_transform_operation().dimensions is None
         dialog.target_coords_table.item(0, 0).setCheckState(
             QtCore.Qt.CheckState.Unchecked
@@ -11036,7 +11034,7 @@ def test_manager_shift_dialog_child_and_manual_reload(
         assert [item.data_role for item in spec.script_inputs] == ["source", "source"]
         xr.testing.assert_identical(fetch(child_uid), expected)
         assert manager.dependency_status_for_uid(child_uid) == "current"
-        copied = spec.derivation_code()
+        copied = spec.display_code()
         assert copied is not None
         copied_namespace = _exec_generated_code(
             copied,

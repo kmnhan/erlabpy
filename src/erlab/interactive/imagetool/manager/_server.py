@@ -793,7 +793,7 @@ def _direct_manager_for_target(target: int | None):
     if target is not None:
         target = _normalize_manager_index(target, label="target")
     manager = erlab.interactive.imagetool.manager._manager_instance
-    if manager is None or erlab.interactive.imagetool.manager._always_use_socket:
+    if manager is None:
         return None
     local_index = getattr(manager, "manager_index", None)
     if target is not None:
@@ -1432,34 +1432,6 @@ def unwatch_data(uid: str, remove: bool = False) -> Response:
         stacklevel=2,
     )
     return _unwatch_data(uid, remove=remove)
-
-
-def _remove_idx(index: int, *, target: int | None = None) -> Response:
-    """Remove the ImageTool window at the given index.
-
-    Parameters
-    ----------
-    index
-        Index of the ImageTool window to close.
-    """
-    return _query_zmq(
-        CommandPacket(packet_type="command", command="remove-idx", command_arg=index),
-        target=target,
-    )
-
-
-def _show_idx(index: int, *, target: int | None = None) -> Response:
-    """Show the ImageTool window at the given index.
-
-    Parameters
-    ----------
-    index
-        Index of the ImageTool window to show.
-    """
-    return _query_zmq(
-        CommandPacket(packet_type="command", command="show-idx", command_arg=index),
-        target=target,
-    )
 
 
 def fetch(index: int | str, *, target: int | None = None) -> xr.DataArray | None:

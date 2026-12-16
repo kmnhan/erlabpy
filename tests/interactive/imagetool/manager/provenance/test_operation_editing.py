@@ -1427,8 +1427,7 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
         manager.reload_selected()
 
         original = graph.source_revision(node.uid)
-        original_load = graph.owned_file_load(node.uid)
-        assert original_load is not None
+        (original_load,) = graph.owned_file_loads(node.uid)
         assert isinstance(original_load.producer, FileLoad)
         assert original_load.producer.call.cast_float64
         xr.testing.assert_identical(
@@ -1460,7 +1459,7 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
                 if action == "republished":
                     node.slicer_area.transpose_act.trigger()
                     republished = graph.source_revision(node.uid)
-                    assert graph.owned_file_load(node.uid) == original_load
+                    assert graph.owned_file_loads(node.uid) == (original_load,)
             elif action == "change_settings":
                 dialog.kwargs_edit.setText("engine='h5netcdf', mask_and_scale=False")
             dialog.accept()
@@ -1484,8 +1483,7 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
         applied = graph.revision(graph.source_revision(node.uid)).producer
         assert isinstance(applied, Application)
         assert isinstance(applied.operation, TransposeOperation)
-        load = graph.owned_file_load(node.uid)
-        assert load is not None
+        (load,) = graph.owned_file_loads(node.uid)
         assert isinstance(load.producer, FileLoad)
         assert load.producer.call.cast_float64
         if action == "change_path":
@@ -1727,8 +1725,7 @@ def test_native_file_history_edit_batches_native_and_legacy_peers(
         assert graph.has_recipe(focused.uid)
         assert graph.has_recipe(native.uid)
         assert not graph.has_recipe(legacy.uid)
-        file = graph.owned_file_load(focused.uid)
-        assert file is not None
+        (file,) = graph.owned_file_loads(focused.uid)
         row = next(
             row
             for row in focused.derivation_display_rows
@@ -1757,8 +1754,7 @@ def test_native_file_history_edit_batches_native_and_legacy_peers(
         controller.edit_row(row)
 
         for i, node in enumerate((focused, native)):
-            load = graph.owned_file_load(node.uid)
-            assert load is not None
+            (load,) = graph.owned_file_loads(node.uid)
             assert isinstance(load.producer, FileLoad)
             assert pathlib.Path(load.producer.source.path) == new_dir / paths[i].name
             xr.testing.assert_identical(node.current_source_data(), (scan + i + 100).T)

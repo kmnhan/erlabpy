@@ -16,9 +16,8 @@ from qtpy import QtCore, QtGui
 import erlab
 from erlab._provenance import ProvenanceGraph
 from erlab._provenance._files import (
-    _load_code_from_file_details,
     _load_provenance_from_file_details,
-    _load_source_label_and_text,
+    _load_source_details_from_file,
     _loader_callable_text,
 )
 from erlab._provenance._model import (
@@ -524,10 +523,10 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
     _missing_attr_loader.__qualname__ = "missing_loader"
     dataarray_selection = FileDataSelection(kind="dataarray")
 
-    assert _load_code_from_file_details(file_path, None) is None
+    assert _load_source_details_from_file(file_path, None).load_code is None
     assert _load_provenance_from_file_details(file_path, None) is None
     with pytest.raises(TypeError, match="FileDataSelection"):
-        _load_code_from_file_details(
+        _load_source_details_from_file(
             file_path,
             typing.cast("typing.Any", ("example", {}, 0)),
         )
@@ -544,10 +543,10 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
     assert provenance.file_load_source is not None
     assert provenance.file_load_source.replay_call is not None
     assert provenance.file_load_source.replay_call.target == "xarray.load_dataarray"
-    selected_code = _load_code_from_file_details(
+    selected_code = _load_source_details_from_file(
         file_path,
         ("example", {}, FileDataSelection(kind="sequence_index", value=1)),
-    )
+    ).load_code
     assert selected_code is not None
     assert "data_loaded" not in selected_code
     assert "isinstance" not in selected_code
@@ -564,10 +563,10 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
     assert selected_loaders == ["example"]
     xr.testing.assert_identical(namespace["data"], expected)
     assert (
-        _load_code_from_file_details(
+        _load_source_details_from_file(
             file_path,
             ("example", {}, FileDataSelection(kind="parsed_index", value=0)),
-        )
+        ).load_code
         is None
     )
     assert (
@@ -578,10 +577,10 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
         is None
     )
     assert (
-        _load_code_from_file_details(
+        _load_source_details_from_file(
             file_path,
             (_local_loader, {}, dataarray_selection),
-        )
+        ).load_code
         is None
     )
     assert (
@@ -592,32 +591,34 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
         is None
     )
     assert _loader_callable_text(_local_loader) is None
-    assert _load_source_label_and_text(None) == ("Loader", "(unavailable)")
-    assert _load_source_label_and_text(("example", {}, dataarray_selection)) == (
-        "Loader",
-        "example",
-    )
-    assert _load_source_label_and_text((_local_loader, {}, dataarray_selection)) == (
-        "Load Function",
-        repr(_local_loader),
-    )
+    for loader, label, text in (
+        (None, "Loader", "(unavailable)"),
+        (("example", {}, dataarray_selection), "Loader", "example"),
+        (
+            (_local_loader, {}, dataarray_selection),
+            "Load Function",
+            repr(_local_loader),
+        ),
+    ):
+        details = _load_source_details_from_file(file_path, loader)
+        assert (details.loader_label, details.loader_text) == (label, text)
     assert _loader_callable_text(_missing_module_loader) == (
         "missing_erlab_loader_module.load"
     )
     assert _loader_callable_text(_missing_attr_loader) == "math.missing_loader"
 
-    math_code = _load_code_from_file_details(
+    math_code = _load_source_details_from_file(
         file_path,
         (math.sqrt, {"bad-key": 1}, dataarray_selection),
-    )
+    ).load_code
     assert math_code == (
         f'import math\n\ndata = math.sqrt({str(file_path)!r}, **{{"bad-key": 1}})'
     )
 
-    missing_module_code = _load_code_from_file_details(
+    missing_module_code = _load_source_details_from_file(
         file_path,
         (_missing_module_loader, {}, dataarray_selection),
-    )
+    ).load_code
     assert missing_module_code == (
         "import missing_erlab_loader_module\n\n"
         f"data = missing_erlab_loader_module.load({str(file_path)!r})"

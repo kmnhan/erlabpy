@@ -1577,7 +1577,7 @@ class _WorkspaceSaver:
         defer_figure_repairs: bool = False,
     ) -> _WorkspaceSaveSnapshot:
         """Capture one immutable generation without copying unchanged payloads."""
-        source_store = getattr(self._controller, "_workspace_store", None)
+        source_store = self._controller._workspace_store
         explicit_legacy_source_path = (
             None
             if legacy_source_path is None

@@ -123,7 +123,6 @@ from erlab.interactive.imagetool.dialogs import (
     AggregateDialog,
     AssignAttrsDialog,
     AssignCoordsDialog,
-    AverageDialog,
     CoarsenDialog,
     CropDialog,
     CropToViewDialog,
@@ -4537,15 +4536,15 @@ def test_itool_load(qtbot, monkeypatch, move_and_compare_values, accept_dialog) 
         accept_dialog(lambda: win._open_file(native=False), pre_call=_go_to_file)
         move_and_compare_values(qtbot, win, [12.0, 7.0, 6.0, 11.0])
 
-        def _replace_average(dialog: AverageDialog) -> None:
+        def _replace_average(dialog: AggregateDialog) -> None:
             dialog.dim_checks["x"].setChecked(True)
             dialog.launch_mode_combo.setCurrentText("Replace Current")
 
-        accept_dialog(win.mnb._average, pre_call=_replace_average)
+        accept_dialog(win.mnb._aggregate, pre_call=_replace_average)
 
         assert win.provenance_spec is not None
-        entries = win.provenance_spec.display_entries()
-        assert entries[0].label == "Load data from file 'data.h5'"
+        rows = win.provenance_spec.display_rows()
+        assert rows[0].entry.label == "Load data from file 'data.h5'"
         assert any(op.op == "qsel_aggregate" for op in win.provenance_spec.operations)
 
         display_code = win.provenance_spec.display_code()
@@ -4564,13 +4563,13 @@ def test_itool_load(qtbot, monkeypatch, move_and_compare_values, accept_dialog) 
         updated = data + 100
         updated.to_netcdf(filename, engine="h5netcdf")
 
-        def _fail_derivation_code(self) -> str | None:
+        def _fail_display_code(self, *, parent_data=None) -> str | None:
             raise AssertionError("provenance reload must not execute generated code")
 
         monkeypatch.setattr(
             type(win.provenance_spec),
-            "derivation_code",
-            _fail_derivation_code,
+            "display_code",
+            _fail_display_code,
         )
 
         with qtbot.wait_signal(win.slicer_area.sigDataChanged):
@@ -8817,44 +8816,6 @@ def test_eager_preview_from_dask_source_updates_readout(qtbot) -> None:
     win.close()
 
 
-def test_set_source_item_restores_preview_before_source_write(qtbot) -> None:
-    data = xr.DataArray(
-        np.arange(25).reshape((5, 5)).astype(np.float32),
-        dims=["x", "y"],
-        coords={"x": np.arange(5), "y": np.arange(5)},
-    )
-
-    win = ImageTool(data)
-    qtbot.addWidget(win)
-    with qtbot.waitExposed(win):
-        win.show()
-        win.activateWindow()
-
-    win.slicer_area.apply_func(lambda darr: darr + 10, preview=True)
-    win.slicer_area._set_source_item((0, 0), -5.0)
-
-    assert float(data.values[0, 0]) == 0.0
-    assert float(win.slicer_area._data.values[0, 0]) == -5.0
-    assert float(win.slicer_area.data.values[0, 0]) == -5.0
-    assert win.slicer_area._applied_func is None
-    win.close()
-
-
-def test_owned_values_copy_handles_dask_and_array_fallback() -> None:
-    da = pytest.importorskip("dask.array")
-
-    darr = xr.DataArray(
-        da.from_array(np.arange(6, dtype=np.float32).reshape(2, 3), chunks=(1, 3)),
-        dims=("x", "y"),
-    )
-    copied = ImageSlicerArea._owned_values_copy(darr)
-    np.testing.assert_array_equal(copied, np.arange(6, dtype=np.float32).reshape(2, 3))
-
-    fake = types.SimpleNamespace(data=(1, 2, 3))
-    fallback = ImageSlicerArea._owned_values_copy(fake)
-    np.testing.assert_array_equal(fallback, np.array([1, 2, 3]))
-
-
 @pytest.mark.parametrize("defer_state_refresh", [False, True])
 def test_dask_state_refresh_waits_for_delayed_initial_update(
     qtbot, defer_state_refresh: bool
@@ -11167,13 +11128,13 @@ def test_itool_average(qtbot, accept_dialog) -> None:
     qtbot.addWidget(win)
 
     # Test dialog
-    def _set_dialog_params(dialog: AverageDialog) -> None:
+    def _set_dialog_params(dialog: AggregateDialog) -> None:
         dialog.dim_checks["x"].setChecked(True)
         with qtbot.wait_signal(dialog._sigCodeCopied):
             dialog.copy_button.click()
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
-    accept_dialog(win.mnb._average, pre_call=_set_dialog_params)
+    accept_dialog(win.mnb._aggregate, pre_call=_set_dialog_params)
     xarray.testing.assert_identical(
         win.slicer_area._data.rename(None), data.qsel.mean("x")
     )
@@ -11214,11 +11175,11 @@ def test_itool_transform_after_filter_uses_displayed_data_and_provenance(
     qtbot.addWidget(win)
     win.slicer_area.apply_filter_operation(filter_operation)
 
-    def _set_dialog_params(dialog: AverageDialog) -> None:
+    def _set_dialog_params(dialog: AggregateDialog) -> None:
         dialog.dim_checks["y"].setChecked(True)
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
-    accept_dialog(win.mnb._average, pre_call=_set_dialog_params)
+    accept_dialog(win.mnb._aggregate, pre_call=_set_dialog_params)
 
     assert win.slicer_area._applied_func is None
     xarray.testing.assert_identical(win.slicer_area._data, expected)
@@ -11390,12 +11351,12 @@ def test_itool_average_marks_incompatible_child_tools_unavailable(
     child = next(iter(win.slicer_area._associated_tools.values()))
     assert child.source_state == "fresh"
 
-    def _set_dialog_params(dialog: AverageDialog) -> None:
+    def _set_dialog_params(dialog: AggregateDialog) -> None:
         dialog.dim_checks["alpha"].setChecked(True)
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
     with qtbot.wait_signal(win.slicer_area.sigSourceDataReplaced):
-        accept_dialog(win.mnb._average, pre_call=_set_dialog_params)
+        accept_dialog(win.mnb._aggregate, pre_call=_set_dialog_params)
 
     xarray.testing.assert_identical(
         win.slicer_area._data.rename(None), data.qsel.mean("alpha")
@@ -11414,7 +11375,7 @@ def test_average_dialog_make_code_preserves_nonstring_dim(qtbot) -> None:
     win = itool(data, execute=False)
     qtbot.addWidget(win)
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     qtbot.addWidget(dialog)
     dialog.dim_checks["k-space"].setChecked(True)
 
@@ -12995,7 +12956,7 @@ def test_average_dialog_rejects_empty_dimension_selection(qtbot, monkeypatch) ->
         lambda _parent, title, text: warnings.append((title, text)),
     )
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     dialog.accept()
 
     assert warnings == [
@@ -13029,7 +12990,7 @@ def test_transform_dialog_restores_filter_after_processing_error(
         lambda _parent, title, text, **_kwargs: errors.append((title, text)),
     )
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     dialog.dim_checks["x"].setChecked(True)
     monkeypatch.setattr(
         dialog,
@@ -13067,13 +13028,13 @@ def test_transform_replace_composes_after_script_active_name(qtbot) -> None:
         )
     )
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     dialog.dim_checks["x"].setChecked(True)
     dialog.launch_mode_combo.setCurrentText("Replace Current")
     dialog.accept()
 
     assert win.provenance_spec is not None
-    code = win.provenance_spec.derivation_code()
+    code = win.provenance_spec.display_code()
     assert code.count("derived =") == 1
     assert "result =" not in code
     namespace = _exec_generated_code(code, {"data": source.copy(deep=True)})
@@ -13096,7 +13057,7 @@ def test_average_dialog_launch_modes_for_standalone(qtbot, monkeypatch) -> None:
     win = itool(data, execute=False)
     qtbot.addWidget(win)
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     qtbot.addWidget(dialog)
     mode_labels = [
         dialog.launch_mode_combo.itemText(i)
@@ -13114,7 +13075,7 @@ def test_average_dialog_launch_modes_for_standalone(qtbot, monkeypatch) -> None:
     dialog.accept()
     xarray.testing.assert_identical(launched[0].rename(None), data.qsel.mean("x"))
 
-    dialog_replace = AverageDialog(win.slicer_area)
+    dialog_replace = AggregateDialog(win.slicer_area)
     qtbot.addWidget(dialog_replace)
     dialog_replace.dim_checks["y"].setChecked(True)
     dialog_replace.launch_mode_combo.setCurrentText("Replace Current")
@@ -13478,7 +13439,7 @@ def test_interpolation_dialog_restores_recorded_target(qtbot) -> None:
     dialog.restore_manager_target(operation, None, recorded_data=target)
     assert dialog.source_transform_operation() == operation
     assert dialog.target_coords_table.rowCount() == 2
-    assert dialog._selected_target_dimensions == ("eV",)
+    assert dialog._target_dimensions == ("eV",)
     assert dialog.copy_button.isEnabled()
     namespace = _exec_generated_code(
         "result = " + dialog.make_code(), {"data": data, "target": target}
@@ -13493,16 +13454,16 @@ def test_interpolation_dialog_restores_recorded_target(qtbot) -> None:
     )
     xr.testing.assert_identical(namespace["result"], data.interp(eV=target.eV))
     dialog.all_coords_check.click()
-    assert dialog._selected_target_dimensions is None
+    assert dialog._target_dimensions is None
     assert dialog.source_transform_operation().dimensions is None
     dialog.all_coords_check.click()
-    assert dialog._selected_target_dimensions == ()
+    assert dialog._target_dimensions == ()
     assert not dialog.copy_button.isEnabled()
     with pytest.raises(ValueError, match="Select at least one coordinate"):
         dialog.source_transform_operation()
     dialog.all_coords_check.click()
     assert dialog.copy_button.isEnabled()
-    assert dialog._selected_target_dimensions is None
+    assert dialog._target_dimensions is None
 
 
 @pytest.mark.parametrize("accept", [False, True])
@@ -16558,22 +16519,19 @@ def test_gaussian_filter_restore_skips_unknown_dimensions(qtbot) -> None:
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_filter_result_shares_committed_buffer(qtbot, monkeypatch, dtype) -> None:
+def test_filter_result_shares_committed_buffer(qtbot, dtype) -> None:
     data = xr.DataArray(np.arange(20, dtype=dtype).reshape(4, 5), dims=("x", "y"))
     operation = NormalizeOperation(dims=("x",), mode="min")
     expected = operation.apply(data)
     win = ImageTool(data)
     qtbot.addWidget(win)
     area = win.slicer_area
-    monkeypatch.setattr(
-        area,
-        "_owned_values_copy",
-        lambda _data: pytest.fail("Filtering must not clone the old source buffer"),
-    )
+    source = area._data.data
 
     area.apply_filter_operation(operation)
     assert area._accepted_filter_data is not None
     assert np.shares_memory(area.data.data, area._accepted_filter_data.data)
+    assert np.shares_memory(area._data.data, source)
     assert not np.shares_memory(area.data.data, data.data)
     xarray.testing.assert_identical(area._data, data)
 

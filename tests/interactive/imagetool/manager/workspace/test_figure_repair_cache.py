@@ -18,6 +18,7 @@ import pytest
 import xarray as xr
 from dask import delayed
 
+import erlab.interactive.imagetool.manager._console as manager_console
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._figure_repair as figure_repair
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
@@ -199,16 +200,10 @@ def test_unchanged_historical_figure_skips_decode_and_compare(
 
 
 @pytest.mark.parametrize("save_as", [False, True])
-@pytest.mark.parametrize("emit_signals", [False, True])
-def test_deferred_repair_uses_saved_source_after_in_place_edit(
-    figure_repair_case, tmp_path, save_as, emit_signals
+def test_deferred_repair_uses_saved_source_after_console_edit(
+    figure_repair_case, tmp_path, save_as
 ):
     case = figure_repair_case
-    # Take ownership through the same mutation path as the Manager console.
-    # Later edits can then change the buffer in place instead of detaching it.
-    for source in case.sources:
-        source.slicer_area._set_source_item((0, 0), 0.0)
-    case.saver._save_workspace_document(case.path)
     expected_source = case.sources[0].slicer_area._data.copy(deep=True)
     target = tmp_path / "copy.itws" if save_as else case.path
     snapshot = case.saver._workspace_generation_save_snapshot(
@@ -218,7 +213,8 @@ def test_deferred_repair_uses_saved_source_after_in_place_edit(
     )
     try:
         for source in case.sources:
-            source.slicer_area._set_source_item((0, 0), -1.0, emit_signals=emit_signals)
+            manager_console.ToolNamespace(source)[0, 0] = -1.0
+            xr.testing.assert_identical(source.slicer_area._data, case.captured)
         worker = workspace_saving._WorkspaceSaveWorker(target, snapshot)
         errors = []
         worker.signals.finished.connect(lambda _elapsed, error: errors.append(error))

@@ -1576,6 +1576,23 @@ def test_console_keeps_the_labels_of_two_reads_of_one_window(
     )
 
 
+def test_console_item_assignment_ignores_preview(console_source, monkeypatch):
+    manager, tools, scan = console_source
+    area = manager.get_imagetool(0).slicer_area
+    original = scan.copy(deep=True)
+    expected = scan.copy(deep=True)
+    expected[0, 0] = -5.0
+
+    area.apply_func(lambda data: data + 10, preview=True)
+    tools[0][0, 0] = -5.0
+
+    xr.testing.assert_identical(scan, original)
+    xr.testing.assert_identical(area.data, expected)
+    xr.testing.assert_identical(
+        _replay_console_result(monkeypatch, manager, 0), expected
+    )
+
+
 def test_console_item_assignment_from_live_input(console_source, monkeypatch):
     manager, tools, scan = console_source
     offset = scan + 20
@@ -2732,8 +2749,8 @@ def test_manager_console_derived_reload_reapplies_filter(
         display_spec = manager._tool_graph.root_wrappers[2].displayed_provenance_spec
         assert display_spec is not None
         assert any(
-            entry.label.startswith("Gaussian Filter")
-            for entry in display_spec.display_entries()
+            row.entry.label.startswith("Gaussian Filter")
+            for row in display_spec.display_rows()
         )
 
         manager.console._console_widget.shutdown_kernel()

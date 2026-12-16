@@ -1245,25 +1245,14 @@ def test_tool_provenance_parse_final_payload_and_migrate_legacy_schema() -> None
     assert spec is not None
     assert spec.schema_version == 3
     assert [op.op for op in spec.operations] == ["qsel_aggregate", "rename"]
-    assert [entry.label for entry in spec.derivation_entries()] == [
-        "Start from current parent ImageTool data",
+    assert [op.derivation_entry().label for op in spec.operations] == [
         'Aggregate(dims=("x",), func="mean")',
         "rename('avg')",
     ]
-    assert [entry.label for entry in spec.display_entries()] == [
+    assert [row.entry.label for row in spec.display_rows()] == [
         "Start from current parent ImageTool data",
         'Aggregate(dims=("x",), func="mean")',
     ]
-    derivation_code = spec.derivation_code()
-    assert derivation_code is not None
-    derivation_namespace = _exec_generated_code(
-        derivation_code,
-        {"data": _base_data()},
-    )
-    xr.testing.assert_identical(
-        derivation_namespace["derived"].rename(None),
-        _base_data().qsel.mean("x").rename(None),
-    )
     display_code = typing.cast("str", spec.display_code())
     assert ".rename(" not in display_code
     namespace = _exec_generated_code(display_code, {"data": _base_data()})
@@ -2729,12 +2718,12 @@ def test_generated_provenance_code_elides_meaningless_reassignments() -> None:
         (scripted, "result", (data + 1).mean()),
     )
     for spec, output_name, expected in cases:
-        for code in (spec.derivation_code(), spec.display_code()):
-            assert code is not None
-            _assert_no_meaningless_reassignments(code)
-            assert "erlab.interactive.imagetool" not in code
-            namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
-            xr.testing.assert_identical(namespace[output_name], expected)
+        code = spec.display_code()
+        assert code is not None
+        _assert_no_meaningless_reassignments(code)
+        assert "erlab.interactive.imagetool" not in code
+        namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
+        xr.testing.assert_identical(namespace[output_name], expected)
 
 
 def test_generated_provenance_code_preserves_effect_order_across_aliases() -> None:
@@ -2758,15 +2747,15 @@ def test_generated_provenance_code_preserves_effect_order_across_aliases() -> No
     previous_error_state = np.seterr(divide="warn")
     try:
         expected = replay_script_provenance(spec, {}, authorize=_authorize_execution)
-        for code in (spec.derivation_code(), spec.display_code()):
-            assert code is not None
-            np.seterr(divide="warn")
-            namespace = _exec_generated_code(
-                code,
-                {},
-            )
-            xr.testing.assert_identical(namespace["derived"], expected)
-            assert code.index("numpy.geterr") < code.index("np.seterr")
+        code = spec.display_code()
+        assert code is not None
+        np.seterr(divide="warn")
+        namespace = _exec_generated_code(
+            code,
+            {},
+        )
+        xr.testing.assert_identical(namespace["derived"], expected)
+        assert code.index("numpy.geterr") < code.index("np.seterr")
     finally:
         np.seterr(**previous_error_state)
 
@@ -2795,12 +2784,12 @@ def test_generated_provenance_code_preserves_seed_load_before_effectful_call() -
         exec(code, namespace, namespace)  # noqa: S102
         return namespace
 
-    for code in (spec.derivation_code(), spec.display_code()):
-        assert code is not None
-        namespace = execute(code)
+    code = spec.display_code()
+    assert code is not None
+    namespace = execute(code)
 
-        xr.testing.assert_identical(namespace["derived"], original)
-        xr.testing.assert_identical(namespace["data"], replacement)
+    xr.testing.assert_identical(namespace["derived"], original)
+    xr.testing.assert_identical(namespace["data"], replacement)
 
 
 def test_statement_operation_replay_code_mutates_working_copy() -> None:
@@ -2907,7 +2896,7 @@ def test_tool_provenance_parse_legacy_file_script_metadata(
         "operation",
         operation_index=0,
     )
-    code = spec.derivation_code()
+    code = spec.display_code()
     assert code is not None
     assert ".qsel.mean(" in code
     assert "_itool_replay_" not in code
@@ -3840,7 +3829,7 @@ def test_tool_provenance_nonfinite_coord_and_attr_code() -> None:
     scalar_spec = full_data(
         AssignScalarCoordOperation(coord_name="temperature", value=np.nan)
     )
-    scalar_code = typing.cast("str", scalar_spec.derivation_code())
+    scalar_code = typing.cast("str", scalar_spec.display_code())
     scalar_namespace = _exec_generated_code(
         scalar_code,
         {"data": data.copy(deep=True), "np": np, "era": erlab.analysis},
@@ -3856,7 +3845,7 @@ def test_tool_provenance_nonfinite_coord_and_attr_code() -> None:
             }
         )
     )
-    attrs_code = typing.cast("str", attrs_spec.derivation_code())
+    attrs_code = typing.cast("str", attrs_spec.display_code())
     attrs_namespace = _exec_generated_code(attrs_code, {"data": data.copy(deep=True)})
     assert np.isposinf(attrs_namespace["derived"].attrs["offset"])
     assert np.isnan(attrs_namespace["derived"].attrs["bad"])
@@ -3870,7 +3859,7 @@ def test_tool_provenance_nonfinite_coord_and_attr_code() -> None:
             values=np.array([np.nan, np.inf, -np.inf]),
         )
     )
-    coord_code = typing.cast("str", coord_spec.derivation_code())
+    coord_code = typing.cast("str", coord_spec.display_code())
     coord_namespace = _exec_generated_code(
         coord_code,
         {"data": data.copy(deep=True), "np": np, "era": erlab.analysis},
@@ -4065,7 +4054,7 @@ def test_tool_provenance_dimension_names_matching_method_parameters() -> None:
     parsed = parse_tool_provenance_spec(spec.model_dump(mode="json"))
     assert parsed == spec
     xr.testing.assert_identical(parsed.apply(data), expected)
-    code = parsed.derivation_code()
+    code = parsed.display_code()
     assert code is not None
     namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
     xr.testing.assert_identical(namespace["derived"], expected)
@@ -4541,7 +4530,7 @@ def test_tool_provenance_divide_by_coord_operation(coord_name: str) -> None:
     reparsed = parse_tool_provenance_spec(spec.model_dump(mode="json"))
     assert reparsed == spec
     xr.testing.assert_identical(reparsed.apply(data), expected)
-    code = reparsed.derivation_code()
+    code = reparsed.display_code()
     assert code is not None
     namespace = _exec_generated_code(code, {"data": data, "era": erlab.analysis})
     xr.testing.assert_identical(namespace["derived"], expected)
@@ -4553,7 +4542,7 @@ def test_tool_provenance_divide_by_coord_rejects_zero_values() -> None:
 
     with pytest.raises(ValueError, match="zero values"):
         spec.apply(data)
-    code = spec.derivation_code()
+    code = spec.display_code()
     assert code is not None
     with pytest.raises(ValueError, match="zero values"):
         _exec_generated_code(code, {"data": data, "era": erlab.analysis})
@@ -4717,7 +4706,7 @@ def test_tool_provenance_preserves_hashable_dims_and_mapping_keys() -> None:
         (thin_spec, data, thin_expected),
         (swap_spec, data, swap_expected),
     ):
-        code = spec.derivation_code()
+        code = spec.display_code()
         assert code is not None
         namespace = _exec_generated_code(code, {"data": source})
         xr.testing.assert_identical(namespace["derived"], expected)
@@ -4740,7 +4729,7 @@ def test_tool_provenance_display_entries_streamline_live_source() -> None:
         TransposeOperation(dims=data.dims),
         SqueezeOperation(),
     )
-    assert [entry.label for entry in hidden_spec.display_entries(parent_data=data)] == [
+    assert [row.entry.label for row in hidden_spec.display_rows(parent_data=data)] == [
         "Start from current parent ImageTool data"
     ]
     assert hidden_spec.display_code(parent_data=data) is None
@@ -4749,9 +4738,9 @@ def test_tool_provenance_display_entries_streamline_live_source() -> None:
         IselOperation(kwargs={"z": slice(0, 1)}),
         SqueezeOperation(),
     )
-    squeezed_entries = squeezed_spec.display_entries(parent_data=data)
-    assert squeezed_entries[0].label == "Start from current parent ImageTool data"
-    assert squeezed_entries[-1].label == "squeeze()"
+    squeezed_rows = squeezed_spec.display_rows(parent_data=data)
+    assert squeezed_rows[0].entry.label == "Start from current parent ImageTool data"
+    assert squeezed_rows[-1].entry.label == "squeeze()"
     squeezed_code = typing.cast("str", squeezed_spec.display_code(parent_data=data))
     squeezed_namespace = _exec_generated_code(
         squeezed_code,
@@ -4766,7 +4755,7 @@ def test_tool_provenance_display_entries_streamline_live_source() -> None:
 
     hidden_dim_spec = full_data(SqueezeOperation(dims=("z",)))
     assert [
-        entry.label for entry in hidden_dim_spec.display_entries(parent_data=data)
+        row.entry.label for row in hidden_dim_spec.display_rows(parent_data=data)
     ] == ["Start from current parent ImageTool data"]
     assert hidden_dim_spec.display_code(parent_data=data) is None
 
@@ -4774,8 +4763,8 @@ def test_tool_provenance_display_entries_streamline_live_source() -> None:
         IselOperation(kwargs={"z": slice(0, 1)}),
         SqueezeOperation(dims=("z",), drop=True),
     )
-    specific_squeezed_entries = specific_squeezed_spec.display_entries(parent_data=data)
-    assert specific_squeezed_entries[-1].label == 'squeeze(dim=("z",), drop=True)'
+    specific_squeezed_rows = specific_squeezed_spec.display_rows(parent_data=data)
+    assert specific_squeezed_rows[-1].entry.label == 'squeeze(dim=("z",), drop=True)'
     specific_squeezed_code = typing.cast(
         "str", specific_squeezed_spec.display_code(parent_data=data)
     )
@@ -4799,10 +4788,10 @@ def test_tool_provenance_display_entries_streamline_live_source() -> None:
         SqueezeOperation(dims=("z",)),
         SqueezeOperation(),
     )
-    chained_squeeze_entries = chained_squeeze_spec.display_entries(
+    chained_squeeze_rows = chained_squeeze_spec.display_rows(
         parent_data=chained_squeeze_data
     )
-    assert [entry.label for entry in chained_squeeze_entries] == [
+    assert [row.entry.label for row in chained_squeeze_rows] == [
         "Start from current parent ImageTool data",
         'squeeze(dim=("z",))',
         "squeeze()",
@@ -4852,12 +4841,11 @@ def test_tool_provenance_display_streamlining_is_metadata_only(
     )
 
     rows = spec.display_rows(parent_data=data)
-    entries = spec.display_entries(parent_data=data)
     code = spec.display_code(parent_data=data)
 
     assert calls == []
     assert any(row.entry.label.startswith("Rotational Symmetrize") for row in rows)
-    assert any(entry.label.startswith("Convert to momentum") for entry in entries)
+    assert any(row.entry.label.startswith("Convert to momentum") for row in rows)
     assert code is not None
     assert "symmetrize_nfold" in code
     assert ".kspace.convert(" in code
@@ -4881,7 +4869,7 @@ def test_tool_provenance_unknown_display_context_keeps_noop_candidates() -> None
         TransposeOperation(dims=("x", "y", "z")),
         SqueezeOperation(),
     )
-    assert [entry.label for entry in spec.display_entries()] == [
+    assert [row.entry.label for row in spec.display_rows()] == [
         "Start from current parent ImageTool data",
         "transpose(('x', 'y', 'z'))",
         "squeeze()",
@@ -4893,7 +4881,7 @@ def test_tool_provenance_unknown_display_context_keeps_noop_candidates() -> None
     assert "erlab.utils.array._restore_nonuniform_dims" not in unknown_code
 
     data = _base_data()
-    assert [entry.label for entry in spec.display_entries(parent_data=data)] == [
+    assert [row.entry.label for row in spec.display_rows(parent_data=data)] == [
         "Start from current parent ImageTool data",
     ]
     assert spec.display_code(parent_data=data) is None
@@ -5411,7 +5399,7 @@ def test_tool_provenance_remaining_operation_and_display_branches() -> None:
     )
     xr.testing.assert_identical(namespace["derived"], data.rename("renamed"))
     for source_spec in (full_data(), public_data(), selection()):
-        assert source_spec.derivation_code() is None
+        assert source_spec.display_code() is None
         assert source_spec.display_code() is None
     assert script(start_label="Start", active_name="derived").display_code() is None
     edge_entry = CorrectWithEdgeOperation(
@@ -5462,7 +5450,7 @@ def test_tool_provenance_remaining_operation_and_display_branches() -> None:
         SelOperation(kwargs={"missing": 0}),
         SqueezeOperation(),
     )
-    assert [entry.label for entry in ambiguous.display_entries(parent_data=data)] == [
+    assert [row.entry.label for row in ambiguous.display_rows(parent_data=data)] == [
         "Start from current parent ImageTool data",
         "sel(missing=0)",
         "squeeze()",
@@ -5722,7 +5710,7 @@ def test_shift_operation_round_trip_apply_and_generated_code() -> None:
     )
     xr.testing.assert_identical(operation.apply(data), expected)
 
-    code = typing.cast("str", full_data(operation).derivation_code())
+    code = typing.cast("str", full_data(operation).display_code())
     assert "era.transform.shift(" in code
     assert "-0.5" in code
     assert "negate" not in code
@@ -5814,11 +5802,11 @@ def test_tool_provenance_roundtrip_correct_with_edge(shift_coords) -> None:
     reparsed_spec = parse_tool_provenance_spec(payload)
     assert reparsed_spec is not None
     xr.testing.assert_identical(reparsed_spec.apply(data), expected)
-    entries = reparsed_spec.derivation_entries()
-    assert entries[-1].copyable is True
-    assert entries[-1].code is not None
+    last = reparsed_spec.display_rows()[-1].entry
+    assert last.copyable
+    assert last.code is not None
     namespace = _exec_generated_code(
-        typing.cast("str", reparsed_spec.derivation_code()),
+        typing.cast("str", reparsed_spec.display_code()),
         {"data": data.copy(deep=True), "era": erlab.analysis, "xr": xr},
     )
     xr.testing.assert_identical(namespace["derived"], expected)
@@ -5835,7 +5823,7 @@ def test_correct_with_edge_code_handles_nonfinite_dataset(monkeypatch) -> None:
 
     monkeypatch.setattr(erlab.analysis.gold, "correct_with_edge", correct_with_edge)
     spec = full_data(CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False))
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert "np.nan" in code
     assert "np.inf" in code
@@ -5897,7 +5885,7 @@ def test_tool_provenance_roundtrip_correct_with_edge_fit_dataset(
 
     reparsed_spec = parse_tool_provenance_spec(payload)
     assert reparsed_spec is not None
-    assert reparsed_spec.derivation_code() is None
+    assert reparsed_spec.display_code() is None
     xr.testing.assert_allclose(
         reparsed_spec.apply(gold),
         erlab.analysis.gold.correct_with_edge(gold, gold_fit_res, shift_coords=False),
@@ -5918,10 +5906,10 @@ def test_tool_provenance_script_specs_reject_live_source() -> None:
     reparsed_script = parse_tool_provenance_spec(script_spec.model_dump(mode="json"))
 
     assert reparsed_script is not None
-    assert reparsed_script.derivation_entries()[0].label == (
+    assert reparsed_script.display_rows()[0].entry.label == (
         "Start from current analysis-tool input data"
     )
-    code = reparsed_script.derivation_code()
+    code = reparsed_script.display_code()
     assert code is not None
     data = _base_data()
     namespace = _exec_generated_code(code, {"data": data})
@@ -6301,11 +6289,10 @@ def test_tool_replay_provenance_helpers_compose_parent_provenance() -> None:
     composed = compose_full_provenance(parent, local)
 
     assert composed is not None
-    assert composed.derivation_entries()[0].label == (
-        "Start from selected parent ImageTool data"
-    )
-    assert composed.derivation_entries()[-1].label == "Compute tool output"
-    code = composed.derivation_code()
+    rows = composed.display_rows()
+    assert rows[0].entry.label == ("Start from selected parent ImageTool data")
+    assert rows[-1].entry.label == "Compute tool output"
+    code = composed.display_code()
     assert code is not None
     assert "_itool_replay_" not in code
     data = xr.DataArray([1.0, 2.0, 3.0], dims="x")
@@ -6332,7 +6319,7 @@ def test_tool_provenance_compose_full_uses_parent_active_name_for_live_local() -
     composed = compose_full_provenance(parent, local)
 
     assert composed is not None
-    code = composed.derivation_code()
+    code = composed.display_code()
     assert code == "derived = (data + 1).qsel.mean('x')"
     namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
     derived = namespace["derived"]
@@ -6422,26 +6409,22 @@ def test_tool_provenance_script_context_binding_replays_current_output() -> None
     )
 
     assert composed is not None
-    assert [entry.label for entry in composed.derivation_entries()] == [
-        "Start from current tool input data",
-        "Compute intermediate result",
-        "Offset copied result",
-    ]
+    assert (
+        composed.display_rows()[0].entry.label == "Start from current tool input data"
+    )
     assert [
         operation.derivation_entry().label for operation in composed.operations
     ] == [
         "Compute intermediate result",
         "Offset copied result",
     ]
-    assert [
-        binding.model_dump(mode="json") for binding in composed.script_context_bindings
-    ] == [{"operation_index": 1, "names": ["data", "derived"]}]
+    assert [step.context_names for step in composed.steps] == [(), ("data", "derived")]
 
     replayed = replay_script_provenance(
         composed, {"data": data}, authorize=_authorize_execution
     )
     xr.testing.assert_identical(replayed, expected)
-    code = typing.cast("str", composed.derivation_code())
+    code = typing.cast("str", composed.display_code())
     assert "Start from current ImageTool data" not in code
     assert "derived = derived" not in code
     namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
@@ -6468,16 +6451,16 @@ def test_tool_provenance_script_context_binding_validation() -> None:
             ),
         ),
     )
-    assert [
-        binding.model_dump(mode="json") for binding in spec.script_context_bindings
-    ] == [{"operation_index": 0, "names": ["data", "derived"]}]
+    assert spec.steps[0].context_names == ("data", "derived")
     assert (
         ToolProvenanceSpec(
             kind="script",
             start_label="Run script",
             active_name="result",
             steps=(ReplayStep(operation=operation),),
-        ).script_context_bindings
+        )
+        .steps[0]
+        .context_names
         == ()
     )
 
@@ -6525,20 +6508,15 @@ def test_tool_provenance_script_context_bindings_follow_operation_edits() -> Non
         ),
     )
 
-    def binding_payloads(
-        value: ToolProvenanceSpec,
-    ) -> list[dict[str, typing.Any]]:
-        return [
-            binding.model_dump(mode="json") for binding in value.script_context_bindings
-        ]
-
     expanded = spec._replace_operation_ref(
         _ProvenanceStepRef("operation", operation_index=0),
         (first, SqueezeOperation()),
     )
-    assert binding_payloads(expanded) == [
-        {"operation_index": 2, "names": ["data", "derived"]},
-        {"operation_index": 3, "names": ["data"]},
+    assert [step.context_names for step in expanded.steps] == [
+        (),
+        (),
+        ("data", "derived"),
+        ("data",),
     ]
 
     replaced_at_binding = spec._replace_operation_ref(
@@ -6548,32 +6526,35 @@ def test_tool_provenance_script_context_bindings_follow_operation_edits() -> Non
             AssignAttrsOperation(attrs={"edited": True}),
         ),
     )
-    assert binding_payloads(replaced_at_binding) == [
-        {"operation_index": 1, "names": ["data", "derived"]},
-        {"operation_index": 3, "names": ["data"]},
+    assert [step.context_names for step in replaced_at_binding.steps] == [
+        (),
+        ("data", "derived"),
+        (),
+        ("data",),
     ]
 
     deleted_last = spec._replace_operation_ref(
         _ProvenanceStepRef("operation", operation_index=2),
         (),
     )
-    assert binding_payloads(deleted_last) == [
-        {"operation_index": 1, "names": ["data", "derived"]},
+    assert [step.context_names for step in deleted_last.steps] == [
+        (),
+        ("data", "derived"),
     ]
 
     through_second = spec._prefix_through_ref(
         _ProvenanceStepRef("operation", operation_index=1)
     )
-    assert binding_payloads(through_second) == [
-        {"operation_index": 1, "names": ["data", "derived"]},
+    assert [step.context_names for step in through_second.steps] == [
+        (),
+        ("data", "derived"),
     ]
     before_second = spec._prefix_before_ref(
         _ProvenanceStepRef("operation", operation_index=1)
     )
-    assert binding_payloads(before_second) == []
+    assert before_second.steps[0].context_names == ()
     start_only = spec._prefix_through_ref(_ProvenanceStepRef("start"))
     assert start_only.operations == ()
-    assert start_only.script_context_bindings == ()
 
 
 def test_legacy_operations_model_copy_preserves_replay_step_metadata() -> None:
@@ -6691,7 +6672,7 @@ def test_tool_provenance_script_flat_step_prefix_and_display_rows() -> None:
 
     through_stage = spec._prefix_through_ref(stage_ref)
     assert through_stage.operations == (QSelAggregationOperation(dims=("x",)),)
-    assert through_stage.script_context_bindings == ()
+    assert all(not step.context_names for step in through_stage.steps)
     assert through_stage.active_name == "result"
 
     before_stage = spec._prefix_before_ref(
@@ -6701,15 +6682,10 @@ def test_tool_provenance_script_flat_step_prefix_and_display_rows() -> None:
         )
     )
     assert before_stage.operations == (QSelAggregationOperation(dims=("x",)),)
-    assert before_stage.script_context_bindings == ()
+    assert all(not step.context_names for step in before_stage.steps)
     assert before_stage.active_name == "result"
 
     data = xr.DataArray(np.arange(3.0), dims=("x",), name="scan")
-    entries = spec.display_entries(parent_data=data)
-    labels = [entry.label for entry in entries]
-    assert 'Aggregate(dims=("x",), func="mean")' in labels
-    assert "isel(missing=0)" in labels
-    assert "Offset" in labels
     rows = spec.display_rows(parent_data=data)
     assert [row.entry.label for row in rows[1:3]] == [
         'Aggregate(dims=("x",), func="mean")',
@@ -6803,9 +6779,7 @@ def test_tool_provenance_operation_group_replacement_preserves_script_context() 
         "script_code",
         "squeeze",
     ]
-    assert [
-        binding.model_dump(mode="json") for binding in replaced.script_context_bindings
-    ] == [{"operation_index": 1, "names": ["data", "derived"]}]
+    assert [step.context_names for step in replaced.steps] == [(), ("data", "derived")]
 
 
 def test_tool_provenance_range_ref_helpers_cover_invalid_and_replay_refs() -> None:
@@ -6930,9 +6904,12 @@ def test_tool_provenance_reorder_keeps_groups_and_script_bindings_atomic() -> No
         "script_code",
     ]
     assert operation_group_range(reordered.operations, 0, kind="demo") == (0, 2)
-    assert [
-        binding.model_dump(mode="json") for binding in reordered.script_context_bindings
-    ] == [{"operation_index": 0, "names": ["data", "derived"]}]
+    assert [step.context_names for step in reordered.steps] == [
+        ("data", "derived"),
+        (),
+        (),
+        (),
+    ]
 
 
 def test_tool_provenance_reorder_sections_respect_hidden_and_fixed_boundaries() -> None:
@@ -7264,7 +7241,7 @@ def test_tool_provenance_script_context_names_are_validation_only() -> None:
     )
 
     assert composed is not None
-    assert composed.script_context_bindings == ()
+    assert all(not step.context_names for step in composed.steps)
 
 
 def test_file_load_source_replay_call_round_trips() -> None:
@@ -7918,13 +7895,8 @@ def test_file_provenance_display_entries_keep_steps_after_stage_failure() -> Non
         .append_replay_stage(full_data(SqueezeOperation()))
     )
 
-    assert [entry.label for entry in spec.derivation_entries()] == [
-        "Load data from file 'scan.h5'",
-        "sel(missing=0)",
-        "squeeze()",
-    ]
-    entries = spec.display_entries(parent_data=_base_data())
-    assert [entry.label for entry in entries] == [
+    rows = spec.display_rows(parent_data=_base_data())
+    assert [row.entry.label for row in rows] == [
         "Load data from file 'scan.h5'",
         "sel(missing=0)",
         "squeeze()",
@@ -8001,7 +7973,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     file_spec = _file_provenance_spec()
 
     assert replay_input_name(None) is None
-    assert script(start_label="Start", active_name="derived").derivation_code() is None
+    assert script(start_label="Start", active_name="derived").display_code() is None
     assert (
         script(
             start_label="Start",
@@ -8030,7 +8002,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     assert file_with_script is not None
     assert file_with_script.kind == "script"
     assert file_with_script.file_load_source == file_spec.file_load_source
-    assert file_with_script.derivation_code() == (
+    assert file_with_script.display_code() == (
         "import xarray\nresult = xarray.load_dataarray('scan.h5') + 1"
     )
 
@@ -8136,7 +8108,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     )
     watched_composed = compose_full_provenance(watched_parent, default_seed_local)
     assert watched_composed is not None
-    assert watched_composed.derivation_code() == "result = watched_data.mean()"
+    assert watched_composed.display_code() == "result = watched_data.mean()"
     assert watched_composed.display_code() == "result = watched_data.mean()"
 
     result_parent = script(
@@ -8154,7 +8126,7 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     )
     result_composed = compose_full_provenance(result_parent, no_seed_local)
     assert result_composed is not None
-    assert result_composed.derivation_code() == "result = (data + 1).mean()"
+    assert result_composed.display_code() == "result = (data + 1).mean()"
     assert all(
         row.entry.label != "Use parent result" for row in result_composed.display_rows()
     )
@@ -8273,7 +8245,7 @@ def test_script_provenance_supports_named_console_inputs() -> None:
     reparsed = parse_tool_provenance_spec(spec.model_dump(mode="json"))
 
     assert reparsed == spec
-    assert [entry.label for entry in spec.display_entries()] == [
+    assert [row.entry.label for row in spec.display_rows()] == [
         "Run ImageTool manager console code",
         "Use data_0 from ImageTool 0",
         "Use data_1 from ImageTool 1",
@@ -8305,7 +8277,7 @@ def test_script_provenance_supports_named_console_inputs() -> None:
         "operation",
         operation_index=0,
     )
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code, {})
     xr.testing.assert_identical(
         namespace["derived"],
@@ -8435,7 +8407,7 @@ def test_script_input_code_keeps_distinct_structured_replay_nodes() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count("xarray.load_dataarray") == 2
 
@@ -9156,11 +9128,11 @@ class Child(Base, metaclass=data_5):
             script_inputs="bad",
         )
 
-    assert script(start_label="Run", active_name="derived").derivation_code() is None
+    assert script(start_label="Run", active_name="derived").display_code() is None
     assert (
         full_data(
             ScriptCodeOperation(label="Opaque", code=None, copyable=False)
-        ).derivation_code()
+        ).display_code()
         is None
     )
     with pytest.raises(ValueError, match="not valid Python"):
@@ -11570,8 +11542,9 @@ def test_file_provenance_composes_structured_stages_and_replays_modified_source(
     assert all(
         not isinstance(step.operation, ScriptCodeOperation) for step in composed.steps
     )
-    assert composed.display_entries()[0].label == "Load data from file 'source.h5'"
-    assert any("Aggregate" in entry.label for entry in composed.display_entries())
+    rows = composed.display_rows()
+    assert rows[0].entry.label == "Load data from file 'source.h5'"
+    assert any("Aggregate" in row.entry.label for row in rows)
 
     code = composed.display_code()
     assert code is not None

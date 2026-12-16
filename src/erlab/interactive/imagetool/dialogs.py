@@ -2431,9 +2431,6 @@ class AggregateDialog(DataTransformDialog):
         super().accept()
 
 
-AverageDialog = AggregateDialog
-
-
 class _SelectionRow:
     def __init__(
         self,
@@ -3170,10 +3167,6 @@ class InterpolationDialog(DataTransformDialog):
     @property
     def uses_manager_target(self) -> bool:
         return self.target_tabs.currentIndex() == 1
-
-    @property
-    def _selected_target_dimensions(self) -> tuple[Hashable, ...] | None:
-        return self._target_dimensions
 
     @property
     def _selected_dim(self) -> Hashable | None:

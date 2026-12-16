@@ -439,9 +439,6 @@ class Fit2DTool(Fit1DTool):
         ),
     }
 
-    def _script_provenance_input_name(self) -> str:
-        return self._data_name_full
-
     @classmethod
     def _parameter_output_id(cls, output: Output, param_name: str) -> str:
         if output not in tuple(cls.Output):
@@ -4338,10 +4335,6 @@ class Fit2DTool(Fit1DTool):
         return self._copy_provenance_code(
             self._resolve_script_provenance(self.COPY_PROVENANCE)
         )
-
-    @QtCore.Slot()
-    def _copy_code_full(self) -> str:
-        return self.copy_code()
 
     @QtCore.Slot()
     def copy_code_1d(self) -> str:

@@ -904,7 +904,7 @@ def test_manager_repeated_tool_dirty_event_defers_document_metadata_until_idle(
             lambda uid, modified: node_modified_calls.append((uid, modified)),
         )
 
-        manager._note_interaction_activity()
+        manager._interaction_gate.note_activity()
         assert manager._workspace_controller._mark_workspace_dirty(uid="n1", **dirty_kw)
         assert not manager._workspace_controller._mark_workspace_dirty(
             uid="n1", **dirty_kw
@@ -1023,7 +1023,6 @@ def test_manager_workspace_window_title_sets_file_path_for_close(
 
 
 def test_workspace_controller_helper_branch_edges(
-    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -1057,49 +1056,6 @@ def test_workspace_controller_helper_branch_edges(
             )
             is None
         )
-
-        calls: list[str] = []
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                controller, "_dirty_workspace_save_choice", lambda _message: "cancel"
-            )
-            assert not controller._run_after_dirty_workspace_saved_or_discarded(
-                "action", lambda: calls.append("cancel") or True
-            )
-            patch.setattr(
-                controller, "_dirty_workspace_save_choice", lambda _message: "clean"
-            )
-            assert controller._run_after_dirty_workspace_saved_or_discarded(
-                "action", lambda: calls.append("clean") or True
-            )
-            patch.setattr(
-                controller, "_dirty_workspace_save_choice", lambda _message: "discard"
-            )
-            assert not controller._run_after_dirty_workspace_saved_or_discarded(
-                "action", lambda: calls.append("discard") or False
-            )
-
-        callbacks: list[Callable[[bool], None]] = []
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                controller, "_dirty_workspace_save_choice", lambda _message: "save"
-            )
-            patch.setattr(
-                controller,
-                "save",
-                lambda *, native=True, on_finished=None: (
-                    callbacks.append(typing.cast("Callable[[bool], None]", on_finished))
-                    or True
-                ),
-            )
-            clean_property = property(lambda _m: False)
-            patch.setattr(type(manager), "is_workspace_modified", clean_property)
-            assert controller._run_after_dirty_workspace_saved_or_discarded(
-                "action", lambda: calls.append("saved") or True
-            )
-            callbacks[0](True)
-
-        assert calls == ["clean", "discard", "saved"]
 
 
 def test_manager_action_and_modelview_helper_branch_edges(
@@ -1200,8 +1156,6 @@ def test_manager_action_and_modelview_helper_branch_edges(
         assert model._decode_mime(
             mime_payload({"parent_id": None, "rows": [2, 0]})
         ) == {"parent_id": None, "rows": [0, 2]}
-        assert model._contiguous_runs([]) == []
-        assert model._contiguous_runs([2, 3, 4, 7, 8]) == [(2, 3), (7, 2)]
 
         assert not model.canDropMimeData(
             None,
@@ -1353,12 +1307,12 @@ def test_choose_from_workspace_manifest_dialog_selected_paths(qtbot) -> None:
     qtbot.addWidget(dialog)
 
     assert dialog._tree_widget.topLevelItemCount() == 3
-    assert dialog._tree_widget.topLevelItem(0).text(0) == "7: Root A"
-    assert dialog.item_for_path("0/childtools/profile") is not None
-    root_item = dialog.item_for_path("0")
-    assert root_item is not None
-    child_item = dialog.item_for_path("0/childtools/profile")
-    assert child_item is not None
+    root_item = dialog._tree_widget.topLevelItem(0)
+    assert root_item.text(0) == "7: Root A"
+    assert (
+        root_item.child(0).data(0, QtCore.Qt.ItemDataRole.UserRole)
+        == "0/childtools/profile"
+    )
     dialog._uncheck_children()
 
     assert dialog.selected_paths() == {"0", "1"}

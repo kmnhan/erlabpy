@@ -9,14 +9,11 @@ import typing
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive._figurecomposer._model._sources import _source_display_label
 
 if typing.TYPE_CHECKING:
     from collections.abc import Sequence
 
     import xarray as xr
-
-    from erlab.interactive._figurecomposer._model._state import FigureSourceState
 
 
 logger = logging.getLogger(__name__)
@@ -42,15 +39,11 @@ def _sizes_text(data: xr.DataArray) -> str:
 
 
 def source_metadata_tooltip(
-    source: FigureSourceState | None,
     name: str,
-    data: xr.DataArray | None,
+    data: xr.DataArray,
 ) -> str:
     """Return a compact source tooltip with public DataArray metadata."""
-    lines = [_source_display_label(source, name, disambiguate=False)]
-    if data is None:
-        lines.append("DataArray: unavailable")
-        return "\n".join(lines)
+    lines = [name]
     if original := _original_source_name(data, name):
         lines.append(f"Original name: {original}")
     lines.extend(

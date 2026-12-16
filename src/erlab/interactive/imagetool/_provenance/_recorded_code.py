@@ -32,7 +32,7 @@ from erlab.utils.misc import _is_valid_identifier
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from erlab._provenance import DataRevision, ProvenanceGraph
+    from erlab._provenance import DataRevision
     from erlab._provenance._model import ToolProvenanceSpec
 
 
@@ -122,37 +122,19 @@ def _notebook_name(name: str) -> str:
     return normalized
 
 
-def full_code(
-    graph: ProvenanceGraph,
-    revision_id: str,
-    *,
-    output_name: str,
-    source_names: Mapping[str, str] | None = None,
-    verify_file: Callable[[DataRevision], bool] | None = None,
-) -> str:
-    """Emit the selected revision using its applied parameters and exact inputs.
-
-    Supply notebook names for checkpointed origins by revision ID. Emit a file
-    read only when the caller verifies that the recorded source can reproduce that
-    revision. A versioned source is also checked when the notebook reads it.
-    """
-    with graph.retain(revision_id):
-        return _emit_recorded_lineage(
-            graph.recorded_lineage(revision_id),
-            output_name=output_name,
-            source_names=source_names,
-            verify_file=verify_file,
-        )
-
-
 def _emit_recorded_lineage(
     lineage: tuple[DataRevision, ...],
     *,
     output_name: str,
-    source_names: Mapping[str, str] | None,
-    verify_file: Callable[[DataRevision], bool] | None,
+    source_names: Mapping[str, str] | None = None,
+    verify_file: Callable[[DataRevision], bool] | None = None,
     watched_sources: Mapping[str, ToolProvenanceSpec] | None = None,
 ) -> str:
+    """Emit the recorded inputs and parameters of a retained revision.
+
+    A checkpoint needs a notebook name unless the caller verifies that a
+    recorded file can reproduce it or supplies a watched source.
+    """
     revision_id = lineage[-1].revision_id
     output_name = _notebook_name(output_name)
     names = {key: _notebook_name(name) for key, name in (source_names or {}).items()}

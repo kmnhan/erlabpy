@@ -126,6 +126,7 @@ from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
 from tests.interactive.imagetool.manager.helpers import (
+    metadata_items,
     select_child_tool,
     select_metadata_items,
     select_metadata_rows,
@@ -427,9 +428,9 @@ def test_manager_copy_selected_scopes_preserves_notebook_namespace(
         select_tools(manager, [index])
         manager._update_info()
         selected = []
-        for row_index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(row_index)
-            assert item is not None
+        for row_index, item in enumerate(
+            metadata_items(manager.metadata_derivation_list)
+        ):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -794,7 +795,7 @@ def test_manager_provenance_rows_dim_when_not_activatable(
         select_tools(manager, [0])
         manager._update_info()
 
-        load_item = manager.metadata_derivation_list.item(0)
+        load_item = manager.metadata_derivation_list.topLevelItem(0)
         assert load_item is not None
         assert (
             load_item.data(0, manager_widgets._METADATA_DERIVATION_ACTIVATABLE_ROLE)
@@ -819,10 +820,7 @@ def test_manager_provenance_rows_dim_when_not_activatable(
         manager._update_info()
 
         script_operation_item = None
-        for row in range(manager.metadata_derivation_list.count()):
-            item = manager.metadata_derivation_list.item(row)
-            if item is None:
-                continue
+        for item in metadata_items(manager.metadata_derivation_list, expand=False):
             if item.data(
                 0, manager_widgets._METADATA_DERIVATION_COPYABLE_ROLE
             ) and not item.data(
@@ -885,7 +883,7 @@ def test_manager_provenance_row_activation_uses_edit_default_action(
         assert activated_rows == [manager._selected_derivation_row()]
 
         activated_rows.clear()
-        item = manager.metadata_derivation_list.item(0)
+        item = manager.metadata_derivation_list.topLevelItem(0)
         assert item is not None
         manager.metadata_derivation_list.itemActivated.emit(item, 0)
         assert activated_rows == [manager._selected_derivation_row()]
@@ -943,10 +941,7 @@ def test_manager_provenance_row_activation_ignores_noneditable_row(
             lambda _row: pytest.fail("non-editable activation should be ignored"),
         )
         item = None
-        for row in range(manager.metadata_derivation_list.count()):
-            candidate = manager.metadata_derivation_list.item(row)
-            if candidate is None:
-                continue
+        for candidate in metadata_items(manager.metadata_derivation_list, expand=False):
             if candidate.data(
                 0, manager_widgets._METADATA_DERIVATION_COPYABLE_ROLE
             ) and not candidate.data(
@@ -986,10 +981,9 @@ def test_manager_provenance_context_menu_preserves_extended_selection(
 
         select_tools(manager, [0])
         manager._update_info()
-        assert manager.metadata_derivation_list.count() >= 3
-        select_metadata_rows(manager, [0, 1])
-        target_item = manager.metadata_derivation_list.item(2)
-        assert target_item is not None
+        items = metadata_items(manager.metadata_derivation_list)
+        select_metadata_items(manager, items[:2])
+        target_item = items[2]
         assert not target_item.isSelected()
 
         build_metadata_derivation_menu = manager._build_metadata_derivation_menu
@@ -1005,7 +999,7 @@ def test_manager_provenance_context_menu_preserves_extended_selection(
             assert include_row_actions
             captured_selection.append(
                 [
-                    manager.metadata_derivation_list.row(item)
+                    items.index(item)
                     for item in manager.metadata_derivation_list.selectedItems()
                 ]
             )
@@ -1017,7 +1011,7 @@ def test_manager_provenance_context_menu_preserves_extended_selection(
 
         assert captured_selection == [[0, 1]]
         assert [
-            manager.metadata_derivation_list.row(item)
+            items.index(item)
             for item in manager.metadata_derivation_list.selectedItems()
         ] == [0, 1]
         assert not target_item.isSelected()
@@ -3259,8 +3253,7 @@ def test_manager_provenance_script_structured_row_can_revert(
             if row.replay_ref == _ProvenanceStepRef("operation", operation_index=1)
         )
         aggregate_item = None
-        for row_index in range(manager.metadata_derivation_list.count()):
-            item = manager.metadata_derivation_list.item(row_index)
+        for item in metadata_items(manager.metadata_derivation_list, expand=False):
             if (
                 item is not None
                 and item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
@@ -3988,9 +3981,8 @@ def test_bound_replacement_keeps_slice(
             tree = manager.metadata_derivation_list
             (index,) = [
                 index
-                for index in range(tree.conceptual_count())
-                if (item := tree.conceptual_item(index)) is not None
-                and (
+                for index, item in enumerate(metadata_items(tree))
+                if (
                     row := item.data(
                         0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
                     )

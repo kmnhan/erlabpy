@@ -26,7 +26,7 @@ from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool, ResolutionTool
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import fetch
-from erlab.interactive.imagetool.manager._server import _remove_idx, _show_idx
+from erlab.interactive.imagetool.manager._server import CommandPacket, _query_zmq
 from tests.interactive.imagetool.manager.helpers import (
     _assert_modelfit_code_replays_source,
     _exec_generated_code,
@@ -36,6 +36,7 @@ from tests.interactive.imagetool.manager.helpers import (
     make_fit2d_child,
     manager_preview_pixmap,
     metadata_detail_map,
+    metadata_items,
     select_child_tool,
     select_metadata_rows,
     select_tools,
@@ -90,11 +91,15 @@ def test_manager_server_show_remove(
         itool([test_data, test_data], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
 
-        # Show tool at index 0
-        _show_idx(0)
-
-        # Remove tool at index 0
-        _remove_idx(0)
+        tool = manager.get_imagetool(0)
+        tool.hide()
+        for command in ("show-idx", "remove-idx"):
+            reply = _query_zmq(
+                CommandPacket(packet_type="command", command=command, command_arg=0)
+            )
+            assert reply.status == "ok"
+            if command == "show-idx":
+                qtbot.wait_until(tool.isVisible)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
 
@@ -660,7 +665,7 @@ def test_manager_watched_root_provenance_uses_variable_name(
         derived = namespace["derived"]
         assert isinstance(derived, xr.DataArray)
         xr.testing.assert_identical(derived, manager.get_imagetool(0).slicer_area.data)
-        assert provenance.display_entries()[0].label == (
+        assert provenance.display_rows()[0].entry.label == (
             "Start from watched variable 'my_data'"
         )
 
@@ -2150,9 +2155,7 @@ def test_manager_dntool_image_menu_source_and_result(
         select_child_tool(manager, output_uid)
         manager._update_info(uid=output_uid)
         denoise_rows = []
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if row.edit_ref is not None:
                 row_spec = manager._provenance_edit_controller._display_spec_for_row(
@@ -2379,9 +2382,7 @@ def test_manager_dntool_output_provenance_edit_and_copy(
         select_child_tool(manager, output_uid)
         manager._update_info(uid=output_uid)
         denoise_rows = []
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if row.edit_ref is None:
                 continue

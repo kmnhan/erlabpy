@@ -128,7 +128,9 @@ def test_third_source_type_add_refresh_and_paste(curve_type):
     result = document.add_source_payloads((renamed_input,), {"new_name": replacement})
     assert result.updated == (("new_name", "curve"),)
     assert document.source_payloads["curve"] is replacement
-    assert document.update_source_payloads({"curve": curve_type}).updated == ("curve",)
+    result = document.add_source_payloads((source,), {"curve": curve_type})
+    assert result.updated == (("curve", "curve"),)
+    assert document.source_payloads["curve"] is curve_type
     operation = FigureOperationState.custom(label="curve", code="pass").model_copy(
         update={"sources": ("curve",)}
     )

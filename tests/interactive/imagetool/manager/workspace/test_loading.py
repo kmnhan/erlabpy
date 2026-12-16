@@ -3392,7 +3392,7 @@ def test_workspace_keeps_unknown_operation_as_descriptive_history(
             assert "Calibrated scan" in spec.start_label
             assert "retired_calibration" in spec.start_label
             assert not spec.steps
-            assert spec.derivation_code() is None
+            assert spec.display_code() is None
             xr.testing.assert_identical(node.current_source_data(), data)
             if workspace == older:
                 controller.saving._save_workspace_document(saved)
@@ -4292,8 +4292,8 @@ def test_manager_workspace_import_appends_without_reassociation(
         def __init__(self, *args, **kwargs) -> None:
             choose_dialog_calls["count"] += 1
             super().__init__(*args, **kwargs)
-            first_item = self.item_for_path("0")
-            assert first_item is not None
+            first_item = self._tree_widget.topLevelItem(0)
+            assert first_item.data(0, QtCore.Qt.ItemDataRole.UserRole) == "0"
             first_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
 
         def exec(self) -> QtWidgets.QDialog.DialogCode:
@@ -4399,10 +4399,10 @@ def test_manager_workspace_selected_import_uses_manifest_fast_path(
             def __init__(self, *args, **kwargs) -> None:
                 super().__init__(*args, **kwargs)
                 self._uncheck_children()
-                for path in root_paths[1:] + figure_paths:
-                    item = self.item_for_path(path)
-                    assert item is not None
-                    item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+                for index in range(self._tree_widget.topLevelItemCount()):
+                    item = self._tree_widget.topLevelItem(index)
+                    if item.data(0, QtCore.Qt.ItemDataRole.UserRole) != root_paths[0]:
+                        item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
 
             def exec(self) -> QtWidgets.QDialog.DialogCode:
                 return QtWidgets.QDialog.DialogCode.Accepted

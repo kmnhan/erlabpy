@@ -1170,10 +1170,6 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
         self.execute_dialog(erlab.interactive.imagetool.dialogs.AggregateDialog)
 
     @QtCore.Slot()
-    def _average(self) -> None:
-        self._aggregate()
-
-    @QtCore.Slot()
     def _interpolate(self) -> None:
         self.execute_dialog(erlab.interactive.imagetool.dialogs.InterpolationDialog)
 

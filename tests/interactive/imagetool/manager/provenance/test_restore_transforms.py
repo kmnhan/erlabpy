@@ -1510,7 +1510,7 @@ def test_manager_detached_file_provenance_metadata_and_reload_roundtrip(
             dialog.dim_checks["alpha"].setChecked(True)
             set_transform_launch_mode(dialog, "detach")
 
-        accept_dialog(root_tool.mnb._average, pre_call=_detach_average)
+        accept_dialog(root_tool.mnb._aggregate, pre_call=_detach_average)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
 
         workspace = tmp_path / "aggregated.itws"
@@ -1902,7 +1902,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
             assert dialog.launch_mode_combo.toolTip()
             dialog.dim_checks["x"].setChecked(True)
 
-        accept_dialog(parent_tool.mnb._average, pre_call=_nest_average)
+        accept_dialog(parent_tool.mnb._aggregate, pre_call=_nest_average)
 
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
@@ -1937,7 +1937,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
             dialog.dim_checks["y"].setChecked(True)
             set_transform_launch_mode(dialog, "replace")
 
-        accept_dialog(child_tool.mnb._average, pre_call=_replace_average)
+        accept_dialog(child_tool.mnb._aggregate, pre_call=_replace_average)
 
         graph = manager._operations.graph
         expected = data.qsel.mean("x").qsel.mean("y")
@@ -2022,7 +2022,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
             dialog.dim_checks["x"].setChecked(True)
             set_transform_launch_mode(dialog, "detach")
 
-        accept_dialog(parent_tool.mnb._average, pre_call=_detach_average)
+        accept_dialog(parent_tool.mnb._aggregate, pre_call=_detach_average)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
 
         detached = manager._tool_graph.root_wrappers[1]
@@ -2035,7 +2035,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         detached_tool = manager.get_imagetool(1)
         first = graph.current_revision(detached.uid)
 
-        accept_dialog(detached_tool.mnb._average, pre_call=_replace_average)
+        accept_dialog(detached_tool.mnb._aggregate, pre_call=_replace_average)
         assert detached.source_spec is None
         assert detached.provenance_spec is not None
         assert graph.followed_entries(detached.uid) == {parent.uid}
