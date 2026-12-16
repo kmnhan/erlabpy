@@ -901,27 +901,32 @@ class ProvenanceGraph:
             return None
         return len(operations) // 2
 
+    def _history_applications(self, revision_id: str) -> tuple[Application, ...]:
+        """Share sealed calls with the revision store, including intermediate steps."""
+        record = self._history_record(revision_id)
+        if record is None:
+            return ()
+        revision, recipe = record
+        producer = revision.producer
+        if not isinstance(producer, Application):
+            return ()
+        stored = self._revisions[revision_id]
+        if stored.display_filter is not None:
+            return stored.display_applications(stored.display_filter)
+        marker = producer.operation.group
+        if marker is None or marker.index != marker.size - 1:
+            return (producer,)
+        group = recorded_group(producer, recipe, self._history_record)
+        return tuple(application for application, _ in group)
+
     def _history_block(
         self, revision_id: str
     ) -> tuple[tuple[Application, ...], str] | None:
-        record = self._history_record(revision_id)
-        if record is None:
+        steps = self._history_applications(revision_id)
+        if not steps:
             return None
-        revision, recipe = record
-        producer = revision.producer
-        name = revision.history_output_name
-        if not isinstance(producer, Application) or name is None:
-            return None
-        stored = self._revisions[revision_id]
-        if stored.display_filter is not None:
-            display = stored.display_applications(stored.display_filter)
-            return (display, name) if display else None
-        if producer.operation.group is None:
-            return (producer,), name
-        group = recorded_group(producer, recipe, self._history_record)
-        if not group:
-            return None
-        return tuple(application for application, _ in group), name
+        name = self._revisions[revision_id].record.history_output_name
+        return None if name is None else (steps, name)
 
     def history_block(
         self, revision_id: str

@@ -13421,6 +13421,19 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
     def window(array):
         return itool(array, manager=False, execute=False)
 
+    def check_history(revisions, result_id, grid_id):
+        records = {row.revision_id: row for row in revisions.reachable([result_id])}
+        assert records.keys() == {result_id, scan_id, grid_id}
+        assert all(revisions.has_data(key) for key in records)
+        spec = records[result_id].provenance_spec
+        assert [(item.revision_id, item.data_role) for item in spec.replay_inputs] == [
+            (scan_id, "source"),
+            (grid_id, "displayed"),
+        ]
+        spec.steps[0].input_bindings.clear()
+        fresh = revisions.get(result_id).provenance_spec
+        assert fresh.steps[0].input_bindings == {"target": "target"}
+
     grid = xr.DataArray(
         np.arange(12.0).reshape(3, 4),
         dims=("x", "y"),
@@ -13435,7 +13448,7 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
         result = ops.submit(
             InterpolationFromInputOperation(),
             {
-                "data": Follow(data.uid, "displayed"),
+                "data": Follow(data.uid, "source"),
                 "target": Follow(target.uid, "displayed"),
             },
             placement="detach",
@@ -13444,6 +13457,8 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
         )
         store = manager._provenance_revisions
         node = manager._node_for_target(result)
+        scan_id = ops.graph.source_revision(data.uid)
+        first_grid = ops.graph.current_revision(target.uid)
         # A different owner can keep an immutable checkpoint for its own use.
         claimed = node.revision_id_for_role("source")
         original = store.resolve_data(claimed)
@@ -13459,15 +13474,28 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
             assert len(store.revision_ids) == 5
             previous = ops.graph.current_revision(result)
         xr.testing.assert_identical(store.resolve_data(claimed), original)
-        with store.retain((claimed,)):
+        last_grid = ops.graph.current_revision(target.uid)
+        snapshot = store.copy()
+        with store.retain((claimed, previous)):
             manager.remove_imagetool(node.index)
             assert not ops.graph.entry_ids
             assert not ops.graph.revision_ids
+            check_history(store, claimed, first_grid)
+            check_history(store, previous, last_grid)
             retained = store.revision_ids
             for cycle in range(3):
                 data.slicer_area.replace_source_data(grid + cycle)
                 assert store.revision_ids <= retained
             xr.testing.assert_identical(store.resolve_data(claimed), original)
+        assert previous not in store
+
+    # A copy made before close can still resolve the last calculation on its own.
+    check_history(snapshot, previous, last_grid)
+    assert snapshot.checkpoint_revision_ids([previous]) == {
+        previous,
+        scan_id,
+        last_grid,
+    }
 
 
 def test_closed_follower_releases_inputs_as_each_window_changes(manager_context):

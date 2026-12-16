@@ -11,21 +11,20 @@ from graphlib import CycleError, TopologicalSorter
 from erlab._provenance._code import _validate_active_name
 from erlab._provenance._document import GraphDocument
 from erlab._provenance._migration import parse_legacy_history
-from erlab._provenance._model import (
-    compose_full_provenance,
-    full_data,
-    parse_tool_provenance_spec,
-)
+from erlab._provenance._model import parse_tool_provenance_spec
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_requires_code_trust,
     provenance_requires_code_trust,
+)
+from erlab.interactive.imagetool.manager._revision_history import (
+    _InputLabel,
+    _InputLabels,
+    description,
+    project_history,
 )
 from erlab.interactive.imagetool.manager._revisions import (
     _imported_input_labels,
-    _InputLabel,
-    _InputLabels,
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
     _RevisionCheckpoint,
@@ -33,7 +32,6 @@ from erlab.interactive.imagetool.manager._revisions import (
     _script_input_revision_ids,
     _spec_revision_ids,
     _transform_output_alias,
-    describe_applications,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
@@ -53,7 +51,6 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance._graph import ProvenanceGraph
-    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
@@ -196,7 +193,6 @@ def _read_input_labels(
 def revision_manifest_entry(
     record: _ProvenanceRevision, *, from_graph: bool = False
 ) -> dict[str, typing.Any]:
-    spec = record.provenance_spec
     entry: dict[str, typing.Any] = {
         "revision_id": record.revision_id,
         "checkpoint_object_id": (
@@ -208,6 +204,7 @@ def revision_manifest_entry(
     # An explicit null is a checkpoint without a description. An absent
     # field delegates the description to the saved calculation.
     if not from_graph:
+        spec = record.provenance_spec
         entry["provenance_spec"] = (
             None if spec is None else spec.model_dump(mode="json")
         )
@@ -222,59 +219,25 @@ def revision_manifest_entry(
     return entry
 
 
-def _graph_description(
-    document: GraphDocument,
-    record: _ProvenanceRevision,
-    descriptions: Mapping[str, ToolProvenanceSpec | None],
-) -> ToolProvenanceSpec | None:
-    """Reproduce the compatibility description from the recorded calculation."""
-    key = record.revision_id
-    steps = document.history_applications(key)
-    if not steps:
-        return None
-    if document.revisions[key].view is not None:
-        # A display includes its source script. Rebuilding it must never add
-        # a signed code location that was absent during workspace review.
-        source = steps[0].inputs[0][1]
-        spec = compose_full_provenance(
-            descriptions.get(source), full_data(*(step.operation for step in steps))
-        )
-        return None if provenance_requires_code_trust(spec) else spec
-
-    # A direct recipe has no seed code or inline sources. Only operations
-    # can own code here. Referenced inputs keep their own signed locations.
-    name = record.output_alias or steps[-1].operation._recorded_output_name()
-    if name is None or any(
-        provenance_operation_requires_code_trust(step.operation) for step in steps
-    ):
-        return None
-    return describe_applications(
-        steps, name, dict(record.input_labels), descriptions.__contains__
-    )
-
-
 def revision_manifest_entries(
     records: tuple[_ProvenanceRevision, ...], document: GraphDocument | None
 ) -> list[dict[str, typing.Any]]:
     """Omit only descriptions that the workspace reader reproduces exactly."""
     if document is None:
         return [revision_manifest_entry(record) for record in records]
-    descriptions = {
-        row.revision_id: row.provenance_spec
-        for row in records
-        if row.provenance_spec is not None
-    }
+    by_id = {row.revision_id: row for row in records}
     entries = []
     for record in records:
-        spec = record.provenance_spec
         from_graph = False
-        if spec is not None and record.revision_id in document.revisions:
-            projected = _graph_description(document, record, descriptions)
-            # Compare the persisted values, including serialized NaNs.
-            from_graph = (
-                projected is not None
-                and projected.model_dump_json() == spec.model_dump_json()
+        if record._history is not None and record.revision_id in document.revisions:
+            key = record.revision_id
+            projected = project_history(
+                document.history_applications(key),
+                record,
+                by_id,
+                display=document.revisions[key].view is not None,
             )
+            from_graph = projected is not None
         entries.append(revision_manifest_entry(record, from_graph=from_graph))
     return entries
 
@@ -285,21 +248,23 @@ def _restore_graph_descriptions(
     document: GraphDocument,
 ) -> None:
     """Resolve original IDs before conflict checks, partial imports and rebinding."""
-    descriptions = {
-        key: row.provenance_spec
-        for key, row in records.items()
-        if row.provenance_spec is not None or key in omitted
-    }
 
     def restore(key: str) -> None:
         record = records[key]
-        spec = _graph_description(document, record, descriptions)
-        if spec is None:
+        projected = project_history(
+            document.history_applications(key),
+            record,
+            records,
+            display=document.revisions[key].view is not None,
+            omitted=omitted,
+        )
+        if projected is None:
             raise ValueError(
                 "Cannot restore workspace history from the recorded calculation"
             )
-        descriptions[key] = spec
-        records[key] = replace(record, provenance_spec=spec)
+        # Import compares complete descriptions and remaps IDs before it
+        # attaches the selected calculations to the live graph.
+        records[key] = replace(record, _history=description(projected))
 
     # Direct recipes need only input IDs. A display also needs the complete
     # source description, including any previously accepted filter.

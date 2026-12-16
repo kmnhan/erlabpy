@@ -52,11 +52,11 @@ from erlab._provenance._operations import (
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
 )
-from erlab.interactive.imagetool.manager._revisions import (
+from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
     _InputLabels,
-    _ProvenanceRevisionStore,
 )
+from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
@@ -273,6 +273,9 @@ class _ManagedOperations:
             ),
             checkpoint=self.revisions._captured_data,
         )
+        self.revisions.share_history(
+            revision_ids.get(key, key) for key in document.revisions
+        )
         for old in document.entries.keys() & nodes.keys():
             self._bind_graph_entry(nodes[old])
 
@@ -304,6 +307,7 @@ class _ManagedOperations:
             entry_ids.values(), entry_ids, fork_revisions=branch.rebound_revisions
         )
         branch.attach(revision_ids)
+        self.revisions.share_history(revision_ids.values())
         for entry in branch.entries:
             self._bind_graph_entry(
                 self.manager._node_for_target(entry_ids[entry.entry_id])
@@ -768,6 +772,7 @@ class _ManagedOperations:
 
     def _retain_host_revision(self, revision: str, uid: str) -> None:
         """Keep the host projection until the graph and its current row release it."""
+        self.revisions.share_history((revision,))
         self.graph.on_release(
             revision,
             functools.partial(
@@ -1611,6 +1616,7 @@ class _ManagedOperations:
                             self._tokens[uid] = node.snapshot_token
                     raise
                 rollback.pop_all()
+        self.revisions.share_history(published)
         for key in published:
             self.graph.on_release(key, self.revisions.release_graph_result)
         installed = {update.entry_id for update in updates}

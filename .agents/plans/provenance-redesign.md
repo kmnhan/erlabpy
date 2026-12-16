@@ -176,6 +176,8 @@ Section 47 removes duplicate descriptions from the workspace revision
 table. The reader restores them before it compares revisions or assigns
 new window IDs. Descriptions that supply additional history or signed
 code stay in the file.
+Section 48 lets the revision store share those calculations in memory.
+A copy keeps its original inputs after the source windows close.
 
 ## Milestones
 
@@ -1669,7 +1671,7 @@ temporary files or writers. They do not change the workspace format.
 
 | Writer and saved information | Consequence of removal or required replacement |
 | --- | --- |
-| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 45 read transforms, groups, accepted display filters and named inputs from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Section 46 records input labels separately. Section 47 omits exact duplicates and keeps descriptions that supply a calculation, a selection or a signed code location. |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 45 read transforms, groups, accepted display filters and named inputs from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Section 46 records input labels separately. Sections 47 and 48 remove exact duplicates from the workspace and revision store. Keep descriptions that supply a calculation, a selection or a signed code location. |
 | [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
 | Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
 | [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
@@ -2247,13 +2249,97 @@ Linux or Windows and were skipped on macOS. Qt tests used PyQt6. CI
 covers both bindings. Ruff, mypy, package imports, the test partition
 and all 329 local links in this plan passed.
 
+### 48. Shared revision history in memory
+
+Interpolate a scan onto a grid. Keep a copy of the result, change the
+grid and refresh the original. Even after both windows close, the copy
+must still identify the first grid. Looking up the current grid would
+give the wrong answer. The graph can also release the entire branch
+before the copy needs its history.
+
+- **Publication.** The [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+  shares the accepted applications after the graph commits. These records
+  contain the operations and their ordered inputs. They hold no windows
+  or checkpoint arrays. The store keeps the original names, labels and
+  information about which inputs have their own history.
+- **Equivalence.** The [same conversion](../../src/erlab/interactive/imagetool/manager/_revision_history.py)
+  checks live history and workspace records. A group uses its first
+  member's inputs. An intermediate member can still describe its own
+  operation. A display shares the source history and appends the filter
+  and any changes of axis order. A description with additional information
+  or signed code stays intact. If conversion fails after publication, the
+  full description remains available and normal cleanup continues.
+- **Copies and imports.** Import compares complete descriptions before
+  assigning new IDs. Only the calculations attached to the destination
+  graph can share their history. A partial import can keep a full
+  description for an input outside that graph. A missing description
+  that the saved graph cannot reconstruct still prevents import.
+- **Snapshots.** Collecting checkpoints follows input IDs directly. An
+  ordinary save checks shared operations, names and edges without building
+  the full recipe again. A reader that needs the description receives
+  independent parameters. The [store tests](../../tests/interactive/imagetool/manager/workspace/test_store.py)
+  check this boundary and inject a failed conversion. The
+  [Manager tests](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+  check the retained result and an independent copy after eight updates.
+
+#### Cost of sharing history
+
+The metadata probe created 1,000 independent Thin results from a single
+16-element scan. Each result kept every second element. With the graph
+already built, the probe added each description to a fresh revision store.
+It measured retained Python allocations with `tracemalloc` after garbage
+collection. A separate pass timed registration, ten walks of the required
+checkpoint IDs and one snapshot of all reachable records. These numbers
+exclude the graph, signal arrays and windows.
+
+| Median of four processes | Phase 47 | Phase 48 |
+| --- | ---: | ---: |
+| Python memory retained by the store (bytes) | 3,954,752 | 539,752 |
+| Register 1,000 descriptions (ms) | 102.65 | 165.24 |
+| Find required checkpoint IDs (ms per walk) | 0.95 | 0.74 |
+| Collect the revision snapshot (ms) | 16.86 | 0.69 |
+
+The equivalence check added about 63 µs per result during registration.
+The store retained 86% less metadata in this example. A snapshot can
+still supply full descriptions after the graph closes. The snapshot time
+excludes requesting each of those descriptions individually.
+
+We also alternated the versions in the section 36 probes and reversed
+the starting order twice. Each persistence process ran six cycles after
+warm-up. The table gives the median and range across four processes per
+version. Each process supplied its median times and peak resident memory.
+
+| Measurement | Phase 47 | Phase 48 |
+| --- | ---: | ---: |
+| Save (ms) | 106.93 (104.90–110.05) | 106.07 (105.06–107.71) |
+| Reopen (ms) | 311.48 (306.33–313.86) | 309.42 (307.41–313.49) |
+| Refresh (ms) | 11.55 (11.03–11.95) | 11.25 (11.05–11.56) |
+| Retry (ms) | 29.22 (28.83–30.45) | 29.63 (29.37–29.97) |
+| Peak resident memory (MiB) | 506.84 (486.12–621.11) | 507.74 (496.78–510.89) |
+
+Both versions released all 96 tracked signal arrays. No jobs or cached
+revision arrays remained after close. For growing scans, Auto handled a
+median of 10.47 and 10.25 input pairs per second respectively. With a
+filter, the rates were 9.96 and 9.97. The largest interval between cursor
+moves across all six modes was 269 ms in Phase 47 and 137 ms in Phase 48.
+These maxima describe individual events. Both versions published only
+the last result after a burst of three input pairs.
+
+Local checks covered 4,180 distinct passing cases, including 1,612
+workspace cases and all 12 checks of released files. Five file tests
+require Linux or Windows. After the snapshot change, we repeated the
+affected save, import, edit, clipboard, console and history tests. Qt
+tests used PyQt6. All six colorbar drag cases passed locally after
+one failed in the Phase 47 CI run. CI covers both Qt bindings. Ruff,
+mypy, package imports, the test partition and 333 local links passed.
+
 ### Remaining compatibility work
 
-The writer still keeps file and tool descriptions, older scripts with
-inline selections and descriptions that differ from the graph. The
-in-memory copies still support partial imports, transfers and older
-readers. Before removing one, check the last consumer after its source
-window closes.
+File and tool descriptions, released scripts with inline selections and
+descriptions that differ from the graph still have active readers. The
+window and standalone export paths also need complete descriptions.
+Before retiring another copy, verify the last reader after closing its
+source window and exporting without a graph.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.

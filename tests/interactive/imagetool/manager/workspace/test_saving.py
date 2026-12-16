@@ -683,6 +683,43 @@ def test_workspace_keeps_live_selection_settings_for_a_graph_checkpoint(
         xr.testing.assert_identical(child.current_source_data(), (scan + 10).isel(z=1))
 
 
+def test_retained_display_keeps_the_calculation_without_its_source_checkpoint(
+    manager_context,
+) -> None:
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"))
+    thin = ThinOperation(mode="per_dim", factors={"x": 2})
+    normalize = NormalizeOperation(dims=("y",), mode="min")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        operations = manager._operations
+        result = operations.submit(
+            thin,
+            {"data": Follow(source.uid, "source")},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        manager.get_imagetool(result).slicer_area._accept_display_filter(normalize)
+        original = operations.graph.source_revision(source.uid)
+        thinned = operations.graph.source_revision(result)
+        displayed = operations.graph.current_revision(result)
+        snapshot = operations.revisions.copy()
+        assert (
+            snapshot._records[displayed]._history.source
+            is snapshot._records[thinned]._history
+        )
+        snapshot.discard_unreachable([displayed])
+
+    assert snapshot.revision_ids == {original, displayed}
+    spec = snapshot.get(displayed).provenance_spec
+    assert spec.operations == (thin, normalize)
+    assert spec.replay_inputs[0].revision_id == original
+    xr.testing.assert_identical(
+        snapshot.resolve_data(displayed), normalize.apply(scan.thin(x=2))
+    )
+
+
 def test_workspace_reimport_keeps_replaced_filter_virtual(
     manager_context, tmp_path, monkeypatch
 ) -> None:
@@ -714,6 +751,8 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         assert graph.is_virtual(filtered)
         assert not store.has_data(filtered)
         assert store.application_history(filtered).operations == (normalize,)
+        history = store._records[filtered]._history
+        assert history.steps[0] is graph._revisions[filtered].record.producer
 
         # Import must leave the original filter under graph ownership.
         manifest = _current_workspace_manifest(path)
@@ -741,6 +780,26 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
 def test_workspace_reuses_graph_history_on_import_and_resave(
     manager_context, tmp_path, grouped
 ) -> None:
+    def check_shared_history(uid):
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        last = graph.source_revision(uid)
+        first = graph.revision(last).producer.inputs[0][1]
+        applied = graph._revisions[first].record.producer
+        final = graph._revisions[last].record.producer
+        assert store._records[first]._history.steps[0] is applied
+        steps = store._records[last]._history.steps
+        assert steps[-1] is final
+        if grouped:
+            assert steps[0] is applied
+        else:
+            assert len(steps) == 1
+        # A reader can edit a parameter without changing either stored history.
+        exported = store.get(first).provenance_spec
+        exported.operations[0].factors["z"] = 3
+        assert applied.operation.factors["z"] == 2
+        assert store.get(first).provenance_spec.operations == (thin,)
+
     scan = xr.DataArray(
         np.arange(60.0).reshape(3, 4, 5),
         coords={"x": np.arange(3), "y": np.arange(4), "z": np.arange(5)},
@@ -771,16 +830,18 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         token = source.source_snapshot_token
         manager.get_imagetool(result).hide()
         controller = manager._workspace_controller
+        check_shared_history(result)
         controller.saving._save_workspace_document(path)
 
-        # The original Manager still holds the full descriptions when it
-        # imports the same revisions from the smaller workspace.
+        # Import compares the original descriptions before assigning new IDs.
         assert controller.loading._load_workspace_file(
             path, replace=False, associate=False, mark_dirty=True, select=False
         )
         imported = manager._node_for_target(3)
+        check_shared_history(imported.uid)
         manager.get_imagetool(2).slicer_area.replace_source_data(scan + 100)
         graph.refresh(imported.uid)
+        check_shared_history(imported.uid)
         xr.testing.assert_identical(
             imported.current_source_data(), (scan + 100).thin(z=2).qsel.mean("x")
         )
@@ -790,6 +851,7 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
         store = manager._provenance_revisions
+        check_shared_history(result)
         last = store.application_history(result_id)
         assert last.active_name == "profile"
         if grouped:

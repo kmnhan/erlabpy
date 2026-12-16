@@ -42,8 +42,8 @@ from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
 from erlab.interactive.imagetool.dialogs import InterpolationDialog
+from erlab.interactive.imagetool.manager._revision_history import _InputLabel
 from erlab.interactive.imagetool.manager._revisions import (
-    _InputLabel,
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
     _RevisionCheckpoint,
@@ -686,7 +686,11 @@ def test_revision_input_labels_must_match_the_graph(slot):
     assert not registry.revision_ids
 
 
-def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts():
+def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts(
+    monkeypatch,
+):
+    from erlab.interactive.imagetool.manager import _revision_history
+
     graph = ProvenanceGraph()
     graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))
     thin = ThinOperation(mode="per_dim", factors={"x": 2})
@@ -697,14 +701,39 @@ def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts():
     registry.bind_graph(graph)
     spec = registry.application_history(key)
     registry.add(revision_id=key, spec=spec)
+    registry.share_history([key])
+    assert (
+        registry._records[key]._history.steps[0]
+        is graph._revisions[key].record.producer
+    )
     record = registry.get(key)
-    compact = workspace_revisions.revision_manifest_entries((record,), document)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            _revision_history,
+            "describe_applications",
+            lambda *args: pytest.fail("Expanded history during collection or save"),
+        )
+        assert registry.has_provenance(key)
+        assert registry.checkpoint_revision_ids([key]) == {key}
+        snapshot = registry.reachable([key])
+        compact = workspace_revisions.revision_manifest_entries(snapshot, document)
     assert "provenance_spec" not in compact[0]
+    # When the graph no longer supplies the calculation, the same snapshot
+    # must serialize the full original description.
+    (standalone,) = workspace_revisions.revision_manifest_entries(snapshot, None)
+    assert standalone["provenance_spec"] == spec.model_dump(mode="json")
+    snapshot[0].provenance_spec.operations[0].factors["x"] = 3
+    assert registry.get(key) == record
 
     # The graph records the same operation, but it cannot supply a custom label.
     other = spec.model_copy(update={"start_label": "Thin the reference scan"})
+    distinct = _ProvenanceRevisionStore()
+    distinct.bind_graph(graph)
+    distinct.add(revision_id=key, spec=other)
+    distinct.share_history([key])
+    assert distinct.get(key).provenance_spec == other
     (complete,) = workspace_revisions.revision_manifest_entries(
-        (_ProvenanceRevision(key, other),), document
+        (distinct.get(key),), document
     )
     assert complete["provenance_spec"] == other.model_dump(mode="json")
 
@@ -721,6 +750,57 @@ def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts():
     ):
         workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
     assert registry.get(key) == record
+
+    # A later import can supply a previously missing input description.
+    # It cannot change the producer flag recorded for the earlier result.
+    registry.add(revision_id="original", spec=full_data())
+    assert registry.get(key) == record
+    expanded = workspace_revisions.revision_manifest_entries(
+        registry.reachable([key]), document
+    )
+    result = next(row for row in expanded if row["revision_id"] == key)
+    assert result["provenance_spec"] == spec.model_dump(mode="json")
+
+
+def test_history_conversion_failure_keeps_published_result_and_cleanup(
+    manager_context, monkeypatch
+):
+    from erlab.interactive.imagetool.manager import _revisions
+
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"))
+    thin = ThinOperation(mode="per_dim", factors={"x": 2})
+    attempted = []
+
+    def fail(steps, record, records, **kwargs):
+        attempted.append(record.revision_id)
+        raise ValueError("Cannot reproduce this description")
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        operations = manager._operations
+        store = operations.revisions
+        with monkeypatch.context() as patch:
+            patch.setattr(_revisions, "project_history", fail)
+            result = operations.submit(
+                thin,
+                {"data": Follow(source.uid)},
+                placement="detach",
+                make_window=lambda data: itool(data, manager=False, execute=False),
+                output_name="thinned",
+            )
+        key = operations.graph.current_revision(result)
+        assert key in attempted
+        assert store.get(key).provenance_spec.operations == (thin,)
+        xr.testing.assert_identical(store.resolve_data(key), scan.thin(x=2))
+        source.slicer_area.replace_source_data(scan + 1)
+        operations.update(result)
+        assert key not in store
+        updated = operations.graph.current_revision(result)
+        assert (
+            store._records[updated]._history.steps[0]
+            is operations.graph._revisions[updated].record.producer
+        )
 
 
 def test_completed_save_does_not_restore_released_refresh_checkpoint():
