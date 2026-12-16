@@ -2,7 +2,9 @@ import concurrent.futures
 
 import dask.callbacks
 import numpy as np
+import pandas as pd
 import pytest
+import scipy.ndimage
 import xarray as xr
 import xarray.testing
 
@@ -557,6 +559,270 @@ def test_shift_coords_ignores_nan_shifts_for_rigid_coordinate_shift() -> None:
     np.testing.assert_allclose(shifted.y, [12.0, 13.0, 14.0])
 
 
+@pytest.mark.parametrize("use_dask", [False, True], ids=["no_dask", "dask"])
+def test_shift_coords_preserves_integer_samples_next_to_nans(use_dask) -> None:
+    data = xr.DataArray(
+        np.tile([1.0, 2.0, np.nan, 4.0, 5.0], (3, 1)).T,
+        dims=("eV", "alpha"),
+        coords={"eV": np.arange(5.0), "channel": ("eV", np.arange(10.0, 15.0))},
+    ).isel(eV=slice(None, None, -1))
+    if use_dask:
+        data = data.chunk({"eV": 2, "alpha": 1})
+    offsets = xr.DataArray([-1.0, 0.0, 1.0], dims="alpha")
+
+    actual = shift(data, offsets, along="eV", shift_coords=True)
+
+    if use_dask:
+        assert actual.chunksizes["eV"] == (7,)
+    expected = xr.DataArray(
+        [
+            [1.0, 2.0, np.nan, 4.0, 5.0, np.nan, np.nan],
+            [np.nan, 1.0, 2.0, np.nan, 4.0, 5.0, np.nan],
+            [np.nan, np.nan, 1.0, 2.0, np.nan, 4.0, 5.0],
+        ],
+        dims=("alpha", "eV"),
+        coords={
+            "eV": np.arange(-1.0, 6.0),
+            "channel": ("eV", [np.nan, 10.0, 11.0, 12.0, 13.0, 14.0, np.nan]),
+        },
+    )
+    xr.testing.assert_identical(actual.compute(), expected.T)
+
+
+@pytest.mark.parametrize("shift_coords", [False, True])
+@pytest.mark.parametrize(
+    "labels",
+    [pd.Categorical(["a", "a", "b", "b"]), pd.array([1, None, 2, 3], dtype="Int64")],
+    ids=["categorical", "nullable_integer"],
+)
+def test_shift_preserves_eager_auxiliary_coordinates(shift_coords, labels) -> None:
+    data = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("channel", "time"))
+    data = data.chunk({"channel": 2, "time": 2 if shift_coords else -1}).assign_coords(
+        label=("channel", labels)
+    )
+
+    actual = shift(data, 0.5, "time", shift_coords=shift_coords)
+
+    assert actual.chunksizes["channel"] == (2, 2)
+    assert actual.label.chunks is None
+    xr.testing.assert_identical(actual.label, data.label)
+
+
+@pytest.mark.parametrize("shift_coords", [False, True])
+def test_shift_preserves_lazy_unindexed_coordinate(shift_coords) -> None:
+    data = (
+        xr.DataArray(
+            np.arange(15.0).reshape(3, 5),
+            dims=("channel", "time"),
+            coords={"channel": [10, 30, 20]},
+        )
+        .drop_indexes("channel")
+        .chunk({"channel": 1})
+    )
+    tasks = []
+
+    with dask.callbacks.Callback(pretask=lambda key, *args: tasks.append(key)):
+        actual = shift(data, 0.25, "time", shift_coords=shift_coords)
+
+    assert tasks == []
+    assert "channel" not in actual.indexes
+    assert actual.channel.chunks == ((1, 1, 1),)
+    xr.testing.assert_identical(actual.channel, data.channel)
+
+
+@pytest.mark.parametrize("lazy_offsets", [False, True])
+def test_shift_coords_matches_auxiliary_chunks_to_data(lazy_offsets) -> None:
+    data = xr.DataArray(
+        np.arange(20.0).reshape(4, 5),
+        dims=("channel", "time"),
+        coords={"channel": np.arange(4), "tick": ("time", np.arange(5))},
+    )
+    # Add a NumPy coordinate after chunking the data and the time coordinate.
+    data = data.chunk({"channel": 2, "time": 2}).assign_coords(
+        gain=("channel", np.arange(4.0))
+    )
+    offsets = xr.DataArray([-1.0, 0.0, 0.0, 1.0], dims="channel")
+    expected = shift(data.compute(), offsets, "time", shift_coords=True)
+    if lazy_offsets:
+        offsets = offsets.chunk({"channel": 1})
+
+    actual = shift(data, offsets, "time", shift_coords=True)
+
+    assert actual.chunksizes["time"] == (7,)
+    assert actual.chunksizes["channel"] == ((1, 1, 1, 1) if lazy_offsets else (2, 2))
+    xr.testing.assert_identical(actual.compute(), expected)
+
+
+def test_shift_coords_lazy_offsets_allow_another_shift() -> None:
+    # Only the auxiliary coordinate and offsets are Dask-backed.
+    data = xr.DataArray(
+        np.arange(10.0).reshape(2, 5),
+        dims=("channel", "time"),
+        coords={"tick": xr.DataArray(np.arange(5), dims="time").chunk()},
+    )
+    offsets = xr.DataArray([-1.0, 1.0], dims="channel").chunk({"channel": 1})
+
+    expanded = shift(data, offsets, "time", shift_coords=True)
+
+    assert expanded.chunksizes["time"] == (7,)
+    actual = shift(expanded, 0.5, "time")
+    xr.testing.assert_identical(
+        actual.compute(), shift(expanded.compute(), 0.5, "time")
+    )
+
+
+@pytest.mark.parametrize("use_dask", [False, True], ids=["no_dask", "dask"])
+def test_shift_coords_empty_batch(use_dask) -> None:
+    data = xr.DataArray(
+        np.empty((0, 2, 5)),
+        dims=("batch", "channel", "time"),
+        coords={"time": np.arange(5.0)},
+    )
+    if use_dask:
+        data = data.chunk({"channel": 1, "time": 2})
+    offsets = xr.DataArray([-1.0, 1.0], dims="channel")
+
+    actual = shift(data, offsets, "time", shift_coords=True)
+
+    if use_dask:
+        assert actual.chunksizes["time"] == (7,)
+    expected = xr.DataArray(
+        np.empty((0, 2, 7)), dims=data.dims, coords={"time": np.arange(-1.0, 6.0)}
+    )
+    xr.testing.assert_identical(actual.compute(), expected)
+
+
+@pytest.mark.parametrize(
+    ("order", "mode", "prefilter"),
+    [(1, "constant", False), (1, "reflect", False), (3, "constant", True)],
+)
+def test_shift_coords_interpolates_on_original_domain(order, mode, prefilter) -> None:
+    data = xr.DataArray(
+        np.arange(1.0, 11.0).reshape(2, 5),
+        dims=("alpha", "eV"),
+        coords={"eV": np.arange(5.0)},
+    )
+    offsets = xr.DataArray([-1.25, 1.25], dims="alpha")
+    kwargs = {"order": order, "mode": mode, "prefilter": prefilter, "cval": 0.0}
+
+    actual = shift(data, offsets, along="eV", shift_coords=True, **kwargs)
+
+    grid = np.arange(-1.0, 6.0)
+    np.testing.assert_array_equal(actual.eV, grid)
+    for i, offset in enumerate(offsets.values):
+        expected = scipy.ndimage.map_coordinates(
+            data.values[i], [grid - offset], **kwargs
+        )
+        np.testing.assert_allclose(actual.values[i], expected)
+
+
+def test_shift_keeps_fractional_offsets_and_fills_nonoverlapping_rows() -> None:
+    data = xr.DataArray(np.tile([1.0, 2.0, 3.0], (3, 1)), dims=("alpha", "eV"))
+    offsets = xr.DataArray([-4.0, 1.000001, 4.0], dims="alpha")
+
+    actual = shift(data, offsets, along="eV", cval=0.0)
+
+    np.testing.assert_allclose(actual, [[0, 0, 0], [0, 0, 1.999999], [0, 0, 0]])
+
+
+@pytest.mark.parametrize("shift_coords", [False, True])
+def test_shift_keeps_fraction_next_to_integer(shift_coords) -> None:
+    data = xr.DataArray(np.arange(3.0), dims="time")
+    offset = np.nextafter(1.0, 2.0)
+
+    actual = shift(data, offset, "time", shift_coords=shift_coords)
+
+    # Even the smallest increase beyond one sample moves the endpoint out of bounds.
+    expected = np.array([np.nan, 2 - offset, 3 - offset])
+    if not shift_coords:
+        expected = np.array([np.nan, np.nan, 2 - offset])
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_shift_large_origin_preserves_fractional_displacement() -> None:
+    data = xr.DataArray(
+        np.arange(11.0), dims="time", coords={"time": np.linspace(1e7, 1e7 + 1, 11)}
+    )
+
+    actual = shift(data, -1e7 + 0.0125, "time", shift_coords=True)
+
+    np.testing.assert_allclose(actual.time, np.linspace(0.0, 1.0, 11))
+    np.testing.assert_allclose(actual, np.r_[np.nan, np.arange(1, 11) - 0.125])
+
+
+def test_shift_float32_displacement_keeps_fraction() -> None:
+    data = xr.DataArray(
+        np.arange(1.0, 6.0),
+        dims="position",
+        coords={"position": np.linspace(0.0, 0.4, 5)},
+    )
+    offset = np.float32(0.3)
+
+    actual = shift(data, offset, "position")
+
+    np.testing.assert_array_equal(
+        actual, [np.nan, np.nan, np.nan, np.nan, 5.0 - float(offset) / 0.1]
+    )
+
+
+@pytest.mark.parametrize(
+    "time",
+    [np.arange(8, dtype=np.float32) * 0.1, np.linspace(0, 1, 11, dtype=np.float32)],
+)
+def test_shift_coords_preserves_float32_labels(time) -> None:
+    data = xr.DataArray(np.arange(time.size, dtype=float), coords={"time": time})
+
+    actual = shift(data, 0.0, "time", shift_coords=True)
+
+    np.testing.assert_array_equal(actual.time.values, time, strict=True)
+
+
+def test_shift_uses_full_span_of_float32_coordinate() -> None:
+    data = xr.DataArray(
+        np.arange(1.0, 12.0),
+        dims="position",
+        coords={"position": np.linspace(0, 1, 11, dtype=np.float32)},
+    )
+
+    actual = shift(data, 0.8125, "position")
+
+    # The span gives a spacing of 0.1 and a shift of 8.125 samples.
+    np.testing.assert_array_equal(actual, [np.nan] * 9 + [1.875, 2.875])
+
+
+def test_shift_integer_nearest_mode_preserves_samples_next_to_nans() -> None:
+    data = xr.DataArray([1.0, np.nan, 3.0], dims="eV")
+
+    actual = shift(data, 1.0, along="eV", mode="nearest")
+
+    np.testing.assert_array_equal(actual, [1.0, 1.0, np.nan])
+
+
+def test_shift_integer_data_respects_fill_value() -> None:
+    data = xr.DataArray(np.arange(6).reshape(2, 3), dims=("alpha", "eV"))
+    offsets = xr.DataArray([-1.0, 1.0], dims="alpha")
+
+    actual = shift(data, offsets, "eV", shift_coords=True)
+    np.testing.assert_array_equal(
+        actual, [[0, 1, 2, np.nan, np.nan], [np.nan, np.nan, 3, 4, 5]]
+    )
+
+    finite = shift(data, offsets, "eV", shift_coords=True, cval=-1)
+    assert finite.dtype == data.dtype
+    np.testing.assert_array_equal(finite, [[0, 1, 2, -1, -1], [-1, -1, 3, 4, 5]])
+
+
+@pytest.mark.parametrize("offset", [0.0, 0.5, 1.0])
+def test_shift_unsigned_data_with_negative_fill(offset) -> None:
+    data = xr.DataArray(np.arange(5, dtype=np.uint8), dims="x")
+
+    actual = shift(data, offset, "x", cval=-1)
+
+    np.testing.assert_array_equal(
+        actual, shift(data.astype(float), offset, "x", cval=-1)
+    )
+
+
 @pytest.mark.parametrize("shift_coords", [False, True])
 def test_shift_aligns_reversed_shift_index(shift_coords) -> None:
     data = xr.DataArray(
@@ -604,7 +870,9 @@ def test_shift_ignores_auxiliary_correction_coordinates(
         correction = correction.assign_coords(
             sample_position=("x", [4.0, 5.0, 6.0]),
             fit_position=("x", [7.0, 8.0, 9.0]),
+            y=("x", [10.0, 11.0, 12.0]),
         ).isel(x=slice(None, None, -1))
+        correction = correction.set_xindex("y")
     if use_dask:
         data = data.chunk({"x": 1, "y": -1})
 
@@ -691,6 +959,7 @@ def test_shift_accepts_scalar_nan(shift_coords) -> None:
         ([0.0, 1.0, 3.0], "uniformly spaced"),
         ([0.0, np.nan, 2.0], "only finite values"),
         (["a", "b"], "numeric dtype"),
+        (np.arange(3, dtype="timedelta64[ns]"), "numeric dtype"),
         ([0.0 + 0.0j, 1.0 + 0.0j], "real values"),
     ],
 )
@@ -708,6 +977,7 @@ def test_validate_shift_inputs_rejects_invalid_along_coordinate(coord, message) 
         (xr.DataArray([0.0, 1.0], dims="y"), "cannot be in"),
         (xr.DataArray([0.0, 1.0], dims="x"), "different size"),
         (xr.DataArray(["a", "b", "c"], dims="x"), "numeric dtype"),
+        (xr.DataArray(np.timedelta64(1, "ms")), "numeric dtype"),
         (xr.DataArray([0.0j, 1.0j, 2.0j], dims="x"), "must be real"),
     ],
 )
