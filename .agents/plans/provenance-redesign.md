@@ -187,6 +187,9 @@ previous result and the user can retry.
 Section 51 keeps explicit chunk sizes when you edit File Load from
 History or File Details. The editor limits the choices to readers that
 can return the recorded array or named variable.
+Section 52 checks the remaining compatibility records against their
+readers. Keep the current writers. Fix the loss of custom Python steps
+and the change in exported input names before removing more history.
 
 ## Milestones
 
@@ -2497,16 +2500,81 @@ replay, editing, relinking, dependencies, extensions and released
 workspaces. Qt tests used PyQt6. CI covers both bindings. Ruff, mypy,
 package imports, the test partition and 350 local plan links passed.
 
-### Remaining compatibility work
+### 52. Remaining compatibility retirement review
 
-File and tool descriptions, released scripts with inline selections and
-descriptions that differ from the graph still have active readers.
-Standalone exports and recovery without a graph need complete descriptions.
-Before removing another copy, check the last reader with its source
-window closed and the original workspace unavailable.
+**Decision.** Keep the remaining writers and the current workspace
+format. Sections 47 to 49 already share history that the graph can
+reproduce exactly. The remaining records have readers outside the live
+graph. This review adds regression tests. The findings below are open.
 
-Keep `ScriptCodeOperation` behind explicit code approval and
-`SortCoordOrderOperation` with the schema-v2 reader.
+#### Findings that affect results
+
+1. **A label can erase a Python step.** In a saved script, double
+   `[1, 2]` and then add one. Executing the generated Python gives
+   `[3, 5]`. Change only the first label to `Sort coordinates to parent order`.
+   The [parser](../../src/erlab/_provenance/_model.py) drops the multiplication
+   before [code review](../../src/erlab/interactive/imagetool/_provenance/_trust.py).
+   Only the addition remains and the result is `[2, 3]`. The ignored
+   Python does not execute. The 3.30.1 reader also uses this label check.
+   The [3.24.1 display helper](https://github.com/kmnhan/erlabpy/blob/a77c185fb01c61cbe7311073130f93a066cdcd7d/src/erlab/interactive/imagetool/_provenance_framework.py#L480-L484)
+   compared both the label and the generated assignment.
+2. **Refresh changes the inputs to standalone Python.** A temporary
+   workspace written with the [3.30.1 Manager](https://github.com/kmnhan/erlabpy/blob/dde71605a2ceea84b85d63781606a5f5dbc5c23f/src/erlab/interactive/imagetool/manager/_lineage.py#L742-L755)
+   interpolated `counts` onto `coordinates.isel(x=slice(1, None))`.
+   The scan had values and coordinates 0 to 4. The fixed grid had
+   coordinates `[0, 2, 4]`. On import, after Refresh and after a second
+   save and reopen, the displayed result and executed Manager **Copy Full
+   Code** with the recorded checkpoints both gave `[2, 4]`.
+
+   The [importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py)
+   pins the selected checkpoint. The [history reader](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+   initially keeps the raw input and selection together. On Refresh the
+   [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+   rebuilds the input from the selected revision and its label. After
+   closing both Managers and deleting the workspaces, the first standalone
+   export still ran with `counts` and `coordinates`. Later exports selected
+   from `data` instead. With the same two inputs this raised `NameError`.
+   With an unrelated `data` bound to the full scan, it produced
+   `[1, 2, 3, 4]`. In a separate [recovery case](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+   with no producer for the selected checkpoint, the selection disappeared
+   and the original grid gave `[0, 2, 4]`.
+
+#### Last readers and omission checks
+
+| Record | Evidence and decision |
+| --- | --- |
+| File origin and window history | Load HDF5, Thin along `x`, close the scan, save the hidden result and reopen it. The [standalone test](../../tests/interactive/imagetool/manager/workspace/test_loading.py) deletes the workspace and runs the exported Python with only the scan file available. Setting the file revision's description to null kept the displayed values but left `data.thin(x=2)` without a definition of `data`. Omitting only a raw window's history left the hidden window without history until it opened. Keep both readers. |
+| Revision identity and arrays | The [import tests](../../tests/interactive/imagetool/manager/workspace/test_store.py) remove the owner, primary revision or explicit false checkpoint requirement one at a time. Each omission changes the meaning of a shared ID. Import must reject it before adopting any records. An optional checkpoint can still arrive later. Keep the object index for lazy reads and compaction. |
+| Distinct descriptions and approvals | Keep explicit null, custom labels and input producer flags that differ from a new projection. A later import can supply a previously missing producer. The [save tests](../../tests/interactive/imagetool/manager/workspace/test_saving.py) distinguish empty history from a matching history. The [trust tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py) check the original signed locations, including closed inputs. |
+| Tool and figure data | The [released MeshTool cases](../../tests/interactive/imagetool/manager/workspace/test_released.py) need the output ID and accepted settings to update each result independently. A graph result reference selects a saved array. A standalone tool still needs that array. A [figure snapshot](../../src/erlab/interactive/_figurecomposer/_tool.py) can deliberately differ from the live tool until the user refreshes it. |
+| Tool input name | The [save validator](../../src/erlab/interactive/imagetool/manager/_workspace/_controller.py) uses `input_name` to find the approval for a selected input. Removing it before validation lost the reference in a signed child tool. Omitting it **after** validation preserved the reference, signature, selection and restored data in that case. Only the serialized name is a candidate for removal. Check pending saves and imports before changing the [writer](../../src/erlab/interactive/utils.py). |
+
+**Recovery only.** An injected positional index of 1 for a single
+DataArray becomes the only array in the [standalone reader](../../src/erlab/interactive/imagetool/_mainwindow.py).
+The Manager declines to infer a graph origin. Both accept index 0.
+No released writer was identified that needs the nonzero case.
+
+**Verification.** 1,077 distinct repository cases passed locally on
+PyQt6, including all 12 released workspace cases. Separate temporary
+probes used the 3.30.1 writer, altered one record at a time or ran
+generated Python with independent inputs. The failures described above
+are outside the passing test count. CI covers both Qt bindings.
+
+### Next compatibility work
+
+1. **Phase 53. Preserve user Python and fixed selections.** Recognize the
+   exact released cleanup assignment. Keep the typed coordinate operation
+   with the schema-v2 reader. Check approval inventory and execute the
+   generated code for both labels. Preserve the original raw revision,
+   selection and selected revision only while the same input slot still
+   uses that fixed checkpoint. Apply the selection once. Test a different
+   input, Refresh, Save As and standalone export after Manager shutdown.
+2. Recheck the tool reference name after validation. Keep the selected
+   source and its approval location. Remove the unreachable non-script
+   fallback in `_normalize_script_code_operations` when changing that reader.
+   Treat invalid positional indices as recovery cases.
+3. Run the integration review before changing the default format. Recheck
+   closed sources, mixed imports, accepted tool results and code approval.
 
 ## Review priorities
 
@@ -2671,7 +2739,8 @@ persists the recovered entries. The default format and compatibility
 records remain in place. Keep the original binding whenever
 the available records cannot prove what a calculation used.
 
-Use the [compatibility audit](#37-compatibility-retirement-audit) to
+Use the [first audit](#37-compatibility-retirement-audit) and the
+[remaining reader review](#52-remaining-compatibility-retirement-review) to
 retire one writer at a time. Before changing the defaults, check that a
 new save and a workspace from a released version can coexist in one
 Manager. Recheck the affected fixtures, approval decisions and measurements

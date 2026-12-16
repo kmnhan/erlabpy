@@ -1438,12 +1438,30 @@ def test_checkpoint_source_rebinds_reader_and_owner_together() -> None:
     assert calls == [("original.itws", "/old"), ("copy.itws", "/new")]
 
 
-def test_workspace_revision_restore_validates_all_records_before_adoption() -> None:
+@pytest.mark.parametrize(
+    "omitted",
+    [None, "source_owner_uid", "primary_revision_id", "primary_checkpoint_required"],
+    ids=["different-owner", "missing-owner", "missing-input", "missing-retention"],
+)
+def test_workspace_revision_restore_validates_all_records_before_adoption(
+    omitted,
+) -> None:
     registry = _ProvenanceRevisionStore()
     data = xr.DataArray([1.0, 2.0])
-    current = registry.add(data, full_data())
-    conflict = workspace_revisions.revision_manifest_entry(registry.get(current))
-    conflict["source_owner_uid"] = "conflicting-owner"
+    parent = registry.add(data)
+    current = registry.add(
+        data,
+        full_data(),
+        primary_revision_id=parent,
+        primary_checkpoint_required=False,
+        source_owner_uid="owner",
+    )
+    original = registry.get(current)
+    conflict = workspace_revisions.revision_manifest_entry(original)
+    if omitted is None:
+        conflict["source_owner_uid"] = "conflicting-owner"
+    else:
+        del conflict[omitted]
     manifest = {
         "provenance_revisions": [
             {"revision_id": "new", "checkpoint_object_id": "revision-new"},
@@ -1454,8 +1472,8 @@ def test_workspace_revision_restore_validates_all_records_before_adoption() -> N
         ValueError, match="Conflicting workspace provenance revision ID"
     ):
         workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
-    assert registry.revision_ids == {current}
-    assert registry.get(current).source_owner_uid is None
+    assert registry.revision_ids == {parent, current}
+    assert registry.get(current) == original
     assert registry.get(current).checkpoint.source is None
     xr.testing.assert_identical(registry.resolve_data(current), data)
 

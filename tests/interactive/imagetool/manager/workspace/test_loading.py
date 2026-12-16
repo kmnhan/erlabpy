@@ -5262,6 +5262,58 @@ def test_imported_replacement_history_follows_the_imported_scan(
         )
 
 
+def test_standalone_history_loads_scan_after_source_window_closes(
+    qtbot, manager_context, tmp_path
+) -> None:
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    workspace = tmp_path / "hidden.itws"
+    exported = tmp_path / "thinned.h5"
+    with manager_context() as sender:
+        reader = _MultiFileHandler(
+            sender, [path], xr.load_dataarray, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        source = sender._node_for_target(0).uid
+        result = sender._operations.submit(
+            ThinOperation(mode="per_dim", factors={"x": 2}),
+            {"data": Follow(source, "source")},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        sender.get_imagetool(result).hide()
+        sender.remove_imagetool(0)
+        sender._workspace_controller.saving._save_workspace_document(workspace)
+
+    with manager_context() as receiver:
+        assert receiver._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert receiver._node_for_target(result).imagetool is None
+        receiver.get_imagetool(result).to_file(exported)
+
+    # The exported Python has only the original scan file as an input.
+    workspace.unlink()
+    tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(tool)
+    expected = scan.isel(x=slice(None, None, 2))
+    xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
+    code = tool.provenance_spec.display_code()
+    assert code is not None
+    namespace = {}
+    exec(code, namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["thinned"], expected)
+
+
 def test_hidden_result_exports_source_history_after_inputs_close(
     qtbot, manager_context, tmp_path
 ) -> None:
