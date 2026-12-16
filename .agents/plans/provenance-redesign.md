@@ -144,6 +144,8 @@ Section 38 removes two duplicate fields from new writes. The workspace
 schema version remains unchanged.
 Section 39 uses the saved graph to restore the ImageTool source. Imported
 history and Refresh now refer to the same copy of a scan.
+Section 40 saves Auto and stale state once for a child ImageTool with a
+recipe. An editor can take over updates again after a data replacement.
 
 ## Milestones
 
@@ -1632,7 +1634,7 @@ temporary files or writers. They do not change the workspace format.
 | Omit `source` inside new Figure Composer `manager_node` references. Completed in section 38. | The recipe and variable key identify the source. The independent fit parameter snapshot stays fixed until the user refreshes the figure. |
 | Write one ImageTool history attribute. Completed in section 38. | Older writers repeated the same JSON in `manager_node_provenance_spec` and `itool_provenance_spec`. Removing both hid all three history rows before the window opened. |
 | Omit a node's `current_revision_id` only when the saved graph restores the same ImageTool source. Completed in section 39. | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) binds both source and displayed revisions on restore. Import must also remap the recorded inputs before it binds the windows. The [older importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) still uses the saved revision ID to match a captured source. Keep the runtime binding. |
-| Omit `manager_node_source_state` and `manager_node_source_auto_update` only on children that retain their recipe. | The [wrapper](../../src/erlab/interactive/imagetool/manager/_wrapper.py) reads stale state and Auto from the graph. Fresh and stale MeshTool children retained their settings and updated separately. A child that uses an editor callback still needs its own state. Check exports that leave out the recipe first. |
+| Omit `manager_node_source_state` and `manager_node_source_auto_update` only on children that retain their recipe. Completed in section 40. | The [wrapper](../../src/erlab/interactive/imagetool/manager/_wrapper.py) reads stale state and Auto from the graph. A child that uses an editor callback still needs its own settings. Preserve them in exports without a graph and when a callback takes over again. |
 
 #### Records with active readers
 
@@ -1770,14 +1772,64 @@ filtered input. That filter can stay deferred.
   package import and test partition checks and all 253 local links in
   this plan passed.
 
+### 40. Child ImageTool update settings
+
+The corrected scan and the mesh from one MeshTool can use different
+update settings. With Auto enabled for the corrected scan only, a new
+calculation updates the correction and leaves the previous mesh visible
+until Refresh. Saving and reopening must preserve both decisions.
+
+The [workspace writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+checks the recipe in the saved graph for each child ImageTool. The graph
+entry already stores `auto` and `stale`. For these children the
+[metadata writer](../../src/erlab/interactive/imagetool/manager/_workspace/_format.py)
+removes the two duplicate attributes from new payloads and from the active
+manifest when reusing an older array. The original immutable object can
+still contain the old attributes. The output ID stays available for
+Update Existing. A checkpoint without a recipe, an editor callback and
+an export without a graph still need explicit settings.
+
+Replacing the corrected scan's data can remove its recipe and return
+updates to MeshTool. The [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+initializes the callback from the saved graph before import assigns new
+window IDs. The previous development build (`ff639b607`) can open a new
+file with Auto enabled but lose that setting when the user replaces the
+data. Use the updated loader for this workflow. A failed workspace
+replacement uses the backup's settings even if the rejected file has
+matching window IDs.
+
+#### Verification
+
+- The [released workspace cases](../../tests/interactive/imagetool/manager/workspace/test_released.py)
+  check both MeshTool arrays, independent Auto settings, a manual Refresh,
+  a second save and the next editor update after data replacement. They
+  also cover a hidden output, conflicting older attributes, a selected
+  import with matching window IDs, an export of one child and rollback.
+- The [selection test](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
+  verifies that a child with only a checkpoint retains both settings
+  through Save As and follows the next change to its parent.
+- A file from `ff639b607` reopened and saved with both MeshTool outputs
+  hidden. The save reused both array objects and read no checkpoint
+  arrays. The encoded attributes of the two outputs took 5,546 bytes in
+  compact JSON, down from 5,891. These sizes exclude the data arrays.
+  With the updated loader, the next MeshTool calculation updated the
+  corrected scan after data replacement in both files.
+- Six [workspace cycles](../../scripts/benchmarks/provenance/persistence.py)
+  included a failed save and retry in each cycle. No tracked signal
+  arrays, jobs or cached revision arrays remained after close.
+- The local PyQt6 runs passed 1,582 workspace cases and 187 dependency
+  and module checks. Five file tests require Linux or Windows. Ruff,
+  repository-wide mypy, the package import and test partition checks
+  and all 259 local links in this plan passed.
+
 ### Next work
 
-1. Omit the child update settings only when the saved recipe restores
-   stale state and Auto. Keep the settings for callbacks. Check partial
-   exports and a second save after Refresh.
-2. Move the remaining history and approval readers in section 37 before
-   changing revision metadata. Keep the section 35 fixtures and check
-   the affected section 36 workloads before switching defaults.
+1. Start with the Thin and Aggregate case in section 37. Read output
+   names, editable history and copied steps from the recorded applications.
+   Check copied Python and Paste in another Manager after reopen.
+2. Move the remaining history and code approval readers before changing
+   revision metadata. Keep the section 35 fixtures and check the affected
+   section 36 workloads before switching defaults.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.

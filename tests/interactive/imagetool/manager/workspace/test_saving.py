@@ -649,6 +649,51 @@ def test_workspace_keeps_revision_ids_without_an_equivalent_graph_binding(
         assert manifest["nodes"][1]["current_revision_id"] == graph.source_revision(uid)
 
 
+def test_workspace_keeps_live_selection_settings_for_a_graph_checkpoint(
+    manager_context, tmp_path
+) -> None:
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(2, 3, 4),
+        coords={"z": np.arange(2), "x": np.arange(3), "y": np.arange(4)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(scan, _in_manager=True), show=False
+        )
+        uid = manager.add_imagetool_child(
+            erlab.interactive.imagetool.ImageTool(scan.isel(z=1), _in_manager=True),
+            index,
+            show=False,
+            source_spec=full_data(IselOperation(kwargs={"z": 1})),
+            source_state="stale",
+            source_auto_update=True,
+        )
+        # Observing the selected data only captures a checkpoint. The parent
+        # selection still controls updates, even after the child opens lazily.
+        manager._operations.observe(manager._child_node(uid))
+        controller = manager._workspace_controller
+        for path in (tmp_path / "live.itws", tmp_path / "hidden.itws"):
+            controller.saving._save_workspace_document(path)
+            graph = _current_workspace_manifest(path)["operation_graph"]
+            assert graph["entries"][uid]["recipe"] is None
+            attrs = _current_workspace_payload_attrs(path, f"0/childtools/{uid}")
+            assert attrs["manager_node_source_state"] == "stale"
+            assert attrs["manager_node_source_auto_update"] is True
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            child = manager._child_node(uid)
+            assert child.imagetool is None
+            assert child.source_state == "stale"
+            assert child.source_auto_update
+
+        manager.get_imagetool(uid)
+        manager.get_imagetool(0).slicer_area.replace_source_data(scan + 10)
+        assert child.source_state == "fresh"
+        xr.testing.assert_identical(child.current_source_data(), (scan + 10).isel(z=1))
+
+
 @pytest.mark.parametrize("explicit_id", [False, True])
 def test_workspace_reimport_keeps_replaced_filter_virtual(
     manager_context, tmp_path, monkeypatch, explicit_id

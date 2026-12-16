@@ -312,29 +312,52 @@ def _set_imagetool_provenance_attrs(
         attrs[key] = history
 
 
-def _reused_imagetool_manifest_attrs(
-    payload: list[list[dict[str, typing.Any]]], spec: ToolProvenanceSpec | None
+_IMAGETOOL_UPDATE_ATTRS = (
+    "manager_node_source_state",
+    "manager_node_source_auto_update",
+)
+
+
+def _workspace_node_manifest_attrs(
+    attrs: MutableMapping[typing.Any, typing.Any], *, graph_updates: bool
 ) -> list[list[dict[str, typing.Any]]]:
-    """Update history without decoding unrelated metadata or changing an older save."""
-    legacy_key = _serialization.encode_attr_key(
-        _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
-    )
+    """Keep new node payloads and the active manifest in agreement."""
+    if graph_updates:
+        for name in _IMAGETOOL_UPDATE_ATTRS:
+            attrs.pop(name, None)
+    return _workspace_manifest_attrs(attrs)
+
+
+def _reused_imagetool_manifest_attrs(
+    payload: list[list[dict[str, typing.Any]]],
+    spec: ToolProvenanceSpec | None,
+    *,
+    graph_updates: bool,
+) -> list[list[dict[str, typing.Any]]]:
+    """Update history and settings without decoding other attributes."""
+    obsolete = [
+        _serialization.encode_attr_key(
+            _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+        )
+    ]
+    if graph_updates:
+        obsolete.extend(map(_serialization.encode_attr_key, _IMAGETOOL_UPDATE_ATTRS))
     key = _serialization.encode_attr_key(
         _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
     )
     history = _imagetool_history_json(spec)
     expected = None if history is None else _serialization.encode_attr_value(history)
     current = None
-    has_legacy = False
+    has_obsolete = False
     for name, value in payload:
-        if name == legacy_key:
-            has_legacy = True
+        if name in obsolete:
+            has_obsolete = True
         elif name == key:
             current = value
-    if not has_legacy and current == expected:
+    if not has_obsolete and current == expected:
         return payload
 
-    updated = [item for item in payload if item[0] not in (legacy_key, key)]
+    updated = [item for item in payload if item[0] not in obsolete and item[0] != key]
     if expected is not None:
         updated.append([key, expected])
     return updated

@@ -1737,12 +1737,22 @@ class _WorkspaceSaver:
                         dataset = repaired
             return dataset
 
+        saved_entries = manifest.get("operation_graph", {}).get("entries", {})
         for entry in base_entries:
             uid = str(entry["uid"])
             node = self._manager._tool_graph.nodes.get(uid)
             if node is None:
                 continue
             kind = typing.cast("typing.Literal['imagetool', 'tool']", entry["kind"])
+            # Only the recipe in this save can restore a child's update settings.
+            # A checkpoint alone still relies on the original editor callback.
+            saved = saved_entries.get(uid)
+            graph_updates = (
+                kind == "imagetool"
+                and entry["parent_uid"] is not None
+                and saved is not None
+                and saved["recipe"] is not None
+            )
             previous = previous_entries.get(uid)
             previous_object_id = (
                 previous.get("payload_object_id") if previous is not None else None
@@ -1828,8 +1838,8 @@ class _WorkspaceSaver:
                     else None
                 )
                 if pending_attrs is not None:
-                    attrs_payload = workspace_format._workspace_manifest_attrs(
-                        pending_attrs
+                    attrs_payload = workspace_format._workspace_node_manifest_attrs(
+                        pending_attrs, graph_updates=graph_updates
                     )
                 else:
                     dataset = _serialize(uid)
@@ -1837,15 +1847,17 @@ class _WorkspaceSaver:
                         if not can_reuse_object:
                             continue
                     else:
-                        attrs_payload = workspace_format._workspace_manifest_attrs(
-                            dataset.attrs
+                        attrs_payload = workspace_format._workspace_node_manifest_attrs(
+                            dataset.attrs, graph_updates=graph_updates
                         )
                         serialized_datasets.append(dataset)
                         serialized_dataset_ids.add(id(dataset))
             if attrs_payload is not None:
                 if kind == "imagetool" and not needs_current_attrs:
                     attrs_payload = workspace_format._reused_imagetool_manifest_attrs(
-                        attrs_payload, node.persistence_provenance_spec
+                        attrs_payload,
+                        node.persistence_provenance_spec,
+                        graph_updates=graph_updates,
                     )
                 entry["payload_attrs"] = attrs_payload
 
@@ -1897,7 +1909,9 @@ class _WorkspaceSaver:
                         if dataset is None:
                             continue
                         entry["payload_attrs"] = (
-                            workspace_format._workspace_manifest_attrs(dataset.attrs)
+                            workspace_format._workspace_node_manifest_attrs(
+                                dataset.attrs, graph_updates=graph_updates
+                            )
                         )
                     if id(dataset) not in serialized_dataset_ids:
                         serialized_datasets.append(dataset)

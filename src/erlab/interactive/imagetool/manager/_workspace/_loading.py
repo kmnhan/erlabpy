@@ -1159,8 +1159,9 @@ class _WorkspaceLoader:
                         )
                         self._controller._drain_workspace_restore_events()
                         if backup is not None:
-                            # The rollback loaders can add or prune checkpoints while
-                            # rebuilding windows. Keep the original session intact.
+                            # A backup can reuse the rejected file's window IDs.
+                            # Restore its own settings and checkpoints.
+                            self._incoming_graph = previous_graph
                             self._manager._operations.discard_workspace()
                             try:
                                 self._restore_replaced_workspace_backup(backup)
@@ -1275,6 +1276,23 @@ class _WorkspaceLoader:
                     ds.attrs, parsed_provenance_spec
                 )
             saved_uid = self._workspace_saved_uid_from_dataset(ds)
+            # Replacing the output data can leave the editor callback in
+            # charge again. Seed it before import reassigns the window ID.
+            saved = (
+                self._incoming_graph.entries.get(saved_uid)
+                if parent_target is not None
+                and saved_uid is not None
+                and self._incoming_graph is not None
+                else None
+            )
+            if saved is not None and saved.recipe is not None:
+                auto_update = saved.auto
+                source_state = "stale" if saved.stale else "fresh"
+            else:
+                auto_update = bool(
+                    ds.attrs.get("manager_node_source_auto_update", False)
+                )
+                source_state = ds.attrs.get("manager_node_source_state", "fresh")
             kwargs: dict[str, typing.Any] = {
                 "uid": (
                     saved_uid
@@ -1293,13 +1311,8 @@ class _WorkspaceLoader:
                     parsed_source_binding if parsed_source_spec is None else None
                 ),
                 "output_id": ds.attrs.get("manager_node_output_id"),
-                "source_auto_update": bool(
-                    ds.attrs.get("manager_node_source_auto_update", False)
-                ),
-                "source_state": typing.cast(
-                    "_ManagedWindowNode._source_state_type",
-                    ds.attrs.get("manager_node_source_state", "fresh"),
-                ),
+                "source_auto_update": auto_update,
+                "source_state": source_state,
             }
             window_visible = _workspace_dataset_window_visible(ds, "itool")
             tool_kwargs: dict[str, typing.Any] = {

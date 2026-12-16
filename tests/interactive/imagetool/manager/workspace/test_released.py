@@ -3,6 +3,7 @@
 import gzip
 import pathlib
 
+import h5py
 import numpy as np
 import pytest
 import xarray as xr
@@ -17,6 +18,9 @@ from tests.interactive.imagetool.manager.helpers import (
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_manifest,
+    _current_workspace_manifest_entry,
+    _current_workspace_payload_attrs,
+    _edit_current_workspace_payload_attrs,
 )
 
 
@@ -382,6 +386,13 @@ def test_released_mesh_outputs_keep_accepted_values_until_refresh(
                 node = manager._child_node(uid)
                 assert node.parent_uid == editor
                 assert node.output_id == f"meshtool.{result}_output"
+                if path == saved:
+                    # These outputs still rely on the editor callback.
+                    attrs = _current_workspace_payload_attrs(
+                        path, f"0/childtools/{editor}/childtools/{uid}"
+                    )
+                    assert attrs["manager_node_source_state"] == "stale"
+                    assert attrs["manager_node_source_auto_update"] is False
                 assert node.provenance_spec.active_name == result
                 assert node.provenance_spec.replay_inputs[0].node_uid == root.uid
                 xr.testing.assert_allclose(node.current_public_data(), expected)
@@ -440,3 +451,175 @@ def test_released_mesh_outputs_keep_accepted_values_until_refresh(
             accept_dialog(node.show_source_update_dialog, accept_call=update_now)
             assert node.source_state == "fresh"
             xr.testing.assert_identical(node.current_public_data(), result)
+
+
+def _replace_mesh_outputs(manager, monkeypatch):
+    """Replace both saved callback outputs with results that follow the editor."""
+    (editor,) = manager._node_for_target(0)._childtool_indices
+    tool = manager.get_childtool(editor)
+    tool.update()
+    with monkeypatch.context() as patch:
+        patch.setattr(tool, "_prompt_existing_output_imagetool", lambda: "update")
+        tool._corr_itool()
+        tool._mesh_itool()
+    corrected, mesh = manager._child_node(editor)._childtool_indices
+    manager._child_node(corrected)._set_source_auto_update(True)
+    return editor, corrected, mesh
+
+
+def test_released_mesh_outputs_keep_independent_graph_update_settings(
+    manager_context, monkeypatch, qtbot, tmp_path
+) -> None:
+    original = _released_workspace(tmp_path, "v3.30.1-tool-output")
+    saved = tmp_path / "graph.itws"
+    with manager_context() as manager:
+        graph = _open(manager, original, associate=False)
+        editor, corr_uid, mesh_uid = _replace_mesh_outputs(manager, monkeypatch)
+        tool = manager.get_childtool(editor)
+        previous_mesh = tool._mesh
+        tool.feather_spin.setValue(0.0)
+        tool.update()
+        corrected, mesh = tool._corrected, tool._mesh
+        qtbot.waitUntil(lambda: not graph.is_stale(corr_uid))
+        assert graph.is_stale(mesh_uid)
+        assert not np.allclose(previous_mesh, mesh)
+
+        def output_attrs(uid):
+            return _current_workspace_payload_attrs(
+                saved, f"0/childtools/{editor}/childtools/{uid}"
+            )
+
+        def save_and_reopen(*, mesh_stale):
+            manager._workspace_controller.saving._save_workspace_document(saved)
+            entries = _current_workspace_manifest(saved)["operation_graph"]["entries"]
+            restored = _open(manager, saved)
+            for uid, auto, stale, expected in (
+                (corr_uid, True, False, corrected),
+                (mesh_uid, False, mesh_stale, previous_mesh if mesh_stale else mesh),
+            ):
+                attrs = output_attrs(uid)
+                assert "manager_node_source_state" not in attrs
+                assert "manager_node_source_auto_update" not in attrs
+                assert entries[uid]["recipe"] is not None
+                assert entries[uid]["auto"] is auto
+                assert entries[uid]["stale"] is stale
+                node = manager._child_node(uid)
+                assert node.source_auto_update is auto
+                assert node.source_state == ("stale" if stale else "fresh")
+                xr.testing.assert_identical(node.current_public_data(), expected)
+            return restored
+
+        graph = save_and_reopen(mesh_stale=True)
+        graph.refresh(mesh_uid)
+        graph = save_and_reopen(mesh_stale=False)
+
+        # Replacing the data drops the recipe. The editor callback takes over.
+        child = manager._child_node(corr_uid)
+        manager.get_imagetool(corr_uid).slicer_area.replace_source_data(corrected + 10)
+        assert not graph.has_recipe(corr_uid)
+        assert child.output_id == "meshtool.corrected_output"
+        assert child.source_auto_update
+        tool = manager.get_childtool(editor)
+        tool.feather_spin.setValue(1.0)
+        tool.update()
+        qtbot.waitUntil(lambda: child.current_public_data().identical(tool._corrected))
+        manager._workspace_controller.saving._save_workspace_document(saved)
+        attrs = output_attrs(corr_uid)
+        assert attrs["manager_node_source_state"] == "fresh"
+        assert attrs["manager_node_source_auto_update"] is True
+
+
+def test_hidden_mesh_output_keeps_updates_in_graph_free_exports(
+    manager_context, monkeypatch, tmp_path
+) -> None:
+    original = _released_workspace(tmp_path, "v3.30.1-tool-output")
+    saved = tmp_path / "hidden.itws"
+    with manager_context() as manager:
+        _open(manager, original, associate=False)
+        editor, uid, _ = _replace_mesh_outputs(manager, monkeypatch)
+        node_path = f"0/childtools/{editor}/childtools/{uid}"
+        manager.get_imagetool(uid).hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(saved)
+        entry = _current_workspace_manifest_entry(saved, node_path)
+        with h5py.File(saved, "r") as file:
+            attrs = file[entry["payload_path"]].attrs
+            assert "manager_node_source_state" not in attrs
+            assert "manager_node_source_auto_update" not in attrs
+
+        # Older files can contain an outdated copy beside the graph.
+        with _edit_current_workspace_payload_attrs(saved, node_path) as attrs:
+            attrs["manager_node_source_state"] = "stale"
+            attrs["manager_node_source_auto_update"] = False
+        _open(manager, saved)
+        node = manager._child_node(uid)
+        assert node.imagetool is None
+        controller.saving._save_workspace_document(saved)
+        current = _current_workspace_manifest_entry(saved, node_path)
+        assert current["payload_object_id"] == entry["payload_object_id"]
+        attrs = _current_workspace_payload_attrs(saved, node_path)
+        assert "manager_node_source_state" not in attrs
+        assert "manager_node_source_auto_update" not in attrs
+
+        # Import only the corrected output and its parents. The other copy
+        # has the same saved IDs, but its Auto setting is independent.
+        node._set_source_auto_update(False)
+        controller.saving._save_workspace_document(tmp_path / "manual.itws")
+        assert node.imagetool is None
+        attrs = _current_workspace_payload_attrs(tmp_path / "manual.itws", node_path)
+        assert "manager_node_source_state" not in attrs
+        assert "manager_node_source_auto_update" not in attrs
+        assert controller.loading._from_h5py_workspace_file(
+            saved,
+            _current_workspace_manifest(saved),
+            replace=False,
+            mark_dirty=True,
+            selected_paths={"0", f"0/childtools/{editor}", node_path},
+        )
+        (copy_editor,) = manager._node_for_target(1)._childtool_indices
+        (copy_uid,) = manager._child_node(copy_editor)._childtool_indices
+        child = manager._child_node(copy_uid)
+        assert child.source_auto_update
+        assert not node.source_auto_update
+        backup = controller.loading._workspace_replace_backup_for_load(saved)
+        try:
+            path = f"1/childtools/{copy_editor}/childtools/{copy_uid}/imagetool"
+            assert backup.tree is not None
+            attrs = backup.tree[path].attrs
+            assert attrs["manager_node_source_state"] == "fresh"
+            assert attrs["manager_node_source_auto_update"] is True
+        finally:
+            backup.close()
+        assert child.imagetool is None
+        exported = {}
+        controller.saving._serialize_workspace_node(
+            exported, child, "child", include_children=False
+        )
+        attrs = exported["child/imagetool"].attrs
+        assert attrs["manager_node_source_state"] == "fresh"
+        assert attrs["manager_node_source_auto_update"] is True
+
+
+def test_failed_replace_keeps_callback_settings_with_matching_window_ids(
+    manager_context, monkeypatch, tmp_path
+) -> None:
+    original = _released_workspace(tmp_path, "v3.30.1-tool-output")
+    incoming = tmp_path / "rejected.itws"
+    with manager_context() as manager:
+        _open(manager, original, associate=False)
+        _, uid, _ = _replace_mesh_outputs(manager, monkeypatch)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(incoming)
+        manifest = _current_workspace_manifest(incoming)
+        assert manifest["operation_graph"]["entries"][uid]["auto"]
+        manifest["nodes"][0]["current_revision_id"] = "missing"
+
+        graph = _open(manager, original, associate=False)
+        assert not graph.has_recipe(uid)
+        with pytest.raises(ValueError, match="revision"):
+            controller.loading._from_h5py_workspace_file(
+                incoming, manifest, replace=True, mark_dirty=False
+            )
+        restored = manager._child_node(uid)
+        assert restored.source_state == "stale"
+        assert not restored.source_auto_update
