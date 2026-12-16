@@ -1518,6 +1518,84 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
                 assert isinstance(failure, OSError)
 
 
+def test_native_file_load_editor_preserves_and_edits_explicit_chunks(
+    qtbot, accept_dialog, manager_context, monkeypatch, tmp_path, request
+) -> None:
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        dims=("x", "y"),
+        coords={"x": np.arange(4), "y": np.arange(6)},
+        name="scan",
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    original = {"engine": "h5netcdf", "chunks": {"x": 1}}
+    edited = {"engine": "h5netcdf", "chunks": {"x": 2}}
+
+    with manager_context() as manager:
+        option = "io/dask/compute_threshold"
+        previous = erlab.interactive.options[option]
+        request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+        erlab.interactive.options[option] = 0
+        reader = _MultiFileHandler(manager, [path], xr.open_dataarray, original)
+        with qtbot.waitSignal(reader.sigFinished, timeout=10000):
+            reader.start()
+        node = manager._node_for_target(0)
+        manager._set_metadata_node(node)
+        controller = manager._provenance_edit_controller
+        monkeypatch.setattr(
+            controller,
+            "_show_failed",
+            lambda title, exc: pytest.fail(f"{title}: {exc}"),
+        )
+        graph = manager._operations.graph
+        initial = graph.source_revision(node.uid)
+        row = next(
+            row for row in node.derivation_display_rows if row.application_id == initial
+        )
+
+        def check_loader(dialog: _FileLoadEditDialog, expected) -> None:
+            assert dialog.loader_options.checked_filter()[1:] == (
+                xr.open_dataarray,
+                expected,
+            )
+
+        monkeypatch.setattr(
+            manager._extensions,
+            "file_loaders",
+            lambda *_args: pytest.fail("Unexpected extension search for a graph load"),
+        )
+        accept_dialog(
+            lambda: controller.edit_row(row),
+            pre_call=lambda dialog: check_loader(dialog, original),
+        )
+        assert graph.source_revision(node.uid) == initial
+        assert node.current_source_data().chunks == ((1, 1, 1, 1), (6,))
+
+        def edit_chunks(dialog: _FileLoadEditDialog) -> None:
+            check_loader(dialog, original)
+            dialog.kwargs_edit.setText("engine='h5netcdf', chunks={'x': 2}")
+
+        accept_dialog(
+            lambda: controller.edit_file_load_source(node, path), pre_call=edit_chunks
+        )
+        updated = graph.source_revision(node.uid)
+        assert updated != initial
+        load = graph.revision(updated).producer
+        assert isinstance(load, FileLoad)
+        assert load.call.kwargs == edited
+        result = node.current_source_data()
+        assert result.chunks == ((2, 2), (6,))
+        xr.testing.assert_identical(result.compute(), scan)
+
+        accept_dialog(
+            lambda: controller.edit_file_load_source(node, path),
+            pre_call=lambda dialog: check_loader(dialog, edited),
+            accept_call=lambda dialog: dialog.reject(),
+        )
+        assert graph.source_revision(node.uid) == updated
+
+
 @pytest.mark.parametrize("route", ["live_details", "branch_details", "branch_history"])
 def test_file_details_edits_only_the_interpolation_file_load_owner(
     qtbot, manager_context, monkeypatch, tmp_path, route

@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import gc
 import pathlib
 import types
@@ -23,6 +24,7 @@ import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 from erlab._provenance import ProvenanceGraph
 from erlab._provenance._files import (
     _deserialize_loader_kwargs,
+    _load_provenance_from_file_details,
     _serialize_loader_kwargs,
 )
 from erlab._provenance._model import (
@@ -147,6 +149,102 @@ def test_file_load_edit_dialog_uses_loader_options_widget(qtbot) -> None:
         "engine": "h5netcdf",
         "chunks": {"x": 1},
     }
+
+
+@pytest.mark.parametrize(
+    "settings", [{}, {"chunks": {}}, {"chunks": "auto"}, {"chunks": {"x": 2}}]
+)
+def test_file_load_editor_matches_engine_and_keeps_chunk_settings(qtbot, settings):
+    kwargs = {"engine": "h5netcdf", **settings}
+    spec = _load_provenance_from_file_details(
+        pathlib.Path("scan.h5"),
+        (xr.open_dataarray, kwargs, FileDataSelection(kind="dataarray")),
+    )
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    choices = {
+        "Other": (xr.open_dataarray, {"engine": "zarr", "chunks": "auto"}),
+        "Generic": (xr.open_dataarray, {}),
+        "HDF5": (xr.open_dataarray, {"engine": "h5netcdf", "chunks": "auto"}),
+    }
+    dialog = provenance_edit_files._FileLoadEditDialog(
+        spec.file_load_source,
+        parent,
+        file_loaders=lambda _path: choices,
+    )
+    qtbot.addWidget(dialog)
+    assert dialog.loader_options.checked_filter() == ("HDF5", xr.open_dataarray, kwargs)
+    assert choices["HDF5"][1]["chunks"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("loader", "selection"),
+    [
+        (xr.open_dataarray, FileDataSelection(kind="dataarray")),
+        (xr.open_dataset, FileDataSelection(kind="dataset_variable", value="signal")),
+        (
+            xr.open_datatree,
+            FileDataSelection(kind="datatree_variable", value=("/run", "signal")),
+        ),
+    ],
+)
+def test_graph_file_load_keeps_recorded_reader_outside_open_menu(
+    qtbot, loader, selection
+):
+    kwargs = {"chunks": {"x": 2}}
+    spec = _load_provenance_from_file_details(
+        pathlib.Path("scan.nc"), (loader, kwargs, selection)
+    )
+    source = spec.file_load_source
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    dialog = provenance_edit_files._FileLoadEditDialog(source, parent, graph_load=True)
+    qtbot.addWidget(dialog)
+    assert dialog.loader_options.checked_filter()[1:] == (loader, kwargs)
+    dialog.path_edit.setText("moved.nc")
+    edited = dialog.provenance_spec(active_name="scan", replay_steps=())
+    assert edited.file_load_source.replay_call == source.replay_call
+    if loader is not xr.open_dataarray:
+        assert len(dialog.loader_options._valid_loaders) == 1
+
+
+def test_graph_file_load_filters_choices_during_path_edits(qtbot, example_loader):
+    plugin = example_loader()
+    kwargs = {"engine": "h5netcdf", "chunks": {"x": 2}}
+    spec = _load_provenance_from_file_details(
+        pathlib.Path("scan.h5"),
+        (xr.open_dataarray, kwargs, FileDataSelection(kind="dataarray")),
+    )
+
+    def file_loaders(path):
+        choices = {"Plugin": (plugin.load, {}), "Dataset": (xr.load_dataset, {})}
+        if path.suffix == ".h5":
+            choices["HDF5"] = (
+                xr.open_dataarray,
+                {"engine": "h5netcdf", "chunks": "auto"},
+            )
+        if path.suffix == ".ibw":
+            choices["Igor"] = (xr.load_dataarray, {"engine": "erlab-igor"})
+        return choices
+
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    dialog = provenance_edit_files._FileLoadEditDialog(
+        spec.file_load_source,
+        parent,
+        graph_load=True,
+        file_loaders=file_loaders,
+    )
+    qtbot.addWidget(dialog)
+    assert list(dialog.loader_options._valid_loaders) == ["HDF5"]
+    dialog.kwargs_edit.setText("engine='h5netcdf', chunks={'x': 3}")
+    for name in ("moved", "moved.h5"):
+        dialog.path_edit.setText(name)
+        assert len(dialog.loader_options._valid_loaders) == 1
+        assert dialog.loader_options.checked_filter()[2]["chunks"] == {"x": 3}
+    dialog.path_edit.setText("moved.ibw")
+    assert list(dialog.loader_options._valid_loaders) == ["Igor"]
+    assert dialog.loader_options.checked_filter()[2] == {"engine": "erlab-igor"}
 
 
 def test_file_load_edit_dialog_falls_back_to_unfiltered_loaders(
@@ -353,6 +451,58 @@ def test_file_load_edit_dialog_does_not_substitute_for_missing_extension_loader(
         )
 
 
+def test_unavailable_file_loader_stops_edit_before_replay(qtbot, monkeypatch, tmp_path):
+    path = tmp_path / "scan.h5"
+    spec = _manager_replay_file_spec(path)
+    node = _fake_edit_node(spec)
+    controller = _fake_edit_controller(node)
+    qtbot.addWidget(controller._manager)
+    reasons = []
+    monkeypatch.setattr(controller, "_show_unavailable", reasons.append)
+    monkeypatch.setattr(
+        controller, "_show_failed", lambda title, exc: pytest.fail(f"{title}: {exc}")
+    )
+    controller._manager._available_file_loaders = lambda _path: {
+        "Other": (xr.load_dataset, {})
+    }
+    row = next(
+        row
+        for row in spec.display_rows()
+        if row.edit_ref is not None and row.edit_ref.kind == "file_load"
+    )
+    controller.edit_row(row)
+    controller.edit_file_load_source(node, path)
+    assert len(reasons) == 2
+    assert all("xarray.load_dataarray" in reason for reason in reasons)
+    assert node.displayed_provenance_spec == spec
+
+
+def test_loader_disappears_during_path_edit(qtbot):
+    spec = _manager_replay_file_spec(pathlib.Path("scan.h5"))
+    choices = {"HDF5": (xr.load_dataarray, {"engine": "h5netcdf"})}
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    dialog = provenance_edit_files._FileLoadEditDialog(
+        spec.file_load_source, parent, file_loaders=lambda _path: choices.copy()
+    )
+    qtbot.addWidget(dialog)
+    dialog.kwargs_edit.setText("engine='h5netcdf', mask_and_scale=False")
+    ok = dialog.button_box.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+    saved = choices.pop("HDF5")
+    dialog.path_edit.setText("moved")
+    assert not ok.isEnabled()
+    assert not dialog.loader_options.isEnabled()
+    choices["Other"] = (xr.load_dataset, {})
+    dialog.path_edit.setText("moved.h5")
+    assert not ok.isEnabled()
+    assert not dialog.batch_note.isHidden()
+    choices.clear()
+    choices["HDF5"] = saved
+    dialog.path_edit.setText("replacement.h5")
+    assert ok.isEnabled()
+    assert dialog.loader_options.checked_filter()[2]["mask_and_scale"] is False
+
+
 def test_missing_extension_loader_provenance_is_not_editable(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -525,6 +675,12 @@ def test_file_load_edit_dialog_allows_loader_change(
     assert replay_call.target == "example"
     assert replay_call.kwargs == {"single": True}
     assert replay_call.selection == FileDataSelection(kind="dataarray")
+
+    node = _fake_edit_node(spec)
+    controller = _fake_edit_controller(node)
+    qtbot.addWidget(controller._manager)
+    with pytest.raises(ValueError, match="file selection"):
+        controller._file_load_change(node, "recorded", spec)
 
 
 def test_file_load_edit_dialog_updates_loader_options_for_replacement_path(
@@ -716,6 +872,66 @@ def test_file_load_edit_dialog_batch_targets_and_path_mapping(
     item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
     multi_suffix_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
     assert dialog.selected_batch_peers() == ()
+
+
+def test_file_load_batch_limits_only_shared_graph_loaders(qtbot, example_loader):
+    spec = _manager_replay_file_spec(pathlib.Path("scan.h5"))
+    peer_path = pathlib.Path("peer.h5")
+    peer_spec = _load_provenance_from_file_details(
+        peer_path,
+        (
+            xr.load_dataarray,
+            {"engine": "h5netcdf"},
+            FileDataSelection(kind="dataarray"),
+        ),
+    )
+    peer = provenance_edit_files._FileLoadBatchPeer(
+        node=_fake_edit_node(peer_spec, uid="peer"),
+        scope="display",
+        spec=peer_spec,
+        original_path=peer_path,
+        loader_summary="xarray.load_dataarray",
+        revision_id="recorded",
+    )
+    path_only = dataclasses.replace(
+        peer, node=_fake_edit_node(peer_spec, uid="other"), preserve_loader=True
+    )
+    plugin = example_loader()
+    choices = {
+        "HDF5": (xr.load_dataarray, {"engine": "h5netcdf"}),
+        "Plugin": (plugin.load, {}),
+        "Dataset": (xr.load_dataset, {}),
+    }
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    dialog = provenance_edit_files._FileLoadEditDialog(
+        spec.file_load_source,
+        parent,
+        batch_peers=(peer, path_only),
+        file_loaders=lambda _path: choices,
+    )
+    qtbot.addWidget(dialog)
+    group = dialog.loader_options._button_group
+    ok = dialog.button_box.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+    dialog.loader_options.check_filter("Plugin")
+    assert ok.isEnabled()
+    dialog.batch_apply_check.setChecked(True)
+    assert [button.isEnabled() for button in group.buttons()] == [True, False, False]
+    assert not ok.isEnabled()
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    item = dialog.batch_peer_tree.topLevelItem(0)
+    item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+    assert dialog.selected_batch_peers() == (path_only,)
+    assert ok.isEnabled()
+    assert all(button.isEnabled() for button in group.buttons())
+    item.setCheckState(0, QtCore.Qt.CheckState.Checked)
+    dialog.loader_options.check_filter("HDF5")
+    assert ok.isEnabled()
+    assert (
+        dialog.peer_provenance_spec(peer).file_load_source.replay_call
+        == peer_spec.file_load_source.replay_call
+    )
 
 
 def test_file_load_edit_dialog_batch_manual_path_override(

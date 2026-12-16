@@ -70,7 +70,10 @@ from erlab.interactive.imagetool._provenance._trust import (
 from erlab.interactive.imagetool.manager._extensions._dialogs import (
     _ExtensionParameterDialog,
 )
-from erlab.interactive.imagetool.manager._operation_graph import _describe_file_load
+from erlab.interactive.imagetool.manager._operation_graph import (
+    _describe_file_load,
+    _file_loaders_for_selection,
+)
 from erlab.interactive.imagetool.manager._provenance_edit._editors import (
     _NATIVE_TERMINAL_CURRENT_DATA_EDITORS,
     _ConcatOperationEditDialog,
@@ -84,6 +87,7 @@ from erlab.interactive.imagetool.manager._provenance_edit._files import (
     _file_not_found_path_from_exception,
     _FileLoadBatchPeer,
     _FileLoadEditDialog,
+    _FileLoaderUnavailableError,
     _iter_exception_chain,
     _loader_summary,
     _missing_source_file_error_from_exception,
@@ -2875,8 +2879,14 @@ class _ProvenanceEditController:
         source = candidate.file_load_source
         if source is None or source.replay_call is None:
             raise RuntimeError("Selected loader cannot be replayed")
+        call = source.replay_call
+        target = call.target.replace(":", ".")
+        if call.kind != "callable" or target not in _file_loaders_for_selection(
+            call.selection
+        ):
+            raise ValueError("The selected loader cannot replay this file selection.")
         return self._manager._operations.graph.file_load_change(
-            node.uid, revision_id, source.path, source.replay_call
+            node.uid, revision_id, source.path, call
         )
 
     def _edit_file_load_spec(
@@ -2903,14 +2913,25 @@ class _ProvenanceEditController:
         }
         if file_revision is not None:
             native_displays[node.uid] = graph.current_revision(node.uid)
-        dialog = _FileLoadEditDialog(
-            spec.file_load_source,
-            self._manager,
-            batch_peers=batch_peers,
-            batch_apply_default=batch_apply_default,
-            checked_batch_peer_ids=checked_batch_peer_ids,
-            file_loaders=self._manager._available_file_loaders,
-        )
+        try:
+            dialog = _FileLoadEditDialog(
+                spec.file_load_source,
+                self._manager,
+                graph_load=file_revision is not None,
+                batch_peers=batch_peers,
+                batch_apply_default=batch_apply_default,
+                checked_batch_peer_ids=checked_batch_peer_ids,
+                # Graph edits never use extension loaders. Do not read extension
+                # scripts while the user types a replacement path.
+                file_loaders=(
+                    None
+                    if file_revision is not None
+                    else self._manager._available_file_loaders
+                ),
+            )
+        except _FileLoaderUnavailableError as exc:
+            self._show_unavailable(str(exc))
+            return
         if dialog.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
         while True:

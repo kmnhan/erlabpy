@@ -184,6 +184,9 @@ display filter. A standalone export still includes the full history.
 Section 50 prevents Reload from combining variables read from different
 versions of one file. If the versions disagree, the Manager keeps the
 previous result and the user can retry.
+Section 51 keeps explicit chunk sizes when you edit File Load from
+History or File Details. The editor limits the choices to readers that
+can return the recorded array or named variable.
 
 ## Milestones
 
@@ -2458,6 +2461,42 @@ Manager dependencies, file relinking, console calculations and all 12
 released workspace cases. Qt tests used PyQt6. CI covers both bindings.
 Ruff, mypy, package imports, the test partition and 345 local links passed.
 
+### 51. File Load editing
+
+Open an HDF5 scan with `chunks={"x": 1}` and edit File Load. The
+[editor](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_files.py)
+used to report that the loader was unavailable because the Open menu
+suggested `chunks="auto"`. The editor now matches the reader and engine
+separately from the chunk settings. Explicit sizes, automatic sizes,
+an empty mapping and an omitted argument keep their distinct meanings.
+Accepting the same settings keeps the same revision.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+uses the same selection rule for graph edits and for file origins from
+older records. A Dataset variable keeps its name. A DataTree variable
+also keeps its group path. If the Open menu lacks the recorded reader,
+the editor can use that exact function from the graph's built-in readers.
+It does not import a function named by a workspace.
+
+When editing an older load, you can still select an enabled extension.
+If checked graph rows will share the loader, the editor disables
+incompatible choices. Rows that only change their path keep their own
+loader. When the recorded loader is unavailable, the
+[controller](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
+explains how to enable it or open the file separately. Opening a graph
+edit and typing a path require no scan reads or extension script checks.
+
+The [Manager test](../../tests/interactive/imagetool/manager/provenance/test_operation_editing.py)
+reproduced the original error. After the change, editing a four-row array
+from one to two rows per chunk kept it lazy and preserved its values.
+The [dialog tests](../../tests/interactive/imagetool/manager/provenance/test_editor_foundations.py)
+cover replacement paths, loader availability and mixed batches.
+
+**Verification.** All 2,482 local cases passed. They covered graph
+replay, editing, relinking, dependencies, extensions and released
+workspaces. Qt tests used PyQt6. CI covers both bindings. Ruff, mypy,
+package imports, the test partition and 350 local plan links passed.
+
 ### Remaining compatibility work
 
 File and tool descriptions, released scripts with inline selections and
@@ -2486,9 +2525,6 @@ shows it is insufficient.
 
 Track these findings separately from the remaining ports.
 
-- **File Load editor (next).** Match recorded loaders with explicit chunk sizes.
-  Offer only choices the graph can apply. Explain how to proceed when the
-  selected loader is unavailable. Check both cases when editing File Load.
 - **Numerical limits.** Keep `chunks="auto"` automatic. Distinguish differences
   due to automatic chunk selection, integer conversion above 2⁵³ or small
   filter rounding from a change in the operation, input or explicit settings.

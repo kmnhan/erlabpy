@@ -93,6 +93,28 @@ def _layout_input(revision: DataRevision) -> str | None:
     return None
 
 
+# A File Load edit keeps the recorded array or named variable selection.
+_FILE_LOADERS_BY_SELECTION = {
+    kind: {
+        target: loader
+        for target, loader in _SUPPORTED_CALLABLE_LOADERS.items()
+        if target.endswith(suffix)
+    }
+    for kind, suffix in (
+        ("dataarray", "_dataarray"),
+        ("dataset_variable", "_dataset"),
+        ("datatree_variable", "_datatree"),
+    )
+}
+
+
+def _file_loaders_for_selection(
+    selection: FileDataSelection,
+) -> Mapping[str, Callable[..., typing.Any]]:
+    """Return the graph readers that can keep this selection unchanged."""
+    return _FILE_LOADERS_BY_SELECTION.get(selection.kind, {})
+
+
 def _file_loader(call: FileReplayCall) -> _LoadFunc:
     """Only a built-in single-file loader can supply a verified native origin."""
     loader = _SUPPORTED_CALLABLE_LOADERS.get(call.target.replace(":", "."))
@@ -326,25 +348,17 @@ class _ManagedOperations:
         if source is None or not source.path or (call := source.replay_call) is None:
             return None
         target = call.target.replace(":", ".")
-        if call.kind != "callable" or target not in _SUPPORTED_CALLABLE_LOADERS:
+        if call.kind != "callable":
             return None
         if call.selection.kind == "parsed_index":
             # Only a one-array loader has an unambiguous index without reading
             # the file again. A Dataset needs its original variable name.
-            if (
-                target not in {"xarray.load_dataarray", "xarray.open_dataarray"}
-                or call.selection.value != 0
-            ):
+            if call.selection.value != 0:
                 return None
             call = call.model_copy(
                 update={"selection": FileDataSelection(kind="dataarray")}
             )
-        expected = {
-            "dataarray": "dataarray",
-            "dataset": "dataset_variable",
-            "datatree": "datatree_variable",
-        }
-        if call.selection.kind != expected.get(target.rsplit("_", 1)[-1]):
+        if target not in _file_loaders_for_selection(call.selection):
             return None
         return FileLoad(self.graph.file_source(source.path), call)
 
