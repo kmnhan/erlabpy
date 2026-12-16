@@ -11977,7 +11977,7 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
         qtbot.wait(child._MANAGER_NOTIFY_DELAY_MS + 50)
         manager._flush_idle_work(force=True)
         manager._flush_idle_work(force=True)
-        manager._details_refresh_queue.flush()
+        qtbot.wait_until(lambda: not manager._details_refresh_queue._pending_uids)
         metadata_updates: list[str] = []
         original_set_metadata_node = manager._set_metadata_node
 
@@ -12038,8 +12038,7 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
         qtbot.wait_until(
             lambda: (
                 bool(metadata_updates)
-                and not manager._details_refresh_queue.pending_uids
-                and not manager._details_refresh_queue.is_active()
+                and not manager._details_refresh_queue._pending_uids
             ),
             timeout=2000,
         )

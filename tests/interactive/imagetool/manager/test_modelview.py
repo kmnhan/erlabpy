@@ -58,6 +58,7 @@ from tests.interactive.imagetool.manager.helpers import (
     metadata_detail_map,
     select_child_tool,
     select_tools,
+    wait_for_idle_work,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,7 @@ def test_details_refresh_queue_ignores_superseded_idle_request(qtbot) -> None:
         lambda pending: flushed.append(set(pending)),
         idle_scheduler=lambda _key, callback: idle_callbacks.append(callback),
     )
-    queue.set_interval(1)
+    queue._timer.setInterval(1)
 
     queue.schedule("node")
     qtbot.wait_until(lambda: len(idle_callbacks) == 1)
@@ -81,23 +82,13 @@ def test_details_refresh_queue_ignores_superseded_idle_request(qtbot) -> None:
     queue.schedule("node")
     stale_callback()
     assert flushed == []
-    assert queue.pending_uids == {"node"}
+    assert queue._timer.isActive()
 
     qtbot.wait_until(lambda: len(idle_callbacks) == 1)
     idle_callbacks.pop()()
 
     assert flushed == [{"node"}]
-    assert not queue.pending_uids
-
-    direct_flushed: list[set[str]] = []
-    direct_parent = QtCore.QObject()
-    direct_queue = _ManagerDetailsRefreshQueue(
-        direct_parent,
-        lambda pending: direct_flushed.append(set(pending)),
-    )
-    direct_queue.set_interval(1)
-    direct_queue.schedule("direct-node")
-    qtbot.wait_until(lambda: direct_flushed == [{"direct-node"}])
+    assert not queue._timer.isActive()
 
 
 def _dependency_tracker(graph: types.SimpleNamespace) -> _ManagerDependencyTracker:
@@ -1768,7 +1759,6 @@ def test_childtool_info_changed_debounces_manager_details_refresh(
             original_set_metadata_node(node)
 
         monkeypatch.setattr(manager, "_set_metadata_node", _record_metadata_rebuild)
-        manager._details_refresh_queue.set_interval(1)
         child_node = manager._child_node(uid)
         tool._info_text = "updated child info"
         child_node._handle_tool_info_changed()
@@ -1779,10 +1769,10 @@ def test_childtool_info_changed_debounces_manager_details_refresh(
 
         assert "updated child info" not in manager.text_box.toPlainText()
         assert metadata_updates == []
-        assert manager._interaction_gate.pending_keys.count(("node-change", uid)) == 1
+        assert manager._interaction_gate.has_work(("node-change", uid))
         manager._flush_idle_work(force=True)
         assert metadata_updates == []
-        assert manager._details_refresh_queue.pending_uids == {uid}
+        assert manager._details_refresh_queue._timer.isActive()
         qtbot.wait_until(lambda: metadata_updates == [uid], timeout=1000)
         assert metadata_updates == [uid]
         assert "updated child info final" in manager.text_box.toPlainText()
@@ -2466,9 +2456,9 @@ def test_tool_input_change_reindexes_and_refreshes_dependency_metadata(
         )
         tool.set_script_inputs((rebound_input,), primary_input="data")
 
-        assert ("node-change", uid) in manager._interaction_gate.pending_keys
+        assert manager._interaction_gate.has_work(("node-change", uid))
         manager._flush_idle_work(force=True)
-        manager._details_refresh_queue.flush()
+        qtbot.wait_until(lambda: not manager._details_refresh_queue._pending_uids)
 
         assert manager.dependency_status_for_uid(uid) == "current"
         assert uid not in manager._dependency_tracker.dependent_uids(first_source.uid)
@@ -2901,7 +2891,7 @@ def test_manager_idle_queue_deduplicates_and_waits_for_idle(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         calls: list[str] = []
 
         manager._interaction_gate.note_activity()
@@ -2909,9 +2899,9 @@ def test_manager_idle_queue_deduplicates_and_waits_for_idle(
         manager._queue_idle_work(("test", "work"), lambda: calls.append("new"))
 
         assert calls == []
-        assert manager._interaction_gate.pending_keys == (("test", "work"),)
+        assert tuple(manager._interaction_gate._pending_work) == (("test", "work"),)
         qtbot.wait_until(lambda: calls == ["new"], timeout=1000)
-        assert manager._interaction_gate.pending_keys == ()
+        assert not manager._interaction_gate._pending_work
 
 
 def test_manager_idle_queue_stops_when_activity_resumes(
@@ -2931,12 +2921,12 @@ def test_manager_idle_queue_stops_when_activity_resumes(
         manager._queue_idle_work(("test", "second"), lambda: calls.append("second"))
 
         qtbot.wait_until(lambda: calls == ["first"], timeout=1000)
-        assert manager._interaction_gate.pending_keys == (("test", "second"),)
+        assert tuple(manager._interaction_gate._pending_work) == (("test", "second"),)
 
         manager._flush_idle_work(force=True)
 
         assert calls == ["first", "second"]
-        assert manager._interaction_gate.pending_keys == ()
+        assert not manager._interaction_gate._pending_work
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["idle", "forced"])
@@ -2965,7 +2955,7 @@ def test_manager_work_batch_defers_replaced_work(
                 gate._run_pending_work()
 
         if forced:
-            gate.set_quiet_interval(60_000)
+            gate._quiet_timer.setInterval(60_000)
             manager._interaction_gate.note_activity()
         manager._queue_idle_work(("test", "first"), replace_second_callback)
         manager._queue_idle_work(
@@ -2976,12 +2966,12 @@ def test_manager_work_batch_defers_replaced_work(
         flush_batch()
 
         assert calls == ["first"]
-        assert gate.pending_keys == (("test", "second"),)
+        assert tuple(gate._pending_work) == (("test", "second"),)
 
         flush_batch()
 
         assert calls == ["first", "new"]
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
 
 def test_manager_idle_batch_does_not_snapshot_full_backlog(
@@ -3007,11 +2997,11 @@ def test_manager_idle_batch_does_not_snapshot_full_backlog(
         gate._run_pending_work()
 
         assert calls == ["first", "second"]
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
         manager._queue_idle_work(("test", "discarded"), pytest.fail)
         gate.discard_work(("test", "discarded"))
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
         def discard_remaining_work() -> None:
             calls.append("discard")
@@ -3023,7 +3013,7 @@ def test_manager_idle_batch_does_not_snapshot_full_backlog(
         gate._run_pending_work()
 
         assert calls == ["first", "second", "discard"]
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["idle", "forced"])
@@ -3052,7 +3042,7 @@ def test_manager_work_batch_defers_same_callback_replacement(
                 gate._run_pending_work()
 
         if forced:
-            gate.set_quiet_interval(60_000)
+            gate._quiet_timer.setInterval(60_000)
             manager._interaction_gate.note_activity()
         manager._queue_idle_work(("test", "first"), replace_second_callback)
         manager._queue_idle_work(("test", "second"), second_callback)
@@ -3060,12 +3050,12 @@ def test_manager_work_batch_defers_same_callback_replacement(
         flush_batch()
 
         assert calls == ["first"]
-        assert gate.pending_keys == (("test", "second"),)
+        assert tuple(gate._pending_work) == (("test", "second"),)
 
         flush_batch()
 
         assert calls == ["first", "second"]
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
 
 def test_manager_idle_queue_perf_timing_logs(
@@ -3134,16 +3124,8 @@ def test_childtool_data_changed_deduplicates_descendant_refresh(
         assert manager._workspace_state.dirty_data == {uid}
         assert propagated_uids == []
         assert refreshed_uids == []
-        assert (
-            manager._interaction_gate.pending_keys.count(
-                ("snapshot-token-refresh", uid)
-            )
-            == 1
-        )
-        assert (
-            manager._interaction_gate.pending_keys.count(("tool-data-refresh", uid))
-            == 1
-        )
+        assert manager._interaction_gate.has_work(("snapshot-token-refresh", uid))
+        assert manager._interaction_gate.has_work(("tool-data-refresh", uid))
 
         manager._flush_idle_work(force=True)
 
@@ -3171,10 +3153,7 @@ def test_childtool_update_burst_rebuilds_selected_details_once(
             timeout=5000,
         )
         select_child_tool(manager, uid)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
 
         metadata_updates: list[str] = []
         original_set_metadata_node = manager._set_metadata_node
@@ -3189,7 +3168,6 @@ def test_childtool_update_burst_rebuilds_selected_details_once(
             "_propagate_source_change_from_uid",
             lambda _uid: None,
         )
-        manager._interaction_gate.set_quiet_interval(60_000)
         manager._interaction_gate.note_activity()
 
         child_node = manager._child_node(uid)
@@ -3202,10 +3180,9 @@ def test_childtool_update_burst_rebuilds_selected_details_once(
         manager._flush_idle_work(force=True)
         manager._flush_idle_work(force=True)
         assert metadata_updates == []
-        assert manager._details_refresh_queue.pending_uids == {uid}
+        assert manager._details_refresh_queue._timer.isActive()
 
-        manager._details_refresh_queue.flush()
-        assert metadata_updates == [uid]
+        qtbot.wait_until(lambda: metadata_updates == [uid])
 
 
 def test_manager_interaction_gate_tracks_key_and_editor_focus_events(
@@ -3215,7 +3192,7 @@ def test_manager_interaction_gate_tracks_key_and_editor_focus_events(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         key_event = QtGui.QKeyEvent(
             QtCore.QEvent.Type.KeyPress,
             QtCore.Qt.Key.Key_A,
@@ -3263,7 +3240,7 @@ def test_manager_interaction_gate_waits_for_mouse_button_release(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3276,7 +3253,9 @@ def test_manager_interaction_gate_waits_for_mouse_button_release(
 
         assert manager._interaction_gate.is_active
         assert calls == []
-        assert manager._interaction_gate.pending_keys == (("test", "mouse-hold"),)
+        assert tuple(manager._interaction_gate._pending_work) == (
+            ("test", "mouse-hold"),
+        )
 
         qtbot.mouseRelease(spin, QtCore.Qt.MouseButton.LeftButton)
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
@@ -3290,7 +3269,7 @@ def test_manager_interaction_gate_waits_for_double_click_release(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3340,7 +3319,7 @@ def test_manager_interaction_gate_keeps_hold_until_outside_release(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3391,7 +3370,7 @@ def test_manager_interaction_gate_cancels_lost_mouse_hold(
     cancel_event_type: QtCore.QEvent.Type,
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3426,7 +3405,7 @@ def test_manager_interaction_gate_releases_hold_with_registered_window(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         held_root = QtWidgets.QWidget()
         held_spin = QtWidgets.QSpinBox(held_root)
         unrelated_root = QtWidgets.QWidget()
@@ -3466,7 +3445,7 @@ def test_manager_interaction_gate_releases_hold_when_window_is_deleted(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         held_root = QtWidgets.QWidget()
         held_spin = QtWidgets.QSpinBox(held_root)
         qtbot.addWidget(held_root)
@@ -3502,7 +3481,7 @@ def test_manager_interaction_gate_tracks_each_pressed_mouse_button(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3658,12 +3637,11 @@ def test_childtool_info_changed_for_unselected_node_keeps_visible_details(
         select_tools(manager, [0])
         manager._update_info()
         visible_html = manager.text_box.toHtml()
-        manager._details_refresh_queue.set_interval(1)
 
         tool.emit_info_text("updated child info")
 
-        assert manager._details_refresh_queue.pending_uids == frozenset()
-        assert not manager._details_refresh_queue.is_active()
+        wait_for_idle_work(qtbot, manager)
+        assert not manager._details_refresh_queue._timer.isActive()
         assert manager.text_box.toHtml() == visible_html
         assert "updated child info" not in manager.text_box.toPlainText()
 

@@ -42,6 +42,10 @@ logger = logging.getLogger(__name__)
 CONSOLE_HELPER_OFFSET = 2.5
 
 
+def wait_for_idle_work(qtbot, manager: ImageToolManager) -> None:
+    qtbot.wait_until(lambda: not manager._interaction_gate._pending_work, timeout=5000)
+
+
 def activate_widget_shortcut(widget: QtWidgets.QWidget, sequence: str) -> None:
     for shortcut in widget.findChildren(QtWidgets.QShortcut):
         if shortcut.parent() is not widget:

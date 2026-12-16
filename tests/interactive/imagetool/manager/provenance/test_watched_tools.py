@@ -41,6 +41,7 @@ from tests.interactive.imagetool.manager.helpers import (
     select_metadata_rows,
     select_tools,
     trigger_menu_action,
+    wait_for_idle_work,
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _assert_tool_results_stored_once,
@@ -2639,7 +2640,7 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
 
         qtbot.wait_until(lambda: task not in _denoise_coordinator()._tasks)
         if completion != "finish":
-            qtbot.wait_until(lambda: not manager._interaction_gate.pending_keys)
+            wait_for_idle_work(qtbot, manager)
             assert len(calls) == 2
             assert not tool._busy
             assert tool._denoise_task is None

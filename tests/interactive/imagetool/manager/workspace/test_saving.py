@@ -5810,7 +5810,7 @@ def test_manager_offload_to_workspace_saves_dirty_workspace_before_rebind(
             updated, auto_compute=False, emit_edited=True
         )
         uid = manager._tool_graph.root_wrappers[0].uid
-        assert ("snapshot-token-refresh", uid) in manager._interaction_gate.pending_keys
+        assert manager._interaction_gate.has_work(("snapshot-token-refresh", uid))
         assert manager.is_workspace_modified
 
         original_save = manager._workspace_controller.save
@@ -5836,10 +5836,7 @@ def test_manager_offload_to_workspace_saves_dirty_workspace_before_rebind(
         rebound = manager.get_imagetool(0).slicer_area._data
         assert rebound.chunks is not None
         assert _compute_first_value(rebound) == 10.0
-        assert (
-            "snapshot-token-refresh",
-            uid,
-        ) not in manager._interaction_gate.pending_keys
+        assert not manager._interaction_gate.has_work(("snapshot-token-refresh", uid))
         assert not manager.is_workspace_modified
 
         with h5py.File(fname, "r") as h5_file:

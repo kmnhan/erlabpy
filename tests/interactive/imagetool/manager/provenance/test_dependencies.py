@@ -96,6 +96,7 @@ from tests.interactive.imagetool.manager.helpers import (
     set_transform_launch_mode,
     show_legacy_script_result,
     trigger_menu_action,
+    wait_for_idle_work,
 )
 from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_execution,
@@ -541,9 +542,7 @@ def test_automatic_named_input_refresh_uses_published_checkpoint(
             )
             expected = original
         qtbot.wait_until(lambda: tool.update_calls > 0, timeout=5000)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys, timeout=5000
-        )
+        wait_for_idle_work(qtbot, manager)
         assert tool.script_inputs[0].revision_id == parent.current_revision_id
         xr.testing.assert_identical(tool.tool_data, expected)
         current_parent_revisions = {
@@ -1459,10 +1458,7 @@ def test_manager_toolwindow_named_inputs_refresh_atomically(
         auto_updated_data = (data + 10).rename("data")
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, auto_updated_data)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         assert tool.update_calls == 2
         xr.testing.assert_identical(tool.tool_data, auto_updated_data + updated_weights)
         assert tool.source_state == "fresh"
@@ -1509,10 +1505,7 @@ def test_manager_toolwindow_named_inputs_refresh_atomically(
             updated_data + updated_weights,
         )
         assert downstream.source_state == "fresh"
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         assert downstream.update_calls == 1
 
         tree_parent = _ManagedUnaryTool(updated_data)
@@ -1532,18 +1525,12 @@ def test_manager_toolwindow_named_inputs_refresh_atomically(
             primary_input="data",
             auto_update=True,
         )
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
 
         nested_data = (updated_data + 5).rename("data")
         tree_parent._data = nested_data
         tree_parent.sigDataChanged.emit()
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         assert nested_tool.update_calls == 1
         xr.testing.assert_identical(
             nested_tool.tool_data,
@@ -1966,10 +1953,7 @@ def test_deferred_live_managed_input_resumes_downstream_once(
         qtbot.wait_until(lambda: source.source_state == "fresh", timeout=5000)
         qtbot.wait_until(lambda: downstream.source_state == "fresh", timeout=5000)
         qtbot.wait_until(lambda: descendant.source_state == "fresh", timeout=5000)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         xr.testing.assert_identical(source.tool_data, expected)
         xr.testing.assert_identical(downstream.tool_data, expected)
         xr.testing.assert_identical(descendant.tool_data, expected)
@@ -2079,10 +2063,7 @@ def test_deferred_managed_self_rerun_publication_order(
         assert source.update_calls == 1
         qtbot.wait_until(lambda: source.update_calls == 2, timeout=5000)
         if queued_update == "rejected":
-            qtbot.wait_until(
-                lambda: not manager._interaction_gate.pending_keys,
-                timeout=5000,
-            )
+            wait_for_idle_work(qtbot, manager)
             expected = first + weights
             assert source._source_refresh_deferred is False
             assert source.source_state == "stale"
@@ -2109,10 +2090,7 @@ def test_deferred_managed_self_rerun_publication_order(
 
         qtbot.wait_until(lambda: named.update_calls == 1, timeout=5000)
         qtbot.wait_until(lambda: len(tree_updates) == 1, timeout=5000)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         expected = latest + weights
         xr.testing.assert_identical(source.tool_data, expected)
         xr.testing.assert_identical(named.tool_data, expected)
@@ -2176,10 +2154,7 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
         source.finish_deferred_update()
 
         if not manual_reload:
-            qtbot.wait_until(
-                lambda: not manager._interaction_gate.pending_keys,
-                timeout=5000,
-            )
+            wait_for_idle_work(qtbot, manager)
             assert source.update_calls == 1
             assert source.source_state == "stale"
             assert target.source_state == "stale"
@@ -2229,10 +2204,7 @@ def test_deferred_reload_resumes_managed_target_after_intermediate_update(
         upstream.finish_deferred_update()
 
         qtbot.wait_until(lambda: target.source_state == "fresh", timeout=5000)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         expected = updated_data + weights
         xr.testing.assert_identical(upstream.tool_data, expected)
         xr.testing.assert_identical(intermediate.tool_data, expected)
@@ -2350,7 +2322,7 @@ def test_managed_close_cancels_only_its_own_deferred_refresh_chain(
         )
         pending = {tool: tool._input_state() for tool in targets}
         assert closing.close() is accept_close
-        qtbot.wait_until(lambda: not manager._interaction_gate.pending_keys)
+        wait_for_idle_work(qtbot, manager)
 
         assert closing.update_calls == independent.update_calls == 1
         assert independent._input_state() == pending[independent]
@@ -3710,10 +3682,7 @@ def test_managed_input_reload_refreshes_script_source_once(
         )
 
         assert manager._child_node(consumer_uid).reload_source_data()
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         xr.testing.assert_equal(consumer.tool_data, updated + other)
         assert consumer.update_calls == 1
 
@@ -8501,7 +8470,7 @@ def test_graph_reload_shares_file_with_legacy_script(
 
         def check_inputs():
             QtWidgets.QApplication.processEvents()
-            qtbot.wait_until(lambda: not manager._interaction_gate.pending_keys)
+            wait_for_idle_work(qtbot, manager)
             assert manager.dependency_status_for_uid(legacy.uid) == "current"
             assert manager.dependency_status_for_uid(output.uid) == "current"
             (item,) = legacy.provenance_spec.replay_inputs
