@@ -14,7 +14,6 @@ from unittest.mock import patch
 import numpy as np
 import psutil
 import xarray as xr
-from _memory import memory_mib
 from qtpy import QtCore, QtWidgets
 
 from erlab.interactive.imagetool import itool
@@ -23,7 +22,8 @@ from erlab.interactive.imagetool.manager._workspace._storage import (
     _compact_workspace_store,
 )
 from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
-from tests.conftest import manager_context
+from scripts.benchmarks.provenance._manager import manager_context
+from scripts.benchmarks.provenance._memory import memory_mib
 
 
 def _aggregate(manager, scan):
@@ -170,7 +170,7 @@ if __name__ == "__main__":
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     with (
         tempfile.TemporaryDirectory() as temp,
-        manager_context.__wrapped__()() as manager,
+        manager_context() as manager,
     ):
         runs = []
         for i in range(args.cycles + 1):

@@ -3,6 +3,7 @@
 import json
 from importlib.util import find_spec
 from time import perf_counter
+from typing import TYPE_CHECKING
 
 import numpy as np
 import xarray as xr
@@ -10,10 +11,10 @@ from qtpy import QtCore, QtWidgets
 
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.dialogs import InterpolationDialog
-from tests.conftest import manager_context
+from scripts.benchmarks.provenance._manager import manager_context
 
 NATIVE = find_spec("erlab._provenance") is not None
-if NATIVE:
+if TYPE_CHECKING or NATIVE:
     from erlab._provenance._operations import NormalizeOperation
 else:
     from erlab.interactive.imagetool._provenance._operations import NormalizeOperation
@@ -169,7 +170,7 @@ if __name__ == "__main__":
         modes.append("auto")
     for filtered in (False, True):
         for mode in modes:
-            with manager_context.__wrapped__()() as manager:
+            with manager_context() as manager:
                 rows[mode + ("_filtered" if filtered else "")] = _run(
                     manager, filtered, mode
                 )

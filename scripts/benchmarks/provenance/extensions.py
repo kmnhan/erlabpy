@@ -10,11 +10,11 @@ from pathlib import Path
 import numpy as np
 import psutil
 import xarray as xr
-from _memory import memory_mib
 from qtpy import QtWidgets
 
 from erlab.interactive.imagetool.manager._extensions import _execution
-from tests.conftest import manager_context
+from scripts.benchmarks.provenance._manager import manager_context
+from scripts.benchmarks.provenance._memory import memory_mib
 
 _SCRIPT = """import os
 import xarray as xr
@@ -99,6 +99,6 @@ if __name__ == "__main__":
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     with tempfile.TemporaryDirectory() as directory:
         os.environ["ERLAB_EXTENSION_CATALOG"] = directory
-        with manager_context.__wrapped__()() as manager:
+        with manager_context() as manager:
             measurements = _measure(manager, Path(directory) / "average.py")
     print(json.dumps(measurements))

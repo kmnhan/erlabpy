@@ -9,6 +9,7 @@ import tracemalloc
 from importlib.util import find_spec
 from time import perf_counter_ns
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import numpy as np
@@ -31,7 +32,10 @@ def index(size):
         data = xr.DataArray(np.arange(16).reshape(4, 4))
         view = _SourceViewOperation(source_kind="full_data")
     else:
-        from erlab.interactive.imagetool._provenance._model import ScriptInput
+        if TYPE_CHECKING:
+            from erlab._provenance._model import ScriptInput
+        else:
+            from erlab.interactive.imagetool._provenance._model import ScriptInput
 
     for number in range(size // 2):
         source, result = f"s{number}", f"r{number}"

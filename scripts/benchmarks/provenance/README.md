@@ -7,8 +7,9 @@ assertions enabled. They check the calculated values and the work performed.
 
 The following commands reproduce the section 36 comparison on macOS.
 The archives supply the source and test helpers for each revision.
-The scripts in this checkout drive both versions. Use a temporary directory
-on a local volume with at least 1 GiB free.
+Copy the same probes into both archives. The `-P` option keeps Python
+from searching this checkout before the archive. Use a temporary
+directory on a local volume with at least 1 GiB free.
 
 ```sh
 results=$(mktemp -d)
@@ -21,6 +22,8 @@ for rev in "$first" "$second"
 do
     mkdir "$results/$rev"
     git archive "$rev" src tests scripts pyproject.toml | tar -x -C "$results/$rev"
+    mkdir -p "$results/$rev/scripts/benchmarks/provenance"
+    cp scripts/benchmarks/provenance/*.py "$results/$rev/scripts/benchmarks/provenance/"
 done
 
 compare_provenance() {
@@ -32,8 +35,8 @@ compare_provenance() {
         for rev in "$first" "$second"
         do
             root="$results/$rev"
-            PYTHONPATH="$root/src:$root" uv run python \
-                "scripts/benchmarks/provenance/$probe.py" "$@" \
+            PYTHONPATH="$root/src:$root" uv run python -P \
+                -m "scripts.benchmarks.provenance.$probe" "$@" \
                 > "$results/$label.$rev.$run.log" 2>&1 || return 1
         done
     done
