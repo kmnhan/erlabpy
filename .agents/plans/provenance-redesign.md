@@ -138,6 +138,8 @@ Section 35 checks workspaces from three releases. Duplicated slices now
 follow their own parents. The source dialog explains when a tool needs
 to run again before its saved output can update.
 Section 36 compares performance and memory with the pre-redesign Manager.
+Section 37 identifies duplicate fields and shows which records still
+protect copied calculations, saved results and code approval.
 The default workspace format remains unchanged.
 
 ## Milestones
@@ -1605,14 +1607,83 @@ and retry. The local GUI runs used PyQt6. Ruff, mypy, the import and test
 partition checks, all 217 local file links in this plan and the seven
 links in the probe instructions passed.
 
+### 37. Compatibility retirement audit
+
+A scan has five planes along `z`. Thin keeps every second plane. Aggregate
+then replaces the result with the mean along `x`. Save the workspace, reopen
+it and copy the steps to another Manager. The new scan must keep three
+planes. With only the intermediate revision's history omitted, Refresh and
+Copy Full Code still reproduced the original result. Copying the selected
+steps lost Thin. Both the copied Python and Paste kept all five planes.
+Reopening the destination and refreshing it kept the wrong calculation.
+
+The [clipboard test](../../tests/interactive/imagetool/manager/provenance/test_clipboard.py)
+executes the selected Python and sends the structured steps to a fresh
+Manager after the first one closes. The other omission checks below used
+temporary files or writers. They do not change the workspace format.
+
+#### Candidates for smaller records
+
+| New writes to consider | Evidence and limit |
+| --- | --- |
+| Omit `source` inside a Figure Composer `manager_node` reference. | The [figure writer](../../src/erlab/interactive/_figurecomposer/_tool.py) and [repair code](../../src/erlab/interactive/imagetool/manager/_workspace/_figure_repair.py) repeat the name. The recipe and variable key identify the source. The [resolver](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py) needs the node ID, data role and snapshot token. Keep those checks. The independent fit parameter snapshot stays fixed until the user refreshes the figure. |
+| Write one ImageTool history attribute. | The [workspace writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py) writes the same JSON to `manager_node_provenance_spec` and `itool_provenance_spec`. Keep the latter for ImageTool. Read both spellings from older files. Preserve the existing precedence and approval checks if they differ. Removing both hid all three history rows before the window opened. |
+| Omit a node's `current_revision_id` only when the saved graph restores the same ImageTool source. | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) binds both source and displayed revisions on restore. The duplicate fixture kept independent parents after import, another save and Refresh. Loading just the interpolation kept both input IDs. The [older importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) still uses the saved revision ID to match a captured source. Keep the runtime binding. |
+| Omit `manager_node_source_state` and `manager_node_source_auto_update` only on children that retain their recipe. | The [wrapper](../../src/erlab/interactive/imagetool/manager/_wrapper.py) reads stale state and Auto from the graph. Fresh and stale MeshTool children retained their settings and updated separately. A child that uses an editor callback still needs its own state. Check exports that leave out the recipe first. |
+
+#### Records with active readers
+
+| Writer and saved information | Consequence of removal or required replacement |
+| --- | --- |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | The history editor, duplicate and [clipboard](../../src/erlab/interactive/imagetool/manager/_details_panel.py) need the entire recorded input chain. Omitting the last description also changed the copied output name from `aggregated` to `derived`. Derive names, editable rows and portable inputs from recorded applications before removing these descriptions. Never substitute the next Refresh bindings. |
+| [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
+| Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
+| [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
+| [Tool results](../../src/erlab/interactive/utils.py) · `manager_node_output_id`, `graph_result` references and accepted settings | Omitting the output ID removed the corrected scan from Update Existing. Omitting both result references skipped MeshTool during load. Omitting the [accepted operation and execution settings](../../src/erlab/interactive/_mesh.py) left its restored editor without a result. Preserve older callbacks and self-contained standalone files. |
+| [Code approval](../../src/erlab/interactive/imagetool/manager/_workspace/_trust.py) · node, source, revision and graph locations | A workspace with two recorded scripts and one native console calculation had five signed script locations. Omitting the closed intermediate revision's description left four, even with the script visible elsewhere. Move the saved and live approval checks together. Preserve locations on reopen and check approval again after import remaps owners. |
+
+#### Verification
+
+The normal writer passed 43 focused workspace and editing cases and all
+71 clipboard cases on PyQt6. Two further runs each checked 40 cases with
+one change to the writer. The Manager history attribute was omitted in
+27 cases and the redundant node revision ID in 14. The other cases served
+as controls. Both runs passed. Omitting the Thin description instead
+made the clipboard test fail with five planes instead of three.
+
+A save that changed only metadata dropped
+the duplicate attribute from the active manifest, reused all five payload
+objects and reopened with the same history without reading a checkpoint.
+The mixed script example kept the same approval data after removing the
+duplicate, opening a hidden window and saving again.
+
+Nine Figure Composer cases passed with the reference name omitted.
+The 3.24.0 and 3.30.1 writers and readers each passed two more checks
+with that field omitted. These tests used each release's own files.
+They do not establish that an older application can open a new format.
+
+The section 36 local type check covered `src`. CI also checked the
+benchmark scripts and found import and fixture errors. The
+[updated commands](../../scripts/benchmarks/provenance/README.md) run
+the same probes as modules inside each revision's archive. All five ran
+against both revisions. Repository-wide mypy, Ruff, the package import
+check and the test partition check passed.
+
 ### Next work
 
-Audit the remaining workspace readers and writers before changing the
-defaults. For each compatibility record in section 33, identify what
-would be lost if the writer omitted it. Check the next update, history
-editing, transfer, missing inputs and approval after reopening. Retire
-records only after the last reader can use the graph. Keep the released
-workspaces in section 35 as regression cases.
+1. Remove the repeated source name from new Figure Composer references
+   in both the writer and the repair path. Keep reading older references.
+   Test primary and additional sources, missing inputs and stale snapshots.
+2. Write one ImageTool history attribute. Check visible, hidden and reused
+   payloads, old files with either or both attributes, selected imports,
+   Paste and signed code. A metadata change must not copy an array.
+3. Treat the source revision ID and child update settings separately.
+   Require a matching saved graph entry for the ID and a retained recipe
+   for the settings. Check graph-free exports, filtered inputs, callbacks
+   and mixed imports before omitting either.
+4. Move the remaining history and approval readers in section 37 before
+   changing revision metadata. Keep the section 35 fixtures and check
+   the affected section 36 workloads before switching defaults.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
@@ -1787,11 +1858,11 @@ persists the recovered entries. The default format and compatibility
 records remain in place. Keep the original binding whenever
 the available records cannot prove what a calculation used.
 
-Before switching the default reader and writer, account for every remaining
-managed writer and reader. Recheck the affected fixtures, trust decisions
-and measurements as the compatibility paths change. Retire redundant
-projections, input planners and revision bookkeeping as their final
-consumers move.
+Use the [compatibility audit](#37-compatibility-retirement-audit) to
+retire one writer at a time. Before changing the defaults, check that a
+new save and an older copy can coexist in one Manager. Recheck the
+affected fixtures, approval decisions and measurements as each reader
+moves to the graph.
 
 ## Verification and handoff
 

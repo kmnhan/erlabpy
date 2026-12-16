@@ -47,6 +47,7 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     SortByOperation,
     SwapDimsOperation,
+    ThinOperation,
     TransposeOperation,
 )
 from erlab.interactive.imagetool import _kspace_conversion, itool
@@ -1513,6 +1514,65 @@ def test_manager_delete_invalid_script_step_rolls_back(
         assert unavailable
         xr.testing.assert_identical(tool.slicer_area._data, before)
         assert manager._tool_graph.root_wrappers[index].provenance_spec == before_spec
+
+
+def test_paste_reopened_history_into_another_manager(manager_context, tmp_path) -> None:
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
+    target = (scan + 100).rename("target")
+    expected = target.thin(z=2).qsel.mean("x")
+    mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        source = sender._node_for_target(index).uid
+        result = sender._operations.submit(
+            ThinOperation(mode="per_dim", factors={"z": 2}),
+            {"data": Follow(source)},
+            placement="detach",
+            make_window=window,
+            output_name="thinned",
+        )
+        sender._operations.submit(
+            QSelAggregationOperation(dims=("x",), func="mean"),
+            {"data": Follow(result)},
+            placement="replace",
+            destination=result,
+            make_window=window,
+            output_name="aggregated",
+        )
+        workspace = tmp_path / "history.itws"
+        controller = sender._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        sender.get_imagetool(result)
+        sender.tree_view.clearSelection()
+        select_tools(sender, [sender._node_for_target(result).index])
+        sender._update_info()
+        sender.metadata_derivation_list.selectAll()
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.clear()
+        sender._details_panel._copy_selected_derivation_code()
+        payload = bytes(clipboard.mimeData().data(mime_type))
+        assert payload
+        replay = _exec_generated_code(clipboard.text(), {"data": target})
+        xr.testing.assert_identical(replay["aggregated"], expected)
+
+    # The receiving Manager has no access to the sender's intermediate revision.
+    with manager_context() as receiver:
+        index = receiver.add_imagetool(window(target), show=False)
+        select_tools(receiver, [index])
+        mime = QtCore.QMimeData()
+        mime.setData(mime_type, payload)
+        QtWidgets.QApplication.clipboard().setMimeData(mime)
+        receiver._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(
+            receiver._node_for_target(index).current_source_data(), expected
+        )
 
 
 def test_manager_copy_paste_structured_provenance_steps(
