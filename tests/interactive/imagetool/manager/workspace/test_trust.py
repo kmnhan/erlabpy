@@ -85,6 +85,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_path,
     _edit_current_workspace_payload_attrs,
     _publish_workspace_manifest,
+    _released_workspace,
     _request_workspace_save_as_and_wait,
     add_source_childtool,
 )
@@ -323,6 +324,61 @@ def test_workspace_review_follows_saved_node_order(tmp_path, manager_context):
         assert live.entries[0].location.startswith("1/provenance/")
         manager._workspace_controller.saving._save_workspace_document(path)
         assert workspace_code_trust_manifest(_current_workspace_manifest(path)) == live
+
+
+@pytest.mark.parametrize("script_first", [False, True])
+def test_mixed_workspace_approval_follows_saved_script_locations(
+    tmp_path, manager_context, monkeypatch, script_first
+) -> None:
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    monkeypatch.setattr(workspace_trust, "workspace_path_is_trusted", lambda _: False)
+    script_path = tmp_path / "script.itws"
+    released = _released_workspace(tmp_path, "v3.30.1-duplicate")
+    combined = tmp_path / "combined.itws"
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=_script_source(),
+            replay_source_data=data,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2)
+        manager.remove_imagetool(0)
+        manager._workspace_controller.saving._save_workspace_document(script_path)
+        signed = current_workspace_code_trust_manifest(manager)
+        assert signed.entries
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+
+    first, second = (script_path, released) if script_first else (released, script_path)
+    with manager_context() as manager:
+        assert _load_workspace(manager, first)
+        assert _load_workspace(manager, second, replace=False)
+        live = current_workspace_code_trust_manifest(manager)
+        # Importing the script moves its closed input to a new revision. Importing
+        # the data-only file leaves the script at its original signed location.
+        assert [e.execution_identity() for e in live.entries] == [
+            e.execution_identity() for e in signed.entries
+        ]
+        assert (live == signed) is script_first
+        controller = manager._workspace_controller
+        capability = controller.issue_code_execution_capability(live.entries)
+        assert (capability is not None) is script_first
+        controller.saving._save_workspace_document(combined)
+
+    with manager_context() as manager:
+        assert _load_workspace(manager, combined)
+        assert current_workspace_code_trust_manifest(manager) == live
+        assert (
+            _trust_uses_saved_signature(manager._workspace_state.code_trust)
+            is script_first
+        )
+        capability = manager._workspace_controller.issue_code_execution_capability(
+            live.entries
+        )
+        assert (capability is not None) is script_first
 
 
 def test_workspace_review_keeps_script_signed_on_filtered_revision(

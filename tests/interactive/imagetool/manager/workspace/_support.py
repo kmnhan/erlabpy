@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import json
 import pathlib
 import typing
@@ -21,6 +22,14 @@ from erlab._provenance._model import (
     file_load,
 )
 from erlab.interactive import _persistence_constants
+
+
+def _released_workspace(tmp_path: pathlib.Path, name: str) -> pathlib.Path:
+    """Unpack a private copy of a workspace from a released writer."""
+    archive = pathlib.Path(__file__).with_name("released") / f"{name}.itws.gz"
+    workspace = tmp_path / f"{name}.itws"
+    workspace.write_bytes(gzip.decompress(archive.read_bytes()))
+    return workspace
 
 
 def assert_numpy_backed(data: xr.DataArray) -> None:

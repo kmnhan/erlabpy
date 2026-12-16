@@ -1,8 +1,5 @@
 """Manager workspaces written by released versions of ERLabPy."""
 
-import gzip
-import pathlib
-
 import h5py
 import numpy as np
 import pytest
@@ -21,15 +18,8 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_manifest_entry,
     _current_workspace_payload_attrs,
     _edit_current_workspace_payload_attrs,
+    _released_workspace,
 )
-
-
-def _released_workspace(tmp_path: pathlib.Path, name: str) -> pathlib.Path:
-    """Unpack a private copy of a workspace from a released writer."""
-    archive = pathlib.Path(__file__).with_name("released") / f"{name}.itws.gz"
-    workspace = tmp_path / f"{name}.itws"
-    workspace.write_bytes(gzip.decompress(archive.read_bytes()))
-    return workspace
 
 
 def _open(manager, path, *, replace=True, associate=True):
