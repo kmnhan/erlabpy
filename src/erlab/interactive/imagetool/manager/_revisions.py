@@ -11,7 +11,11 @@ from dataclasses import dataclass, replace
 
 import xarray as xr
 
-from erlab._provenance._checkpoint import FileVersion, checkpoint_data
+from erlab._provenance._checkpoint import (
+    FileVersion,
+    _copy_checkpoint_metadata,
+    checkpoint_data,
+)
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -33,17 +37,6 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from erlab._provenance._model import ToolProvenanceOperation
-
-
-def _copy_checkpoint_metadata(data: xr.DataArray) -> xr.DataArray:
-    copied = data.copy(deep=False)
-    for variable in (
-        copied.variable,
-        *(coord.variable for coord in copied.coords.values()),
-    ):
-        variable.attrs = copy.deepcopy(variable.attrs)
-        variable.encoding = copy.deepcopy(variable.encoding)
-    return copied
 
 
 @dataclass(frozen=True)

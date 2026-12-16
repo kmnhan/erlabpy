@@ -112,10 +112,16 @@ def derivation_panel(qtbot, monkeypatch):
             ),
             _set_metadata_fields=lambda _fields: None,
             _update_metadata_pane=lambda: None,
-            _lineage_controller=types.SimpleNamespace(
-                _dependency_refs_for_uid=lambda _uid: (
-                    () if spec is None else script_input_dependency_refs(spec)
+            _dependency_tracker=types.SimpleNamespace(
+                source_uids=lambda _uid: (
+                    ()
+                    if spec is None
+                    else tuple(
+                        ref.node_uid for ref in script_input_dependency_refs(spec)
+                    )
                 ),
+            ),
+            _lineage_controller=types.SimpleNamespace(
                 _has_recorded_script_input=lambda _input: False,
             ),
         )

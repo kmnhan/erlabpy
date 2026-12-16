@@ -1079,7 +1079,12 @@ def test_manager_pending_memory_output_child_source_change_marks_stale(
 
         typing.cast("_WorkspaceSweepChildTool", parent_tool)._data = data + 10.0
 
-        assert not output_node.handle_parent_source_replaced(data + 10.0)
+        monkeypatch.setattr(
+            manager._child_node(child_tool_uid),
+            "current_source_data",
+            lambda: pytest.fail("The output does not require the full tool input"),
+        )
+        manager._lineage_controller._propagate_source_change_from_uid(child_tool_uid)
         assert output_node.source_state == "stale"
         assert output_node.pending_workspace_memory_payload is not None
         assert output_node.imagetool is None
@@ -2245,6 +2250,8 @@ def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
         node = manager._node_for_target(0)
         assert node.imagetool is None
         assert node.uid not in manager._operations.graph
+        manager._lineage_controller._propagate_source_change_from_uid(node.uid)
+        assert node.imagetool is None
         source_id = node.revision_id_for_role("source")
         manager._operations.observe(node)
         graph = manager._operations.graph

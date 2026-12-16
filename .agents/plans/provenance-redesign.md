@@ -50,7 +50,8 @@ input contributes the last scan that the Manager accepted from the notebook.
 Opening an older workspace can recover a file load, a selection or a
 calculation with named inputs. The Manager uses saved values on open. A
 later Reload can read a changed file. Each imported copy follows its own
-windows.
+windows. Changing an input in a recipe changes its dependencies even
+when the result stays in the same place in the tree.
 
 ## Migration status
 
@@ -129,6 +130,8 @@ legacy inputs. Refresh and Reload stage older script and selection inputs
 with the requested graph result. Section 31 describes the publication
 boundary and the separate acceptance of background jobs.
 Section 32 covers recovery from workspaces that predate graph records.
+Section 33 identifies the compatibility records still needed for editing,
+transfer and saving. It also covers dependency lookups and save snapshots.
 
 ## Milestones
 
@@ -1438,14 +1441,69 @@ cases and a further run of 173 workspace and wrapper checks passed.
 The HTML build, Ruff, mypy, package import check, test partition and
 all 187 local plan links passed.
 
+### 33. Dependency tracking and workspace snapshots (verified paths)
+
+Suppose a result sits under scan A. You change its input to scan B and
+leave the old result on screen. A change to scan A must not make a later
+selection unavailable. A calculation that depends on this result must
+check for cycles through scan B, even before Refresh.
+
+- The [dependency tracker](../../src/erlab/interactive/imagetool/manager/_dependency.py)
+  uses the current recipe for cycle checks, input labels, status and reverse
+  lookups. It follows earlier steps and stops at fixed inputs. It removes
+  old index entries when the graph takes over. It no longer builds script
+  input records or copies pending edits for these queries.
+- The [Manager](../../src/erlab/interactive/imagetool/manager/_lineage.py)
+  reads a parent array only when a loaded legacy selection needs it.
+  Siblings share that read. A hidden child can become stale without opening
+  a window. An older tool can supply its own output. The graph still
+  notifies legacy descendants of a stale result.
+- The [workspace writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+  uses the saved graph's revision IDs for both the manifest and the data
+  writes. It walks the graph once during serialization. The separate code
+  approval check can inspect the graph before serialization. The writer
+  [shares captured values](../../src/erlab/_provenance/_checkpoint.py)
+  with the graph and owns a private copy of the metadata. A save snapshot
+  keeps Dask arrays lazy. A request for editable data still gives the
+  caller an independent copy. The [coordinate writer](../../src/erlab/interactive/imagetool/_serialization.py)
+  checks variable names and dimensions before it constructs any coordinate
+  arrays. It skips coordinates that belong to another variable.
+
+#### Remaining uses of compatibility records
+
+| Reader or writer | Information still needed |
+| --- | --- |
+| [Older workspace importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) | A filtered window can have different source and displayed values. A window ID alone cannot establish both revisions or the layout used by the filter. Keep the saved input role and selection. |
+| [History and clipboard](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py) | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) still supplies editable rows and portable input descriptions for Paste. Keep recorded operands separate from the next update. |
+| [Import and Reload](../../src/erlab/interactive/imagetool/manager/_lineage.py) | A closed graph producer has retained revisions. A missing legacy producer can instead have a recorded file or a saved selection. Keep its identity separate on each import. Never infer a fixed input from an absent window. |
+| [Tool outputs](../../src/erlab/interactive/imagetool/manager/_wrapper.py) | An output ID identifies what to request from an older editor. It cannot identify which preview was accepted. Keep the callback for outputs without a graph recipe. |
+| [Revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) | Include legacy references, selections and tool inputs along with graph checkpoints. Exclude revisions held only by temporary console calculations. |
+
+The [dependency tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+disable input detail expansion during index and cycle checks. They rebind a
+result, change the old parent's availability and add a child to an already
+stale branch. The [snapshot tests](../../tests/interactive/imagetool/manager/workspace/test_store.py)
+check two generations while a console expression holds the old scan.
+They also change nested metadata on a custom index and release a graph
+entry while a save still uses its arrays.
+
+Across local runs, 673 graph, replay and module tests, 1,026 Manager
+provenance tests, 571 Manager, console and tool tests and 1,560 workspace
+tests passed. Five file tests require Linux or Windows. The GUI tests
+used PyQt6. After the fixes for detached nodes, custom indexes and the
+manifest test double, all 410 save, store, wrapper and tool cases in the
+focused rerun passed. After the coordinate change, 458 checks passed,
+including file round trips with spaces in coordinate names. Ruff, mypy,
+the package import check, test partition and local plan links passed.
+
 ### Next work
 
-Trace the remaining compatibility readers and writers. Start with older
-filtered inputs, missing or closed producers and tool outputs. Check which
-records the history editor, dependency tracker, clipboard and workspace
-writer still need. Retire a decision only after its last caller uses the
-graph. Complete the performance comparison before changing the default
-reader and writer.
+Trace a filtered replacement through history editing, Paste, replay and
+reopen. Identify the last reader of the previous displayed checkpoint.
+Measure retained bytes and file size with NumPy and Dask before retiring
+that checkpoint. Check released workspaces with missing inputs and older
+tool outputs. Complete the performance comparison before changing the
+default reader and writer.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.
@@ -1667,6 +1725,63 @@ keeps that workload open. Measure new behavior by scaling and work performed.
 | Live updates | Grow both grids with filtering and Auto on and off. Report throughput, median, tail and worst cursor gaps. Coalesce superseded work and bound queued data. |
 | Persistence and release | Repeat save, reopen, refresh, cancel, failure and close in one process. Count unique buffers, reachable payloads, compacted file size, jobs and handles. Check peak and settled memory across processes. Retained resources must stabilize and release with the last owner. |
 | Registered extensions | Measure cold startup, warm reuse, active footprint and release separately. Start the worker on demand. Reuse it while settings match. Release it after five idle seconds or when its last owner closes. |
+
+### Dependency and save measurements for section 33
+
+These measurements compare main (`9b62b1e34`), section 32 (`4635328c3`)
+and the section 33 changes. Each column gives the median and range of
+three runs in fresh processes on one M1 Pro. Runs alternated between
+versions. They used Python 3.14.3, NumPy 2.3.5, xarray 2026.7.0,
+PyQt6 with Qt 6.11, `QT_QPA_PLATFORM=offscreen`, `PYTHONHASHSEED=0`,
+`OPENBLAS_NUM_THREADS=1` and `NUMBA_NUM_THREADS=2`.
+
+| Work | Main | Section 32 | Section 33 |
+| --- | --- | --- | --- |
+| Index 1,000 rows, ms | 16.72 (16.56–16.98) | 1.19 (1.19–1.22) | 0.47 (0.46–0.47) |
+| Index 10,000 rows, ms | 27.34 (27.01–27.58) | 12.03 (11.96–12.14) | 4.83 (4.82–4.88) |
+| Check one branch at 1,000 rows, µs | 1.73 (1.72–1.79) | 4.13 (4.12–4.17) | 1.09 (1.08–1.10) |
+| Check one branch at 10,000 rows, µs | 7.64 (7.64–7.69) | 10.22 (10.21–10.30) | 1.08 (1.08–1.10) |
+| Index peak and retained memory at 10,000 rows, KiB | 3,817 and 3,734 | 435 and 305 | 434 and 102 |
+| Prepare one 32 MiB checkpoint, µs | 24.13 (23.33–25.58) | 798.79 (798.50–801.29) | 21.00 (20.75–22.38) |
+| Checkpoint peak and retained memory, bytes | 4,956 and 4,190 | 33,560,877 and 33,560,055 | 4,273 and 3,551 |
+
+For the index, use independent source and result pairs with one live
+input each. Use a shared 4 × 4 array and lightweight window records.
+Prepare the script inputs on main or the graph entries on the branch
+before timing. Register the rows with `note_uid` and request the first
+source's dependents. Then check its dependents, the result's dependency
+on the source and its status 10,000 times. Warm up once and repeat five
+times. The Manager now skips the drained queue on subsequent lookups.
+The index numbers exclude creation of the graph, windows and arrays.
+
+For the checkpoint, use one 2,048 × 2,048 float64 array without coordinates.
+Prepare a revision write 15 times after one warm-up. Main uses its revision
+store. The two branch versions use a checkpoint held only by the graph.
+Main and section 33 shared the captured buffer. Section 32 copied the
+buffer. Memory figures use `tracemalloc` in a separate
+pass after capture. Retained memory includes the live index or pending
+write. Collection after release left 64 traced bytes in each case.
+
+For the Manager check, open a 512 × 512 float64 scan and publish the
+scan plus one from the console. Prepare four save snapshots. Close both
+windows, process deferred events and collect garbage. Repeat 12 times
+after one warm-up in each of three processes. The median snapshot time
+was 2.005 ms (1.895–2.098) in section 32 and 1.911 ms (1.806–1.929)
+in section 33. All 72 measured buffers per version were released.
+Resident memory growth after the final close ranged from 3.39 to
+4.11 MiB and 0.61 to 5.50 MiB respectively.
+
+Repeat with 36 cycles. In the first three processes per version, resident
+memory growth from warm-up was higher in section 33 (4.39–8.47 MiB)
+than in section 32 (1.08–2.64 MiB). Three more processes per version
+recorded absolute resident memory before opening the windows, during
+the save and after close. The difference reversed. In those runs,
+section 32 peaked at 500.66–503.28 MiB and ended at 500.66–503.27 MiB.
+Section 33 peaked at 497.39–499.34 MiB and ended at 497.38–499.33 MiB.
+All 432 tracked buffers per version were released across the 36-cycle
+runs. Process memory varied too much to claim a general reduction.
+The snapshot measurements exclude disk writes, live acquisition and
+arrays larger than available RAM.
 
 ### Verification of the first three milestones
 

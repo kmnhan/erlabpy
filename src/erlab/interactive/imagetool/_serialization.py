@@ -323,11 +323,6 @@ def private_coord_variable_names(
     return tuple(str(record["variable_name"]) for record in records)
 
 
-def _coord_dims_fit_data(coord: xr.DataArray, data_array: xr.DataArray) -> bool:
-    data_dims = set(data_array.dims)
-    return all(dim in data_dims for dim in coord.dims)
-
-
 def encode_private_coords(
     ds: xr.Dataset,
     data_name: Hashable = _persistence_constants.ITOOL_DATA_NAME,
@@ -335,14 +330,16 @@ def encode_private_coords(
     if data_name not in ds.data_vars:
         return ds
 
-    data_array = ds[data_name]
+    # Only names and dimensions are needed to select coordinates for storage.
+    variables = ds.variables
+    data_dims = set(variables[data_name].dims)
     coord_names = [
         name
-        for name, coord in ds.coords.items()
+        for name in ds.coords
         if isinstance(name, str)
-        and name not in data_array.dims
+        and name not in data_dims
         and coord_name_needs_private_storage(name)
-        and _coord_dims_fit_data(coord, data_array)
+        and data_dims.issuperset(variables[name].dims)
     ]
     if not coord_names:
         return ds

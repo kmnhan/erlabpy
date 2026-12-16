@@ -1644,7 +1644,10 @@ def test_workspace_save_snapshot_selects_and_preserves_extension_objects(
             scripts,
             frozenset({included_key}),
         )
-        saver._workspace_manifest = lambda **_kwargs: json.loads(json.dumps(manifest))
+        saver._workspace_manifest = lambda **_kwargs: (
+            json.loads(json.dumps(manifest)),
+            (),
+        )
         saver._workspace_stale_reference_rewrite_uids = lambda _uids: frozenset()
         saver._workspace_compression_mode = lambda: "none"
         saver._serialized_tool_data_references = lambda _datasets: ()
@@ -6667,7 +6670,7 @@ def test_manager_workspace_save_deduplicates_legacy_payload_in_place(
         dirty_uid = manager._tool_graph.root_wrappers[1].uid
 
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
         manifest["schema_version"] = schema_version
         manifest.pop("provenance_revisions", None)
         for entry in manifest["nodes"]:
@@ -6854,7 +6857,7 @@ def test_manager_workspace_save_as_and_compact_deduplicates_legacy_payload(
         manager.add_imagetool(tool, show=False)
 
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
         manifest["schema_version"] = 4
         tree.attrs["imagetool_workspace_schema_version"] = 4
         tree.attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
@@ -6951,7 +6954,7 @@ def test_manager_workspace_save_as_preserves_legacy_dependency_for_dirty_data(
             raise TypeError("Expected an ImageTool")
         manager.add_imagetool(tool, show=False)
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
         manifest["schema_version"] = 4
         manifest["nodes"][0]["data_backing"] = "dask"
         tree.attrs["imagetool_workspace_schema_version"] = 4
@@ -7037,7 +7040,7 @@ def test_manager_workspace_upgrade_repoints_pending_payload_before_compaction(
 
         fname = tmp_path / "schema-4-pending.itws"
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
         manifest["schema_version"] = 4
         manifest["nodes"][0]["data_backing"] = "memory"
         tree.attrs["imagetool_workspace_schema_version"] = 4
@@ -7287,7 +7290,7 @@ def test_manager_workspace_save_snapshot_uses_compression_override(
             manager._workspace_controller.saving._workspace_compression_mode()
             == "blosclz3"
         )
-        manifest = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
         assert "delta_save_count" not in manifest
         assert "estimated_obsolete_bytes" not in manifest
 

@@ -36,7 +36,7 @@ from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
 if typing.TYPE_CHECKING:
     import os
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Collection, Iterable
 
     import xarray as xr
 
@@ -113,17 +113,24 @@ def retained_revision_ids(
     return frozenset(ids)
 
 
-def workspace_records(manager: ImageToolManager) -> tuple[_ProvenanceRevision, ...]:
+def workspace_records(
+    manager: ImageToolManager, graph_ids: Collection[str]
+) -> tuple[_ProvenanceRevision, ...]:
     """Include each checkpoint needed by either a native or a legacy reader."""
     graph = manager._operations.graph
     existing = {
         record.revision_id: record
         for record in manager._provenance_revisions.reachable(
-            retained_revision_ids(manager) | graph.workspace_revision_ids
+            retained_revision_ids(manager).union(graph_ids)
         )
     }
-    for key in sorted(graph.checkpoint_ids):
-        record = existing.get(key, _ProvenanceRevision(key, None))
+    for key in sorted(graph._checkpoint_ids_for(graph_ids)):
+        record = existing.get(key)
+        if record is None:
+            existing[key] = _ProvenanceRevision(
+                key, None, checkpoint=_RevisionCheckpoint()
+            )
+            continue
         if record.checkpoint is None:
             existing[key] = replace(record, checkpoint=_RevisionCheckpoint())
     return tuple(existing.values())
@@ -166,7 +173,7 @@ def revision_object_writes(
             )
             continue
         data = (
-            graph.data(record.revision_id)
+            graph._checkpoint_data_for_save(record.revision_id)
             if graph is not None and not store.has_data(record.revision_id)
             else store._checkpoint_data_for_save(record.revision_id)
         )
@@ -178,8 +185,9 @@ def revision_object_writes(
         dataset.attrs["revision_coordinate_names"] = json.dumps(
             [_serialization.encode_attr_key(name) for name in data.coords]
         )
+        # The save snapshot already owns the variable metadata.
         dataset = workspace_format._sanitize_workspace_attr_names(
-            _serialization.encode_private_coords(dataset)
+            _serialization.encode_private_coords(dataset), copy=False
         )
         # A new direct view uses the exact accepted array, even when the
         # editor has since published another result. The original checkpoint

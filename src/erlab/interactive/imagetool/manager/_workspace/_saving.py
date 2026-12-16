@@ -40,7 +40,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, MutableMapping
+    from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
 
     from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive._options.schema import WorkspaceCompressionMode
@@ -48,6 +48,7 @@ if typing.TYPE_CHECKING:
         _WorkspaceScriptRequirement,
     )
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.manager._workspace._controller import (
         _WorkspaceController,
@@ -885,7 +886,7 @@ class _WorkspaceSaver:
             frozenset[tuple[str, str]],
         ]
         | None = None,
-    ) -> dict[str, typing.Any]:
+    ) -> tuple[dict[str, typing.Any], tuple[_ProvenanceRevision, ...]]:
         if script_snapshot is None:
             script_snapshot = self._workspace_script_snapshot()
         requirements, scripts, source_keys = script_snapshot
@@ -902,14 +903,23 @@ class _WorkspaceSaver:
         manifest["embedded_extension_sources"] = scripts.source_manifest_value(
             source_keys
         )
+        graph = self._manager._operations.graph
+        # The saved graph already selected the reachable revisions. A console
+        # expression alone must not keep an extra checkpoint in the workspace.
+        graph_ids: Collection[str] = ()
+        if graph.entry_ids:
+            manifest["operation_graph"] = GraphDocument.capture(graph).model_dump(
+                mode="json"
+            )
+            graph_ids = manifest["operation_graph"]["revisions"]
+        revision_records = workspace_revisions.workspace_records(
+            self._manager, graph_ids
+        )
         manifest["provenance_revisions"] = [
             workspace_revisions.revision_manifest_entry(record)
-            for record in workspace_revisions.workspace_records(self._manager)
+            for record in revision_records
         ]
-        if self._manager._operations.graph.entry_ids:
-            document = GraphDocument.capture(self._manager._operations.graph)
-            manifest["operation_graph"] = document.model_dump(mode="json")
-        return manifest
+        return manifest, revision_records
 
     def _workspace_metadata_snapshot(self) -> dict[str, typing.Any]:
         """Capture the document settings restored by a full workspace load."""
@@ -1632,7 +1642,24 @@ class _WorkspaceSaver:
 
         result_keys, migrate_results = self._prepare_tool_results(previous_entries)
         script_snapshot = self._workspace_script_snapshot()
-        manifest = self._workspace_manifest(script_snapshot=script_snapshot)
+        manifest, revision_records = self._workspace_manifest(
+            script_snapshot=script_snapshot
+        )
+        # Capture the same revisions before a pending window can open during
+        # serialization. Write checkpoints before direct views so they can share
+        # the saved arrays, then append window payloads.
+        revisions = workspace_revisions.revision_object_writes(
+            self._manager._provenance_revisions,
+            revision_records,
+            graph=self._manager._operations.graph,
+        )
+        del revision_records
+        object_writes = {
+            item.object_id: item
+            for item in sorted(
+                revisions, key=lambda item: item.variables_from is not None
+            )
+        }
         _requirements, scripts, source_keys = script_snapshot
         base_entries = [
             dict(entry)
@@ -1659,7 +1686,6 @@ class _WorkspaceSaver:
         dirty_state = self._manager._workspace_state.dirty_state
         source_workspace_path = self._manager._workspace_state.path
 
-        object_writes: dict[str, workspace_storage._WorkspaceObjectWrite] = {}
         final_entries: list[dict[str, typing.Any]] = []
         serialized_datasets: list[xr.Dataset] = []
         serialized_dataset_ids: set[int] = set()
@@ -1923,19 +1949,6 @@ class _WorkspaceSaver:
             final_entries.append(entry)
 
         manifest["nodes"] = final_entries
-        # Write checkpoints before direct views and then the window payloads.
-        # This lets a new result window share a previously saved calculation.
-        revisions = workspace_revisions.revision_object_writes(
-            self._manager._provenance_revisions,
-            workspace_revisions.workspace_records(self._manager),
-            graph=self._manager._operations.graph,
-        )
-        object_writes = {
-            item.object_id: item
-            for item in sorted(
-                revisions, key=lambda item: item.variables_from is not None
-            )
-        } | object_writes
         node_object_ids = {
             str(entry["payload_object_id"])
             for entry in final_entries

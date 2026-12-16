@@ -189,6 +189,26 @@ def _own_index_data(
     return data._replace(variable, coords, indexes=indexes)
 
 
+def _copy_checkpoint_metadata(data: xr.DataArray) -> xr.DataArray:
+    """Give a read-only consumer private metadata over the captured buffers."""
+
+    # A custom index can return the original coordinate variables when xarray
+    # copies the array. Copy each variable directly to isolate its metadata.
+    def snapshot(variable: xr.Variable) -> xr.Variable:
+        result = variable.copy(deep=False)
+        if variable.attrs:
+            result.attrs = copy.deepcopy(variable.attrs)
+        if variable.encoding:
+            result.encoding = copy.deepcopy(variable.encoding)
+        return result
+
+    return data._replace(
+        snapshot(data.variable),
+        coords={name: snapshot(coord) for name, coord in data.coords.variables.items()},
+        indexes=dict(data.xindexes),
+    )
+
+
 def editable_data(data: xr.DataArray) -> xr.DataArray:
     """Give the caller independent values, coordinates, and nested metadata."""
     return _own_index_data(data.copy(deep=True), copy_object_chunks=True)

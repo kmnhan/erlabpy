@@ -420,11 +420,11 @@ class _LineageController:
         """
         overrides = {} if state_overrides is None else state_overrides
         source_states: list[_ManagedWindowNode._source_state_type] = []
-        for ref in self._dependency_refs_for_uid(node.uid):
-            source = self._manager._tool_graph.nodes.get(ref.node_uid)
+        for uid in self._manager._dependency_tracker.source_uids(node.uid):
+            source = self._manager._tool_graph.nodes.get(uid)
             if source is None:
                 return "unavailable"
-            source_states.append(overrides.get(ref.node_uid, source.source_state))
+            source_states.append(overrides.get(uid, source.source_state))
         return _combine_source_states(source_states)
 
     def _script_input_name_for_node(
@@ -1812,9 +1812,7 @@ class _LineageController:
             and node.parent_uid is not None
         ):
             return (node.parent_uid,)
-        return tuple(
-            dict.fromkeys(ref.node_uid for ref in self._dependency_refs_for_uid(uid))
-        )
+        return self._manager._dependency_tracker.source_uids(uid)
 
     def _evaluate_checkpoint(
         self,
@@ -2077,6 +2075,7 @@ class _LineageController:
         pending = [uid]
         seen = {uid}
         propagated_states = {uid: state}
+        graph = self._manager._operations.graph
         while pending:
             source_uid = pending.pop()
             source = self._manager._tool_graph.nodes.get(source_uid)
@@ -2089,6 +2088,7 @@ class _LineageController:
                 if (
                     child is not None
                     and child.is_imagetool
+                    and not graph.has_recipe(child_uid)
                     and child.has_source_binding
                 ):
                     target_uids.append(child_uid)
@@ -2132,13 +2132,8 @@ class _LineageController:
         if graph.has_recipe(uid) and graph.is_stale(uid):
             self._propagate_source_state_from_uid(uid, "stale")
             return
-        if parent_data is None:
-            try:
-                parent_data = self._manager._node_for_target(uid).current_source_data()
-            except Exception:
-                self._propagate_source_state_from_uid(uid, "unavailable")
-                return
-        for child_uid in list(self._manager._node_for_target(uid)._childtool_indices):
+        parent = self._manager._node_for_target(uid)
+        for child_uid in list(parent._childtool_indices):
             if child_uid in updated_uids:
                 continue
             try:
@@ -2146,9 +2141,30 @@ class _LineageController:
             except KeyError:
                 continue
             if not child.is_imagetool:
-                # The dependency graph owns named-input refreshes. The tree edge
-                # only selects where the tool appears.
                 continue
+            if graph.has_recipe(child_uid):
+                # The graph signals the first stale transition. A legacy child
+                # can have joined the branch since that notification.
+                if (
+                    child._childtool_indices
+                    and graph.is_stale(child_uid)
+                    and uid in graph.live_sources(child_uid)
+                ):
+                    self._propagate_source_state_from_uid(child_uid, child.source_state)
+                continue
+            if not child.has_source_binding:
+                continue
+            if (
+                parent_data is None
+                and child.imagetool is not None
+                and child.output_id is None
+            ):
+                # A hidden parent can still be a deferred workspace payload.
+                try:
+                    parent_data = parent.current_source_data()
+                except Exception:
+                    self._propagate_source_state_from_uid(uid, "unavailable")
+                    return
             previous_state = child.source_state
             updated = child.handle_parent_source_replaced(parent_data)
             if updated or child.source_state != previous_state:

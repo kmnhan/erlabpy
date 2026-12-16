@@ -18,6 +18,8 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from erlab._provenance import ProvenanceGraph
+from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -39,7 +41,9 @@ from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
 from erlab.interactive.imagetool.dialogs import InterpolationDialog
 from erlab.interactive.imagetool.manager._revisions import (
+    _ProvenanceRevision,
     _ProvenanceRevisionStore,
+    _RevisionCheckpoint,
     _RevisionCheckpointSource,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
@@ -236,6 +240,104 @@ def test_revision_save_snapshot_borrows_values_and_isolates_metadata(monkeypatch
     data.values[:] = -3
     np.testing.assert_array_equal(saved.values, np.arange(6.0).reshape(2, 3))
     np.testing.assert_array_equal(saved.offset.values, [3.0, 4.0, 5.0])
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_graph_checkpoint_save_shares_buffers_and_keeps_lazy_data(lazy):
+    class OffsetIndex(xr.Index):
+        @classmethod
+        def from_variables(cls, variables, *, options):
+            return cls()
+
+    def read():
+        pytest.fail("A save snapshot must keep a deferred checkpoint lazy")
+
+    values = (
+        da.from_delayed(dask.delayed(read)(), shape=(2, 3), dtype=float)
+        if lazy
+        else np.arange(6.0).reshape(2, 3)
+    )
+    data = xr.DataArray(
+        values, dims=("x", "y"), coords={"offset": ("y", [3.0, 4.0, 5.0])}
+    ).set_xindex("offset", OffsetIndex)
+    data.attrs["nested"] = {"value": 1}
+    data.offset.encoding["nested"] = {"value": 2}
+    captured = protected_data(data)
+    graph = ProvenanceGraph()
+    graph.adopt_checkpoint("scan", "original", captured)
+    record = _ProvenanceRevision("original", None, checkpoint=_RevisionCheckpoint())
+    (write,) = workspace_revisions.revision_object_writes(
+        _ProvenanceRevisionStore(), (record,), graph=graph
+    )
+    serialized = write.dataset[_persistence_constants.ITOOL_DATA_NAME]
+    assert np.shares_memory(serialized.offset.data, captured.offset.data)
+    if lazy:
+        assert serialized.chunks == captured.chunks
+    else:
+        assert np.shares_memory(serialized.data, captured.data)
+        assert not serialized.data.flags.writeable
+    saved = graph._checkpoint_data_for_save("original")
+    saved.attrs["nested"]["value"] = 10
+    saved.offset.encoding["nested"]["value"] = 20
+    assert captured.offset.encoding["nested"]["value"] == 2
+    serialized.offset.encoding["nested"]["value"] = 30
+    assert captured.attrs["nested"]["value"] == 1
+    assert captured.offset.encoding["nested"]["value"] == 2
+    graph.remove_entry("scan")
+    assert not graph.has_revision("original")
+    np.testing.assert_array_equal(serialized.offset.values, [3.0, 4.0, 5.0])
+
+
+def test_workspace_collects_revisions_once_per_snapshot(
+    manager_context, tmp_path, monkeypatch
+):
+    revisions = ProvenanceGraph.workspace_revision_ids
+    calls = 0
+
+    def collect_once(graph):
+        nonlocal calls
+        calls += 1
+        return revisions.__get__(graph)
+
+    with manager_context() as manager:
+        data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        saver = manager._workspace_controller.saving
+        monkeypatch.setattr(
+            ProvenanceGraph, "workspace_revision_ids", property(collect_once)
+        )
+        graph = manager._operations.graph
+        held = None
+        for generation in (1, 2):
+            manager._data_replace([data + generation], [node.index])
+            manager._operations.observe(node)
+            key = graph.current_revision(node.uid)
+            # Approval can inspect the graph separately before serialization.
+            snapshot = saver._workspace_generation_save_snapshot(
+                manager._workspace_state.dirty_generation, fname=tmp_path / "scan.itws"
+            )
+            try:
+                plan = snapshot.generation_plan
+                assert calls == generation
+                objects = {
+                    entry["checkpoint_object_id"]
+                    for entry in plan.manifest["provenance_revisions"]
+                    if entry["checkpoint_object_id"] is not None
+                }
+                assert f"revision-{key}" in objects
+                assert objects <= {item.object_id for item in plan.objects}
+                if held is not None:
+                    # A delayed console expression still owns the previous scan.
+                    assert graph.has_revision(held.revision_id)
+                    assert (
+                        held.revision_id
+                        not in plan.manifest["operation_graph"]["revisions"]
+                    )
+                    assert f"revision-{held.revision_id}" not in objects
+                held = graph.capture(node.uid)
+            finally:
+                snapshot.close()
 
 
 @pytest.mark.parametrize("release", ["discard", "rebind"])

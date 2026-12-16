@@ -659,18 +659,14 @@ class _DetailsPanelController:
     ) -> tuple[tuple[str, str | None], ...]:
         graph = self._manager._tool_graph
         keys: list[tuple[str, str | None]] = []
-        seen: set[str] = set()
-        for ref in self._manager._lineage_controller._dependency_refs_for_uid(node.uid):
-            if ref.node_uid in seen:
-                continue
-            seen.add(ref.node_uid)
-            node = graph.nodes.get(ref.node_uid)
+        for uid in self._manager._dependency_tracker.source_uids(node.uid):
+            source = graph.nodes.get(uid)
             keys.append(
                 (
-                    ref.node_uid,
+                    uid,
                     None
-                    if node is None
-                    else self._script_input_current_node_label(node),
+                    if source is None
+                    else self._script_input_current_node_label(source),
                 )
             )
         return tuple(keys)

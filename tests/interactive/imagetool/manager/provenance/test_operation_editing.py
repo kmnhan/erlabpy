@@ -2088,10 +2088,7 @@ def test_manager_interpolation_promotion_keeps_parent_source_binding(
         xr.testing.assert_identical(
             child.slicer_area.displayed_data, display_filter.apply(expected)
         )
-        dependencies = {
-            item.node_uid
-            for item in manager._lineage_controller._dependency_refs_for_uid(child.uid)
-        }
+        dependencies = set(manager._dependency_tracker.source_uids(child.uid))
         assert dependencies == {parent.uid, target.uid}
 
         with qtbot.wait_signal(manager._sigDataReplaced):

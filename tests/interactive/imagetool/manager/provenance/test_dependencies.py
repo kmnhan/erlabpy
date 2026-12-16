@@ -7686,7 +7686,8 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
             )
         controller = manager._workspace_controller
         older = tmp_path / "older.itws"
-        assert "operation_graph" not in controller.saving._workspace_manifest()
+        manifest, _ = controller.saving._workspace_manifest()
+        assert "operation_graph" not in manifest
         controller.saving._save_workspace_document(older)
         assert controller.loading._load_workspace_file(
             older, replace=False, associate=False, mark_dirty=True, select=False
@@ -7771,7 +7772,8 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
             )
         controller = manager._workspace_controller
         path = tmp_path / "filtered.itws"
-        assert "operation_graph" not in controller.saving._workspace_manifest()
+        manifest, _ = controller.saving._workspace_manifest()
+        assert "operation_graph" not in manifest
         controller.saving._save_workspace_document(path)
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
@@ -7842,7 +7844,8 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
         assert manager.dependency_status_for_uid(source.uid) == "changed"
         controller = manager._workspace_controller
         older = tmp_path / "interpolation.itws"
-        assert "operation_graph" not in controller.saving._workspace_manifest()
+        manifest, _ = controller.saving._workspace_manifest()
+        assert "operation_graph" not in manifest
         controller.saving._save_workspace_document(older)
         for replace in (True, False):
             assert controller.loading._load_workspace_file(
@@ -7926,7 +7929,8 @@ def test_graph_update_through_a_legacy_script(
         )
         controller = manager._workspace_controller
         older = tmp_path / "recorded_code.itws"
-        assert "operation_graph" not in controller.saving._workspace_manifest()
+        manifest, _ = controller.saving._workspace_manifest()
+        assert "operation_graph" not in manifest
         controller.saving._save_workspace_document(older)
         assert controller.loading._load_workspace_file(
             older, replace=True, associate=True, mark_dirty=False, select=False
@@ -8403,10 +8407,7 @@ def test_input_details_and_dependents_follow_a_pending_rebind(
             assert uid in tracker.dependent_uids(alternate.uid)
             assert tracker.transitively_depends_on(uid, alternate.uid)
             assert not tracker.transitively_depends_on(uid, previous.uid)
-            assert [ref.node_uid for ref in tracker.refs_for_uid(uid)] == [
-                source.uid,
-                alternate.uid,
-            ]
+            assert tracker.source_uids(uid) == (source.uid, alternate.uid)
             manager._set_metadata_node(output)
             assert (
                 f"ImageTool {alternate.index}"
@@ -8437,6 +8438,82 @@ def test_input_details_and_dependents_follow_a_pending_rebind(
         assert manager._operations.update(imported.uid)
         xr.testing.assert_equal(imported.data_for_role("displayed"), data - (data + 20))
         check(0)
+
+
+def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_details(
+    manager_context, monkeypatch
+):
+    from erlab._provenance import Recipe
+    from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+
+    scan = xr.DataArray(np.arange(16.0).reshape(4, 4), dims=("x", "y"))
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as manager:
+        for data in (scan, scan + 10):
+            manager.add_imagetool(window(data), show=False)
+        parent, alternate = (manager._node_for_target(i) for i in (0, 1))
+        child = manager.add_imagetool_child(
+            window(scan), parent.index, show=False, source_spec=full_data()
+        )
+        legacy = manager.add_imagetool_child(
+            window(scan), child, show=False, source_spec=full_data()
+        )
+        rows = IselOperation(kwargs={"x": slice(1, 3)})
+        result = manager._operations.submit(
+            rows,
+            {"data": Follow(child)},
+            then=(IselOperation(kwargs={"y": slice(0, 2)}),),
+            placement="detach",
+            make_window=window,
+            output_name="cut",
+        )
+        graph = manager._operations.graph
+        tracker = manager._dependency_tracker
+        assert isinstance(graph.entry(result).recipe.inputs[0][1], EarlierStep)
+        inputs = (ScriptInput(name="data", node_uid=result),)
+        assert tracker.would_create_script_input_cycle(parent.uid, inputs)
+
+        # The pending recipe takes over before the displayed child is replaced.
+        manager._operations.observe(alternate)
+        graph.set_recipe(child, Recipe.bind(rows, Follow(alternate.uid)))
+        assert manager._child_node(child).has_source_binding
+        assert manager._child_node(legacy).source_state == "stale"
+        manager._lineage_controller._propagate_source_state_from_uid(
+            parent.uid, "unavailable"
+        )
+        assert manager._child_node(legacy).source_state == "stale"
+        manager._flush_idle_work(force=True)
+
+        def unexpected_details(*args, **kwargs):
+            pytest.fail("Dependency lookups requested the per-slot input details")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(graph, "input_bindings", unexpected_details)
+            patch.setattr(parent, "current_source_data", unexpected_details)
+            manager._lineage_controller._propagate_source_change_from_uid(parent.uid)
+            tracker.note_uid(result)
+            assert tracker.dependent_uids(child) == [result]
+            assert tracker.source_uids(result) == (child,)
+            assert tracker.refs_for_uid(result) == ()
+            manager._tool_graph.notify_node_change(
+                result, _ManagedNodeChange.DEPENDENCY_INDEX
+            )
+            manager._flush_managed_node_change(result)
+            assert tracker.dependent_uids(alternate.uid) == [child]
+            assert tracker.would_create_script_input_cycle(alternate.uid, inputs)
+            assert not tracker.would_create_script_input_cycle(parent.uid, inputs)
+
+        manager._operations.observe(parent)
+        graph.set_recipe(child, Recipe.bind(rows, Follow(parent.uid)))
+        late_child = manager.add_imagetool_child(
+            window(scan), child, show=False, source_spec=full_data()
+        )
+        assert manager._child_node(late_child).source_state == "fresh"
+        manager._lineage_controller._propagate_source_change_from_uid(parent.uid)
+        assert manager._child_node(late_child).source_state == "stale"
 
 
 def test_closed_grid_reload_checks_child_before_publishing_selection(

@@ -718,22 +718,36 @@ def test_wrapper_source_data_replaced_uses_parent_fallback(
         wrapper = manager._tool_graph.root_wrappers[0]
         updated = test_data.copy(deep=True)
         updated.data = np.asarray(updated.data) * 7
-        propagated: list[tuple[str, xr.DataArray]] = []
+        reads = 0
 
-        monkeypatch.setattr(
-            wrapper.slicer_area, "_tool_source_parent_data", lambda: updated
-        )
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_propagate_source_change_from_uid",
-            lambda uid, data: propagated.append((uid, data)),
-        )
+        def read():
+            nonlocal reads
+            reads += 1
+            return updated
 
+        monkeypatch.setattr(wrapper, "current_source_data", read)
+        wrapper._handle_source_data_replaced(object())
+        assert reads == 0
+        children = [
+            manager.add_imagetool_child(
+                itool(test_data, manager=False, execute=False),
+                wrapper.index,
+                source_spec=full_data(),
+                source_auto_update=True,
+                show=False,
+            )
+            for _ in range(2)
+        ]
+
+        # Registration reads the parent to compose each initial history.
+        reads = 0
         wrapper._handle_source_data_replaced(object())
 
-        assert len(propagated) == 1
-        assert propagated[0][0] == wrapper.uid
-        xr.testing.assert_identical(propagated[0][1], updated)
+        assert reads == 1
+        for uid in children:
+            xr.testing.assert_identical(
+                manager._child_node(uid).current_public_data(), updated
+            )
 
 
 @pytest.mark.parametrize("case", ["ordinary", "filtered", "promoted_1d", "no_array"])

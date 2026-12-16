@@ -949,10 +949,15 @@ def test_imagetool_private_coord_serialization_edge_cases() -> None:
             data_name: ("x", np.arange(2.0)),
             f"{private_prefix}0": ("x", np.arange(2.0) + 10.0),
         },
-        coords={"x": np.arange(2.0), "Fake Motor": ("x", np.arange(2.0) + 20.0)},
+        coords={
+            "x": np.arange(2.0),
+            "Fake Motor": ("x", np.arange(2.0) + 20.0),
+            "Other Motor": ("y", np.arange(3.0)),
+        },
     )
     encoded = imagetool_serialization.encode_private_coords(ds)
 
+    xr.testing.assert_identical(encoded.coords["Other Motor"], ds.coords["Other Motor"])
     assert imagetool_serialization.private_coord_variable_names(encoded) == (
         f"{private_prefix}1",
     )

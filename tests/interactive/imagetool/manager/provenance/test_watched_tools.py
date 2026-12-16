@@ -228,7 +228,7 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
 
         workspace_link_id = manager._workspace_state.link_id
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
         tree.attrs["imagetool_workspace_schema_version"] = 4
         tree.attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
             manifest

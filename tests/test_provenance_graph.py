@@ -280,6 +280,8 @@ def test_replacing_a_derived_entry_reapplies_its_previous_step(graph) -> None:
     ((_, crop),) = graph.revision(b2).producer.inputs
     assert crop != b0
     assert graph.is_virtual(crop)
+    with pytest.raises(ValueError, match="no data checkpoint"):
+        graph._checkpoint_data_for_save(crop)
     assert graph.revision(crop).producer.inputs == (("data", a1),)
     assert graph.revision(b0).producer.inputs == (("data", a0),)
     xr.testing.assert_identical(graph.data(b0), xr.DataArray([2, 3], dims="x"))

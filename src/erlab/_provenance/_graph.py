@@ -20,6 +20,7 @@ import xarray as xr
 
 from erlab._provenance._checkpoint import (
     FileVersion,
+    _copy_checkpoint_metadata,
     checkpoint_data,
     editable_data,
     protected_data,
@@ -663,9 +664,12 @@ class ProvenanceGraph:
     @property
     def checkpoint_ids(self) -> frozenset[str]:
         """Return payloads the workspace must store for sources and open windows."""
-        return frozenset(
+        return frozenset(self._checkpoint_ids_for(self.workspace_revision_ids))
+
+    def _checkpoint_ids_for(self, revisions: Iterable[str]) -> Iterator[str]:
+        return (
             key
-            for key in self.workspace_revision_ids
+            for key in revisions
             if key in self._displayed or self._revisions[key].record.checkpointed
         )
 
@@ -826,6 +830,23 @@ class ProvenanceGraph:
         root = Pin(revision_id)
         result = self._evaluate(self._plan(root))
         return editable_data(result.values[root][1])
+
+    def _checkpoint_payload(self, revision_id: str) -> _Payload | None:
+        visible = self._displayed.get(revision_id)
+        return (
+            visible.payload
+            if visible is not None
+            else self._revisions[revision_id].checkpoint
+        )
+
+    def _checkpoint_data_for_save(self, revision_id: str) -> xr.DataArray:
+        """Share immutable buffers with the writer without replaying virtual steps."""
+        payload = self._checkpoint_payload(revision_id)
+        if payload is None:
+            raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
+        return _copy_checkpoint_metadata(
+            payload(revision_id) if callable(payload) else payload
+        )
 
     def recorded_lineage(self, revision_id: str) -> tuple[DataRevision, ...]:
         """Return each recorded ancestor once, before the revision that used it."""
@@ -2788,6 +2809,16 @@ class ProvenanceGraph:
     def _live_sources(self, entry_id: str) -> Iterable[str]:
         entry = self._entries.get(entry_id)
         if entry is not None and entry.recipe is not None:
+            # Installed recipes have already passed binding validation. A simple
+            # selection or transform needs no traversal or per-role index.
+            if isinstance(entry.recipe, Recipe):
+                inputs = entry.recipe._captured.inputs
+                if len(inputs) == 1:
+                    binding = inputs[0][1]
+                    if isinstance(binding, Follow):
+                        return (binding.entry_id,)
+                    if isinstance(binding, Pin):
+                        return ()
             return self._sources(entry.recipe)
         return (
             ()
@@ -3206,12 +3237,10 @@ class ProvenanceGraph:
                 return self._earlier_recipe(binding)
             return Pin(binding.revision_id)
 
-        stored = self._revisions[binding.revision_id]
-        visible = self._displayed.get(binding.revision_id)
-        data = visible.payload if visible is not None else stored.checkpoint
+        data = self._checkpoint_payload(binding.revision_id)
         if data is not None:
             return binding.revision_id, data
-        producer = stored.record.producer
+        producer = self._revisions[binding.revision_id].record.producer
         if not isinstance(producer, Application):
             raise TypeError(f"Revision {binding.revision_id!r} needs a checkpoint")
         return producer

@@ -1455,7 +1455,7 @@ def test_trusting_legacy_pending_fit_payload_completes_manifest_before_save(
         child.attrs[_persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR] = (
             json.dumps(full_data().model_dump(mode="json"))
         )
-        manifest = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
         manifest["schema_version"] = 4
         manifest.pop("provenance_revisions", None)
         for entry in manifest["nodes"]:

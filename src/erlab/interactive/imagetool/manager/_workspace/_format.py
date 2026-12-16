@@ -463,8 +463,8 @@ def _restore_workspace_serialized_attrs(
     return restored
 
 
-def _sanitize_workspace_attr_names(ds: xr.Dataset) -> xr.Dataset:
-    sanitized = ds.copy(deep=False)
+def _sanitize_workspace_attr_names(ds: xr.Dataset, *, copy: bool = True) -> xr.Dataset:
+    sanitized = ds.copy(deep=False) if copy else ds
     sanitized.attrs = _workspace_serializable_attrs(sanitized.attrs)
     for variable in sanitized.variables.values():
         variable.attrs = _workspace_serializable_attrs(variable.attrs)

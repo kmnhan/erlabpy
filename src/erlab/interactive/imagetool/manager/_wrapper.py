@@ -3524,7 +3524,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
         return True
 
-    def handle_parent_source_replaced(self, parent_data: xr.DataArray) -> bool:
+    def handle_parent_source_replaced(self, parent_data: xr.DataArray | None) -> bool:
         if self._output_id is not None and self.manager._operations.graph.has_recipe(
             self.uid
         ):
@@ -3559,6 +3559,9 @@ class _ManagedWindowNode(QtCore.QObject):
                     resolved, provenance_spec = payload
                 else:
                     if not self.has_source_binding:
+                        return False
+                    if parent_data is None:
+                        self._set_source_state("unavailable")
                         return False
                     source_spec = self._materialized_source_spec(parent_data)
                     resolved = self.manager._apply_provenance(
@@ -3635,17 +3638,18 @@ class _ManagedWindowNode(QtCore.QObject):
         )
         if self._suspend_descendant_signal_propagation:
             return
-        if not isinstance(parent_data, xr.DataArray):
-            try:
-                parent_data = self.current_source_data()
-            except Exception:
-                self.manager._lineage_controller._propagate_source_state_from_uid(
-                    self.uid,
-                    "unavailable",
-                )
-                return
+        if (
+            not isinstance(parent_data, xr.DataArray)
+            and self.window is None
+            and self.pending_workspace_payload is None
+        ):
+            # A detached node has no source. A deferred window still has one.
+            self.manager._lineage_controller._propagate_source_state_from_uid(
+                self.uid, "unavailable"
+            )
+            return
         self.manager._lineage_controller._propagate_source_change_from_uid(
-            self.uid, parent_data
+            self.uid, parent_data if isinstance(parent_data, xr.DataArray) else None
         )
 
 
