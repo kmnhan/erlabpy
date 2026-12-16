@@ -178,6 +178,9 @@ new window IDs. Descriptions that supply additional history or signed
 code stay in the file.
 Section 48 lets the revision store share those calculations in memory.
 A copy keeps its original inputs after the source windows close.
+Section 49 lets a saved ImageTool use the history of its source revision.
+Reopening a hidden result restores the calculation before applying any
+display filter. A standalone export still includes the full history.
 
 ## Milestones
 
@@ -1663,7 +1666,7 @@ temporary files or writers. They do not change the workspace format.
 | Change | Evidence and limit |
 | --- | --- |
 | Omit `source` inside new Figure Composer `manager_node` references. Completed in section 38. | The recipe and variable key identify the source. The independent fit parameter snapshot stays fixed until the user refreshes the figure. |
-| Write one ImageTool history attribute. Completed in section 38. | Older writers repeated the same JSON in `manager_node_provenance_spec` and `itool_provenance_spec`. Removing both hid all three history rows before the window opened. |
+| Use one ImageTool history attribute when a window needs its own description. Completed in sections 38 and 49. | Older writers repeated the same JSON in `manager_node_provenance_spec` and `itool_provenance_spec`. Removing both hid all three history rows before the window opened. The reader can now restore an exact match from the saved source. |
 | Omit a node's `current_revision_id` only when the saved graph restores the same ImageTool source. Completed in section 39. | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) binds both source and displayed revisions on restore. Import must also remap the recorded inputs before it binds the windows. The [older importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) still uses the saved revision ID to match a captured source. Keep the runtime binding. |
 | Omit `manager_node_source_state` and `manager_node_source_auto_update` only on children that retain their recipe. Completed in section 40. | The [wrapper](../../src/erlab/interactive/imagetool/manager/_wrapper.py) reads stale state and Auto from the graph. A child that uses an editor callback still needs its own settings. Preserve them in exports without a graph and when a callback takes over again. |
 
@@ -1707,8 +1710,10 @@ check and the test partition check passed.
 
 ### 38. One ImageTool history and shorter figure references
 
-New workspace saves use `itool_provenance_spec` for both the ImageTool
-window and the Manager. The [writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+When a window needs an explicit history, workspace saves use
+`itool_provenance_spec` for both the ImageTool window and the Manager.
+Section 49 describes when the graph supplies this history instead.
+The [writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
 applies the same rule to visible windows, hidden windows and DataTree
 exports. For a reused array, the [manifest update](../../src/erlab/interactive/imagetool/manager/_workspace/_format.py)
 removes the old Manager copy without decoding unrelated attributes or
@@ -2202,7 +2207,8 @@ the original calculation.
   reproduces its serialized description exactly and the description
   owns no signed code. An explicit null still means the revision has no
   description. A workspace without a graph keeps its descriptions.
-  The window history and array storage format are unchanged.
+  Section 49 applies the same check to window history. Array storage
+  is unchanged.
 - **Reopen and import.** The [graph document](../../src/erlab/_provenance/_document.py)
   reads the recorded inputs before the Manager assigns new IDs. A group
   uses the same membership and order checks as live history. A display
@@ -2333,13 +2339,76 @@ tests used PyQt6. All six colorbar drag cases passed locally after
 one failed in the Phase 47 CI run. CI covers both Qt bindings. Ruff,
 mypy, package imports, the test partition and 333 local links passed.
 
+### 49. ImageTool history from the saved source
+
+Sort a scan, coarsen the sorted array and apply a Gaussian display filter.
+Close both input windows, hide the result and save the workspace. The
+graph records the sort and the coarsening. The filter belongs to the
+display. Reopening the workspace must preserve both steps and apply the
+filter once. A standalone copy also needs the sort after the Manager exits.
+
+- **Save.** The [writer](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+  sets `history_from_source` on a window only when section 47 can restore
+  the source description and the window has the same serialized history.
+  A different revision binding, a custom label or signed code keeps its
+  own description. A window with no history stays empty. A hidden window
+  can use the same rule without loading its array.
+- **Storage.** The [manifest](../../src/erlab/interactive/imagetool/manager/_workspace/_format.py)
+  and new data objects omit the matching window attribute. Saving only a
+  note can reuse the array. An older object can still contain an earlier
+  description. The active manifest determines what the reader uses.
+- **Import.** The [revision reader](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py)
+  checks the reference against the incoming file before merging records.
+  An existing revision in the destination cannot supply a missing source.
+  A conflicting window ID or a second explicit history stops the import.
+  The [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+  restores the source before assigning new window IDs. The window can
+  then restore its filter without repeating it in the calculation.
+- **Export.** The [standalone test](../../tests/interactive/imagetool/manager/workspace/test_loading.py)
+  compares the original export, the reopened file and a duplicate after
+  Manager shutdown. The [save tests](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
+  also execute copied Python for five linked interpolations after an
+  input changes. The [approval tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py)
+  check that a stored script keeps its original review location. After
+  conversion to structured Concatenate, the graph supplies the operation.
+
+#### Window metadata and persistence
+
+With two input windows and five linked interpolations, the seven window
+records occupied 21,003 bytes in Phase 48 and 15,201 bytes in Phase 49.
+This saves 5,802 bytes (28%) in compact JSON, including the five new
+references. The counts held after reopening and saving again. They
+exclude signal arrays and HDF5 storage overhead.
+
+We alternated the two versions in the section 36 persistence probe.
+Each version ran in four processes with six measured cycles per process.
+The table gives the median and range of the process medians for time
+and the process peaks for resident memory.
+
+| Measurement | Phase 48 | Phase 49 |
+| --- | ---: | ---: |
+| Save (ms) | 107.76 (105.55–108.05) | 106.84 (104.30–109.05) |
+| Reopen (ms) | 315.73 (306.73–316.85) | 311.42 (303.50–315.62) |
+| Refresh (ms) | 11.73 (11.62–11.95) | 11.69 (11.34–11.92) |
+| Retry (ms) | 29.84 (28.96–30.19) | 30.68 (29.99–32.68) |
+| Peak resident memory (MiB) | 505.86 (490.44–512.86) | 508.09 (500.39–512.20) |
+
+The ranges overlap for each measurement. Each version released all 96
+tracked arrays. No jobs or cached revision arrays remained after close.
+
+Local checks covered 4,350 distinct passing cases, including 1,618
+workspace cases and all 12 checks of released files. Five file tests
+require Linux or Windows. The checks included targeted reruns after
+the fixtures changed. Qt tests used PyQt6. CI covers both bindings.
+Ruff, mypy, package imports, the test partition and 340 local links passed.
+
 ### Remaining compatibility work
 
 File and tool descriptions, released scripts with inline selections and
-descriptions that differ from the graph still have active readers. The
-window and standalone export paths also need complete descriptions.
-Before retiring another copy, verify the last reader after closing its
-source window and exporting without a graph.
+descriptions that differ from the graph still have active readers.
+Standalone exports and recovery without a graph need complete descriptions.
+Before removing another copy, check the last reader with its source
+window closed and the original workspace unavailable.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.

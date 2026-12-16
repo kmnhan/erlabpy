@@ -64,7 +64,6 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
-from erlab.interactive import _persistence_constants
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive._mesh import MeshTool
@@ -107,10 +106,10 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _reopen_history,
     _set_aggregate,
     _set_provenance_steps_clipboard,
+    _set_saved_window_history,
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_manifest,
-    _edit_current_workspace_payload_attrs,
     _publish_workspace_manifest,
 )
 
@@ -395,14 +394,11 @@ def test_reopened_replacement_edits_the_recorded_thin_input(
         # two operations and the scan that was used before the replacement.
         other = full_data(AssignAttrsOperation(attrs={"sample": "unrelated"}))
         manifest = _current_workspace_manifest(path)
+        _set_saved_window_history(manifest, node.uid, other)
         for record in manifest["provenance_revisions"]:
             if record["revision_id"] in (thin_id, aggregate_id):
                 record["provenance_spec"] = other.model_dump(mode="json")
         _publish_workspace_manifest(path, manifest)
-        with _edit_current_workspace_payload_attrs(path, "1") as attrs:
-            attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = (
-                other.model_dump_json()
-            )
         assert workspace.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )

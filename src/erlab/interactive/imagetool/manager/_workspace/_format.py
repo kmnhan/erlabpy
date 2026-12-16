@@ -319,9 +319,14 @@ _IMAGETOOL_UPDATE_ATTRS = (
 
 
 def _workspace_node_manifest_attrs(
-    attrs: MutableMapping[typing.Any, typing.Any], *, graph_updates: bool
+    attrs: MutableMapping[typing.Any, typing.Any],
+    *,
+    graph_updates: bool,
+    history_from_source: bool,
 ) -> list[list[dict[str, typing.Any]]]:
     """Keep new node payloads and the active manifest in agreement."""
+    if history_from_source:
+        attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
     if graph_updates:
         for name in _IMAGETOOL_UPDATE_ATTRS:
             attrs.pop(name, None)
@@ -387,6 +392,8 @@ def _workspace_manifest_attrs(
 
 def _restore_workspace_manifest_attrs(
     payload: object,
+    *,
+    keys: frozenset[str] | None = None,
 ) -> dict[typing.Hashable, typing.Any]:
     """Decode dataset attributes stored in a generation manifest."""
     if not isinstance(payload, list):
@@ -395,9 +402,9 @@ def _restore_workspace_manifest_attrs(
     for item in payload:
         if not isinstance(item, list) or len(item) != 2:
             raise TypeError("Workspace manifest attribute entry is invalid")
-        attrs[_serialization.decode_attr_key(item[0])] = (
-            _serialization.decode_attr_value(item[1])
-        )
+        key = _serialization.decode_attr_key(item[0])
+        if keys is None or key in keys:
+            attrs[key] = _serialization.decode_attr_value(item[1])
     return attrs
 
 

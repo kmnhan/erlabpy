@@ -5262,6 +5262,80 @@ def test_imported_replacement_history_follows_the_imported_scan(
         )
 
 
+def test_hidden_result_exports_source_history_after_inputs_close(
+    qtbot, manager_context, tmp_path
+) -> None:
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+    )
+    sort = SortByOperation(variables=("x",), ascending=False)
+    coarsen = CoarsenOperation(
+        dim={"y": 2}, boundary="exact", side="left", coord_func="mean", reducer="mean"
+    )
+    smoothing = GaussianFilterOperation(sigma={"x": 0.8})
+    path = tmp_path / "hidden.itws"
+    exported = tmp_path / "exported.h5"
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as manager:
+        index = manager.add_imagetool(window(scan), show=False)
+        source = manager._node_for_target(index).uid
+        for operation, name in ((sort, "sorted_data"), (coarsen, "coarse_scan")):
+            source = manager._operations.submit(
+                operation,
+                {"data": Follow(source, "source")},
+                placement="detach",
+                make_window=window,
+                output_name=name,
+            )
+        result = manager.get_imagetool(source)
+        result.slicer_area.apply_filter_operation(smoothing)
+        result.hide()
+        manager.remove_imagetool(0)
+        manager.remove_imagetool(1)
+        original = result.to_dataset()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+
+        (entry,) = _current_workspace_manifest(path)["nodes"]
+        assert entry["history_from_source"] is True
+        key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+        assert key not in _current_workspace_payload_attrs(path, entry["path"])
+        with h5py.File(path, "r") as saved:
+            assert key not in saved[entry["payload_path"]].attrs
+
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        hidden = manager._node_for_target(source)
+        assert hidden.provenance_spec.operations == (coarsen,)
+        assert hidden.imagetool is None
+        restored = manager.get_imagetool(source)
+        restored.to_file(exported)
+        duplicate = restored.duplicate(_in_manager=False)
+        qtbot.addWidget(duplicate)
+
+    # Neither the Manager nor the two input windows can supply history here.
+    before = erlab.interactive.imagetool.ImageTool.from_dataset(original)
+    qtbot.addWidget(before)
+    after = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(after)
+    expected = smoothing.apply(scan.sortby("x", ascending=False).coarsen(y=2).mean())
+    for tool in (before, after, duplicate):
+        spec = tool.provenance_spec
+        assert spec.operations == (coarsen,)
+        assert spec.replay_inputs[0].parsed_provenance_spec().operations == (sort,)
+        assert tool.slicer_area.displayed_provenance_spec().operations == (
+            coarsen,
+            smoothing,
+        )
+        xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
+
+
 @pytest.mark.parametrize("transfer", ["duplicate", "import"])
 @pytest.mark.parametrize("role", ["source", "displayed"])
 @pytest.mark.parametrize(
@@ -5310,12 +5384,12 @@ def test_transferred_transform_history_keeps_the_recorded_input(
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(path)
         if omit_history:
-            # Keep the filter on the scan. Remove the child's two descriptions.
-            with _edit_current_workspace_payload_attrs(
-                path, f"0/childtools/{result}"
-            ) as attrs:
-                attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR)
+            # Exercise the graph reader without requesting a window history.
             manifest = _current_workspace_manifest(path)
+            child_entry = next(
+                node for node in manifest["nodes"] if node["uid"] == result
+            )
+            assert child_entry.pop("history_from_source") is True
             for entry in manifest["provenance_revisions"]:
                 if entry["source_owner_uid"] == result:
                     entry["provenance_spec"] = None

@@ -141,6 +141,7 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _reopen_history,
     _set_aggregate,
     _set_provenance_steps_clipboard,
+    _set_saved_window_history,
 )
 
 
@@ -7327,10 +7328,8 @@ def test_edit_reopened_display_filter_from_recorded_history(
     transpose,
     materialize,
 ):
-    from erlab.interactive import _persistence_constants
     from tests.interactive.imagetool.manager.workspace._support import (
         _current_workspace_manifest,
-        _edit_current_workspace_payload_attrs,
         _publish_workspace_manifest,
     )
 
@@ -7371,10 +7370,8 @@ def test_edit_reopened_display_filter_from_recorded_history(
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(workspace)
         # Exercise recovery with missing descriptions and one conflicting view.
-        with _edit_current_workspace_payload_attrs(workspace, "1") as attrs:
-            attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
-            attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
         manifest = _current_workspace_manifest(workspace)
+        _set_saved_window_history(manifest, uid, None)
         records = {r["revision_id"]: r for r in manifest["provenance_revisions"]}
         for record in records.values():
             record["provenance_spec"] = None

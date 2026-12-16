@@ -1655,6 +1655,15 @@ class _WorkspaceSaver:
             revision_records,
             graph=self._manager._operations.graph,
         )
+        # Only rows that the saved graph can reconstruct exactly can also
+        # supply a window's history. An explicit null means no description.
+        graph_histories = {
+            record.revision_id: record
+            for record, row in zip(
+                revision_records, manifest["provenance_revisions"], strict=True
+            )
+            if "provenance_spec" not in row
+        }
         del revision_records
         object_writes = {
             item.object_id: item
@@ -1751,9 +1760,22 @@ class _WorkspaceSaver:
             if node is None:
                 continue
             kind = typing.cast("typing.Literal['imagetool', 'tool']", entry["kind"])
+            saved = saved_entries.get(uid)
+            # A display may add a filter. The window stores the source before
+            # filtering, even when the next update uses a different recipe.
+            history_from_source = (
+                kind == "imagetool"
+                and saved is not None
+                and "current_revision_id" not in entry
+                and saved["source"] in graph_histories
+                and workspace_revisions.matches_source_history(
+                    node.persistence_provenance_spec, graph_histories[saved["source"]]
+                )
+            )
+            if history_from_source:
+                entry["history_from_source"] = True
             # Only the recipe in this save can restore a child's update settings.
             # A checkpoint alone still relies on the original editor callback.
-            saved = saved_entries.get(uid)
             graph_updates = (
                 kind == "imagetool"
                 and entry["parent_uid"] is not None
@@ -1846,7 +1868,9 @@ class _WorkspaceSaver:
                 )
                 if pending_attrs is not None:
                     attrs_payload = workspace_format._workspace_node_manifest_attrs(
-                        pending_attrs, graph_updates=graph_updates
+                        pending_attrs,
+                        graph_updates=graph_updates,
+                        history_from_source=history_from_source,
                     )
                 else:
                     dataset = _serialize(uid)
@@ -1855,7 +1879,9 @@ class _WorkspaceSaver:
                             continue
                     else:
                         attrs_payload = workspace_format._workspace_node_manifest_attrs(
-                            dataset.attrs, graph_updates=graph_updates
+                            dataset.attrs,
+                            graph_updates=graph_updates,
+                            history_from_source=history_from_source,
                         )
                         serialized_datasets.append(dataset)
                         serialized_dataset_ids.add(id(dataset))
@@ -1863,7 +1889,9 @@ class _WorkspaceSaver:
                 if kind == "imagetool" and not needs_current_attrs:
                     attrs_payload = workspace_format._reused_imagetool_manifest_attrs(
                         attrs_payload,
-                        node.persistence_provenance_spec,
+                        None
+                        if history_from_source
+                        else node.persistence_provenance_spec,
                         graph_updates=graph_updates,
                     )
                 entry["payload_attrs"] = attrs_payload
@@ -1917,7 +1945,9 @@ class _WorkspaceSaver:
                             continue
                         entry["payload_attrs"] = (
                             workspace_format._workspace_node_manifest_attrs(
-                                dataset.attrs, graph_updates=graph_updates
+                                dataset.attrs,
+                                graph_updates=graph_updates,
+                                history_from_source=history_from_source,
                             )
                         )
                     if id(dataset) not in serialized_dataset_ids:

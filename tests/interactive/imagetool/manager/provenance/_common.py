@@ -14,6 +14,7 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
+import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.utils
 from erlab._provenance._files import _register_local_callable_loader
 from erlab._provenance._model import (
@@ -28,7 +29,6 @@ from erlab._provenance._model import (
     full_data,
     recipe,
 )
-from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool import itool
@@ -46,7 +46,6 @@ from tests.interactive.imagetool.manager.helpers import (
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_manifest,
-    _edit_current_workspace_payload_attrs,
     _publish_workspace_manifest,
 )
 
@@ -71,18 +70,28 @@ def _authorize_local_edit(
     yield _authorize_execution(entries)
 
 
+def _set_saved_window_history(manifest, uid, history):
+    """Give a window an explicit history or leave it without one."""
+    entry = next(node for node in manifest["nodes"] if node["uid"] == uid)
+    entry.pop("history_from_source", None)
+    attrs = workspace_format._restore_workspace_manifest_attrs(entry["payload_attrs"])
+    workspace_format._set_imagetool_provenance_attrs(attrs, history)
+    entry["payload_attrs"] = workspace_format._workspace_manifest_attrs(attrs)
+
+
 def _reopen_history(sender, result, workspace, *, omit_all=False, omit_revision=None):
     """Remove compatibility descriptions from the saved file before reopening it."""
     sender.get_imagetool(result).hide()
     controller = sender._workspace_controller
     controller.saving._save_workspace_document(workspace)
-    if omit_all:
-        path = str(sender._node_for_target(result).index)
-        with _edit_current_workspace_payload_attrs(workspace, path) as attrs:
-            attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
-            attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
     if omit_all or omit_revision is not None:
         manifest = _current_workspace_manifest(workspace)
+        if omit_all:
+            _set_saved_window_history(
+                manifest, sender._node_for_target(result).uid, None
+            )
+            for entry in manifest["nodes"]:
+                entry.pop("history_from_source", None)
         for record in manifest["provenance_revisions"]:
             if omit_all or record["revision_id"] == omit_revision:
                 record["provenance_spec"] = None

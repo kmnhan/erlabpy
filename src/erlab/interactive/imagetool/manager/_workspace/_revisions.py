@@ -51,6 +51,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance._graph import ProvenanceGraph
+    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
@@ -242,6 +243,16 @@ def revision_manifest_entries(
     return entries
 
 
+def matches_source_history(
+    spec: ToolProvenanceSpec | None, source: _ProvenanceRevision
+) -> bool:
+    """Compare saved settings without copying the sealed calculation or its data."""
+    if spec is None:
+        return False
+    history = description(source._history)
+    return history is not None and history.model_dump_json() == spec.model_dump_json()
+
+
 def _restore_graph_descriptions(
     records: dict[str, _ProvenanceRevision],
     omitted: set[str],
@@ -409,6 +420,42 @@ def _validate_producer_references(
         raise ValueError("Cycle in workspace provenance revision producers") from exc
 
 
+_WINDOW_HISTORY_KEYS = frozenset(
+    (
+        "manager_node_uid",
+        _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,
+        _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR,
+    )
+)
+
+
+def _validate_window_histories(
+    manifest: Mapping[str, typing.Any],
+    document: GraphDocument | None,
+    omitted: set[str],
+) -> None:
+    """Require one unambiguous, unsigned source in the incoming workspace."""
+    for node in workspace_format._iter_workspace_manifest_node_entries(manifest):
+        if "history_from_source" not in node:
+            continue
+        uid = node.get("uid")
+        saved = document.entries.get(uid) if document and isinstance(uid, str) else None
+        if (
+            node["history_from_source"] is not True
+            or node.get("kind") != "imagetool"
+            or "current_revision_id" in node
+            or saved is None
+            or saved.source not in omitted
+        ):
+            raise ValueError("Cannot restore ImageTool history from the saved source")
+        # Partial imports must not unpack unrelated window state here.
+        attrs = workspace_format._restore_workspace_manifest_attrs(
+            node.get("payload_attrs"), keys=_WINDOW_HISTORY_KEYS
+        )
+        if attrs != {"manager_node_uid": uid}:
+            raise ValueError("Conflicting ImageTool history in workspace")
+
+
 def _read_revision_records(
     store: _ProvenanceRevisionStore,
     manifest: Mapping[str, typing.Any],
@@ -487,6 +534,7 @@ def _read_revision_records(
         )
     if omitted and document is not None:
         _restore_graph_descriptions(records, omitted, document)
+    _validate_window_histories(manifest, document, omitted)
     return records
 
 

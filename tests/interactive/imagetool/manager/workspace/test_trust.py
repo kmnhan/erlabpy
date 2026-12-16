@@ -3330,12 +3330,16 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         expected = xr.concat([updated, second], **kwargs)
         xr.testing.assert_identical(node.current_source_data(), expected)
         manager._workspace_controller.saving._save_workspace_document(workspace)
-        saved = json.loads(
-            _current_workspace_payload_attrs(workspace, "2")[
-                _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
-            ]
+        saved = _current_workspace_manifest(workspace)
+        assert saved["nodes"][2]["history_from_source"] is True
+        assert _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR not in (
+            _current_workspace_payload_attrs(workspace, "2")
         )
-        assert saved["steps"][0]["operation"]["op"] == "concat"
+        graph = saved["operation_graph"]
+        source = graph["entries"][node.uid]["source"]
+        calculation = graph["revisions"][source]["calculation"]
+        assert graph["calculations"][calculation]["operation"]["op"] == "concat"
+        assert not workspace_code_trust_manifest(saved).has_executable_code
 
     with manager_context() as manager:
         assert _load_workspace(manager, workspace)

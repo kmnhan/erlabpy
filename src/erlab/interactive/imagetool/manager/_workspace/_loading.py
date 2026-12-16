@@ -1210,6 +1210,7 @@ class _WorkspaceLoader:
         *,
         parent_target: int | str | None,
         node_path: str | None,
+        history_from_source: bool = False,
         loaded_targets_by_uid: dict[str, int | str] | None = None,
         profiler: _WorkspaceLoadProfiler | None = None,
         pending_workspace_memory_payload: tuple[str | os.PathLike[str], str]
@@ -1218,13 +1219,27 @@ class _WorkspaceLoader:
     ) -> int | str:
         with _workspace_load_stage(profiler, "imagetool metadata restore"):
             uid = ds.attrs.get("manager_node_uid")
+            saved_uid = self._workspace_saved_uid_from_dataset(ds)
             live_source_spec = ds.attrs.get(
                 _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR
             )
             live_source_binding = ds.attrs.get("manager_node_live_source_binding")
-            parsed_provenance_spec = _workspace_imagetool_history(
-                ds.attrs, has_graph=self._incoming_graph is not None
-            )
+            if history_from_source:
+                # The incoming table was validated before merging. Read the
+                # original source before import remaps IDs or applies filters.
+                if self._incoming_graph is None or saved_uid is None:
+                    raise ValueError("Missing workspace entry for ImageTool history")
+                key = self._incoming_graph.entries[saved_uid].source
+                record = self._manager._provenance_revisions.get(key)
+                parsed_provenance_spec = (
+                    None if record is None else record.provenance_spec
+                )
+                if parsed_provenance_spec is None:
+                    raise ValueError("Missing workspace source history")
+            else:
+                parsed_provenance_spec = _workspace_imagetool_history(
+                    ds.attrs, has_graph=self._incoming_graph is not None
+                )
             parsed_source_spec = None
             if live_source_spec is not None:
                 try:
@@ -1276,7 +1291,6 @@ class _WorkspaceLoader:
                 workspace_format._set_imagetool_provenance_attrs(
                     ds.attrs, parsed_provenance_spec
                 )
-            saved_uid = self._workspace_saved_uid_from_dataset(ds)
             # Replacing the output data can leave the editor callback in
             # charge again. Seed it before import reassigns the window ID.
             saved = (
@@ -2350,6 +2364,7 @@ class _WorkspaceLoader:
                     ds,
                     parent_target=parent_target,
                     node_path=path,
+                    history_from_source=entry.get("history_from_source", False),
                     loaded_targets_by_uid=loaded_targets_by_uid,
                     profiler=profiler,
                     pending_workspace_memory_payload=pending_payload,

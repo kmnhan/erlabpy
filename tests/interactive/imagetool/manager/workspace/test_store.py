@@ -50,6 +50,7 @@ from erlab.interactive.imagetool.manager._revisions import (
     _RevisionCheckpointSource,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
+from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace import (
     _revisions as workspace_revisions,
 )
@@ -760,6 +761,53 @@ def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts(
     )
     result = next(row for row in expanded if row["revision_id"] == key)
     assert result["provenance_spec"] == spec.model_dump(mode="json")
+
+
+@pytest.mark.parametrize("damage", ["missing", "explicit", "uid", "conflict"])
+def test_window_history_requires_an_unambiguous_incoming_source(damage):
+    graph = ProvenanceGraph()
+    graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))
+    graph.derive(
+        "result",
+        Recipe.bind(ThinOperation(mode="per_dim", factors={"x": 2}), Follow("scan")),
+    )
+    key = graph.source_revision("result")
+    document = GraphDocument.capture(graph)
+    store = _ProvenanceRevisionStore()
+    store.bind_graph(graph)
+    spec = store.application_history(key)
+    # A matching revision already in the destination cannot stand in for
+    # missing or inconsistent records in the file being imported.
+    store.add(revision_id=key, spec=spec)
+    attrs = {"manager_node_uid": "result"}
+    rows = [{"revision_id": key}]
+    if damage == "missing":
+        rows.clear()
+    elif damage == "explicit":
+        rows[0]["provenance_spec"] = spec.model_dump(mode="json")
+    elif damage == "uid":
+        attrs["manager_node_uid"] = "scan"
+    elif damage == "conflict":
+        attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = (
+            full_data().model_dump_json()
+        )
+    rows.append({"revision_id": "new", "provenance_spec": None})
+    manifest = {
+        "operation_graph": document.model_dump(mode="json"),
+        "provenance_revisions": rows,
+        "nodes": [
+            {
+                "kind": "imagetool",
+                "uid": "result",
+                "payload_attrs": workspace_format._workspace_manifest_attrs(attrs),
+                "history_from_source": True,
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match="ImageTool history"):
+        workspace_revisions.restore_revision_store(store, manifest, "incoming.itws")
+    assert store.revision_ids == {key}
+    assert store.get(key).provenance_spec == spec
 
 
 def test_history_conversion_failure_keeps_published_result_and_cleanup(

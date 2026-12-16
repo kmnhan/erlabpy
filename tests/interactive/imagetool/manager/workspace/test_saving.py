@@ -869,6 +869,11 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
 
     for saved in (path, resaved):
         manifest = _current_workspace_manifest(saved)
+        window = next(node for node in manifest["nodes"] if node["uid"] == result)
+        assert window["history_from_source"] is True
+        assert _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR not in (
+            _current_workspace_payload_attrs(saved, window["path"])
+        )
         records = {
             item["revision_id"]: item for item in manifest["provenance_revisions"]
         }
@@ -879,6 +884,51 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         assert records[result_id]["source_owner_uid"] == result
         assert records[thin_id]["input_labels"]["data"] == ["data", label, token]
         assert records[result_id]["output_alias"] == "profile"
+
+
+def test_reused_window_keeps_distinct_and_absent_source_history(
+    tmp_path, manager_context
+) -> None:
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"))
+    path = tmp_path / "hidden.itws"
+    key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        result = manager._operations.submit(
+            ThinOperation(mode="per_dim", factors={"x": 2}),
+            {"data": Follow(manager._node_for_target(0).uid)},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        manager.get_imagetool(result).hide()
+        controller = manager._workspace_controller
+        original = manager._node_for_target(result).provenance_spec
+        labelled = original.model_copy(update={"start_label": "Reference scan"})
+        controller.saving._save_workspace_document(path)
+        payload = _current_workspace_payload_path(path, "1")
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        for history in (original, labelled, None, original):
+            node = manager._node_for_target(result)
+            assert node.imagetool is None
+            if node.provenance_spec != history:
+                node.set_displayed_provenance(history, advance_snapshot=False)
+            controller.saving._save_workspace_document(path)
+            assert node.imagetool is None
+            entry = _current_workspace_manifest(path)["nodes"][1]
+            assert entry["payload_path"] == payload
+            assert entry.get("history_from_source", False) is (history is original)
+            attrs = _current_workspace_payload_attrs(path, "1")
+            if history is labelled:
+                assert json.loads(attrs[key]) == labelled.model_dump(mode="json")
+            else:
+                assert key not in attrs
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            assert manager._node_for_target(result).provenance_spec == history
 
 
 def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
@@ -938,6 +988,9 @@ def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
         saved_graph = manifest["operation_graph"]
         calls = saved_graph["calculations"]
         serialized = operation.model_dump(mode="json")
+        assert {
+            node["uid"] for node in manifest["nodes"] if node.get("history_from_source")
+        } == set(uids[2:])
         for index, revision in enumerate(ids[2:], start=2):
             assert "provenance_spec" not in records[revision]
             step = saved_graph["revisions"][revision]
@@ -1925,6 +1978,7 @@ def test_workspace_save_snapshot_selects_and_preserves_extension_objects(
     manifest = {
         "schema_version": 6,
         "nodes": [],
+        "provenance_revisions": [],
         "embedded_extension_sources": [
             included_entry.model_dump(mode="json"),
             excluded_entry.model_dump(mode="json"),
