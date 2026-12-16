@@ -17,6 +17,9 @@ from erlab.interactive.imagetool._provenance._trust import (
     provenance_requires_code_trust,
 )
 from erlab.interactive.imagetool.manager._revisions import (
+    _imported_input_labels,
+    _InputLabel,
+    _InputLabels,
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
     _RevisionCheckpoint,
@@ -42,6 +45,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._document import GraphDocument
     from erlab._provenance._graph import ProvenanceGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -149,6 +153,39 @@ def workspace_records(
     return tuple(existing.values())
 
 
+def _read_input_labels(
+    value: object, operands: tuple[tuple[str, str], ...]
+) -> _InputLabels:
+    """Validate slot names and notebook variables before exposing saved history."""
+    if not isinstance(value, dict):
+        raise TypeError("Workspace input labels must be an object")
+    slots = {slot for slot, _ in operands}
+    if slots and not value.keys() <= slots:
+        raise ValueError("Unknown workspace input label slot")
+    # Inputs without a saved alias use their slot as the Python variable name.
+    names = slots.difference(value)
+    labels = []
+    for slot, fields in value.items():
+        if (
+            _validate_active_name(slot) is None
+            or not isinstance(fields, list)
+            or len(fields) != 3
+        ):
+            raise ValueError("Invalid workspace input label")
+        name, label, token = fields
+        if (
+            _validate_active_name(name) is None
+            or name in names
+            or not isinstance(label, str)
+            or not label.strip()
+            or (token is not None and (not isinstance(token, str) or not token))
+        ):
+            raise ValueError("Invalid workspace input label")
+        names.add(name)
+        labels.append((slot, _InputLabel(name, label, token)))
+    return tuple(labels)
+
+
 def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any]:
     spec = record.provenance_spec
     entry: dict[str, typing.Any] = {
@@ -164,6 +201,10 @@ def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any
         entry["primary_checkpoint_required"] = False
     if record.output_alias is not None:
         entry["output_alias"] = record.output_alias
+    if record.input_labels:
+        entry["input_labels"] = {
+            slot: list(label) for slot, label in record.input_labels
+        }
     return entry
 
 
@@ -298,6 +339,7 @@ def restore_revision_store(
     manifest: Mapping[str, typing.Any],
     path: str | os.PathLike[str],
     *,
+    document: GraphDocument | None = None,
     source_access: Callable[[str | os.PathLike[str]], object] | None = None,
 ) -> None:
     entries = manifest.get("provenance_revisions", [])
@@ -339,22 +381,29 @@ def restore_revision_store(
         output_alias = _validate_active_name(entry.get("output_alias"))
         if legacy and output_alias is None:
             output_alias = _transform_output_alias(spec)
+        labels: _InputLabels = ()
+        if "input_labels" in entry:
+            revision = document.revisions.get(revision_id) if document else None
+            labels = _read_input_labels(
+                entry["input_labels"], revision.operands if revision else ()
+            )
+        elif legacy:
+            labels = _imported_input_labels(spec)
         existing = staged.get(revision_id) or store.get(revision_id)
         if existing is not None:
             existing_metadata = revision_manifest_entry(existing)
-            loaded_metadata = {
-                "revision_id": revision_id,
-                "checkpoint_object_id": checkpoint_id,
-                "provenance_spec": None
-                if spec is None
-                else spec.model_dump(mode="json"),
-                "primary_revision_id": primary,
-                "source_owner_uid": source_owner_uid,
-            }
-            if not primary_checkpoint_required:
-                loaded_metadata["primary_checkpoint_required"] = False
-            if output_alias is not None:
-                loaded_metadata["output_alias"] = output_alias
+            loaded_metadata = revision_manifest_entry(
+                _ProvenanceRevision(
+                    revision_id,
+                    spec,
+                    primary_revision_id=primary,
+                    source_owner_uid=source_owner_uid,
+                    checkpoint=None if source is None else _RevisionCheckpoint(source),
+                    primary_checkpoint_required=primary_checkpoint_required,
+                    output_alias=output_alias,
+                    input_labels=labels,
+                )
+            )
             # A saved refresh may keep only metadata for a revision that another
             # workspace still uses as an exact input. Import can restore that data,
             # but must never discard an existing checkpoint or change its recipe.
@@ -376,6 +425,7 @@ def restore_revision_store(
             source=source,
             primary_checkpoint_required=primary_checkpoint_required,
             output_alias=output_alias,
+            input_labels=labels,
         )
     _validate_producer_references(staged, store)
     store.merge(staged)

@@ -169,6 +169,9 @@ or copying the filter preserves its original calculation order.
 Section 45 reads each input of Interpolate, Shift and Concatenate from
 the recorded calculation. Two scans can use the same input name in
 different steps. Copied Python keeps the scans separate.
+Section 46 keeps input names, window labels and snapshots with the
+calculation that used them. Code review includes a closed script while
+a saved result still depends on it.
 
 ## Milestones
 
@@ -1662,12 +1665,12 @@ temporary files or writers. They do not change the workspace format.
 
 | Writer and saved information | Consequence of removal or required replacement |
 | --- | --- |
-| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 45 read transforms, groups, accepted display filters and named inputs from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Keep the writer for window labels and snapshots, imported names, older scripts and code approval. |
+| [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) and [revision writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_spec` | Sections 41 to 45 read transforms, groups, accepted display filters and named inputs from the graph for editing and [Copy and Paste](../../src/erlab/interactive/imagetool/manager/_details_panel.py). Section 46 records input labels separately. Keep descriptions that supply a calculation, a selection or a signed code location. Section 47 checks which other descriptions the writer can omit. |
 | [Workspace revisions](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) · `provenance_revisions` and `checkpoint_object_id` | This table indexes the saved arrays, including native graph checkpoints. Without the object IDs, [graph restore](../../src/erlab/_provenance/_document.py) rejected the file. The [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py) also uses them during compaction. Keep the index and lazy reads when separating history from storage. |
 | Revision owner, primary input and retention rule | Omitting `source_owner_uid`, `primary_revision_id` or `primary_checkpoint_required` separately allowed a single open. Importing the original alongside that copy failed the metadata check for a shared revision ID. Preserve ownership, input identity and checkpoint retention across both encodings before merging records. Keep rejecting genuine conflicts. |
 | [Selection and file inputs](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) · source role, filter, selection, producer and saved operand | Without the closed grid's checkpoint, Reload became unavailable in the 3.30.1 interpolation. Keep missing followers distinct from fixed inputs. Apply each selection once. A filtered display can differ from the source. A Dataset or DataTree variable needs an unambiguous name. [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py) must remap closed inputs separately for each copy. |
 | [Tool results](../../src/erlab/interactive/utils.py) · `manager_node_output_id`, `graph_result` references and accepted settings | Omitting the output ID removed the corrected scan from Update Existing. Omitting both result references skipped MeshTool during load. Omitting the [accepted operation and execution settings](../../src/erlab/interactive/_mesh.py) left its restored editor without a result. Preserve older callbacks and self-contained standalone files. |
-| [Code approval](../../src/erlab/interactive/imagetool/manager/_workspace/_trust.py) · node, source, revision and graph locations | A workspace with two recorded scripts and one native console calculation had five signed script locations. Omitting the closed intermediate revision's description left four, even with the script visible elsewhere. Move the saved and live approval checks together. Preserve locations on reopen and check approval again after import remaps owners. |
+| [Code approval](../../src/erlab/interactive/imagetool/manager/_workspace/_trust.py) · node, source, revision and graph locations | A workspace with two recorded scripts and one native console calculation had five signed script locations. Omitting the closed intermediate revision's description left four, even with the script visible elsewhere. Section 46 uses the same order and retained revisions for saved and live checks. Import checks approval at each new location. |
 
 #### Verification
 
@@ -2114,8 +2117,8 @@ repeated use of the same scan keeps its place in the argument list.
   records. The [released workspace reader](../../src/erlab/_provenance/_migration.py)
   imports the same information from older scripts. The
   [history reader](../../src/erlab/interactive/imagetool/manager/_revisions.py)
-  and writer share one conversion to named inputs. Matching descriptions
-  can supply original variable names, labels and window snapshots. An
+  and writer share one conversion to named inputs. Section 46 records
+  variable names, labels and window snapshots separately. An
   older script can be the only record of how the user selected a grid.
   Keep that script when it matches the fixed checkpoint. Refresh uses
   the selected grid once. The code approval path stays in place.
@@ -2135,14 +2138,55 @@ interpolation. Qt tests used PyQt6. CI covers both bindings. Ruff,
 mypy, package imports, the test partition and all 318 local links in
 this plan passed.
 
+### 46. Recorded input labels and code approval
+
+Interpolate a scan on a grid, change the grid with Auto off and edit the
+interpolation method. Edit used the original coordinates but could show
+the new grid's label and snapshot. The result now keeps the label and
+snapshot of the original grid until Refresh uses the changed coordinates.
+
+- **Input history.** The [revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
+  keeps the Python name, window label and snapshot token for each named
+  input that needs them. The graph supplies the revision, window ID and
+  choice of source or displayed values. During an edit or Refresh the
+  [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+  matches each input against the previous calculation. An imported name
+  such as `coordinates` stays with the argument when its values change.
+  The console captures the label when it reads the window. Publishing
+  the result later cannot substitute a newer snapshot.
+- **Workspace import.** The [reader](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py)
+  checks saved names against the operation's arguments before import.
+  A released script can supply its original input names. Keep the script
+  if it is the only record of a fixed selection.
+  [Import](../../src/erlab/interactive/imagetool/manager/_lineage.py)
+  also maps closed windows that appear only in an earlier calculation
+  after the user selects another input.
+- **Code approval.** A live review could skip a closed script when only
+  the graph retained its result. It could also list windows in a different
+  order from the saved document. The [review](../../src/erlab/interactive/imagetool/manager/_workspace/_trust.py)
+  now uses the writer's window order and retained revisions. Both checks
+  use the same rules for revision and graph code. The
+  [approval tests](../../tests/interactive/imagetool/manager/workspace/test_trust.py)
+  verify that a closed script and a pending fit appear in review after
+  reopen. Review opens no hidden windows and reads no checkpoints. Import
+  into an untrusted workspace requires approval for both copies of the script.
+
+The section 36 graph probe visited five inputs and ran four calculations
+at both 1,000 and 10,000 entries. Six save, reopen, Refresh and retry
+cycles released all tracked signal arrays, jobs and cached revision
+arrays after close.
+
+Local checks covered 3,290 distinct cases, including 1,416 graph and
+replay cases and 1,874 Manager, console and workspace cases. Qt tests
+used PyQt6. CI covers both bindings. Ruff, mypy, package imports, the
+test partition and all 324 local links in this plan passed.
+
 ### Next work
 
-1. **Phase 46.** Preserve window labels, imported input names and
-   snapshots independently of the old descriptions. Move saved and live
-   code approval checks together.
-2. **Phase 47.** Remove redundant revision descriptions once all readers
-   have moved. Check the section 35 fixtures and the affected section 36
-   workloads before switching defaults.
+**Phase 47.** Stop writing a revision description only when the graph and
+saved input labels reproduce its history and all signed code locations
+remain intact. Check the section 35 fixtures and the affected section 36
+workloads before switching defaults.
 
 Keep `ScriptCodeOperation` behind explicit code approval and
 `SortCoordOrderOperation` with the schema-v2 reader.

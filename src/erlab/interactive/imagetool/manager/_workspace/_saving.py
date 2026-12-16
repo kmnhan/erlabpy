@@ -39,7 +39,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
     from erlab.interactive._options.schema import WorkspaceCompressionMode
     from erlab.interactive.imagetool.manager._extensions._models import (
@@ -805,11 +805,27 @@ class _WorkspaceSaver:
             group_index += 1
         return metadata
 
+    def _workspace_node_uids(self) -> Iterator[str]:
+        """Visit nodes in the order used to sign workspace code."""
+        graph = self._manager._tool_graph
+
+        def subtree(uid: str) -> Iterator[str]:
+            yield uid
+            for child_uid in graph.nodes[uid]._childtool_indices:
+                if child_uid in graph.nodes:
+                    yield from subtree(child_uid)
+
+        for index in self._workspace_root_indices():
+            yield from subtree(graph.root_wrappers[index].uid)
+        for uid in graph.figure_uids:
+            if uid in graph.nodes:
+                yield from subtree(uid)
+
     def _workspace_node_manifest_entries(self) -> list[dict[str, typing.Any]]:
         entries: list[dict[str, typing.Any]] = []
         link_metadata = self._workspace_link_metadata_by_uid()
 
-        def _append(uid: str) -> None:
+        for uid in self._workspace_node_uids():
             node = self._manager._tool_graph.nodes[uid]
             entry: dict[str, typing.Any] = {
                 "uid": uid,
@@ -830,15 +846,6 @@ class _WorkspaceSaver:
                     # link_group is an ordinal within this manifest, not a stable id.
                     entry["link_group"], entry["link_colors"] = link_info
             entries.append(entry)
-            for child_uid in node._childtool_indices:
-                if child_uid in self._manager._tool_graph.nodes:
-                    _append(child_uid)
-
-        for index in self._workspace_root_indices():
-            _append(self._manager._tool_graph.root_wrappers[index].uid)
-        for uid in self._manager._tool_graph.figure_uids:
-            if uid in self._manager._tool_graph.nodes:
-                _append(uid)
         return entries
 
     def _workspace_script_snapshot(

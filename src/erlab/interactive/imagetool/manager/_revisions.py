@@ -52,9 +52,14 @@ if typing.TYPE_CHECKING:
 
 
 class _InputLabel(typing.NamedTuple):
+    """Presentation of a recorded input. The graph owns its identity and role."""
+
     name: str
     label: str
     snapshot: str | None
+
+
+_InputLabels: typing.TypeAlias = tuple[tuple[str, _InputLabel], ...]
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,7 @@ class _ProvenanceRevision:
     checkpoint: _RevisionCheckpoint | None = None
     primary_checkpoint_required: bool = True
     output_alias: str | None = None
+    input_labels: _InputLabels = ()
 
     @property
     def checkpoint_object_id(self) -> str:
@@ -200,6 +206,38 @@ def _transform_output_alias(spec: ToolProvenanceSpec | None) -> str | None:
     return spec.active_name
 
 
+def _script_inputs_by_slot(spec: ToolProvenanceSpec) -> dict[str, ScriptInput]:
+    """Match the named inputs of one released calculation to its arguments."""
+    if not spec.steps or spec.replay_primary_input is None:
+        return {}
+    names = {"data": spec.replay_primary_input, **spec.steps[0].input_bindings}
+    items = {item.name: item for item in spec.replay_inputs}
+    slots = ("data", *spec.steps[0].operation.input_slots())
+    if (
+        set(slots) != names.keys()
+        or len(items) != len(slots)
+        or set(names.values()) != items.keys()
+    ):
+        return {}
+    return {slot: items[names[slot]] for slot in slots}
+
+
+def _imported_input_labels(spec: ToolProvenanceSpec | None) -> _InputLabels:
+    """Read named slots once when a released script supplies the calculation."""
+    if spec is None or not spec.steps or not spec.replay_inputs:
+        return ()
+    if len(spec.steps) > 1 and not is_unary_group(spec.operations):
+        return ()
+    if spec.steps[-1].operation._recorded_output_name() is None:
+        return ()
+    labels = []
+    for slot, item in _script_inputs_by_slot(spec).items():
+        label = _InputLabel(item.name, item.label, item.node_snapshot_token)
+        if label != (slot, slot, None):
+            labels.append((slot, label))
+    return tuple(labels)
+
+
 class _ProvenanceRevisionStore:
     def __init__(self) -> None:
         self._records: dict[str, _ProvenanceRevision] = {}
@@ -231,6 +269,7 @@ class _ProvenanceRevisionStore:
         backing: FileVersion | None = None,
         graph_owned: bool = False,
         output_alias: str | None = None,
+        input_labels: _InputLabels = (),
     ) -> str:
         parsed_spec = parse_tool_provenance_spec(spec)
         parsed_spec = self.normalize_provenance(parsed_spec)
@@ -240,6 +279,8 @@ class _ProvenanceRevisionStore:
             revision_id = uuid.uuid4().hex
             if output_alias is None:
                 output_alias = _transform_output_alias(parsed_spec)
+            if not input_labels:
+                input_labels = _imported_input_labels(parsed_spec)
         if (
             not revision_id
             or "/" in revision_id
@@ -267,6 +308,7 @@ class _ProvenanceRevisionStore:
             checkpoint=checkpoint,
             primary_checkpoint_required=primary_checkpoint_required,
             output_alias=output_alias,
+            input_labels=input_labels,
         )
         if not graph_owned and self._graph_owned:
             self.claim_graph_inputs(parsed_spec, primary_revision_id)
@@ -364,6 +406,7 @@ class _ProvenanceRevisionStore:
         owner: str,
         *,
         output_alias: str | None = None,
+        input_labels: _InputLabels = (),
     ) -> None:
         """Share graph-owned data with legacy readers under the same revision ID."""
         self.add(
@@ -372,6 +415,7 @@ class _ProvenanceRevisionStore:
             source_owner_uid=owner,
             graph_owned=True,
             output_alias=output_alias,
+            input_labels=input_labels,
         )
         self.attach_checkpoint(revision_id, protected)
 
@@ -620,7 +664,7 @@ class _ProvenanceRevisionStore:
 
     def _history_step(
         self, key: str
-    ) -> tuple[tuple[Application, ...], str, ToolProvenanceSpec | None] | None:
+    ) -> tuple[tuple[Application, ...], str, _InputLabels] | None:
         graph = self._graph() if self._graph is not None else None
         if graph is None or (block := graph.history_block(key)) is None:
             return None
@@ -628,14 +672,14 @@ class _ProvenanceRevisionStore:
         if graph.has_display_filter(key):
             # The saved display description includes the source calculation.
             # Link that source once, keeping its output name and exact revision.
-            return steps, self.output_name(steps[0].inputs[0][1]), None
+            return steps, self.output_name(steps[0].inputs[0][1]), ()
         record = self._records.get(key)
         if record is None:
-            return steps, default, None
+            return steps, default, ()
         name = record.output_alias or default
         saved = record.provenance_spec
         if saved is None:
-            return steps, name, None
+            return steps, name, record.input_labels
 
         # When importing a script, the graph creates intermediate revisions
         # without separate records. Keep the full script for its named inputs
@@ -650,46 +694,45 @@ class _ProvenanceRevisionStore:
                 )
             ):
                 return None
-        return steps, name, saved
+        if self._has_inline_selection(steps, saved):
+            return None
+        return steps, name, record.input_labels
 
     @staticmethod
-    def _history_labels(
-        application: Application, saved: ToolProvenanceSpec | None
-    ) -> dict[str, _InputLabel] | None:
-        """Match saved labels to recorded edges. Keep older inline selections whole."""
-        if saved is None or not saved.steps or saved.replay_primary_input is None:
-            return {}
-        names = {"data": saved.replay_primary_input, **saved.steps[0].input_bindings}
-        items = {item.name: item for item in saved.replay_inputs}
+    def _has_inline_selection(
+        steps: tuple[Application, ...], saved: ToolProvenanceSpec
+    ) -> bool:
+        """Keep a released script when only it describes an already selected input."""
         if (
-            len(items) != len(application.inputs)
-            or set(names.values()) != items.keys()
-            or names.keys() != dict(application.inputs).keys()
+            len(steps) != 1
+            or len(saved.steps) != 1
+            or not any(item.source_spec is not None for item in saved.replay_inputs)
+            or saved.steps[0].operation.model_dump_json()
+            != steps[0].operation.model_dump_json()
         ):
-            return {}
-        labels = {}
-        inline_selection = False
-        for origin, parent in application.recorded_inputs():
-            slot = origin.slot
-            item = items[names[slot]]
+            return False
+        items = _script_inputs_by_slot(saved)
+        if items.keys() != dict(steps[0].inputs).keys():
+            return False
+        for origin, parent in steps[0].recorded_inputs():
+            item = items[origin.slot]
             if (
                 item.data_role != origin.role
                 or item.node_uid != origin.entry_id
                 or item.resolved_revision_id not in (None, parent)
             ):
-                return {}
+                return False
             if item.source_spec is not None:
-                # A fixed checkpoint can hold the selected values, while the
-                # original script alone records how to select them from the scan.
                 if item.follow_source or item.resolved_revision_id != parent:
-                    return {}
-                inline_selection = True
+                    return False
             elif item.revision_id != parent or item.provenance_spec is not None:
-                return {}
-            labels[slot] = _InputLabel(item.name, item.label, item.node_snapshot_token)
-        if inline_selection and saved.operations == (application.operation,):
-            return None
-        return labels
+                return False
+        return True
+
+    def input_labels(self, key: str) -> _InputLabels:
+        """Look up the recorded presentation without copying a description."""
+        record = self._records.get(key)
+        return () if record is None else record.input_labels
 
     def output_name(self, key: str) -> str:
         """Keep a caller's output name for the same recorded calculation."""
@@ -705,11 +748,8 @@ class _ProvenanceRevisionStore:
         step = self._history_step(key)
         if step is None:
             return None
-        applications, name, saved = step
-        labels = self._history_labels(applications[0], saved)
-        if labels is None:
-            return None
-        return self.describe_applications(applications, name, labels)
+        applications, name, labels = step
+        return self.describe_applications(applications, name, dict(labels))
 
     def describe_applications(
         self,

@@ -54,6 +54,7 @@ from erlab.interactive.imagetool._provenance._trust import (
 )
 from erlab.interactive.imagetool.manager._revisions import (
     _InputLabel,
+    _InputLabels,
     _ProvenanceRevisionStore,
 )
 from erlab.interactive.imagetool.manager._widgets import (
@@ -1470,38 +1471,73 @@ class _ManagedOperations:
             self._release_unused_inputs(sources)
         return tuple(recipes)
 
+    def _record_input_labels(
+        self,
+        applications: tuple[Application, ...],
+        revision_id: str,
+        update: EvaluatedEntry,
+    ) -> dict[str, _InputLabel]:
+        """Keep names across edits and copy snapshots only for the same inputs."""
+        previous = update.previous.get(revision_id)
+        old = dict(self.revisions.input_labels(previous)) if previous else {}
+        unchanged = (
+            set(self.graph.history_inputs(previous)) if previous and old else set()
+        )
+        # Console expressions can outlive their windows. A group reads its
+        # external operands in the first application.
+        first = applications[1].inputs[0][1] if len(applications) > 1 else revision_id
+        labels = {}
+        for origin, key in applications[0].recorded_inputs():
+            slot = origin.slot
+            captured = update.captured.get((first, slot))
+            if captured is not None:
+                text, token = captured
+                labels[slot] = _InputLabel(
+                    slot, text or slot, token if origin.entry_id is not None else None
+                )
+                continue
+            label = old.get(slot)
+            if label is not None and (origin, key) in unchanged:
+                labels[slot] = label
+                continue
+            name = label.name if label is not None else slot
+            uid = origin.entry_id
+            node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
+            if node is not None:
+                labels[slot] = _InputLabel(
+                    name,
+                    node.display_text.strip() or name,
+                    node.snapshot_token_for_role(origin.role),
+                )
+            elif name != slot:
+                labels[slot] = _InputLabel(name, name, None)
+        return labels
+
     def _legacy_projection(
         self,
         revision: DataRevision,
         bindings: Recipe | FileLoad | None,
         output_name: str,
         earlier: Mapping[str, tuple[DataRevision, Recipe | FileLoad]],
-    ) -> ToolProvenanceSpec:
+        update: EvaluatedEntry,
+    ) -> tuple[ToolProvenanceSpec, _InputLabels]:
         """Describe the evaluated edges for existing workspace and clipboard readers."""
         producer = revision.producer
         if isinstance(producer, FileLoad):
             _, spec = _describe_file_load(
                 pathlib.Path(producer.source.path), producer.call
             )
-            return spec
+            return spec, ()
         if not isinstance(producer, Application) or not isinstance(bindings, Recipe):
             raise TypeError("The Manager expected an evaluated operation")
         group = recorded_group(producer, bindings, earlier.get)
         applications = tuple(step for step, _ in group) if group else (producer,)
-        labels = {}
-        for origin in applications[0].origins:
-            if origin.entry_id is None:
-                continue
-            node = self.manager._tool_graph.nodes.get(origin.entry_id)
-            if node is not None:
-                labels[origin.slot] = _InputLabel(
-                    origin.slot,
-                    node.display_text.strip() or origin.slot,
-                    node.snapshot_token_for_role(origin.role),
-                )
+        labels = self._record_input_labels(applications, revision.revision_id, update)
         # Editing a tuple selection can change the result from corrected to mesh.
         name = producer.operation.preferred_replay_output_name() or output_name
-        return self.revisions.describe_applications(applications, name, labels)
+        return self.revisions.describe_applications(applications, name, labels), tuple(
+            labels.items()
+        )
 
     @contextmanager
     def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[None]:
@@ -1649,8 +1685,12 @@ class _ManagedOperations:
             key = revision.revision_id
             if key in self.revisions:
                 continue
-            projection = self._legacy_projection(
-                revision, bindings, revision.history_output_name or name, earlier
+            projection, labels = self._legacy_projection(
+                revision,
+                bindings,
+                revision.history_output_name or name,
+                earlier,
+                update,
             )
             track_revision(key)
             self.revisions.add(
@@ -1658,7 +1698,9 @@ class _ManagedOperations:
                 spec=projection,
                 source_owner_uid=uid,
                 graph_owned=True,
+                input_labels=labels,
             )
+        labels = ()
         checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
         if checkpoint is not None and node is not None:
             spec = checkpoint(rollback, uid)
@@ -1690,8 +1732,8 @@ class _ManagedOperations:
             elif update.revision.producer is None:
                 spec = None
             else:
-                spec = self._legacy_projection(
-                    update.revision, update.recipe, name, earlier
+                spec, labels = self._legacy_projection(
+                    update.revision, update.recipe, name, earlier, update
                 )
             if node is None:
                 if destination is None or destination.make_window is None:
@@ -1770,6 +1812,7 @@ class _ManagedOperations:
                 output_alias=active
                 if default is not None and active != default
                 else None,
+                input_labels=labels,
             )
         if update.source_changed:
             node.restore_current_revision_id(update.revision.revision_id)

@@ -160,6 +160,7 @@ class CapturedInput:
     role: ScriptInputDataRole
     _stored: _StoredRevision = field(repr=False)
     _generation: int = field(repr=False)
+    presentation: tuple[str, str] | None = None
 
     @property
     def revision_id(self) -> str:
@@ -456,6 +457,8 @@ class _Evaluation:
     values: dict[Binding, tuple[str, xr.DataArray]] = field(default_factory=dict)
     sources: Mapping[str, _StoredRevision] = field(default_factory=dict)
     revisions: dict[str, _StoredRevision] = field(default_factory=dict)
+    # Keep the correspondence only until the host installs the updated history.
+    previous: dict[str, str] = field(default_factory=dict)
     entries: dict[str, _EntryResult] = field(default_factory=dict)
     retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
 
@@ -612,6 +615,11 @@ class EvaluatedDisplay:
     filter: DisplayFilter
 
 
+# Console reads can precede publication. Return the captured window label
+# and snapshot token for each (revision ID, slot) only during installation.
+_CapturedLabels: typing.TypeAlias = Mapping[tuple[str, str], tuple[str, str]]
+
+
 @dataclass(frozen=True)
 class EvaluatedEntry:
     """One pending display update, available to the host before graph publication."""
@@ -623,6 +631,8 @@ class EvaluatedEntry:
     display: EvaluatedDisplay | None = None
     earlier: tuple[tuple[DataRevision, Recipe | FileLoad], ...] = ()
     source_changed: bool = True
+    previous: Mapping[str, str] = field(default_factory=dict)
+    captured: _CapturedLabels = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -631,6 +641,7 @@ class _EntryResult:
 
     source: tuple[str, xr.DataArray]
     displayed: tuple[str, xr.DataArray]
+    captured: _CapturedLabels = field(default_factory=dict)
 
     def for_host(
         self,
@@ -639,6 +650,7 @@ class _EntryResult:
         published: set[str],
         *,
         source_changed: bool,
+        previous: Mapping[str, str],
     ) -> EvaluatedEntry:
         source_id, source_data = self.source
         shown_id, shown_data = self.displayed
@@ -686,6 +698,8 @@ class _EntryResult:
             ),
             earlier,
             source_changed=source_changed,
+            previous={key: previous[key] for key in seen if key in previous},
+            captured=self.captured,
         )
 
 
@@ -816,13 +830,19 @@ class ProvenanceGraph:
         return self._entries[entry_id].source_revision_id
 
     def capture(
-        self, entry_id: str, role: ScriptInputDataRole = "displayed"
+        self,
+        entry_id: str,
+        role: ScriptInputDataRole = "displayed",
+        *,
+        presentation: tuple[str, str] | None = None,
     ) -> CapturedInput:
         """Capture a live operand without copying its array or retaining the host."""
         if entry_id not in self._entries:
             raise KeyError(entry_id)
         key = self._bound_revision(Follow(entry_id, role))
-        return CapturedInput(entry_id, role, self._revisions[key], self._generation)
+        return CapturedInput(
+            entry_id, role, self._revisions[key], self._generation, presentation
+        )
 
     def followed_entries(self, entry_id: str) -> set[str]:
         return set(self._sources(self._entries[entry_id].recipe))
@@ -905,6 +925,11 @@ class ProvenanceGraph:
         """Check for recorded history without copying operations or reading arrays."""
         block = self._history_block(revision_id)
         return block[1] if block is not None else None
+
+    def history_inputs(self, revision_id: str) -> tuple[tuple[InputOrigin, str], ...]:
+        """Read immutable input identities without copying the operations."""
+        block = self._history_block(revision_id)
+        return () if block is None else tuple(block[0][0].recorded_inputs())
 
     def retained_view_input(self, revision_id: str) -> str | None:
         """Find the accepted array used unchanged by a direct result window."""
@@ -1871,6 +1896,7 @@ class ProvenanceGraph:
 
         steps, resolved, historical = self._calculation_inputs(entry_id, calculation)
         result = _Evaluation(sources=self._revisions)
+        captured = {}
         for step in steps:
             slots = ("data", *step._operation.input_slots())
             operands = tuple(resolved[item] for item in step.inputs)
@@ -1896,13 +1922,16 @@ class ProvenanceGraph:
                 origins=recipe._captured.origins,
             )
             key = self._stage_revision(result, recipe, producer)
+            for slot, item in zip(slots, step.inputs, strict=True):
+                if isinstance(item, CapturedInput) and item.presentation is not None:
+                    captured[key, slot] = item.presentation
             resolved[step] = key, EarlierStep(key)
 
         revision_id, _ = resolved[calculation]
         root = result.revisions[revision_id].recipe
         self._check_recipe(entry_id, root, staged=result.revisions)
         raw = revision_id, protected_data(data)
-        result.entries[entry_id] = _EntryResult(raw, raw)
+        result.entries[entry_id] = _EntryResult(raw, raw, captured)
 
         def check_current() -> None:
             if generation != self._generation:
@@ -2716,6 +2745,7 @@ class ProvenanceGraph:
             if stale:
                 historical.add(uid)
             result.revisions.update(evaluated.revisions)
+            result.previous.update(evaluated.previous)
             result.entries.update(evaluated.entries)
             result.retained_recipes.update(evaluated.retained_recipes)
             recipes[uid] = recipe
@@ -3387,6 +3417,7 @@ class ProvenanceGraph:
                     result.revisions,
                     published,
                     source_changed=target in source_changes,
+                    previous=result.previous,
                 )
                 for target, value in result.entries.items()
             )
@@ -3465,6 +3496,7 @@ class ProvenanceGraph:
                 else result.values[edited][0]
             )
             stored = result.revisions[key]
+            result.previous[key] = edited.revision_id
             stored.restore_display(self._revisions[edited.revision_id])
             rebuilt.add(key)
             if isinstance(edit.next, FileLoad):
@@ -3945,6 +3977,7 @@ class ProvenanceGraph:
                 else result.sources[binding.revision_id]
             )
             result.revisions[revision_id].restore_display(previous)
+            result.previous[revision_id] = previous.record.revision_id
         result.values[binding] = (revision_id, data)
 
     def _stage_revision(

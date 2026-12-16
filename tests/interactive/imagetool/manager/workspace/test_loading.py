@@ -5295,6 +5295,8 @@ def test_transferred_transform_history_keeps_the_recorded_input(
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         source = manager._node_for_target(0)
         source.slicer_area.apply_filter_operation(smoothing)
+        label = source.display_text
+        snapshot = source.snapshot_token_for_role(role)
         result = manager._operations.submit(
             sort,
             {"data": Follow(source.uid, role)},
@@ -5355,6 +5357,11 @@ def test_transferred_transform_history_keeps_the_recorded_input(
         )
         assert operand.data_role == role
         assert operand.node_uid == copied.uid
+        # The copied window has a new ID. The label and snapshot belong
+        # to the calculation before the copy.
+        assert operand.label == label
+        assert operand.node_snapshot_token == snapshot
+        assert snapshot == copied.snapshot_token_for_role(role)
 
         original = graph.source_revision(result)
         updated = scan + 100

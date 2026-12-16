@@ -138,6 +138,7 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _fake_edit_node,
     _manager_replay_file_spec,
     _provenance_paste_test_data,
+    _reopen_history,
     _set_aggregate,
     _set_provenance_steps_clipboard,
 )
@@ -6924,6 +6925,46 @@ def test_duplicate_interpolation_branch_keeps_its_inputs(
             manager._node_for_target(uid).data_for_role("displayed"),
             raw.interp_like(grid).transpose(),
         )
+
+
+def test_reopened_interpolation_keeps_closed_grid_after_rebind(
+    qtbot, interpolation_tools, tmp_path
+):
+    from erlab._provenance import Follow, Recipe
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    manager, source, target = interpolation_tools
+    _managed_interpolation_dialog(qtbot, source, target, placement="detach").accept()
+    uid = manager._node_for_target(2).uid
+    original = (target.uid, target.display_text, target.snapshot_token)
+    raw = source.slicer_area.displayed_data.copy(deep=True)
+    grid = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
+    alternate = manager._node_for_target(
+        manager.add_imagetool(itool(grid, manager=False, execute=False), show=False)
+    )
+    manager._operations.observe(alternate)
+    source_uid, alternate_uid = source.uid, alternate.uid
+    manager._operations.graph.set_recipe(
+        uid,
+        Recipe.bind(
+            InterpolationFromInputOperation(),
+            Follow(source_uid),
+            target=Follow(alternate_uid),
+        ),
+    )
+    # The accepted calculation is now the only reference to the original grid.
+    manager.remove_imagetool(target.index)
+    result = _reopen_history(manager, uid, tmp_path / "rebound.itws", omit_all=True)
+    graph = manager._operations.graph
+    old = manager._operations.history_spec(result).replay_inputs[1]
+    assert (old.node_uid, old.label, old.node_snapshot_token) == original
+    assert graph.followed_entries(uid) == {source_uid, alternate_uid}
+    graph.refresh(uid)
+    assert (
+        manager._operations.history_spec(result).replay_inputs[1].node_uid
+        == alternate_uid
+    )
+    xr.testing.assert_identical(result.data_for_role("source"), raw.interp_like(grid))
 
 
 def test_imported_interpolation_refreshes_only_its_own_inputs(

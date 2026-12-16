@@ -30,7 +30,7 @@ from erlab.interactive.imagetool._provenance._trust import (
 
 if typing.TYPE_CHECKING:
     import os
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from erlab._provenance._model import ScriptInput
     from erlab.interactive._code_trust._api import _DocumentTrust
@@ -191,6 +191,10 @@ def _node_code_trust_entries(
     return entries
 
 
+def _revision_location(revision_id: str) -> str:
+    return f"revisions/{revision_id}/provenance"
+
+
 def locate_replay_code_entries(
     store: _ProvenanceRevisionStore,
     spec: ToolProvenanceSpec,
@@ -209,7 +213,7 @@ def locate_replay_code_entries(
     ):
         revision = item.producer_revision_id
         if revision is not None and producer is not None:
-            owners.append((f"revisions/{revision}/provenance", producer))
+            owners.append((_revision_location(revision), producer))
     return tuple(
         entry
         for prefix, owner in owners
@@ -218,14 +222,33 @@ def locate_replay_code_entries(
     )
 
 
-def _native_operation_trust_entries(document: GraphDocument):
-    return tuple(
-        entry
-        for location, operation in document.operations()
-        for entry in provenance_operation_code_trust_entries(
-            operation, location_prefix=f"operation-graph/{location}"
-        )
-    )
+def _saved_revision_specs(
+    workspace_manifest: Mapping[str, typing.Any],
+) -> Iterator[tuple[str, ToolProvenanceSpec | None]]:
+    for entry in workspace_manifest.get("provenance_revisions", ()):
+        if not isinstance(entry, Mapping):
+            raise TypeError("Workspace provenance revision must be an object")
+        revision_id = entry.get("revision_id")
+        if not isinstance(revision_id, str) or not revision_id:
+            raise ValueError("Workspace provenance revision has no ID")
+        yield revision_id, parse_tool_provenance_spec(entry.get("provenance_spec"))
+
+
+def _history_code_trust_entries(
+    revisions: Iterable[tuple[str, ToolProvenanceSpec | None]],
+    document: GraphDocument | None,
+) -> Iterator[CodeTrustEntry]:
+    """Keep the same signed owners and order on save, review and reopen."""
+    for revision_id, spec in revisions:
+        if spec is not None:
+            yield from provenance_code_trust_entries(
+                spec, location_prefix=_revision_location(revision_id)
+            )
+    if document is not None:
+        for location, operation in document.operations():
+            yield from provenance_operation_code_trust_entries(
+                operation, location_prefix=f"operation-graph/{location}"
+            )
 
 
 def workspace_code_trust_manifest(
@@ -260,20 +283,11 @@ def workspace_code_trust_manifest(
                 else (_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,)
             ),
         )
-    for entry in workspace_manifest.get("provenance_revisions", ()):
-        if not isinstance(entry, Mapping):
-            raise TypeError("Workspace provenance revision must be an object")
-        spec = parse_tool_provenance_spec(entry.get("provenance_spec"))
-        if spec is not None:
-            entries.extend(
-                provenance_code_trust_entries(
-                    spec, location_prefix=f"revisions/{entry['revision_id']}/provenance"
-                )
-            )
-    if (payload := workspace_manifest.get("operation_graph")) is not None:
-        entries.extend(
-            _native_operation_trust_entries(GraphDocument.model_validate(payload))
-        )
+    payload = workspace_manifest.get("operation_graph")
+    document = GraphDocument.model_validate(payload) if payload is not None else None
+    entries.extend(
+        _history_code_trust_entries(_saved_revision_specs(workspace_manifest), document)
+    )
     return create_manifest(*_MANIFEST_ID, entries)
 
 
@@ -282,10 +296,10 @@ def current_workspace_code_trust_manifest(
 ):
     """Build a review manifest from current metadata without reading data arrays."""
     entries = []
-    node_path = manager._workspace_controller.saving._workspace_node_path
-    for uid in sorted(manager._tool_graph.nodes, key=node_path):
+    saving = manager._workspace_controller.saving
+    for uid in saving._workspace_node_uids():
         node = manager._tool_graph.nodes[uid]
-        path = node_path(uid)
+        path = saving._workspace_node_path(uid)
         tool = node.tool_window
         tool_manifest = None if tool is None else tool._current_code_trust_manifest()
         attrs = node.pending_workspace_payload_attrs or {}
@@ -317,22 +331,18 @@ def current_workspace_code_trust_manifest(
                 else ()
             ),
         )
-    for record in manager._provenance_revisions.reachable(
-        workspace_revisions.retained_revision_ids(manager)
-    ):
-        if record.provenance_spec is not None:
-            entries.extend(
-                provenance_code_trust_entries(
-                    record.provenance_spec,
-                    location_prefix=f"revisions/{record.revision_id}/provenance",
-                )
-            )
-    if manager._operations.graph.entry_ids:
-        entries.extend(
-            _native_operation_trust_entries(
-                GraphDocument.capture(manager._operations.graph)
-            )
+    graph = manager._operations.graph
+    document = GraphDocument.capture(graph) if graph.entry_ids else None
+    # A closed script can still feed a graph result without a displayed description.
+    records = workspace_revisions.workspace_records(
+        manager, document.revisions if document is not None else ()
+    )
+    entries.extend(
+        _history_code_trust_entries(
+            ((record.revision_id, record.provenance_spec) for record in records),
+            document,
         )
+    )
     return create_manifest(*_MANIFEST_ID, entries)
 
 
@@ -382,14 +392,6 @@ def owned_provenance_code_trust_entries(
         if capability is not None:
             approved.setdefault(uid, set()).add(entry.execution_identity())
 
-    new_records = {
-        record.revision_id: record
-        for record in manager._provenance_revisions.reachable(
-            workspace_revisions.retained_revision_ids(manager)
-        )
-        if record.revision_id not in previous_revision_ids
-    }
-
     def allowed_identities(uid: str) -> set[bytes]:
         identities: set[bytes] = set()
         pending = [uid]
@@ -402,30 +404,40 @@ def owned_provenance_code_trust_entries(
                 pending.extend(source_owners.get(current, ()))
         return identities
 
+    # The manifest already identified every reachable code owner. Only look up
+    # new revisions with signed entries, without walking the history a second time.
+    new_revisions: dict[str, list[CodeTrustEntry]] = {}
     entries: list[CodeTrustEntry] = []
     for entry in manifest_entries:
+        match entry.location.split("/", 3):
+            case ["revisions", revision_id, "provenance", _]:
+                if revision_id not in previous_revision_ids:
+                    new_revisions.setdefault(revision_id, []).append(entry)
+                continue
         uid = owner(entry.location, current_paths)
         if uid is not None and entry.execution_identity() in allowed_identities(uid):
             entries.append(entry)
-    for record in new_records.values():
-        if record.source_owner_uid is None or record.provenance_spec is None:
+    for revision_id, revision_entries in new_revisions.items():
+        record = manager._provenance_revisions.get(revision_id)
+        if (
+            record is None
+            or record.source_owner_uid is None
+            or record.provenance_spec is None
+        ):
             continue
         allowed = allowed_identities(record.source_owner_uid)
         authored_entries = {
             entry.document_identity()
             for entry in provenance_code_trust_entries(
                 record.provenance_spec,
-                location_prefix=f"revisions/{record.revision_id}/provenance",
+                location_prefix=_revision_location(record.revision_id),
                 include_inputs=False,
             )
             if entry.execution_identity() in authored.get(record.source_owner_uid, ())
         }
         entries.extend(
             entry
-            for entry in provenance_code_trust_entries(
-                record.provenance_spec,
-                location_prefix=f"revisions/{record.revision_id}/provenance",
-            )
+            for entry in revision_entries
             if entry.execution_identity() in allowed
             or entry.document_identity() in authored_entries
         )

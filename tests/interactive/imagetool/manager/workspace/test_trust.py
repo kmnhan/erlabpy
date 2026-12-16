@@ -84,6 +84,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
     _edit_current_workspace_payload_attrs,
+    _publish_workspace_manifest,
     _request_workspace_save_as_and_wait,
     add_source_childtool,
 )
@@ -306,11 +307,127 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
     xr.testing.assert_identical(restored.data(key), source.rename("result"))
 
 
+def test_workspace_review_follows_saved_node_order(tmp_path, manager_context):
+    path = tmp_path / "reordered.itws"
+    data = xr.DataArray(np.arange(3.0), dims="x")
+    with manager_context() as manager:
+        for offset in (1, 2):
+            manager.add_imagetool(
+                ImageTool(data + offset, _in_manager=True),
+                provenance_spec=_script_source(f"derived = data + {offset}"),
+                replay_source_data=data,
+                show=False,
+            )
+        manager._tool_graph.move_root_rows([(1, 0)])
+        live = current_workspace_code_trust_manifest(manager)
+        assert live.entries[0].location.startswith("1/provenance/")
+        manager._workspace_controller.saving._save_workspace_document(path)
+        assert workspace_code_trust_manifest(_current_workspace_manifest(path)) == live
+
+
+def test_workspace_review_keeps_closed_script_and_pending_fit(
+    tmp_path, manager_context, monkeypatch
+):
+    from erlab._provenance import Follow, Recipe
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    monkeypatch.setattr(workspace_trust, "workspace_path_is_trusted", lambda _: False)
+    path = tmp_path / "closed-script.itws"
+    data = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    code = "derived = data + 13"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 13, _in_manager=True),
+            provenance_spec=_script_source(code),
+            replay_source_data=data,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + 1)
+        graph = manager._operations.graph
+        source = manager._node_for_target(0)
+        result = manager._node_for_target(1)
+        script_id = graph.current_revision(source.uid)
+        result_id = graph.current_revision(result.uid)
+        graph.set_recipe(
+            result.uid, Recipe.bind(_model_fit_operation(), Follow(source.uid))
+        )
+        manager.remove_imagetool(0)
+        manager.get_imagetool(1).hide()
+        live = current_workspace_code_trust_manifest(manager)
+        assert any(
+            entry.location.startswith(f"revisions/{script_id}/provenance/")
+            and entry.code == code
+            for entry in live.entries
+        )
+        assert any(
+            entry.location.startswith("operation-graph/")
+            and entry.feature == "erlab.provenance.model-fit-parameter-expression"
+            for entry in live.entries
+        )
+        manager._workspace_controller.saving._save_workspace_document(path)
+
+    # A graph calculation needs no repeated description to retain its producers.
+    with _edit_current_workspace_payload_attrs(path, "1") as attrs:
+        attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
+        attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+    saved = _current_workspace_manifest(path)
+    for record in saved["provenance_revisions"]:
+        if record["revision_id"] == result_id:
+            record["provenance_spec"] = None
+    _publish_workspace_manifest(path, saved)
+    assert workspace_code_trust_manifest(saved) == live
+
+    def unexpected_read(*_args):
+        pytest.fail("Code review read a workspace checkpoint")
+
+    monkeypatch.setattr(
+        "erlab.interactive.imagetool.manager._workspace._revisions._read_revision_checkpoint",
+        unexpected_read,
+    )
+    with manager_context() as manager:
+        assert _load_workspace(manager, path)
+        assert current_workspace_code_trust_manifest(manager) == live
+        assert manager._node_for_target(1).imagetool is None
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+
+        # Import remaps the closed revision. Its new location needs approval.
+        controller = manager._workspace_controller
+        controller._set_workspace_code_trust(untrusted_document_trust(live))
+        assert _load_workspace(manager, path, replace=False)
+        combined = current_workspace_code_trust_manifest(manager)
+        scripts = tuple(entry for entry in combined.entries if entry.code == code)
+        assert len({entry.location for entry in scripts}) == 2
+        assert all(
+            controller.issue_code_execution_capability((entry,)) is None
+            for entry in scripts
+        )
+        reviewed = []
+
+        def confirm(_parent, manifest, **_kwargs):
+            reviewed.append(manifest)
+            return True
+
+        monkeypatch.setattr(
+            "erlab.interactive.imagetool.manager._workspace._controller.confirm_code_trust",
+            confirm,
+        )
+        controller.review_and_approve_workspace_code_trust()
+        assert reviewed == [combined]
+        assert current_workspace_code_trust_manifest(manager) == combined
+        assert controller.issue_code_execution_capability(scripts) is not None
+        assert all(
+            node.imagetool is None for node in manager._tool_graph.nodes.values()
+        )
+
+
 def test_workspace_trust_adapter_rejects_invalid_metadata() -> None:
     assert not workspace_trust.workspace_path_is_trusted("workspace.txt")
     assert workspace_trust._decoded_json_mapping("{") is None
     assert workspace_trust._decoded_json_mapping("[]") is None
 
+    with pytest.raises(ValueError, match="revision has no ID"):
+        workspace_code_trust_manifest({"provenance_revisions": [{}]})
     with pytest.raises(TypeError, match="attribute entry is invalid"):
         workspace_trust._entry_attrs({"payload_attrs": [["only-one-item"]]})
     with pytest.raises(TypeError, match="identifier must be a string"):

@@ -99,6 +99,7 @@ from tests.interactive.imagetool.manager.helpers import (
 from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_execution,
     _legacy_two_input_spec,
+    _reopen_history,
     _seed_fit2d_param_results,
     _set_selection_point,
     _set_selection_range,
@@ -7861,10 +7862,19 @@ def test_imported_named_history_keeps_operand_names_and_roles(
         controller = manager._workspace_controller
         for name in ("original", "converted"):
             workspace = tmp_path / f"{name}.itws"
-            controller.saving._save_workspace_document(workspace)
-            assert controller.loading._load_workspace_file(
-                workspace, replace=True, associate=True, mark_dirty=False, select=False
-            )
+            if name == "converted" and not fixed:
+                # The fixed selection still needs its inline script. A graph
+                # with two live windows must retain the names independently.
+                _reopen_history(manager, 2, workspace, omit_all=True)
+            else:
+                controller.saving._save_workspace_document(workspace)
+                assert controller.loading._load_workspace_file(
+                    workspace,
+                    replace=True,
+                    associate=True,
+                    mark_dirty=False,
+                    select=False,
+                )
             source, target, result = (manager._node_for_target(i) for i in range(3))
             graph = manager._operations.graph
             window = result.imagetool
@@ -7875,6 +7885,11 @@ def test_imported_named_history_keeps_operand_names_and_roles(
             assert [
                 (item.node_uid, item.data_role) for item in history.replay_inputs
             ] == [(source.uid, "source"), (None if fixed else target.uid, "source")]
+            for recorded, original in zip(
+                history.replay_inputs, spec.replay_inputs, strict=True
+            ):
+                assert recorded.label == original.label
+                assert recorded.node_snapshot_token == original.node_snapshot_token
             if fixed:
                 coordinates = history.replay_inputs[1]
                 assert coordinates.parsed_source_spec() == selected
@@ -7884,8 +7899,77 @@ def test_imported_named_history_keeps_operand_names_and_roles(
                 )
                 xr.testing.assert_identical(graph.data(selected_id), grid)
             assert result.imagetool is window
+        if not fixed:
+            grid = grid.assign_coords(x=[0.25, 1.5, 3.75])
+            manager.get_imagetool(target.index).slicer_area.replace_source_data(grid)
+            manager._flush_idle_work(force=True)
+            assert (
+                target.source_snapshot_token
+                != spec.replay_inputs[1].node_snapshot_token
+            )
         refreshed = graph.refresh(result.uid)
         xr.testing.assert_identical(graph.data(refreshed), scan.interp_like(grid))
+        updated = manager._operations.history_spec(result)
+        assert updated.replay_primary_input == "counts"
+        assert updated.steps[0].input_bindings == {"target": "coordinates"}
+        if not fixed:
+            assert (
+                updated.replay_inputs[1].node_snapshot_token
+                == target.source_snapshot_token
+            )
+
+
+def test_interpolation_edit_keeps_recorded_grid_snapshot_until_refresh(
+    manager_context, tmp_path
+):
+    scan = xr.DataArray(
+        np.arange(5.0), dims="x", coords={"x": np.arange(5.0)}, name="scan"
+    )
+    grid = scan.isel(x=[1, 3]).assign_coords(x=[0.25, 2.25]).rename("grid")
+    changed = grid.assign_coords(x=[1.25, 3.25]).rename("new_grid")
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source, target = (manager._node_for_target(i) for i in range(2))
+        uid = manager._operations.submit(
+            InterpolationFromInputOperation(),
+            {"data": Follow(source.uid), "target": Follow(target.uid)},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="aligned",
+        )
+        recorded = (target.display_text, target.snapshot_token)
+        target.slicer_area.replace_source_data(changed)
+        manager._flush_idle_work(force=True)
+        assert target.snapshot_token != recorded[1]
+        result = _reopen_history(manager, uid, tmp_path / "stale.itws", omit_all=True)
+        target = manager._node_for_target(1)
+        graph = manager._operations.graph
+        assert graph.is_stale(uid)
+        previous = graph.current_revision(uid)
+        target_input = manager._operations.history_spec(result).replay_inputs[1]
+        assert (target_input.label, target_input.node_snapshot_token) == recorded
+        assert result.imagetool is None
+        edited = graph.edit_application(
+            uid, previous, InterpolationFromInputOperation(method="nearest")
+        )
+        history = manager._provenance_revisions.application_history(edited)
+        coordinates = history.replay_inputs[1]
+        assert coordinates == target_input
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(
+            result.current_source_data(), scan.interp_like(grid, method="nearest")
+        )
+        refreshed = graph.refresh(uid)
+        current = manager._provenance_revisions.application_history(
+            refreshed
+        ).replay_inputs[1]
+        assert current.revision_id != coordinates.revision_id
+        assert current.label == target.display_text
+        assert current.node_snapshot_token == target.snapshot_token
+        xr.testing.assert_identical(
+            result.current_source_data(), scan.interp_like(changed, method="nearest")
+        )
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["selection", "group"])

@@ -796,7 +796,14 @@ class ToolNamespace(_ConsoleDataHandleBase):
         data = self.data
         operations = self._wrapper.manager._operations
         operations.observe(self._wrapper, displayed_data=data)
-        return _ConsoleOperand(data, operations.graph.capture(self.uid))
+        capture = operations.graph.capture(
+            self.uid,
+            presentation=(
+                self._wrapper.display_text.strip(),
+                self._wrapper.snapshot_token,
+            ),
+        )
+        return _ConsoleOperand(data, capture)
 
     def __setitem__(self, key: typing.Any, value: typing.Any) -> None:
         if isinstance(value, _ConsoleDataHandleBase):

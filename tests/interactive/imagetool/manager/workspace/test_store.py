@@ -41,6 +41,7 @@ from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
 from erlab.interactive.imagetool.dialogs import InterpolationDialog
 from erlab.interactive.imagetool.manager._revisions import (
+    _InputLabel,
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
     _RevisionCheckpoint,
@@ -582,6 +583,98 @@ def test_revision_import_validates_saved_output_names():
     with pytest.raises(ValueError, match="identifier"):
         restore({**entry, "output_alias": "not a name"})
     assert registry.get(key).output_alias == "cropped"
+
+
+def test_revision_input_labels_round_trip_and_conflicts():
+    registry = _ProvenanceRevisionStore()
+    labels = (
+        ("data", _InputLabel("counts", "Original scan", "at-load")),
+        ("target", _InputLabel("coordinates", "Selected grid", None)),
+    )
+    key = registry.add(input_labels=labels)
+    entry = workspace_revisions.revision_manifest_entry(registry.get(key))
+    assert entry["provenance_spec"] is None
+    restored = _ProvenanceRevisionStore()
+
+    def restore():
+        workspace_revisions.restore_revision_store(
+            restored,
+            {"operation_graph": {}, "provenance_revisions": [entry]},
+            "incoming.itws",
+        )
+
+    restore()
+    restore()
+    assert restored.input_labels(key) == labels
+    entry["input_labels"]["data"][2] = "later"
+    with pytest.raises(
+        ValueError, match="Conflicting workspace provenance revision ID"
+    ):
+        restore()
+    assert restored.input_labels(key) == labels
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        [],
+        {"not a slot": ["counts", "Scan", None]},
+        {"data": ["counts", "Scan"]},
+        {"data": ["if", "Scan", None]},
+        {"data": ["counts", " ", None]},
+        {"data": ["counts", "Scan", ""]},
+        {"data": ["counts", "Scan", 1]},
+        {"data": ["scan", "Scan", None], "target": ["scan", "Grid", None]},
+    ],
+)
+def test_revision_import_rejects_invalid_input_labels(labels):
+    registry = _ProvenanceRevisionStore()
+    manifest = {
+        "operation_graph": {},
+        "provenance_revisions": [
+            {"revision_id": "scan"},
+            {"revision_id": "aligned", "input_labels": labels},
+        ],
+    }
+    with pytest.raises((TypeError, ValueError), match=r"input label|identifier"):
+        workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
+    assert not registry.revision_ids
+
+
+@pytest.mark.parametrize("slot", ["data", "unknown"])
+def test_revision_input_labels_must_match_the_graph(slot):
+    from erlab._provenance import Follow, Recipe
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    graph = ProvenanceGraph()
+    data = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    graph.adopt_checkpoint("scan", "original", data)
+    graph.adopt_checkpoint("grid", "coordinates", data[::2])
+    graph.derive(
+        "result",
+        Recipe.bind(
+            InterpolationFromInputOperation(), Follow("scan"), target=Follow("grid")
+        ),
+    )
+    document = GraphDocument.capture(graph)
+    entry = {
+        "revision_id": graph.current_revision("result"),
+        # A primary alias of "target" would hide the implicit grid name.
+        "input_labels": {slot: ["target", "Scan", None]},
+    }
+    registry = _ProvenanceRevisionStore()
+    with pytest.raises(ValueError, match="input label"):
+        workspace_revisions.restore_revision_store(
+            registry,
+            {
+                "operation_graph": document.model_dump(mode="json"),
+                "provenance_revisions": [entry],
+            },
+            "incoming.itws",
+            document=document,
+        )
+    assert not registry.revision_ids
 
 
 def test_completed_save_does_not_restore_released_refresh_checkpoint():

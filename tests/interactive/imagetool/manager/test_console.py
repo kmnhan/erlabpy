@@ -881,9 +881,9 @@ def test_console_captures_displayed_input_only_once(console_source, monkeypatch)
     graph = manager._operations.graph
     original = graph.capture
 
-    def capture(uid):
+    def capture(uid, *, presentation):
         captures.append(uid)
-        return original(uid)
+        return original(uid, presentation=presentation)
 
     monkeypatch.setattr(graph, "capture", capture)
     result = tools.apply(
@@ -1523,11 +1523,22 @@ def test_console_failed_open_keeps_graph_and_windows(console_source, monkeypatch
 
 def test_console_delayed_expression_uses_its_own_inputs(console_source, monkeypatch):
     manager, tools, scan = console_source
-    source = ToolNamespace(manager._node_for_target(0))
+    node = manager._node_for_target(0)
+    source = ToolNamespace(node)
+    original = node.display_text, node.snapshot_token
     recorded = (source + 4) * 2
     source.replace(scan + 10)
     recorded.qshow(manager=True)
     target = tools[1]
+
+    def read_operand():
+        history = manager._operations.history_spec(manager._node_for_target(1))
+        step = manager._provenance_revisions.input_history(history.replay_inputs[0])
+        operand = step.replay_inputs[0]
+        return operand.label, operand.node_snapshot_token
+
+    assert original[1] != node.snapshot_token
+    assert read_operand() == original
     assert manager.dependency_status_for_uid(target.uid) == "changed"
     expected = (scan + 4) * 2
     xr.testing.assert_identical(target.data, expected)
@@ -1535,8 +1546,34 @@ def test_console_delayed_expression_uses_its_own_inputs(console_source, monkeypa
         _replay_console_result(monkeypatch, manager, 1), expected
     )
     assert manager._operations.update(target.uid)
+    assert read_operand() == (node.display_text, node.snapshot_token)
     assert manager.dependency_status_for_uid(target.uid) == "current"
     xr.testing.assert_identical(target.data, (scan + 14) * 2)
+
+
+def test_console_keeps_the_labels_of_two_reads_of_one_window(
+    console_source, monkeypatch
+):
+    manager, tools, scan = console_source
+    node = manager._node_for_target(0)
+    source = tools[0]
+    original_label = node.display_text
+    earlier = source + 1
+    current = (scan + 10).rename("later")
+    source.replace(current)
+    (earlier - source).qshow(manager=True)
+
+    result = manager._operations.history_spec(manager._node_for_target(1))
+    first, live = result.replay_inputs
+    fixed = manager._provenance_revisions.input_history(first).replay_inputs[0]
+    assert fixed.label == original_label
+    assert fixed.node_uid is fixed.node_snapshot_token is None
+    assert fixed.revision_id != live.revision_id
+    assert (live.node_uid, live.node_snapshot_token) == (node.uid, node.snapshot_token)
+    assert live.label == node.display_text
+    xr.testing.assert_identical(
+        _replay_console_result(monkeypatch, manager, 1), (scan + 1) - current
+    )
 
 
 def test_console_item_assignment_from_live_input(console_source, monkeypatch):

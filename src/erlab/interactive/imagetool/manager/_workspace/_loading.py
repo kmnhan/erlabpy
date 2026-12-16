@@ -1077,6 +1077,7 @@ class _WorkspaceLoader:
                 incoming_revisions,
                 manifest,
                 workspace_path,
+                document=incoming_graph,
                 source_access=self._controller._workspace_document_access,
             )
         backup = None
