@@ -129,31 +129,9 @@ def test_recorded_file_history_after_replacing_file(
         xr.testing.assert_identical(node.slicer_area.displayed_data, scan + 100)
 
 
-def _omit_virtual_file_loads_from_history_projection(patch) -> None:
-    from dataclasses import replace
-
-    from erlab._provenance import FileLoad
-    from erlab._provenance._graph import _EntryResult
-
-    for_host = _EntryResult.for_host
-
-    def for_host_without_files(self, *args, **kwargs):
-        update = for_host(self, *args, **kwargs)
-        return replace(
-            update,
-            earlier=tuple(
-                (revision, bindings)
-                for revision, bindings in update.earlier
-                if not isinstance(revision.producer, FileLoad)
-            ),
-        )
-
-    patch.setattr(_EntryResult, "for_host", for_host_without_files)
-
-
-@pytest.mark.parametrize("workspace_version", [None, "current", "older"])
+@pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
 def test_reloaded_file_remains_in_history(
-    qtbot, manager_context, monkeypatch, tmp_path, workspace_version
+    qtbot, manager_context, monkeypatch, tmp_path, reopen
 ) -> None:
     from erlab._provenance import Application, FileLoad
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
@@ -181,10 +159,7 @@ def test_reloaded_file_remains_in_history(
         updated_scan.to_netcdf(replacement, engine="h5netcdf")
         replacement.replace(path)
         select_tools(manager, [0])
-        with monkeypatch.context() as patch:
-            if workspace_version == "older":
-                _omit_virtual_file_loads_from_history_projection(patch)
-            manager.reload_selected()
+        manager.reload_selected()
         xr.testing.assert_identical(node.slicer_area.displayed_data, updated_scan.T)
         graph = manager._operations.graph
         transposed = graph.revision(graph.source_revision(node.uid)).producer
@@ -195,7 +170,7 @@ def test_reloaded_file_remains_in_history(
         assert isinstance(record.producer, FileLoad)
         assert record.backing is not None
 
-        if workspace_version is not None:
+        if reopen:
             workspace = tmp_path / "reloaded.itws"
             workspace_controller = manager._workspace_controller
             workspace_controller.saving._save_workspace_document(workspace)
@@ -205,10 +180,6 @@ def test_reloaded_file_remains_in_history(
             node = manager._node_for_target(0)
             graph = manager._operations.graph
 
-        if workspace_version == "older":
-            assert not manager._provenance_revisions.has_provenance(reloaded)
-            primary_input = node.displayed_provenance_spec.replay_inputs[0]
-            assert not primary_input.has_recorded_producer
         select_tools(manager, [0])
         manager._update_info()
         copied = []
@@ -242,7 +213,48 @@ def test_reloaded_file_remains_in_history(
         xr.testing.assert_identical(node.slicer_area.displayed_data, updated_scan)
 
 
-def test_older_workspace_expands_owned_file_input(
+def test_adopting_transposed_file_keeps_load_history(
+    manager_context, tmp_path, test_data
+) -> None:
+    from erlab._provenance import Application, FileLoad, FileVersion
+
+    scan = test_data.astype(float).rename("scan")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        tool = itool(
+            xr.load_dataarray(path, engine="h5netcdf"),
+            manager=False,
+            execute=False,
+            file_path=path,
+            load_func=(
+                xr.load_dataarray,
+                {"engine": "h5netcdf"},
+                FileDataSelection(kind="dataarray"),
+            ),
+            _file_backing=FileVersion.capture(path),
+        )
+        tool.slicer_area.transpose_act.trigger()
+        node = manager._node_for_target(manager.add_imagetool(tool, show=False))
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan.T)
+        graph = manager._operations.graph
+        application = graph.revision(graph.source_revision(node.uid)).producer
+        assert isinstance(application, Application)
+        ((_, original),) = application.inputs
+        assert isinstance(graph.revision(original).producer, FileLoad)
+        assert not manager._provenance_revisions.has_provenance(original)
+        manager._set_metadata_node(node)
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.application_id == original
+        )
+        editor = manager._provenance_edit_controller
+        assert editor.can_edit_row(row)[0]
+        assert editor.can_revert_row(row)[0]
+
+
+def test_reopened_interpolation_fork_shows_reloaded_grid_file(
     qtbot, manager_context, monkeypatch, tmp_path
 ) -> None:
     from erlab._provenance import Application, FileLoad
@@ -287,9 +299,7 @@ def test_older_workspace_expands_owned_file_input(
             lambda _: "new",
         )
         select_tools(manager, [2])
-        with monkeypatch.context() as patch:
-            _omit_virtual_file_loads_from_history_projection(patch)
-            manager.reload_selected()
+        manager.reload_selected()
 
         fork = manager._node_for_target(3)
         graph = manager._operations.graph
@@ -308,7 +318,6 @@ def test_older_workspace_expands_owned_file_input(
         xr.testing.assert_identical(
             fork.slicer_area.displayed_data, scan.interp_like(updated_grid)
         )
-        assert not manager._provenance_revisions.has_provenance(grid_revision)
         rows = manager._details_panel._flatten_derivation_rows(
             fork.derivation_display_rows
         )

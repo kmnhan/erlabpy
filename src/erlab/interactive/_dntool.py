@@ -487,8 +487,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         del blockers
         self._failed = False
         if self._restoring_from_dataset:
-            # The persistence hook will restore the completed result or schedule the
-            # legacy fallback once the saved data items are available.
+            # Restore the saved result or recompute it if the array is missing.
             self._applied = status.applied
             self._result_settings = ExecutionSettings.from_options(
                 status.execution_options
@@ -659,20 +658,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         if self._applied is None:
             self._clear_result(notify=False)
         elif "denoised" in data_items:
-            result = self._validate_data(data_items["denoised"])
-            if "provider" not in self._applied.model_fields_set:
-                # Older states omitted the provider, but completed results record it.
-                provider = result.attrs.get("denoising_provider")
-                if isinstance(provider, str) and provider in (
-                    "auto",
-                    "cpu",
-                    "cuda",
-                    "coreml",
-                ):
-                    self._applied = self._applied.model_copy(
-                        update={"provider": provider}
-                    )
-            self._show_result(result, notify=False)
+            self._show_result(self._validate_data(data_items["denoised"]), notify=False)
         else:
             self._run_or_defer_restore_work(self._recompute_applied, run_on_show=True)
 

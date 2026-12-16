@@ -6,11 +6,12 @@ The Manager must show these answers even after a workspace is reopened. A
 contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
-**Compatibility applies to released versions.** Test imports from released
-workspaces and files that the current code writes. Development builds
-provide no compatibility guarantee. Remove code and tests that serve only
-files from unreleased commits. A new format need not open in an earlier
-build.
+**Compatibility applies to released versions.** Identify the released
+writer or current workflow that requires each compatibility path. Test
+imports from released versions and files that the current code writes.
+Development builds provide no compatibility guarantee. Remove code and
+tests that serve only unreleased formats. Label tests that inject missing
+or contradictory fields with the recovery behavior they check.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
@@ -828,8 +829,9 @@ use a new revision because chunk boundaries can affect reductions.
 - **Chunk** and **Auto Chunk** use the same
   [operation](../../src/erlab/_provenance/_operations/_selection.py). Automatic
   axes use the saved Dask settings in the application and in Copy Full Code.
-  A different input shape can give different chunk sizes. Older records
-  without settings use the current Dask settings.
+  A different input shape can give different chunk sizes. Automatic sizes
+  require both `array.chunk-size` and `array.chunk-size-tolerance`, even
+  for one automatic axis. Explicit sizes need neither setting.
 - **Load Into Memory** computes a separate result. If the Manager cannot
   install it, the previous source, chunks and filter remain available.
   A verified file can stay lazy during chunking. For a lazy input without
@@ -1806,8 +1808,9 @@ matching window IDs.
 - The [released workspace cases](../../tests/interactive/imagetool/manager/workspace/test_released.py)
   check both MeshTool arrays, independent Auto settings, a manual Refresh,
   a second save and the next editor update after data replacement. They
-  also cover a hidden output, conflicting older attributes, a selected
-  import with matching window IDs, an export of one child and rollback.
+  also cover a hidden output, a selected import with matching window IDs,
+  an export of one child and rollback. A test injects conflicting Auto
+  and stale attributes to check that the graph controls the child.
 - The [selection test](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
   verifies that a child with only a checkpoint retains both settings
   through Save As and follows the next change to its parent.
@@ -1937,6 +1940,35 @@ original role from a released workspace when it builds the graph.
   replay cases, 483 Manager cases and 844 workspace cases passed locally.
   These include all 12 cases that use workspaces from released versions.
   The totals count each case once, including focused reruns.
+
+### Released formats and recovery
+
+- [Figure Composer](../../tests/interactive/imagetool/manager/figurecomposer/test_source_types.py)
+  in 3.27 saved arrays directly and copied the base array with a selection.
+  Version 3.28 introduced fit sources with a source manifest and version 2
+  of the clipboard format. Fit restoration and code approval read the
+  same manifest. The version 1 clipboard reader handles arrays only.
+- [DenoiseTool](../../tests/interactive/test_denoise.py) in 3.29 copied
+  input attributes to the result. An inherited `denoising_provider` cannot
+  identify how that result was calculated. Use the applied provider saved
+  since 3.30 and the default `auto` when the setting is absent.
+- [GoldTool](../../tests/interactive/test_fermiedge.py) in 3.24.0 stored
+  fitted centers and errors inside the tool state. Version 3.24.1 wrote
+  separate array variables. Both formats restore the saved values. Neither
+  records enough settings to repeat the fit.
+- [File history](../../tests/interactive/imagetool/manager/provenance/test_restore_transforms.py)
+  can lack a separate Manager record when the user transposes a file in
+  a standalone ImageTool before adding it to the Manager. The graph keeps
+  the original File Load available for Edit and Revert.
+- The [public replay constructors](../../src/erlab/interactive/imagetool/provenance.py)
+  still accept schema 2 `ReplayStage` objects. The [file loader](../../src/erlab/_provenance/_files.py)
+  builds current steps. [Script validation](../../src/erlab/interactive/imagetool/_provenance/_graph.py)
+  reads each step's context names directly.
+
+Local checks passed for 1,404 graph and replay cases, 287 Figure Composer
+cases, 199 tool and integration cases and 151 ImageTool, Manager and
+workspace cases. The Qt tests used PyQt6. Ruff, mypy, package imports,
+the test partition and all 287 local file links in this plan passed.
 
 ### Next work
 

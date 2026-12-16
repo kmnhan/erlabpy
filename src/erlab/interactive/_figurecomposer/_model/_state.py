@@ -257,11 +257,7 @@ class FigureSourceState(pydantic.BaseModel):
     def _normalize_source_defaults(cls, value: typing.Any) -> typing.Any:
         if not isinstance(value, Mapping):
             return value
-        if "fit_selection" in value:
-            value = dict(value)
-            value.setdefault("provider_selection", value.pop("fit_selection"))
-            value.setdefault("provider_id", "fit")
-        elif value.get("kind") == "fit" and "provider_id" not in value:
+        if value.get("kind") == "fit" and "provider_id" not in value:
             value = dict(value)
             value["provider_id"] = "fit"
         if value.get("kind", "array") == "array" and value.get("node_uid") is not None:

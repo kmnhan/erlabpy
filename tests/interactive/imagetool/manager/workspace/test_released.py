@@ -547,7 +547,7 @@ def test_hidden_mesh_output_keeps_updates_in_graph_free_exports(
             assert "manager_node_source_state" not in attrs
             assert "manager_node_source_auto_update" not in attrs
 
-        # Older files can contain an outdated copy beside the graph.
+        # Inject conflicting settings to check that the graph takes precedence.
         with _edit_current_workspace_payload_attrs(saved, node_path) as attrs:
             attrs["manager_node_source_state"] = "stale"
             attrs["manager_node_source_auto_update"] = False

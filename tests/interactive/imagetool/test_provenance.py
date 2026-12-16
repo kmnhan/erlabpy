@@ -5260,18 +5260,28 @@ def test_explicit_chunks_and_compute_keep_the_lazy_input() -> None:
         xr.testing.assert_identical(result, scan.compute())
 
 
-def test_legacy_auto_chunk_uses_current_options() -> None:
-    import dask
+@pytest.mark.parametrize("sizes", ["auto", {"x": 2, "y": "auto"}])
+@pytest.mark.parametrize(
+    "options",
+    [None, {}, {"array.chunk-size": "32 B"}, {"array.chunk-size-tolerance": 1.0}],
+)
+def test_auto_chunk_requires_both_saved_settings(sizes, options) -> None:
+    payload = {"op": "chunk", "chunks": sizes}
+    if options is not None:
+        payload["auto_options"] = options
+    with pytest.raises(ValueError, match="Dask settings"):
+        parse_tool_provenance_operation(payload)
 
-    scan = _base_data()
-    operation = parse_tool_provenance_operation({"op": "chunk", "chunks": "auto"})
-    code = operation.replay_code("scan", output_name="chunked")
-    with dask.config.set({"array.chunk-size": "32 B"}):
-        copied = _exec_generated_code(code, {"scan": scan})["chunked"]
-        expected = scan.chunk("auto")
-        for result in (operation.apply(scan), copied):
-            assert result.chunks == expected.chunks
-            xr.testing.assert_identical(result.compute(), scan)
+
+def test_explicit_chunks_reject_automatic_settings() -> None:
+    with pytest.raises(ValueError, match="Dask settings"):
+        ChunkOperation(
+            chunks={"x": 2},
+            auto_options={
+                "array.chunk-size": "32 B",
+                "array.chunk-size-tolerance": 1.0,
+            },
+        )
 
 
 def test_select_coord_operation_round_trips_and_applies() -> None:

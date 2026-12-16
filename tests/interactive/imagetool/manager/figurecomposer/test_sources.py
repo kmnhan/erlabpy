@@ -6291,16 +6291,6 @@ def test_figure_composer_mixed_fit_array_source_roundtrip(
             restored._document.source_selection_base_data["line"], base
         )
 
-    legacy_saved = saved.drop_vars(_persistence_constants.SAVED_TOOL_DATA_NAME)
-    legacy_saved[_persistence_constants.SAVED_TOOL_DATA_NAME] = data
-    legacy_restored = erlab.interactive.utils.ToolWindow.from_dataset(legacy_saved)
-    qtbot.addWidget(legacy_restored)
-    assert isinstance(legacy_restored, FigureComposerTool)
-    assert legacy_restored.source_payloads()["fit"] == snapshot
-    assert set(legacy_restored.source_payloads()) == {"fit", "line"}
-    assert set(legacy_restored.source_data()) == {"line"}
-    xr.testing.assert_identical(legacy_restored.source_data()["line"], data)
-
 
 def test_figure_composer_rejects_invalid_fit_clipboard_payload(
     qtbot, monkeypatch

@@ -528,17 +528,12 @@ def _validate_script_provenance(
             active_name=spec.active_name,
             current_name=current_name,
         )
-    context_bindings_by_index: dict[int, list[str]] = {}
-    for binding in spec.script_context_bindings:
-        context_bindings_by_index.setdefault(binding.operation_index, []).extend(
-            binding.names
-        )
     for index, step in enumerate(spec.steps):
         operation = step.operation
-        if context_names := context_bindings_by_index.get(index):
+        if step.context_names:
             if current_name is None:
                 raise ReplayGraphError("Script provenance has no replay code")
-            available_names.update(context_names)
+            available_names.update(step.context_names)
         if getattr(operation, "op", None) == "script_code":
             script_operation = typing.cast("ScriptCodeOperation", operation)
             if not script_operation.copyable or script_operation.code is None:
@@ -600,14 +595,13 @@ def _validate_script_provenance(
             )
         has_replay_step = True
         available_names.add(current_name)
-        preferred_name = operation.replay_step_output_name(
-            final=index == len(spec.operations) - 1
-        )
+        final = index == len(spec.steps) - 1
+        preferred_name = operation.replay_step_output_name(final=final)
         if preferred_name is not None:
             current_name = preferred_name
             available_names.add(preferred_name)
             active_available = preferred_name == spec.active_name
-        elif index == len(spec.operations) - 1:
+        elif final:
             current_name = spec.active_name
             active_available = True
         else:

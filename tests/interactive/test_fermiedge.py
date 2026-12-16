@@ -140,14 +140,26 @@ def _spy_goldtool_post_fit(monkeypatch: pytest.MonkeyPatch) -> list[GoldTool]:
     return calls
 
 
-def _drop_goldtool_fit_payload(ds: xr.Dataset) -> xr.Dataset:
-    return ds.drop_vars(
-        [
-            GoldTool._PERSISTED_FIT_ALONG_VAR,
-            GoldTool._PERSISTED_EDGE_CENTER_VAR,
-            GoldTool._PERSISTED_EDGE_STDERR_VAR,
-        ]
+def _goldtool_324_dataset(
+    win: GoldTool, *, version: typing.Literal["3.24.0", "3.24.1"]
+) -> xr.Dataset:
+    saved = win.to_dataset()
+    state = win.tool_status.model_dump(
+        by_alias=True, exclude={"schema_version", "fit_operation", "fit_options"}
     )
+    edge = state["edge_values"]
+    edge["Fast"] = edge.pop("Step edge")
+    edge.pop("Adaptive")
+    if version == "3.24.0":
+        # The original writer stored the fit arrays in the tool state.
+        if state["fit_snapshot"] is not None:
+            saved = saved.drop_dims(GoldTool._PERSISTED_FIT_POINT_DIM)
+    else:
+        # Schema 2 moved the arrays to separate dataset variables.
+        state["schema_version"] = 2
+        state.pop("fit_snapshot")
+    saved.attrs["tool_state"] = json.dumps(state)
+    return saved
 
 
 def test_goldtool_can_save_and_load() -> None:
@@ -517,53 +529,24 @@ def test_goldtool_roundtrip_fitted(qtbot, gold) -> None:
         assert str(win_restored.info_text) == str(win.info_text)
 
 
-def test_goldtool_loads_legacy_state_with_fast_and_fit_snapshot(qtbot, gold) -> None:
+def test_goldtool_recovers_invalid_settings_with_inline_fit(qtbot, gold) -> None:
     win: GoldTool = goldtool(gold, execute=False, data_name="gold_input")
     qtbot.addWidget(win)
     _configure_goldtool_state(win, fitted=True, spline=True)
-    snapshot = win.tool_status.fit_snapshot
-    assert snapshot is not None
-
-    saved = _drop_goldtool_fit_payload(win.to_dataset())
+    saved = _goldtool_324_dataset(win, version="3.24.0")
     legacy_state = json.loads(saved.attrs["tool_state"])
-    legacy_state["schema_version"] = 2
-    legacy_state.pop("fit_operation")
-    legacy_state.pop("fit_options")
-    legacy_edge_values = {
-        **dict(win.params_edge.values),
-        "go": True,
-        "unknown": "ignored",
-        "Method": "unsupported-method",
-        "# CPU": 0,
-    }
-    legacy_edge_values["Fast"] = True
-    legacy_edge_values.pop("Step edge")
-    legacy_state["edge_values"] = legacy_edge_values
-    legacy_state["poly_values"] = {
-        **dict(win.params_poly.values),
-        "itool": True,
-        "copy": True,
-        "save": True,
-        "unknown": "ignored",
-    }
-    legacy_state["spline_values"] = {
-        **dict(win.params_spl.values),
-        "itool": True,
-        "copy": True,
-        "unknown": "ignored",
-    }
+    legacy_state["edge_values"].update(
+        {"Fast": True, "go": True, "Method": "unsupported-method", "# CPU": 0}
+    )
+    legacy_state["poly_values"].update(itool=True, copy=True, save=True)
+    legacy_state["spline_values"].update(itool=True, copy=True, unknown="ignored")
     legacy_state["tab_index"] = "invalid"
-    legacy_state["fit_snapshot"] = snapshot.model_dump()
     saved.attrs["tool_state"] = json.dumps(legacy_state)
 
     restored = erlab.interactive.utils.ToolWindow.from_dataset(saved)
     qtbot.addWidget(restored)
     assert isinstance(restored, GoldTool)
 
-    preview = restored._graph_preview()
-    assert preview is not None
-    assert preview.retain
-    assert preview.spec is None
     assert restored.params_tab.currentIndex() == 0
     assert restored.params_edge.values["Step edge"] is True
     assert restored.params_edge.values["Method"] == "least_squares"
@@ -612,19 +595,14 @@ def test_goldtool_deferred_restore_fit_payload(qtbot, gold, monkeypatch) -> None
     xr.testing.assert_identical(restored.corrected, expected_corrected)
 
 
+@pytest.mark.parametrize("version", ["3.24.0", "3.24.1"])
 def test_goldtool_deferred_restore_legacy_fit_snapshot(
-    qtbot, gold, monkeypatch
+    qtbot, gold, monkeypatch, version
 ) -> None:
     win: GoldTool = goldtool(gold, execute=False, data_name="gold_input")
     qtbot.addWidget(win)
     _configure_goldtool_state(win, fitted=True, spline=True)
-    snapshot = win.tool_status.fit_snapshot
-    assert snapshot is not None
-
-    saved = _drop_goldtool_fit_payload(win.to_dataset())
-    legacy_state = json.loads(saved.attrs["tool_state"])
-    legacy_state["fit_snapshot"] = snapshot.model_dump()
-    saved.attrs["tool_state"] = json.dumps(legacy_state)
+    saved = _goldtool_324_dataset(win, version=version)
 
     post_fit_calls = _spy_goldtool_post_fit(monkeypatch)
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
@@ -643,6 +621,10 @@ def test_goldtool_deferred_restore_legacy_fit_snapshot(
     assert restored._pending_persisted_fit_snapshot is None
     xr.testing.assert_equal(restored.edge_center, win.edge_center)
     xr.testing.assert_equal(restored.edge_stderr, win.edge_stderr)
+    preview = restored._graph_preview()
+    assert preview is not None
+    assert preview.retain
+    assert preview.spec is None
 
 
 def test_goldtool_deferred_restore_resaves_fit_payload_before_show(
@@ -740,7 +722,7 @@ def test_goldtool_legacy_bad_fit_snapshot_lengths_raise(
     win: GoldTool = goldtool(gold, execute=False, data_name="gold_input")
     qtbot.addWidget(win)
 
-    saved = win.to_dataset()
+    saved = _goldtool_324_dataset(win, version="3.24.0")
     legacy_state = json.loads(saved.attrs["tool_state"])
     legacy_state["fit_snapshot"] = {
         "along_coords": [0.0, 1.0],

@@ -59,7 +59,6 @@ from erlab.interactive._figurecomposer._defaults import (
     figure_options_context,
 )
 from erlab.interactive._figurecomposer._exceptions import FigureComposerInputError
-from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
 from erlab.interactive._figurecomposer._model._axes import (
     _all_axes,
     _axes_expression_value,
@@ -156,10 +155,8 @@ from erlab.interactive._figurecomposer._source_storage import (
 )
 from erlab.interactive._figurecomposer._sources import (
     ArraySourcePayload,
-    EncodedSourcePayload,
     OpaqueSourcePayload,
     _is_array_source_payload,
-    decode_source_payload,
     duplicate_source_payload,
     source_payload_kind,
     source_spec_for_kind,
@@ -218,6 +215,7 @@ if typing.TYPE_CHECKING:
 
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 
+    from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
     from erlab.interactive._options import OptionDialog
     from erlab.interactive._options.schema import AppOptions
 
@@ -356,16 +354,17 @@ def _step_clipboard_payload(
             FigureOperationState.model_validate(item) for item in raw_operations
         )
         sources = tuple(FigureSourceState.model_validate(item) for item in raw_sources)
-        live_payloads = getattr(mime, "figure_composer_source_payloads", None)
-        if live_payloads is not None:
+        if payload["version"] == 1:
+            source_payloads = _v1_clipboard_source_payloads(mime)
+        elif (
+            live_payloads := getattr(mime, "figure_composer_source_payloads", None)
+        ) is not None:
             if not isinstance(live_payloads, dict):
                 return None
             source_payloads = {
                 name: duplicate_source_payload(value)
                 for name, value in live_payloads.items()
             }
-        elif payload.get("version") == 1:
-            source_payloads = _legacy_clipboard_source_payloads(mime, payload)
         else:
             source_payloads = decode_source_bundle(
                 payload["source_manifest"], {}, skip_missing_arrays=True
@@ -390,27 +389,15 @@ def _removed_axes_status_text(count: int, layout: str) -> str:
     return f"{_target_axes_count_text(count)} {verb} removed by the {layout}."
 
 
-def _legacy_clipboard_source_payloads(
-    mime: QtCore.QMimeData, payload: Mapping[str, typing.Any]
-) -> dict[str, object]:
+def _v1_clipboard_source_payloads(mime: QtCore.QMimeData) -> dict[str, object]:
+    # ERLabPy 3.27 copied only arrays and their selection bases.
     arrays = getattr(mime, "figure_composer_source_data", {})
     bases = getattr(mime, "figure_composer_selection_base_data", {})
-    snapshots = getattr(mime, "figure_composer_fit_source_data", None)
     if not isinstance(arrays, dict) or not isinstance(bases, dict):
-        raise TypeError("Invalid legacy array source clipboard payload.")
-    restored: dict[str, object] = {
+        raise TypeError("Invalid array source clipboard payload.")
+    return {
         name: ArraySourcePayload(data, bases.get(name)) for name, data in arrays.items()
     }
-    if snapshots is not None:
-        if not isinstance(snapshots, dict) or not all(
-            isinstance(value, FigureFitSourceSnapshot) for value in snapshots.values()
-        ):
-            raise ValueError("Invalid legacy fit source clipboard payload.")
-        restored.update(snapshots)
-    else:
-        for name, value in payload.get("fit_sources", {}).items():
-            restored[name] = decode_source_payload("fit", EncodedSourcePayload(value))
-    return restored
 
 
 class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
@@ -428,17 +415,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
     def _code_trust_entries_from_status(cls, status: FigureRecipeState):
         return figure_code_trust_entries(status, location_prefix="figure")
 
-    @classmethod
-    def _fit_sources_from_saved_dataset(
-        cls, ds: xr.Dataset
-    ) -> dict[str, FigureFitSourceSnapshot]:
-        return {
-            name: FigureFitSourceSnapshot.from_payload(payload)
-            for name, payload in json.loads(
-                ds.attrs.get("figure_composer_fit_sources", "{}")
-            ).items()
-        }
-
     def _code_trust_payload_entries(self):
         from erlab.interactive._figurecomposer._trust import figure_source_entries
 
@@ -450,34 +426,33 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
     def _code_trust_payload_entries_from_saved_dataset(cls, ds: xr.Dataset):
         from erlab.interactive._figurecomposer._trust import figure_source_entries
 
-        if _SOURCE_MANIFEST_ATTR in ds.attrs:
-            manifest = json.loads(ds.attrs[_SOURCE_MANIFEST_ATTR])
-            references = cls._saved_tool_data_references(ds)
-            native_slots: set[str] = set()
-            for entry in manifest.get("sources", {}).values():
-                try:
-                    spec = source_spec_for_kind(entry["kind"])
-                except KeyError:
-                    continue
-                if spec.trust_entries is not None:
-                    native_slots.update(entry.get("arrays", {}).values())
-            if native_slots.intersection(references):
-                raise ValueError("Executable source data must be stored in the figure.")
-            arrays = cls._tool_data_items_from_dataset(
-                ds,
-                source_parent_data=None,
-                reference_resolver=None,
-                variable_names=native_slots,
-            )
-            if native_slots.difference(arrays):
-                raise ValueError("Executable source data is missing from the figure.")
-            payloads = decode_source_bundle(
-                manifest,
-                arrays,
-                skip_missing_arrays=True,
-            )
-        else:
-            payloads = cls._fit_sources_from_saved_dataset(ds)
+        if _SOURCE_MANIFEST_ATTR not in ds.attrs:
+            return ()
+        manifest = json.loads(ds.attrs[_SOURCE_MANIFEST_ATTR])
+        references = cls._saved_tool_data_references(ds)
+        native_slots: set[str] = set()
+        for entry in manifest.get("sources", {}).values():
+            try:
+                spec = source_spec_for_kind(entry["kind"])
+            except KeyError:
+                continue
+            if spec.trust_entries is not None:
+                native_slots.update(entry.get("arrays", {}).values())
+        if native_slots.intersection(references):
+            raise ValueError("Executable source data must be stored in the figure.")
+        arrays = cls._tool_data_items_from_dataset(
+            ds,
+            source_parent_data=None,
+            reference_resolver=None,
+            variable_names=native_slots,
+        )
+        if native_slots.difference(arrays):
+            raise ValueError("Executable source data is missing from the figure.")
+        payloads = decode_source_bundle(
+            manifest,
+            arrays,
+            skip_missing_arrays=True,
+        )
         return figure_source_entries(payloads, location_prefix="figure")
 
     def _code_trust_changed(self) -> None:
@@ -5402,14 +5377,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         )
 
     def _restore_persistence_payload(self, ds: xr.Dataset) -> None:
-        if _SOURCE_MANIFEST_ATTR in ds.attrs:
-            restored = decode_source_bundle(
-                json.loads(ds.attrs[_SOURCE_MANIFEST_ATTR]),
-                {},
-                skip_missing_arrays=True,
-            )
-        else:
-            restored = self._fit_sources_from_saved_dataset(ds)
         payloads = dict(self._document.source_payloads)
         for name, payload in tuple(payloads.items()):
             if _is_array_source_payload(payload) and (
@@ -5423,7 +5390,14 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
                 )
             ):
                 payloads.pop(name)
-        payloads.update(restored)
+        if _SOURCE_MANIFEST_ATTR in ds.attrs:
+            payloads.update(
+                decode_source_bundle(
+                    json.loads(ds.attrs[_SOURCE_MANIFEST_ATTR]),
+                    {},
+                    skip_missing_arrays=True,
+                )
+            )
         self._document.replace_payloads(payloads)
         self._refresh_source_list()
         self._restore_persisted_preview_cache(ds)

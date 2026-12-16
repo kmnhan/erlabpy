@@ -457,6 +457,25 @@ class ChunkOperation(CallOperation):
     chunks: typing.Literal["auto"] | ProvenanceMapping
     auto_options: dict[str, str | float] = pydantic.Field(default_factory=dict)
 
+    @staticmethod
+    def _option_names(
+        chunks: typing.Literal["auto"] | ProvenanceMapping,
+    ) -> tuple[str, ...]:
+        if chunks == "auto" or "auto" in chunks.values():
+            return ("array.chunk-size", "array.chunk-size-tolerance")
+        return ()
+
+    @pydantic.model_validator(mode="after")
+    def _validate_options(self) -> typing.Self:
+        names = self._option_names(self.chunks)
+        if self.auto_options.keys() != set(names):
+            if names:
+                raise ValueError(
+                    f"Auto Chunk requires the Dask settings {', '.join(names)}"
+                )
+            raise ValueError("Explicit chunks do not use automatic Dask settings")
+        return self
+
     @classmethod
     def is_final_step(cls, spec: ToolProvenanceSpec | None) -> bool:
         """Keep explicit chunks when a legacy or standalone window reloads data."""
@@ -465,16 +484,14 @@ class ChunkOperation(CallOperation):
 
     @classmethod
     def capture(cls, chunks: typing.Literal["auto"] | ProvenanceMapping) -> typing.Self:
-        if chunks != "auto" and "auto" not in chunks.values():
+        names = cls._option_names(chunks)
+        if not names:
             return cls(chunks=chunks)
         import dask
 
         return cls(
             chunks=chunks,
-            auto_options={
-                name: dask.config.get(name)
-                for name in ("array.chunk-size", "array.chunk-size-tolerance")
-            },
+            auto_options={name: dask.config.get(name) for name in names},
         )
 
     def invocation(self) -> Call:
