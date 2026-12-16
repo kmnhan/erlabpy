@@ -44,7 +44,6 @@ from erlab._provenance._files import (
     _load_provenance_from_file_details,
     _load_source_details_from_file,
     _load_source_details_from_provenance,
-    _parse_replay_input,
     _register_local_callable_loader,
     _registered_local_callable_loader,
     _select_replay_input,
@@ -11189,10 +11188,6 @@ def test_file_replay_parses_supported_inputs_and_errors(tmp_path, monkeypatch) -
         name="five_dim",
     )
 
-    parsed_array = _parse_replay_input(np.arange(6).reshape((2, 3)))
-    assert len(parsed_array) == 1
-    assert isinstance(parsed_array[0], xr.DataArray)
-
     dataset = xr.Dataset(
         {
             "line": line,
@@ -11201,14 +11196,7 @@ def test_file_replay_parses_supported_inputs_and_errors(tmp_path, monkeypatch) -
             "scalar": xr.DataArray(1.0),
         }
     )
-    assert [darr.name for darr in _parse_replay_input(dataset)] == [
-        "line",
-        "image",
-        "five_dim",
-    ]
-
     tree = xr.DataTree.from_dict({"leaf": xr.Dataset({"image": image})})
-    assert [darr.name for darr in _parse_replay_input(tree)] == ["image"]
     xr.testing.assert_identical(
         _select_replay_input(
             dataset,
@@ -11248,12 +11236,11 @@ def test_file_replay_parses_supported_inputs_and_errors(tmp_path, monkeypatch) -
         image,
     )
 
-    with pytest.raises(ValueError, match="No valid data"):
-        _parse_replay_input([])
-    with pytest.raises(ValueError, match="No valid data"):
-        _parse_replay_input(xr.Dataset({"scalar": xr.DataArray(1.0)}))
-    with pytest.raises(TypeError, match="Unsupported input type list"):
-        _parse_replay_input([object()])
+    for invalid in (None, "image", b"image"):
+        with pytest.raises(TypeError, match="Unsupported file loader output"):
+            imagetool_load_source._select_loaded_file_data(
+                invalid, FileDataSelection(kind="parsed_index", value=0)
+            )
     with pytest.raises(KeyError, match="Selected file variable"):
         _select_replay_input(
             dataset,

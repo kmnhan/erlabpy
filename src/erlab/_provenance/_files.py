@@ -26,6 +26,7 @@ from erlab._provenance._model import (
 
 if typing.TYPE_CHECKING:
     import os
+    from collections.abc import Iterator
     from pathlib import Path
 
 
@@ -1071,47 +1072,41 @@ def _migrate_legacy_file_data_selection(
             close()
 
 
-def _processed_replay_ndim(darr: xr.DataArray) -> int:
-    if darr.ndim == 1:
+def _processed_ndim_from_shape(shape: tuple[int, ...]) -> int:
+    """Count axes after ImageTool promotes a line or removes singleton axes."""
+    if len(shape) == 1:
         return 2
-    if darr.ndim > 4:
-        return len(tuple(size for size in darr.shape if size != 1))
-    return darr.ndim
+    if len(shape) > 4:
+        return sum(size != 1 for size in shape)
+    return len(shape)
 
 
-def _reducible_replay_shape(darr: xr.DataArray) -> bool:
-    return _processed_replay_ndim(darr) >= 2
+def _processed_ndim(darr: xr.DataArray) -> int:
+    return _processed_ndim_from_shape(darr.shape)
 
 
-def _parse_replay_dataset(ds: xr.Dataset) -> tuple[xr.DataArray, ...]:
-    return tuple(
-        darr for darr in ds.data_vars.values() if _reducible_replay_shape(darr)
-    )
+def _reducible_shape(darr: xr.DataArray) -> bool:
+    return _processed_ndim(darr) >= 2
 
 
-def _parse_replay_input(data: typing.Any) -> list[xr.DataArray]:
-    input_cls = data.__class__.__name__
-    parsed: typing.Any = data
-    if isinstance(data, np.ndarray | xr.DataArray):
-        parsed = (data,)
-    elif isinstance(data, xr.Dataset):
-        parsed = _parse_replay_dataset(data)
-    elif isinstance(data, xr.DataTree):
-        parsed = tuple(
-            darr for leaf in data.leaves for darr in _parse_replay_dataset(leaf.dataset)
-        )
+def _selectable_file_variables(
+    data: xr.Dataset | xr.DataTree,
+) -> Iterator[tuple[xr.DataArray, FileDataSelection]]:
+    """Yield variables in the order used by the picker and saved positions."""
+    if isinstance(data, xr.Dataset):
+        for name, darr in data.data_vars.items():
+            if _reducible_shape(darr):
+                yield darr, FileDataSelection(kind="dataset_variable", value=name)
+        return
 
-    if len(parsed) == 0:
-        raise ValueError(f"No valid data for ImageTool found in {input_cls}")
-    if not isinstance(next(iter(parsed)), xr.DataArray | np.ndarray):
-        raise TypeError(
-            f"Unsupported input type {input_cls}. Expected DataArray, Dataset, "
-            "DataTree, numpy array, or a list of DataArray or numpy arrays."
-        )
-    return [
-        xr.DataArray(item) if not isinstance(item, xr.DataArray) else item
-        for item in parsed
-    ]
+    for leaf in data.leaves:
+        path = str(leaf.path).rstrip("/") or "/"
+        for name, darr in leaf.dataset.data_vars.items():
+            if _reducible_shape(darr):
+                yield (
+                    darr,
+                    FileDataSelection(kind="datatree_variable", value=(path, name)),
+                )
 
 
 def _require_replay_dataarray(data: typing.Any) -> xr.DataArray:
@@ -1121,7 +1116,7 @@ def _require_replay_dataarray(data: typing.Any) -> xr.DataArray:
         raise TypeError(
             f"Selected file data must be a DataArray, got {type(data).__name__!r}"
         )
-    if not _reducible_replay_shape(data):
+    if not _reducible_shape(data):
         raise ValueError("Selected file data is not valid for ImageTool")
     return data
 
@@ -1192,34 +1187,17 @@ def _semantic_file_data_selection(
         if index != 0:
             raise IndexError("Selected file replay index is out of range for 1 array")
         return FileDataSelection(kind="dataarray")
-    if isinstance(data, xr.Dataset):
-        variables = tuple(
-            name
-            for name, darr in data.data_vars.items()
-            if _reducible_replay_shape(darr)
+    if isinstance(data, xr.Dataset | xr.DataTree):
+        count = 0
+        for count, (_, variable) in enumerate(_selectable_file_variables(data), 1):
+            if count == index + 1:
+                return variable
+        raise IndexError(
+            f"Selected file replay index {index} is out of range for "
+            f"{count} parsed arrays"
         )
-        if index >= len(variables):
-            raise IndexError(
-                f"Selected file replay index {index} is out of range for "
-                f"{len(variables)} parsed arrays"
-            )
-        return FileDataSelection(kind="dataset_variable", value=variables[index])
-    if isinstance(data, xr.DataTree):
-        variables = tuple(
-            (str(leaf.path), name)
-            for leaf in data.leaves
-            for name, darr in leaf.dataset.data_vars.items()
-            if _reducible_replay_shape(darr)
-        )
-        if index >= len(variables):
-            raise IndexError(
-                f"Selected file replay index {index} is out of range for "
-                f"{len(variables)} parsed arrays"
-            )
-        return FileDataSelection(kind="datatree_variable", value=variables[index])
     if isinstance(data, str | bytes) or not isinstance(data, Sequence):
-        _parse_replay_input(data)
-        raise TypeError("Unsupported file loader output")
+        raise TypeError(f"Unsupported file loader output {type(data).__name__}")
     if index >= len(data):
         raise IndexError(
             f"Selected file replay index {index} is out of range for "

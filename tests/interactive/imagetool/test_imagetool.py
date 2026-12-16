@@ -6518,7 +6518,9 @@ def test_select_dataarrays_dialog_preserves_tree_source_paths(qtbot) -> None:
         }
     )
 
-    dialog = _SelectDataArraysDialog(None, tree)
+    dialog = _SelectDataArraysDialog(
+        None, imagetool_viewer_state._parse_input_data(tree)
+    )
     qtbot.addWidget(dialog)
     assert dialog.sizeHint() == QtCore.QSize(820, 420)
     selected_data = dialog.selected_dataarrays()
@@ -6543,7 +6545,7 @@ def test_select_dataarrays_dialog_includes_high_dimensional_variables(qtbot) -> 
     high = _high_dimensional_data()
     ds = xr.Dataset({"high": high, "scalar": xr.DataArray(1)})
 
-    dialog = _SelectDataArraysDialog(None, ds)
+    dialog = _SelectDataArraysDialog(None, imagetool_viewer_state._parse_input_data(ds))
     qtbot.addWidget(dialog)
 
     assert dialog._tree_widget.topLevelItemCount() == 1
@@ -6592,7 +6594,7 @@ def test_select_dataarrays_dialog_formats_selected_dataarray(
 
     monkeypatch.setattr(erlab.utils.formatting, "format_darr_html", format_darr_html)
 
-    dialog = _SelectDataArraysDialog(None, ds)
+    dialog = _SelectDataArraysDialog(None, imagetool_viewer_state._parse_input_data(ds))
     qtbot.addWidget(dialog)
 
     first_item = dialog._tree_widget.topLevelItem(0)
@@ -6630,7 +6632,9 @@ def test_select_dataarrays_dialog_formats_selected_dataarray(
     assert formatted[-1][2] is False
     assert formatted[-1][3] == ()
 
-    accepted_dialog = _SelectDataArraysDialog(None, ds)
+    accepted_dialog = _SelectDataArraysDialog(
+        None, imagetool_viewer_state._parse_input_data(ds)
+    )
     qtbot.addWidget(accepted_dialog)
     accepted_dialog.accept()
     assert accepted_dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
@@ -6647,7 +6651,7 @@ def test_select_dataarrays_dialog_formats_selected_dataarray(
 
     tree_dialog = _SelectDataArraysDialog(
         None,
-        xr.DataTree.from_dict({"branch": ds}),
+        imagetool_viewer_state._parse_input_data(xr.DataTree.from_dict({"branch": ds})),
     )
     qtbot.addWidget(tree_dialog)
 
@@ -6689,7 +6693,9 @@ def test_select_dataarrays_dialog_nests_datatree_paths(qtbot) -> None:
         }
     )
 
-    dialog = _SelectDataArraysDialog(None, tree)
+    dialog = _SelectDataArraysDialog(
+        None, imagetool_viewer_state._parse_input_data(tree)
+    )
     qtbot.addWidget(dialog)
 
     assert dialog._path_tree is not None
@@ -6753,7 +6759,9 @@ def test_select_dataarrays_dialog_collapses_single_child_datatree_paths(qtbot) -
         }
     )
 
-    dialog = _SelectDataArraysDialog(None, tree)
+    dialog = _SelectDataArraysDialog(
+        None, imagetool_viewer_state._parse_input_data(tree)
+    )
     qtbot.addWidget(dialog)
 
     assert dialog._path_tree is not None
@@ -6773,75 +6781,39 @@ def test_select_dataarrays_dialog_collapses_single_child_datatree_paths(qtbot) -
     assert visible_items[0].toolTip(0) == "/nested/cut_b"
 
 
-@pytest.mark.parametrize(
-    ("dialog_result", "selected", "expected"),
-    [
-        (
-            False,
-            (
-                (
-                    xr.DataArray(np.ones((2, 2)), dims=("x", "y")),
-                    FileDataSelection(kind="dataset_variable", value="first"),
-                ),
-            ),
-            None,
-        ),
-        (True, (), None),
-        (
-            True,
-            (
-                (
-                    xr.DataArray(np.ones((3, 4)), dims=("u", "v")),
-                    FileDataSelection(kind="dataset_variable", value="second"),
-                ),
-            ),
-            (FileDataSelection(kind="dataset_variable", value="second"),),
-        ),
-    ],
-)
-def test_select_input_dataarrays_dialog_branches(
-    monkeypatch,
-    dialog_result: bool,
-    selected: tuple[tuple[xr.DataArray, FileDataSelection], ...],
-    expected: tuple[FileDataSelection, ...] | None,
-) -> None:
-    ds = xr.Dataset(
+@pytest.mark.parametrize("tree", [False, True])
+def test_picker_and_replay_use_the_same_positions(qtbot, tree) -> None:
+    first = xr.Dataset(
         {
-            "first": xr.DataArray(np.zeros((2, 3)), dims=("x", "y")),
-            "second": xr.DataArray(np.ones((4, 5)), dims=("u", "v")),
+            "skip": xr.DataArray(0),
+            "line": xr.DataArray(np.arange(3.0), dims="x"),
+            "image": xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("y", "x")),
+            "high": xr.DataArray(
+                np.zeros((1, 2, 3, 1, 4)), dims=("u", "y", "x", "v", "z")
+            ),
         }
     )
-
-    class _Dialog:
-        def __init__(self, parent, data) -> None:
-            assert parent is None
-            assert data is ds
-
-        def exec(self) -> bool:
-            return dialog_result
-
-        def selected_dataarrays(
-            self,
-        ) -> tuple[imagetool_viewer_state._PreparedInputData, ...]:
-            return tuple(
-                imagetool_viewer_state._PreparedInputData(
-                    data=darr,
-                    selection=source_selection,
-                    source_ndim=darr.ndim,
-                    source_dtype=np.dtype(darr.dtype),
-                )
-                for darr, source_selection in selected
-            )
-
-    monkeypatch.setattr(imagetool_viewer_state, "_SelectDataArraysDialog", _Dialog)
-
-    result = imagetool_viewer_state._select_input_dataarrays(ds)
-
-    if expected is None:
-        assert result is None
-    else:
-        assert result is not None
-        assert [prepared.selection for prepared in result] == list(expected)
+    second = xr.Dataset({"image": first.image + 10})
+    source = xr.DataTree.from_dict({"/a": first, "/b": second}) if tree else first
+    prepared = imagetool_viewer_state._parse_input_data(source)
+    dialog = _SelectDataArraysDialog(None, prepared)
+    qtbot.addWidget(dialog)
+    selected = dialog.selected_dataarrays()
+    expected = [first.line, first.image, first.high]
+    if tree:
+        expected.append(second.image)
+    for index, (item, array) in enumerate(zip(selected, expected, strict=True)):
+        assert item is prepared[index]
+        xr.testing.assert_identical(item.data, array)
+        actual, selection = imagetool_load_source._select_loaded_file_data(
+            source, FileDataSelection(kind="parsed_index", value=index)
+        )
+        assert selection == item.selection
+        xr.testing.assert_identical(actual, array)
+    with pytest.raises(IndexError, match="out of range"):
+        imagetool_load_source._select_loaded_file_data(
+            source, FileDataSelection(kind="parsed_index", value=len(expected))
+        )
 
 
 def test_parse_input_data_records_dataset_and_datatree_selectors() -> None:
@@ -6866,7 +6838,8 @@ def test_parse_input_data_records_dataset_and_datatree_selectors() -> None:
     )
 
 
-def test_itool_dataset_selection_returns_selected_variable(qtbot, monkeypatch) -> None:
+@pytest.mark.parametrize("action", ["select", "cancel", "empty"])
+def test_itool_dataset_selection(qtbot, accept_dialog, action) -> None:
     ds = xr.Dataset(
         {
             "first": xr.DataArray(np.zeros((2, 3)), dims=("x", "y")),
@@ -6877,41 +6850,27 @@ def test_itool_dataset_selection_returns_selected_variable(qtbot, monkeypatch) -
             ),
         }
     )
-    monkeypatch.setattr(
-        itool_mod,
-        "_select_input_dataarrays",
-        lambda _data: (
-            imagetool_viewer_state._PreparedInputData(
-                data=ds["second"],
-                selection=FileDataSelection(kind="dataset_variable", value="second"),
-                source_ndim=ds["second"].ndim,
-                source_dtype=np.dtype(ds["second"].dtype),
-            ),
-        ),
-    )
 
-    win = itool(ds, execute=False)
-    qtbot.addWidget(win)
+    def choose(dialog):
+        assert isinstance(dialog, _SelectDataArraysDialog)
+        if action == "cancel":
+            dialog.reject()
+            return
+        for item in dialog._items():
+            dialog._item_checkbox(item).setChecked(
+                action == "select" and item.text(1) == "second"
+            )
+        dialog.accept()
 
+    result = []
+    accept_dialog(lambda: result.append(itool(ds, execute=False)), accept_call=choose)
+    (win,) = result
+    if action != "select":
+        assert win is None
+        return
     assert isinstance(win, ImageTool)
+    qtbot.addWidget(win)
     xr.testing.assert_identical(win.slicer_area.data, ds["second"])
-    win.close()
-
-
-def test_itool_dataset_selection_cancel(monkeypatch) -> None:
-    ds = xr.Dataset(
-        {
-            "first": xr.DataArray(np.zeros((2, 3)), dims=("x", "y")),
-            "second": xr.DataArray(
-                np.ones((4, 5)),
-                dims=("u", "v"),
-                coords={"u": np.arange(4), "v": np.arange(5)},
-            ),
-        }
-    )
-    monkeypatch.setattr(itool_mod, "_select_input_dataarrays", lambda _data: None)
-
-    assert itool(ds, execute=False) is None
 
 
 def test_itool_promotes_1d_input(qtbot) -> None:
@@ -11761,8 +11720,11 @@ def test_high_dimensional_reduction_dialog_metadata_and_warning_paths(
         )
         == 4
     )
-    assert dialog._processed_ndim_from_shape((5,)) == 2
-    assert dialog._processed_ndim_from_shape((2, 1, 3, 1, 4)) == 3
+    assert imagetool_viewer_state._processed_ndim(xr.DataArray(np.zeros(5))) == 2
+    assert (
+        imagetool_viewer_state._processed_ndim(xr.DataArray(np.zeros((2, 1, 3, 1, 4))))
+        == 3
+    )
     assert dialog._set_preview_from_metadata(("profile",), (5,))
 
     row = dialog.rows[-1]

@@ -8,6 +8,7 @@ import typing
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._files import _processed_ndim_from_shape
 from erlab._provenance._model import ToolProvenanceOperation, operations_expression_code
 from erlab._provenance._operations import (
     IselOperation,
@@ -269,14 +270,6 @@ class _HighDimensionalReductionDialog(QtWidgets.QDialog):
         except Exception:
             return ""
 
-    @staticmethod
-    def _processed_ndim_from_shape(shape: tuple[int, ...]) -> int:
-        if len(shape) == 1:
-            return 2
-        if len(shape) > 4:
-            return sum(size != 1 for size in shape)
-        return len(shape)
-
     def _preview_dims_shape(self) -> tuple[tuple[Hashable, ...], tuple[int, ...]]:
         dims = list(self.data.dims)
         shape = [self.data.sizes[dim] for dim in dims]
@@ -293,7 +286,7 @@ class _HighDimensionalReductionDialog(QtWidgets.QDialog):
         dims: tuple[Hashable, ...],
         shape: tuple[int, ...],
     ) -> bool:
-        processed_ndim = self._processed_ndim_from_shape(shape)
+        processed_ndim = _processed_ndim_from_shape(shape)
         shape_text = " x ".join(str(size) for size in shape)
         dims_text = ", ".join(str(dim) for dim in dims)
         if processed_ndim != len(shape):
