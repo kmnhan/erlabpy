@@ -1461,6 +1461,7 @@ class _PendingWorkspacePayloads:
             converted_args = converter.convert_args(
                 source,
                 typing.cast("typing.Any", target),
+                funcname,
                 dict(arguments),
                 source_dims,
                 indices,

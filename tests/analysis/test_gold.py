@@ -837,6 +837,24 @@ def test_correct_with_edge_accepts_scalar_callable(
     xr.testing.assert_identical(actual, expected)
 
 
+def test_correct_with_edge_preserves_integer_shifts_at_large_kinetic_energy() -> None:
+    # Use an exactly representable spacing so all three shifts land on samples.
+    step = 1 / 128
+    data = xr.DataArray(
+        np.arange(15.0).reshape(3, 5),
+        dims=("alpha", "eV"),
+        coords={"alpha": [-1.0, 0.0, 1.0], "eV": 105.0 + np.arange(-2, 3) * step},
+    )
+
+    corrected = correct_with_edge(data, 105.0 + np.arange(-1, 2) * step)
+
+    np.testing.assert_array_equal(corrected.eV, np.arange(-3, 4) * step)
+    expected = np.full((3, 7), np.nan)
+    for i, start in enumerate((2, 1, 0)):
+        expected[i, start : start + 5] = data.values[i]
+    np.testing.assert_array_equal(corrected.values, expected)
+
+
 @pytest.mark.parametrize("shift_coords", [False, True])
 def test_correct_with_edge_ignores_auxiliary_fit_coordinates(
     shift_coords: bool,

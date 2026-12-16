@@ -807,13 +807,38 @@ def symmetrize_nfold(
     return out.assign_attrs(darr.attrs).transpose(*darr.dims)
 
 
-def _ndimage_shift(arr, shift, order=3, mode="constant", cval=0.0, prefilter=False):
-    if order == 1 and mode == "constant":
-        x = np.arange(arr.size)
-        return erlab.analysis.interpolate._interp1_serial(x, arr, x - shift[0], cval)
+def _shift_1d(
+    arr: np.ndarray,
+    shift: float,
+    output_grid: np.ndarray,
+    *,
+    input_grid: np.ndarray,
+    order: int,
+    mode: str,
+    cval: float = 0.0,
+    prefilter: bool,
+) -> np.ndarray:
+    """Sample the original line on the shifted output grid."""
+    shift = float(shift)
+    if order == 1 and shift.is_integer():
+        # An exact sample must not depend on an adjacent NaN.
+        if mode == "constant":
+            start = int(shift) - int(output_grid[0])
+            src = max(0, -start)
+            dst = max(0, start)
+            count = min(arr.size - src, output_grid.size - dst)
+            result = np.full(output_grid.size, cval, dtype=arr.dtype)
+            if count > 0:
+                result[dst : dst + count] = arr[src : src + count]
+            return result
+        order = 0
 
-    return scipy.ndimage.shift(
-        arr, shift, order=order, mode=mode, cval=cval, prefilter=prefilter
+    xi = output_grid - shift
+    if order == 1 and mode == "constant":
+        return erlab.analysis.interpolate._interp1_serial(input_grid, arr, xi, cval)
+
+    return scipy.ndimage.map_coordinates(
+        arr, xi[None, :], order=order, mode=mode, cval=cval, prefilter=prefilter
     )
 
 
@@ -829,7 +854,7 @@ def _validate_shift_inputs(
         raise ValueError(f"Dimension {along} not found in input array")
 
     along_coord = data[along]
-    if not np.issubdtype(along_coord.dtype, np.number):
+    if along_coord.dtype.kind not in "iufc":
         raise ValueError(f"Coordinate {along} must have a numeric dtype")
     if np.issubdtype(along_coord.dtype, np.complexfloating):
         raise ValueError(f"Coordinate {along} must contain real values")
@@ -852,7 +877,7 @@ def _validate_shift_inputs(
     shift_dtype = (
         shift.dtype if isinstance(shift, xr.DataArray) else np.asarray(shift).dtype
     )
-    if not np.issubdtype(shift_dtype, np.number):
+    if shift_dtype.kind not in "iufc":
         raise ValueError("Shift values must have a numeric dtype")
     if np.issubdtype(shift_dtype, np.complexfloating):
         raise ValueError("Shift values must be real")
@@ -890,10 +915,6 @@ def _align_shift_indexes(darr: xr.DataArray, shift: xr.DataArray) -> xr.DataArra
     for dim in shift.dims:
         if dim in darr.indexes and dim in shift.indexes:
             indexers[dim] = darr.indexes[dim]
-        elif dim in darr.indexes:
-            shift = shift.assign_coords({dim: darr[dim]})
-        elif dim in shift.indexes:
-            shift = shift.drop_vars([dim])
     return shift.sel(indexers) if indexers else shift
 
 
@@ -909,11 +930,7 @@ def shift(
 ) -> xr.DataArray:
     """Shifts the values of a DataArray along a single dimension.
 
-    The shift is applied using :func:`scipy.ndimage.shift`, which uses spline
-    interpolation. By default, the spline is of order 1 (linear interpolation).
-
-    .. versionchanged:: 3.28.0
-        Non-index coordinates on the shift array are ignored.
+    Uses spline interpolation. The default order is 1 (linear interpolation).
 
     Parameters
     ----------
@@ -931,9 +948,9 @@ def shift(
     along
         Name of the dimension along which the shift is applied.
     shift_coords
-        If `True`, the coordinates of the output data will be changed so that the output
-        contains all the values of the original data. If `False`, the coordinates and
-        shape of the original data will be retained, and only the data will be shifted.
+        If `True`, shift and extend the output coordinates as needed to
+        accommodate the shifted data. If `False`, retain the original
+        coordinates and shape, and shift only the data values.
         Defaults to `False`.
     keep_dim_order
         If `True`, the output array will be transposed to match the input data.
@@ -945,9 +962,9 @@ def shift(
         when you are already sure that the data is sorted ascending with respect to
         ``along``.
     **shift_kwargs
-        Additional keyword arguments passed onto `scipy.ndimage.shift`. The default
-        values of some parameters are different from scipy. ``order`` is set to 1,
-        ``cval`` is set to ``np.nan``, and ``prefilter`` is set to `False`.
+        Interpolation options as in `scipy.ndimage.map_coordinates`. The defaults
+        are ``order=1``, ``mode="constant"``, ``cval=np.nan`` for constant mode,
+        and ``prefilter=False``.
 
     Returns
     -------
@@ -961,8 +978,11 @@ def shift(
     Note
     ----
     - All dimensions in :code:`shift` must be a dimension in `darr`.
-    - The :code:`shift` array values are divided by the step size along the `along`
-      dimension.
+    - Each shift is divided by the sample spacing without rounding the result.
+      Even a small fraction of a sample can move an endpoint outside the input
+      range. In constant mode, that point receives ``cval``.
+    - Use :meth:`xarray.DataArray.shift` to move values by an integer number of
+      samples or :meth:`xarray.DataArray.assign_coords` to move only the coordinates.
     - NaN values in :code:`shift` are treated as zero.
 
     Example
@@ -1004,69 +1024,85 @@ def shift(
         elif not np.all(coord[1:] > coord[:-1]):
             out = darr.isel({along: np.argsort(coord, kind="stable")})
 
-    along_step = float(out[along].values[1] - out[along].values[0])
+    coord = out[along].values
+    # Use the full span to reduce cancellation when converting to sample units.
+    along_step = (coord[-1].item() - coord[0].item()) / (coord.size - 1)
+    shift = shift.astype(float, copy=False) / along_step
 
-    # Normalize shift values to "index units"
-    shift = shift / along_step
-
+    input_grid = np.arange(coord.size)
+    output_dim = along
     if shift_coords:
-        # We first apply the integer part of the average shift to the coords
-        rigid_shift: float = round(float(shift.mean(skipna=True).fillna(0.0)))
-
+        # Apply the mean whole-pixel shift to the coordinate only.
+        rigid_shift = round(float(shift.mean(skipna=True).fillna(0.0)))
         shift = (shift - rigid_shift).fillna(0.0)
 
-        # Apply rigid shift to coordinates
-        out = out.assign_coords({along: out[along].values + rigid_shift * along_step})
-
-        # Figure out padding needed from remaining shift range
-        nshift_min, nshift_max = shift.values.min(), shift.values.max()
-        pads: tuple[int, int] = (min(0, round(nshift_min)), max(0, round(nshift_max)))
-
-        # Construct new coordinate array
-        new_along = np.linspace(
-            out[along].values[0] + pads[0] * along_step,
-            out[along].values[-1] + pads[1] * along_step,
-            out[along].size + abs(pads[0]) + abs(pads[1]),
-        )
-
-        # Pad data and assign new coords
-        out = out.pad(
-            {along: (abs(pads[0]), abs(pads[1]))},
-            mode="constant",
-            constant_values=np.nan,
-        )
-        if bool(out.chunks):
-            out = out.chunk({along: -1})
-        out = out.assign_coords({along: new_along})
+        # Expand only the output grid. Padding the input would introduce NaNs
+        # into the interpolation and spline prefilter.
+        residuals = shift.values
+        left = -round(residuals.min(initial=0.0))
+        right = round(residuals.max(initial=0.0))
+        output_grid = np.arange(-left, coord.size + right)
+        # Give the output grid its own dimension so vectorize knows its length
+        # even when the input has no rows.
+        output_dim = f"__shift_{along}"
+        while output_dim in out.dims or output_dim in out.coords:
+            output_dim = "_" + output_dim
+        if coord.dtype.kind == "f" and not (rigid_shift or left or right):
+            # Rebuilding unchanged floating-point labels can break xarray alignment.
+            new_along = coord
+        else:
+            new_along = np.linspace(
+                coord[0] + (rigid_shift - left) * along_step,
+                coord[-1] + (rigid_shift + right) * along_step,
+                output_grid.size,
+            )
+        output_coords = out.coords.to_dataset().pad({along: (left, right)})
+        output_coords = output_coords.assign_coords({along: new_along})
+        if out.chunks:
+            out = out.copy(deep=False, data=out.variable.chunk({along: -1}).data)
     else:
         shift = shift.fillna(0.0)
+        output_grid = input_grid
 
-    # Broadcast shift array to match non-along dims of output array
-    shift_broadcast = shift.broadcast_like(out.isel({along: 0}, drop=True))
+    if out.dtype.kind in "biu" and shift_kwargs["mode"] in (
+        "constant",
+        "grid-constant",
+    ):
+        cval = shift_kwargs.get("cval", 0.0)
+        lower, upper = 0, 1
+        if out.dtype.kind != "b":
+            limits = np.iinfo(out.dtype)
+            lower, upper = limits.min, limits.max
+        if not (lower <= cval <= upper and int(cval) == cval):
+            out = out.astype(float)
 
-    # Core function to shift a 1D array
-    def _shift_1d(arr_1d: np.ndarray, shift_scalar: np.ndarray) -> np.ndarray:
-        # shift_scalar is 0-D here
-        s = float(shift_scalar)
-        return _ndimage_shift(arr_1d, (s,), **shift_kwargs)
-
-    # Apply over the `along` axis, vectorized over the rest
-    # - arr has core dim [along]
-    # - shift has no core dims (scalar for each outer position)
-    original_dims = tuple(out.dims)
     out = xr.apply_ufunc(
         _shift_1d,
         out,
-        shift_broadcast,
-        input_core_dims=[[along], []],
-        output_core_dims=[[along]],
+        shift.variable,  # Already aligned by _align_shift_indexes.
+        output_grid,
+        input_core_dims=[[along], [], [output_dim]],
+        output_core_dims=[[output_dim]],
+        kwargs={"input_grid": input_grid, **shift_kwargs},
         vectorize=True,
         dask="parallelized",
         output_dtypes=[out.dtype],
+        keep_attrs=True,
     )
+    if shift_coords:
+        out = out.rename({output_dim: along}).assign_coords(output_coords.coords)
+    if out.chunks:
+        # Match lazy coordinates to the data without creating dimension indexes.
+        lazy_coords = {
+            name: var.chunk(out.variable.chunksizes)
+            for name, var in out.coords.variables.items()
+            if var.chunks is not None
+        }
+        if lazy_coords:
+            out.coords.update(xr.Coordinates(lazy_coords, indexes={}))
     if keep_dim_order:
-        out = out.transpose(*original_dims)
-    return out.rename(darr.name)
+        out = out.transpose(*darr.dims)
+    return out
 
 
 def symmetrize(

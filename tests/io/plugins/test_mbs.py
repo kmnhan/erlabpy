@@ -15,6 +15,16 @@ _KRX_HEADER = (
     _ENERGY_HEADER + "ScaleMin\t-1\nScaleMult\t1\n"
     "MapStartX\t-2\nMapEndX\t2\nMapStartY\t10\nMapEndY\t14\nDATA:\n"
 )
+_MAP_HEADER = (
+    "Lines\t16\nNo. Steps\t3\nNoS\t2\nAcqMode\t{mode}\nSpin\tNO\n"
+    "DeflX\t0\nMapNoXSteps\t5\nMapNoYSteps\t1\nMapCoordinate\tX Direction\n"
+    "Comment\t{comment}\n" + _KRX_HEADER.replace("DATA:\n", "DATA:\t\n")
+).replace("\n", "\r\n")
+
+
+def _krx_record(image: npt.NDArray[np.int32], header: str) -> bytes:
+    encoded = header.encode("utf-8")
+    return image.tobytes() + struct.pack("<I", len(encoded)) + encoded
 
 
 def _write_krx(
@@ -45,8 +55,7 @@ def _write_krx(
     blocks = []
     for image, image_header in zip(images, headers, strict=True):
         entries.extend((position // 4, size_y, size_x))
-        encoded = image_header.encode("utf-8")
-        block = image.tobytes() + struct.pack("<I", len(encoded)) + encoded
+        block = _krx_record(image, image_header)
         block += bytes(-len(block) % 4)
         blocks.append(block)
         position += len(block)
@@ -317,6 +326,34 @@ def test_krax_scan_dimensions(
 
 
 @pytest.mark.parametrize("word_size", [4, 8])
+def test_krax_fixed_deflection_time_scan(tmp_path, word_size) -> None:
+    frames = np.arange(18, dtype=np.int32).reshape(3, 2, 3)
+    header = (
+        _ENERGY_HEADER + "ScaleMin\t-1\nScaleMult\t1\nDeflX\t1.2\n"
+        "MapNoXSteps\t3\nMapStartX\t1.2\nMapEndX\t1.2\nDATA:\n"
+    )
+    path = _write_krx(
+        tmp_path / "time.krx",
+        frames,
+        word_size=word_size,
+        map_size=(2, 3, 3, 1),
+        header=header,
+    )
+    loaded = mbs.load_krax(path)
+    assert loaded.dims == ("frame", "angles", "energies")
+    np.testing.assert_array_equal(loaded.frame, [0, 1, 2])
+    np.testing.assert_array_equal(loaded.values, frames)
+    assert loaded.defl_angles.dims == ()
+    assert loaded.defl_angles.item() == 1.2
+    _check_metadata_only(path, loaded)
+
+    processed = mbs.MBSLoader().load(path)
+    assert processed.dims == ("frame", "alpha", "eV")
+    assert processed.beta.dims == ()
+    assert processed.beta.item() == 1.2
+
+
+@pytest.mark.parametrize("word_size", [4, 8])
 def test_krax_two_axis_map_order(tmp_path, word_size) -> None:
     frames = np.arange(36, dtype=np.int32).reshape(6, 2, 3)
     path = _write_krx(
@@ -524,4 +561,78 @@ def test_krax_rejects_incompatible_layouts(tmp_path, shape, map_size, match) -> 
     frames = np.arange(np.prod(shape), dtype=np.int32).reshape(shape)
     path = _write_krx(tmp_path / "invalid.krx", frames, map_size=map_size)
     with pytest.raises(ValueError, match=match):
+        mbs.load_krax(path)
+
+
+@pytest.mark.parametrize(("mode", "count"), [("Fixed", 1), ("Swept", 3)])
+def test_krax_unindexed_map(tmp_path, mode, count) -> None:
+    frames = np.arange(1, 25, dtype="<i4").reshape(4, 2, 3)
+    path = tmp_path / "in_progress.krx"
+    records = [
+        _krx_record(image, _MAP_HEADER.format(mode=mode, comment="x" * (i + 1)))
+        for i, image in enumerate(frames)
+    ]
+    # The first header can be followed by a stale suffix and padding.
+    records[0] += b"DATA:\t\r\n" + bytes(7)
+    # Stop in the next image or its header.
+    tail = records[count][:8] if count == 1 else records[count][:-8]
+    path.write_bytes(b"".join(records[:count]) + tail)
+
+    with pytest.warns(UserWarning, match="index"):
+        loaded = mbs.load_krax(path)
+    np.testing.assert_array_equal(loaded.values, frames[:count].squeeze())
+    np.testing.assert_array_equal(loaded.angles, [-1, 0])
+    np.testing.assert_array_equal(loaded.energies, [10, 10.5, 11])
+    assert "defl_angles" not in loaded.coords
+    np.testing.assert_array_equal(loaded.frame, np.arange(count).squeeze())
+    assert loaded.attrs["MapNoXSteps"] == 5
+    assert loaded.attrs["MapStartX"] == -2
+    assert loaded.attrs["MapEndX"] == 2
+    assert loaded.attrs["Comment"] == "x"
+    with pytest.warns(UserWarning, match="index"):
+        _check_metadata_only(path, loaded)
+
+
+def test_krax_unindexed_map_keeps_file_order(tmp_path) -> None:
+    # The first four counts also look like a valid single-image index.
+    frames = np.arange(3, 21, dtype="<i4").reshape(3, 2, 3)
+    header = _MAP_HEADER.format(mode="Fixed", comment="").replace(
+        "MapStartX\t-2\r\nMapEndX\t2", "YScaleMin\t1\r\nYScaleMult\t-0.25"
+    )
+    path = tmp_path / "fixed.krx"
+    # The step size alone does not determine the order of the images.
+    file_order = frames[[0, 2, 1]]
+    path.write_bytes(b"".join(_krx_record(image, header) for image in file_order))
+    with pytest.warns(UserWarning, match="index"):
+        loaded = mbs.MBSLoader().load(path)
+    assert loaded.dims == ("frame", "alpha", "eV")
+    assert "beta" not in loaded.coords
+    np.testing.assert_array_equal(loaded.frame, [0, 1, 2])
+    np.testing.assert_array_equal(loaded.values, file_order)
+    assert loaded.attrs["YScaleMult"] == -0.25
+
+
+def test_krax_unindexed_map_missing_middle_header(tmp_path) -> None:
+    frames = np.arange(18, dtype="<i4").reshape(3, 2, 3)
+    header = _MAP_HEADER.format(mode="Fixed", comment="")
+    path = tmp_path / "damaged.krx"
+    path.write_bytes(
+        _krx_record(frames[0], header)
+        + frames[1].tobytes()
+        + _krx_record(frames[2], header)
+    )
+    with pytest.raises(ValueError, match="index"):
+        mbs.load_krax(path)
+
+
+def test_krax_damaged_index_is_not_an_unindexed_map(tmp_path) -> None:
+    path = _write_krx(
+        tmp_path / "invalid.krx",
+        np.arange(30).reshape(5, 2, 3),
+        map_size=(2, 3, 5, 1),
+        header=_MAP_HEADER.format(mode="Swept", comment=""),
+    )
+    with path.open("r+b") as file:
+        file.write(struct.pack("<Q", 0))
+    with pytest.raises(ValueError, match="index size"):
         mbs.load_krax(path)
