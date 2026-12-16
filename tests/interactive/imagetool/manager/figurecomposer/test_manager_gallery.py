@@ -2348,6 +2348,56 @@ def test_manager_save_as_preserves_figure_source_snapshot(
         xr.testing.assert_identical(restored.source_data()[source_name], data)
 
 
+@pytest.mark.parametrize("embedded", [False, True], ids=["reference", "snapshot"])
+def test_imported_hidden_figure_refreshes_from_its_own_scan(
+    tmp_path, manager_context, embedded
+) -> None:
+    original = tmp_path / "figure.itws"
+    combined = tmp_path / "combined.itws"
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        saved_uid = manager._node_for_target(0).uid
+        manager.create_figure_from_targets((0,), show=False)
+        if embedded:
+            # The figure keeps its earlier values until the user refreshes it.
+            manager.get_imagetool(0).slicer_area.replace_source_data(scan + 1)
+        manager._workspace_controller.saving._save_workspace_document(original)
+
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(scan + 100, manager=False, execute=False), uid=saved_uid, show=False
+        )
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            original, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        (figure_uid,) = manager._figure_uids()
+        figure = manager._child_node(figure_uid)
+        assert figure.pending_workspace_tool_payload is not None
+        imported_uid = manager._node_for_target(1).uid
+        assert imported_uid != saved_uid
+        controller.saving._save_workspace_document(combined)
+        assert figure.pending_workspace_tool_payload is not None
+
+    original.unlink()
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            combined, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        tool = _materialized_figure_tool(manager, figure_uid)
+        (source,) = tool.source_states()
+        xr.testing.assert_identical(tool.source_data()[source.name], scan)
+        manager.get_imagetool(imported_uid).slicer_area.replace_source_data(scan + 20)
+        assert manager._figure_workflows._refresh_figure_source(figure_uid, source.name)
+        xr.testing.assert_identical(tool.source_data()[source.name], scan + 20)
+        assert source.node_uid == imported_uid
+
+
 def test_manager_generation_save_preserves_pending_figure_snapshot(
     qtbot,
     tmp_path: Path,

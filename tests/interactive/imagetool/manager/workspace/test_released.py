@@ -354,6 +354,43 @@ def test_released_workspace_reloads_only_the_imported_scan(
         assert manager.dependency_status_for_uid(result.uid) == "missing"
 
 
+@pytest.mark.parametrize("figure_first", [False, True])
+def test_mixed_import_keeps_closed_figure_source_detached(
+    tmp_path, manager_context, figure_first
+) -> None:
+    released = _released_workspace(tmp_path, "v3.30.1-missing-input")
+    saved = tmp_path / "figure.itws"
+    closed = tmp_path / "closed.itws"
+    with manager_context() as manager:
+        _open(manager, released, associate=False)
+        scan = manager._node_for_target(0)
+        original = scan.current_source_data() + 100
+        manager.get_imagetool(0).slicer_area.replace_source_data(original)
+        figure_uid = manager.create_figure_from_targets((0,), show=False)
+        # Keep a snapshot after the scan changes and the source window closes.
+        manager.get_imagetool(0).slicer_area.replace_source_data(original + 1)
+        manager.remove_imagetool(1)
+        manager._workspace_controller.saving._save_workspace_document(saved)
+        _open(manager, saved, associate=False)
+        manager.remove_imagetool(0)
+        manager._workspace_controller.saving._save_workspace_document(closed)
+        assert (
+            manager._child_node(figure_uid).pending_workspace_tool_payload is not None
+        )
+
+    first, second = (closed, released) if figure_first else (released, closed)
+    with manager_context() as manager:
+        _open(manager, first, associate=False)
+        _open(manager, second, replace=False, associate=False)
+        (figure_uid,) = manager._figure_uids()
+        figure = manager.get_childtool(figure_uid)
+        (source,) = figure.source_states()
+        xr.testing.assert_identical(figure.source_data()[source.name], original)
+        assert not manager._figure_workflows._can_refresh_figure_source(
+            figure_uid, source.name
+        )
+
+
 def test_released_mesh_outputs_keep_accepted_values_until_refresh(
     accept_dialog, manager_context, monkeypatch, qtbot, tmp_path
 ) -> None:

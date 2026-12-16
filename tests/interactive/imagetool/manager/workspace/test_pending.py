@@ -93,12 +93,11 @@ def test_workspace_dependency_rebase_updates_tool_data_references() -> None:
         tool_window = None
         pending_workspace_payload_kind = "tool"
         provenance_spec = None
-        tool_primary_input = "data"
 
         def __init__(self) -> None:
             self.attrs = {
-                _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR: json.dumps(
-                    [script_input.model_dump(mode="json")]
+                **erlab.interactive.utils.ToolWindow._saved_script_input_attrs(
+                    (script_input,), "data"
                 ),
                 _persistence_constants.TOOL_DATA_REFERENCES_ATTR: json.dumps(
                     references

@@ -23,7 +23,6 @@ from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     public_data,
-    rebase_script_input_node_uids,
     script,
     to_replay_provenance_spec,
 )
@@ -4873,33 +4872,10 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
     def rebase_source_node_uids(self, uid_map: Mapping[str, str]) -> None:
         if not uid_map:
             return
-        changed = False
-        sources: list[FigureSourceState] = []
-        for source in self._document.recipe.sources:
-            updates: dict[str, typing.Any] = {}
-            if source.node_uid is not None and source.node_uid in uid_map:
-                updates["node_uid"] = uid_map[source.node_uid]
-            if source.provenance_spec is not None:
-                try:
-                    rebased = rebase_script_input_node_uids(
-                        source.provenance_spec, uid_map
-                    )
-                except (TypeError, ValueError):
-                    pass
-                else:
-                    provenance_spec = rebased.model_dump(mode="json")
-                    if provenance_spec != source.provenance_spec:
-                        updates["provenance_spec"] = provenance_spec
-            if updates:
-                changed = True
-                sources.append(source.model_copy(update=updates))
-            else:
-                sources.append(source)
-        if not changed:
+        recipe = self._document.recipe._rebase_sources(uid_map)
+        if recipe is self._document.recipe:
             return
-        self._document.replace_recipe(
-            self._document.recipe.model_copy(update={"sources": tuple(sources)})
-        )
+        self._document.replace_recipe(recipe)
         self.sigInfoChanged.emit()
 
     def _ensure_primary_source_data(self) -> None:
@@ -5044,11 +5020,7 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         return frozenset(decoded)
 
     def _persistence_reference_node_uids(self) -> frozenset[str]:
-        return frozenset(
-            source.node_uid
-            for source in self._document.recipe.sources
-            if source.node_uid is not None
-        )
+        return self._document.recipe._source_node_uids()
 
     def _saved_tool_status(self) -> FigureRecipeState:
         self._flush_pending_figure_resize_history_write()

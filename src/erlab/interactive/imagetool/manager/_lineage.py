@@ -15,6 +15,7 @@ import numpy as np
 from qtpy import QtCore, QtWidgets
 
 import erlab
+import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import Follow
 from erlab._provenance._checkpoint import editable_data
@@ -1370,6 +1371,16 @@ class _LineageController:
         for node in nodes:
             if graph.has_recipe(node.uid):
                 sources.update(graph.followed_entries(node.uid))
+            # A figure can still refresh an embedded snapshot even when its
+            # source is absent from the graph and the tool data references.
+            if node.tool_window is not None:
+                sources.update(node.tool_window._persistence_reference_node_uids())
+            elif node.pending_workspace_payload_kind == "tool":
+                recipe = figure_source_storage.workspace_figure_recipe(
+                    node.pending_workspace_payload_attrs or {}
+                )
+                if recipe is not None:
+                    sources.update(recipe._source_node_uids())
             pending.extend(node.tool_script_inputs)
             if node.provenance_spec is not None:
                 pending.extend(node.provenance_spec.replay_inputs)
@@ -1537,45 +1548,7 @@ class _LineageController:
                 if rebased_references != references:
                     node._set_workspace_tool_data_references(rebased_references)
             elif node.pending_workspace_payload_kind == "tool":
-                attrs = node.pending_workspace_payload_attrs
-                tool_inputs = node.tool_script_inputs
-                rebased_inputs = rebase_script_inputs_node_uids(tool_inputs, uid_map)
-                updated_attrs: dict[str, typing.Any] | None = None
-                if attrs is not None and rebased_inputs != tool_inputs:
-                    updated_attrs = dict(attrs)
-                    updated_attrs.update(
-                        erlab.interactive.utils.ToolWindow._saved_script_input_attrs(
-                            rebased_inputs, node.tool_primary_input
-                        )
-                    )
-                if attrs is not None:
-                    raw_references = attrs.get(
-                        _persistence_constants.TOOL_DATA_REFERENCES_ATTR
-                    )
-                    if isinstance(raw_references, (str, bytes, bytearray)):
-                        try:
-                            references = json.loads(raw_references)
-                        except (TypeError, ValueError, UnicodeDecodeError):
-                            pass
-                        else:
-                            if (
-                                isinstance(references, dict)
-                                and (
-                                    rebased_references := (
-                                        self._rebase_tool_data_reference_node_uids(
-                                            references, uid_map
-                                        )
-                                    )
-                                )
-                                != references
-                            ):
-                                if updated_attrs is None:
-                                    updated_attrs = dict(attrs)
-                                updated_attrs[
-                                    _persistence_constants.TOOL_DATA_REFERENCES_ATTR
-                                ] = json.dumps(rebased_references)
-                if updated_attrs is not None:
-                    node.update_pending_workspace_payload_attrs(updated_attrs)
+                self._rebase_pending_tool(node, uid_map)
             if node.provenance_spec is None:
                 continue
             rebased = rebase_script_input_node_uids(
@@ -1584,6 +1557,38 @@ class _LineageController:
             )
             if rebased != node.provenance_spec:
                 node.set_displayed_provenance(rebased, advance_snapshot=False)
+
+    def _rebase_pending_tool(
+        self, node: _ManagedWindowNode, uid_map: Mapping[str, str]
+    ) -> None:
+        """Remap both the saved snapshot and the inputs for the next Refresh."""
+        attrs = node.pending_workspace_payload_attrs
+        if attrs is None or not uid_map:
+            return
+        tool_cls = erlab.interactive.utils.ToolWindow
+        updates: dict[str, typing.Any] = {}
+        inputs, primary = tool_cls._saved_script_input_metadata(attrs)
+        rebased = rebase_script_inputs_node_uids(inputs, uid_map)
+        if rebased != inputs:
+            updates.update(tool_cls._saved_script_input_attrs(rebased, primary))
+
+        references = tool_cls._saved_tool_data_references_from_metadata(attrs)
+        remapped = self._rebase_tool_data_reference_node_uids(references, uid_map)
+        if remapped != references:
+            updates[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
+                remapped
+            )
+
+        recipe = figure_source_storage.workspace_figure_recipe(attrs)
+        if recipe is not None:
+            updated_recipe = recipe._rebase_sources(uid_map)
+            if updated_recipe is not recipe:
+                updates["tool_state"] = erlab.interactive.utils._model_dump_json(
+                    updated_recipe
+                )
+        if updates:
+            attrs.update(updates)
+            node.update_pending_workspace_payload_attrs(attrs)
 
     def _selected_reload_candidates(
         self,
