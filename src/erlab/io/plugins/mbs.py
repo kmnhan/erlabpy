@@ -7,6 +7,7 @@ files acquired with MB Scientific analyzers. Subclass to implement the actual lo
 __all__ = ["MBSLoader", "load_krax", "load_text"]
 
 import itertools
+import mmap
 import os
 import pathlib
 import re
@@ -232,6 +233,69 @@ def load_text(filename: str | os.PathLike) -> xr.DataArray:
     )
 
 
+class _KraxLayout(typing.NamedTuple):
+    positions: list[int]
+    image_shape: tuple[int, int]
+    map_size: tuple[int, ...]
+    header: dict[str, str]
+
+
+def _recover_krax_map(file: typing.BinaryIO, file_size: int) -> _KraxLayout | None:
+    """Find complete images in a single-axis map before MBS writes its index."""
+    if file_size < 8:
+        return None
+
+    positions: list[int] = []
+    layout = None
+    image_nbytes = 0
+    end = 0
+    # Each image ends with a length-prefixed text header. Gaps can contain
+    # stale header fragments, and subsequent images need not be word aligned.
+    with mmap.mmap(file.fileno(), file_size, access=mmap.ACCESS_READ) as raw:
+        while (start := raw.find(b"Lines\t", end + image_nbytes + 4)) != -1:
+            length = struct.unpack_from("<I", raw, start - 4)[0]
+            if start + length > file_size:
+                break
+            block = raw[start : start + length]
+            if not block.rstrip().endswith(b"DATA:"):
+                return None
+            try:
+                header = _parse_header(block.decode("utf-8"))
+                sizes = tuple(
+                    int(header[key])
+                    for key in ("NoS", "No. Steps", "MapNoXSteps", "MapNoYSteps")
+                )
+            except (KeyError, ValueError):
+                return None
+            if layout is None:
+                size_y, size_x, map_x, map_y = sizes
+                if (
+                    min(sizes) < 1
+                    or min(map_x, map_y) != 1
+                    or header.get("Spin", "No").casefold() == "yes"
+                ):
+                    return None
+                layout = _KraxLayout(positions, (size_y, size_x), sizes, header)
+                image_nbytes = size_y * size_x * 4
+            elif sizes != layout.map_size:
+                return None
+
+            pos = start - 4 - image_nbytes
+            # Reject damaged indexed files and gaps large enough to hide an image.
+            if (not positions and pos != 0) or pos - end >= image_nbytes:
+                return None
+            positions.append(pos)
+            end = start + length
+
+    if layout is None or len(positions) > map_x * map_y:
+        return None
+    erlab.utils.misc.emit_user_level_warning(
+        f"MBS map has no image index. Recovered {len(positions)} of "
+        f"{map_x * map_y} planned images from the file. The scan order may differ."
+    )
+    return layout
+
+
 def load_krax(
     filename: str | os.PathLike, *, without_values: bool = False
 ) -> xr.DataArray:
@@ -245,31 +309,23 @@ def load_krax(
     Deflector scans use ``defl_angles`` for X and ``defl_angles_y`` for Y. X varies
     fastest in a map. Separate spin maps are grouped by channel.
     Missing scales use zero-based channel indices and issue a warning.
+
+    .. versionchanged:: 3.31.0
+       Repeated measurements at a fixed deflector angle use a zero-based
+       ``frame`` index. The angle is a scalar coordinate.
+
+       If a single-axis map has no image index yet, the loader warns and reads
+       complete images in file order along ``frame``. The scan order can differ
+       from the file order. The planned angles remain in the attributes.
     """
 
-    def read_exact(size):
+    def read_exact(size: int) -> bytes:
         buffer = file.read(size)
         if len(buffer) != size:
             raise ValueError("Unexpected end of the MBS file.")
         return buffer
 
-    def read_header(pos, end):
-        file.seek(pos)
-        size = struct.unpack("<I", read_exact(4))[0]
-        if pos + 4 + size > end:
-            raise ValueError("MBS header length exceeds its image block.")
-        header = {}
-        for key, value in _parse_header(read_exact(size).decode("utf-8")).items():
-            try:
-                number = float(value)
-            except ValueError:
-                header[key] = value
-            else:
-                header[key] = int(number) if number.is_integer() else number
-        return header
-
-    with open(filename, "rb") as file:
-        file_size = os.fstat(file.fileno()).st_size
+    def read_index() -> _KraxLayout:
         file.seek(4)
         is_64bit = struct.unpack("<I", read_exact(4))[0] == 0
 
@@ -318,34 +374,67 @@ def load_krax(
             map_size = struct.unpack(
                 f"<{ndim}{'Q' if is_64bit else 'I'}", read_exact(ndim * num_bytes)
             )
-        header_dict = read_header(positions[0] + image_nbytes, ends[0])
-        shape = (n_images, image_size_y, image_size_x)
+
+        # The first few counts in an unindexed file can resemble a valid index.
+        file.seek(positions[0] + image_nbytes)
+        size = struct.unpack("<I", read_exact(4))[0]
+        if file.tell() + size > ends[0]:
+            raise ValueError("MBS header length exceeds its image block.")
+        header = _parse_header(read_exact(size).decode("utf-8"))
+        return _KraxLayout(positions, (image_size_y, image_size_x), map_size, header)
+
+    with open(filename, "rb") as file:
+        file_size = os.fstat(file.fileno()).st_size
+        try:
+            layout = read_index()
+            unindexed = False
+        except ValueError:
+            recovered = _recover_krax_map(file, file_size)
+            if recovered is None:
+                raise
+            layout = recovered
+            unindexed = True
+
+        shape = (len(layout.positions), *layout.image_shape)
         data = (
             np.broadcast_to(np.zeros((), dtype=np.int32), shape)
             if without_values
             else np.empty(shape, dtype=np.int32)
         )
         if not without_values:
-            for ii, pos in enumerate(positions):
+            image_nbytes = layout.image_shape[0] * layout.image_shape[1] * 4
+            for ii, pos in enumerate(layout.positions):
                 file.seek(pos)
                 data[ii] = np.frombuffer(read_exact(image_nbytes), dtype="<i4").reshape(
-                    image_size_y, image_size_x
+                    layout.image_shape
                 )
 
-    return _reshape_krax(data, header_dict, map_size)
+    header_dict: dict[str, typing.Any] = {}
+    for key, value in layout.header.items():
+        try:
+            number = float(value)
+        except ValueError:
+            header_dict[key] = value
+        else:
+            header_dict[key] = int(number) if number.is_integer() else number
+    return _reshape_krax(data, header_dict, layout.map_size, unindexed=unindexed)
 
 
 def _reshape_krax(
     data: npt.NDArray[np.int32],
     header: dict[str, typing.Any],
     map_size: tuple[int, ...],
+    *,
+    unindexed: bool = False,
 ) -> xr.DataArray:
     n_images, size_y, size_x = data.shape
     map_x, map_y = map_size[2:4] if len(map_size) >= 4 else (n_images, 1)
     n_spin = map_size[4] if len(map_size) == 5 else 0
     dims = ["defl_angles_y", "defl_angles", "angles", "energies"]
 
-    if n_spin and n_images == map_x * map_y * n_spin:
+    if unindexed:
+        dims = ["defl_angles" if map_y == 1 else "defl_angles_y", "angles", "energies"]
+    elif n_spin and n_images == map_x * map_y * n_spin:
         data = data.reshape(n_spin, map_y, map_x, size_y, size_x)
         dims.insert(0, "spin")
     elif n_spin and n_images == map_x * map_y and size_y % n_spin == 0:
@@ -370,11 +459,26 @@ def _reshape_krax(
         "angles": _angle_axis(header, size_y, spin=bool(n_spin)),
         "energies": _energy_axis(header, size_x),
     }
-    for dim, size, axis in (
+    fields = {key.casefold(): value for key, value in header.items()}
+    for dim, planned_size, axis in (
         ("defl_angles", map_x, "X"),
         ("defl_angles_y", map_y, "Y"),
     ):
-        if dim in dims and size > 1:
+        if dim not in dims or planned_size <= 1:
+            continue
+        dim_index = dims.index(dim)
+        size = data.shape[dim_index]
+        start = fields.get(f"mapstart{axis.lower()}")
+        end = fields.get(f"mapend{axis.lower()}")
+        fixed = isinstance(start, int | float) and np.isfinite(start) and start == end
+        if unindexed or fixed:
+            # An unindexed file can start with an image from the middle of the scan.
+            frame_dim = "frame" if "frame" not in dims else "frame_y"
+            dims[dim_index] = frame_dim
+            coords[frame_dim] = np.arange(size)
+            if fixed:
+                coords[dim] = np.asarray(start)
+        else:
             coords[dim] = _deflector_axis(header, size, axis)
     if n_spin:
         coords["spin"] = np.arange(n_spin)
