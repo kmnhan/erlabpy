@@ -811,8 +811,8 @@ class _ManagedOperations:
             return
         store.release_graph_result(revision)
 
-    def displayed_spec(self, node: _ManagedWindowNode) -> ToolProvenanceSpec | None:
-        """Return the recorded projection while this window displays that revision."""
+    def displayed_recipe_revision(self, node: _ManagedWindowNode) -> str | None:
+        """Return the saved recipe's revision while the window still displays it."""
         uid = node.uid
         if (
             self._tokens.get(uid) != node.snapshot_token
@@ -820,8 +820,8 @@ class _ManagedOperations:
             or not self.graph.has_recipe(uid)
         ):
             return None
-        record = self.revisions.get(self.graph.current_revision(uid))
-        return record.provenance_spec if record is not None else None
+        key = self.graph.current_revision(uid)
+        return key if self.revisions.has_provenance(key) else None
 
     def current_history(self, node: _ManagedWindowNode) -> str | None:
         """Return the displayed revision while the window still matches the graph."""

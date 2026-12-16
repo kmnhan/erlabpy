@@ -121,17 +121,25 @@ def retained_revision_ids(
     for node in manager._tool_graph.nodes.values():
         if node._legacy_source_history_id is not None:
             ids.add(node._legacy_source_history_id)
+        ids.update(_spec_revision_ids(node.source_spec))
+        ids.update(_script_input_revision_ids(node.active_tool_script_inputs))
         # A native result's compatibility description repeats the graph inputs.
         # Only a separate legacy owner needs those inputs as saved arrays.
         if graph is not None and node.is_imagetool and node.uid in graph:
-            if not graph.has_recipe(node.uid):
-                ids.add(graph.source_revision(node.uid))
-                ids.update(_spec_revision_ids(node.passive_displayed_provenance_spec))
+            if graph.has_recipe(node.uid):
+                continue
+            ids.add(graph.source_revision(node.uid))
         else:
             ids.update(node.active_revision_ids())
+        key = (
+            manager._operations.displayed_recipe_revision(node)
+            if node.imagetool is not None
+            else None
+        )
+        if key is None:
             ids.update(_spec_revision_ids(node.passive_displayed_provenance_spec))
-        ids.update(_spec_revision_ids(node.source_spec))
-        ids.update(_script_input_revision_ids(node.active_tool_script_inputs))
+        else:
+            ids.update(manager._provenance_revisions.input_ids(key))
     return frozenset(ids)
 
 

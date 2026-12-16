@@ -2020,9 +2020,9 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
     ) -> ToolProvenanceSpec | None:
         if self.imagetool is not None:
-            recorded = self.manager._operations.displayed_spec(self)
-            if recorded is not None:
-                return recorded
+            key = self.manager._operations.displayed_recipe_revision(self)
+            if key is not None:
+                return self.manager._provenance_revisions.copy_provenance(key)
             return self.slicer_area.displayed_provenance_spec(self.provenance_spec)
         return self.provenance_spec
 

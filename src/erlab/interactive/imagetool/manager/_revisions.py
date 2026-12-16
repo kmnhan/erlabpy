@@ -556,7 +556,7 @@ class _ProvenanceRevisionStore:
         record = self._records.get(revision_id)
         if record is None:
             return None
-        return replace(record, _history=copy.deepcopy(description(record._history)))
+        return replace(record, _history=self.copy_provenance(revision_id))
 
     @contextmanager
     def normalize_provenance_revisions(
@@ -666,6 +666,14 @@ class _ProvenanceRevisionStore:
     def has_provenance(self, revision_id: str) -> bool:
         record = self._records.get(revision_id)
         return record is not None and record._history is not None
+
+    def copy_provenance(self, revision_id: str) -> ToolProvenanceSpec | None:
+        """Copy a recipe for a reader that can edit its parameters."""
+        return copy.deepcopy(description(self._records[revision_id]._history))
+
+    def input_ids(self, revision_id: str) -> frozenset[str]:
+        """Collect the recorded inputs without expanding the recipe."""
+        return self._records[revision_id].input_ids()
 
     def input_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None:
         """Read the recorded producer from this store or a portable input."""

@@ -779,8 +779,13 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
 
 @pytest.mark.parametrize("grouped", [False, True])
 def test_workspace_reuses_graph_history_on_import_and_resave(
-    manager_context, tmp_path, grouped
+    manager_context, tmp_path, grouped, monkeypatch
 ) -> None:
+    from erlab.interactive.imagetool.manager import _revisions
+    from erlab.interactive.imagetool.manager._workspace._revisions import (
+        retained_revision_ids,
+    )
+
     def check_shared_history(uid):
         graph = manager._operations.graph
         store = manager._provenance_revisions
@@ -795,6 +800,15 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
             assert steps[0] is applied
         else:
             assert len(steps) == 1
+        # Collect the same input IDs without rebuilding the displayed recipe.
+        expected = {key for _, key in steps[0].inputs}
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                _revisions,
+                "description",
+                lambda _history: pytest.fail("Retention expanded a saved recipe"),
+            )
+            assert expected <= retained_revision_ids(manager)
         # A reader can edit a parameter without changing either stored history.
         exported = store.get(first).provenance_spec
         exported.operations[0].factors["z"] = 3

@@ -1990,6 +1990,7 @@ def test_revision_retention_includes_tool_inputs_and_current_role_caches() -> No
     )
     node = SimpleNamespace(
         _legacy_source_history_id=current,
+        imagetool=None,
         active_revision_ids=lambda: iter((displayed,)),
         passive_displayed_provenance_spec=None,
         source_spec=None,
