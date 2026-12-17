@@ -2439,6 +2439,71 @@ def test_copy_script_after_file_changes(
             xr.testing.assert_identical(result[spec.active_name], scan * 3)
 
 
+def test_shared_native_and_script_inputs_have_one_history(
+    qtbot, manager_context, tmp_path, monkeypatch
+):
+    from erlab._provenance._model import parse_tool_provenance_spec
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = ToolsNamespace(manager)
+        store = manager._provenance_revisions
+        graph = manager._operations.graph
+        # Each result reads the previous one directly and through a Python step.
+        index = 0
+        for _ in range(4):
+            node = manager._node_for_target(index)
+            source = manager._lineage_controller._script_input_for_node(
+                node, name="values", detached_input_uid=node.uid
+            )
+            spec = script(
+                ScriptCodeOperation(label="Double", code="result = values * 2"),
+                start_label="Use input",
+                active_name="result",
+                primary_input="values",
+                script_inputs=(source,),
+            )
+            double = manager.add_imagetool(
+                itool(node.current_public_data() * 2, manager=False, execute=False),
+                provenance_spec=spec,
+                show=False,
+            )
+            tools.itool(tools[index] + tools[double], manager=True, execute=False)
+            index = double + 1
+        result = manager._node_for_target(index)
+        key = graph.current_revision(result.uid)
+        history = store.recorded_history({key: "out"})
+        assert len(history.revisions) == 9
+        assert len(history.scripts) == 4
+        assert all(s.recorded_inputs is None for s in history.scripts.values())
+        assert (
+            sum(isinstance(step, ScriptCodeOperation) for step in store.history(key))
+            == 4
+        )
+        restored = parse_tool_provenance_spec(history.model_dump(mode="json"))
+        code = restored.display_code()
+        assert code.count("read_file_version(") == 1
+        expected = scan * 3**4
+        xr.testing.assert_identical(_exec_generated_code(code, {})["out"], expected)
+        select_tools(manager, [index])
+        manager._update_info()
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("The complete calculation has a file origin"),
+        )
+        manager._copy_full_derivation_code()
+        (code,) = copied
+        assert code.count("read_file_version(") == 1
+        output = manager._operations.output_name(result.uid)
+        xr.testing.assert_identical(_exec_generated_code(code, {})[output], expected)
+
+
 def test_file_label_after_shared_history_and_python_step(
     qtbot, manager_context, tmp_path
 ):

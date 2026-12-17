@@ -13,7 +13,6 @@ from erlab._provenance._files import (
     _registered_local_callable_loader,
     _resolve_load_func,
 )
-from erlab._provenance._graph import recorded_ancestry
 from erlab._provenance._model import FileLoadSource, script
 from erlab._provenance._operations import ScriptCodeOperation
 from erlab.interactive.imagetool._provenance._graph import (
@@ -169,7 +168,7 @@ def _compile_recorded_history(
     # The preflight pass omits externally supplied and live inputs. Their
     # producers must not run or contribute code to the authorization request.
     roots = history.roots.keys() if selected is None else selected
-    lineage = recorded_ancestry(roots, history.revision)
+    lineage = history.lineage(roots)
     keys.update(
         _add_recorded_steps(
             replay,
@@ -241,7 +240,7 @@ def _add_recorded_steps(
                 external_inputs=external_inputs,
                 live_input_resolver=None,
                 allow_unresolved_inputs=allow_unresolved_inputs,
-                replay_inputs=_ReplayInputs(),
+                replay_inputs=_ReplayInputs(compiled=keys),
             )
         else:
             raise ReplayGraphError(

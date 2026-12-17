@@ -1885,7 +1885,10 @@ class _DetailsPanelController:
             key = native.current_revision(node.uid)
             output_name = self._manager._operations.output_name(node.uid)
             with native.retain(key):
-                lineage = native.recorded_lineage(key)
+                history = self._manager._provenance_revisions.recorded_history(
+                    {key: output_name}
+                )
+                lineage = history.lineage()
                 names = {}
                 watched_sources = {}
                 reserved = {output_name, "era", "xr", "np"}
@@ -1901,6 +1904,18 @@ class _DetailsPanelController:
                         if watched is not None and watched[0] not in reserved:
                             watched_sources[revision.revision_id] = watched
                             reserved.add(watched[0])
+                            continue
+                        # A script with recorded inputs belongs to this calculation.
+                        # A seed alone cannot establish a live notebook binding.
+                        program = history.scripts.get(revision.revision_id)
+                        if (
+                            program is not None
+                            and program.replay_inputs
+                            and all(
+                                item.producer_revision_id in history.revisions
+                                for item in program.replay_inputs
+                            )
+                        ):
                             continue
                     checkpoint_name = self._recorded_input_name(revision, reserved)
                     if checkpoint_name is None:
@@ -1924,6 +1939,7 @@ class _DetailsPanelController:
                         lineage,
                         output_name=output_name,
                         source_names=names,
+                        scripts=history.scripts,
                         watched_sources={
                             revision_id: spec
                             for revision_id, (_, spec) in watched_sources.items()

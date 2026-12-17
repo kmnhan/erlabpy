@@ -98,8 +98,14 @@ def _memoized_by_identity(resolver: Callable[[_T], _R]) -> Callable[[_T], _R]:
 class _ReplayInputs:
     """Resolve each script once and collect native roots during the name scan."""
 
-    def __init__(self, store: ReplayStore | None = None) -> None:
+    def __init__(
+        self,
+        store: ReplayStore | None = None,
+        *,
+        compiled: Mapping[str, str] | None = None,
+    ) -> None:
         self.store = store
+        self.compiled = compiled
         self.scripts: dict[str, ToolProvenanceSpec | None] = {}
         self.inline = _memoized_by_identity(ScriptInput.parsed_provenance_spec)
         self.roots: dict[str, str] = {}
@@ -1059,6 +1065,13 @@ def _compile_script_input(
             cacheable=False,
             payload={"data": live_data},
         )
+    elif (
+        replay_inputs.compiled is not None
+        and (key := script_input.producer_revision_id) is not None
+        and key in replay_inputs.compiled
+    ):
+        # This script is a checkpoint within the same recorded calculation.
+        raw_key = replay_inputs.compiled[key]
     elif (
         recorded_inputs is not None
         and (recorded_key := script_input.producer_revision_id) is not None
@@ -2094,7 +2107,7 @@ def _copied_script_bindings(graph: ReplayGraph) -> set[tuple[str, str, str]]:
 
 
 def _inline_adjacent_replay_assignments(
-    code: str, *, protected_names: set[str] | None = None
+    code: str, *, deletions: frozenset[str], protected_names: set[str] | None = None
 ) -> str:
     module = ast.parse(code, mode="exec")
     changed = False
@@ -2113,8 +2126,6 @@ def _inline_adjacent_replay_assignments(
             if target.id in protected_names:
                 continue
             next_stmt = module.body[idx + 1]
-            if target.id in _incoming_binding_names(module.body[idx + 1 :]):
-                continue
             if not isinstance(
                 next_stmt, ast.Assign
             ) or not _expression_starts_with_name(next_stmt.value, target.id):
@@ -2127,6 +2138,11 @@ def _inline_adjacent_replay_assignments(
             ):
                 continue
 
+            # Only a del statement can require a binding without loading it.
+            if target.id in deletions and target.id in _incoming_binding_names(
+                module.body[idx + 1 :]
+            ):
+                continue
             inline_target = target.id
             inline_value = clone_expr(stmt.value)
 
@@ -2866,12 +2882,17 @@ def _cleanup_emitted_replay_code(
     """
     # The emitter has validated every complete chunk before optimization.
     code = _remove_noop_assignments(code)
-    if _parse_replay_code(code, analyzer=code_analyzer).opaque:
+    analysis = _parse_replay_code(code, analyzer=code_analyzer)
+    if analysis.opaque:
         return code
     code = _inline_simple_name_aliases(code, protected_names=protected_names)
-    code = _inline_adjacent_replay_assignments(code, protected_names=protected_names)
+    code = _inline_adjacent_replay_assignments(
+        code, deletions=analysis.deletions, protected_names=protected_names
+    )
     code = _inline_single_use_replay_names(code, protected_names=protected_names)
-    code = _inline_adjacent_replay_assignments(code, protected_names=protected_names)
+    code = _inline_adjacent_replay_assignments(
+        code, deletions=analysis.deletions, protected_names=protected_names
+    )
     code = _remove_noop_assignments(code)
     code = _remove_unused_generated_copies(code, generated_copy_names)
     if compact_temporaries:

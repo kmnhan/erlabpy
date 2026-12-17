@@ -21,7 +21,7 @@ from erlab._provenance._checkpoint import (
 )
 from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import is_unary_group, recorded_ancestry
+from erlab._provenance._graph import is_unary_group
 from erlab._provenance._model import (
     FileLoadSource,
     ReplayStep,
@@ -718,56 +718,73 @@ class _ProvenanceRevisionStore:
         """Read each recorded step once, including the inputs to Python."""
         if source is None:
             return
-        roots: dict[str, None] = {}
-        inputs: Iterable[ScriptInput] = ()
-        recordings: list[RecordedHistory] = []
-
-        def steps(
-            spec: ToolProvenanceSpec,
-        ) -> Iterator[ToolProvenanceOperation | FileLoadSource]:
-            if spec.recorded_inputs is not None:
-                recordings.append(spec.recorded_inputs)
-            if recording := spec._recording:
-                recordings.append(recording)
-                return
-            if spec.file_load_source is not None:
-                yield spec.file_load_source
-            yield from spec.operations
-
-        if isinstance(source, str):
-            roots[source] = None
-        elif isinstance(source, ToolProvenanceSpec):
-            yield from steps(source)
-            if source._recording is None:
-                inputs = source.replay_inputs
-        else:
-            inputs = source
-        for edge, producer in self.walk_input_producers(
-            inputs, primary_only=primary_only
-        ):
-            if relative := edge.parsed_source_spec():
-                yield from relative.operations
-            if producer is not None:
-                yield from steps(producer)
-            elif (
-                key := edge.producer_revision_id
-            ) is not None and self.has_native_producer(key):
-                roots[key] = None
-
         graph = self.graph
-        groups = [
-            recorded_ancestry(
-                history.roots, history.revision, primary_only=primary_only
-            )
-            for history in recordings
-        ]
-        if graph is not None and roots:
-            groups.append(graph.recorded_revisions(roots, primary_only=primary_only))
-        for row in itertools.chain.from_iterable(groups):
-            if isinstance(row.producer, Application):
-                yield row.producer.operation
-            elif isinstance(row.producer, FileLoad):
-                yield row.producer
+        visited: set[tuple[int, str]] = set()
+        pending: list[
+            tuple[str | ToolProvenanceSpec | ScriptInput, RecordedHistory | None]
+        ] = []
+        if isinstance(source, str | ToolProvenanceSpec):
+            pending.append((source, None))
+        else:
+            pending.extend((edge, None) for edge in reversed(tuple(source)))
+
+        while pending:
+            item, history = pending.pop()
+            if isinstance(item, ScriptInput):
+                if relative := item.parsed_source_spec():
+                    yield from relative.operations
+                if key := item.producer_revision_id:
+                    pending.append((key, history))
+                elif nested := item.parsed_provenance_spec():
+                    pending.append((nested, history))
+                continue
+            if isinstance(item, ToolProvenanceSpec):
+                if recording := item._recording:
+                    pending.extend(
+                        (key, recording) for key in reversed(recording.roots)
+                    )
+                    continue
+                if item.file_load_source is not None:
+                    yield item.file_load_source
+                yield from item.operations
+                inputs = item.replay_inputs
+                for edge in reversed(inputs):
+                    if (
+                        primary_only
+                        and len(inputs) > 1
+                        and edge.name != item.replay_primary_input
+                    ):
+                        continue
+                    pending.append((edge, item.recorded_inputs or history))
+                continue
+
+            # A portable revision belongs to its document, even if the Manager
+            # has since imported another result with the same identifier.
+            if history is not None and item not in history.revisions:
+                history = None
+            identity = id(history), item
+            if identity in visited:
+                continue
+            visited.add(identity)
+            if history is not None:
+                producer = history.revision(item).producer
+                owner = history.scripts.get(item)
+            else:
+                producer = (
+                    graph.revision(item).producer
+                    if graph is not None and graph.has_producer(item)
+                    else None
+                )
+                record = self._records.get(item)
+                owner = None if record is None else record.provenance_spec
+            if isinstance(producer, Application):
+                yield producer.operation
+                parents = producer.inputs[:1] if primary_only else producer.inputs
+                pending.extend((key, history) for _, key in reversed(parents))
+            elif isinstance(producer, FileLoad):
+                yield producer
+            elif owner is not None:
+                pending.append((owner, history))
 
     def file_paths(
         self,
@@ -840,19 +857,20 @@ class _ProvenanceRevisionStore:
         graph = self.graph
         if graph is None:
             raise ValueError("The operation graph is unavailable")
-        history = RecordedHistory.from_graph(graph, roots)
-        for key, row in history.revisions.items():
-            if row.calculation is None:
-                record = self._records.get(key)
-                source = None if record is None else record.provenance_spec
-                if (
-                    source is not None
-                    and source.kind in {"file", "script"}
-                    and source._recording is None
-                ):
-                    history.scripts[key] = self.portable_spec(source).model_copy(
-                        deep=True
-                    )
+
+        def script(key: str) -> ToolProvenanceSpec | None:
+            record = self._records.get(key)
+            source = None if record is None else record.provenance_spec
+            if (
+                source is None
+                or source.kind not in {"file", "script"}
+                or source._recording is not None
+            ):
+                return None
+            return self._expand_scripts(source, {}).model_copy(deep=True)
+
+        history = RecordedHistory.from_graph(graph, roots, script=script)
+        for key in history.revisions:
             labels = self.input_labels(key)
             if labels:
                 history.input_names[key] = {
@@ -860,9 +878,10 @@ class _ProvenanceRevisionStore:
                 }
         return history
 
-    def portable_spec(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
-        """Export scripts with a single table of all referenced native results."""
-        roots: dict[str, str] = {}
+    def _expand_scripts(
+        self, spec: ToolProvenanceSpec, roots: dict[str, str]
+    ) -> ToolProvenanceSpec:
+        """Keep authored fallback code and refer to native calculations by ID."""
 
         def expand(
             current: ToolProvenanceSpec, path: frozenset[str]
@@ -894,7 +913,12 @@ class _ProvenanceRevisionStore:
                 )
             return current.with_replay_inputs(inputs) if inputs else current
 
-        portable = expand(spec, frozenset())
+        return expand(spec, frozenset())
+
+    def portable_spec(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+        """Export scripts with a single table of all referenced native results."""
+        roots: dict[str, str] = {}
+        portable = self._expand_scripts(spec, roots)
         if not roots:
             return portable
         return portable.model_copy(

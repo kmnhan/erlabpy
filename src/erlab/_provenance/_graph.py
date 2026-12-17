@@ -716,6 +716,7 @@ def recorded_ancestry(
     read: Callable[[str], DataRevision],
     *,
     primary_only: bool = False,
+    checkpoint_inputs: Callable[[str], Iterable[str]] | None = None,
 ) -> tuple[DataRevision, ...]:
     """Follow each accepted edge once, irrespective of the next update."""
     order: TopologicalSorter[str] = TopologicalSorter()
@@ -727,13 +728,13 @@ def recorded_ancestry(
             continue
         records[key] = record = read(key)
         producer = record.producer
-        parents = (
-            tuple(source for _, source in producer.inputs)
-            if isinstance(producer, Application)
-            else ()
-        )
-        if primary_only:
-            parents = parents[:1]
+        parents: tuple[str, ...] = ()
+        if isinstance(producer, Application):
+            parents = tuple(source for _, source in producer.inputs)
+            if primary_only:
+                parents = parents[:1]
+        elif producer is None and checkpoint_inputs is not None:
+            parents = tuple(checkpoint_inputs(key))
         order.add(key, *parents)
         pending.extend(reversed(parents))
     return tuple(records[key] for key in order.static_order())

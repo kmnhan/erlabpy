@@ -178,6 +178,33 @@ class _Calculations:
         return self.indices[key]
 
 
+def script_input_revisions(
+    spec: ToolProvenanceSpec, *, primary_only: bool = False
+) -> Iterator[str]:
+    """Find raw revision references not supplied by an inline producer."""
+    pending = [spec]
+    while pending:
+        current = pending.pop()
+        if current._recording is not None:
+            continue
+        inputs = current.replay_inputs
+        for item in inputs:
+            if (
+                primary_only
+                and len(inputs) > 1
+                and item.name != current.replay_primary_input
+            ):
+                continue
+            if key := item.producer_revision_id:
+                if (
+                    current.recorded_inputs is None
+                    or key not in current.recorded_inputs.roots
+                ):
+                    yield key
+            elif nested := item.parsed_provenance_spec():
+                pending.append(nested)
+
+
 class RecordedHistory(_Record):
     """Portable ancestry with no live entries, array owners or future recipes."""
 
@@ -194,12 +221,26 @@ class RecordedHistory(_Record):
 
     @classmethod
     def from_graph(
-        cls, graph: ProvenanceGraph, roots: Mapping[str, str]
+        cls,
+        graph: ProvenanceGraph,
+        roots: Mapping[str, str],
+        *,
+        script: Callable[[str], ToolProvenanceSpec | None] | None = None,
     ) -> typing.Self:
         """Copy settings once per calculation without copying intermediate arrays."""
-        return cls.capture(
-            recorded_ancestry(roots, lambda key: graph._revisions[key].record), roots
+        scripts: dict[str, ToolProvenanceSpec] = {}
+
+        def inputs(key: str) -> Iterator[str]:
+            if script is not None and (owner := script(key)) is not None:
+                scripts[key] = owner
+                for parent in script_input_revisions(owner):
+                    if graph.has_producer(parent):
+                        yield parent
+
+        records = recorded_ancestry(
+            roots, lambda key: graph._revisions[key].record, checkpoint_inputs=inputs
         )
+        return cls.capture(records, roots, scripts=scripts)
 
     @classmethod
     def capture(
@@ -254,8 +295,26 @@ class RecordedHistory(_Record):
                 producer = None
         return DataRevision(key, producer, False, saved.backing)
 
-    def lineage(self, root: str | None = None) -> tuple[DataRevision, ...]:
-        return recorded_ancestry(self.roots if root is None else (root,), self.revision)
+    def lineage(
+        self,
+        roots: str | Iterable[str] | None = None,
+        *,
+        primary_only: bool = False,
+    ) -> tuple[DataRevision, ...]:
+        def inputs(key: str) -> Iterator[str]:
+            if owner := self.scripts.get(key):
+                for parent in script_input_revisions(owner, primary_only=primary_only):
+                    if parent in self.revisions:
+                        yield parent
+
+        if isinstance(roots, str):
+            roots = (roots,)
+        return recorded_ancestry(
+            self.roots if roots is None else roots,
+            self.revision,
+            primary_only=primary_only,
+            checkpoint_inputs=inputs,
+        )
 
     def source_names(self, lineage: tuple[DataRevision, ...]) -> dict[str, str]:
         """Allocate one notebook name per distinct external input."""

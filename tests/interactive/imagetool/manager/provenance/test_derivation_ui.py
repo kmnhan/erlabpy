@@ -6550,12 +6550,9 @@ def test_copy_full_code_validates_checkpoint_names_before_copy(
         namespace[name] = ToolsNamespace(manager).checkpoint(key)
         return name, True
 
-    lineage = Mock(wraps=graph.recorded_lineage)
-    monkeypatch.setattr(graph, "recorded_lineage", lineage)
-    revision = graph.current_revision(child.uid)
     monkeypatch.setattr(QtWidgets.QInputDialog, "getText", accept_name)
     manager._metadata_copy_full_action.trigger()
-    lineage.assert_called_once_with(revision)
+    assert set(namespace) == {f"recorded_{slot}" for slot in inputs}
     (code,) = copied
     exec(code, namespace)  # noqa: S102
     xr.testing.assert_identical(
