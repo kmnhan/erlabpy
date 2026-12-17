@@ -863,6 +863,13 @@ class ProvenanceGraph:
             entry_id, role, self._revisions[key], self._generation, presentation
         )
 
+    def capture_displayed(
+        self, entry_id: str, *, presentation: tuple[str, str]
+    ) -> tuple[xr.DataArray, CapturedInput]:
+        """Read a live operand and its exact revision without rerunning its producer."""
+        capture = self.capture(entry_id, presentation=presentation)
+        return protected_data(self._displayed[capture.revision_id].data), capture
+
     def followed_entries(self, entry_id: str) -> set[str]:
         return set(self._sources(self._entries[entry_id].recipe))
 

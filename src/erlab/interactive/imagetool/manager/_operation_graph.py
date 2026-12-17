@@ -1019,7 +1019,13 @@ class _ManagedOperations:
                 return
             if node.uid in targets:
                 raise ValueError("Select each filter window only once.")
+            source = area._data
             self._observe_source(node, rollback)
+            if view is not None and source is not area._data:
+                # The preview still points at the live acquisition.
+                data = area._filter_operation_result_for_data(
+                    area._data, view, tuple(area._rendered_data.dims)
+                )
             # Hold the previous projection until this row has the new binding.
             renders.enter_context(
                 self.graph.retain(self.graph.current_revision(node.uid))

@@ -33,6 +33,7 @@ from erlab._provenance._checkpoint import (
     _immutable_values,
     _needs_file_guard,
     _read_versioned_file,
+    has_deferred_variables,
     protected_data,
 )
 from erlab._provenance._files import (
@@ -1653,6 +1654,27 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     *plot.plotItem.other_data_items,
                 ):
                     item.clear()
+
+    def _adopt_source_checkpoint(self, data: xr.DataArray) -> None:
+        """Keep plotting the captured frame in the source's original axis order."""
+        if data.dims != self._data.dims:
+            data = data.transpose(*self._data.dims, transpose_coords=True)
+        view = self._recorded_filter
+        if view is not None:
+            filtered = self._filter_operation_result_for_data(
+                data, view, tuple(self._rendered_data.dims)
+            )
+            self._accepted_filter_data = protected_data(filtered)
+            if self._applied_filter == view:
+                self._apply_filter_result(
+                    self._accepted_filter_data,
+                    view.apply,
+                    view=view,
+                    update=not self._update_delayed,
+                )
+        self._data = protected_data(data)
+        if self._obj_shares_data_values:
+            self._restore_obj_from_source(update=not self._update_delayed)
 
     def _restore_obj_from_source(self, update: bool = True) -> None:
         """Rebuild the internal slicer array so it shares the current source values."""
@@ -3792,6 +3814,16 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 emit_edited=emit_edited,
             )
             return
+        if (
+            not preview
+            and self._in_manager
+            and self._file_input is None
+            and has_deferred_variables(self._data)
+            and (manager := self._manager_instance) is not None
+            and (node := manager.node_from_slicer_area(self)) is not None
+        ):
+            # A programmatic filter can render the first frame immediately.
+            manager._operations.observe(node)
         self._apply_recorded_filter(
             DisplayFilter(operation, self._data.dims),
             update=update,

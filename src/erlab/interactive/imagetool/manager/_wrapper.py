@@ -2259,6 +2259,20 @@ class _ManagedWindowNode(QtCore.QObject):
                 and (data_role == "source" or not self.slicer_area.has_active_filter)
             ):
                 backing = self.slicer_area._file_input.backing
+            if (
+                data_role == "displayed"
+                and self.imagetool is not None
+                and self.recorded_display_filter is not None
+                and self.current_revision_id is None
+                and self.slicer_area._file_input is None
+                and has_deferred_variables(self.slicer_area._data)
+            ):
+                # A filter may already be active when the window first enters
+                # a calculation. Resolve its source before taking the display.
+                self.revision_id_for_role(
+                    "source", graph_owned=graph_owned, rollback=rollback
+                )
+                displayed_data = None
             data = (
                 self._finalize_script_input_data(displayed_data)
                 if displayed_data is not None and data_role == "displayed"
@@ -2280,6 +2294,17 @@ class _ManagedWindowNode(QtCore.QObject):
             if rollback is not None:
                 rollback.callback(
                     self.manager._provenance_revisions.discard_unpublished, revision_id
+                )
+            # The first capture of an unversioned delayed scan has already
+            # evaluated the acquisition. Keep the same frame in the window.
+            if (
+                backing is None
+                and self.imagetool is not None
+                and (data_role == "source" or self.recorded_display_filter is None)
+                and has_deferred_variables(data)
+            ):
+                self.slicer_area._adopt_source_checkpoint(
+                    self.manager._provenance_revisions._captured_data(revision_id)
                 )
             self._revision_ids_by_role[data_role] = (token, revision_id)
             if data_role == "source":
@@ -3041,6 +3066,7 @@ class _ManagedWindowNode(QtCore.QObject):
         replay_source: xr.DataArray | None,
         source_ndim: int,
         source_dtype: np.dtype[typing.Any],
+        detach: bool = False,
     ) -> None:
         """Install an incoming scan before notifying its dependents."""
 
@@ -3048,13 +3074,13 @@ class _ManagedWindowNode(QtCore.QObject):
             if isinstance(self, _ImageToolWrapper):
                 self.set_source_input_ndim(source_ndim)
                 self.set_source_input_dtype(source_dtype)
-            if not self.has_source_binding:
+            if detach or not self.has_source_binding:
                 # Keep the old bindings until the new tokens release unused inputs.
                 self._legacy_source_history_id = None
 
-        if provenance is not None and not self.has_source_binding:
+        if detach or (provenance is not None and not self.has_source_binding):
             self.replace_with_detached_data(
-                data,
+                checkpoint_data(data) if detach else data,
                 provenance,
                 replay_source_data=replay_source,
                 on_commit=commit_input,

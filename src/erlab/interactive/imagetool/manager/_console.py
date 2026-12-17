@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from erlab._provenance import Application, CapturedCalculation, CapturedInput
-from erlab._provenance._checkpoint import checkpoint_data, editable_data, protected_data
+from erlab._provenance._checkpoint import editable_data, protected_data
 from erlab._provenance._model import (
     ConsoleCall,
     ToolProvenanceOperation,
@@ -773,8 +773,13 @@ class ToolNamespace(_ConsoleDataHandleBase):
         else:
             if not isinstance(value, xr.DataArray):
                 raise TypeError("Supply a console result or an xarray.DataArray.")
-            self._wrapper.replace_with_detached_data(
-                checkpoint_data(value), None, replay_source_data=None, materialize=False
+            self._wrapper.replace_external_data(
+                value,
+                None,
+                replay_source=None,
+                source_ndim=value.ndim,
+                source_dtype=value.dtype,
+                detach=True,
             )
             manager._operations.observe(self._wrapper)
         area.sigDataEdited.emit()
@@ -793,10 +798,9 @@ class ToolNamespace(_ConsoleDataHandleBase):
         return self._tools._node_label(self._wrapper, include_name=False)
 
     def _console_operand(self) -> _ConsoleOperand:
-        data = self.data
         operations = self._wrapper.manager._operations
-        operations.observe(self._wrapper, displayed_data=data)
-        capture = operations.graph.capture(
+        operations.observe(self._wrapper)
+        data, capture = operations.graph.capture_displayed(
             self.uid,
             presentation=(
                 self._wrapper.display_text.strip(),

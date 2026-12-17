@@ -1001,6 +1001,32 @@ def test_console_snapshot_starts_new_history_on_replace(
         )
 
 
+def test_console_replace_records_new_input_before_refresh(
+    manager_context, monkeypatch, tmp_path
+) -> None:
+    scan = xr.DataArray(
+        np.arange(24, dtype=np.int16).reshape(4, 6), dims=("x", "y"), name="scan"
+    )
+    with manager_context() as manager:
+        assert manager._data_ingress.receive_data([scan.isel(y=0)], {}, show=False) == [
+            True
+        ]
+        tools = manager_console.ToolsNamespace(manager)
+        tools[0].replace(scan)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
+        expected = scan.astype(np.float64) + 1
+        assert manager._operations.update(tools[1].uid)
+        xr.testing.assert_identical(tools[1].data, expected)
+        xr.testing.assert_identical(
+            _replay_console_result(monkeypatch, manager, 1), expected
+        )
+        path = tmp_path / "result.h5"
+        tools[1].data.to_netcdf(path, engine="h5netcdf")
+        xr.testing.assert_identical(
+            xr.load_dataarray(path, engine="h5netcdf"), expected
+        )
+
+
 def test_console_replace_rejects_scalar_without_editing_window(manager_context) -> None:
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     with manager_context() as manager:
@@ -1273,9 +1299,8 @@ def _console_application(manager, index) -> Application:
     return producer
 
 
-def _replay_console_result(monkeypatch, manager, index):
+def _replay_console_result(monkeypatch, manager, index, **inputs):
     uid = manager._node_for_target(index).uid
-    inputs = {}
 
     def checkpoint(key, _reserved):
         name = f"scan_{len(inputs)}"
@@ -1519,6 +1544,76 @@ def test_console_failed_open_keeps_graph_and_windows(console_source, monkeypatch
     with pytest.raises(TypeError, match="single ImageTool"):
         tools.itool(result)
     assert (graph.entry_ids, graph.workspace_revision_ids, manager.ntools) == before
+
+
+@pytest.mark.parametrize(
+    "entry", ["open", "replace", "watch", "filter", "direct", "prefiltered"]
+)
+def test_console_uses_one_delayed_scan_for_display_and_replay(
+    manager_context, monkeypatch, request, entry
+):
+    import dask.array as da
+    from dask import delayed
+
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    erlab.interactive.options[option] = 0
+    source = xr.DataArray(
+        np.arange(24.0).reshape(4, 6) + 1,
+        coords={"x": [0.0, 1.0, 3.0, 6.0], "y": np.arange(6.0)},
+        name="scan",
+    )
+    frame = source.values.copy()
+    reads = 0
+
+    @delayed
+    def read():
+        nonlocal reads
+        reads += 1
+        return frame
+
+    lazy = source.copy(data=da.from_delayed(read(), source.shape, source.dtype))
+    with manager_context() as manager:
+        normalize = NormalizeOperation(dims=("y",), mode="min")
+        watch = ("scan", "source") if entry == "watch" else None
+        if entry == "prefiltered":
+            window = erlab.interactive.imagetool.ImageTool(lazy, _in_manager=True)
+            window.slicer_area.apply_filter_operation(normalize, update=False)
+            manager.add_imagetool(window, show=False)
+        else:
+            initial = source if entry == "replace" else lazy
+            assert manager._data_ingress.receive_data(
+                [initial], {}, watched_var=watch, show=False
+            ) == [True]
+        if entry == "replace":
+            manager._data_replace([lazy], [0])
+        node = manager._node_for_target(0)
+        tools = manager_console.ToolsNamespace(manager)
+        if entry == "filter":
+            node.slicer_area._accept_display_filter(normalize)
+        elif entry == "direct":
+            node.slicer_area.apply_filter_operation(normalize)
+        expected = (
+            normalize.apply(source)
+            if entry in {"filter", "direct", "prefiltered"}
+            else source
+        )
+        calculation = tools[0] * 2
+        frame[:] = 100.0
+        tools.itool(calculation, manager=True, execute=False)
+
+        graph = manager._operations.graph
+        xr.testing.assert_identical(graph.data(graph.source_revision(node.uid)), source)
+        xr.testing.assert_identical(tools[0].data, expected)
+        xr.testing.assert_identical(tools[1].data, expected * 2)
+        inputs = {"scan": source} if watch else {}
+        xr.testing.assert_identical(
+            _replay_console_result(monkeypatch, manager, 1, **inputs), expected * 2
+        )
+        assert manager._operations.update(tools[1].uid)
+        xr.testing.assert_identical(tools[1].data, expected * 2)
+        assert reads == 1
 
 
 def test_console_delayed_expression_uses_its_own_inputs(console_source, monkeypatch):
