@@ -49,6 +49,7 @@ from erlab._provenance._operations import (
     RenameOperation,
     TransposeOperation,
 )
+from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
 )
@@ -75,7 +76,6 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
-    from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -136,12 +136,14 @@ class OperationTarget:
     operations: Sequence[ToolProvenanceOperation]
     inputs: Mapping[str, Follow | Pin]
     destination: str | None
-    make_window: Callable[[xr.DataArray], ImageTool]
+    make_window: Callable[[xr.DataArray], ImageTool] | None = None
     output_id: str | None = None
-    execution: ExecutionSettings | None = None
+    executions: Sequence[ExecutionSettings] | None = None
     input_names: Mapping[str, str] | None = None
 
     def create(self, update: EvaluatedEntry) -> ImageTool:
+        if self.make_window is None:
+            raise RuntimeError("A replacement needs the existing ImageTool.")
         return self.make_window(protected_data(update.data))
 
 
@@ -149,7 +151,7 @@ class OperationTarget:
 class _Placement:
     parent: str | None
     make_window: Callable[[EvaluatedEntry], ImageTool] | None
-    output_name: str
+    output_name: str | None
     batch_label: str | None = None
     output_id: str | None = None
     input_names: Mapping[str, str] | None = None
@@ -930,7 +932,7 @@ class _ManagedOperations:
         if self.graph.has_recipe(node.uid):
             return False
         if node.has_source_binding:
-            return True
+            return node.source_state != "fresh" or self.parent_selection(node) is None
         # A watched variable generates a script for export only. A stored
         # script or a loader outside the graph still owns its inputs.
         spec = node._provenance_spec
@@ -965,10 +967,7 @@ class _ManagedOperations:
                     node.set_displayed_provenance(extended)
                 rollback.pop_all()
             return
-        with ExitStack() as rollback:
-            self._observe_source(node, rollback)
-            self.graph.append_operations(node.uid, (operation,), input_role="source")
-            rollback.pop_all()
+        self.append_operations(node.uid, (operation,), input_role="source")
 
     def layout_origin(self, key: str) -> str:
         """Trace a source back through changes that keep all values and axes."""
@@ -1270,36 +1269,39 @@ class _ManagedOperations:
             finally:
                 self._placements.pop(uid, None)
 
-    def paste_operations(
+    def append_operations(
         self,
         uid: str,
         operations: tuple[ToolProvenanceOperation, ...],
         *,
-        output_name: str | None,
-        executions: tuple[ExecutionSettings, ...] | None,
+        input_role: ScriptInputDataRole,
+        output_name: str | None = None,
+        executions: tuple[ExecutionSettings, ...] | None = None,
     ) -> None:
-        """Use a copied workflow's name and keep the window name for plain steps."""
-        if output_name is not None:
-            node = self.manager._node_for_target(uid)
-            self._placements[uid] = _Placement(
-                None, None, output_name, output_id=node.output_id
-            )
-        try:
-            with ExitStack() as rollback:
-                self._observe_source(self.manager._node_for_target(uid), rollback)
-                self.graph.append_operations(
-                    uid, operations, input_role="displayed", executions=executions
+        """Apply a pasted workflow or change layout under the accepted filter."""
+        if not operations:
+            return
+        node = self.manager._node_for_target(uid)
+        self.submit_many(
+            [
+                OperationTarget(
+                    operations,
+                    {"data": Follow(uid, input_role)},
+                    uid,
+                    output_id=node.output_id,
+                    executions=executions,
                 )
-                rollback.pop_all()
-        finally:
-            if output_name is not None:
-                self._placements.pop(uid, None)
+            ],
+            placement="replace",
+            output_name=output_name,
+            preserve_display=input_role == "source",
+        )
 
     @staticmethod
-    def _parent_selection(
+    def parent_selection(
         node: _ManagedWindowNode,
-    ) -> tuple[str, tuple[ToolProvenanceOperation, ...]]:
-        """Use the parent only when it still holds the selected input."""
+    ) -> tuple[str, tuple[ToolProvenanceOperation, ...]] | None:
+        """Keep editor callbacks and operations that need approval with their owner."""
         spec = node.source_spec
         if (
             node.parent_uid is None
@@ -1310,12 +1312,7 @@ class _ManagedOperations:
                 for step in spec.operations
             )
         ):
-            raise ValueError(
-                "This source cannot be replaced while keeping its live inputs. "
-                "Open the result in a new window."
-            )
-        if node.source_state != "fresh":
-            raise ValueError("Refresh this ImageTool before replacing its data.")
+            return None
         return node.parent_uid, spec.operations
 
     def submit(
@@ -1339,7 +1336,9 @@ class _ManagedOperations:
                     inputs,
                     destination,
                     make_window,
-                    execution=execution,
+                    executions=(execution,) * (1 + len(then))
+                    if execution is not None
+                    else None,
                     input_names=input_names,
                 )
             ],
@@ -1355,7 +1354,8 @@ class _ManagedOperations:
         targets: Sequence[OperationTarget],
         *,
         placement: typing.Literal["nest", "detach", "replace"],
-        output_name: str,
+        output_name: str | None,
+        preserve_display: bool = False,
     ) -> tuple[str, ...]:
         """Prepare all inputs and window placements for a single publication."""
         following = {}
@@ -1366,11 +1366,12 @@ class _ManagedOperations:
         selections = {}
         auto = {}
         for target in targets:
-            sources.update(
+            inputs = {
                 binding.entry_id
                 for binding in target.inputs.values()
                 if isinstance(binding, Follow)
-            )
+            }
+            sources.update(inputs)
             destination = target.destination
             if placement == "detach":
                 if destination is not None:
@@ -1381,16 +1382,22 @@ class _ManagedOperations:
                 sources.add(destination)
                 node = self.manager._node_for_target(destination)
                 if (
-                    not self.graph.has_recipe(destination)
+                    destination in inputs
                     and node.has_source_binding
-                    and any(
-                        isinstance(b, Follow) and b.entry_id == destination
-                        for b in target.inputs.values()
-                    )
+                    and not self.graph.has_recipe(destination)
                 ):
-                    parent, steps = self._parent_selection(node)
-                    sources.add(parent)
-                    selections[destination] = (parent, steps)
+                    selection = self.parent_selection(node)
+                    if selection is None:
+                        raise ValueError(
+                            "Replace would disconnect this source. "
+                            "Open the result in a new window."
+                        )
+                    if node.source_state != "fresh":
+                        raise ValueError(
+                            "Refresh this ImageTool before replacing its data."
+                        )
+                    sources.add(selection[0])
+                    selections[destination] = selection
                     auto[destination] = node.source_auto_update
             else:
                 # A placement alone must not capture an unrelated window.
@@ -1402,10 +1409,13 @@ class _ManagedOperations:
             )
             if uid in recipes:
                 raise ValueError("Select each replacement window only once.")
-            operation, *steps = target.operations
-            recipes[uid] = Recipe.bind(
-                operation, execution=target.execution, **target.inputs
+            executions = target.executions
+            if executions is None:
+                executions = (ExecutionSettings.capture(),) * len(target.operations)
+            (operation, execution), *steps = zip(
+                target.operations, executions, strict=True
             )
+            recipes[uid] = Recipe.bind(operation, execution=execution, **target.inputs)
             if steps:
                 following[uid] = steps
             label = None
@@ -1426,13 +1436,13 @@ class _ManagedOperations:
             )
 
         try:
-            with ExitStack() as rollback, ExitStack() as inputs:
+            with ExitStack() as rollback, ExitStack() as selected_inputs:
                 for source in sources:
                     self._observe_source(
                         self.manager._node_for_target(source), rollback
                     )
                 for uid, (parent, selected) in selections.items():
-                    recipes[uid] = inputs.enter_context(
+                    recipes[uid] = selected_inputs.enter_context(
                         self.graph.bind_selection(uid, recipes[uid], parent, selected)
                     )
                 self._placements.update(placements)
@@ -1440,6 +1450,7 @@ class _ManagedOperations:
                     recipes,
                     then=following,
                     replace_existing=placement == "replace",
+                    preserve_display=preserve_display,
                     auto=auto,
                 )
                 rollback.pop_all()
@@ -1666,7 +1677,7 @@ class _ManagedOperations:
         node = self.manager._tool_graph.nodes.get(uid)
         name = (
             destination.output_name
-            if destination is not None
+            if destination is not None and destination.output_name is not None
             else self.output_name(uid)
         )
         # An edited or refreshed step can have no window of its own. Its row

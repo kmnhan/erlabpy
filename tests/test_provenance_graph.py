@@ -36,6 +36,13 @@ def graph() -> ProvenanceGraph:
     return ProvenanceGraph()
 
 
+def _following(uid, *operations):
+    from erlab._provenance._settings import ExecutionSettings
+
+    settings = ExecutionSettings.capture()
+    return {uid: [(op, settings) for op in operations]}
+
+
 def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph):
     calls = []
 
@@ -763,7 +770,8 @@ def test_submit_keeps_selection_steps_editable_after_refresh(graph) -> None:
     graph.add_source("scan", scan)
     graph.submit(
         {"cut": Recipe.bind(IselOperation(kwargs={"x": slice(1, 3)}), Follow("scan"))},
-        then=(
+        then=_following(
+            "cut",
             SelOperation(kwargs={"y": slice(3.0, 1.0)}),
             QSelOperation(kwargs={"z": 2.0, "z_width": 2.0}),
         ),
@@ -806,9 +814,9 @@ def test_submit_captures_later_steps_before_evaluation(graph) -> None:
     graph.add_source("scan", scan)
     request = {"cut": Recipe.bind(ChangeSelection(2), Follow("scan"))}
     with pytest.raises(ValueError, match="additional inputs"):
-        graph.submit(request, then=[Add()])
+        graph.submit(request, then=_following("cut", Add()))
     assert graph.entry_ids == ("scan",)
-    graph.submit(request, then=following)
+    graph.submit(request, then=_following("cut", *following))
     xr.testing.assert_identical(
         graph.data(graph.current_revision("cut")), 2 * scan.isel(x=slice(0, 2))
     )
@@ -831,11 +839,11 @@ def test_batch_captures_each_sequence_before_the_first_calculation(graph) -> Non
         "cut": Recipe.bind(Scale(3), Follow("scan")),
     }
     with pytest.raises(ValueError, match="matching result"):
-        graph.submit(requests, then={"missing": [selection]})
+        graph.submit(requests, then=_following("missing", selection))
     with pytest.raises(ValueError, match="additional inputs"):
-        graph.submit(requests, then={"cut": [Add()]})
+        graph.submit(requests, then=_following("cut", Add()))
     assert graph.entry_ids == ("scan",)
-    graph.submit(requests, then={"cut": [selection]})
+    graph.submit(requests, then=_following("cut", selection))
     xr.testing.assert_identical(graph.data(graph.current_revision("whole")), 2 * scan)
     xr.testing.assert_identical(graph.data(graph.current_revision("cut")), 3 * scan[:2])
     graph.replace("scan", Recipe.bind(Scale(5), Follow("scan")))
@@ -1874,10 +1882,12 @@ def test_full_code_shares_dask_import_across_automatic_chunks(graph):
             "result", Recipe.bind(ChunkOperation.capture("auto"), Follow("scan"))
         )
     with dask.config.set({"array.chunk-size": "64 B"}):
-        graph.append_operations(
+        graph.replace(
             "result",
-            (ChunkOperation.capture({"x": "auto", "y": 2}),),
-            input_role="source",
+            Recipe.bind(
+                ChunkOperation.capture({"x": "auto", "y": 2}),
+                Follow("result", "source"),
+            ),
         )
     revision = graph.current_revision("result")
     code = _emit_recorded_lineage(
@@ -1969,7 +1979,8 @@ def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, monkeypatch, s
                     KspaceConfigurationOperation(configuration=1), Follow("scan")
                 )
             },
-            then=(
+            then=_following(
+                "map",
                 KspaceWorkFunctionOperation(work_function=4.5),
                 KspaceInnerPotentialOperation(inner_potential=10.0),
                 KspaceSetNormalOperation(**normal),
@@ -2047,7 +2058,8 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
     )
     graph.submit(
         {"cut": Recipe.bind(short[0], Follow("scan"))},
-        then=(
+        then=_following(
+            "cut",
             *short[1:],
             *((ThinOperation(mode="global", factor=2),) if after else ()),
         ),
@@ -2135,7 +2147,9 @@ def test_pending_tool_setup_keeps_displayed_group_and_next_input(
     graph.add_source("original", scan)
     graph.add_source("next", scan + 100)
     first, *rest = group(accepted)
-    graph.submit({"cut": Recipe.bind(first, Follow("original"))}, then=rest)
+    graph.submit(
+        {"cut": Recipe.bind(first, Follow("original"))}, then=_following("cut", *rest)
+    )
     result = graph.current_revision("cut")
     ids = graph.operation_group("cut", result)
     assert len(ids) == accepted
@@ -2172,7 +2186,9 @@ def test_group_membership_follows_recorded_steps_on_each_branch(graph):
     for name, offset in (("left", 0), ("right", 10)):
         source = f"{name}_scan"
         graph.add_source(source, xr.DataArray(np.arange(4) + offset, dims="x"))
-        graph.submit({name: Recipe.bind(select, Follow(source))}, then=(rename,))
+        graph.submit(
+            {name: Recipe.bind(select, Follow(source))}, then=_following(name, rename)
+        )
         last = graph.current_revision(name)
         first = graph.revision(last).producer.inputs[0][1]
         branches.append((first, last))
@@ -2208,7 +2224,10 @@ def test_saved_group_rejects_a_cycle_before_graph_restore(graph):
         kind="selection",
     )
     graph.add_source("scan", xr.DataArray(np.arange(4), dims="x"))
-    graph.submit({"result": Recipe.bind(select, Follow("scan"))}, then=(rename,))
+    graph.submit(
+        {"result": Recipe.bind(select, Follow("scan"))},
+        then=_following("result", rename),
+    )
     key = graph.current_revision("result")
     payload = GraphDocument.capture(graph).model_dump(mode="json")
     payload["revisions"][key]["operands"][0][1] = key

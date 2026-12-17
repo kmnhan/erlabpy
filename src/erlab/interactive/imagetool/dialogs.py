@@ -1077,7 +1077,7 @@ class DataTransformDialog(_DataManipulationDialog):
                             for op in operations
                         )
                     ):
-                        manager._operations.graph.append_operations(
+                        manager._operations.append_operations(
                             node.uid, operations, input_role="displayed"
                         )
                         self.slicer_area.sigDataEdited.emit()
@@ -1186,7 +1186,10 @@ class DataTransformDialog(_DataManipulationDialog):
             if self._handle_process_error(exc):
                 return
             erlab.interactive.utils.MessageDialog.critical(
-                self, "Error", "An error occurred while processing data."
+                self,
+                "Error",
+                "An error occurred while processing data.",
+                informative_text=str(exc),
             )
             return
 

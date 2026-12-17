@@ -1076,7 +1076,7 @@ class _ProvenanceEditController:
         if self._manager._operations.graph.has_recipe(node.uid):
             return True
         if node.parent_uid is not None:
-            return False
+            return self._manager._operations.parent_selection(node) is not None
         spec = node.passive_displayed_provenance_spec
         return spec is None or (spec.kind == "full_data" and not spec.operations)
 
@@ -1093,8 +1093,12 @@ class _ProvenanceEditController:
             and not provenance_operation_requires_code_trust(operation)
             for operation in operations
         ):
-            self._manager._operations.paste_operations(
-                node.uid, operations, output_name=output_name, executions=executions
+            self._manager._operations.append_operations(
+                node.uid,
+                operations,
+                input_role="displayed",
+                output_name=output_name,
+                executions=executions,
             )
             return
         if node.parent_uid is not None and node.displayed_source_spec is not None:

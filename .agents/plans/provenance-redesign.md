@@ -153,6 +153,13 @@ against the [performance criteria](#performance-and-large-workspaces).
    previous windows. If the parent changed, Refresh must first confirm the
    input. The graph records Auto together with the accepted operation.
 
+   Paste and data layout changes now use the same submission. Each pasted
+   operation retains its execution settings, including on a live child.
+   Changing chunks preserves the filter above the source. The graph checks
+   passed (207 tests). Both Qt bindings passed the 90 layout, paste and
+   refresh checks and the four cases for per-operation settings. Ruff,
+   mypy and the partition check passed.
+
 ## Migration status
 
 The table separates the calculation used for execution and Python export

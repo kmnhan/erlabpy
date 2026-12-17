@@ -1542,7 +1542,10 @@ def _replay_selected_copy(sender, target):
 
 
 def _paste_copied_steps(receiver, index, payload):
-    select_tools(receiver, [index])
+    if isinstance(index, str):
+        select_child_tool(receiver, index)
+    else:
+        select_tools(receiver, [index])
     mime = QtCore.QMimeData()
     mime.setData(manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME, payload)
     QtWidgets.QApplication.clipboard().setMimeData(mime)
@@ -2329,7 +2332,7 @@ def test_selected_addition_uses_recorded_alignment(manager_context, monkeypatch)
             )
 
 
-@pytest.mark.parametrize("destination", ["calculated", "raw", "script"])
+@pytest.mark.parametrize("destination", ["calculated", "raw", "script", "child"])
 def test_paste_preserves_each_applications_options(
     manager_context, monkeypatch, destination
 ):
@@ -2353,6 +2356,7 @@ def test_paste_preserves_each_applications_options(
         select_metadata_rows(manager, rows)
         _, payload = _replay_selected_copy(manager, scan)
 
+        target = 2
         if destination == "calculated":
             tools.itool(tools[0] + 1, manager=True, execute=False)
         elif destination == "script":
@@ -2373,21 +2377,28 @@ def test_paste_preserves_each_applications_options(
             )
         else:
             manager.add_imagetool(_history_window(scan + 1), show=False)
+            if destination == "child":
+                target = manager.add_imagetool_child(
+                    _history_window(scan + 1),
+                    target,
+                    show=False,
+                    source_spec=full_data(),
+                )
+        node = manager._node_for_target(target)
         graph = manager._operations.graph
         manager.tree_view.clearSelection()
         with xr.set_options(keep_attrs="default"):
-            _paste_copied_steps(manager, 2, payload)
+            pasted = _paste_copied_steps(manager, target, payload)
             if destination == "script":
-                spec = manager._node_for_target(2).provenance_spec
-                steps = spec.steps[-2:]
+                steps = node.provenance_spec.steps[-2:]
             else:
-                lineage = graph.recorded_lineage(graph.refresh(tools[2].uid))
+                lineage = graph.recorded_lineage(graph.refresh(node.uid))
                 steps = [row.producer for row in lineage[-2:]]
         assert [step.execution.as_dict()["keep_attrs"] for step in steps] == [
             False,
             True,
         ]
-        xr.testing.assert_identical(tools[2].data, (scan + 1).thin(z=2).qsel.mean("x"))
+        xr.testing.assert_identical(pasted, (scan + 1).thin(z=2).qsel.mean("x"))
 
 
 def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
@@ -4175,13 +4186,10 @@ def test_manager_paste_structured_provenance_steps_reports_partial_failures(
         assert reports[0][1][0][0] == manager._tool_graph.root_wrappers[bad_index].uid
 
 
+@pytest.mark.parametrize("whole", [False, True], ids=["partial", "whole"])
 def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
-    qtbot,
-    anglemap,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+    qtbot, anglemap, manager_context, whole
+):
     source_base = anglemap.qsel(eV=-0.1).copy(deep=True)
     source_operations = stamp_operation_group(
         (
@@ -4195,140 +4203,71 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
     source_data = source_spec.apply(source_base)
     dest_base = source_base.copy(deep=True)
     dest_base.values = dest_base.values + 100.0
-    expected = source_spec.apply(dest_base)
-    child_base_spec = full_data()
-
     with manager_context() as manager:
-        source_tool = itool(source_data, manager=False, execute=False)
-        assert isinstance(source_tool, erlab.interactive.imagetool.ImageTool)
         source_index = manager.add_imagetool(
-            source_tool,
-            show=False,
-            provenance_spec=source_spec,
+            _history_window(source_data), show=False, provenance_spec=source_spec
         )
-        parent_tool = itool(dest_base, manager=False, execute=False)
-        assert isinstance(parent_tool, erlab.interactive.imagetool.ImageTool)
-        parent_index = manager.add_imagetool(parent_tool, show=False)
-        child_tool = itool(dest_base, manager=False, execute=False)
-        assert isinstance(child_tool, erlab.interactive.imagetool.ImageTool)
-        child_uid = manager.add_imagetool_child(
-            child_tool,
-            parent_index,
-            show=False,
-            source_spec=child_base_spec,
+        parent = manager.add_imagetool(_history_window(dest_base), show=False)
+        uid = manager.add_imagetool_child(
+            _history_window(dest_base), parent, show=False, source_spec=full_data()
         )
-        partial_child_tool = itool(dest_base, manager=False, execute=False)
-        assert isinstance(partial_child_tool, erlab.interactive.imagetool.ImageTool)
-        partial_child_uid = manager.add_imagetool_child(
-            partial_child_tool,
-            parent_index,
-            show=False,
-            source_spec=child_base_spec,
-        )
-
         clipboard = QtWidgets.QApplication.clipboard()
         clipboard.clear()
-        manager.tree_view.clearSelection()
         select_tools(manager, [source_index])
         manager._update_info()
-
-        select_metadata_rows(manager, [1, 2])
+        select_metadata_rows(manager, [1, 2, 3] if whole else [1, 2])
         qtbot.keyClick(
             manager.metadata_derivation_list,
             QtCore.Qt.Key.Key_C,
             QtCore.Qt.KeyboardModifier.ControlModifier,
         )
-        partial_payload = manager_details_panel._provenance_step_clipboard_payload(
-            clipboard.mimeData()
-        )
-        assert partial_payload is not None
-        partial_operations = partial_payload.operations
-        assert [operation.op for operation in partial_operations] == [
-            "kspace_work_function",
-            "kspace_set_normal",
-        ]
-        assert all(operation.group is None for operation in partial_operations)
-
-        manager.tree_view.clearSelection()
-        select_child_tool(manager, partial_child_uid)
-        manager._update_info(uid=partial_child_uid)
-        manager._paste_provenance_steps_from_clipboard()
-        partial_node = manager._child_node(partial_child_uid)
-        assert partial_node.displayed_source_spec is not None
-        assert partial_node.displayed_source_spec.operations == partial_operations
-        manager._update_info(uid=partial_child_uid)
-        for row_index in (1, 2):
-            row_item = metadata_items(manager.metadata_derivation_list, expand=False)[
-                row_index
-            ]
-            row = row_item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
-            assert isinstance(row, _ProvenanceDisplayRow)
-            editable, reason = manager._provenance_edit_controller.can_edit_row(row)
-            assert not editable
-            assert "complete editable momentum-conversion group" in reason
-            assert "`Set normal emission`" in reason
-            assert "`Convert to momentum`" in reason
-
-        manager.tree_view.clearSelection()
-        select_tools(manager, [source_index])
-        manager._update_info()
-        select_metadata_rows(manager, [1, 2, 3])
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
-
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
         )
         assert payload is not None
-        assert payload.operations == source_operations
+        expected = (
+            source_operations
+            if whole
+            else strip_operation_groups(source_operations[:2])
+        )
+        assert payload.operations == expected
 
         manager.tree_view.clearSelection()
-        select_child_tool(manager, child_uid)
-        manager._update_info(uid=child_uid)
+        select_child_tool(manager, uid)
+        manager._update_info(uid=uid)
         manager._paste_provenance_steps_from_clipboard()
 
-        xr.testing.assert_allclose(child_tool.slicer_area._data, expected)
-        child_node = manager._child_node(child_uid)
-        assert child_node.displayed_source_spec is not None
-        pasted_operations = child_node.displayed_source_spec.operations
-        assert strip_operation_groups(pasted_operations) == strip_operation_groups(
-            source_operations
-        )
-        assert operation_group_range(
-            pasted_operations,
-            0,
-            kind=_kspace_conversion.KSPACE_CONVERSION_GROUP_KIND,
-        ) == (0, len(pasted_operations))
-        source_group_ids = {
-            operation.group.id for operation in source_operations if operation.group
-        }
-        pasted_group_ids = {
-            operation.group.id for operation in pasted_operations if operation.group
-        }
-        assert len(pasted_group_ids) == 1
-        assert pasted_group_ids.isdisjoint(source_group_ids)
+        node = manager._child_node(uid)
+        graph = manager._operations.graph
+        assert graph.followed_entries(uid) == {manager._node_for_target(parent).uid}
+        _, *history = graph.recorded_lineage(graph.current_revision(uid))
+        pasted = tuple(step.producer.operation for step in history)
+        if whole:
+            xr.testing.assert_allclose(
+                node.current_source_data(), source_spec.apply(dest_base)
+            )
+            assert strip_operation_groups(pasted) == strip_operation_groups(expected)
+            assert operation_group_range(
+                pasted, 0, kind=_kspace_conversion.KSPACE_CONVERSION_GROUP_KIND
+            ) == (0, len(pasted))
+            assert pasted[0].group.id != expected[0].group.id
+        else:
+            assert pasted == expected
 
-        manager.tree_view.clearSelection()
-        select_child_tool(manager, child_uid)
-        manager._update_info(uid=child_uid)
-        for row_index in (1, 2, 3):
-            row_item = metadata_items(manager.metadata_derivation_list, expand=False)[
-                row_index
-            ]
-            row = row_item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
-            assert isinstance(row, _ProvenanceDisplayRow)
+        rows = [row for row in node.derivation_display_rows if row.application_id]
+        assert len(rows) == len(expected)
+        for row in rows:
             editable, reason = manager._provenance_edit_controller.can_edit_row(row)
-            assert editable, reason
+            assert editable == whole, reason
+            if not whole:
+                assert "complete editable momentum-conversion group" in reason
+                assert "`Set normal emission`" in reason
+                assert "`Convert to momentum`" in reason
 
 
 def test_manager_paste_structured_steps_preserves_source_binding(
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+    qtbot, manager_context
+):
     parent_data = _provenance_paste_test_data("parent")
     copied_operation = QSelAggregationOperation(dims=("z",))
     source_spec = full_data(copied_operation)
@@ -4352,8 +4291,6 @@ def test_manager_paste_structured_steps_preserves_source_binding(
         child_node = manager._child_node(child_uid)
         filter_operation = GaussianFilterOperation(sigma={"z": 1.0})
         child_tool.slicer_area.apply_filter_operation(filter_operation)
-        displayed_child_source = child_node.displayed_source_spec
-        assert displayed_child_source is not None
         source_tool = itool(source_data, manager=False, execute=False)
         assert isinstance(source_tool, erlab.interactive.imagetool.ImageTool)
         source_index = manager.add_imagetool(
@@ -4373,18 +4310,30 @@ def test_manager_paste_structured_steps_preserves_source_binding(
         manager._update_info()
         manager._paste_provenance_steps_from_clipboard()
 
-        child_node = manager._child_node(child_uid)
-        assert (
-            child_node.parent_uid == manager._tool_graph.root_wrappers[parent_index].uid
-        )
-        assert child_node.source_auto_update is True
-        expected_source_spec = displayed_child_source.append_replacement_operations(
-            copied_operation
-        )
-        assert child_node.source_spec == expected_source_spec
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {
+            manager._node_for_target(parent_index).uid
+        }
+        assert child_node.source_auto_update
+        assert not child_node.has_source_binding
         assert child_tool.slicer_area._accepted_filter_provenance_operation is None
-        expected = child_node.source_spec.apply(parent_data)
-        xr.testing.assert_identical(child_tool.slicer_area._data, expected)
+        _, *steps = graph.recorded_lineage(graph.current_revision(child_uid))
+        assert [step.producer.operation for step in steps] == [
+            *child_base_spec.operations,
+            filter_operation,
+            copied_operation,
+        ]
+
+        def expected(data):
+            return copied_operation.apply(
+                filter_operation.apply(child_base_spec.apply(data))
+            )
+
+        xr.testing.assert_identical(child_tool.slicer_area._data, expected(parent_data))
+        updated = parent_data**2
+        parent_tool.slicer_area.replace_source_data(updated)
+        qtbot.wait_until(lambda: child_node.source_state == "fresh")
+        xr.testing.assert_identical(child_tool.slicer_area._data, expected(updated))
 
 
 def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(

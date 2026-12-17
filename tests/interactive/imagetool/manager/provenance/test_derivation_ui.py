@@ -4957,7 +4957,9 @@ def test_failed_layout_change_keeps_prior_backing(manager_context, monkeypatch, 
         xr.testing.assert_identical(area.displayed_data, shown)
 
 
-def test_failed_load_restores_legacy_chunks(interpolation_tools, monkeypatch):
+def test_failed_load_restores_chunks_for_a_stale_child(
+    interpolation_tools, monkeypatch
+):
     manager, parent, _ = interpolation_tools
     scan = parent.slicer_area.displayed_data
     uid = manager.add_imagetool_child(
@@ -4968,6 +4970,8 @@ def test_failed_load_restores_legacy_chunks(interpolation_tools, monkeypatch):
     )
     child = manager._child_node(uid)
     area = child.slicer_area
+    parent.slicer_area.replace_source_data(scan + 2)
+    assert child.source_state == "stale"
     area._set_chunks({"x": 2})
     chunks, binding = area._data.chunks, child.source_spec
     assert chunks is not None
@@ -4985,7 +4989,7 @@ def test_failed_load_restores_legacy_chunks(interpolation_tools, monkeypatch):
 
 
 @pytest.mark.parametrize("auto", [False, True])
-def test_chunk_keeps_legacy_parent_binding(interpolation_tools, auto):
+def test_chunk_keeps_parent_selection_and_filter(qtbot, interpolation_tools, auto):
     manager, parent, _ = interpolation_tools
     scan = parent.slicer_area.displayed_data
     uid = manager.add_imagetool_child(
@@ -4996,18 +5000,26 @@ def test_chunk_keeps_legacy_parent_binding(interpolation_tools, auto):
         source_auto_update=auto,
     )
     child = manager._child_node(uid)
+    normalize = NormalizeOperation(dims=("x",), mode="min")
+    child.slicer_area.apply_filter_operation(normalize)
     child.slicer_area._set_chunks({"x": 2})
-    assert child.has_source_binding
+    graph = manager._operations.graph
+    assert graph.followed_entries(uid) == {parent.uid}
+    assert not child.has_source_binding
     assert child.source_auto_update == auto
-    assert child.source_spec.operations[-1].op == "chunk"
-    updated = scan + 1
+    _, chunk, filtered = graph.recorded_lineage(graph.current_revision(uid))
+    assert chunk.producer.operation.op == "chunk"
+    assert filtered.producer.operation == normalize
+    updated = scan**2
     parent.slicer_area.replace_source_data(updated)
     if not auto:
         assert child.source_state == "stale"
-        assert child._update_from_parent_source()
-    assert child.source_state == "fresh"
+        assert manager._operations.update(uid)
+    qtbot.wait_until(lambda: child.source_state == "fresh")
     assert child.slicer_area._data.chunks == updated.chunk({"x": 2}).chunks
-    xr.testing.assert_identical(child.slicer_area.displayed_data, updated)
+    xr.testing.assert_identical(
+        child.slicer_area.displayed_data, updated - updated.min("x")
+    )
 
 
 @pytest.mark.parametrize("ndim", [1, 2])
@@ -6293,6 +6305,41 @@ def test_batch_rotate_failure_keeps_every_window(
         node = manager._node_for_target(uid)
         assert node.snapshot_token == token
         xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+
+
+def test_replace_stale_child_explains_how_to_recover(
+    qtbot, interpolation_tools, monkeypatch
+):
+    manager, parent, _ = interpolation_tools
+    original = parent.slicer_area.displayed_data
+    uid = manager.add_imagetool_child(
+        itool(original, manager=False, execute=False),
+        parent.index,
+        show=False,
+        source_spec=full_data(),
+    )
+    child = manager._child_node(uid)
+    parent.slicer_area.replace_source_data(original * 2)
+    assert child.source_state == "stale"
+    dialog = RotationDialog(child.slicer_area)
+    qtbot.addWidget(dialog)
+    dialog.restore_transform_operation(
+        RotateOperation(angle=35, axes=("x", "y"), center=(1, 2), reshape=False)
+    )
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData("replace")
+    )
+    error = Mock()
+    monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", error)
+    dialog.accept()
+    error.assert_called_once()
+    assert "Refresh" in error.call_args.kwargs["informative_text"]
+    assert child.has_source_binding
+    xr.testing.assert_identical(child.current_source_data(), original)
+    assert child._update_from_parent_source()
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert manager._operations.graph.followed_entries(uid) == {parent.uid}
 
 
 @pytest.mark.parametrize("mode", ["single", "batch", "rollback"])

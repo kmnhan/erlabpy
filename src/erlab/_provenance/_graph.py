@@ -2149,9 +2149,10 @@ class ProvenanceGraph:
         self,
         requests: Mapping[str, Recipe | FileLoad],
         *,
-        then: Sequence[ToolProvenanceOperation]
-        | Mapping[str, Sequence[ToolProvenanceOperation]] = (),
+        then: Mapping[str, Sequence[tuple[ToolProvenanceOperation, ExecutionSettings]]]
+        | None = None,
         replace_existing: bool = False,
+        preserve_display: bool = False,
         auto: Mapping[str, bool] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> None:
@@ -2159,18 +2160,13 @@ class ProvenanceGraph:
         generation = self._write_generation()
         # The later steps introduce no new inputs. Capture them before the
         # first calculation, even if a callback changes the caller's settings.
-        if isinstance(then, Mapping):
-            if not then.keys() <= requests.keys():
-                raise ValueError("Later steps require a matching result.")
-            following = copy.deepcopy(
-                {uid: tuple(steps) for uid, steps in then.items()}
-            )
-        else:
-            shared = copy.deepcopy(tuple(then))
-            following = dict.fromkeys(requests, shared) if shared else {}
-        if any(op.input_slots() for steps in following.values() for op in steps):
+        following = copy.deepcopy(dict(then or {}))
+        if not following.keys() <= requests.keys():
+            raise ValueError("Later steps require a matching result.")
+        if any(op.input_slots() for steps in following.values() for op, _ in steps):
             raise ValueError("Only the first step can bind additional inputs.")
-        execution = ExecutionSettings.capture() if following else None
+        if preserve_display and not replace_existing:
+            raise ValueError("Only an existing window has a display to preserve.")
         recipes: dict[str, Recipe | FileLoad | None] = {}
         for uid, request in requests.items():
             if not isinstance(request, Recipe | FileLoad):
@@ -2201,14 +2197,13 @@ class ProvenanceGraph:
             try:
                 evaluated = self._evaluate(plan, is_cancelled=is_cancelled)
                 if steps := following.get(uid):
-                    key, data = evaluated.entries[uid].source
                     self._apply_unary_steps(
-                        evaluated,
-                        uid,
-                        EarlierStep(key),
-                        data,
-                        ((step, execution) for step in steps),
-                        is_cancelled=is_cancelled,
+                        evaluated, uid, steps, is_cancelled=is_cancelled
+                    )
+                if preserve_display:
+                    shown = self.current_revision(uid)
+                    self._restore_history_display(
+                        evaluated, uid, self._revisions[shown].display_filter
                     )
             except (CancelledError, _SupersededEvaluation):
                 raise
@@ -2232,82 +2227,28 @@ class ProvenanceGraph:
         self,
         result: _Evaluation,
         entry_id: str,
-        binding: Pin | EarlierStep,
-        data: xr.DataArray,
-        steps: Iterable[tuple[ToolProvenanceOperation, ExecutionSettings | None]],
+        steps: Sequence[tuple[ToolProvenanceOperation, ExecutionSettings]],
         *,
         is_cancelled: Callable[[], bool] | None = None,
-        input_role: ScriptInputDataRole = "displayed",
     ) -> None:
         """Keep intermediate revisions in history and publish only the last step."""
-        stored = (
-            result.revisions.get(binding.revision_id)
-            or self._revisions[binding.revision_id]
-        )
+        previous, data = result.entries[entry_id].source
         for operation, execution in steps:
             _check_cancelled(is_cancelled)
             key = uuid.uuid4().hex
             stored = self._record_unary(
-                stored,
+                result.revisions[previous],
                 key,
                 operation,
-                binding,
+                EarlierStep(previous),
                 execution=execution,
-                data_role=input_role,
             )
-            input_role = "displayed"
             application = typing.cast("Application", stored.record.producer)
-            data = protected_data(application.apply({binding.revision_id: data}))
+            data = protected_data(application.apply({previous: data}))
             result.revisions[key] = stored
-            binding = EarlierStep(key)
-        raw = stored.record.revision_id, data
+            previous = key
+        raw = previous, data
         result.entries[entry_id] = _EntryResult(raw, raw)
-
-    def append_operations(
-        self,
-        entry_id: str,
-        operations: Sequence[ToolProvenanceOperation],
-        *,
-        input_role: ScriptInputDataRole,
-        executions: Sequence[ExecutionSettings] | None = None,
-    ) -> None:
-        """Apply unary operations to a recorded value and keep its live inputs."""
-        generation = self._write_generation()
-        entry = self._entries[entry_id]
-        binding = self._previous_input(entry, input_role)
-        plan = self._plan(Pin(binding.revision_id))
-        plan.observed[entry_id] = entry, self.is_stale(entry_id)
-        result = self._evaluate(plan)
-        _, data = result.values[plan.root]
-        if not operations:
-            return
-        if executions is None:
-            executions = (ExecutionSettings.capture(),) * len(operations)
-        self._apply_unary_steps(
-            result,
-            entry_id,
-            binding,
-            data,
-            zip(operations, executions, strict=True),
-            input_role=input_role,
-        )
-        if input_role == "source":
-            self._restore_history_display(
-                result, entry_id, self._revisions[entry.revision_id].display_filter
-            )
-
-        def check_current() -> None:
-            if self._generation != generation:
-                self._check_current(plan)
-
-        check_current()
-        # The unary chain preserves the same live edges as its initial input.
-        self._publish(
-            result,
-            recipes={entry_id: entry.recipe},
-            historical={entry_id} if plan.observed[entry_id][1] else set(),
-            check_current=check_current,
-        )
 
     def display_filter_revision(self, entry_id: str) -> str | None:
         """Find the accepted filter among the calculations for the displayed view."""
