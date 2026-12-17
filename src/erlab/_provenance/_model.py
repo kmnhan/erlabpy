@@ -1,8 +1,12 @@
 """Helpers for recording, displaying, and replaying ImageTool provenance.
 
-The saved provenance model stores enough history to explain or rebuild an ImageTool
-without persisting runtime-only replay state. :class:`ToolProvenanceSpec` has a small
-set of source forms:
+In the Manager, :class:`~erlab._provenance.ProvenanceGraph` records the inputs
+and settings that produced each result. Its recipes identify the inputs for the
+next update. A standalone ImageTool can keep the recorded calculation without
+any links to open windows.
+
+Use :class:`ToolProvenanceSpec` to describe a tool input or expose a result
+through the tool interface. The source forms are as follows.
 
 1. Live single-parent source specs.
 
@@ -30,18 +34,12 @@ set of source forms:
 
 Each transformation is represented by a frozen
 :class:`ToolProvenanceOperation` model whose serialized fields are safe to persist in
-JSON. Nested fields keep their normal decoded Python types. Replace an operation or
-spec instead of changing one in place. The Manager records new console calculations
-and their input revisions in :class:`~erlab._provenance.ProvenanceGraph` when
-the user publishes a result. A workspace saves the graph and any legacy specs
-that its tools still require.
+JSON. Nested fields keep their normal decoded Python types. Create a new operation
+or spec to change a parameter.
 
-Operations are intentionally primitive: a user action that needs several public API
-calls should normally remain several structured operations rather than falling back to
-one raw script block. When those primitive operations should behave as one edit unit,
-authoring code can stamp them with optional :class:`OperationGroupMarker` metadata.
-Group markers are edit/copy metadata only. They do not change replay semantics, and
-broken or partial groups can be stripped without changing the numerical operation list.
+If a user action needs several public API calls, record each call as an
+operation. Use :class:`OperationGroupMarker` to let the user edit or copy
+them together. Removing a group marker leaves the calculation unchanged.
 
 Manager children opened from an ImageTool cursor or bin selection keep the explicit
 ``qsel`` or ``isel`` arguments generated when the child is opened. Legacy selection
@@ -4110,11 +4108,10 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     def to_replay_spec(self) -> ToolProvenanceSpec:
         """Return the durable replay form for this spec.
 
-        Replay specs are the canonical, composable form used for derivation metadata,
-        copied code, workspace save/load, and manager dependency status. Structured
-        file provenance remains structured so runtime reloads can replay typed
-        operations without ``exec``. Live-source operations are kept structured inside
-        script replay specs so editable manager rows remain typed after composition.
+        File and script specs already describe replay. For a live source, this
+        method converts its operations to steps that a tool can compose with
+        an earlier calculation. The Manager reads the recorded revisions for
+        history and Python export. It uses the graph recipe for Refresh.
         Live ImageTool refresh uses the original single-parent spec via
         :func:`require_live_source_spec`.
         """
@@ -4172,8 +4169,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     ) -> tuple[ReplayGraph, str] | None:
         """Compile the graph used for concise public replay code.
 
-        Structured provenance remains the exact replay authority. Copied code omits
-        ImageTool rendering repairs and other defensive runtime scaffolding.
+        Copied code omits the adjustments ImageTool makes for rendering.
         """
         from erlab.interactive.imagetool._provenance._graph import (
             ReplayGraphError,
@@ -4425,8 +4421,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     def display_code(self, *, parent_data: xr.DataArray | None = None) -> str | None:
         """Return representative public code for UI and clipboard actions.
 
-        The display path omits user-facing no-ops, ImageTool normalization, and
-        defensive copies. Structured provenance retains exact replay behavior.
+        The code describes the calculation. It can omit internal display
+        adjustments and copies that protect the original array.
         """
         from erlab.interactive.imagetool._provenance._graph import (
             ReplayGraphError,
@@ -4597,7 +4593,7 @@ def rebase_script_input_node_uids(
 def to_replay_provenance_spec(
     value: ToolProvenanceSpec | Mapping[str, typing.Any] | None,
 ) -> ToolProvenanceSpec | None:
-    """Parse ``value`` and normalize it into canonical replay provenance."""
+    """Parse a tool spec and return its replay form."""
     spec = parse_tool_provenance_spec(value)
     if spec is None:
         return None
@@ -4809,7 +4805,7 @@ def compose_full_provenance(
     *,
     script_context_names: Sequence[str] = (),
 ) -> ToolProvenanceSpec | None:
-    """Compose canonical full provenance from parent and local provenance.
+    """Compose the calculation for a tool with the history of its input.
 
     ``parent`` represents the replay provenance for the current input data. ``local``
     represents the additional steps performed by the current node. File-backed parents

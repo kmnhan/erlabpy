@@ -570,20 +570,13 @@ class _ProvenanceEditController:
         if spec.kind == "script":
             return self._script_replay_unavailable_reason(node, spec)
 
-        external_input_names = {"data", "derived", "parent_data"}
-        for operation in spec.operations:
-            if not isinstance(operation, ScriptCodeOperation):
-                continue
-            step_spec = self._live_script_step_spec(operation)
-            if not script_provenance_replayable(
-                step_spec,
-                external_input_names=external_input_names,
-                allow_code=True,
-            ):
-                return (
-                    "This live provenance contains recorded code that cannot be "
-                    "replayed."
-                )
+        # Live children only accept operations that apply to the parent.
+        # Detached Python with a saved input is a script by this point.
+        if not spec.is_live_source:
+            return (
+                "These steps need a saved input. Open the original data and run "
+                "the steps again."
+            )
 
         if scope == "source":
             if (
@@ -4383,35 +4376,11 @@ class _ProvenanceEditController:
     ) -> _ProvenanceReplayResult:
         if spec.kind == "file":
             return _ProvenanceReplayResult(self._replay_file_candidate(spec), spec)
-        if spec.kind in {"full_data", "public_data", "selection"}:
-            if any(
-                isinstance(
-                    operation,
-                    ScriptCodeOperation,
-                )
-                for operation in spec.operations
-            ):
-                return _ProvenanceReplayResult(
-                    self._replay_live_script_candidate(
-                        node,
-                        scope,
-                        spec,
-                        authorization=authorization,
-                    ),
-                    spec,
-                )
+        if spec.is_live_source:
             if scope == "source" and node.parent_uid is not None:
-                parent = self._manager._parent_node(node)
-                return _ProvenanceReplayResult(
-                    self._manager._lineage_controller._apply_provenance(
-                        spec,
-                        parent.current_source_data(),
-                        reason="apply this provenance order",
-                        authorization=authorization,
-                    ),
-                    spec,
-                )
-            parent_data = node.resolved_replay_source_data()
+                parent_data = self._manager._parent_node(node).current_source_data()
+            else:
+                parent_data = node.resolved_replay_source_data()
             if parent_data is None:
                 raise RuntimeError("Live provenance needs a parent source to replay")
             return _ProvenanceReplayResult(
@@ -4458,58 +4427,6 @@ class _ProvenanceEditController:
                 prefer_recorded_revisions=True,
             )
         raise RuntimeError("Unsupported provenance kind")
-
-    def _replay_live_script_candidate(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        scope: typing.Literal["display", "source"],
-        spec: ToolProvenanceSpec,
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        if scope == "source" and node.parent_uid is not None:
-            parent = self._manager._parent_node(node)
-            parent_data = parent.current_source_data()
-        else:
-            parent_data = node.resolved_replay_source_data()
-            if parent_data is None:
-                raise RuntimeError("Live provenance needs a parent source to replay")
-        data = parent_data.copy(deep=False)
-        replay_spec = script(
-            *spec.operations,
-            start_label="Replay live provenance",
-            seed_code="derived = data",
-            active_name="derived",
-        )
-        return replay_script_provenance(
-            replay_spec,
-            {
-                "data": data,
-                "derived": data,
-                "parent_data": parent_data,
-            },
-            authorize=(
-                functools.partial(
-                    self._manager._lineage_controller._authorize_provenance_execution,
-                    reason="apply this provenance order",
-                )
-                if authorization is None
-                else self._capability_authorizer(authorization)
-            ),
-            extension_executor=self._manager._extensions.execution.run_operation,
-            extension_loader_executor=self._manager._extensions.replay_loader,
-        )
-
-    @staticmethod
-    def _live_script_step_spec(
-        operation: ScriptCodeOperation,
-    ) -> ToolProvenanceSpec:
-        return script(
-            operation,
-            start_label=operation.label,
-            seed_code="derived = data",
-            active_name="derived",
-        )
 
     def _replay_file_candidate(
         self,

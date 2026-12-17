@@ -1,4 +1,4 @@
-import contextlib
+import dataclasses
 import json
 import pathlib
 import types
@@ -13,7 +13,6 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
-import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._mainwindow as manager_mainwindow
 import erlab.interactive.imagetool.manager._source_labels as manager_source_labels
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
@@ -108,11 +107,7 @@ from erlab.interactive.imagetool.dialogs import (
     _RemoveMeshDialog,
     _UniformInterpolationDialog,
 )
-from erlab.interactive.imagetool.manager._provenance_edit import (
-    _controller as manager_provenance_controller,
-)
 from erlab.interactive.imagetool.manager._provenance_edit._controller import (
-    _ProvenanceEditController,
     _ProvenanceReorderSession,
 )
 from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
@@ -121,7 +116,6 @@ from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
     _ProvenanceReorderListModel,
     _ProvenanceReorderListView,
 )
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
@@ -1899,6 +1893,10 @@ def test_manager_provenance_reorder_requires_available_replay(
         missing_input_script,
         missing_file,
         detached_live,
+        full_data(
+            ScriptCodeOperation(label="Offset", code="derived = derived + 1"),
+            *steps,
+        ),
     )
     assert all(spec._reorder_sections() for spec in unavailable_specs)
     assert trusted_script._reorder_sections()
@@ -2102,202 +2100,107 @@ def test_history_replay_plan_resolves_nested_captured_inputs(
         )
 
 
-def test_manager_provenance_reorder_controller_tracks_dependencies_and_targets(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _Dependency:
-        def snapshot_token_for_role(self, role: str) -> str:
-            return f"token-{role}"
+@pytest.fixture
+def reorder_tools(manager_context):
+    data = _provenance_paste_test_data().isel(z=0, drop=True)
+    spec = full_data(
+        AssignAttrsOperation(attrs={"step": "first"}),
+        AssignAttrsOperation(attrs={"step": "second"}),
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        uid = manager.add_imagetool_child(
+            itool(data.assign_attrs(step="second"), manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=spec,
+        )
+        yield manager, manager._node_for_target(0), manager._child_node(uid)
 
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(current_history=lambda _node: None),
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _tool_graph=types.SimpleNamespace(nodes={"available": _Dependency()}),
-        _workspace_controller=types.SimpleNamespace(
-            issue_code_execution_capability=lambda entries, **_kwargs: (
-                _authorize_execution(entries)
-            ),
-        ),
-        _extensions=types.SimpleNamespace(
-            unavailable_reason_for_node=lambda _uid: None,
-            capability_status=lambda *_args: "ready",
-            replay_loader=lambda *_args, **_kwargs: pytest.fail(
-                "built-in provenance must not use extension loader execution"
-            ),
-            execution=types.SimpleNamespace(
-                run_operation=lambda *_args, **_kwargs: pytest.fail(
-                    "built-in provenance must not use extension execution"
-                ),
-                capture_replay_sources=lambda: contextlib.nullcontext(
-                    types.SimpleNamespace(
-                        require_current_for_publication=lambda: None,
-                        publish=lambda: None,
-                    )
-                ),
-            ),
-        ),
-    )
-    manager._lineage_controller = manager_lineage._LineageController(
-        typing.cast("typing.Any", manager)
-    )
-    controller = _ProvenanceEditController(typing.cast("typing.Any", manager))
+
+def test_manager_provenance_reorder_controller_tracks_dependencies_and_targets(
+    reorder_tools, monkeypatch
+) -> None:
+    manager, parent, child = reorder_tools
+    controller = manager._provenance_edit_controller
     spec = script(
-        AssignAttrsOperation(attrs={"first": True}),
-        AssignAttrsOperation(attrs={"second": True}),
+        *child.source_spec.operations,
         start_label="Run script",
         active_name="derived",
         script_inputs=(
+            ScriptInput(name="first_input", node_uid=parent.uid, data_role="source"),
             ScriptInput(
-                name="first_input",
-                node_uid="available",
-                data_role="source",
-            ),
-            ScriptInput(
-                name="duplicate_input",
-                node_uid="available",
-                data_role="source",
+                name="duplicate_input", node_uid=parent.uid, data_role="source"
             ),
             ScriptInput(name="missing_input", node_uid="missing"),
         ),
     )
     assert controller._dependency_snapshot_tokens(spec) == (
-        ("available", "source", "token-source"),
+        (parent.uid, "source", parent.source_snapshot_token),
         ("missing", "displayed", None),
     )
 
-    display_node = types.SimpleNamespace(
-        uid="display",
-        parent_uid=None,
-        source_spec=None,
-        displayed_source_spec=None,
-        displayed_provenance_spec=spec,
+    manager.tree_view.clearSelection()
+    manager._update_info()
+    unavailable = Mock()
+    monkeypatch.setattr(controller, "_show_unavailable", unavailable)
+    assert not controller.can_reorder_steps()[0]
+    controller.open_reorder_dialog()
+    unavailable.assert_called_once()
+
+    select_tools(manager, [0])
+    manager._update_info()
+    assert controller._reorder_target(parent) == ("display", None)
+    assert not controller.can_reorder_steps()[0]
+    assert controller._reorder_target(child) == ("source", child.source_spec)
+    assert (
+        controller._reorder_replay_unavailable_reason(
+            parent, "source", child.source_spec
+        )
+        is not None
     )
-    assert controller._reorder_target(display_node) == ("display", spec)
-    source_node = types.SimpleNamespace(
-        uid="source",
-        parent_uid="parent",
-        source_spec=spec,
-        displayed_source_spec=spec,
-        displayed_provenance_spec=None,
+    assert (
+        controller._reorder_replay_unavailable_reason(
+            child, "source", child.source_spec
+        )
+        is None
     )
-    assert controller._reorder_target(source_node) == ("source", spec)
 
     no_source_file = _manager_replay_file_spec(pathlib.Path("missing.h5")).model_copy(
         update={"file_load_source": None}
     )
-    reason = controller._reorder_replay_unavailable_reason(
-        display_node,
-        "display",
-        no_source_file,
-    )
-    assert reason is not None
-
-    live_spec = full_data(
-        AssignAttrsOperation(attrs={"first": True}),
-        AssignAttrsOperation(attrs={"second": True}),
-    )
-    orphan = types.SimpleNamespace(uid="orphan", parent_uid="deleted")
     assert (
-        controller._reorder_replay_unavailable_reason(orphan, "source", live_spec)
+        controller._reorder_replay_unavailable_reason(parent, "display", no_source_file)
         is not None
     )
-    manager._tool_graph.nodes["parent"] = object()
-    orphan.parent_uid = "parent"
-    assert (
-        controller._reorder_replay_unavailable_reason(orphan, "source", live_spec)
-        is None
-    )
 
-    monkeypatch.setattr(controller, "_metadata_node", lambda: None)
-    unavailable: list[str] = []
-    monkeypatch.setattr(controller, "_show_unavailable", unavailable.append)
-    assert not controller.can_reorder_steps()[0]
-    controller.open_reorder_dialog()
-    assert len(unavailable) == 1
 
-    no_spec_node = types.SimpleNamespace(
-        is_imagetool=True,
-        imagetool=None,
-        pending_workspace_memory_payload=object(),
-        parent_uid=None,
-        source_spec=None,
-        displayed_provenance_spec=None,
-    )
-    monkeypatch.setattr(controller, "_metadata_node", lambda: no_spec_node)
-    assert not controller.can_reorder_steps()[0]
-
-    parent_revision = "parent-revision"
-    parent = types.SimpleNamespace(snapshot_token=parent_revision)
-    source_revision = "source-revision"
-    source_node = types.SimpleNamespace(
-        uid="source-node",
-        is_imagetool=True,
-        imagetool=None,
-        pending_workspace_memory_payload=object(),
-        parent_uid="parent",
-        source_spec=live_spec,
-        displayed_source_spec=live_spec,
-        displayed_provenance_spec=None,
-        snapshot_token=source_revision,
-        materialize_pending_workspace_payload=lambda: True,
-    )
-    manager._tool_graph.nodes.update({"parent": parent, source_node.uid: source_node})
-    manager._parent_node = lambda _node: parent
-    monkeypatch.setattr(controller, "_metadata_node", lambda: source_node)
-    opened: list[bool] = []
-
-    class _Signal:
-        def connect(self, _slot) -> None:
-            pass
-
-    class _Dialog:
-        def __init__(self, **_kwargs) -> None:
-            self.apply_requested = _Signal()
-
-        def exec(self) -> None:
-            opened.append(True)
-
-    monkeypatch.setattr(
-        manager_provenance_controller,
-        "_ProvenanceReorderDialog",
-        _Dialog,
-    )
-    controller.open_reorder_dialog()
-    assert opened == [True]
-
+def test_reorder_detached_script_uses_original_input(
+    manager_context, accept_dialog
+) -> None:
     data = xr.DataArray([1.0, 2.0], dims="x")
-    live_script = full_data(
-        ScriptCodeOperation(
-            label="Offset data",
-            code="derived = derived + 1.0",
-        )
+    spec = full_data(
+        ScriptCodeOperation(label="Offset data", code="derived = derived + 1.0"),
+        ScriptCodeOperation(label="Scale data", code="derived = derived * 2.0"),
     )
-    replay_node = types.SimpleNamespace(
-        parent_uid=None,
-        replay_source_data=data,
-        resolved_replay_source_data=lambda: data,
-        has_replay_source=True,
-    )
-    xr.testing.assert_identical(
-        controller._replay_live_script_candidate(replay_node, "display", live_script),
-        data + 1.0,
-    )
-    replay_node.uid = "replay-node"
-    two_script_steps = full_data(
-        *live_script.operations,
-        ScriptCodeOperation(
-            label="Offset data again",
-            code="derived = derived + 1.0",
-        ),
-    )
-    assert (
-        controller._reorder_replay_unavailable_reason(
-            replay_node,
-            "display",
-            two_script_steps,
-        )
-        is None
-    )
+    with manager_context() as manager:
+        result = itool((data + 1) * 2, manager=False, execute=False)
+        manager.add_imagetool(result, show=False)
+        node = manager._node_for_target(0)
+        node.set_detached_provenance(spec, replay_source_data=data)
+        select_tools(manager, [0])
+        manager._update_info()
+        controller = manager._provenance_edit_controller
+        assert controller._reorder_target(node)[0] == "display"
+        assert controller.can_reorder_steps() == (True, "")
+
+        def apply_reordered(dialog):
+            assert isinstance(dialog, _ProvenanceReorderDialog)
+            assert dialog.current_view.move_current(1)
+            dialog.apply_button.click()
+
+        accept_dialog(controller.open_reorder_dialog, accept_call=apply_reordered)
+        xr.testing.assert_identical(node.current_source_data(), data * 2 + 1)
 
 
 @pytest.mark.parametrize(
@@ -2440,143 +2343,71 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
 
 
 def test_manager_provenance_reorder_session_rejects_each_stale_input(
-    monkeypatch: pytest.MonkeyPatch,
+    reorder_tools,
 ) -> None:
-    node_revision = "node-snapshot"
-    parent_revision = "parent-snapshot"
-    spec = full_data(
-        AssignAttrsOperation(attrs={"first": True}),
-        AssignAttrsOperation(attrs={"second": True}),
-    )
-    node = types.SimpleNamespace(
-        uid="node",
-        is_imagetool=True,
-        imagetool=None,
-        pending_workspace_memory_payload=object(),
-        parent_uid=None,
-        source_spec=None,
-        displayed_source_spec=None,
-        displayed_provenance_spec=spec,
-        snapshot_token=node_revision,
-    )
-    parent = types.SimpleNamespace(snapshot_token=parent_revision)
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(current_history=lambda _node: None),
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _tool_graph=types.SimpleNamespace(nodes={"node": node, "parent": parent}),
-        _parent_node=lambda _node: parent,
-    )
-    manager._lineage_controller = manager_lineage._LineageController(manager)
-    controller = _ProvenanceEditController(typing.cast("typing.Any", manager))
-    sections = spec._reorder_sections()
+    manager, parent, child = reorder_tools
+    controller = manager._provenance_edit_controller
+    scope, spec = controller._reorder_target(child)
+    assert scope == "source"
+    assert spec is not None
     session = _ProvenanceReorderSession(
-        node_uid=node.uid,
-        scope="display",
+        node_uid=child.uid,
+        scope=scope,
         spec=spec,
-        sections=sections,
-        node_snapshot_token=node.snapshot_token,
-        parent_snapshot_token=None,
-        dependency_snapshot_tokens=(),
-    )
-
-    current, reason = controller._reorder_session_current(session)
-    assert current is node
-    assert not reason
-
-    manager._tool_graph.nodes.pop("node")
-    assert controller._reorder_session_current(session)[0] is None
-    manager._tool_graph.nodes["node"] = node
-
-    node.displayed_provenance_spec = full_data(
-        *spec.operations, RenameOperation(name="x")
-    )
-    assert controller._reorder_session_current(session)[0] is None
-    node.displayed_provenance_spec = spec
-
-    node.snapshot_token = "changed"  # noqa: S105
-    assert controller._reorder_session_current(session)[0] is None
-    node.snapshot_token = session.node_snapshot_token
-
-    source_session = _ProvenanceReorderSession(
-        node_uid=node.uid,
-        scope="source",
-        spec=spec,
-        sections=sections,
-        node_snapshot_token=node.snapshot_token,
+        sections=controller._reorder_sections(child, spec, scope),
+        node_snapshot_token=child.snapshot_token,
         parent_snapshot_token=parent.snapshot_token,
-        dependency_snapshot_tokens=(),
+        dependency_snapshot_tokens=controller._dependency_snapshot_tokens(spec),
     )
-    node.parent_uid = "parent"
-    node.source_spec = spec
-    node.displayed_source_spec = spec
-    parent.snapshot_token = "changed-parent"  # noqa: S105
-    assert controller._reorder_session_current(source_session)[0] is None
-    parent.snapshot_token = source_session.parent_snapshot_token
-
-    monkeypatch.setattr(
-        controller,
-        "_dependency_snapshot_tokens",
-        lambda _spec: (("dependency", "displayed", "changed"),),
-    )
-    assert controller._reorder_session_current(source_session)[0] is None
-    monkeypatch.setattr(controller, "_dependency_snapshot_tokens", lambda _spec: ())
-    monkeypatch.setattr(
-        controller, "_reorder_sections", lambda _node, _spec, _scope: ()
-    )
-    assert controller._reorder_session_current(source_session)[0] is None
+    assert session.sections
+    assert controller._reorder_session_current(session) == (child, "")
+    for change in (
+        {"node_uid": "removed"},
+        {"spec": full_data(*spec.operations, RenameOperation(name="other"))},
+        {"node_snapshot_token": "previous"},
+        {"parent_snapshot_token": "previous"},
+        {"dependency_snapshot_tokens": (("removed", "displayed", "previous"),)},
+        {"sections": ()},
+    ):
+        stale = dataclasses.replace(session, **change)
+        node, reason = controller._reorder_session_current(stale)
+        assert node is None, change
+        assert reason, change
 
 
 def test_manager_provenance_reorder_cancelled_replay_restores_dialog(
-    monkeypatch: pytest.MonkeyPatch,
+    reorder_tools, accept_dialog, monkeypatch
 ) -> None:
-    node_revision = "snapshot"
-    spec = full_data(
-        AssignAttrsOperation(attrs={"first": True}),
-        AssignAttrsOperation(attrs={"second": True}),
-    )
-    sections = spec._reorder_sections()
-    section = sections[0]
-    session = _ProvenanceReorderSession(
-        node_uid="node",
-        scope="display",
-        spec=spec,
-        sections=sections,
-        node_snapshot_token=node_revision,
-        parent_snapshot_token=None,
-        dependency_snapshot_tokens=(),
-    )
-    node = object()
-    controller = _ProvenanceEditController(typing.cast("typing.Any", object()))
-    monkeypatch.setattr(
-        controller,
-        "_reorder_session_current",
-        lambda _session: (node, ""),
-    )
+    manager, _parent, child = reorder_tools
+    manager.tree_view.clearSelection()
+    select_child_tool(manager, child.uid)
+    manager._update_info()
+    controller = manager._provenance_edit_controller
+    assert controller.can_reorder_steps() == (True, "")
 
-    def cancel_replay(*_args, **_kwargs) -> None:
-        raise _TrustedProvenanceReplayCancelled
+    def cancel_then_retry(dialog):
+        assert isinstance(dialog, _ProvenanceReorderDialog)
+        assert dialog.current_view.move_current(1)
+        controls = []
 
-    monkeypatch.setattr(controller, "_validate_and_replace", cancel_replay)
+        def cancel(*_args, **_kwargs):
+            controls.append(
+                (dialog.apply_button.isEnabled(), dialog.cancel_button.isEnabled())
+            )
+            raise _TrustedProvenanceReplayCancelled
 
-    class _Dialog:
-        def __init__(self) -> None:
-            self.busy_states: list[bool] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "_validate_and_replace", cancel)
+            dialog.apply_button.click()
+        assert controls == [(False, False)]
+        assert dialog.isVisible()
+        assert dialog.apply_button.isEnabled()
+        assert dialog.cancel_button.isEnabled()
+        assert child.current_source_data().attrs["step"] == "second"
+        dialog.apply_button.click()
 
-        def reorder_plan(self):
-            return {section.ref: tuple(block.ref for block in section.blocks)}
-
-        def set_busy(self, busy: bool) -> None:
-            self.busy_states.append(busy)
-
-        def finish_success(self) -> None:
-            raise AssertionError("cancelled replay must leave the dialog open")
-
-    dialog = _Dialog()
-    controller._apply_reorder_dialog(
-        typing.cast("_ProvenanceReorderDialog", dialog),
-        session,
-    )
-    assert dialog.busy_states == [True, False]
+    accept_dialog(controller.open_reorder_dialog, accept_call=cancel_then_retry)
+    assert child.current_source_data().attrs["step"] == "first"
 
 
 def test_manager_provenance_reorder_dialog_controls_and_drop_boundaries(

@@ -208,6 +208,20 @@ against the [performance criteria](#performance-and-large-workspaces).
    passed all 26 promotion and clipboard cases. The 165 cases in the
    original PySide6 test order also passed after the fix.
 
+   The reorder tests now use the Manager and its dialog. A cancelled
+   update leaves the data unchanged and allows a second attempt. A live
+   child can use only operations that accept the parent's data. When a
+   detached result contains Python and its input is available, the Manager
+   binds the script to the saved input revision. Editing and reordering
+   use the usual script approval and replay path. The editor no longer
+   creates a second script from the displayed steps. The 11 focused checks
+   passed on both Qt bindings, including edits after reopening workspaces
+   in schemas 7 and 8.
+
+   Reload tests use a separate copy of the Qt utility module. This keeps
+   the dialog classes used by other tests intact. Previously, opening an
+   invalid fit in a later test could start a modal dialog offscreen.
+
 ### Ownership after migration
 
 | Question | Owner | Removed path |

@@ -3925,6 +3925,41 @@ def test_manager_multi_operation_editor_rejects_stale_anchor() -> None:
         )
 
 
+@pytest.mark.parametrize("schema7", [False, True], ids=["current", "released"])
+def test_edit_detached_python_uses_saved_input(
+    manager_context, accept_dialog, tmp_path, schema7
+) -> None:
+    source = xr.DataArray([1.0, 2.0], dims="x")
+    code = "derived = derived + 1"
+    spec = full_data(ScriptCodeOperation(label="Offset", code=code))
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(source + 1, manager=False, execute=False), show=False
+        )
+        node = manager._node_for_target(0)
+        node.set_detached_provenance(spec, replay_source_data=source)
+        node = _reopen_history(manager, 0, tmp_path / "script.itws", schema7=schema7)
+
+        editor = manager._provenance_edit_controller
+        row = node.derivation_display_rows[-1]
+        assert editor.can_edit_row(row) == (True, "")
+        assert node.replay_source_data is None
+        seed = node.provenance_spec.root_input.revision_id
+        xr.testing.assert_identical(
+            manager._provenance_revisions.resolve_data(seed), source
+        )
+
+        def change_offset(dialog):
+            assert isinstance(dialog, provenance_editors._ScriptCodeEditDialog)
+            assert dialog.code() == code
+            dialog.code_edit.setPlainText("derived = derived + 3")
+
+        accept_dialog(lambda: editor.edit_row(row), pre_call=change_offset)
+        xr.testing.assert_identical(node.current_source_data(), source + 3)
+        assert node.provenance_spec.root_input.revision_id == seed
+        assert node.provenance_spec.operations[-1].code == "derived = derived + 3"
+
+
 def test_manager_script_code_editor_cancel_returns_no_replacement(
     qtbot,
     monkeypatch: pytest.MonkeyPatch,
@@ -4371,6 +4406,7 @@ def test_manager_extension_routine_without_descriptor_is_not_editable() -> None:
 
 
 def test_manager_extension_operation_uses_extension_executor_for_filter_and_replay(
+    manager_context,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     operation = ExtensionRoutineOperation(
@@ -4380,50 +4416,48 @@ def test_manager_extension_operation_uses_extension_executor_for_filter_and_repl
         routine_name="Scale",
         parameters={"scale": 2.0},
     )
-    parent_data = xr.DataArray([[1.0], [2.0]], dims=("x", "y"))
-    spec = full_data(operation, NormalizeOperation(dims=("x",), mode="minmax"))
-    node = _fake_edit_node(spec)
-    node.imagetool = None
-    node.resolved_replay_source_data = lambda: parent_data
-    controller = _fake_edit_controller(node)
-    calls: list[xr.DataArray] = []
+    data = xr.DataArray([[1.0, 2.0], [3.0, 4.0]], dims=("x", "y"))
+    spec = full_data(operation, AssignAttrsOperation(attrs={"units": "counts"}))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        child = _ManagedWindowNode(
+            manager,
+            "closed",
+            parent.uid,
+            None,
+            window_kind="imagetool",
+            source_spec=spec,
+        )
+        controller = manager._provenance_edit_controller
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                manager._extensions,
+                "unavailable_reason_for_node",
+                lambda _uid: "missing",
+            )
+            assert (
+                controller._reorder_replay_unavailable_reason(child, "source", spec)
+                == "missing"
+            )
 
-    def run_operation(_operation, data: xr.DataArray) -> xr.DataArray:
-        calls.append(data)
-        return data * 2.0
+        calls = []
 
-    controller._manager._extensions = types.SimpleNamespace(
-        execution=types.SimpleNamespace(run_operation=run_operation),
-        replay_loader=lambda *_args, **_kwargs: pytest.fail(
-            "routine provenance must not use extension loader execution"
-        ),
-        unavailable_reason_for_node=lambda _uid: "extension unavailable",
-    )
+        def run_operation(routine, source):
+            calls.append(routine)
+            return source * routine.parameters["scale"]
 
-    assert (
-        controller._reorder_replay_unavailable_reason(node, "display", spec)
-        == "extension unavailable"
-    )
-    closed_node = _ManagedWindowNode(
-        controller._manager,
-        "closed",
-        None,
-        None,
-        window_kind="imagetool",
-    )
-    controller._validate_filter_operation(
-        closed_node,
-        parent_data,
-        operation,
-        where="validating filter",
-    )
-    result = controller._replay_live_script_candidate(node, "display", spec)
-
-    assert len(calls) == 2
-    xr.testing.assert_identical(
-        result,
-        NormalizeOperation(dims=("x",), mode="minmax").apply(parent_data * 2.0),
-    )
+        monkeypatch.setattr(
+            manager._extensions.execution, "run_operation", run_operation
+        )
+        controller._validate_filter_operation(
+            child, data, operation, where="validating filter"
+        )
+        result = controller._replay_candidate_result(child, "source", spec)
+        assert calls == [operation, operation]
+        xr.testing.assert_identical(
+            result.data, (data * 2.0).assign_attrs(units="counts")
+        )
 
 
 def test_manager_extension_operation_edit_raises_when_descriptor_is_unavailable() -> (

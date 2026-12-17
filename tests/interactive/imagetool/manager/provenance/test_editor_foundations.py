@@ -2088,55 +2088,6 @@ def test_manager_edit_nested_script_code_row_replaces_nested_code(
     assert nested_candidate.operations[0].code == "derived = data + 3"
 
 
-def test_manager_edit_live_script_code_row_replays_with_data_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    parent_data = xr.DataArray([1.0, 2.0], dims=("x",))
-    spec = full_data(
-        ScriptCodeOperation(
-            label="Live user code",
-            code="derived = derived + 1",
-        )
-    )
-    node = _fake_edit_node(spec)
-    node.replay_source_data = parent_data
-    node.has_replay_source = True
-    controller = _fake_edit_controller(node)
-    applied: list[tuple[xr.DataArray, ToolProvenanceSpec]] = []
-
-    class FakeDialog:
-        def __init__(
-            self,
-            operation: ScriptCodeOperation,
-            _parent: QtWidgets.QWidget,
-        ) -> None:
-            assert operation.code == "derived = derived + 1"
-
-        def exec(self) -> int:
-            return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-        def code(self) -> str:
-            return "derived = derived + 3"
-
-    monkeypatch.setattr(provenance_edit_controller, "_ScriptCodeEditDialog", FakeDialog)
-    monkeypatch.setattr(
-        controller,
-        "_replace_node_data",
-        lambda _node, _scope, data, candidate, _filter, **_kwargs: applied.append(
-            (data, candidate)
-        ),
-    )
-
-    row = spec.display_rows()[1]
-    assert controller.can_edit_row(row) == (True, "")
-    controller.edit_row(row)
-
-    assert len(applied) == 1
-    xr.testing.assert_identical(applied[0][0], parent_data + 3)
-    assert applied[0][1].kind == "full_data"
-    assert applied[0][1].operations[0].code == "derived = derived + 3"
-
-
 def test_manager_edit_script_code_trust_cancel_does_not_show_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
