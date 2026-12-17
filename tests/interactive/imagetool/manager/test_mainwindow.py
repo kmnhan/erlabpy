@@ -1241,30 +1241,15 @@ class _BatchTransformStub:
         self._source_error = source_error
         self.keep_colors = False
 
-    def source_operations(self) -> list[ToolProvenanceOperation]:
+    def source_spec_for_data(self, data: xr.DataArray) -> ToolProvenanceSpec:
         if self._source_error is not None:
             raise self._source_error
-        if self._operations is not None:
-            return list(self._operations)
-        return [AssignAttrsOperation(attrs={"batch": True})]
-
-    def source_spec_for_data(
-        self,
-        data: xr.DataArray,
-    ) -> ToolProvenanceSpec:
-        del data
-        return public_data(*self.source_operations())
+        if self._operations is None:
+            return public_data(AssignAttrsOperation(attrs={"batch": True}))
+        return public_data(*self._operations)
 
     def preflight_data(self, data):
         pass
-
-    def _compose_transform_provenance(
-        self,
-        base_spec: ToolProvenanceSpec | None,
-        source_spec: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        del base_spec
-        return source_spec
 
     _make_transform_window = (
         imagetool_dialogs.DataTransformDialog._make_transform_window
@@ -4292,82 +4277,64 @@ def test_batch_action_transform_error_paths(
 ) -> None:
     messages = _block_message_dialog(monkeypatch)
     with manager_context() as manager:
+
+        def reject(dialog, reason, mode="replace"):
+            assert not manager.apply_batch_transform_dialog(dialog, mode)
+            assert reason in messages.pop()[1]["informative_text"]
+
         manager.show()
         _add_batch_tools(qtbot, manager, _batch_data("scan0"))
         manager.show_batch_operations()
         assert manager._actions_controller._ActionsController__batch_dialog is None
+        reject(_BatchTransformStub(), "Select at least two ImageTool targets")
 
         _add_batch_tools(qtbot, manager, _batch_data("scan1", offset=100.0))
         select_tools(manager, [0, 1])
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "_selected_imagetool_targets", lambda: [0, "tool"])
+            patch.setattr(manager, "_is_imagetool_target", lambda target: target == 0)
+            reject(_BatchTransformStub(), "Target 'tool' is not an ImageTool")
 
-        with monkeypatch.context() as mp:
-            mp.setattr(manager, "_selected_imagetool_targets", lambda: [0])
-            assert not manager.apply_batch_transform_dialog(
-                _BatchTransformStub(),
-                "replace",
-            )
-            mp.setattr(manager, "_selected_imagetool_targets", lambda: [0, "tool"])
-            mp.setattr(
-                manager,
-                "_is_imagetool_target",
-                lambda target: target == 0,
-            )
-            assert not manager.apply_batch_transform_dialog(
-                _BatchTransformStub(),
-                "replace",
-            )
-        select_tools(manager, [0, 1])
-
-        assert not manager.apply_batch_transform_dialog(
+        reject(
             _BatchTransformStub(source_error=RuntimeError("source failed")),
-            "replace",
+            "source failed",
         )
-        assert not manager.apply_batch_transform_dialog(
-            _BatchTransformStub([]),
-            "replace",
-        )
-        assert not manager.apply_batch_transform_dialog(
+        reject(_BatchTransformStub([]), "did not produce an operation")
+        reject(
             _BatchTransformStub([NormalizeOperation(dims=("x",))]),
-            "replace",
+            "unsupported batch operation",
         )
 
         class _ScriptTransformStub(_BatchTransformStub):
             operation_types = (ScriptCodeOperation,)
 
-        assert not manager.apply_batch_transform_dialog(
+        reject(
             _ScriptTransformStub([ScriptCodeOperation(label="Custom", code=None)]),
-            "replace",
+            "not available for batch use",
         )
 
-        manager._node_for_target(0).set_source_binding(full_data())
-        manager._node_for_target(1).set_detached_provenance(
-            full_data(),
-            replay_source_data=None,
-        )
-        assert manager.apply_batch_transform_dialog(
-            _BatchTransformStub(),
-            "replace",
-        )
+        with monkeypatch.context() as patch:
+            patch.setattr(erlab.interactive, "itool", lambda **kwargs: None)
+            reject(
+                _BatchTransformStub(),
+                "Could not create the transformed ImageTool",
+                "detach",
+            )
 
-        monkeypatch.setattr(erlab.interactive, "itool", lambda **kwargs: None)
-        assert not manager.apply_batch_transform_dialog(
-            _BatchTransformStub(),
-            "detach",
-        )
-
-        def _raise_replace(*args, **kwargs) -> None:
+        def fail_install(*args, **kwargs):
             raise RuntimeError("replace failed")
 
-        monkeypatch.setattr(
-            manager.get_imagetool(0).slicer_area,
-            "replace_source_data",
-            _raise_replace,
-        )
-        assert not manager.apply_batch_transform_dialog(
-            _BatchTransformStub(),
-            "replace",
-        )
-        assert len(messages) >= 6
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                manager.get_imagetool(0).slicer_area,
+                "_replace_recorded_source",
+                fail_install,
+            )
+            reject(_BatchTransformStub(), "replace failed")
+
+        assert manager.apply_batch_transform_dialog(_BatchTransformStub(), "replace")
+        for index in [0, 1]:
+            assert manager._get_imagetool_data(index).attrs["batch"]
 
 
 def test_batch_transform_memory_preflight_runs_before_processing(

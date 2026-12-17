@@ -4397,13 +4397,23 @@ def test_filtered_entry_keeps_source_recipe_and_historical_display(graph):
         assert graph.is_stale("C")
 
 
-def test_rejected_peer_preserves_bindings_and_never_notifies():
+def test_failed_install_preserves_bindings_and_never_notifies():
     from contextlib import contextmanager
+
+    reject = False
+
+    @contextmanager
+    def install(updates):
+        yield
+        if reject:
+            raise RuntimeError("installation failed")
 
     stale = []
     callbacks = []
     graph = ProvenanceGraph(
-        source_became_stale=stale.append, schedule_auto=callbacks.append
+        source_became_stale=stale.append,
+        schedule_auto=callbacks.append,
+        install=install,
     )
     graph.add_source("a", xr.DataArray(2))
     graph.add_source("b", xr.DataArray(5))
@@ -4411,14 +4421,11 @@ def test_rejected_peer_preserves_bindings_and_never_notifies():
     graph.derive("child", Recipe.bind(Scale(3), Follow("row")), auto=True)
     revisions = graph.revision_ids
 
-    @contextmanager
-    def reject():
-        yield
-        raise RuntimeError("peer rejected the update")
-
     change = {"row": Recipe.bind(Scale(3), Follow("b"))}
-    with pytest.raises(RuntimeError, match="peer rejected"):
-        graph.submit(change, replace_existing=True, install_peers=reject())
+    reject = True
+    with pytest.raises(RuntimeError, match="installation failed"):
+        graph.submit(change, replace_existing=True)
+    reject = False
     assert graph.current_revision("row") == old
     assert graph.revision_ids == revisions
     assert graph.followed_entries("row") == {"a"}

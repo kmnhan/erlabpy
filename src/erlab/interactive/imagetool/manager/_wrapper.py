@@ -2278,7 +2278,13 @@ class _ManagedWindowNode(QtCore.QObject):
                 and self.watched
                 and self._provenance_spec is None
             )
-            if requires_legacy_replay_source(base_spec) and not watched_source:
+            # A selected child already has an explicit parent. Resolving
+            # that parent again here would create an unrelated raw checkpoint.
+            if (
+                requires_legacy_replay_source(base_spec)
+                and not watched_source
+                and not (graph_owned and self.source_spec is not None)
+            ):
                 normalized = self._normalize_provenance(
                     base_spec, self.resolved_replay_source_data(), rollback=rollback
                 )
@@ -2970,27 +2976,6 @@ class _ManagedWindowNode(QtCore.QObject):
             self.manager.tree_view.refresh(self.uid)
 
         return restore
-
-    def _stage_parent_transform(
-        self,
-        data: xr.DataArray,
-        source: ToolProvenanceSpec,
-        displayed: ToolProvenanceSpec,
-        rollback: contextlib.ExitStack,
-    ) -> None:
-        """Keep a live child and both checkpoints in the batch transaction."""
-        rollback.callback(self._undo_data_installation())
-        self.revision_id_for_role("source", rollback=rollback)
-        with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
-            self.set_source_binding(
-                source,
-                provenance_spec=displayed,
-                auto_update=self.source_auto_update,
-                state=self.source_state,
-            )
-            self.slicer_area.replace_source_data(data)
-        self._stage_snapshot_token()
-        self.revision_id_for_role("source", rollback=rollback)
 
     def _replace_imagetool_data(
         self,

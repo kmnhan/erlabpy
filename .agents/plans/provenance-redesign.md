@@ -147,6 +147,12 @@ against the [performance criteria](#performance-and-large-workspaces).
    The 76 file and reload cases and the 19 release and conflict cases
    passed on each Qt binding. Ruff, mypy and the test partition check passed.
 
+   Replace uses one submission for single targets, batches and known live
+   selections. A pending child reads the checkpoint of the original selection.
+   A failed publication releases the temporary selection and restores the
+   previous windows. If the parent changed, Refresh must first confirm the
+   input. The graph records Auto together with the accepted operation.
+
 ## Migration status
 
 The table separates the calculation used for execution and Python export
@@ -159,7 +165,7 @@ from the Manager action that selects inputs and publishes the result.
 | Interpolate Uniform Grid | `era.interpolate.interp_uniform` keeps the point count for each axis. | Refresh uses the first and last coordinates of each current scan. |
 | Shift | One call uses the recorded scalar or the signed offset array. | A scalar shifts the displayed scan. An offset ImageTool binds both source arrays before display filtering. |
 | Concatenate | One ordered `xr.concat` call | Submits each unfiltered input in order. The destination is independent of that order. |
-| Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The dialog submits each displayed input. A batch publishes together. Replacing a legacy child preserves its parent binding. |
+| Rotate, Symmetrize and Rotational Symmetrize | Each uses one public transform call | The dialog submits each displayed input. A batch publishes together. Replacing a fresh child records its selection and keeps the live parent input. |
 | Sort By | One `DataArray.sortby` call keeps key order and direction | Submits each displayed input. Refresh sorts the current coordinates. |
 | Thin | One `DataArray.thin` call uses a global factor or a mapping of dimensions to factors | Submits each displayed input. A missing dimension stops the whole batch. |
 | Aggregate | One `qsel` call uses the selected dimensions and reducer | Submits each displayed input. Each result must have at least one dimension. |

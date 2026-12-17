@@ -7347,9 +7347,11 @@ def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
         filtered = operation.apply(data)
         expected = filtered.qsel.mean("x")
         xr.testing.assert_identical(fetch(child_uid), expected)
-        assert child_node.source_spec is not None
-        assert child_node.source_spec.is_live_source
-        assert [op.op for op in child_node.source_spec.operations] == [
+        assert child_node.source_spec is None
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {manager._node_for_target(0).uid}
+        _, *steps = graph.recorded_lineage(graph.current_revision(child_uid))
+        assert [step.producer.operation.op for step in steps] == [
             "gaussian_filter",
             "qsel_aggregate",
         ]
@@ -7358,18 +7360,9 @@ def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        updated_filtered = operation.apply(updated)
-        updated_expected = updated_filtered.qsel.mean("x")
-        qtbot.wait_until(
-            lambda: (
-                child_node.source_state == "fresh"
-                and fetch(child_uid).identical(updated_expected)
-            ),
-            timeout=5000,
-        )
+        qtbot.wait_until(lambda: child_node.source_state == "fresh")
         xr.testing.assert_identical(
-            fetch(child_uid),
-            updated_expected,
+            fetch(child_uid), operation.apply(updated).qsel.mean("x")
         )
 
 

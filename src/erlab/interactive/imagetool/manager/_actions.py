@@ -44,10 +44,7 @@ from erlab.interactive.imagetool.manager._dialogs import (
     _StoreDialog,
     _WeightedFtoolDialog,
 )
-from erlab.interactive.imagetool.manager._operation_graph import (
-    OperationTarget,
-    batch_target,
-)
+from erlab.interactive.imagetool.manager._operation_graph import OperationTarget
 from erlab.interactive.imagetool.manager._widgets import _WATCHED_VAR_COLORS
 from erlab.interactive.imagetool.manager._window_layout import (
     _WindowLayoutDialog,
@@ -63,7 +60,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
 
 if typing.TYPE_CHECKING:
     import datetime
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -782,6 +779,7 @@ class _ActionsController:
 
         # A scan can need its own setup steps, even with the same controls.
         plan = []
+        areas = []
         for target in targets:
             try:
                 node = self._manager._node_for_target(target)
@@ -792,7 +790,17 @@ class _ActionsController:
                 for operation in spec.operations:
                     operation.validate_batch_input(data)
                 dialog.preflight_data(data)
-                plan.append((node, area, data, spec))
+                plan.append(
+                    OperationTarget(
+                        spec.operations,
+                        {"data": Follow(node.uid, "displayed")},
+                        None if launch_mode == "detach" else node.uid,
+                        functools.partial(
+                            dialog._make_transform_window, slicer_area=area
+                        ),
+                    )
+                )
+                areas.append(area)
             except Exception as exc:
                 self._show_batch_error(
                     "Batch operation failed before changing data.",
@@ -806,7 +814,13 @@ class _ActionsController:
                 self._manager._workspace_controller.local_provenance_change(),
                 self._manager._workspace_ui_refresh_context(),
             ):
-                self._submit_batch_transform(dialog, launch_mode, output_name, plan)
+                self._manager._operations.submit_many(
+                    plan, placement=launch_mode, output_name=output_name
+                )
+                if launch_mode == "replace":
+                    for area in areas:
+                        notify_after_commit(area.sigDataEdited.emit)
+                    notify_after_commit(self._manager._sigDataReplaced.emit)
         except Exception as exc:
             self._show_batch_error(
                 "Could not apply the transform. Check the inputs and settings.",
@@ -814,101 +828,6 @@ class _ActionsController:
             )
             return False
         return True
-
-    def _submit_batch_transform(
-        self,
-        dialog: typing.Any,
-        launch_mode: typing.Literal["replace", "detach", "nest"],
-        output_name: str,
-        plan: Sequence[
-            tuple[_ManagedWindowNode, ImageSlicerArea, xr.DataArray, ToolProvenanceSpec]
-        ],
-    ) -> None:
-        targets = []
-        legacy = []
-        tokens = {node.uid: node.snapshot_token for node, *_ in plan}
-        for node, area, data, spec in plan:
-            if launch_mode == "replace" and node.has_source_binding:
-                # This child's live recipe still belongs to its parent. Capture
-                # its display before a selected parent can be replaced.
-                with batch_target(node.display_text):
-                    processed = data
-                    for operation in spec.operations:
-                        processed = operation.apply(processed)
-                    erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
-                        processed
-                    )
-                legacy.append(
-                    (
-                        node,
-                        processed,
-                        dialog._compose_transform_provenance(
-                            node.displayed_source_spec, spec
-                        ),
-                        dialog._compose_transform_provenance(
-                            node.displayed_provenance_spec, spec
-                        ),
-                    )
-                )
-                continue
-            targets.append(
-                OperationTarget(
-                    spec.operations,
-                    {"data": Follow(node.uid, "displayed")},
-                    None if launch_mode == "detach" else node.uid,
-                    functools.partial(dialog._make_transform_window, slicer_area=area),
-                )
-            )
-
-        def check_input(node: _ManagedWindowNode) -> None:
-            if node.snapshot_token != tokens[node.uid]:
-                raise RuntimeError(
-                    f"{node.display_text} changed. Try the transform again."
-                )
-
-        def publish_legacy() -> None:
-            # A selected parent can refresh this child through Auto at commit.
-            lineage = self._manager._lineage_controller
-            for node, *_ in legacy:
-                if node.snapshot_token != tokens[node.uid]:
-                    continue
-                notify_after_commit(node._publish_snapshot_token, defer_refresh=True)
-                if node.source_state == "fresh":
-                    notify_after_commit(
-                        lineage._propagate_source_change_from_uid, node.uid
-                    )
-                else:
-                    notify_after_commit(
-                        lineage._propagate_source_state_from_uid,
-                        node.uid,
-                        node.source_state,
-                    )
-
-        @contextlib.contextmanager
-        def install_legacy() -> Iterator[Callable[[], None]]:
-            with contextlib.ExitStack() as rollback:
-                for node, data, source, displayed in legacy:
-                    check_input(node)
-                    with batch_target(node.display_text):
-                        node._stage_parent_transform(data, source, displayed, rollback)
-                        tokens[node.uid] = node.snapshot_token
-                yield publish_legacy
-                rollback.pop_all()
-
-        if legacy:
-            # A legacy calculation ran before the graph could observe its inputs.
-            for node, *_ in plan:
-                check_input(node)
-        self._manager._operations.submit_many(
-            targets,
-            placement=launch_mode,
-            output_name=output_name,
-            install_peers=install_legacy() if legacy else None,
-        )
-        if launch_mode == "replace":
-            for _, area, *_ in plan:
-                notify_after_commit(area.sigDataEdited.emit)
-            notify_after_commit(self._manager._sigDataReplaced.emit)
 
     def apply_batch_filter_dialog(self, dialog: typing.Any) -> bool:
         try:

@@ -1873,7 +1873,7 @@ class ProvenanceGraph:
     ) -> str:
         self.submit(
             {entry_id: recipe},
-            auto=auto,
+            auto={entry_id: auto},
             is_cancelled=is_cancelled,
         )
         return self.current_revision(entry_id)
@@ -1889,6 +1889,65 @@ class ProvenanceGraph:
             {entry_id: recipe}, replace_existing=True, is_cancelled=is_cancelled
         )
         return self.current_revision(entry_id)
+
+    @contextmanager
+    def bind_selection(
+        self,
+        entry_id: str,
+        recipe: Recipe,
+        parent_id: str,
+        selection: Sequence[ToolProvenanceOperation],
+    ) -> Iterator[Recipe]:
+        """Use a known parent selection and the child's accepted view as earlier steps.
+
+        Hold the existing values until submission. A successful result keeps
+        the records. A failed calculation leaves both windows unchanged.
+        """
+        self._write_generation()
+        entry = self._entries[entry_id]
+        held: list[_VisibleRevision] = []
+        parent = Follow(parent_id)
+        base = self._revisions[self._bound_revision(parent)]
+        binding: Binding = parent
+
+        def stage(
+            step: ToolProvenanceOperation, execution: ExecutionSettings | None = None
+        ) -> None:
+            nonlocal base, binding
+            key = uuid.uuid4().hex
+            base = self._record_unary(base, key, step, binding, execution=execution)
+            self._revisions[key] = base
+            binding = EarlierStep(key)
+
+        for operation in selection:
+            stage(operation)
+        source = binding
+        for _, view in self._display_steps(entry):
+            stage(view._captured.operation, view._captured.execution)
+        if binding is not source:
+            base.display_filter = self._revisions[entry.revision_id].display_filter
+
+        def hold(selected: Binding, key: str) -> None:
+            if isinstance(selected, EarlierStep):
+                # A lazy reader takes the original checkpoint ID, not the
+                # new ID for its step in this calculation.
+                visible = self._displayed[key]
+                held.append(
+                    self._hold_visible(selected.revision_id, lambda _: visible.data)
+                )
+
+        hold(source, entry.source_revision_id)
+        if binding is not source:
+            hold(binding, entry.revision_id)
+
+        def selected(operand: Binding) -> Binding:
+            if isinstance(operand, Follow) and operand.entry_id == entry_id:
+                return source if operand.role == "source" else binding
+            return operand
+
+        yield recipe._with_inputs(
+            tuple((slot, selected(value)) for slot, value in recipe._captured.inputs)
+        )
 
     def _replacement_recipe(
         self, entry_id: str, recipe: Recipe | FileLoad
@@ -2093,9 +2152,8 @@ class ProvenanceGraph:
         then: Sequence[ToolProvenanceOperation]
         | Mapping[str, Sequence[ToolProvenanceOperation]] = (),
         replace_existing: bool = False,
-        auto: bool = False,
+        auto: Mapping[str, bool] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
-        install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
     ) -> None:
         """Bind all inputs and publish the final result of each sequence together."""
         generation = self._write_generation()
@@ -2156,7 +2214,7 @@ class ProvenanceGraph:
                 raise
             except Exception as exc:
                 check_current()
-                if len(plans) > 1 or install_peers is not None:
+                if len(plans) > 1:
                     raise BatchCalculationError(uid, exc) from exc
                 raise
             result.entries.update(evaluated.entries)
@@ -2167,7 +2225,6 @@ class ProvenanceGraph:
             recipes=recipes,
             historical=set(),
             check_current=check_current,
-            install_peers=install_peers,
             auto=auto,
         )
 
@@ -3510,7 +3567,7 @@ class ProvenanceGraph:
         historical: set[str],
         check_current: Callable[[], None],
         install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
-        auto: bool = False,
+        auto: Mapping[str, bool] | None = None,
     ) -> None:
         sources = {
             uid: self._sources(recipe, staged=result.revisions)
@@ -3567,12 +3624,15 @@ class ProvenanceGraph:
                 effective = result.retained_recipes.get(
                     target, result.revisions[source_id].recipe
                 )
+                enabled = old.auto if old is not None else False
+                if auto is not None:
+                    enabled = auto.get(target, enabled)
                 if old is None:
                     entry = ImageToolEntry(
                         target,
                         revision_id,
                         effective,
-                        auto,
+                        enabled,
                         source_id,
                     )
                 else:
@@ -3581,6 +3641,7 @@ class ProvenanceGraph:
                         revision_id=revision_id,
                         source_revision_id=source_id,
                         recipe=effective,
+                        auto=enabled,
                     )
                 update.bind(entry, source_data, data, sources.get(target))
 

@@ -14,7 +14,6 @@ import erlab
 from erlab._provenance import (
     Application,
     CapturedCalculation,
-    CapturedInput,
     EarlierStep,
     EvaluatedEntry,
     FileLoad,
@@ -1296,17 +1295,11 @@ class _ManagedOperations:
             if output_name is not None:
                 self._placements.pop(uid, None)
 
-    def _replace_parent_bound_child(
-        self,
+    @staticmethod
+    def _parent_selection(
         node: _ManagedWindowNode,
-        operation: ToolProvenanceOperation,
-        inputs: Mapping[str, Follow],
-        output_name: str,
-        execution: ExecutionSettings | None,
-        input_names: Mapping[str, str] | None,
-    ) -> None:
-        """Retain an older child's explicit parent selection as earlier steps."""
-        area = self.manager.get_imagetool(node.uid).slicer_area
+    ) -> tuple[str, tuple[ToolProvenanceOperation, ...]]:
+        """Use the parent only when it still holds the selected input."""
         spec = node.source_spec
         if (
             node.parent_uid is None
@@ -1322,66 +1315,8 @@ class _ManagedOperations:
                 "Open the result in a new window."
             )
         if node.source_state != "fresh":
-            # The old binding does not identify the previous parent revision.
             raise ValueError("Refresh this ImageTool before replacing its data.")
-
-        auto = node.source_auto_update
-        sources = {node.parent_uid, *(binding.entry_id for binding in inputs.values())}
-        with ExitStack() as rollback:
-            tokens = {}
-            for uid in sources:
-                source = self.manager._node_for_target(uid)
-                self._observe_source(source, rollback)
-                tokens[uid] = source.snapshot_token
-            # A legacy child's parent data is the parent's displayed array.
-            selected: CapturedInput | CapturedCalculation = self.graph.capture(
-                node.parent_uid
-            )
-            for step in spec.operations:
-                selected = CapturedCalculation(step, (selected,))
-            displayed = selected
-            view = area._recorded_filter
-            if view is not None:
-                for step in area._display_filter_steps():
-                    displayed = CapturedCalculation(step, (displayed,), view.execution)
-
-            operands = []
-            keys = []
-            for slot in ("data", *operation.input_slots()):
-                binding = inputs[slot]
-                captured = self.graph.capture(binding.entry_id, binding.role)
-                keys.append((slot, captured.revision_id))
-                if binding.entry_id == node.uid:
-                    operands.append(
-                        displayed if binding.role == "displayed" else selected
-                    )
-                else:
-                    operands.append(captured)
-            calculation = CapturedCalculation(
-                operation,
-                tuple(operands),
-                execution,
-                source_slots=tuple(
-                    slot for slot, b in inputs.items() if b.role == "source"
-                ),
-            )
-            result = Application(operation, tuple(keys), calculation.execution).apply(
-                {key: self.revisions._captured_data(key) for _, key in keys}
-            )
-            if any(
-                self.manager._node_for_target(uid).snapshot_token != token
-                for uid, token in tokens.items()
-            ):
-                raise ValueError("An input changed. Try the transform again.")
-            self.publish_calculation(
-                calculation,
-                result,
-                destination=node.uid,
-                output_name=output_name,
-                input_names=input_names,
-            )
-            rollback.pop_all()
-        self.graph.set_auto(node.uid, enabled=auto)
+        return node.parent_uid, spec.operations
 
     def submit(
         self,
@@ -1397,34 +1332,20 @@ class _ManagedOperations:
         input_names: Mapping[str, str] | None = None,
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
-        if (
-            placement == "replace"
-            and destination is not None
-            and not self.graph.has_recipe(destination)
-            and (node := self.manager._node_for_target(destination)).has_source_binding
-            and any(binding.entry_id == destination for binding in inputs.values())
-        ):
-            if then:
-                raise ValueError("Open this result in a new window.")
-            self._replace_parent_bound_child(
-                node, operation, inputs, output_name, execution, input_names
-            )
-            uid = destination
-        else:
-            (uid,) = self.submit_many(
-                [
-                    OperationTarget(
-                        (operation, *then),
-                        inputs,
-                        destination,
-                        make_window,
-                        execution=execution,
-                        input_names=input_names,
-                    )
-                ],
-                placement=placement,
-                output_name=output_name,
-            )
+        (uid,) = self.submit_many(
+            [
+                OperationTarget(
+                    (operation, *then),
+                    inputs,
+                    destination,
+                    make_window,
+                    execution=execution,
+                    input_names=input_names,
+                )
+            ],
+            placement=placement,
+            output_name=output_name,
+        )
         if placement == "replace":
             self.manager._sigDataReplaced.emit()
         return uid
@@ -1435,14 +1356,15 @@ class _ManagedOperations:
         *,
         placement: typing.Literal["nest", "detach", "replace"],
         output_name: str,
-        install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
     ) -> tuple[str, ...]:
         """Prepare all inputs and window placements for a single publication."""
         following = {}
         sources: set[str] = set()
         recipes = {}
         placements = {}
-        batch = len(targets) > 1 or install_peers is not None
+        batch = len(targets) > 1
+        selections = {}
+        auto = {}
         for target in targets:
             sources.update(
                 binding.entry_id
@@ -1457,6 +1379,19 @@ class _ManagedOperations:
                 raise ValueError("A child or replacement needs a destination window.")
             elif placement == "replace":
                 sources.add(destination)
+                node = self.manager._node_for_target(destination)
+                if (
+                    not self.graph.has_recipe(destination)
+                    and node.has_source_binding
+                    and any(
+                        isinstance(b, Follow) and b.entry_id == destination
+                        for b in target.inputs.values()
+                    )
+                ):
+                    parent, steps = self._parent_selection(node)
+                    sources.add(parent)
+                    selections[destination] = (parent, steps)
+                    auto[destination] = node.source_auto_update
             else:
                 # A placement alone must not capture an unrelated window.
                 self.manager._node_for_target(destination)
@@ -1490,34 +1425,28 @@ class _ManagedOperations:
                 target.input_names,
             )
 
-        observed = []
         try:
-            for source in sources:
-                node = self.manager._node_for_target(source)
-                if batch and source not in self.graph:
-                    observed.append(
-                        (node, node.snapshot_token, node.snapshot_revision_bindings())
+            with ExitStack() as rollback, ExitStack() as inputs:
+                for source in sources:
+                    self._observe_source(
+                        self.manager._node_for_target(source), rollback
                     )
-                self.observe(node)
-            self._placements.update(placements)
-            self.graph.submit(
-                recipes,
-                then=following,
-                replace_existing=placement == "replace",
-                install_peers=install_peers,
-            )
-            observed.clear()
+                for uid, (parent, selected) in selections.items():
+                    recipes[uid] = inputs.enter_context(
+                        self.graph.bind_selection(uid, recipes[uid], parent, selected)
+                    )
+                self._placements.update(placements)
+                self.graph.submit(
+                    recipes,
+                    then=following,
+                    replace_existing=placement == "replace",
+                    auto=auto,
+                )
+                rollback.pop_all()
         except BatchCalculationError as exc:
             label = placements[exc.entry_id].batch_label
             raise ValueError(f"Target: {label}\n{exc}") from exc
         finally:
-            # Release inputs first captured by a failed batch. Preserve any
-            # newer data or follower published while the calculation ran.
-            for node, token, previous in observed:
-                if node.snapshot_token == token and not self.graph.has_followers(
-                    node.uid
-                ):
-                    node.restore_revision_bindings(previous)
             for uid in placements:
                 self._placements.pop(uid, None)
             self._release_unused_inputs(sources)

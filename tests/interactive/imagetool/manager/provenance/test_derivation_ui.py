@@ -4052,7 +4052,9 @@ def test_bound_replacement_keeps_slice(
         _assert_transform_copy(manager, child, name, expected(changed), monkeypatch)
 
 
-@pytest.mark.parametrize("change", ["before", "during", "extension"])
+@pytest.mark.parametrize(
+    "change", ["before", "during", "during_selection", "extension"]
+)
 def test_bound_replacement_rejects_unconfirmed_history(
     qtbot, interpolation_tools, monkeypatch, change
 ):
@@ -4064,6 +4066,8 @@ def test_bound_replacement_rejects_unconfirmed_history(
     manager, source, grid = interpolation_tools
     original = source.slicer_area.displayed_data.copy()
     spec = full_data()
+    if change == "during_selection":
+        spec = public_data(IselOperation(kwargs={"x": slice(None)}))
     if change == "extension":
         spec = full_data(
             ExtensionRoutineOperation(
@@ -4086,7 +4090,7 @@ def test_bound_replacement_rejects_unconfirmed_history(
     changed = (original + 100).rename(original.name)
     if change == "before":
         source.slicer_area.replace_source_data(changed)
-    elif change == "during":
+    elif change in {"during", "during_selection"}:
         evaluate = InterpolationFromInputOperation.evaluate
 
         def change_parent(operation, operands):
@@ -6325,28 +6329,25 @@ def test_rotate_replace_preserves_a_legacy_live_child(
     rotated = erlab.analysis.transform.rotate(other, **operation.kwargs)
     errors = Mock()
     monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
-    store = manager._provenance_revisions
+    graph = manager._operations.graph
     if mode == "rollback":
-        graph = manager._operations.graph
+        store = manager._provenance_revisions
         entries, revisions = graph.entry_ids, graph.revision_ids
         saved = store.revision_ids
         previous = child.snapshot_token
         changed = Mock()
         manager._sigDataReplaced.connect(changed)
-        add = store.add
+        adopt = store.adopt_result
         installed = []
 
-        def fail_checkpoint(*args, **kwargs):
-            if (
-                kwargs.get("source_owner_uid") == uid
-                and child.snapshot_token != previous
-            ):
+        def fail_checkpoint(revision, data, spec, owner, **kwargs):
+            if owner == uid:
                 installed.append(second.slicer_area.displayed_data.copy())
                 raise OSError("Could not save the child checkpoint")
-            return add(*args, **kwargs)
+            return adopt(revision, data, spec, owner, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(store, "add", fail_checkpoint)
+            patch.setattr(store, "adopt_result", fail_checkpoint)
             dialog.accept()
         assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
         errors.assert_called_once()
@@ -6365,10 +6366,14 @@ def test_rotate_replace_preserves_a_legacy_live_child(
         assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
         if mode == "batch":
             xr.testing.assert_identical(second.slicer_area.displayed_data, rotated)
-            record = store.get(child.current_revision_id)
-            xr.testing.assert_identical(
-                store.resolve_data(record.primary_revision_id), original
-            )
+        assert graph.followed_entries(uid) == {source.uid}
+        assert child.source_spec is None
+        root, filtered, rotated_scan = graph.recorded_lineage(
+            graph.current_revision(uid)
+        )
+        assert root.revision_id == graph.current_revision(source.uid)
+        assert filtered.producer.operation.op == "normalize"
+        assert rotated_scan.producer.operation == operation
     assert child.source_auto_update
     updated = (original**2).rename(original.name)
     expected = updated - updated.min("y")
@@ -6469,6 +6474,10 @@ def test_batch_replace_parent_and_live_child(
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
     transformed = transform(original)
     xr.testing.assert_identical(parent.slicer_area.displayed_data, transformed)
+    graph = manager._operations.graph
+    assert graph.followed_entries(uid) == {parent.uid}
+    if auto:
+        qtbot.wait_until(lambda: child.source_state == "fresh")
     expected = transform(transformed) if auto else transformed
     xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
     assert child.source_state == ("fresh" if auto else "stale")

@@ -1051,12 +1051,8 @@ class DataTransformDialog(_DataManipulationDialog):
             if manager is not None and target is not None:
                 node = manager._node_for_target(target)
                 replacing = self.launch_mode == "replace"
-                # Replacing a legacy live child must extend its parent binding.
-                # The graph currently sees only a checkpoint for that child.
                 output_name = self.graph_output_name
-                if output_name is not None and not (
-                    replacing and node.has_source_binding
-                ):
+                if output_name is not None:
                     self._submit_transform(
                         manager,
                         *self.source_spec_for_data(input_data).operations,
