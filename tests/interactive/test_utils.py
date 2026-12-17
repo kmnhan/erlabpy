@@ -7719,6 +7719,7 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
             super().__init__()
             self._workspace_state = _ManagerWorkspaceState()
             self._operations = _ManagedOperations(self)
+            self._provenance_revisions = self._operations.revisions
             self.tree_view = _FakeTreeView()
             self.updated: list[str] = []
             self.propagated: list[tuple[str, object | None]] = []
@@ -8011,6 +8012,7 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
             super().__init__()
             self._workspace_state = _ManagerWorkspaceState()
             self._operations = _ManagedOperations(self)
+            self._provenance_revisions = self._operations.revisions
             self.tree_view = _FakeTreeView()
             self.updated: list[str] = []
             self.marked: list[tuple[str, str]] = []
@@ -8020,7 +8022,6 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
             self._tool_graph = _ManagerToolGraph()
-            self._provenance_revisions = _ProvenanceRevisionStore()
             self._metadata_node_uid: str | None = None
             self._dependency_tracker = _ManagerDependencyTracker(
                 self._tool_graph, operation_graph=lambda: self._operations.graph
@@ -8265,6 +8266,7 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
             super().__init__()
             self.tree_view = _FakeTreeView()
             self._operations = _ManagedOperations(self)
+            self._provenance_revisions = self._operations.revisions
             self._tool_graph = _ManagerToolGraph()
             self._metadata_node_uid: str | None = None
             self._dependency_tracker = _ManagerDependencyTracker(
