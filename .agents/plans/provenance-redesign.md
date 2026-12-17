@@ -6,9 +6,12 @@ The Manager must show these answers even after a workspace is reopened. A
 contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
-**Status.** The migration of the supported Manager workflows is complete.
-[Phase 58](#58-input-identity-and-replay-correctness) corrects eight
-issues found in the review of [PR #682](https://github.com/kmnhan/erlabpy/pull/682).
+**Status.** [Phase 58](#58-input-identity-and-replay-correctness) completed
+the first migration of the supported Manager workflows. Independent review
+of [PR #682](https://github.com/kmnhan/erlabpy/pull/682) at `bea13844e`
+found differences between the recorded calculation, the exported Python
+and the arrays retained by the Manager. The [six follow-up phases](#native-graph-ownership)
+below take precedence over the earlier implementation decisions.
 Use the [workflow evidence](#workflow-coverage), the
 [developer guide](../../docs/source/contributing/imagetool-transforms.md)
 and the [performance measurements](#performance-and-large-workspaces).
@@ -24,6 +27,71 @@ result. A recipe selects inputs for the next update. For example, changing
 the target grid of Interpolate with Auto off leaves the displayed values
 and Copy Full Code on the original grid. Refresh uses the new grid.
 Moving the result in the tree does not choose either grid.
+
+## Native graph ownership
+
+The graph owns each accepted native calculation. History, editing and Python
+export read the displayed revision and follow its recorded operands. Refresh
+and Reload read the live recipe. A checkpoint supplies values. The Manager
+tree owns window placement. A portable document can outlive the Manager
+without retaining a reference to a window or an open workspace.
+
+### Implementation sequence
+
+1. **Regression tests and numerical correctness.** Reproduce each finding
+   before changing its implementation. Use one typed representation of
+   numerical array literals for saved calculations and copied Python.
+   Preserve the data and coordinate dtypes, including timestamp units.
+   Promote integer values before normalization can overflow.
+2. **Portable recorded history.** Share the graph document's calculation
+   and revision records. Export the selected roots and their exact ancestors
+   once. Preserve ordered slots, settings, names and verified file origins.
+   Use this representation for standalone windows, detached previews, full
+   and selected Python, and clipboard version 4. Offer a named checkpoint
+   when the original file has changed and independent data are available.
+3. **Native history consumers.** Read history rows and edit targets from
+   revision IDs. Keep labels and aliases as presentation metadata. Record
+   selections once on the path from raw input to selected values. Retire
+   native script projections, history comparisons and recursive expansion
+   as their consumers move to the graph. Preserve the released public API.
+4. **Checkpoint lifetime.** Use one graph decision for runtime retention
+   and workspace writes. Keep the current roles, independent origins,
+   accepted results that need exact storage, and the inputs of actual
+   readers. Release replayable intermediate values after the last reader.
+   On Refresh, advance earlier steps to the accepted inputs while preserving
+   shared producer identity, pending edits and explicit pins.
+5. **Publication.** Stage affected entries, dependencies, stale transitions
+   and Manager changes together. Complete fallible installation with rollback
+   before issuing notifications and scheduling Auto. Apply the same rule to
+   accepted filters, adopted values and mixed batches. Bound the work by the
+   affected entries.
+6. **Workspace format and cleanup.** Write schema 8. Save native history
+   and bindings once, and use the checkpoint index for lazy reads and
+   compaction. Keep parent and order in the Manager tree. Read released
+   workspace, standalone and clipboard records at their import boundaries.
+   Do not migrate intermediate development formats. Preserve opaque scripts,
+   code approval, unavailable inputs and tool results whose original
+   calculation cannot be established. Migrate parent-controlled actions
+   only where their actual inputs are known.
+
+### Acceptance cases
+
+| Action | Required evidence |
+| --- | --- |
+| Select samples 400 ns after each whole second | The displayed first row, executed Python and Refresh after reopen all give `[1, 3, 5, 7]`. |
+| Normalize signed 16-bit values −30000, 0 and 30000 | Min–max normalization gives 0, 0.5 and 1. |
+| Add offset grids under outer alignment | Both Python exports retain the four coordinates under inner alignment. |
+| Replace a file after export | Python verifies the version. A new copy can use independently retained original values. |
+| Add a shared array to itself nine times | Store nine additions. Check both slots of each addition and execute the Python. |
+| Add one in place eight times | Keep the original and final arrays. Revert and editing still work. |
+| Replace a scan, refresh and extend its calculation six times | Release the six superseded scans unless another reader needs them. |
+| Fail installation or a notification | Check the windows, graph, store, follower state and subsequent retry together. |
+
+Repeat the released and mixed workspace cases, including partial imports,
+duplicate and hidden rows, approved code and closed inputs. Check the first
+save after migration even when it reuses immutable array objects. Measure
+retained buffers, serialized records, update latency and unrelated reads
+against the [performance criteria](#performance-and-large-workspaces).
 
 ## Migration status
 
@@ -2882,7 +2950,7 @@ from the history of its data.
 | Application | Records one execution, including effective settings and the exact revision in each ordered slot. Repeated inputs are valid. |
 | Data revision | Identifies an immutable array state. Its producer or a stored array (checkpoint) can supply the value when no window displays it. Such a revision is virtual. |
 | Recipe | Defines the next evaluation. `Follow` tracks a window's source or displayed array, `Pin` fixes a revision and `EarlierStep` rebuilds an earlier producer when required. |
-| ImageTool entry | Keeps its identity across replacement. Holds source and displayed revisions, the next recipe, Auto, parent and order. |
+| ImageTool entry | Keeps its identity across replacement. Holds source and displayed revisions, the next recipe and Auto. The Manager tree supplies parent and order. |
 
 A file identifies an origin. Its load operation records the loader, arguments,
 selected output and any cast. Retain the verified file version on the revision.
