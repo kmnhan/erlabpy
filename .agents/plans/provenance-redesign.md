@@ -15,7 +15,7 @@ address these differences. The [ownership rules](#ownership-after-migration)
 supersede the earlier migration notes.
 Use the [workflow evidence](#workflow-coverage), the
 [developer guide](../../docs/source/contributing/imagetool-transforms.md)
-and the [performance measurements](#performance-and-large-workspaces).
+and the [new performance measurements](#measurements-for-the-six-follow-up-phases).
 The [milestones](#milestones) record the changes and checks at each step.
 
 **Workspace compatibility runs in one direction.** The current Manager
@@ -199,6 +199,14 @@ against the [performance criteria](#performance-and-large-workspaces).
    checks the copied Python. Twelve tests now share the same loader
    and verify which NetCDF files the Manager accepted. All 33 affected
    cases passed on each Qt binding.
+
+   A test run after a clipboard shortcut exposed an empty selection
+   after promotion. With Control held, setting the current row toggled
+   the previous selection off. Promotion now selects the new root and
+   sets the current row together. It keeps the same revision, recipe
+   and child tools. Both bindings reproduced the failure and then
+   passed all 26 promotion and clipboard cases. The 165 cases in the
+   original PySide6 test order also passed after the fix.
 
 ### Ownership after migration
 
@@ -3227,6 +3235,98 @@ keeps that workload open. Measure new behavior by scaling and work performed.
 | Live updates | Grow both grids with filtering and Auto on and off. Report throughput, median, tail and worst cursor gaps. Coalesce superseded work and bound queued data. |
 | Persistence and release | Repeat save, reopen, refresh, cancel, failure and close in one process. Count unique buffers, reachable payloads, compacted file size, jobs and handles. Check peak and settled memory across processes. Retained resources must stabilize and release with the last owner. |
 | Registered extensions | Measure cold startup, warm reuse, active footprint and release separately. Start the worker on demand. Reuse it while settings match. Release it after five idle seconds or when its last owner closes. |
+
+### Measurements for the six follow-up phases
+
+Compare main (`1e1a65303`), the reviewed PR (`bea13844e`) and the updated
+PR (`2b909d355`). Use the [benchmark commands](../../scripts/benchmarks/provenance/README.md)
+with the same probes in all three source archives. Run `graph`, `arrays`,
+`persistence` and `live` three times in reverse order and three times in
+forward order. Each run starts a new Python 3.14.3 process on an Apple
+M1 Pro with 16 GiB of memory and offscreen PyQt6. The tables give the
+median and range across processes. A dash indicates an unavailable
+measurement.
+
+**Graph and array access.** With either graph size, both PR revisions
+visited five inputs, ran four calculations and opened no unrelated
+checkpoints. Main read 16 signal chunks at capture for the 64 MiB array.
+The read guard stopped main on the 32 GiB array. At both sizes, the two
+PR revisions read no signal chunks at capture and four for one plane.
+
+| Workload | Main | Reviewed PR | Updated PR |
+| --- | ---: | ---: | ---: |
+| Dependency query, 1,000 entries, µs | 1.78 (1.75–1.82) | 1.12 (1.09–1.13) | 1.11 (1.10–1.15) |
+| Refresh, 1,000 entries, ms | — | 0.469 (0.441–0.571) | 0.455 (0.444–0.500) |
+| Dependency query, 10,000 entries, µs | 7.84 (7.74–8.03) | 1.12 (1.10–1.14) | 1.12 (1.10–1.14) |
+| Refresh, 10,000 entries, ms | — | 0.444 (0.440–0.491) | 0.455 (0.450–0.466) |
+| Capture 64 MiB, ms | 40.9 (31.1–43.6) | 4.6 (4.2–4.9) | 4.3 (4.1–4.6) |
+| Capture 32 GiB, ms | — | 4.7 (4.2–4.9) | 4.3 (4.2–5.0) |
+| Read one plane, ms | — | 9.3 (8.6–11.0) | 9.0 (8.8–11.1) |
+| Render one plane, ms | — | 6.7 (6.7–7.1) | 6.7 (6.6–7.0) |
+
+**Workspace lifetime.** Save a 4 × 256 × 256 scan and its mean over the
+first axis. Reopen, replace the scan, refresh the mean, discard a snapshot,
+reject a publication, retry, close and compact. Each process runs one
+warm-up and six measured cycles. For times, take the median per process.
+Peak resident set size (RSS) includes startup.
+
+| Workload | Main | Reviewed PR | Updated PR |
+| --- | ---: | ---: | ---: |
+| Save, ms | 102.0 (97.2–104.8) | 99.6 (97.5–106.3) | 101.9 (96.1–104.2) |
+| Reopen, ms | 301.3 (288.8–308.9) | 299.4 (294.4–309.4) | 293.0 (285.2–308.3) |
+| Refresh, ms | 15.9 (15.0–16.5) | 11.3 (10.6–11.9) | 10.2 (9.8–11.3) |
+| Save after failure, ms | 29.6 (29.3–30.7) | 27.2 (26.9–27.8) | 27.4 (27.0–29.8) |
+| Peak RSS, MiB | 502.5 (473.9–508.2) | 506.8 (502.8–508.9) | 509.0 (500.3–550.1) |
+
+All 108 cycles kept four objects in the saved workspace. After close, no
+tracked signal buffers, cached revision arrays or background jobs remained.
+The process used 37 to 39 file descriptors. Compacted sizes were 2,343,141
+to 2,343,197 bytes on main, 2,336,593 to 2,336,643 on the reviewed PR and
+2,336,371 to 2,336,419 on the updated PR. The Refresh times were lower
+on the updated PR. Save and reopen ranges overlapped.
+
+**Memory after close.** Repeat `persistence --cycles 18 --footprint`
+in three fresh processes per revision. Rotate the order so each revision
+runs first, second and last. Use the macOS physical footprint after
+each close. The peak row measures RSS separately.
+
+| Workload | Main | Reviewed PR | Updated PR |
+| --- | ---: | ---: | ---: |
+| Peak RSS, MiB | 501.8 (498.6–503.4) | 502.2 (482.6–509.3) | 476.6 (469.3–506.9) |
+| After close 1, MiB | 370.0 (367.0–370.1) | 372.2 (370.8–374.5) | 369.7 (369.6–373.0) |
+| After close 6, MiB | 372.6 (367.4–372.9) | 377.9 (373.7–378.5) | 376.3 (373.4–376.7) |
+| After close 12, MiB | 374.9 (369.1–379.8) | 378.6 (377.5–380.5) | 376.3 (376.1–378.3) |
+| After close 18, MiB | 375.0 (373.5–379.9) | 380.6 (377.6–382.6) | 378.3 (377.0–380.2) |
+
+The long runs released the same resources in all 162 measured cycles.
+The higher peak in one short run did not recur in the long runs.
+After 18 closes the median footprint on the updated PR was 3.3 MiB
+above main and 2.3 MiB below the reviewed PR. The ranges overlap.
+The absence of retained signal buffers does not establish a limit
+on memory use in other workloads.
+
+**Live updates.** Replace both growing grids 24 times per process. In
+Manual mode, refresh once at the end. In Per pair mode, refresh after
+each pair. In Auto mode, let the Manager publish the result. Three more
+pairs before the next event turn queued one result and produced one
+publication. Main did not have this Auto path.
+
+Each rate is the median and range in pairs per second. Cursor gaps are
+in milliseconds. The three values are the median, 95th percentile and
+largest observed gap. For the first two, use the median across processes.
+
+| Mode | Main rate | Reviewed rate | Updated rate | Main gaps | Reviewed gaps | Updated gaps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Manual | 15.8 (14.3–17.0) | 16.2 (15.1–17.0) | 16.6 (16.0–17.5) | 48 / 79 / 252 | 50 / 81 / 103 | 50 / 78 / 89 |
+| Manual, filtered | 14.8 (14.4–16.4) | 15.3 (13.8–15.6) | 15.7 (14.7–15.8) | 50 / 83 / 99 | 52 / 83 / 96 | 50 / 82 / 94 |
+| Per pair | 10.6 (9.5–11.3) | 10.9 (10.3–11.2) | 10.9 (9.3–11.5) | 78 / 123 / 266 | 74 / 121 / 140 | 73 / 119 / 176 |
+| Per pair, filtered | 10.6 (9.6–10.9) | 10.2 (8.9–10.6) | 10.7 (9.8–10.9) | 78 / 127 / 142 | 72 / 125 / 186 | 73 / 124 / 143 |
+| Auto | — | 10.4 (10.1–11.0) | 10.5 (10.3–10.9) | — | 79 / 126 / 140 | 77 / 121 / 130 |
+| Auto, filtered | — | 10.1 (9.5–10.6) | 10.3 (9.6–10.5) | — | 76 / 126 / 153 | 73 / 126 / 159 |
+
+The ranges for the two PR revisions overlap for each mode. Refreshing
+after each unfiltered pair gave the same median rate on both PR revisions.
+These offscreen timings do not measure physical display latency.
 
 ### Measurements for section 55
 
