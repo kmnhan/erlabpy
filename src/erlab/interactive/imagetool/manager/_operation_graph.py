@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import pathlib
 import typing
+import uuid
 import weakref
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -50,6 +51,10 @@ from erlab._provenance._operations import (
     TransposeOperation,
 )
 from erlab._provenance._settings import ExecutionSettings
+from erlab.interactive.imagetool._provenance._graph import (
+    ReplayGraphError,
+    detached_script_input,
+)
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
 )
@@ -504,7 +509,7 @@ class _ManagedOperations:
         if tool is None or node.source_spec is not None:
             return False
         spec = tool._provenance_spec
-        if spec is None or (history := spec._recording) is None or history.scripts:
+        if spec is None or (history := spec._recording) is None:
             return False
         (root,) = history.roots
         lineage = history.lineage(root)
@@ -522,7 +527,35 @@ class _ManagedOperations:
                 or provenance_operation_requires_code_trust(producer.operation)
             ):
                 return False
-        keys = self.graph.adopt_recorded(node.uid, source, lineage, display=display)
+        keys = {
+            row.revision_id: source[0] if row.revision_id == root else uuid.uuid4().hex
+            for row in lineage
+        }
+        with ExitStack() as rollback:
+            for old, program in history.scripts.items():
+                if old not in keys:
+                    continue
+                if old == root:
+                    return False
+                try:
+                    inputs = tuple(
+                        detached_script_input(item, keys)
+                        for item in program.replay_inputs
+                    )
+                except ReplayGraphError:
+                    # Keep the saved checkpoint if an input has no recorded source.
+                    return False
+                self.revisions.add(
+                    spec=program.with_replay_inputs(inputs),
+                    revision_id=keys[old],
+                    source_owner_uid=node.uid,
+                    graph_owned=True,
+                )
+                rollback.callback(self.revisions.discard_unpublished, keys[old])
+            self.graph.adopt_recorded(
+                node.uid, source[1], lineage, revision_ids=keys, display=display
+            )
+            rollback.pop_all()
         for old, labels in history.input_names.items():
             if labels and old in keys:
                 key = keys[old]
@@ -534,8 +567,9 @@ class _ManagedOperations:
                     ),
                     owner=node.uid,
                 )
-                if old != root:
-                    self._retain_host_revision(key, node.uid)
+        for old in (history.input_names.keys() | history.scripts.keys()) - {root}:
+            if old in keys and keys[old] in self.revisions:
+                self._retain_host_revision(keys[old], node.uid)
         return True
 
     def _checkpoint_values(

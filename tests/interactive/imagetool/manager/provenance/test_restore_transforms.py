@@ -2474,6 +2474,19 @@ def test_pasted_script_keeps_both_managers_recorded_files(
         exported = node.imagetool._portable_provenance(node.provenance_spec)
         saved = exported.model_dump(mode="json")
 
+        # A later native step must keep the imported file in the same table.
+        tools = ToolsNamespace(receiver)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
+        continued = receiver._operations.portable_history(receiver._node_for_target(1))
+        (program,) = continued.scripts.values()
+        assert program.recorded_inputs is None
+        assert len(continued.revisions) == 4
+        output = continued.as_spec()
+        code = output.display_code()
+        xr.testing.assert_equal(
+            _exec_generated_code(code, {})[output.active_name], expected + 1
+        )
+
     restored = parse_tool_provenance_spec(saved)
     assert len(restored.recorded_inputs.roots) == 2
     code = restored.display_code()
@@ -2481,6 +2494,56 @@ def test_pasted_script_keeps_both_managers_recorded_files(
     xr.testing.assert_equal(
         _exec_generated_code(code, {})[restored.active_name], expected
     )
+
+
+def test_extend_an_imported_mixed_result_after_workspace_reopen(
+    qtbot, manager_context, tmp_path
+):
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    with manager_context() as sender:
+        _add_script_with_shared_file(qtbot, sender, tmp_path / "scan.nc", scan)
+        tools = ToolsNamespace(sender)
+        tools.itool(tools[1] * 2, manager=True, execute=False)
+        saved = sender.get_imagetool(2).to_dataset()
+
+    from_dataset = erlab.interactive.imagetool.ImageTool.from_dataset
+    with manager_context() as manager:
+        restored = from_dataset(saved)
+        assert restored.provenance_spec.display_code().count("read_file_version(") == 1
+        index = manager.add_imagetool(restored, show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[index] + 1, manager=True, execute=False)
+        manager.remove_imagetool(index)
+        workspace = manager._workspace_controller
+        manifest = current_workspace_code_trust_manifest(manager)
+        (entry,) = manifest.entries
+        assert entry.code == "result = left + right + again"
+        assert entry.location.startswith("revisions/")
+        path = tmp_path / "mixed.itws"
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert current_workspace_code_trust_manifest(manager) == manifest
+        (output,) = manager._tool_graph.root_wrappers
+        result = manager.get_imagetool(output)
+        exported = from_dataset(result.to_dataset())
+        qtbot.addWidget(exported)
+        spec = exported.provenance_spec
+        code = spec.display_code()
+        assert code.count("read_file_version(") == 1
+        (program,) = spec._recording.scripts.values()
+        assert all(edge.node_uid is None for edge in program.script_inputs)
+        (file_id,) = {edge.revision_id for edge in program.script_inputs}
+        assert file_id in spec._recording.revisions
+        assert file_id not in manager._operations.graph.checkpoint_ids
+        xr.testing.assert_equal(
+            _exec_generated_code(code, {})[spec.active_name], scan * 6 + 1
+        )
 
 
 def test_shared_native_and_script_inputs_have_one_history(

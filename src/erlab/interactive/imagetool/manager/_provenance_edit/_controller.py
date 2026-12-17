@@ -61,8 +61,8 @@ from erlab.interactive.imagetool._provenance._execution import (
     script_provenance_replayable,
 )
 from erlab.interactive.imagetool._provenance._graph import (
-    ReplayGraphError,
     ResolvedReplayInput,
+    detached_script_input,
 )
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_code_trust_entries,
@@ -107,7 +107,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import xarray as xr
 
@@ -840,64 +840,22 @@ class _ProvenanceEditController:
                 ),
             )
 
-    @staticmethod
-    def _portable_script_input(
-        item: ScriptInput, recorded: Collection[str]
-    ) -> ScriptInput:
-        if item.producer_revision_id in recorded:
-            return item.model_copy(
-                update={
-                    "follow_source": False,
-                    "node_uid": None,
-                    "node_snapshot_token": None,
-                    "resolved_revision_id": None
-                    if item.source_spec is not None
-                    else item.revision_id,
-                }
-            )
-        fallback = item.parsed_provenance_spec()
-        if fallback is None or fallback.kind not in {"file", "script"}:
-            raise ReplayGraphError(f"{item.label} has no portable recorded provenance")
-        if fallback._recording is None:
-            fallback = fallback.with_replay_inputs(
-                tuple(
-                    _ProvenanceEditController._portable_script_input(
-                        nested,
-                        recorded
-                        if fallback.recorded_inputs is None
-                        else fallback.recorded_inputs.roots,
-                    )
-                    for nested in fallback.replay_inputs
-                )
-            )
-        return item.model_copy(
-            update={
-                "node_uid": None,
-                "node_snapshot_token": None,
-                "revision_id": None,
-                "resolved_revision_id": None,
-                "provenance_spec": fallback.model_dump(mode="json"),
-            }
-        )
-
     def _rebind_pasted_workflow(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         spec: ToolProvenanceSpec,
         *,
         portable_inputs: bool,
-        recorded: Collection[str] = (),
+        recorded: Mapping[str, str] | None = None,
     ) -> ToolProvenanceSpec:
         """Bind selected primary scopes to the destination's captured data."""
         if spec.recorded_inputs is not None:
-            recorded = spec.recorded_inputs.roots
+            recorded = {key: key for key in spec.recorded_inputs.roots}
         inputs: list[ScriptInput] = []
         for item in spec.replay_inputs:
             if item.name != spec.replay_primary_input:
                 inputs.append(
-                    self._portable_script_input(item, recorded)
-                    if portable_inputs
-                    else item
+                    detached_script_input(item, recorded) if portable_inputs else item
                 )
                 continue
             nested = item.parsed_provenance_spec()

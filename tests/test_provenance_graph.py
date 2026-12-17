@@ -3729,6 +3729,19 @@ def test_composing_a_script_shares_the_recorded_primary_and_other_inputs(
     xr.testing.assert_identical(namespace["out"], expected)
 
 
+def test_composing_histories_rejects_different_calculations_with_the_same_id(
+    accepted_samples,
+):
+    from erlab._provenance._model import parse_tool_provenance_spec
+
+    _, _, _, history = accepted_samples
+    changed = history.model_dump(mode="json")
+    changed["calculations"][0]["operation"]["factor"] = 3
+    incoming = parse_tool_provenance_spec(changed)._script_with_recorded_input()
+    with pytest.raises(ValueError, match="Conflicting recorded revision"):
+        history.bind_inputs(incoming)
+
+
 def test_recorded_code_preserves_each_steps_settings():
     from erlab._provenance._operations import NormalizeOperation
     from erlab.interactive.imagetool._provenance._recorded_code import (

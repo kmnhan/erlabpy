@@ -1427,32 +1427,33 @@ class ProvenanceGraph:
     def adopt_recorded(
         self,
         entry_id: str,
-        source: tuple[str, xr.DataArray],
+        data: xr.DataArray,
         lineage: tuple[DataRevision, ...],
         *,
+        revision_ids: Mapping[str, str],
         display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
         | None = None,
-    ) -> dict[str, str]:
+    ) -> None:
         """Import detached history without connecting to any live window.
 
         Only the final result has an array. An earlier calculation can run
         again if every input leads to an identified file.
         """
         self._write_generation()
-        key, data = source
         check_id(entry_id)
-        check_id(key)
         root = lineage[-1].revision_id
-        keys: dict[str, str] = {}
         staged: dict[str, _StoredRevision] = {}
         for row in lineage:
             final = row.revision_id == root
-            current = keys[row.revision_id] = key if final else uuid.uuid4().hex
+            current = revision_ids[row.revision_id]
+            check_id(current)
             producer = row.producer
             recipe: Recipe | FileLoad | None = None
             parents: tuple[_StoredRevision, ...] = ()
             if isinstance(producer, Application):
-                inputs = tuple((slot, keys[parent]) for slot, parent in producer.inputs)
+                inputs = tuple(
+                    (slot, revision_ids[parent]) for slot, parent in producer.inputs
+                )
                 parents = tuple(staged[parent] for _, parent in inputs)
                 producer = Application(
                     copy.deepcopy(producer.operation),
@@ -1473,6 +1474,10 @@ class ProvenanceGraph:
                 )
                 if row.backing is not None:
                     recipe = producer
+            elif not final and self._checkpoint_inputs is not None:
+                # A saved script can refer to earlier steps without any of
+                # their arrays. Retain those records without evaluating them.
+                parents = tuple(staged[p] for p in self._checkpoint_inputs(current))
             staged[current] = _StoredRevision(
                 DataRevision(current, producer, final, row.backing),
                 current,
@@ -1480,7 +1485,7 @@ class ProvenanceGraph:
                 data if final else None,
                 parents,
             )
-        stored = staged[key]
+        stored = staged[revision_ids[root]]
         sources = self._sources(stored.recipe, staged=staged)
         self._publish_adopted(
             entry_id,
@@ -1490,7 +1495,6 @@ class ProvenanceGraph:
             ancestors=tuple(staged.values()),
             sources=sources,
         )
-        return keys
 
     def adopt_application(
         self,

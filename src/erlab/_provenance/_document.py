@@ -259,23 +259,49 @@ class RecordedHistory(_Record):
         *,
         input_names: Mapping[str, dict[str, str]] | None = None,
         scripts: Mapping[str, ToolProvenanceSpec] | None = None,
+        imported: Iterable[tuple[RecordedHistory, Iterable[str]]] = (),
     ) -> typing.Self:
         calls = _Calculations()
         revisions = {
             item.revision_id: _RecordedRevision.capture(item, calls) for item in records
         }
+        labels = {
+            key: names for key, names in (input_names or {}).items() if key in revisions
+        }
+        programs = {}
+        sources = list(imported)
+        for key, program in (scripts or {}).items():
+            if key not in revisions:
+                continue
+            if previous := program.recorded_inputs:
+                # A pasted step can use both a local scan and a foreign file.
+                program = program.model_copy(update={"recorded_inputs": None})
+                references = set(script_input_revisions(program))
+                sources.append(
+                    (previous, [k for k in previous.roots if k in references])
+                )
+            programs[key] = program
+
+        for table, selected in sources:
+            for row in table.lineage(selected):
+                key = row.revision_id
+                if key in revisions:
+                    if revisions[key].facts(calls.values) != table.revisions[key].facts(
+                        table.calculations
+                    ) or programs.get(key) != table.scripts.get(key):
+                        raise ValueError("Conflicting recorded revision ID")
+                    continue
+                revisions[key] = _RecordedRevision.capture(row, calls)
+                if key in table.scripts:
+                    programs[key] = table.scripts[key]
+                if key in table.input_names:
+                    labels[key] = table.input_names[key]
         return cls(
             roots=dict(roots),
             calculations=calls.values,
             revisions=revisions,
-            scripts={
-                key: value for key, value in (scripts or {}).items() if key in revisions
-            },
-            input_names={
-                key: labels
-                for key, labels in (input_names or {}).items()
-                if key in revisions
-            },
+            scripts=programs,
+            input_names=labels,
         )
 
     def revision(self, key: str) -> DataRevision:
@@ -375,21 +401,12 @@ class RecordedHistory(_Record):
         if not roots:
             return unbound.model_copy(update={"recorded_inputs": self})
 
-        rows = {row.revision_id: row for row in self.lineage()}
-        for row in previous.lineage(roots):
-            key = row.revision_id
-            if key in rows and (
-                self.revisions[key].facts(self.calculations)
-                != previous.revisions[key].facts(previous.calculations)
-                or self.scripts.get(key) != previous.scripts.get(key)
-            ):
-                raise ValueError("Conflicting recorded revision ID")
-            rows.setdefault(key, row)
         history = RecordedHistory.capture(
-            tuple(rows.values()),
+            self.lineage(),
             {**roots, **self.roots},
-            input_names={**previous.input_names, **self.input_names},
-            scripts={**previous.scripts, **self.scripts},
+            input_names=self.input_names,
+            scripts=self.scripts,
+            imported=((previous, roots),),
         )
         return unbound.model_copy(update={"recorded_inputs": history})
 
@@ -827,6 +844,19 @@ class GraphDocument(_Record):
             if stored_recipe is not None:
                 parents.update(graph._recipe_revisions(stored_recipe))
             dependencies[key] = parents
+        owners = dict(readers or {})
+        if graph._checkpoint_inputs is not None:
+            for key, record in records.items():
+                if record.record.producer is None:
+                    inputs = graph._checkpoint_inputs(key)
+                    if record.record.checkpointed:
+                        owners[record] = inputs
+                    else:
+                        # An imported script can refer to earlier calculations
+                        # even when only the final array was saved.
+                        dependencies[key].update(inputs)
+                        if not dependencies[key] <= records.keys():
+                            raise ValueError("Missing recorded script input")
         for key in TopologicalSorter(dependencies).static_order():
             records[key].parents = tuple(records[p] for p in dependencies[key])
         staged._revisions.update(records)
@@ -839,11 +869,6 @@ class GraphDocument(_Record):
                 revision(key)
                 for key in (self.entries[old].source, self.entries[old].displayed)
             )
-        owners = dict(readers or {})
-        if graph._checkpoint_inputs is not None:
-            for key, record in records.items():
-                if record.record.producer is None:
-                    owners[record] = graph._checkpoint_inputs(key)
         for owner, inputs in owners.items():
             pending = {
                 key: staged._hold_visible(key, checkpoint)
