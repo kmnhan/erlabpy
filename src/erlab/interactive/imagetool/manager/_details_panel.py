@@ -16,6 +16,7 @@ import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad
+from erlab._provenance._document import RecordedHistory
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -75,7 +76,7 @@ logger = logging.getLogger(__name__)
 _TOOL_PREVIEW_UPDATE_DELAY_MS = 250
 _PROVENANCE_STEPS_CLIPBOARD_MIME = "application/x-erlab-imagetool-provenance-steps+json"
 _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE = "erlab.imagetool.provenance.steps"
-_PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION = 3
+_PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION = 4
 _MAXIMUM_WRAPPED_METADATA_LINES = 4
 _MAXIMUM_DERIVATION_TOOLTIP_WIDTH = 720
 _MULTI_PROVENANCE_DIFFERENCE_LABEL = "Steps differ across selected ImageTools"
@@ -135,15 +136,18 @@ def _provenance_step_clipboard_payload(
         if payload.get("type") != _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE:
             return None
         version = payload.get("version")
-        if version not in {1, 2, _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION}:
+        if version not in {1, 2, 3, _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION}:
             return None
-        if version == _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION:
+        if version in {3, _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION}:
             spec = parse_tool_provenance_spec(payload.get("provenance_spec"))
             source_manager_id = payload.get("source_manager_id")
             if spec is None or spec.kind != "script":
                 return None
             if source_manager_id is not None and not isinstance(source_manager_id, str):
                 return None
+            if version == 4 and payload.get("recorded_inputs") is not None:
+                history = RecordedHistory.model_validate(payload["recorded_inputs"])
+                spec = history.bind_inputs(spec)
             result = _ProvenanceStepsClipboardPayload(spec, source_manager_id)
             return result if result.steps else None
         if version == 1:
@@ -1632,14 +1636,23 @@ class _DetailsPanelController:
         if payload is None:
             erlab.interactive.utils.copy_to_clipboard(code)
             return
+        revisions = self._manager._provenance_revisions
+        roots: dict[str, str] = {}
+        spec = revisions.portable_spec(
+            payload.spec,
+            input_provenance_resolver=revisions.history_producer,
+            recorded_inputs=roots,
+        )
         payload_text = json.dumps(
             {
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
                 "version": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
-                "provenance_spec": self._manager._provenance_revisions.portable_spec(
-                    payload.spec,
-                    input_provenance_resolver=self._manager._provenance_revisions.history_producer,
-                ).model_dump(mode="json"),
+                "provenance_spec": spec.model_dump(mode="json"),
+                "recorded_inputs": revisions.recorded_history(roots).model_dump(
+                    mode="json"
+                )
+                if roots
+                else None,
                 "source_manager_id": payload.source_manager_id,
             },
             separators=(",", ":"),
@@ -1872,13 +1885,17 @@ class _DetailsPanelController:
                         try:
                             revision.backing.verify()
                         except OSError as exc:
-                            QtWidgets.QMessageBox.warning(
-                                self._manager,
-                                "Copy Full Code",
-                                f"{exc} Refresh this result after Reload.",
-                            )
-                            return
-                        continue
+                            if not native.has_independent_checkpoint(
+                                revision.revision_id
+                            ):
+                                QtWidgets.QMessageBox.warning(
+                                    self._manager,
+                                    "Copy Full Code",
+                                    f"{exc} Refresh this result after Reload.",
+                                )
+                                return
+                        else:
+                            continue
                     if revision.producer is None:
                         watched = self._watched_checkpoint(revision.revision_id)
                         if watched is not None and watched[0] not in reserved:

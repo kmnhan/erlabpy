@@ -23,6 +23,7 @@ from erlab._provenance._checkpoint import (
     _copy_checkpoint_metadata,
     checkpoint_data,
     editable_data,
+    has_deferred_variables,
     protected_data,
 )
 from erlab._provenance._records import (
@@ -722,6 +723,29 @@ class _EntryResult:
         )
 
 
+def recorded_ancestry(
+    roots: Iterable[str], read: Callable[[str], DataRevision]
+) -> tuple[DataRevision, ...]:
+    """Follow each accepted edge once, irrespective of the next update."""
+    order: TopologicalSorter[str] = TopologicalSorter()
+    pending = list(reversed(tuple(roots)))
+    records: dict[str, DataRevision] = {}
+    while pending:
+        key = pending.pop()
+        if key in records:
+            continue
+        records[key] = record = read(key)
+        producer = record.producer
+        parents = (
+            tuple(source for _, source in producer.inputs)
+            if isinstance(producer, Application)
+            else ()
+        )
+        order.add(key, *parents)
+        pending.extend(reversed(parents))
+    return tuple(records[key] for key in order.static_order())
+
+
 class ProvenanceGraph:
     """A single-owner, synchronous graph with stable ImageTool entries.
 
@@ -1081,6 +1105,15 @@ class ProvenanceGraph:
             else self._revisions[revision_id].checkpoint
         )
 
+    def has_independent_checkpoint(self, revision_id: str) -> bool:
+        """Check whether a notebook can still read the input after a file change."""
+        payload = self._checkpoint_payload(revision_id)
+        # A restored reader opens the immutable workspace object. A live
+        # deferred array can still depend on the scan, even via a coordinate.
+        return callable(payload) or (
+            payload is not None and not has_deferred_variables(payload)
+        )
+
     def _checkpoint_data_for_save(self, revision_id: str) -> xr.DataArray:
         """Share immutable buffers with the writer without replaying virtual steps."""
         payload = self._checkpoint_payload(revision_id)
@@ -1092,23 +1125,13 @@ class ProvenanceGraph:
 
     def recorded_lineage(self, revision_id: str) -> tuple[DataRevision, ...]:
         """Return each recorded ancestor once, before the revision that used it."""
-        order: TopologicalSorter[str] = TopologicalSorter()
-        pending = [revision_id]
-        seen: set[str] = set()
-        while pending:
-            node = pending.pop()
-            if node in seen:
-                continue
-            seen.add(node)
-            producer = self._revisions[node].record.producer
-            inputs = (
-                tuple(source for _, source in producer.inputs)
-                if isinstance(producer, Application)
-                else ()
-            )
-            order.add(node, *inputs)
-            pending.extend(reversed(inputs))
-        return tuple(self.revision(node) for node in order.static_order())
+        return self.recorded_revisions((revision_id,))
+
+    def recorded_revisions(self, roots: Iterable[str]) -> tuple[DataRevision, ...]:
+        """Read accepted operands only. Future bindings do not belong to the export."""
+        return copy.deepcopy(
+            recorded_ancestry(roots, lambda key: self._revisions[key].record)
+        )
 
     def _check_new_entry(self, entry_id: str, parent_id: str | None) -> None:
         check_id(entry_id)
@@ -2044,8 +2067,7 @@ class ProvenanceGraph:
                         uid,
                         EarlierStep(key),
                         data,
-                        steps,
-                        execution=execution,
+                        ((step, execution) for step in steps),
                         is_cancelled=is_cancelled,
                     )
             except (CancelledError, _SupersededEvaluation):
@@ -2074,9 +2096,8 @@ class ProvenanceGraph:
         entry_id: str,
         binding: Pin | EarlierStep,
         data: xr.DataArray,
-        operations: Sequence[ToolProvenanceOperation],
+        steps: Iterable[tuple[ToolProvenanceOperation, ExecutionSettings | None]],
         *,
-        execution: ExecutionSettings | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         input_role: ScriptInputDataRole = "displayed",
     ) -> None:
@@ -2085,7 +2106,7 @@ class ProvenanceGraph:
             result.revisions.get(binding.revision_id)
             or self._revisions[binding.revision_id]
         )
-        for operation in operations:
+        for operation, execution in steps:
             _check_cancelled(is_cancelled)
             key = uuid.uuid4().hex
             stored = self._record_unary(
@@ -2110,6 +2131,7 @@ class ProvenanceGraph:
         operations: Sequence[ToolProvenanceOperation],
         *,
         input_role: ScriptInputDataRole,
+        executions: Sequence[ExecutionSettings] | None = None,
     ) -> None:
         """Apply unary operations to a recorded value and keep its live inputs."""
         generation = self._write_generation()
@@ -2121,13 +2143,14 @@ class ProvenanceGraph:
         _, data = result.values[plan.root]
         if not operations:
             return
+        if executions is None:
+            executions = (ExecutionSettings.capture(),) * len(operations)
         self._apply_unary_steps(
             result,
             entry_id,
             binding,
             data,
-            operations,
-            execution=ExecutionSettings.capture(),
+            zip(operations, executions, strict=True),
             input_role=input_role,
         )
         if input_role == "source":
@@ -2834,7 +2857,7 @@ class ProvenanceGraph:
         entry = self._entries[entry_id]
         stored = self._revisions[entry.source_revision_id]
         first, *rest = operations
-        initial = Recipe.bind(first, **inputs)
+        initial = Recipe.bind(first, execution=None, **inputs)
 
         def matches(recipe: Recipe | FileLoad | None) -> bool:
             # Each edit gets a new group ID. Only the calculation matters here.

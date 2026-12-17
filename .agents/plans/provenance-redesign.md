@@ -103,6 +103,15 @@ against the [performance criteria](#performance-and-large-workspaces).
    dtype. It replaces the two private interpolation formats. The graph and
    transform checks passed (374 tests), as did the provenance and replay
    checks (1,213 tests), mypy, Ruff and the test partition check.
+2. Standalone windows and clipboard version 4 use the recorded operands
+   and calculation table. The repeated addition stores nine operations.
+   Copying one step with five shared earlier additions stores six operations
+   instead of 32. Python and Paste retain each step's xarray settings.
+   A pasted transpose displays the new calculation order. A changed file
+   invalidates the previously copied load. The Manager can use an independent
+   checkpoint to copy the original data. Clipboard and standalone checks
+   passed on both bindings, including 106 checks on PySide6. Ruff, mypy
+   and the test partition check passed.
 
 ## Migration status
 

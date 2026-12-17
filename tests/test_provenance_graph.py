@@ -3162,6 +3162,7 @@ def test_versioned_source_reads_only_requested_chunks_and_checks_file(
         path, engine="h5netcdf", chunks={} if chunked else None
     ) as incoming:
         revision = graph.add_source("A", incoming, backing=version)
+    assert not graph.has_independent_checkpoint(revision)
     line = graph.derive(
         "line", Recipe.bind(SelectCoordOperation(coord_name="line"), Follow("A"))
     )
@@ -3565,6 +3566,39 @@ def test_call_keeps_nested_input_references_distinct_from_literals():
     for actual in (result, scope["result"]):
         xr.testing.assert_identical(actual, expected)
         assert actual.coords["|grid|"].dtype == np.int16
+
+
+def test_portable_history_uses_only_accepted_inputs(graph):
+    from erlab._provenance._document import RecordedHistory
+    from erlab._provenance._model import parse_tool_provenance_spec
+    from erlab._provenance._operations import ThinOperation
+
+    data = xr.DataArray(np.arange(8), dims="x")
+    original = graph.add_source("scan", data)
+    graph.add_source("next", data + 100)
+    key = graph.derive(
+        "result", Recipe.bind(ThinOperation(mode="global", factor=2), Follow("scan"))
+    )
+    graph.set_recipe(
+        "result", Recipe.bind(ThinOperation(mode="global", factor=3), Follow("next"))
+    )
+    saved = RecordedHistory.capture(
+        graph.recorded_lineage(key),
+        {key: "samples"},
+        input_names={key: {"data": "scan"}},
+    ).model_dump(mode="json")
+    assert set(saved["revisions"]) == {key, original}
+    assert len(saved["calculations"]) == 1
+    spec = parse_tool_provenance_spec(saved)
+    namespace = {"scan": data}
+    exec(spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["samples"], data.thin(x=2))
+    saved["revisions"][key]["operands"][0][1] = "missing"
+    with pytest.raises(ValueError, match="Missing recorded revision"):
+        parse_tool_provenance_spec(saved)
+    saved["revisions"][key]["operands"][0][1] = key
+    with pytest.raises(ValueError, match="cycle"):
+        parse_tool_provenance_spec(saved)
 
 
 def test_recorded_code_preserves_each_steps_settings():

@@ -232,17 +232,27 @@ class _WindowRevisions:
             # A missing or unsupported live input must never become a fixed value.
             return None
         resolved = item.resolved_revision_id
+        source = item.parsed_source_spec()
+        key = item.revision_id
         if (
             not item.follow_source
             and resolved is not None
             and self._store.has_data(resolved)
         ):
-            # A fixed input already includes the saved selection and its settings.
+            if (
+                source is not None
+                and source.operations
+                and all(map(_supported, source.operations))
+                and key is not None
+                and key != resolved
+                and self._store.has_data(key)
+            ):
+                return LegacyInput(
+                    key, role=item.data_role, source=source, selected=resolved
+                )
             return LegacyInput(resolved, role=item.data_role)
-        source = item.parsed_source_spec()
         if source is not None and not all(map(_supported, source.operations)):
             return None
-        key = item.revision_id
         if key is None or not self._store.has_data(key):
             # A resolved checkpoint already includes the saved selection.
             key = resolved

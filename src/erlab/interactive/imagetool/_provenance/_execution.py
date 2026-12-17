@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import importlib
 import pathlib
 import typing
@@ -146,6 +147,7 @@ def _execute_replay_graph(
         if node.kind == "file_load":
             data = _load_file_source_data(
                 node.payload["load_source"],
+                backing=node.payload.get("backing"),
                 extension_loader_executor=extension_loader_executor,
             )
         elif node.kind == "setup":
@@ -156,39 +158,47 @@ def _execute_replay_graph(
         elif node.kind == "relay" or node.kind == "source_view":
             data = values[node.parents[0]].copy(deep=False)
         elif node.kind == "operation":
-            operation = node.payload["operation"]
-            if extension_executor is not None and operation.op == "extension_routine":
-                data = extension_executor(operation, values[node.parents[0]])
-            else:
-                entries = provenance_replay_node_code_trust_entries(
-                    node,
-                    location_prefix=f"runtime/nodes/{node_index}",
-                )
-                if not execution_capability_allows(authorization, entries):
-                    raise ReplayGraphError(
-                        "Recorded provenance contains Python content that is not "
-                        "trusted"
-                    )
-                input_bindings = node.payload.get("input_bindings", ())
-                if input_bindings:
-                    data = operation.apply_with_inputs(
-                        values[node.parents[0]],
-                        {slot: values[input_key] for slot, input_key in input_bindings},
-                        authorization=authorization,
-                    )
-                elif node.payload.get("legacy_parent_context", False):
-                    data = operation._apply_schema_v2(
-                        values[node.parents[0]],
-                        parent_data=values[node.parents[1]],
-                        authorization=authorization,
-                    )
-                elif entries:
-                    data = operation.apply(
-                        values[node.parents[0]],
-                        authorization=authorization,
-                    )
+            settings = node.payload.get("execution_settings")
+            with settings.scope() if settings is not None else contextlib.nullcontext():
+                operation = node.payload["operation"]
+                if (
+                    extension_executor is not None
+                    and operation.op == "extension_routine"
+                ):
+                    data = extension_executor(operation, values[node.parents[0]])
                 else:
-                    data = operation.apply(values[node.parents[0]])
+                    entries = provenance_replay_node_code_trust_entries(
+                        node,
+                        location_prefix=f"runtime/nodes/{node_index}",
+                    )
+                    if not execution_capability_allows(authorization, entries):
+                        raise ReplayGraphError(
+                            "Recorded provenance contains Python content that is not "
+                            "trusted"
+                        )
+                    input_bindings = node.payload.get("input_bindings", ())
+                    if input_bindings:
+                        data = operation.apply_with_inputs(
+                            values[node.parents[0]],
+                            {
+                                slot: values[input_key]
+                                for slot, input_key in input_bindings
+                            },
+                            authorization=authorization,
+                        )
+                    elif node.payload.get("legacy_parent_context", False):
+                        data = operation._apply_schema_v2(
+                            values[node.parents[0]],
+                            parent_data=values[node.parents[1]],
+                            authorization=authorization,
+                        )
+                    elif entries:
+                        data = operation.apply(
+                            values[node.parents[0]],
+                            authorization=authorization,
+                        )
+                    else:
+                        data = operation.apply(values[node.parents[0]])
         elif node.kind == "script":
             entries = provenance_replay_node_code_trust_entries(
                 node,

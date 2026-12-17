@@ -10,6 +10,7 @@ import pydantic
 
 from erlab._provenance._document import (
     GraphDocument,
+    RecordedSpec,
     _Bound,
     _Call,
     _Entry,
@@ -51,7 +52,7 @@ def parse_legacy_history(
         return script(
             start_label=f"{label} (unavailable operation {error.operation!r})"
         )
-    if spec is None or not spec.replay_inputs:
+    if spec is None or isinstance(spec, RecordedSpec) or not spec.replay_inputs:
         return spec
     # Inline producers are plain mappings until the Manager binds an input.
     inputs = []
@@ -75,6 +76,7 @@ class LegacyInput:
     role: ScriptInputDataRole = "displayed"
     source: ToolProvenanceSpec | None = None
     earlier: bool = False
+    selected: str | None = None
 
     @property
     def binding(self) -> _Bound:
@@ -120,7 +122,9 @@ class LegacyGraph:
             operands[slot] = named[step.input_bindings[slot]]
         calculation = len(document.calculations)
         # A legacy operation did not capture the importing process's xarray options.
-        document.calculations.append(_Call(operation=step.operation, options={}))
+        document.calculations.append(
+            _Call(operation=step.operation, options=step.execution.as_dict())
+        )
         recipe = len(document.recipes)
         document.recipes.append(
             _Recipe(
@@ -161,8 +165,15 @@ class LegacyGraph:
         for name, operand in inputs.items():
             self.checkpoint(operand.revision)
             if operand.source is not None:
-                for step in ReplayStep.from_source_spec(operand.source):
-                    operand = self._apply(uuid.uuid4().hex, step, operand, {})
+                selected, role = operand.selected, operand.role
+                selection = ReplayStep.from_source_spec(operand.source)
+                for index, step in enumerate(selection):
+                    last = selected if index == len(selection) - 1 else None
+                    operand = self._apply(last or uuid.uuid4().hex, step, operand, {})
+                if selected is not None:
+                    # Preserve the pin on the selected values. The edge from
+                    # the raw checkpoint explains how to reproduce them.
+                    operand = LegacyInput(selected, role=role)
             named[name] = operand
         data = named[primary]
         if not steps:

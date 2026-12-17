@@ -72,8 +72,15 @@ def describe_applications(
         if slot != "data":
             bindings[slot] = item.name
     return recipe(
-        ReplayStep(operation=application.operation, input_bindings=bindings),
-        *(ReplayStep(operation=member.operation) for member in applications[1:]),
+        ReplayStep(
+            operation=application.operation,
+            input_bindings=bindings,
+            execution=application.local_execution,
+        ),
+        *(
+            ReplayStep(operation=member.operation, execution=member.local_execution)
+            for member in applications[1:]
+        ),
         start_label=applications[-1].operation.derivation_label(),
         active_name=name,
         script_inputs=inputs,

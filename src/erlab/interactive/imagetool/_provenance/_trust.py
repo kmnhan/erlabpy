@@ -172,7 +172,9 @@ def provenance_spec_normalizer(
         return (
             spec
             if normalized == encoded
-            else ToolProvenanceSpec.model_validate(normalized)
+            else typing.cast(
+                "ToolProvenanceSpec", parse_tool_provenance_spec(normalized)
+            )
         )
 
     return normalize

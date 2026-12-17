@@ -14,13 +14,18 @@ from erlab._provenance._graph import (
     ProvenanceGraph,
     _group_members,
     _StoredRevision,
+    recorded_ancestry,
     recorded_display,
 )
 from erlab._provenance._model import (
     FileReplayCall,
     ProvenanceHashable,
+    ReplayStep,
+    ScriptInput,
     ScriptInputDataRole,
     ToolProvenanceOperation,
+    ToolProvenanceSpec,
+    _operation_is,
     parse_tool_provenance_operation,
 )
 from erlab._provenance._records import (
@@ -92,20 +97,311 @@ class _Filter(_Record):
     dims: tuple[ProvenanceHashable, ...]
 
 
-class _Revision(_Record):
-    producer_id: _Id
+class _RecordedRevision(_Record):
+    """One accepted result. A repeat of an operand is a distinct input slot."""
+
     calculation: pydantic.NonNegativeInt | None
     operands: tuple[tuple[str, _Id], ...]
-    recipe: pydantic.NonNegativeInt | None
-    # A pending edit can change the recipe without changing the recorded input.
     origins: tuple[tuple[str, ScriptInputDataRole, _Id | None], ...] = pydantic.Field(
         default=(), exclude_if=lambda items: not items
     )
     backing: FileVersion | None = None
+
+    @classmethod
+    def capture(
+        cls, record: DataRevision, calls: _Calculations, **fields: typing.Any
+    ) -> typing.Self:
+        producer = record.producer
+        return cls(
+            calculation=None if producer is None else calls.index(producer),
+            operands=producer.inputs if isinstance(producer, Application) else (),
+            origins=tuple(
+                (item.slot, item.role, item.entry_id) for item in producer.origins
+            )
+            if isinstance(producer, Application)
+            else (),
+            backing=record.backing,
+            **fields,
+        )
+
+    def application(self, call: _Call) -> Application:
+        return Application(
+            call.operation,
+            self.operands,
+            ExecutionSettings.from_options(call.options),
+            origins=tuple(InputOrigin(*origin) for origin in self.origins),
+        )
+
+
+class _Revision(_RecordedRevision):
+    producer_id: _Id
+    recipe: pydantic.NonNegativeInt | None
     view: _Filter | None = None
     retain_result: bool = pydantic.Field(
         default=False, exclude_if=lambda value: not value
     )
+
+
+class _Calculations:
+    """Share captured settings between results and future recipes."""
+
+    def __init__(self) -> None:
+        self.values: list[_Call | _Load] = []
+        self.indices: dict[tuple[int, ExecutionSettings | FileSource], int] = {}
+
+    def index(self, step: Application | Recipe | FileLoad) -> int:
+        key: tuple[int, ExecutionSettings | FileSource]
+        if isinstance(step, FileLoad):
+            key = (id(step._captured), step.source)
+            if key not in self.indices:
+                self.indices[key] = len(self.values)
+                self.values.append(_Load(source=step.source, call=step._captured))
+        else:
+            applied = step._captured if isinstance(step, Recipe) else step
+            key = (id(applied.operation), applied.execution)
+            if key not in self.indices:
+                self.indices[key] = len(self.values)
+                self.values.append(
+                    _Call(
+                        operation=applied.operation, options=applied.execution.as_dict()
+                    )
+                )
+        return self.indices[key]
+
+
+class RecordedHistory(_Record):
+    """Portable ancestry with no live entries, array owners or future recipes."""
+
+    kind: typing.Literal["recorded"] = "recorded"
+    roots: dict[_Id, str]
+    calculations: list[_Call | _Load]
+    revisions: dict[_Id, _RecordedRevision]
+    # Presentation only. The ordered edges above supply all input identities.
+    input_names: dict[_Id, dict[str, str]] = pydantic.Field(default_factory=dict)
+
+    @classmethod
+    def capture(
+        cls,
+        records: tuple[DataRevision, ...],
+        roots: Mapping[str, str],
+        *,
+        input_names: Mapping[str, dict[str, str]] | None = None,
+    ) -> typing.Self:
+        calls = _Calculations()
+        revisions = {
+            item.revision_id: _RecordedRevision.capture(item, calls) for item in records
+        }
+        return cls(
+            roots=dict(roots),
+            calculations=calls.values,
+            revisions=revisions,
+            input_names=dict(input_names or {}),
+        )
+
+    def revision(self, key: str) -> DataRevision:
+        saved = self.revisions.get(key)
+        if saved is None:
+            raise ValueError(f"Missing recorded revision {key!r}")
+        index = saved.calculation
+        if index is not None and index >= len(self.calculations):
+            raise ValueError("Missing recorded calculation")
+        step = None if index is None else self.calculations[index]
+        producer: Application | FileLoad | None
+        if isinstance(step, _Call):
+            if _operation_is(step.operation, "script_code"):
+                raise ValueError("A recorded calculation cannot contain a script")
+            producer = saved.application(step)
+        else:
+            if saved.operands or saved.origins:
+                raise ValueError("A recorded source cannot have operands")
+            if isinstance(step, _Load):
+                if saved.backing is not None and saved.backing.path != step.source.path:
+                    raise ValueError("File version refers to a different path")
+                producer = FileLoad(step.source, step.call)
+            else:
+                producer = None
+        return DataRevision(key, producer, False, saved.backing)
+
+    def lineage(self, root: str) -> tuple[DataRevision, ...]:
+        return recorded_ancestry((root,), self.revision)
+
+    def source_names(self, lineage: tuple[DataRevision, ...]) -> dict[str, str]:
+        """Allocate one notebook name per distinct external input."""
+        names: dict[str, str] = {}
+        preferred: dict[str, str] = {}
+        for row in reversed(lineage):
+            if isinstance(row.producer, Application):
+                for slot, parent in row.producer.inputs:
+                    name = self.input_names.get(row.revision_id, {}).get(slot)
+                    if name is not None and name != slot:
+                        preferred[parent] = name
+                    elif slot == "data" and row.revision_id in preferred:
+                        preferred.setdefault(parent, preferred[row.revision_id])
+        external = {
+            row.revision_id
+            for row in lineage
+            if row.producer is None
+            or (isinstance(row.producer, FileLoad) and row.backing is None)
+        }
+        for row in lineage:
+            if not isinstance(row.producer, Application):
+                continue
+            for slot, key in row.producer.inputs:
+                if key not in external or key in names:
+                    continue
+                name = preferred.get(key, slot)
+                candidate = name
+                n = 2
+                while candidate in names.values():
+                    candidate = f"{name}_{n}"
+                    n += 1
+                names[key] = candidate
+        for key in external - names.keys():
+            names[key] = self.roots[key]
+        return names
+
+    def bind_inputs(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+        """Attach the shared portable table to the selected workflow's inputs."""
+        recorded_ancestry(self.roots, self.revision)
+        payload = self.model_dump(mode="json")
+
+        def attach(current: ToolProvenanceSpec) -> ToolProvenanceSpec:
+            inputs = []
+            for item in current.replay_inputs:
+                key = item.producer_revision_id
+                if key is not None and key in self.roots:
+                    previous = {**payload, "roots": {key: self.roots[key]}}
+                    item = item.model_copy(
+                        update={
+                            "provenance_spec": previous,
+                            "provenance_from_revision": False,
+                        }
+                    )
+                elif (
+                    item.provenance_spec
+                    and item.provenance_spec.get("kind") != "recorded"
+                ):
+                    nested = item.parsed_provenance_spec()
+                    if nested is not None:
+                        item = item.model_copy(
+                            update={
+                                "provenance_spec": attach(nested).model_dump(
+                                    mode="json"
+                                )
+                            }
+                        )
+                inputs.append(item)
+            return current.with_replay_inputs(inputs)
+
+        return attach(spec)
+
+    def as_spec(self) -> ToolProvenanceSpec:
+        """Expose the final operation through the public tool interface."""
+        if len(self.roots) != 1:
+            raise ValueError("An ImageTool needs one recorded result")
+        ((key, name),) = self.roots.items()
+        lineage = self.lineage(key)
+        result = lineage[-1].producer
+        if isinstance(result, FileLoad):
+            return RecordedSpec(
+                kind="script",
+                recording=self,
+                start_label="Load data from file",
+                active_name=name,
+            )
+        if not isinstance(result, Application):
+            raise TypeError("Expected a recorded calculation")
+        labels = self.input_names.get(key, {})
+        by_id = {row.revision_id: row for row in lineage}
+        payload = None
+        inputs = []
+        bindings = {}
+        for slot, parent in result.inputs:
+            label = labels.get(slot, slot)
+            previous = None
+            if by_id[parent].producer is not None:
+                # The public input API can ask for a producer independently.
+                # All immediate inputs share this table without expanding it.
+                if payload is None:
+                    payload = self.model_dump(mode="json")
+                previous = {
+                    **payload,
+                    "roots": {parent: by_id[parent].history_output_name or label},
+                }
+            inputs.append(
+                ScriptInput(
+                    name=label,
+                    revision_id=parent,
+                    resolved_revision_id=parent,
+                    follow_source=False,
+                    data_role=result.origin(slot).role,
+                    provenance_spec=previous,
+                )
+            )
+            if slot != "data":
+                bindings[slot] = label
+        return RecordedSpec(
+            kind="script",
+            recording=self,
+            start_label=result.operation.derivation_label(),
+            active_name=name,
+            steps=(
+                ReplayStep(
+                    operation=result.operation,
+                    input_bindings=bindings,
+                    execution=result.local_execution,
+                ),
+            ),
+            script_inputs=tuple(inputs),
+            primary_input=inputs[0].name,
+        )
+
+
+class RecordedSpec(ToolProvenanceSpec):
+    """A detached public view. Only the recorded document goes to disk."""
+
+    recording: RecordedHistory | None = pydantic.Field(exclude=True)
+
+    @pydantic.model_serializer(mode="wrap")
+    def _serialize(
+        self,
+        handler: pydantic.SerializerFunctionWrapHandler,
+        info: pydantic.SerializationInfo,
+    ) -> typing.Any:
+        if self.recording is None:
+            return handler(self)
+        return self.recording.model_dump(mode=info.mode)
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, typing.Any] | None = None,
+        deep: bool = False,
+    ) -> typing.Self:
+        # A caller that edits this public description is authoring a new spec.
+        return super().model_copy(
+            update={"recording": None, **update} if update else None, deep=deep
+        )
+
+    def display_code(self, *, parent_data: xr.DataArray | None = None) -> str | None:
+        if self.recording is None:
+            return super().display_code(parent_data=parent_data)
+        from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
+        from erlab.interactive.imagetool._provenance._recorded_code import (
+            _emit_recorded_lineage,
+        )
+
+        ((key, name),) = self.recording.roots.items()
+        lineage = self.recording.lineage(key)
+        try:
+            return _emit_recorded_lineage(
+                lineage,
+                output_name=name,
+                source_names=self.recording.source_names(lineage),
+                verify_file=lambda row: row.backing is not None,
+            )
+        except ReplayGraphError:
+            return None
 
 
 class _Entry(_Record):
@@ -140,12 +436,7 @@ class GraphDocument(_Record):
         call = self.calculations[saved.calculation]
         if not isinstance(call, _Call):
             return None
-        return Application(
-            call.operation,
-            saved.operands,
-            ExecutionSettings.from_options(call.options),
-            origins=tuple(InputOrigin(*origin) for origin in saved.origins),
-        )
+        return saved.application(call)
 
     def history_applications(self, key: str) -> tuple[Application, ...]:
         """Read a saved step, edit group or display without a checkpoint or window."""
@@ -205,30 +496,9 @@ class GraphDocument(_Record):
     @classmethod
     def capture(cls, graph: ProvenanceGraph) -> typing.Self:
         """Describe the graph without opening or copying a scientific array."""
-        calculations: list[_Call | _Load] = []
-        calls: dict[tuple[int, ExecutionSettings | FileSource], int] = {}
+        calls = _Calculations()
         recipes: list[_Recipe] = []
         recipe_ids: dict[int, int] = {}
-
-        def calculation(step: Application | Recipe | FileLoad) -> int:
-            key: tuple[int, ExecutionSettings | FileSource]
-            if isinstance(step, FileLoad):
-                key = (id(step._captured), step.source)
-                if key not in calls:
-                    calls[key] = len(calculations)
-                    calculations.append(_Load(source=step.source, call=step._captured))
-            else:
-                applied = step._captured if isinstance(step, Recipe) else step
-                key = (id(applied.operation), applied.execution)
-                if key not in calls:
-                    calls[key] = len(calculations)
-                    calculations.append(
-                        _Call(
-                            operation=applied.operation,
-                            options=applied.execution.as_dict(),
-                        )
-                    )
-            return calls[key]
 
         def binding(value: Binding) -> _Bound:
             if isinstance(value, Follow):
@@ -255,7 +525,7 @@ class GraphDocument(_Record):
                 # it into an earlier step or pin with no window to consult.
                 recipes.append(
                     _Recipe(
-                        calculation=calculation(step),
+                        calculation=calls.index(step),
                         inputs=inputs,
                         source_slots=tuple(
                             item.slot
@@ -273,17 +543,11 @@ class GraphDocument(_Record):
             stored = graph._revisions[key]
             producer = stored.record.producer
             view = stored.display_filter
-            revisions[key] = _Revision(
+            revisions[key] = _Revision.capture(
+                stored.record,
+                calls,
                 producer_id=stored.producer_id,
-                calculation=None if producer is None else calculation(producer),
-                operands=producer.inputs if isinstance(producer, Application) else (),
                 recipe=recipe(stored.recipe),
-                origins=tuple(
-                    (item.slot, item.role, item.entry_id) for item in producer.origins
-                )
-                if isinstance(producer, Application)
-                else (),
-                backing=stored.record.backing,
                 retain_result=isinstance(producer, Application)
                 and stored.record.checkpointed,
                 view=None
@@ -291,7 +555,7 @@ class GraphDocument(_Record):
                 else _Filter(operation=view.operation, dims=view.input_dims),
             )
         return cls(
-            calculations=calculations,
+            calculations=calls.values,
             recipes=recipes,
             revisions=revisions,
             entries={

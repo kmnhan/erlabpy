@@ -45,6 +45,7 @@ from erlab._provenance._code import (
     _symbol_table_dependencies,
     _validate_script_replay_code,
 )
+from erlab._provenance._document import RecordedSpec
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -311,6 +312,10 @@ def _reserved_names_from_spec(
         visited.add(key)
         if current.active_name is not None:
             names.add(current.active_name)
+        if isinstance(current, RecordedSpec) and current.recording is not None:
+            for labels in current.recording.input_names.values():
+                names.update(labels.values())
+            continue
         for script_input in reversed(current.replay_inputs):
             names.add(script_input.name)
             if script_input.name in external or (
@@ -837,6 +842,7 @@ def _compile_replay_steps(
                     "context": context_key,
                     "legacy_parent_context": step.legacy_context is not None,
                     "operation": operation.model_dump(mode="json"),
+                    "options": step.execution.as_dict(),
                     "parent": current_key,
                 },
             ),
@@ -844,6 +850,7 @@ def _compile_replay_steps(
             parents=(current_key, context_key),
             payload={
                 "operation": operation,
+                "execution_settings": step.execution,
                 "legacy_parent_context": step.legacy_context is not None,
             },
         )
@@ -1127,6 +1134,17 @@ def _compile_spec(
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None:
         raise ReplayGraphError("Expected provenance spec")
+    if isinstance(parsed, RecordedSpec) and parsed.recording is not None:
+        from erlab.interactive.imagetool._provenance._recorded_code import (
+            _compile_recorded_history,
+        )
+
+        return _compile_recorded_history(
+            graph,
+            parsed.recording,
+            external_inputs=external_inputs,
+            allow_unresolved_inputs=allow_unresolved_inputs,
+        )
     parsed = parsed.as_bound_script()
     try:
         parsed._check_kind_fields()
@@ -1569,6 +1587,7 @@ def _compile_spec(
             )
             if pending_codes and (
                 preferred_name is not None
+                or step.execution.options
                 or getattr(operation, "op", None) == "extension_routine"
             ):
                 flush_script()
@@ -1629,6 +1648,7 @@ def _compile_spec(
                         "context": context_key,
                         "legacy_parent_context": step.legacy_context is not None,
                         "operation": operation.model_dump(mode="json"),
+                        "options": step.execution.as_dict(),
                         "parent": current_key,
                     },
                 ),
@@ -1637,6 +1657,7 @@ def _compile_spec(
                 payload={
                     "input_bindings": bound_input_keys,
                     "operation": operation,
+                    "execution_settings": step.execution,
                     "legacy_parent_context": step.legacy_context is not None,
                 },
             )

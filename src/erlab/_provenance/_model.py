@@ -108,6 +108,7 @@ from erlab._provenance._code import (
     _script_codes_output_name,
     _validate_active_name,
 )
+from erlab._provenance._settings import ExecutionSettings
 from erlab.extensions._models import _script_name_key, _validate_source_hash
 from erlab.utils._code import format_kwargs
 
@@ -2491,10 +2492,17 @@ class _LegacyReplayContext(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
 
 
+_EXECUTION_OPTIONS = pydantic.TypeAdapter(dict[str, bool | str])
+
+
 class ReplayStep(pydantic.BaseModel):
     """One operation in the canonical ordered durable replay pipeline."""
 
     operation: pydantic.SerializeAsAny[ToolProvenanceOperation]
+    # A step copied out of the graph keeps the options of that application.
+    execution: ExecutionSettings = pydantic.Field(
+        default=ExecutionSettings(), exclude_if=lambda settings: not settings.options
+    )
     input_bindings: dict[str, str] = pydantic.Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -2519,6 +2527,17 @@ class ReplayStep(pydantic.BaseModel):
     @classmethod
     def _validate_operation(cls, value: typing.Any) -> ToolProvenanceOperation:
         return parse_tool_provenance_operation(value)
+
+    @pydantic.field_validator("execution", mode="before")
+    @classmethod
+    def _parse_execution(cls, value: typing.Any) -> ExecutionSettings:
+        if isinstance(value, ExecutionSettings):
+            return value
+        return ExecutionSettings.from_options(_EXECUTION_OPTIONS.validate_python(value))
+
+    @pydantic.field_serializer("execution")
+    def _execution_options(self, value: ExecutionSettings) -> dict[str, bool | str]:
+        return value.as_dict()
 
     @pydantic.field_validator("input_bindings", mode="before")
     @classmethod
@@ -4468,6 +4487,10 @@ def parse_tool_provenance_spec(
         return None
     if isinstance(value, ToolProvenanceSpec):
         return value
+    if isinstance(value, dict) and value.get("kind") == "recorded":
+        from erlab._provenance._document import RecordedHistory
+
+        return RecordedHistory.model_validate(value).as_spec()
     return _normalize_legacy_concat_script(
         _normalize_script_code_operations(
             _normalize_legacy_display_script(ToolProvenanceSpec.model_validate(value))

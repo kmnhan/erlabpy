@@ -28,6 +28,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 from erlab._provenance._checkpoint import _read_versioned_file
+from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import (
     _capture_loader_file,
     _legacy_dataarray_selection,
@@ -209,12 +210,19 @@ class BaseImageTool(QtWidgets.QMainWindow):
 
     def _portable_provenance(
         self, spec: ToolProvenanceSpec | None
-    ) -> ToolProvenanceSpec | None:
+    ) -> ToolProvenanceSpec | RecordedHistory | None:
         manager = (
             self.slicer_area._manager_instance if self.slicer_area._in_manager else None
         )
-        if manager is not None and spec is not None:
-            return manager._provenance_revisions.portable_spec(spec)
+        if manager is not None:
+            target = manager.target_from_slicer_area(self.slicer_area)
+            if target is not None:
+                node = manager._node_for_target(target)
+                history = manager._operations.portable_history(node)
+                if history is not None:
+                    return history
+            if spec is not None:
+                return manager._provenance_revisions.portable_spec(spec)
         return spec
 
     def _provenance_code_trust_manifest(self) -> CodeTrustManifest:
@@ -294,7 +302,9 @@ class BaseImageTool(QtWidgets.QMainWindow):
     def to_dataset(self) -> xr.Dataset:
         return self._state_dataset(self._portable_provenance(self.provenance_spec))
 
-    def _state_dataset(self, spec: ToolProvenanceSpec | None) -> xr.Dataset:
+    def _state_dataset(
+        self, spec: ToolProvenanceSpec | RecordedHistory | None
+    ) -> xr.Dataset:
         data, state = self.slicer_area.persistence_data_and_state()
         name = data.name
         if name is None:
@@ -433,7 +443,12 @@ class BaseImageTool(QtWidgets.QMainWindow):
         new_tool = self.__class__(data.copy(deep=False), **kwargs)
         spec = self.provenance_spec
         if not kwargs.get("_in_manager"):
-            spec = self._portable_provenance(spec)
+            portable = self._portable_provenance(spec)
+            spec = (
+                portable.as_spec()
+                if isinstance(portable, RecordedHistory)
+                else portable
+            )
         new_tool.set_provenance_spec(
             spec, _code_trust=self._provenance_code_trust_for_copy()
         )

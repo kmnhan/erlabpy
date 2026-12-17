@@ -17,6 +17,7 @@ import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
+from erlab._provenance._document import RecordedSpec
 from erlab._provenance._graph import DisplayFilter
 from erlab._provenance._model import (
     DerivationEntry,
@@ -111,6 +112,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance import DataRevision
+    from erlab._provenance._settings import ExecutionSettings
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive._code_trust._core import CodeTrustEntry
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -803,12 +805,13 @@ class _ProvenanceEditController:
         fallback = item.parsed_provenance_spec()
         if fallback is None or fallback.kind not in {"file", "script"}:
             raise ReplayGraphError(f"{item.label} has no portable recorded provenance")
-        fallback = fallback.with_replay_inputs(
-            tuple(
-                _ProvenanceEditController._portable_script_input(nested)
-                for nested in fallback.replay_inputs
+        if not isinstance(fallback, RecordedSpec) or fallback.recording is None:
+            fallback = fallback.with_replay_inputs(
+                tuple(
+                    _ProvenanceEditController._portable_script_input(nested)
+                    for nested in fallback.replay_inputs
+                )
             )
-        )
         return item.model_copy(
             update={
                 "node_uid": None,
@@ -961,6 +964,8 @@ class _ProvenanceEditController:
             destination=node.uid,
             make_window=erlab.interactive.imagetool.ImageTool,
             output_name=spec.active_name or "derived",
+            execution=step.execution if step.execution.options else None,
+            input_names={"data": primary.name, **step.input_bindings},
         )
         return True
 
@@ -975,10 +980,7 @@ class _ProvenanceEditController:
         if live_steps is None and spec.replay_primary_input is not None:
             if (
                 source_manager_id == self._manager._manager_record.internal_id
-                and (
-                    node.has_source_binding
-                    or self._manager._operations.graph.has_recipe(node.uid)
-                )
+                and (node.has_source_binding or self._can_paste_native(node))
                 and self._paste_bound_transform(node, spec)
             ):
                 return
@@ -1023,8 +1025,20 @@ class _ProvenanceEditController:
         self._paste_structured_steps(
             node,
             operations,
+            executions=tuple(step.execution for step in replay_steps)
+            if any(step.execution.options for step in replay_steps)
+            else None,
             output_name=spec.active_name if live_steps is not None else None,
         )
+
+    def _can_paste_native(self, node: _ManagedWindowNode) -> bool:
+        """Keep an existing recipe or take the plain window as a new origin."""
+        if self._manager._operations.graph.has_recipe(node.uid):
+            return True
+        if node.parent_uid is not None:
+            return False
+        spec = node.passive_displayed_provenance_spec
+        return spec is None or (spec.kind == "full_data" and not spec.operations)
 
     def _paste_structured_steps(
         self,
@@ -1032,15 +1046,15 @@ class _ProvenanceEditController:
         operations: tuple[ToolProvenanceOperation, ...],
         *,
         output_name: str | None = None,
+        executions: tuple[ExecutionSettings, ...] | None = None,
     ) -> None:
-        graph = self._manager._operations.graph
-        if graph.has_recipe(node.uid) and all(
+        if self._can_paste_native(node) and all(
             not isinstance(operation, ExtensionRoutineOperation)
             and not provenance_operation_requires_code_trust(operation)
             for operation in operations
         ):
             self._manager._operations.paste_operations(
-                node.uid, operations, output_name=output_name
+                node.uid, operations, output_name=output_name, executions=executions
             )
             return
         if node.parent_uid is not None and node.displayed_source_spec is not None:
@@ -1056,7 +1070,18 @@ class _ProvenanceEditController:
             )
             return
 
-        local = full_data(*operations)
+        local = (
+            full_data(*operations)
+            if executions is None
+            else script(
+                start_label="Start from current ImageTool data",
+                active_name=output_name or "derived",
+                steps=tuple(
+                    ReplayStep(operation=op, execution=settings)
+                    for op, settings in zip(operations, executions, strict=True)
+                ),
+            )
+        )
         self._paste_detached_steps(
             node,
             local,

@@ -2305,6 +2305,134 @@ def _history_window(data):
     return itool(data, manager=False, execute=False)
 
 
+def test_selected_addition_uses_recorded_alignment(manager_context, monkeypatch):
+    left = xr.DataArray(
+        np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
+    )
+    right = (left + 10).assign_coords(x=[1, 2, 3])
+    with manager_context() as manager:
+        for scan in (left, right):
+            manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        with xr.set_options(arithmetic_join="outer"):
+            tools.itool(tools[0] + tools[1], manager=True, execute=False)
+            expected = left + right
+        with xr.set_options(arithmetic_join="inner"):
+            tools.itool(tools[0] + 100, manager=True, execute=False)
+            select_tools(manager, [2])
+            manager._update_info()
+            (row,) = _application_rows(manager)
+            select_metadata_rows(manager, [row])
+            manager._copy_selected_derivation_code()
+            clipboard = QtWidgets.QApplication.clipboard()
+            payload = manager_details_panel._provenance_step_clipboard_payload(
+                clipboard.mimeData()
+            )
+            assert payload is not None
+            copied = _exec_generated_code(
+                clipboard.text(), {"data": left, "other": right}
+            )
+            xr.testing.assert_identical(copied[payload.spec.active_name], expected)
+            manager.tree_view.clearSelection()
+            select_tools(manager, [3])
+            manager._update_info()
+            monkeypatch.setattr(
+                manager._provenance_edit_controller,
+                "_show_failed",
+                lambda _title, exc, **kwargs: pytest.fail(str(exc)),
+            )
+            manager._paste_provenance_steps_from_clipboard()
+            xr.testing.assert_identical(tools[3].data, expected + 100)
+            graph = manager._operations.graph
+            xr.testing.assert_identical(
+                graph.data(graph.refresh(tools[3].uid)), expected + 100
+            )
+
+
+@pytest.mark.parametrize("destination", ["calculated", "raw"])
+def test_paste_preserves_each_applications_options(
+    manager_context, monkeypatch, destination
+):
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
+    with manager_context() as manager:
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **kwargs: pytest.fail(str(exc)),
+        )
+        manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        with xr.set_options(keep_attrs=False):
+            result = tools[0].thin(z=2)
+        with xr.set_options(keep_attrs=True):
+            tools.itool(result.qsel.mean("x"), manager=True, execute=False)
+        select_tools(manager, [1])
+        manager._update_info()
+        rows = _application_rows(manager)
+        assert len(rows) == 2
+        select_metadata_rows(manager, rows)
+        _, payload = _replay_selected_copy(manager, scan)
+
+        if destination == "calculated":
+            tools.itool(tools[0] + 1, manager=True, execute=False)
+        else:
+            manager.add_imagetool(_history_window(scan + 1), show=False)
+        graph = manager._operations.graph
+        manager.tree_view.clearSelection()
+        with xr.set_options(keep_attrs="default"):
+            _paste_copied_steps(manager, 2, payload)
+            lineage = graph.recorded_lineage(graph.refresh(tools[2].uid))
+        assert [
+            record.producer.execution.as_dict()["keep_attrs"] for record in lineage[-2:]
+        ] == [False, True]
+        xr.testing.assert_identical(tools[2].data, (scan + 1).thin(z=2).qsel.mean("x"))
+
+
+def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
+    )
+    with manager_context() as manager:
+        for data in (scan, scan + 10):
+            manager.add_imagetool(_history_window(data), show=False)
+        tools = ToolsNamespace(manager)
+        offset = tools[1]
+        for _ in range(5):
+            offset = offset + offset
+        tools.itool(tools[0] + offset, manager=True, execute=False)
+        select_tools(manager, [2])
+        manager._update_info()
+        tree = manager.metadata_derivation_list
+        (row,) = [
+            index
+            for index, item in enumerate(metadata_items(tree))
+            if (
+                entry := item.data(
+                    0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
+                )
+            )
+            and entry.application_id
+            and not entry.script_input_path
+        ]
+        select_metadata_rows(manager, [row])
+        manager._copy_selected_derivation_code()
+        clipboard = QtWidgets.QApplication.clipboard()
+        raw = bytes(
+            clipboard.mimeData().data(
+                manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+            )
+        )
+        assert json.loads(raw)["version"] == 4
+        assert raw.count(b'"arithmetic"') == 6
+        payload = manager_details_panel._provenance_step_clipboard_payload(
+            clipboard.mimeData()
+        )
+        assert len(payload.steps) == 1
+        other = payload.spec.replay_inputs[1].parsed_provenance_spec()
+        copied = _exec_generated_code(other.display_code(), {"data": scan + 10})
+        xr.testing.assert_identical(copied[other.active_name], (scan + 10) * 32)
+
+
 def test_copy_concat_of_selected_thin_inputs(manager_context):
     scan = xr.DataArray(
         np.arange(12.0).reshape(2, 6),
@@ -3855,7 +3983,6 @@ def test_manager_paste_steps_starts_from_public_target_data(
         name="scan",
     )
     operations: tuple[ToolProvenanceOperation, ...]
-    displayed_expected: xr.DataArray
     if case == "nonuniform_attr":
         operations = (AssignAttrsOperation(attrs={"sample": "reference"}),)
         expected = operations[0].apply(data)
@@ -3879,7 +4006,6 @@ def test_manager_paste_steps_starts_from_public_target_data(
         data = data.expand_dims(a=[1.0], b=[2.0], c=[3.0])
         operations = (AssignAttrsOperation(attrs={"sample": "reference"}),)
         expected = operations[0].apply(data)
-    displayed_expected = expected.transpose(*data.dims, transpose_coords=True)
 
     with manager_context() as manager:
         tool = itool(data.copy(deep=True), manager=False, execute=False)
@@ -3901,7 +4027,8 @@ def test_manager_paste_steps_starts_from_public_target_data(
         )
 
         xr.testing.assert_identical(tool.slicer_area._data, expected)
-        xr.testing.assert_identical(tool.slicer_area.displayed_data, displayed_expected)
+        # A pasted transpose sets the calculation layout just as a live transpose does.
+        xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
         xr.testing.assert_identical(node.current_public_data(), expected)
         assert isinstance(node.info_text, str)
 

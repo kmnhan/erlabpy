@@ -69,7 +69,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance import DataRevision
-    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._document import GraphDocument, RecordedHistory
     from erlab._provenance._files import _LoadFunc
     from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import (
@@ -79,6 +79,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceSpec,
     )
     from erlab._provenance._records import HistoryStep
+    from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -161,6 +162,8 @@ class OperationTarget:
     destination: str | None
     make_window: Callable[[xr.DataArray], ImageTool]
     output_id: str | None = None
+    execution: ExecutionSettings | None = None
+    input_names: Mapping[str, str] | None = None
 
     def create(self, update: EvaluatedEntry) -> ImageTool:
         return self.make_window(protected_data(update.data))
@@ -173,6 +176,7 @@ class _Placement:
     output_name: str
     batch_label: str | None = None
     output_id: str | None = None
+    input_names: Mapping[str, str] | None = None
 
 
 @contextmanager
@@ -480,10 +484,24 @@ class _ManagedOperations:
         record = self.revisions.get(key)
         if record is None:
             raise ValueError("The accepted result is no longer available.")
+        if (history := self.portable_history(node)) is not None:
+            return self.graph.data(key), history.as_spec()
         spec = record.provenance_spec
         return self.revisions.resolve_data(key), (
             None if spec is None else self.revisions.portable_spec(spec)
         )
+
+    def portable_history(self, node: _ManagedWindowNode) -> RecordedHistory | None:
+        """Detach the source. The window saves its display filter separately."""
+        if self.current_history(node) is None:
+            return None
+        key = self.graph.source_revision(node.uid)
+        revision = self.graph.revision(key)
+        if revision.producer is None or (
+            isinstance(revision.producer, FileLoad) and revision.backing is None
+        ):
+            return None
+        return self.revisions.recorded_history({key: self.revisions.output_name(key)})
 
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
@@ -1254,6 +1272,7 @@ class _ManagedOperations:
         destination: str | None = None,
         make_window: Callable[[xr.DataArray], ImageTool] | None = None,
         output_name: str = "derived",
+        input_names: Mapping[str, str] | None = None,
     ) -> None:
         """Install an already calculated result through the usual graph transaction."""
         uid = destination if destination is not None else self.manager._next_node_uid()
@@ -1273,6 +1292,7 @@ class _ManagedOperations:
                 if make_window is not None
                 else None,
                 output_name,
+                input_names=input_names,
             )
             try:
                 self.graph.publish_calculation(
@@ -1288,19 +1308,24 @@ class _ManagedOperations:
         operations: tuple[ToolProvenanceOperation, ...],
         *,
         output_name: str | None,
+        executions: tuple[ExecutionSettings, ...] | None,
     ) -> None:
         """Use a copied workflow's name and keep the window name for plain steps."""
-        if output_name is None:
-            self.graph.append_operations(uid, operations, input_role="displayed")
-            return
-        node = self.manager._node_for_target(uid)
-        self._placements[uid] = _Placement(
-            None, None, output_name, output_id=node.output_id
-        )
+        if output_name is not None:
+            node = self.manager._node_for_target(uid)
+            self._placements[uid] = _Placement(
+                None, None, output_name, output_id=node.output_id
+            )
         try:
-            self.graph.append_operations(uid, operations, input_role="displayed")
+            with ExitStack() as rollback:
+                self._observe_source(self.manager._node_for_target(uid), rollback)
+                self.graph.append_operations(
+                    uid, operations, input_role="displayed", executions=executions
+                )
+                rollback.pop_all()
         finally:
-            self._placements.pop(uid, None)
+            if output_name is not None:
+                self._placements.pop(uid, None)
 
     def _replace_parent_bound_child(
         self,
@@ -1308,6 +1333,8 @@ class _ManagedOperations:
         operation: ToolProvenanceOperation,
         inputs: Mapping[str, Follow],
         output_name: str,
+        execution: ExecutionSettings | None,
+        input_names: Mapping[str, str] | None,
     ) -> None:
         """Retain an older child's explicit parent selection as earlier steps."""
         area = self.manager.get_imagetool(node.uid).slicer_area
@@ -1364,6 +1391,7 @@ class _ManagedOperations:
             calculation = CapturedCalculation(
                 operation,
                 tuple(operands),
+                execution,
                 source_slots=tuple(
                     slot for slot, b in inputs.items() if b.role == "source"
                 ),
@@ -1377,7 +1405,11 @@ class _ManagedOperations:
             ):
                 raise ValueError("An input changed. Try the transform again.")
             self.publish_calculation(
-                calculation, result, destination=node.uid, output_name=output_name
+                calculation,
+                result,
+                destination=node.uid,
+                output_name=output_name,
+                input_names=input_names,
             )
             rollback.pop_all()
         self.graph.set_auto(node.uid, enabled=auto)
@@ -1392,6 +1424,8 @@ class _ManagedOperations:
         destination: str | None = None,
         make_window: Callable[[xr.DataArray], ImageTool],
         output_name: str,
+        execution: ExecutionSettings | None = None,
+        input_names: Mapping[str, str] | None = None,
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
         if (
@@ -1403,11 +1437,22 @@ class _ManagedOperations:
         ):
             if then:
                 raise ValueError("Open this result in a new window.")
-            self._replace_parent_bound_child(node, operation, inputs, output_name)
+            self._replace_parent_bound_child(
+                node, operation, inputs, output_name, execution, input_names
+            )
             uid = destination
         else:
             (uid,) = self.submit_many(
-                [OperationTarget((operation, *then), inputs, destination, make_window)],
+                [
+                    OperationTarget(
+                        (operation, *then),
+                        inputs,
+                        destination,
+                        make_window,
+                        execution=execution,
+                        input_names=input_names,
+                    )
+                ],
                 placement=placement,
                 output_name=output_name,
             )
@@ -1454,7 +1499,9 @@ class _ManagedOperations:
             if placement == "nest" and destination is not None:
                 parents[uid] = destination
             operation, *steps = target.operations
-            recipes[uid] = Recipe.bind(operation, **target.inputs)
+            recipes[uid] = Recipe.bind(
+                operation, execution=target.execution, **target.inputs
+            )
             if steps:
                 following[uid] = steps
             label = None
@@ -1466,7 +1513,12 @@ class _ManagedOperations:
                     source_binding.entry_id
                 ).display_text
             placements[uid] = _Placement(
-                parents.get(uid), target.create, output_name, label, target.output_id
+                parents.get(uid),
+                target.create,
+                output_name,
+                label,
+                target.output_id,
+                target.input_names,
             )
 
         observed = []
@@ -1534,6 +1586,12 @@ class _ManagedOperations:
             if previous and (old or saved)
             else set()
         )
+        placement = self._placements.get(update.entry_id)
+        names = (
+            placement.input_names
+            if placement is not None and revision_id == update.revision.revision_id
+            else None
+        )
         selections = {}
         # Console expressions can outlive their windows. A group reads its
         # external operands in the first application.
@@ -1556,6 +1614,8 @@ class _ManagedOperations:
                     labels[slot] = label
                     continue
             name = label.name if label is not None else slot
+            if names is not None:
+                name = names.get(slot, name)
             uid = origin.entry_id
             node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
             if node is not None:

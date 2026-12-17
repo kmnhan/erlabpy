@@ -5313,6 +5313,10 @@ def test_standalone_history_loads_scan_after_source_window_closes(
     namespace = {}
     exec(code, namespace)  # noqa: S102
     xr.testing.assert_identical(namespace["thinned"], expected)
+    (scan + 10).to_netcdf(path, engine="h5netcdf")
+    assert tool.provenance_spec.display_code() is None
+    with pytest.raises(OSError, match="has changed"):
+        exec(code, {})  # noqa: S102
 
 
 def test_hidden_result_exports_source_history_after_inputs_close(

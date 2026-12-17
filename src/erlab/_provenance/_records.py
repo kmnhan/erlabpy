@@ -266,13 +266,20 @@ class Recipe:
 
     @classmethod
     def bind(
-        cls, operation: ToolProvenanceOperation, data: Binding, **inputs: Binding
+        cls,
+        operation: ToolProvenanceOperation,
+        data: Binding,
+        *,
+        execution: ExecutionSettings | None = None,
+        **inputs: Binding,
     ) -> Recipe:
         slots = operation.input_slots()
         if set(inputs) != set(slots):
             raise ValueError("Bindings must match the operation input slots")
         return cls(
-            operation, (("data", data), *((slot, inputs[slot]) for slot in slots))
+            operation,
+            (("data", data), *((slot, inputs[slot]) for slot in slots)),
+            execution=execution,
         )
 
 

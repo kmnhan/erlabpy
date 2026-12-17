@@ -19,6 +19,7 @@ from erlab._provenance._checkpoint import (
     _copy_checkpoint_metadata,
     checkpoint_data,
 )
+from erlab._provenance._document import RecordedHistory, RecordedSpec
 from erlab._provenance._graph import is_unary_group
 from erlab._provenance._model import (
     ReplayStep,
@@ -133,9 +134,9 @@ class _BoundProvenanceRevision:
 
 
 def _spec_revision_ids(spec: ToolProvenanceSpec | None) -> frozenset[str]:
-    return (
-        frozenset() if spec is None else _script_input_revision_ids(spec.replay_inputs)
-    )
+    if spec is None or (isinstance(spec, RecordedSpec) and spec.recording is not None):
+        return frozenset()
+    return _script_input_revision_ids(spec.replay_inputs)
 
 
 def _remap_provenance_revision_ids(
@@ -171,6 +172,8 @@ def _same_bound_provenance(
         if spec is None:
             return None
         payload = spec.model_dump(mode="json")
+        if payload["kind"] == "recorded":
+            return payload
         input_payloads = payload["script_inputs"]
         if spec.root_input is not None:
             input_payloads = [payload["root_input"], *input_payloads]
@@ -211,6 +214,8 @@ def _script_input_revision_ids(inputs: Iterable[ScriptInput]) -> frozenset[str]:
             ids.add(item.revision_id)
         if item.resolved_revision_id is not None:
             ids.add(item.resolved_revision_id)
+        if item.provenance_spec and item.provenance_spec.get("kind") == "recorded":
+            continue
         provenance = item.parsed_provenance_spec()
         if provenance is not None:
             pending.extend(provenance.replay_inputs)
@@ -913,29 +918,60 @@ class _ProvenanceRevisionStore:
     def input_history(self, item: ScriptInput) -> ToolProvenanceSpec | None:
         return item.resolved_provenance_spec(self.history_producer)
 
+    def recorded_history(self, roots: Mapping[str, str]) -> RecordedHistory:
+        graph = self._graph() if self._graph is not None else None
+        if graph is None:
+            raise ValueError("The operation graph is unavailable")
+        rows = graph.recorded_revisions(roots)
+        names = {}
+        for row in rows:
+            labels = self.input_labels(row.revision_id)
+            if labels:
+                names[row.revision_id] = {
+                    slot: label.name for slot, label in labels if label.name != slot
+                }
+        return RecordedHistory.capture(rows, roots, input_names=names)
+
     def portable_spec(
         self,
         spec: ToolProvenanceSpec,
         *,
         input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
         | None = None,
+        recorded_inputs: dict[str, str] | None = None,
     ) -> ToolProvenanceSpec:
         """Include referenced producers for a consumer outside this revision store."""
         resolve = input_provenance_resolver or self.input_producer
+        graph = self._graph() if self._graph is not None else None
 
         def expand(
             current: ToolProvenanceSpec, path: frozenset[str]
         ) -> ToolProvenanceSpec:
+            if isinstance(current, RecordedSpec) and current.recording is not None:
+                return current
             inputs = []
             for item in current.replay_inputs:
                 revision = item.producer_revision_id
                 if revision is not None and revision in path:
                     raise ValueError("Cycle in recorded input provenance")
-                producer = resolve(item)
-                if producer is not None:
-                    producer = expand(
-                        producer, path if revision is None else path | {revision}
-                    )
+                if (
+                    revision is not None
+                    and graph is not None
+                    and graph.has_revision(revision)
+                    and graph.revision(revision).producer is not None
+                ):
+                    name = self.output_name(revision)
+                    if recorded_inputs is not None:
+                        recorded_inputs[revision] = name
+                        inputs.append(item)
+                        continue
+                    producer = self.recorded_history({revision: name}).as_spec()
+                else:
+                    producer = resolve(item)
+                    if producer is not None:
+                        producer = expand(
+                            producer, path if revision is None else path | {revision}
+                        )
                 inputs.append(
                     item.model_copy(
                         update={
@@ -1106,8 +1142,10 @@ class _ProvenanceRevisionStore:
         *,
         replay_source_revision_id: str | None = None,
     ) -> ToolProvenanceSpec | None:
-        if spec is None:
-            return None
+        if spec is None or (
+            isinstance(spec, RecordedSpec) and spec.recording is not None
+        ):
+            return spec
         inputs = []
         for item in spec.replay_inputs:
             normalized = self.normalize_input(item)

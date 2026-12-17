@@ -32,7 +32,10 @@ from erlab.utils.misc import _is_valid_identifier
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    import xarray as xr
+
     from erlab._provenance import DataRevision
+    from erlab._provenance._document import RecordedHistory
     from erlab._provenance._model import ToolProvenanceSpec
 
 
@@ -122,6 +125,71 @@ def _notebook_name(name: str) -> str:
     return normalized
 
 
+def _add_application(
+    replay: ReplayGraph,
+    key: str,
+    producer: Application,
+    *,
+    final: bool,
+    keys: Mapping[str, str] | None = None,
+) -> None:
+    (_, primary), *others = producer.inputs
+    if keys is not None:
+        primary = keys[primary]
+        others = [(slot, keys[parent]) for slot, parent in others]
+    if producer.is_source_view and not final:
+        replay.add_node(key, "relay", parents=(primary,))
+        return
+    # The code emitter takes both the receiver and its source context.
+    replay.add_node(
+        key,
+        "operation",
+        parents=(primary, primary, *(source for _, source in others)),
+        payload={
+            "operation": producer.operation,
+            "execution_settings": producer.local_execution,
+            "input_bindings": tuple(others),
+        },
+    )
+
+
+def _compile_recorded_history(
+    replay: ReplayGraph,
+    history: RecordedHistory,
+    *,
+    external_inputs: Mapping[str, xr.DataArray] | None,
+    allow_unresolved_inputs: bool,
+) -> str:
+    """Compile a detached table in one pass, without opening any file."""
+    (root,) = history.roots
+    lineage = history.lineage(root)
+    names = history.source_names(lineage)
+    keys: dict[str, str] = {}
+    # A document supplied as a script operand has a private namespace.
+    prefix = f"recorded:{len(replay.nodes)}"
+    for row in lineage:
+        revision = row.revision_id
+        key = keys[revision] = f"{prefix}:{revision}"
+        producer = row.producer
+        if isinstance(producer, Application):
+            _add_application(replay, key, producer, final=revision == root, keys=keys)
+        elif isinstance(producer, FileLoad) and row.backing is not None:
+            _add_recorded_file(replay, key, producer, row.backing)
+        else:
+            name = _notebook_name(names[revision])
+            if external_inputs is not None and name in external_inputs:
+                replay.add_node(
+                    key, "live_input", payload={"data": external_inputs[name]}
+                )
+            elif replay.display:
+                replay.add_node(key, "external_input", payload={"name": name})
+            elif allow_unresolved_inputs:
+                replay.add_node(key, "live_input", payload={"data": None})
+            else:
+                raise ReplayGraphError(f"Supply the recorded input {name!r}")
+    return keys[root]
+
+
 def _emit_recorded_lineage(
     lineage: tuple[DataRevision, ...],
     *,
@@ -165,22 +233,7 @@ def _emit_recorded_lineage(
         elif producer is None and watched_sources and key in watched_sources:
             _add_watched_source(replay, key, watched_sources[key])
         elif isinstance(producer, Application):
-            (_, primary), *others = producer.inputs
-            if producer.is_source_view and key != revision_id:
-                # Crossing an editor boundary does not change the input values.
-                replay.add_node(key, "relay", parents=(primary,))
-                continue
-            # The code emitter takes both the receiver and its source context.
-            replay.add_node(
-                key,
-                "operation",
-                parents=(primary, primary, *(source for _, source in others)),
-                payload={
-                    "operation": producer.operation,
-                    "execution_settings": producer.local_execution,
-                    "input_bindings": tuple(others),
-                },
-            )
+            _add_application(replay, key, producer, final=key == revision_id)
         elif isinstance(producer, FileLoad):
             unavailable = (
                 f"Supply a notebook name for checkpointed revision {key!r} "

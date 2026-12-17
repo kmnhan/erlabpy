@@ -1312,6 +1312,113 @@ def _replay_console_result(monkeypatch, manager, index, **inputs):
     return _exec_generated_code(code, inputs)[manager._operations.output_name(uid)]
 
 
+def test_standalone_console_preserves_alignment(manager_context, qtbot, monkeypatch):
+    left = xr.DataArray(
+        np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
+    )
+    right = (left + 10).assign_coords(x=[1, 2, 3])
+    with manager_context() as manager:
+        tools = manager_console.ToolsNamespace(manager)
+        for scan in (left, right):
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        with xr.set_options(arithmetic_join="outer"):
+            expected = left + right
+            result = tools[0] + tools[1]
+        with xr.set_options(arithmetic_join="inner"):
+            tools.itool(result, manager=True, execute=False)
+            xr.testing.assert_identical(tools[2].data, expected)
+            xr.testing.assert_identical(
+                _replay_console_result(monkeypatch, manager, 2), expected
+            )
+            saved = manager.get_imagetool(2).to_dataset()
+
+    restored = erlab.interactive.imagetool.ImageTool.from_dataset(saved)
+    qtbot.addWidget(restored)
+    spec = restored.provenance_spec
+    with xr.set_options(arithmetic_join="inner"):
+        inputs = {"data": left, "other": right}
+        namespace = _exec_generated_code(spec.display_code(), inputs)
+        xr.testing.assert_identical(
+            _execution.replay_script_provenance(spec, inputs), expected
+        )
+    xr.testing.assert_identical(namespace[spec.active_name], expected)
+
+
+def test_console_copy_uses_saved_scan_after_file_changes(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}, name="scan"
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        tools = manager_console.ToolsNamespace(manager)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
+        path.unlink()
+        copied = []
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["original"] = tools.checkpoint(key)
+            return "original"
+
+        monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *args: None)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._set_metadata_node(manager._node_for_target(1))
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", lambda *_: None)
+        manager._copy_full_derivation_code()
+        assert not copied
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        manager._copy_full_derivation_code()
+        assert len(copied) == 1
+        assert str(path) not in copied[0]
+        xr.testing.assert_identical(inputs["original"], scan)
+        output = manager._operations.output_name(tools[1].uid)
+        xr.testing.assert_identical(
+            _exec_generated_code(copied[0], inputs)[output], scan + 1
+        )
+
+
+def test_standalone_console_shared_operands(manager_context, qtbot):
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = manager_console.ToolsNamespace(manager)
+        result = tools[0]
+        for _ in range(9):
+            result = result + result
+        tools.itool(result, manager=True, execute=False)
+        saved = manager.get_imagetool(1).to_dataset()
+
+    encoded = "".join(str(val) for val in saved.attrs.values())
+    assert encoded.count('"arithmetic"') == 9
+    restored = erlab.interactive.imagetool.ImageTool.from_dataset(saved)
+    qtbot.addWidget(restored)
+    spec = restored.provenance_spec
+    code = spec.display_code()
+    assert code.count(" + ") == 9
+    namespace = _exec_generated_code(code, {"data": scan})
+    xr.testing.assert_identical(namespace[spec.active_name], scan * 512)
+    xr.testing.assert_identical(
+        _execution.replay_script_provenance(spec, {"data": scan}), scan * 512
+    )
+    second_save = restored.to_dataset()
+    assert (
+        "".join(str(val) for val in second_save.attrs.values()).count('"arithmetic"')
+        == 9
+    )
+
+
 def test_manager_console_bare_expression_opens_provenance_root(
     qtbot,
     manager_context: Callable[
