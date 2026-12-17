@@ -2959,7 +2959,7 @@ class Fit2DTool(Fit1DTool):
                 item.data_role,
                 item.source_spec,
             )
-            for item in self._script_inputs
+            for item in self._fit_script_inputs
         ]
         return json.dumps((self.primary_input, inputs), sort_keys=True)
 
@@ -4115,7 +4115,7 @@ class Fit2DTool(Fit1DTool):
         provenance = self._build_script_provenance(
             Fit1DTool.COPY_PROVENANCE,
             data=None,
-            script_inputs=self._script_inputs,
+            script_inputs=self._fit_script_inputs,
             primary_input=primary,
         )
         if provenance is None:
@@ -4618,7 +4618,7 @@ class Fit2DTool(Fit1DTool):
             start_label="Start from current fit-tool input data",
             seed_code=seed_code,
             active_name=assign,
-            script_inputs=self.script_inputs,
+            script_inputs=self._fit_script_inputs,
         )
 
     def _model_fit_provenance(self, model_fit: ModelFitOperation) -> ToolProvenanceSpec:
@@ -4652,7 +4652,7 @@ class Fit2DTool(Fit1DTool):
                 start_label="Start from current fit-tool input data",
                 seed_code=seed_code,
                 active_name=assign,
-                script_inputs=self.script_inputs,
+                script_inputs=self._fit_script_inputs,
             )
         return recipe(
             *(ReplayStep(operation=operation) for operation in operations[:-1]),
@@ -4662,7 +4662,7 @@ class Fit2DTool(Fit1DTool):
             ),
             start_label="Start from current fit-tool input data",
             active_name=assign,
-            script_inputs=self.script_inputs,
+            script_inputs=self._fit_script_inputs,
             primary_input=input_name,
         )
 

@@ -25,7 +25,7 @@ from qtpy import PYSIDE6, QtCore, QtWidgets
 
 import erlab
 import erlab.interactive._fit2d as fit2d_module
-from erlab._provenance._model import ScriptInput, script
+from erlab._provenance._model import ScriptInput, parse_tool_provenance_spec, script
 from erlab._provenance._operations import ModelFitOperation, ScriptCodeOperation
 from erlab.interactive import _fit1d as fit1d_module
 from erlab.interactive._code_trust import (
@@ -5689,6 +5689,52 @@ def test_fit2d_parameter_output_provenance_preserves_standalone_data_name(
     actual = namespace[spec.active_name]
     assert isinstance(actual, xr.DataArray)
     xr.testing.assert_allclose(actual, values)
+
+
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+@pytest.mark.parametrize("stack", [False, True], ids=["fit1d", "fit2d"])
+def test_refit_after_update_records_replacement_for_curves_and_parameters(
+    qtbot, stack
+) -> None:
+    x = np.linspace(-1.0, 1.0, 21)
+    scan = xr.DataArray(
+        np.stack([1 + x + 0.1 * x**2, 2 + 3 * x + 0.01 * x**2]),
+        coords={"scan": [0.0, 1.0], "x": x},
+    )
+    if not stack:
+        scan = scan.isel(scan=0, drop=True)
+    model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    tool = erlab.interactive.ftool(scan, model=model, data_name="data", execute=False)
+    qtbot.addWidget(tool)
+    original = ScriptInput(name="data", revision_id="original")
+    replacement = ScriptInput(name="data", revision_id="replacement")
+    tool.set_script_inputs((original,), primary_input="data")
+    tool.refit_on_source_update_check.setChecked(True)
+    if stack:
+        tool._set_current_index(0)
+        tool.y_max_spin.setValue(0)
+    assert tool._run_fit()
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+
+    updated = scan * 3
+    assert tool._apply_inputs({"data": updated}, (replacement,)) is False
+    assert tool.script_inputs == (original,)
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    assert tool.script_inputs == (replacement,)
+    curve = parse_tool_provenance_spec(
+        tool.figure_fit_source_snapshot().provenance_spec
+    )
+    assert curve.script_inputs == (replacement,)
+    if stack:
+        preview = tool._graph_preview()
+        assert preview.spec is not None
+        assert preview.spec.script_inputs == (replacement,)
+        code = preview.spec.display_code()
+        replay = _exec_generated_code(code, data=updated)["fit_parameters"]
+        xr.testing.assert_allclose(replay, preview.data)
+        np.testing.assert_allclose(
+            erlab.analysis.fit.select_parameter(replay, "c1"), [3.0]
+        )
 
 
 def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None:

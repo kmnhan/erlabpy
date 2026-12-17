@@ -43,7 +43,7 @@ if typing.TYPE_CHECKING:
     import lmfit
     import varname
 
-    from erlab._provenance._model import ToolProvenanceSpec
+    from erlab._provenance._model import ScriptInput, ToolProvenanceSpec
     from erlab.interactive._figurecomposer._fit_sources import (
         FigureFitParameterSourceSnapshot,
         FigureFitSourceSnapshot,
@@ -5331,9 +5331,19 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             module=f"{data_name}.xlm",
         )
 
+    @property
+    def _fit_script_inputs(self) -> tuple[ScriptInput, ...]:
+        """Return the revisions that supplied the data being fitted."""
+        # Refit after update starts the worker before the refresh commits.
+        pending = self._pending_input_transaction
+        return self._script_inputs if pending is None else pending.script_inputs
+
     def _figure_fit_provenance(self) -> ToolProvenanceSpec | None:
-        return self._resolve_script_provenance(
-            Fit1DTool.COPY_PROVENANCE, flush_deferred_restore=False
+        return self._build_script_provenance(
+            Fit1DTool.COPY_PROVENANCE,
+            data=None,
+            script_inputs=self._fit_script_inputs,
+            primary_input=self._primary_input,
         )
 
     def _capture_figure_fit_metadata(self, result_ds: xr.Dataset) -> None:
