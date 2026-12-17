@@ -3725,79 +3725,35 @@ def test_root_imagetool_repeated_history_changes_mark_state_dirty_once(
         assert modified_calls == [True]
 
 
-def test_remove_imagetool_removes_childtools() -> None:
-    uid = "child-uid-0"
-    removed_uids: list[str] = []
-    removed_rows: list[int] = []
-    refresh_calls: list[None] = []
-    cleared_dependency_uids: list[str] = []
-    closed_graph_uids: list[str] = []
-    canceled_node_change_uids: list[str] = []
-    nodes_at_checkpoint_cleanup: list[set[str]] = []
+def test_remove_imagetool_removes_childtools(manager_context) -> None:
+    data = xr.DataArray(np.ones((3, 4)), dims=("x", "y"))
+    with manager_context() as manager:
+        parent = itool(data, manager=False, execute=False)
+        manager.add_imagetool(parent, show=False)
+        root = manager._node_for_target(0)
+        child_uid = manager.add_imagetool_child(
+            itool(data, manager=False, execute=False),
+            0,
+            source_spec=full_data(),
+            show=False,
+        )
+        manager._operations.observe(root)
+        graph = manager._operations.graph
+        assert root.uid in graph
+        assert graph.checkpoint_ids
+        assert manager._provenance_revisions.revision_ids
+        assert child_uid in manager._tool_graph.nodes
+        assert manager.tree_view.model().rowCount() == 1
 
-    class _DummyWrapper:
-        def __init__(self):
-            self.uid = "root-uid-0"
-            self._childtool_indices = [uid]
-            self.workspace_link_key = None
-            self.disposed = False
-            self.deleted = False
-
-        def dispose(self):
-            self.disposed = True
-            return True
-
-        def deleteLater(self):
-            self.deleted = True
-
-    wrapper = _DummyWrapper()
-    tool_graph = _ManagerToolGraph()
-    tool_graph.root_wrappers[0] = wrapper
-    tool_graph.nodes[wrapper.uid] = wrapper
-    manager = types.SimpleNamespace(
-        _tool_graph=tool_graph,
-        _workspace_controller=types.SimpleNamespace(
-            local_provenance_change=contextlib.nullcontext,
-            _discard_unreachable_provenance_revisions=lambda: (
-                nodes_at_checkpoint_cleanup.append(set(tool_graph.nodes))
-            ),
-        ),
-        _bulk_remove_depth=0,
-        _cancel_managed_node_change=canceled_node_change_uids.append,
-        _operations=types.SimpleNamespace(removed=closed_graph_uids.append),
-        _mark_removed_subtree_dirty=lambda _uid: None,
-        _mark_singleton_workspace_link_groups_dirty=lambda _link_keys: None,
-        _remove_uid_target=lambda child_uid, **_kwargs: (
-            removed_uids.append(child_uid) or {child_uid}
-        ),
-        _refresh_dependency_dependents=lambda _uid: None,
-        _figure_workflows=types.SimpleNamespace(
-            _refresh_figure_source_controls=lambda: refresh_calls.append(None)
-        ),
-        _dependency_tracker=types.SimpleNamespace(
-            clear_uid=cleared_dependency_uids.append
-        ),
-        _workspace_state=types.SimpleNamespace(
-            closing_document=False,
-            loading_depth=0,
-        ),
-        tree_view=types.SimpleNamespace(
-            imagetool_removed=lambda index: removed_rows.append(index)
-        ),
-    )
-
-    assert ImageToolManager._remove_imagetool(manager, 0, preflight=False)
-    assert removed_uids == [uid]
-    assert removed_rows == [0]
-    assert refresh_calls == [None]
-    assert closed_graph_uids == [wrapper.uid]
-    assert cleared_dependency_uids == [wrapper.uid]
-    assert canceled_node_change_uids == [wrapper.uid]
-    assert nodes_at_checkpoint_cleanup == [set()]
-    assert wrapper.disposed
-    assert wrapper.deleted
-    assert manager._tool_graph.root_wrappers == {}
-    assert manager._tool_graph.nodes == {}
+        assert manager._remove_imagetool(0, preflight=False)
+        assert not manager._tool_graph.nodes
+        assert not manager._tool_graph.root_wrappers
+        assert manager.tree_view.model().rowCount() == 0
+        assert not manager._dependency_tracker.dependent_uids(root.uid)
+        assert not manager._pending_node_changes
+        assert not graph.entry_ids
+        assert not graph.checkpoint_ids
+        assert not manager._provenance_revisions.revision_ids
 
 
 def test_remove_imagetools_deduplicates_explicit_child_uids() -> None:
