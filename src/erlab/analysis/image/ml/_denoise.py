@@ -19,6 +19,8 @@ import numpy as np
 import scipy
 import xarray as xr
 
+import erlab
+
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterator, Mapping
 
@@ -226,10 +228,8 @@ def _output_coordinates(
         else:
             coords[name] = coord.copy(deep=True)
     if dropped:
-        # stacklevel=3 points at the caller of denoise().
-        warnings.warn(
-            "Dropped auxiliary coordinates on resized axes: " + ", ".join(dropped),
-            stacklevel=3,
+        erlab.utils.misc.emit_user_level_warning(
+            "Dropped auxiliary coordinates on resized axes: " + ", ".join(dropped)
         )
     return coords
 
