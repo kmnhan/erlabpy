@@ -5379,3 +5379,50 @@ def test_refresh_rebases_earlier_steps_on_current_inputs(graph):
         assert len(lineage) == n + 3
         assert set(GraphDocument.capture(graph).revisions) == lineage
         assert graph.checkpoint_ids == {source, key}
+
+
+@pytest.mark.parametrize("read_from", ["record", "document"])
+def test_loader_arguments_are_isolated_from_history_and_reload(file_graph, read_from):
+    from erlab._provenance._document import GraphDocument
+
+    graph, _, load, _ = file_graph
+    key = graph.derive("scan", load)
+    if read_from == "record":
+        call = graph.recorded_load(key).call
+    else:
+        document = GraphDocument.capture(graph)
+        call = document.calculations[document.revisions[key].calculation].call
+    call.kwargs["engine"] = "scipy"
+    assert graph.recorded_load(key).call.kwargs == {"engine": "h5netcdf"}
+    xr.testing.assert_identical(graph.data(graph.reload("scan")), xr.DataArray([1, 2]))
+
+
+def test_workspace_document_owns_its_operation_settings(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import AssignAttrsOperation
+
+    graph.add_source("scan", xr.DataArray([1, 2], dims="x"))
+    key = graph.derive(
+        "out", Recipe.bind(AssignAttrsOperation(attrs={"kind": "raw"}), Follow("scan"))
+    )
+    shown = graph.set_display_operation("out", AssignAttrsOperation(attrs={"view": 1}))
+    document = GraphDocument.capture(graph)
+    restored = ProvenanceGraph()
+    document.restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    document.calculations[document.revisions[key].calculation].operation.attrs.clear()
+    document.calculations[document.revisions[shown].calculation].operation.attrs.clear()
+    document.revisions[shown].view.operation.attrs.clear()
+    for owner in (graph, restored):
+        assert owner.revision(key).producer.operation.attrs == {"kind": "raw"}
+        assert owner.revision(shown).producer.operation.attrs == {"view": 1}
+        assert owner.display_filter_for_edit("out", shown).operation.attrs == {
+            "view": 1
+        }
+        assert owner.data(owner.refresh("out")).attrs == {"kind": "raw", "view": 1}

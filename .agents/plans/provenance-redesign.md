@@ -11,8 +11,11 @@ the first migration of the supported Manager workflows. Independent review
 of [PR #682](https://github.com/kmnhan/erlabpy/pull/682) at `bea13844e`
 found differences between the recorded calculation, the exported Python
 and the arrays retained by the Manager. The [six follow-up phases](#native-graph-ownership)
-address these differences. The [ownership rules](#ownership-after-migration)
-supersede the earlier migration notes.
+address these differences. A second review at `b2bef41bd` found six
+remaining failures when a script consumes graph data, a reader changes
+inputs or a batch fails. The [mixed workflow plan](#native-inputs-to-scripts)
+and [ownership rules](#ownership-after-migration) supersede the earlier
+migration notes.
 Use the [workflow evidence](#workflow-coverage), the
 [developer guide](../../docs/source/contributing/imagetool-transforms.md)
 and the [new performance measurements](#measurements-for-the-six-follow-up-phases).
@@ -28,6 +31,52 @@ result. A recipe selects inputs for the next update. For example, changing
 the target grid of Interpolate with Auto off leaves the displayed values
 and Copy Full Code on the original grid. Refresh uses the new grid.
 Moving the result in the tree does not choose either grid.
+
+## Native inputs to scripts
+
+Python can consume a native result at a particular revision. In the Manager,
+the script names that revision. A portable file contains the selected
+revisions and their ancestors in a single table. The script owns the Python
+that the user supplied. The graph owns every native step, including the
+original file version. An alias names an input and a live binding controls
+its next update. Neither can change the recorded calculation.
+
+### Implementation and checks
+
+1. **Tests and isolated snapshots.** Reproduce the failures before changing
+   each path. Mutate a returned loader argument and an operation in a saved
+   document. Check the accepted result, exported history and next recipe.
+   Isolate mutable settings once per snapshot. Keep scientific buffers shared.
+2. **Input identity.** Bind scripts to native revision IDs. Keep a separate
+   resolved revision when the input has a selection. Use the recorded edges
+   for labels, dependencies, code review and extension discovery. Reserve
+   the public description of a step for readers that need that interface.
+3. **Replay and export.** Compile all referenced roots in the same replay
+   graph. Keep each ordered slot and one calculation per shared revision.
+   After nine self-additions and a Python step, find the file through ten
+   distinct native revisions. Check file versions in mixed Python, rebuild
+   a stored script twice and verify both portable and clipboard export.
+4. **Publication.** Keep all installations reversible through the last
+   approval and file check. Commit the affected references together. Then
+   notify observers and run Auto. Inject a failure during installation,
+   manifest finalization and UI refresh. Repeat with a batch of scripts,
+   a batch of native steps and a mixed batch. Check retry in each case.
+5. **Reader lifetime.** Replace the retained input set of each owner when
+   its new binding takes effect. A rejected update must keep the old inputs.
+   Six scan changes and a hundred repeated updates must each leave only the
+   current scan and result when the last independent reader releases its
+   old data. Check a second reader, closed inputs and lazy workspace restore.
+6. **File consistency and retirement.** Compare each new read with the
+   version already accepted for that path in the command. Reject a batch
+   if the file changes between reads. Preserve independent selections and
+   explicit historical pins. Remove redundant projections and global reader
+   cleanup from routine updates. Repeat the released workspace and mixed
+   workflow checks under both Qt bindings and measure the affected work.
+
+Keep readers for released workspaces and clipboards, the public tool API,
+stored Python and its approval records. Keep a checkpoint when a released
+file cannot identify the original calculation. Update schema 8 and clipboard
+version 4 directly. No intermediate development format requires a reader.
 
 ## Native graph ownership
 

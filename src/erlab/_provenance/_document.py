@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import typing
 import uuid
 from graphlib import TopologicalSorter
@@ -145,6 +146,9 @@ class _Calculations:
     """Share captured settings between results and future recipes."""
 
     def __init__(self) -> None:
+        # A document can be edited after capture. Copy a shared setting once,
+        # including filters that also appear as recorded calculations.
+        self.memo: dict[int, typing.Any] = {}
         self.values: list[_Call | _Load] = []
         self.indices: dict[tuple[int, ExecutionSettings | FileSource], int] = {}
 
@@ -154,7 +158,12 @@ class _Calculations:
             key = (id(step._captured), step.source)
             if key not in self.indices:
                 self.indices[key] = len(self.values)
-                self.values.append(_Load(source=step.source, call=step._captured))
+                self.values.append(
+                    _Load(
+                        source=step.source,
+                        call=copy.deepcopy(step._captured, self.memo),
+                    )
+                )
         else:
             applied = step._captured if isinstance(step, Recipe) else step
             key = (id(applied.operation), applied.execution)
@@ -162,7 +171,8 @@ class _Calculations:
                 self.indices[key] = len(self.values)
                 self.values.append(
                     _Call(
-                        operation=applied.operation, options=applied.execution.as_dict()
+                        operation=copy.deepcopy(applied.operation, self.memo),
+                        options=applied.execution.as_dict(),
                     )
                 )
         return self.indices[key]
@@ -321,9 +331,7 @@ class RecordedHistory(_Record):
         rows = list(self.lineage(key))
         settings = execution or ExecutionSettings.capture()
         for operation in operations:
-            applied = Application(
-                operation.model_copy(deep=True), (("data", key),), settings
-            )
+            applied = Application(operation, (("data", key),), settings)
             key = uuid.uuid4().hex
             rows.append(DataRevision(key, applied, False))
         return RecordedHistory.capture(
@@ -597,7 +605,10 @@ class GraphDocument(_Record):
                 checkpointed=stored.record.checkpointed,
                 view=None
                 if view is None
-                else _Filter(operation=view.operation, dims=view.input_dims),
+                else _Filter(
+                    operation=copy.deepcopy(view.operation, calls.memo),
+                    dims=view.input_dims,
+                ),
             )
         return cls(
             calculations=calls.values,
@@ -647,6 +658,7 @@ class GraphDocument(_Record):
         def revision(key: str) -> str:
             return revision_ids.get(key, key)
 
+        memo: dict[int, typing.Any] = {}
         calculations: list[FileLoad | _Call] = []
         for saved in self.calculations:
             if isinstance(saved, _Load):
@@ -655,7 +667,7 @@ class GraphDocument(_Record):
                 staged._files[source.path] = source
                 calculations.append(FileLoad(source, saved.call))
             else:
-                calculations.append(saved)
+                calculations.append(copy.deepcopy(saved, memo))
         recipes: list[Recipe | FileLoad] = []
 
         def window(uid: str) -> str:
@@ -678,7 +690,6 @@ class GraphDocument(_Record):
                 None if pending is None else PendingRecipe(recipes[pending]),
             )
 
-        captured_calls: dict[int, Recipe] = {}
         for saved_recipe in self.recipes:
             index = saved_recipe.calculation
             step = calculations[index]
@@ -693,22 +704,12 @@ class GraphDocument(_Record):
                 origins = tuple(
                     InputOrigin(slot, "source") for slot in saved_recipe.source_slots
                 )
-                if index in captured_calls:
-                    captured_step = captured_calls[index]._captured
-                    recipe = Recipe._from_snapshot(
-                        captured_step.operation,
-                        inputs,
-                        execution=captured_step.execution,
-                        origins=origins,
-                    )
-                else:
-                    recipe = Recipe(
-                        step.operation,
-                        inputs,
-                        execution=ExecutionSettings.from_options(step.options),
-                        origins=origins,
-                    )
-                    captured_calls[index] = recipe
+                recipe = Recipe._from_snapshot(
+                    step.operation,
+                    inputs,
+                    execution=ExecutionSettings.from_options(step.options),
+                    origins=origins,
+                )
                 recipes.append(recipe)
 
         records: dict[str, _StoredRevision] = {}
@@ -724,11 +725,8 @@ class GraphDocument(_Record):
             )
             producer: Application | FileLoad | None
             if isinstance(call, _Call):
-                captured = captured_calls.get(index) if index is not None else None
                 producer = Application(
-                    call.operation
-                    if captured is None
-                    else captured._captured.operation,
+                    call.operation,
                     tuple(
                         (slot, revision(value))
                         for slot, value in saved_revision.operands
@@ -767,7 +765,7 @@ class GraphDocument(_Record):
                 None
                 if view is None
                 else DisplayFilter(
-                    view.operation,
+                    copy.deepcopy(view.operation, memo),
                     view.dims,
                     typing.cast("Application", producer).execution,
                 ),

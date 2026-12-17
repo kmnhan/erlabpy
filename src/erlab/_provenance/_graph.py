@@ -1071,7 +1071,7 @@ class ProvenanceGraph:
     def recorded_load(self, revision_id: str) -> FileLoad | None:
         record = self._history_record(revision_id)
         if record is not None and isinstance(record.producer, FileLoad):
-            return record.producer
+            return copy.deepcopy(record.producer)
         return None
 
     def has_display_filter(self, revision_id: str) -> bool:
