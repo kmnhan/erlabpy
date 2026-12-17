@@ -3651,6 +3651,30 @@ def test_replacing_a_portable_name_keeps_the_original_calculation(accepted_sampl
     xr.testing.assert_identical(namespace["samples"], scan.thin(x=2).rename("new"))
 
 
+def test_composed_python_uses_the_recorded_input_after_export(accepted_samples):
+    from erlab._provenance._model import (
+        compose_full_provenance,
+        parse_tool_provenance_spec,
+        script,
+    )
+    from erlab._provenance._operations import ScriptCodeOperation
+
+    scan, _original, key, history = accepted_samples
+    local = script(
+        ScriptCodeOperation(label="Double", code="derived = derived * 2"),
+        start_label="Use samples",
+        active_name="derived",
+    )
+    composed = compose_full_provenance(
+        history.as_spec(), local, script_context_names=("derived",)
+    )
+    copy = parse_tool_provenance_spec(composed.model_dump(mode="json"))
+    assert copy.root_input.revision_id == key
+    namespace = {"scan": scan}
+    exec(copy.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["derived"], scan.thin(x=2) * 2)
+
+
 def test_recorded_code_preserves_each_steps_settings():
     from erlab._provenance._operations import NormalizeOperation
     from erlab.interactive.imagetool._provenance._recorded_code import (

@@ -3056,6 +3056,10 @@ class _ManagedWindowNode(QtCore.QObject):
                 self.provenance_for_role("source"),
                 source_owner_uid=self.uid,
             )
+            if installation is not None:
+                installation.callback(
+                    self.manager._provenance_revisions.discard_unpublished, revision_id
+                )
             self.restore_current_revision_id(revision_id)
         else:
             self.revision_id_for_role(
@@ -3158,20 +3162,24 @@ class _ManagedWindowNode(QtCore.QObject):
         installation: contextlib.ExitStack | None = None,
     ) -> None:
         """Replace displayed ImageTool data with detached provenance."""
-        if (
-            metadata_operations
-            and provenance_spec is not None
-            and self._provenance_spec is None
-            and not self.has_source_binding
-            and requires_legacy_replay_source(provenance_spec)
-        ):
-            provenance_spec = self.manager._provenance_revisions.normalize_provenance(
-                provenance_spec,
-                replay_source_revision_id=self.revision_id_for_role("source"),
-            )
         # Validation or the accepted filter can reject a new source before
         # installation. Release any temporary replay checkpoint in that case.
         with contextlib.ExitStack() as rollback:
+            if (
+                metadata_operations
+                and provenance_spec is not None
+                and self._provenance_spec is None
+                and not self.has_source_binding
+                and requires_legacy_replay_source(provenance_spec)
+            ):
+                provenance_spec = (
+                    self.manager._provenance_revisions.normalize_provenance(
+                        provenance_spec,
+                        replay_source_revision_id=self.revision_id_for_role(
+                            "source", rollback=rollback
+                        ),
+                    )
+                )
             provenance_spec = self._normalize_provenance(
                 provenance_spec, replay_source_data, rollback=rollback
             )

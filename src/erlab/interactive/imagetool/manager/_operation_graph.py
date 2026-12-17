@@ -70,7 +70,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument, RecordedHistory
-    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._graph import DisplayFilter, _Publication
     from erlab._provenance._model import (
         ScriptInputDataRole,
         ToolProvenanceOperation,
@@ -544,6 +544,58 @@ class _ManagedOperations:
                     self._retain_host_revision(key, node.uid)
         return True
 
+    def _checkpoint_values(
+        self,
+        node: _ManagedWindowNode,
+        displayed_data: xr.DataArray | None = None,
+        rollback: ExitStack | None = None,
+    ) -> tuple[
+        str,
+        xr.DataArray,
+        tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray] | None,
+    ]:
+        revision = node.revision_id_for_role(
+            "displayed",
+            graph_owned=True,
+            displayed_data=displayed_data,
+            rollback=rollback,
+        )
+        store = self.revisions
+        shown = store._captured_data(revision)
+        operation = node.recorded_display_filter
+        display = None
+        source_key, source_data = revision, shown
+        if operation is not None:
+            source_key = node.revision_id_for_role(
+                "source", graph_owned=True, rollback=rollback
+            )
+            source_data = store._captured_data(source_key)
+            display = (revision, operation, shown)
+        return source_key, source_data, display
+
+    def stage_history_checkpoint(
+        self, node: _ManagedWindowNode, publication: _Publication, rollback: ExitStack
+    ) -> Callable[[], None]:
+        """Move an input of a native calculation with its edited window."""
+        source, values, display = self._checkpoint_values(node, rollback=rollback)
+        self.graph.adopt_checkpoint(
+            node.uid,
+            source,
+            values,
+            file_load=self._legacy_file_load(node),
+            display=display,
+            publication=publication,
+        )
+
+        def bind() -> None:
+            node.bind_graph_source(source)
+            self._retain_host_revision(source, node.uid)
+            if display is not None:
+                self._retain_host_revision(display[0], node.uid)
+            self._tokens[node.uid] = node.snapshot_token
+
+        return bind
+
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
     ) -> None:
@@ -553,19 +605,9 @@ class _ManagedOperations:
             return
         if not node.is_imagetool and self.observe_preview(node):
             return
-        revision = node.revision_id_for_role(
-            "displayed", graph_owned=True, displayed_data=displayed_data
-        )
-        store = self.revisions
-        shown = store._captured_data(revision)
+        source_key, source_data, display = self._checkpoint_values(node, displayed_data)
+        revision = source_key if display is None else display[0]
         area = node.slicer_area if node.imagetool is not None else None
-        operation = node.recorded_display_filter
-        display = None
-        source_key, source_data = revision, shown
-        if operation is not None:
-            source_key = node.revision_id_for_role("source", graph_owned=True)
-            source_data = store._captured_data(source_key)
-            display = (revision, operation, shown)
         if (
             area is not None
             and (origin := area._file_input) is not None

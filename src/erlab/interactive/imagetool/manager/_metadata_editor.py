@@ -29,6 +29,9 @@ from erlab._provenance._operations import (
     AssignScalarCoordOperation,
 )
 from erlab.interactive._figurecomposer._ui._panel_controls import _step_toolbar_button
+from erlab.interactive.imagetool.manager._provenance_edit._controller import (
+    _ValidatedProvenanceEdit,
+)
 
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
@@ -36,9 +39,6 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._provenance_edit._controller import (
-        _ValidatedProvenanceEdit,
-    )
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
 
@@ -210,19 +210,6 @@ class MetadataCellEdit:
     field: MetadataField
     value: typing.Any = None
     revert: bool = False
-
-
-@dataclasses.dataclass(frozen=True)
-class _MetadataTargetEdit:
-    target: int | str
-    node: _ManagedWindowNode
-    scope: typing.Literal["display", "source"]
-    kind: typing.Literal["none", "direct", "validated"]
-    data: xr.DataArray | None = None
-    spec: ToolProvenanceSpec | None = None
-    replay_source_data: xr.DataArray | None = None
-    validated: _ValidatedProvenanceEdit | None = None
-    metadata_operations: tuple[ToolProvenanceOperation, ...] = ()
 
 
 def _field_value(data: xr.DataArray, field: MetadataField) -> typing.Any:
@@ -1909,7 +1896,7 @@ class _MetadataEditorController(QtCore.QObject):
         self,
         target: int | str,
         edits: Sequence[MetadataCellEdit],
-    ) -> _MetadataTargetEdit:
+    ) -> _ValidatedProvenanceEdit | None:
         node = self.manager._node_for_target(target)
         current = node.current_public_data()
         spec, scope = self.spec_and_scope(node)
@@ -1993,7 +1980,7 @@ class _MetadataEditorController(QtCore.QObject):
             candidate = self._append_operations(candidate, added_operations)
 
         if candidate == spec:
-            return _MetadataTargetEdit(target, node, scope, "none")
+            return None
         if candidate is None:
             raise RuntimeError("The edited metadata has no provenance.")
 
@@ -2021,84 +2008,50 @@ class _MetadataEditorController(QtCore.QObject):
             processed = full_data(*patch_operations, *added_operations).apply(current)
             processed = processed.rename(current.name)
             erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(processed)
-            return _MetadataTargetEdit(
-                target,
-                node,
-                scope,
-                "direct",
+            return _ValidatedProvenanceEdit(
+                node=node,
+                scope=scope,
                 data=processed,
                 spec=candidate,
+                filter_operation=None,
                 replay_source_data=replay_source_data,
                 metadata_operations=(*patch_operations, *added_operations),
             )
 
-        validated = self.manager._provenance_edit_controller._validated_edit(
-            node,
-            scope,
-            candidate,
-            where="validating the edited metadata",
-        )
-        return _MetadataTargetEdit(
-            target, node, scope, "validated", validated=validated
+        return self.manager._provenance_edit_controller._validated_edit(
+            node, scope, candidate, where="validating the edited metadata"
         )
 
     def apply_edits(
         self,
         edits_by_target: Mapping[int | str, Sequence[MetadataCellEdit]],
     ) -> bool:
-        plans: list[_MetadataTargetEdit] = []
-        for target, edits in edits_by_target.items():
-            try:
-                plans.append(self._plan_target_edit(target, edits))
-            except Exception as exc:
-                erlab.interactive.utils.MessageDialog.critical(
-                    self.manager,
-                    "Metadata Edit Failed",
-                    "The metadata changes could not be applied.",
-                    str(exc),
-                )
-                return False
-
-        data_changed = False
+        editor = self.manager._provenance_edit_controller
+        execution = self.manager._extensions.execution
         try:
-            for plan in plans:
-                if plan.kind == "direct":
-                    data = typing.cast("xr.DataArray", plan.data)
-                    spec = typing.cast("ToolProvenanceSpec", plan.spec)
-                    if plan.scope == "source":
-                        self.manager._provenance_edit_controller._replace_node_data(
-                            plan.node,
-                            plan.scope,
-                            data,
-                            spec,
-                            None,
-                            metadata_operations=plan.metadata_operations,
-                        )
-                    else:
-                        plan.node.replace_with_detached_data(
-                            data,
-                            spec,
-                            replay_source_data=plan.replay_source_data,
-                            metadata_operations=plan.metadata_operations,
-                        )
-                    self.manager._update_info(uid=plan.node.uid)
-                    data_changed = True
-                elif plan.kind == "validated":
-                    validated = typing.cast("_ValidatedProvenanceEdit", plan.validated)
-                    self.manager._provenance_edit_controller._apply_validated_edit(
-                        validated
-                    )
-                    data_changed = True
+            with (
+                execution.capture_replay_sources() as publication,
+                contextlib.ExitStack() as approval,
+            ):
+                plans = []
+                for target, edits in edits_by_target.items():
+                    if (plan := self._plan_target_edit(target, edits)) is not None:
+                        plans.append(plan)
+                if not plans:
+                    return True
+                approval.enter_context(
+                    self.manager._workspace_controller.local_provenance_change()
+                )
+                editor._publish_history((), plans, publication, approval)
         except Exception as exc:
             erlab.interactive.utils.MessageDialog.critical(
                 self.manager,
                 "Metadata Edit Failed",
-                "An error occurred while applying the metadata changes.",
+                "The metadata changes could not be applied.",
                 str(exc),
             )
             return False
-        if data_changed:
-            self.manager._sigDataReplaced.emit()
+        self.manager._sigDataReplaced.emit()
         return True
 
     def preserved_assignments(

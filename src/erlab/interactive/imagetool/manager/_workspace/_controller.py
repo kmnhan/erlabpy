@@ -261,6 +261,9 @@ class _WorkspaceController:
         if previous == trust:
             return
         state.code_trust = trust
+        if self._manager._workspace_ui_refresh_defer_depth:
+            self._manager._deferred_workspace_trust_refresh = True
+            return
         self._refresh_code_trust_ui()
         self._notify_code_trust_changed()
 
@@ -606,7 +609,7 @@ class _WorkspaceController:
                     ).items():
                         sources.setdefault(uid, set()).update(inputs)
                     adopt_derived |= derived
-                self._commit_provenance_change(
+                committed = self._commit_provenance_change(
                     previous,
                     previous_manifest,
                     previous_revision_ids,
@@ -615,6 +618,14 @@ class _WorkspaceController:
                     executed,
                     sources,
                     adopt_derived_entries=adopt_derived,
+                )
+                self._set_workspace_code_trust(committed)
+            elif document_trust_needs_review(state.code_trust):
+                manifest = workspace_trust.current_workspace_code_trust_manifest(
+                    self._manager
+                )
+                self._set_workspace_code_trust(
+                    bind_document_trust_manifest(state.code_trust, manifest)
                 )
         except Exception:
             # A failed action must not retain checkpoint copies that were never
@@ -628,7 +639,6 @@ class _WorkspaceController:
             self._local_provenance_changes = None
             self._code_trust_manifest_binding_depth -= 1
             self._code_trust_manifest_binding_pending = previous_pending
-        self._bind_current_workspace_manifest_if_review_needed()
 
     def _commit_provenance_change(
         self,
@@ -641,21 +651,17 @@ class _WorkspaceController:
         source_owners: Mapping[str, Iterable[str]],
         *,
         adopt_derived_entries: bool,
-    ) -> None:
-        try:
-            manifest = workspace_trust.current_workspace_code_trust_manifest(
-                self._manager
-            )
-        except (TypeError, ValueError):
-            logger.warning(
-                "Edited workspace Python content could not be inspected", exc_info=True
-            )
-            return
+    ) -> _DocumentTrust:
+        manifest = workspace_trust.current_workspace_code_trust_manifest(self._manager)
         if (
             not edited_entries
             and manifest.canonical_bytes() == previous_manifest.canonical_bytes()
         ):
-            return
+            return (
+                bind_document_trust_manifest(previous, manifest)
+                if document_trust_needs_review(previous)
+                else previous
+            )
         owned_entries = workspace_trust.owned_provenance_code_trust_entries(
             self._manager,
             previous_revision_ids=previous_revision_ids,
@@ -682,8 +688,9 @@ class _WorkspaceController:
             document_manifest=manifest,
             adopt_derived_entries=adopt_derived_entries,
         )
-        if committed != previous:
-            self._set_workspace_code_trust(committed)
+        if committed == previous and document_trust_needs_review(previous):
+            return bind_document_trust_manifest(previous, manifest)
+        return committed
 
     def _refresh_code_trust_ui(self) -> None:
         trust = self._manager._workspace_state.code_trust

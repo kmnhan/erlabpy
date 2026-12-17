@@ -376,6 +376,7 @@ def _fake_edit_controller(
         ),
         _workspace_controller=types.SimpleNamespace(
             local_code_edit=_authorize_local_edit,
+            local_provenance_change=contextlib.nullcontext,
             saving=types.SimpleNamespace(
                 _workspace_node_path_for_node=lambda current: f"nodes/{current.uid}"
             ),

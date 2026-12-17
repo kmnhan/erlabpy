@@ -2282,11 +2282,7 @@ def test_provenance_edit_captures_follow_validation_and_adoption(
             assert store.revision_ids == initial
             xr.testing.assert_identical(node.current_source_data(), data)
             return
-        edit = controller._validated_edit(
-            node, "display", candidate, where="validating the edit"
-        )
-        assert store.revision_ids == initial
-        controller._apply_validated_edit(edit)
+        controller._validate_and_replace(node, "display", candidate)
         captured = node.provenance_spec.script_inputs[0].revision_id
         assert captured is not None
         assert store.has_data(captured)

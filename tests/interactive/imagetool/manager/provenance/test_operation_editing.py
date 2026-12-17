@@ -184,6 +184,40 @@ def test_manager_metadata_history_shares_protected_values(
             xr.testing.assert_identical(replayed, expected)
 
 
+def test_metadata_batch_rolls_back_after_last_install(manager_context, monkeypatch):
+    scan = _provenance_paste_test_data("scan")
+    with manager_context() as manager:
+        for _ in range(2):
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        nodes = [manager._node_for_target(i) for i in (0, 1)]
+        store = manager._provenance_revisions
+        before = store.revision_ids
+        field = MetadataField(kind="attribute", name="sample")
+        edits = {index: (MetadataCellEdit(field, value="new"),) for index in (0, 1)}
+        with monkeypatch.context() as patch:
+            errors = []
+            patch.setattr(
+                erlab.interactive.utils.MessageDialog,
+                "critical",
+                lambda *_args: errors.append(_args[-1]),
+            )
+            patch.setattr(
+                nodes[-1],
+                "replace_with_detached_data",
+                Mock(side_effect=RuntimeError("second window rejected")),
+            )
+            assert not manager._metadata_editor.apply_edits(edits)
+            assert errors == ["second window rejected"]
+        assert store.revision_ids == before
+        for node in nodes:
+            xr.testing.assert_identical(node.current_public_data(), scan)
+        assert manager._metadata_editor.apply_edits(edits)
+        for node in nodes:
+            xr.testing.assert_identical(
+                node.current_public_data(), scan.assign_attrs(sample="new")
+            )
+
+
 def test_recorded_restore_reuses_checkpoint_without_orphan(
     qtbot, manager_context
 ) -> None:
@@ -211,15 +245,15 @@ def test_recorded_restore_reuses_checkpoint_without_orphan(
             child_tool, 0, show=False, source_spec=source_spec
         )
         revision_ids = store.revision_ids
-        edit = provenance_edit_controller._ValidatedProvenanceEdit(
+        candidate = provenance_edit_controller._ProvenanceCandidate(
             node=node,
             scope="display",
-            data=store.resolve_data(original_revision),
             spec=full_data(),
-            filter_operation=None,
             recorded_revision=store.bind(original_revision, None),
         )
-        manager._provenance_edit_controller._apply_validated_edit(edit)
+        manager._provenance_edit_controller._apply_candidates(
+            (candidate,), where="Restore"
+        )
         assert store.revision_ids == revision_ids
         assert node.current_revision_id == original_revision
         xr.testing.assert_identical(node.current_public_data(), original)
@@ -1683,73 +1717,6 @@ def test_file_details_edits_only_the_interpolation_file_load_owner(
             assert graph.source_revision(grid.uid) == original_grid
             xr.testing.assert_identical(
                 selected.current_source_data(), scan.interp_like(new_grid)
-            )
-
-
-def test_failed_mixed_history_edit_restores_both_windows_and_checkpoints(
-    manager_context,
-):
-    from erlab._provenance import HistoryChange
-
-    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
-    with manager_context() as manager:
-        for _ in range(2):
-            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
-        native, legacy = (manager._node_for_target(i) for i in (0, 1))
-        child = manager.add_imagetool_child(
-            itool(data, manager=False, execute=False),
-            legacy.index,
-            source_spec=full_data(),
-            show=False,
-        )
-        manager._operations.submit(
-            AssignAttrsOperation(attrs={"tag": 1}),
-            {"data": Follow(native.uid)},
-            placement="replace",
-            destination=native.uid,
-            make_window=lambda values: itool(values, manager=False, execute=False),
-            output_name="tagged",
-        )
-        graph = manager._operations.graph
-        store = manager._provenance_revisions
-        editor = manager._provenance_edit_controller
-        key = graph.source_revision(native.uid)
-        operation = AssignAttrsOperation(attrs={"tag": 2})
-        change = HistoryChange(native.uid, key, "edit", operation)
-        edit = provenance_edit_controller._ValidatedProvenanceEdit(
-            node=legacy,
-            scope="display",
-            data=operation.apply(data),
-            spec=full_data(operation),
-            filter_operation=None,
-        )
-        before = store.revision_ids
-        snapshots = native.snapshot_token, legacy.snapshot_token
-
-        @contextlib.contextmanager
-        def reject():
-            with editor._install_history_peers([edit]):
-                yield
-                raise RuntimeError("last peer failed")
-
-        with pytest.raises(RuntimeError, match="last peer failed"):
-            graph.change_history((change,), install_peers=reject())
-        assert (native.snapshot_token, legacy.snapshot_token) == snapshots
-        assert graph.source_revision(native.uid) == key
-        assert store.revision_ids == before
-        assert manager._child_node(child).source_state == "fresh"
-        xr.testing.assert_identical(
-            native.current_source_data(), data.assign_attrs(tag=1)
-        )
-        xr.testing.assert_identical(legacy.current_source_data(), data)
-
-        graph.change_history(
-            (change,), install_peers=editor._install_history_peers([edit])
-        )
-        assert manager._child_node(child).source_state == "stale"
-        for node in (native, legacy):
-            xr.testing.assert_identical(
-                node.current_source_data(), data.assign_attrs(tag=2)
             )
 
 
@@ -3500,7 +3467,11 @@ def test_manager_multi_provenance_trust_and_preflight_failures_change_no_target(
         signal_count += 1
 
     monkeypatch.setattr(controller, "_validated_edit", validate)
-    monkeypatch.setattr(controller, "_apply_validated_edit", applied.append)
+    monkeypatch.setattr(
+        controller,
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edits),
+    )
     monkeypatch.setattr(
         controller._manager._workspace_controller,
         "local_code_edit",
@@ -3803,7 +3774,11 @@ def test_manager_multi_provenance_rechecks_sessions_after_preflight(
         return types.SimpleNamespace(node=node)
 
     monkeypatch.setattr(controller, "_validated_edit", validate)
-    monkeypatch.setattr(controller, "_apply_validated_edit", applied.append)
+    monkeypatch.setattr(
+        controller,
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edits),
+    )
     monkeypatch.setattr(controller, "_show_unavailable", unavailable.append)
 
     controller.edit_rows(target_rows)
@@ -3927,7 +3902,7 @@ def test_manager_multi_operation_editor_rejects_stale_anchor() -> None:
 
 @pytest.mark.parametrize("schema7", [False, True], ids=["current", "released"])
 def test_edit_detached_python_uses_saved_input(
-    manager_context, accept_dialog, tmp_path, schema7
+    manager_context, accept_dialog, tmp_path, schema7, monkeypatch
 ) -> None:
     source = xr.DataArray([1.0, 2.0], dims="x")
     code = "derived = derived + 1"
@@ -3941,6 +3916,11 @@ def test_edit_detached_python_uses_saved_input(
         node = _reopen_history(manager, 0, tmp_path / "script.itws", schema7=schema7)
 
         editor = manager._provenance_edit_controller
+
+        def fail(_title, error):
+            raise error
+
+        monkeypatch.setattr(editor, "_show_failed", fail)
         row = node.derivation_display_rows[-1]
         assert editor.can_edit_row(row) == (True, "")
         assert node.replay_source_data is None
@@ -4264,10 +4244,8 @@ def test_manager_terminal_current_data_edit_accept_still_replays_for_validation(
     monkeypatch.setattr(controller, "_replay_candidate_result", replay_candidate_result)
     monkeypatch.setattr(
         controller,
-        "_replace_node_data",
-        lambda _node, _scope, _data, candidate, _filter, **_kwargs: replaced.append(
-            candidate
-        ),
+        "_publish_history",
+        lambda _changes, edits, *_: replaced.extend(edit.spec for edit in edits),
     )
     monkeypatch.setattr(
         imagetool_dialogs.NormalizeDialog,
@@ -4819,10 +4797,8 @@ def test_manager_affine_coord_edit_accept_still_replays_for_validation(
     monkeypatch.setattr(controller, "_replay_candidate_result", replay_candidate_result)
     monkeypatch.setattr(
         controller,
-        "_replace_node_data",
-        lambda _node, _scope, _data, candidate, _filter, **_kwargs: replaced.append(
-            candidate
-        ),
+        "_publish_history",
+        lambda _changes, edits, *_: replaced.extend(edit.spec for edit in edits),
     )
     monkeypatch.setattr(
         imagetool_dialogs.AssignCoordsDialog,
@@ -5385,7 +5361,11 @@ def test_manager_provenance_validation_rejects_highdim_reorder_result(
     )
     controller = _fake_edit_controller(node)
     applied_edits: list[typing.Any] = []
-    monkeypatch.setattr(controller, "_apply_validated_edit", applied_edits.append)
+    monkeypatch.setattr(
+        controller,
+        "_publish_history",
+        lambda _changes, edits, *_: applied_edits.extend(edits),
+    )
 
     with pytest.raises(
         provenance_edit_controller._ProvenanceReplayFailure,
@@ -5502,14 +5482,16 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
     xr.testing.assert_identical(data, parent_data.isel(x=1))
     assert result.provenance_spec == spec
 
-    controller._replace_node_data(
-        typing.cast("typing.Any", node),
-        "source",
-        data,
-        spec,
-        NormalizeOperation(dims=("y",), mode="area"),
+    edit = provenance_edit_controller._ValidatedProvenanceEdit(
+        node=node,
+        scope="source",
+        data=data,
+        spec=spec,
+        filter_operation=NormalizeOperation(dims=("y",), mode="area"),
         metadata_operations=metadata_operations,
     )
+    with contextlib.ExitStack() as installation:
+        controller._apply_validated_edit(edit, installation=installation)
 
     displayed = compose_display_provenance(
         parent.displayed_provenance_spec, spec, parent_data=parent_data
@@ -5523,7 +5505,7 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
         propagate_descendants=True,
         preserve_filter=True,
         metadata_operations=metadata_operations,
-        installation=None,
+        installation=installation,
     )
 
     with pytest.raises(RuntimeError, match="Live provenance"):
@@ -5532,14 +5514,12 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
             "display",
             spec,
         )
-    with pytest.raises(RuntimeError, match="Source-bound edits"):
-        controller._replace_node_data(
-            typing.cast("typing.Any", node),
-            "source",
-            data,
-            typing.cast("typing.Any", None),
-            None,
-        )
+    node.parent_uid = None
+    with (
+        contextlib.ExitStack() as installation,
+        pytest.raises(RuntimeError, match="Source-bound edits"),
+    ):
+        controller._apply_validated_edit(edit, installation=installation)
 
     unsupported = spec.model_copy(update={"kind": "bad"})
     with pytest.raises(RuntimeError, match="Unsupported provenance kind"):
@@ -5859,3 +5839,117 @@ def test_analysis_tool_provenance_prefixes_are_editable_and_replayable(
             is None
         )
         assert controller.can_delete_row(row)[0] is should_be_deletable
+
+
+@pytest.mark.parametrize("mode", ["native", "script", "mixed"])
+@pytest.mark.parametrize("failure", ["install", "manifest", "observer"])
+def test_history_batch_commits_windows_and_revisions_together(
+    manager_context, monkeypatch, mode, failure
+):
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._operations import ArithmeticOperation
+    from erlab.interactive._code_trust._api import untrusted_document_trust
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan = _provenance_paste_test_data("scan").isel(z=0, drop=True)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        graph = manager._operations.graph
+        editor = manager._provenance_edit_controller
+        store = manager._provenance_revisions
+        workspace = manager._workspace_controller
+        source = manager._lineage_controller._script_input_for_node(
+            manager._node_for_target(0), name="scan"
+        )
+        nodes = []
+        changes = []
+        candidates = []
+        for index in (1, 2):
+            if mode == "native" or (mode == "mixed" and index == 1):
+                tools.itool(tools[0] + 1, manager=True, execute=False)
+                node = manager._node_for_target(index)
+                changes.append(
+                    HistoryChange(
+                        node.uid,
+                        graph.current_revision(node.uid),
+                        "edit",
+                        ArithmeticOperation.from_scalar("+", 5),
+                    )
+                )
+            else:
+                manager.add_imagetool(
+                    itool(scan + 1, manager=False, execute=False), show=False
+                )
+                node = manager._node_for_target(index)
+                # The checkpoint already feeds the graph. Its binding must move too.
+                manager._operations.observe(node)
+                candidate = script(
+                    ScriptCodeOperation(label="Offset", code="derived = scan + 5"),
+                    start_label="Use scan",
+                    active_name="derived",
+                    primary_input="scan",
+                    script_inputs=(source,),
+                )
+                candidates.append(
+                    provenance_edit_controller._ProvenanceCandidate(
+                        node, "display", candidate
+                    )
+                )
+            nodes.append(node)
+        child = manager._child_node(
+            manager.add_imagetool_child(
+                itool(scan + 1, manager=False, execute=False),
+                nodes[-1].index,
+                source_spec=full_data(),
+                show=False,
+            )
+        )
+        workspace._set_workspace_code_trust(untrusted_document_trust())
+        trust = manager._workspace_state.code_trust
+        before = store.revision_ids
+        original = [(node.current_revision_id, node.snapshot_token) for node in nodes]
+
+        def apply():
+            editor._apply_candidates(candidates, where="Edit", native_changes=changes)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("injected failure")
+
+        with monkeypatch.context() as patch:
+            if failure == "observer":
+                patch.setattr(manager, "_flush_deferred_workspace_ui_refreshes", fail)
+                apply()
+            else:
+                if failure == "manifest":
+                    patch.setattr(workspace, "_commit_provenance_change", fail)
+                else:
+                    patch.setattr(nodes[-1], "set_displayed_provenance", fail)
+                with pytest.raises(RuntimeError, match="injected failure"):
+                    apply()
+                assert manager._workspace_state.code_trust == trust
+                assert child.source_state == "fresh"
+                assert store.revision_ids == before
+                for node, (key, token) in zip(nodes, original, strict=True):
+                    assert node.snapshot_token == token
+                    assert (
+                        graph.current_revision(node.uid)
+                        == node.current_revision_id
+                        == key
+                    )
+                    xr.testing.assert_equal(node.current_public_data(), scan + 1)
+        if failure != "observer":
+            apply()
+        assert child.source_state == "stale"
+        assert manager._workspace_state.code_trust.manifest_identity == (
+            current_workspace_code_trust_manifest(manager).canonical_bytes()
+        )
+        for node, (key, _token) in zip(nodes, original, strict=True):
+            accepted = graph.current_revision(node.uid)
+            assert accepted != key
+            assert node.current_revision_id == accepted
+            xr.testing.assert_equal(graph.data(accepted), scan + 5)
+            xr.testing.assert_equal(node.current_public_data(), scan + 5)

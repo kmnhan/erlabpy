@@ -9254,58 +9254,47 @@ def test_provenance_edit_records_replay_source_after_replacement(
         controller = manager._provenance_edit_controller
         events: list[str] = []
 
-        def validate(*_args: typing.Any, **_kwargs: typing.Any) -> object:
-            execution.stage_replay_source(snapshot, "routine", "analyze")
-            return object()
-
-        monkeypatch.setattr(controller, "_validated_edit", validate)
-        monkeypatch.setattr(
-            controller,
-            "_apply_validated_edit",
-            lambda _edit: events.append("replace"),
+        scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+        index = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(scan), show=False
         )
+        child_uid = manager.add_imagetool_child(
+            erlab.interactive.imagetool.ImageTool(scan),
+            index,
+            source_spec=full_data(),
+            show=False,
+        )
+        node = manager._child_node(child_uid)
+        validate = controller._validated_edit
+
+        def stage_extension(*args, **kwargs):
+            execution.stage_replay_source(snapshot, "routine", "analyze")
+            return validate(*args, **kwargs)
+
+        monkeypatch.setattr(controller, "_validated_edit", stage_extension)
         monkeypatch.setattr(
             manager._workspace_state.extension_scripts,
             "remember_verified_source",
             lambda *_args: events.append("record"),
         )
-        monkeypatch.setattr(
-            execution,
-            "_check_replay_capture",
-            lambda _capture: events.append("check"),
-        )
-        monkeypatch.setattr(
-            controller,
-            "_provenance_code_entries",
-            lambda *_args, **_kwargs: (),
-        )
-        node = types.SimpleNamespace(
-            displayed_provenance_spec=None,
-            displayed_source_spec=None,
-            parent_uid=None,
-        )
 
-        controller._validate_and_replace(
-            typing.cast("typing.Any", node),
-            "display",
-            full_data(),
-        )
-        assert events == ["check", "replace", "record"]
+        def check(_capture):
+            events.append("check")
+            if revoked and len(events) == 2:
+                raise RuntimeError("approval revoked")
+
+        monkeypatch.setattr(execution, "_check_replay_capture", check)
+        revoked = False
+        controller._validate_and_replace(node, "source", full_data())
+        assert events == ["check", "check", "record"]
+        original = node.current_revision_id
 
         events.clear()
-
-        def fail_replacement(_edit: object) -> typing.Never:
-            events.append("replace")
-            raise RuntimeError("replacement failed")
-
-        monkeypatch.setattr(controller, "_apply_validated_edit", fail_replacement)
-        with pytest.raises(RuntimeError, match="replacement failed"):
-            controller._validate_and_replace(
-                typing.cast("typing.Any", node),
-                "display",
-                full_data(),
-            )
-        assert events == ["check", "replace"]
+        revoked = True
+        with pytest.raises(RuntimeError, match="approval revoked"):
+            controller._validate_and_replace(node, "source", full_data())
+        assert events == ["check", "check"]
+        assert node.current_revision_id == original
 
 
 def test_extension_models_validate_catalog_and_workspace_reference_identity(

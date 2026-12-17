@@ -4996,6 +4996,7 @@ def compose_full_provenance(
         script_inputs=(*parent_spec.script_inputs, *local_spec.script_inputs),
         primary_input=parent_spec.primary_input or local_spec.primary_input,
         root_input=parent_spec.root_input,
+        recorded_inputs=parent_spec.recorded_inputs,
         steps=(*parent_spec.steps, *local_steps),
     )
 

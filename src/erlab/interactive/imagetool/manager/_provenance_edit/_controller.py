@@ -111,9 +111,13 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance import DataRevision
+    from erlab._provenance._graph import _Publication
     from erlab._provenance._settings import ExecutionSettings
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive._code_trust._core import CodeTrustEntry
+    from erlab.interactive.imagetool.manager._extensions._execution import (
+        _ReplaySourceCapture,
+    )
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import _BoundProvenanceRevision
     from erlab.interactive.imagetool.manager._wrapper import (
@@ -132,6 +136,8 @@ class _ValidatedProvenanceEdit:
     replace_filter: bool = False
     recorded_revision: _BoundProvenanceRevision | None = None
     replay_result: _ProvenanceReplayResult | None = None
+    replay_source_data: xr.DataArray | None = None
+    metadata_operations: tuple[ToolProvenanceOperation, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1176,19 +1182,15 @@ class _ProvenanceEditController:
             )
             if local.kind == "script" and local.replay_primary_input is not None:
                 spec = local
-            elif local.kind == "script":
-                spec = compose_full_provenance(
-                    node.displayed_provenance_spec,
-                    local,
-                    script_context_names=script_context_names,
-                )
             else:
-                spec = compose_full_provenance(
-                    node.displayed_provenance_spec,
-                    local,
+                spec = typing.cast(
+                    "ToolProvenanceSpec",
+                    compose_full_provenance(
+                        node.displayed_provenance_spec,
+                        local,
+                        script_context_names=script_context_names,
+                    ),
                 )
-            if spec is None:
-                spec = local.to_replay_spec()
             current_entries = self._provenance_code_entries(
                 node.displayed_provenance_spec,
                 node=node,
@@ -1210,11 +1212,12 @@ class _ProvenanceEditController:
                 for entry in entries
                 if entry.document_identity() not in current_identities
             )
-            with self._manager._workspace_controller.local_code_edit(
-                entries,
-                edited_entries=edited_entries,
-                focus_on_block=True,
-            ) as authorization:
+            with contextlib.ExitStack() as approval:
+                authorization = approval.enter_context(
+                    self._manager._workspace_controller.local_code_edit(
+                        entries, edited_entries=edited_entries, focus_on_block=True
+                    )
+                )
                 if entries and authorization is None:
                     raise _TrustedProvenanceReplayCancelled
                 rebuilt = None
@@ -1268,23 +1271,16 @@ class _ProvenanceEditController:
                         exc,
                     ) from exc
 
-                publication.require_current_for_publication()
-                node.replace_with_detached_data(
-                    data,
-                    spec,
-                    preserve_filter=False,
+                edit = _ValidatedProvenanceEdit(
+                    node=node,
+                    scope="display",
+                    data=data,
+                    spec=spec,
+                    filter_operation=None,
+                    replay_result=rebuilt,
                     replay_source_data=replay_source_data,
-                    on_commit=(
-                        None
-                        if rebuilt is None
-                        else functools.partial(
-                            rebuilt.commit_revisions,
-                            self._manager._provenance_revisions,
-                        )
-                    ),
                 )
-                publication.publish()
-        self._manager._update_info(uid=node.uid)
+                self._publish_history((), (edit,), publication, approval)
 
     def can_delete_row(
         self,
@@ -2286,21 +2282,18 @@ class _ProvenanceEditController:
                 tuple(entry for _group, edited in entry_groups for entry in edited)
                 + restored_entries
             )
-            with self._manager._workspace_controller.local_code_edit(
-                entries,
-                edited_entries=edited_entries,
-                focus_on_block=True,
-            ) as authorization:
+            with contextlib.ExitStack() as approval:
+                authorization = approval.enter_context(
+                    self._manager._workspace_controller.local_code_edit(
+                        entries, edited_entries=edited_entries, focus_on_block=True
+                    )
+                )
                 if entries and authorization is None:
                     raise _TrustedProvenanceReplayCancelled
                 edits = []
                 for candidate in candidates:
                     record = candidate.recorded_revision
                     if record is not None:
-                        if not candidate.node.materialize_pending_workspace_payload():
-                            raise RuntimeError(
-                                "Could not read this ImageTool from the workspace."
-                            )
                         data = self._manager._provenance_revisions.resolve_data(
                             record.revision_id
                         )
@@ -2336,28 +2329,43 @@ class _ProvenanceEditController:
                 if sessions and (stale_reason := self._row_sessions_current(sessions)):
                     self._show_unavailable(stale_reason)
                     raise _TrustedProvenanceReplayCancelled
-                publication.require_current_for_publication()
-                with self._manager._workspace_ui_refresh_context():
-                    if native_changes:
-                        self._manager._operations.graph.change_history(
-                            native_changes,
-                            install_peers=self._install_history_peers(edits),
-                        )
-                    else:
-                        for edit in edits:
-                            self._apply_validated_edit(edit)
-                    publication.publish()
+                self._publish_history(native_changes, edits, publication, approval)
         if sessions:
             self._manager._sigDataReplaced.emit()
 
+    def _publish_history(
+        self,
+        changes: Sequence[HistoryChange],
+        edits: Sequence[_ValidatedProvenanceEdit],
+        publication: _ReplaySourceCapture,
+        approval: contextlib.ExitStack,
+    ) -> None:
+        publication.require_current_for_publication()
+        with self._manager._workspace_ui_refresh_context():
+            self._manager._operations.graph.change_history(
+                changes,
+                install_peers=functools.partial(
+                    self._install_history_peers, edits, approval, publication
+                ),
+            )
+            publication.publish()
+
     @contextlib.contextmanager
     def _install_history_peers(
-        self, edits: Sequence[_ValidatedProvenanceEdit]
+        self,
+        edits: Sequence[_ValidatedProvenanceEdit],
+        approval: contextlib.ExitStack,
+        publication: _ReplaySourceCapture,
+        update: _Publication,
     ) -> typing.Iterator[Callable[[], None]]:
-        """Keep legacy windows and their checkpoints reversible with a native edit."""
+        """Keep every window reversible through workspace and extension review."""
         installed: dict[str, str] = {}
+        bindings: list[Callable[[], None]] = []
+        operations = self._manager._operations
 
         def publish() -> None:
+            for bind in bindings:
+                bind()
             for edit in edits:
                 node = edit.node
                 if node.snapshot_token != installed[node.uid]:
@@ -2375,10 +2383,26 @@ class _ProvenanceEditController:
         with contextlib.ExitStack() as rollback:
             revisions = rollback.enter_context(contextlib.ExitStack())
             for edit in edits:
+                if (
+                    not edit.node.materialize_pending_workspace_payload()
+                    or edit.node.imagetool is None
+                ):
+                    raise RuntimeError(
+                        "Could not read this ImageTool from the workspace."
+                    )
                 rollback.callback(edit.node._undo_data_installation())
                 self._apply_validated_edit(edit, installation=revisions)
+                if edit.node.uid in operations.graph:
+                    bindings.append(
+                        operations.stage_history_checkpoint(
+                            edit.node, update, revisions
+                        )
+                    )
                 installed[edit.node.uid] = edit.node.snapshot_token
             yield publish
+            publication.require_current_for_publication()
+            with update.review_history():
+                approval.close()
             rollback.pop_all()
 
     def _approved_recorded_revision_entries(
@@ -3144,26 +3168,23 @@ class _ProvenanceEditController:
                     return
                 if not native_changes and not validated_edits:
                     return
-                publication.require_current_for_publication()
-                if native_changes:
-                    if graph is not self._manager._operations.graph or any(
-                        change.entry_id not in graph
-                        or graph.current_revision(change.entry_id)
-                        != native_displays[change.entry_id]
-                        for change in native_changes
-                    ):
-                        raise RuntimeError(
-                            "An ImageTool changed while the file load editor was open. "
-                            "Reopen the editor to apply your change."
-                        )
-                    graph.change_history(
-                        native_changes,
-                        install_peers=self._install_history_peers(validated_edits),
+                if graph is not self._manager._operations.graph or any(
+                    change.entry_id not in graph
+                    or graph.current_revision(change.entry_id)
+                    != native_displays[change.entry_id]
+                    for change in native_changes
+                ):
+                    raise RuntimeError(
+                        "An ImageTool changed while the file load editor was open. "
+                        "Reopen the editor to apply your change."
                     )
-                else:
-                    for edit in validated_edits:
-                        self._apply_validated_edit(edit)
-                publication.publish()
+                with contextlib.ExitStack() as approval:
+                    approval.enter_context(
+                        self._manager._workspace_controller.local_provenance_change()
+                    )
+                    self._publish_history(
+                        native_changes, validated_edits, publication, approval
+                    )
             return
 
     def _edited_multiple_row_operations(
@@ -4237,6 +4258,9 @@ class _ProvenanceEditController:
             data=source_data,
             spec=base_candidate,
             replay_result=replay_result,
+            replay_source_data=(
+                node.resolved_replay_source_data() if scope == "display" else None
+            ),
             filter_operation=filter_operation,
             replace_filter=(
                 active_filter_ref is not None and filter_operation is not None
@@ -4271,7 +4295,7 @@ class _ProvenanceEditController:
         self,
         edit: _ValidatedProvenanceEdit,
         *,
-        installation: contextlib.ExitStack | None = None,
+        installation: contextlib.ExitStack,
     ) -> None:
         if edit.recorded_revision is not None:
             original_spec = edit.recorded_revision.provenance_spec
@@ -4287,8 +4311,6 @@ class _ProvenanceEditController:
                 ),
                 installation=installation,
             )
-            if installation is None:
-                self._manager._update_info(uid=edit.node.uid)
             return
         replacement_filter = (
             edit.node.slicer_area._replacement_filter(
@@ -4298,34 +4320,58 @@ class _ProvenanceEditController:
             else None
         )
 
-        def commit() -> None:
-            replay = edit.replay_result
-            if replay is not None:
-                store = self._manager._provenance_revisions
-                replay.commit_revisions(store)
-                if installation is not None and replay.revisions is not None:
-                    for key in replay.revisions.revision_ids:
-                        installation.callback(store.discard_unpublished, key)
-
-        self._replace_node_data(
-            edit.node,
-            edit.scope,
-            edit.data,
-            edit.spec,
-            None if edit.replace_filter else edit.filter_operation,
-            on_commit=commit if edit.replay_result is not None else None,
-            installation=installation,
-        )
+        node = edit.node
+        preserve_filter = edit.filter_operation is not None and not edit.replace_filter
+        replay = edit.replay_result
+        if replay is not None and replay.revisions is not None:
+            store = self._manager._provenance_revisions
+            replay.commit_revisions(store)
+            for key in replay.revisions.revision_ids:
+                installation.callback(store.discard_unpublished, key)
+        if edit.scope == "source":
+            live_spec = require_live_source_spec(edit.spec)
+            if live_spec is None or node.parent_uid is None:
+                raise RuntimeError("Source-bound edits need live source provenance")
+            parent = self._manager._parent_node(node)
+            parent_data = parent.current_source_data()
+            displayed = compose_display_provenance(
+                parent.displayed_provenance_spec,
+                live_spec,
+                parent_data=parent_data,
+            )
+            node.revision_id_for_role("source", rollback=installation)
+            with node._suspend_snapshot_updates():
+                node.set_source_binding(
+                    live_spec,
+                    auto_update=node.source_auto_update,
+                    state="fresh",
+                    provenance_spec=displayed,
+                )
+            node._replace_imagetool_data(
+                edit.data,
+                displayed,
+                propagate_descendants=True,
+                preserve_filter=preserve_filter,
+                metadata_operations=edit.metadata_operations,
+                installation=installation,
+            )
+        else:
+            node.replace_with_detached_data(
+                edit.data,
+                edit.spec,
+                preserve_filter=preserve_filter,
+                replay_source_data=edit.replay_source_data,
+                metadata_operations=edit.metadata_operations,
+                installation=installation,
+            )
         if replacement_filter is not None:
-            with contextlib.ExitStack() as staging:
-                if installation is not None:
-                    staging.enter_context(edit.node._suspend_descendant_propagation())
-                    staging.enter_context(edit.node._suspend_snapshot_updates())
+            with (
+                edit.node._suspend_descendant_propagation(),
+                edit.node._suspend_snapshot_updates(),
+            ):
                 edit.node.slicer_area._apply_recorded_filter(
                     replacement_filter, update=True, emit_edited=True, preview=False
                 )
-        if installation is None:
-            self._manager._update_info(uid=edit.node.uid)
 
     def _file_load_batch_peers(
         self,
@@ -4482,64 +4528,6 @@ class _ProvenanceEditController:
                         f"{warning_details}"
                     )
                 raise
-
-    def _replace_node_data(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        scope: typing.Literal["display", "source"],
-        data: xr.DataArray,
-        spec: ToolProvenanceSpec,
-        filter_operation: ToolProvenanceOperation | None,
-        *,
-        on_commit: Callable[[], None] | None = None,
-        installation: contextlib.ExitStack | None = None,
-        metadata_operations: Sequence[ToolProvenanceOperation] = (),
-    ) -> None:
-        if not node.materialize_pending_workspace_payload():
-            raise RuntimeError(
-                "Could not read this ImageTool's saved data from the workspace file."
-            )
-        if node.imagetool is None:
-            raise RuntimeError("ImageTool is not available for editing")
-        preserve_filter = filter_operation is not None
-        if scope == "source":
-            live_spec = require_live_source_spec(spec)
-            if live_spec is None or node.parent_uid is None:
-                raise RuntimeError("Source-bound edits need live source provenance")
-            parent = self._manager._parent_node(node)
-            parent_data = parent.current_source_data()
-            displayed = compose_display_provenance(
-                parent.displayed_provenance_spec,
-                live_spec,
-                parent_data=parent_data,
-            )
-            node.revision_id_for_role("source", rollback=installation)
-            with node._suspend_snapshot_updates():
-                node.set_source_binding(
-                    live_spec,
-                    auto_update=node.source_auto_update,
-                    state="fresh",
-                    provenance_spec=displayed,
-                )
-            node._replace_imagetool_data(
-                data,
-                displayed,
-                propagate_descendants=True,
-                preserve_filter=preserve_filter,
-                metadata_operations=metadata_operations,
-                installation=installation,
-            )
-            return
-        replay_source_data = node.resolved_replay_source_data()
-        node.replace_with_detached_data(
-            data,
-            spec,
-            preserve_filter=preserve_filter,
-            replay_source_data=replay_source_data,
-            on_commit=on_commit,
-            metadata_operations=metadata_operations,
-            installation=installation,
-        )
 
     def _active_filter_ref(
         self,

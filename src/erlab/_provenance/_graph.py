@@ -760,7 +760,7 @@ class _Publication:
     def __init__(
         self,
         graph: ProvenanceGraph,
-        revisions: Mapping[str, _StoredRevision] | None = None,
+        revisions: dict[str, _StoredRevision] | None = None,
     ) -> None:
         self.graph = graph
         self.revisions = revisions or {}
@@ -833,6 +833,30 @@ class _Publication:
                     self.stale.add(uid)
                     self.notify.append(uid)
                     pending.append((uid, False))
+
+    @contextmanager
+    def review_history(self) -> Iterator[None]:
+        """Let the workspace inspect the proposed history before accepting it.
+
+        Only existing entries can be edited. Hold their previous roots through
+        review, without publishing display payloads, followers or notifications.
+        """
+        graph = self.graph
+        previous = {uid: graph._entries[uid] for uid in self.entries}
+        roots = {uid: graph._entry_roots[uid] for uid in self.entries}
+        added = [key for key in self.revisions if key not in graph._revisions]
+        graph._reviewing_history = True
+        try:
+            graph._revisions.update(self.revisions)
+            graph._entries.update(self.entries)
+            graph._entry_roots.update(self.roots)
+            yield
+        finally:
+            graph._entries.update(previous)
+            graph._entry_roots.update(roots)
+            for key in added:
+                graph._revisions.pop(key, None)
+            graph._reviewing_history = False
 
     def commit(self, *observers: Callable[[], None] | None) -> None:
         """Publish prepared references before running any host callbacks."""
@@ -934,6 +958,7 @@ class ProvenanceGraph:
         self._followers: dict[str, dict[str, set[str]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
+        self._reviewing_history = False
         self._plan_checkpoint = plan_checkpoint
         self._checkpoint_sources = checkpoint_sources
         self._source_became_stale = source_became_stale
@@ -1337,6 +1362,7 @@ class ProvenanceGraph:
         backing: FileVersion | None = None,
         display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
         | None = None,
+        publication: _Publication | None = None,
     ) -> None:
         """Bind an already protected checkpoint from the host revision store."""
         self._write_generation()
@@ -1362,6 +1388,7 @@ class ProvenanceGraph:
             ),
             owned,
             display=display,
+            publication=publication,
         )
 
     def adopt_recorded(
@@ -1710,6 +1737,7 @@ class ProvenanceGraph:
         sources: dict[str, set[str]] | None = None,
         stale: bool = False,
         outputs: tuple[tuple[str, str], ...] = (),
+        publication: _Publication | None = None,
     ) -> None:
         source_id = stored.record.revision_id
         stored = self._revisions.get(source_id, stored)
@@ -1755,15 +1783,17 @@ class ProvenanceGraph:
         revisions = {item.record.revision_id: item for item in ancestors}
         revisions[source_id] = stored
         revisions[revision_id] = shown
-        update = _Publication(self, revisions)
+        update = publication or _Publication(self)
+        update.revisions.update(revisions)
         update.bind(entry, owned, values, sources)
         update.fresh.add(entry_id)
         if stale:
             update.stale.add(entry_id)
             if auto:
                 update.auto.add(entry_id)
-        update.invalidate((entry_id,))
-        update.commit()
+        if publication is None:
+            update.invalidate((entry_id,))
+            update.commit()
 
     def _register_visible(self, key: str, visible: _VisibleRevision) -> None:
         self._displayed[key] = visible
@@ -2976,7 +3006,10 @@ class ProvenanceGraph:
         self,
         changes: Sequence[HistoryChange],
         *,
-        install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
+        install_peers: Callable[
+            [_Publication], AbstractContextManager[Callable[[], None]]
+        ]
+        | None = None,
     ) -> None:
         """Evaluate the whole selection, then install all of its results together."""
         generation = self._write_generation()
@@ -3487,6 +3520,8 @@ class ProvenanceGraph:
     def _write_generation(self) -> int:
         if threading.get_ident() != self._owner:
             raise RuntimeError("Only the graph's owner thread can publish changes")
+        if self._reviewing_history:
+            raise RuntimeError("Cannot change provenance during workspace review")
         return self._generation
 
     def _run(
@@ -3599,7 +3634,10 @@ class ProvenanceGraph:
         recipes: dict[str, Recipe | FileLoad | None],
         historical: set[str],
         check_current: Callable[[], None],
-        install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
+        install_peers: Callable[
+            [_Publication], AbstractContextManager[Callable[[], None]]
+        ]
+        | None = None,
         auto: Mapping[str, bool] | None = None,
     ) -> None:
         sources = {
@@ -3622,7 +3660,7 @@ class ProvenanceGraph:
             elif old.revision_id != value.displayed[0]:
                 display_changes.add(target)
 
-        if self._install is not None:
+        if self._install is not None and result.entries:
             published = {
                 key
                 for value in result.entries.values()
@@ -3641,12 +3679,7 @@ class ProvenanceGraph:
             installation = self._install(updates)
         else:
             installation = nullcontext()
-        with (
-            installation as after_commit,
-            (
-                install_peers if install_peers is not None else nullcontext()
-            ) as after_peers,
-        ):
+        with installation as after_commit, ExitStack() as peers:
             check_current()
             update = _Publication(self, result.revisions)
             update.fresh.update(result.entries)
@@ -3678,6 +3711,11 @@ class ProvenanceGraph:
                     )
                 update.bind(entry, source_data, data, sources.get(target))
 
+            after_peers = None
+            if install_peers is not None:
+                after_peers = peers.enter_context(install_peers(update))
+                source_changes.update(update.entries.keys() - result.entries.keys())
+                check_current()
             update.invalidate(source_changes)
             update.invalidate(display_changes, display_only=True)
             for uid, recipe in recipes.items():

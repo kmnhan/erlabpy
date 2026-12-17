@@ -497,7 +497,7 @@ def test_automatic_named_input_refresh_uses_published_checkpoint(
         MetadataField,
     )
     from erlab.interactive.imagetool.manager._provenance_edit._controller import (
-        _ValidatedProvenanceEdit,
+        _ProvenanceCandidate,
     )
 
     original = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("x", "y", "z"))
@@ -530,15 +530,14 @@ def test_automatic_named_input_refresh_uses_published_checkpoint(
             assert manager._metadata_editor.apply_edits(edits)
             expected = original.assign_attrs(sample="test")
         else:
-            manager._provenance_edit_controller._apply_validated_edit(
-                _ValidatedProvenanceEdit(
-                    node=parent,
-                    scope="display",
-                    data=store.resolve_data(original_revision),
-                    spec=full_data(),
-                    filter_operation=None,
-                    recorded_revision=store.bind(original_revision, None),
-                )
+            candidate = _ProvenanceCandidate(
+                node=parent,
+                scope="display",
+                spec=full_data(),
+                recorded_revision=store.bind(original_revision, None),
+            )
+            manager._provenance_edit_controller._apply_candidates(
+                (candidate,), where="Restore"
             )
             expected = original
         qtbot.wait_until(lambda: tool.update_calls > 0, timeout=5000)

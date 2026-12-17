@@ -384,6 +384,7 @@ class ImageToolManager(_ImageToolManagerBase):
         self._deferred_workspace_source_controls_refresh = False
         self._deferred_workspace_gallery_icon_uids: set[str] = set()
         self._deferred_workspace_actions_refresh = False
+        self._deferred_workspace_trust_refresh = False
 
         # Store progress bar widgets
         self._progress_bars: dict[int, QtWidgets.QProgressDialog] = {}
@@ -2619,12 +2620,9 @@ class ImageToolManager(_ImageToolManagerBase):
         finally:
             self._workspace_ui_refresh_defer_depth -= 1
             if self._workspace_ui_refresh_defer_depth == 0:
-                active_exception = sys.exc_info()[0] is not None
                 try:
                     self._flush_deferred_workspace_ui_refreshes()
                 except Exception:
-                    if not active_exception:
-                        raise
                     logger.exception("Failed to flush deferred workspace UI refreshes")
 
     def _flush_deferred_workspace_ui_refreshes(self) -> None:
@@ -2636,6 +2634,7 @@ class ImageToolManager(_ImageToolManagerBase):
         source_controls = self._deferred_workspace_source_controls_refresh
         gallery_icon_uids = sorted(self._deferred_workspace_gallery_icon_uids)
         actions_refresh = self._deferred_workspace_actions_refresh
+        trust_refresh = self._deferred_workspace_trust_refresh
 
         self._deferred_workspace_figures_refresh = False
         self._deferred_workspace_figure_select_uid = None
@@ -2645,7 +2644,11 @@ class ImageToolManager(_ImageToolManagerBase):
         self._deferred_workspace_source_controls_refresh = False
         self._deferred_workspace_gallery_icon_uids.clear()
         self._deferred_workspace_actions_refresh = False
+        self._deferred_workspace_trust_refresh = False
 
+        if trust_refresh:
+            self._workspace_controller._refresh_code_trust_ui()
+            self._workspace_controller._notify_code_trust_changed()
         if figure_refresh:
             self._figure_collection.sync(
                 select_uid=figure_select_uid,

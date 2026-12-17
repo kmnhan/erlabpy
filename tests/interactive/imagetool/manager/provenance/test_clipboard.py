@@ -1176,55 +1176,6 @@ def test_manager_paste_steps_targets_editable_imagetools_only() -> None:
     ) == (True, "")
 
 
-def test_manager_paste_detached_steps_uses_replay_spec_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    data = _provenance_paste_test_data()
-    replay_source = data.copy(deep=True)
-    local = full_data(QSelAggregationOperation(dims=("z",)))
-    controller = _fake_edit_controller(None, metadata_uid=None)
-    replaced: list[
-        tuple[xr.DataArray, ToolProvenanceSpec, bool, xr.DataArray | None]
-    ] = []
-
-    def _replace_with_detached_data(
-        result: xr.DataArray,
-        spec: ToolProvenanceSpec,
-        *,
-        preserve_filter: bool,
-        replay_source_data: xr.DataArray | None,
-        on_commit: Callable[[], None] | None = None,
-    ) -> None:
-        replaced.append((result, spec, preserve_filter, replay_source_data))
-        if on_commit is not None:
-            on_commit()
-
-    node = types.SimpleNamespace(
-        uid="node",
-        displayed_provenance_spec=full_data(),
-        current_public_data=lambda: data,
-        resolved_replay_source_data=lambda: replay_source,
-        replace_with_detached_data=_replace_with_detached_data,
-    )
-    monkeypatch.setattr(
-        provenance_edit_controller,
-        "compose_full_provenance",
-        lambda _parent, _local: None,
-    )
-
-    controller._paste_detached_steps(
-        typing.cast("typing.Any", node),
-        local,
-        where="testing fallback",
-    )
-
-    assert len(replaced) == 1
-    xr.testing.assert_identical(replaced[0][0], local.apply(data))
-    assert replaced[0][1] == local.to_replay_spec()
-    assert replaced[0][2] is False
-    assert replaced[0][3] is replay_source
-
-
 def test_manager_can_delete_row_reports_unavailable_branches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

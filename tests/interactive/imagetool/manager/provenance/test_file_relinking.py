@@ -1498,8 +1498,8 @@ def test_manager_provenance_nested_file_load_batch_replaces_one_root_candidate(
     )
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda edit: applied.append(edit.node.uid),
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edit.node.uid for edit in edits),
     )
 
     controller._edit_file_load_row(typing.cast("typing.Any", node), first_file_row)
@@ -1615,7 +1615,7 @@ def test_manager_provenance_file_load_batch_replaces_nested_peer_root(
             )
         ),
     )
-    monkeypatch.setattr(controller, "_apply_validated_edit", lambda _edit: None)
+    monkeypatch.setattr(controller, "_publish_history", lambda *_: None)
 
     controller._edit_file_load_spec(
         typing.cast("typing.Any", current_node),
@@ -1679,7 +1679,7 @@ def test_manager_provenance_file_edit_preserves_script_steps(
             )
         ),
     )
-    monkeypatch.setattr(controller, "_apply_validated_edit", lambda _edit: None)
+    monkeypatch.setattr(controller, "_publish_history", lambda *_: None)
 
     controller._edit_file_load_spec(
         typing.cast("typing.Any", node),
@@ -1783,7 +1783,11 @@ def test_manager_provenance_spreadsheet_failure_is_recoverable_on_demand(
             action if selected_source is source else pytest.fail("wrong source")
         ),
     )
-    monkeypatch.setattr(controller, "_apply_validated_edit", applied.append)
+    monkeypatch.setattr(
+        controller,
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edits),
+    )
 
     controller._edit_file_load_spec(
         typing.cast("typing.Any", node),
@@ -2171,8 +2175,8 @@ def test_manager_provenance_file_load_batch_partial_failure_decision(
     monkeypatch.setattr(controller, "_validated_edit", _validated_edit)
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda edit: applied.append(edit.node.uid),
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edit.node.uid for edit in edits),
     )
     row = _ProvenanceDisplayRow(
         DerivationEntry("load", None),
@@ -2254,8 +2258,8 @@ def test_manager_provenance_file_load_batch_current_failure_aborts_all(
     applied: list[str] = []
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda edit: applied.append(edit.node.uid),
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edit.node.uid for edit in edits),
     )
     row = _ProvenanceDisplayRow(
         DerivationEntry("load", None),
@@ -2987,8 +2991,8 @@ def test_manager_provenance_missing_nested_repair_relinks_nonmatching_inputs(
     )
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda edit: applied.append(edit.spec),
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edit.spec for edit in edits),
     )
 
     assert controller._handle_missing_source_file(
@@ -3129,8 +3133,8 @@ def test_manager_provenance_missing_nested_repair_partial_selection_fails(
     monkeypatch.setattr(controller, "_validated_edit", _validated_edit)
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda _edit: pytest.fail("invalid partial repair must not apply"),
+        "_publish_history",
+        lambda *_: pytest.fail("invalid partial repair must not apply"),
     )
 
     assert controller._handle_missing_source_file(
@@ -3316,7 +3320,7 @@ def test_manager_provenance_missing_source_repair_relinks_repair_root_candidate(
             )
         ),
     )
-    monkeypatch.setattr(controller, "_apply_validated_edit", lambda _edit: None)
+    monkeypatch.setattr(controller, "_publish_history", lambda *_: None)
 
     assert controller._handle_missing_source_file(
         typing.cast("typing.Any", node),

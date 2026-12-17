@@ -5567,7 +5567,10 @@ def test_hidden_result_exports_source_history_after_inputs_close(
     for tool in (before, after, duplicate):
         spec = tool.provenance_spec
         assert spec.operations == (coarsen,)
-        assert spec.replay_inputs[0].parsed_provenance_spec().operations == (sort,)
+        (item,) = spec.replay_inputs
+        assert item.provenance_spec is None
+        assert item.revision_id is not None
+        assert spec._recording.revision(item.revision_id).producer.operation == sort
         with xr.set_options(keep_attrs=False):
             displayed = tool.slicer_area.displayed_provenance_spec()
             assert displayed.steps[-1].execution.as_dict()["keep_attrs"] is True
