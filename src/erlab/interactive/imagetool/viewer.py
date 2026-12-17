@@ -2832,8 +2832,12 @@ class ImageSlicerArea(QtWidgets.QWidget):
         ):
             typing.cast("typing.Any", window)._sync_file_load_provenance()
         if source_replaced:
-            self.sigSourceDataChanged.emit()
-            self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
+            self._notify_source_replaced()
+
+    def _notify_source_replaced(self) -> None:
+        """Publish the source before its displayed values reach dependent windows."""
+        self.sigSourceDataChanged.emit()
+        self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
 
     def replace_source_data(
         self,

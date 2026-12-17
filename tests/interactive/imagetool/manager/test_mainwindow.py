@@ -1995,6 +1995,116 @@ def test_acquisition_context_collision_policy_and_incompatible_input_are_atomic(
         assert "sample" not in processed.attrs
 
 
+def test_replacement_drops_previous_file_origin(manager_context, tmp_path):
+    source = _batch_data("scan")
+    path = tmp_path / "scan.h5"
+    source.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        assert manager._data_ingress.receive_data(
+            [source],
+            {
+                "file_path": path,
+                "load_func": (
+                    xr.load_dataarray,
+                    {"engine": "h5netcdf"},
+                    FileDataSelection(kind="dataarray"),
+                ),
+            },
+            show=False,
+        ) == [True]
+        root = manager._node_for_target(0)
+        operations = manager._operations
+        operations.observe(root)
+        assert tuple(operations.reload_paths(root.uid)) == (str(path),)
+
+        replacement = _batch_data("manual", offset=100.0)
+        replace_data(0, replacement)
+        assert not tuple(operations.reload_paths(root.uid))
+        assert root.displayed_provenance_spec is None
+        graph = operations.graph
+        xr.testing.assert_identical(
+            graph.data(graph.source_revision(root.uid)), replacement
+        )
+
+
+def test_replacement_updates_original_dimension_count(manager_context):
+    source = _batch_data("scan")
+    with manager_context() as manager:
+        assert manager._data_ingress.receive_data(
+            [source.isel(y=0, drop=True)], {}, show=False
+        ) == [True]
+        root = manager._node_for_target(0)
+        operations = manager._operations
+        operations.observe(root)
+        graph = operations.graph
+        assert root.source_input_ndim == 1
+        xr.testing.assert_identical(
+            graph.data(graph.source_revision(root.uid)), source.isel(y=0, drop=True)
+        )
+        replace_data(0, source)
+        assert root.source_input_ndim == 2
+        xr.testing.assert_identical(graph.data(graph.source_revision(root.uid)), source)
+
+
+@pytest.mark.parametrize("metadata", [False, True])
+def test_replacement_captures_one_frame(manager_context, request, metadata):
+    import dask
+    import dask.array as da
+
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    erlab.interactive.options[option] = 0
+    original = _batch_data("scan")
+    incoming = _batch_data("scan", offset=100.0).astype(np.int8)
+    reads = []
+
+    @dask.delayed
+    def read_scan():
+        # A second read would return the next frame of the acquisition.
+        reads.append(None)
+        return incoming.values + (len(reads) - 1)
+
+    delayed = incoming.copy(
+        data=da.from_delayed(read_scan(), incoming.shape, incoming.dtype)
+    )
+    with manager_context() as manager:
+        assert manager._data_ingress.receive_data([original], {}, show=False) == [True]
+        root = manager._node_for_target(0)
+        expected = incoming.astype(np.float64)
+        if metadata:
+            edit = MetadataCellEdit(
+                MetadataField(kind="coordinate", name="angle"), value=1.5
+            )
+            assert manager._metadata_editor.apply_edits({0: (edit,)})
+            expected = expected.assign_coords(angle=1.5)
+
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        result = manager._node_for_target(1)
+        replace_data(0, delayed)
+        graph = manager._operations.graph
+        displayed = root.slicer_area.displayed_data
+        recorded = graph.data(graph.source_revision(root.uid))
+        if metadata:
+            spec = root.displayed_provenance_spec
+            replayed = manager._provenance_edit_controller._replay_candidate_result(
+                root, "display", spec
+            ).data
+            xr.testing.assert_identical(replayed, expected)
+            assert replayed.dtype == expected.dtype
+        else:
+            assert displayed.chunks == recorded.chunks == delayed.chunks
+        xr.testing.assert_identical(recorded, expected)
+        xr.testing.assert_identical(displayed, expected)
+        assert graph.is_stale(result.uid)
+        assert manager._operations.update(result.uid)
+        xr.testing.assert_identical(result.slicer_area.displayed_data, expected * 2)
+        assert len(reads) == 1
+
+
 def test_metadata_assignments_survive_live_replacement_and_update_provenance(
     qtbot,
     manager_context: Callable[

@@ -1670,8 +1670,7 @@ def test_deferred_managed_reload_resumes_selected_descendant(
 
         updated_data = (data + 100.0).rename("data")
         updated_data.to_netcdf(paths[0], engine="h5netcdf")
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, updated_data)
+        assert manager._node_for_target(0).reload_source_data()
         qtbot.wait_until(lambda: parent.source_state == "stale", timeout=5000)
         qtbot.wait_until(lambda: descendant.source_state == "stale", timeout=5000)
 
@@ -4203,19 +4202,8 @@ def test_selected_script_results_dedupe_nested_file_reload(
             )
 
         root = manager._tool_graph.root_wrappers[0]
-        reload_source = root.slicer_area._reload
-        reload_calls = 0
-
-        def count_reload() -> bool:
-            nonlocal reload_calls
-            reload_calls += 1
-            return reload_source()
-
-        monkeypatch.setattr(root.slicer_area, "_reload", count_reload)
-        updated = source + 100.0
-        updated.to_netcdf(source_path, engine="h5netcdf")
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, updated)
+        (source + 50.0).to_netcdf(source_path, engine="h5netcdf")
+        assert root.reload_source_data()
         qtbot.wait_until(
             lambda: all(
                 manager._child_node(uid).source_state == "stale" for uid in child_uids
@@ -4223,11 +4211,22 @@ def test_selected_script_results_dedupe_nested_file_reload(
             timeout=5000,
         )
 
+        graph = manager._operations.graph
+        read_file = graph._read_file
+        reads = []
+
+        def read(origin, call):
+            reads.append(pathlib.Path(origin.path))
+            return read_file(origin, call)
+
+        monkeypatch.setattr(graph, "_read_file", read)
+        updated = source + 100.0
+        updated.to_netcdf(source_path, engine="h5netcdf")
         manager.tree_view.selectionModel().clearSelection()
         select_tools(manager, derived_targets)
         manager.reload_selected()
 
-        assert reload_calls == 1
+        assert reads == [source_path]
         for target, indexer in zip(derived_targets, slices, strict=True):
             xr.testing.assert_identical(fetch(target), updated.isel(x=indexer))
 
@@ -4902,12 +4901,11 @@ def test_manager_nested_imagetool_refresh_updates_descendant_dependency(
             "str", grandchild_node.provenance_spec.display_code()
         )
 
-        root_node.set_detached_provenance(
+        root_node.replace_with_detached_data(
+            base.isel(x=slice(1, 3)),
             updated_root_spec,
-            replay_source_data=None,
+            replay_source_data=base,
         )
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, base.isel(x=slice(1, 3)))
 
         qtbot.wait_until(
             lambda: (
@@ -4968,10 +4966,6 @@ def test_manager_nested_imagetool_auto_update_can_be_disabled_from_auto_badge(
         child_node = manager._child_node(child_uid)
 
         updated = base.isel(x=slice(2, 4))
-        manager._tool_graph.root_wrappers[0].set_detached_provenance(
-            selection(IselOperation(kwargs={"x": slice(2, 4)})),
-            replay_source_data=None,
-        )
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
@@ -5038,10 +5032,6 @@ def test_manager_nested_imagetool_auto_update_can_be_disabled_from_auto_badge(
         assert not manager.source_update_action.isVisible()
 
         updated2 = base.isel(x=slice(4, 6))
-        manager._tool_graph.root_wrappers[0].set_detached_provenance(
-            selection(IselOperation(kwargs={"x": slice(4, 6)})),
-            replay_source_data=None,
-        )
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated2)
 
@@ -5097,14 +5087,9 @@ def test_manager_nested_stale_imagetool_marks_grandchildren_stale(
             source_auto_update=True,
         )
 
-        root_node = manager._tool_graph.root_wrappers[0]
         child_node = manager._child_node(child_uid)
         grandchild_node = manager._child_node(grandchild_uid)
 
-        root_node.set_detached_provenance(
-            selection(IselOperation(kwargs={"x": slice(1, 3)})),
-            replay_source_data=None,
-        )
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, base.isel(x=slice(1, 3)))
 
@@ -5165,10 +5150,6 @@ def test_manager_manual_nested_refresh_updates_stale_ancestors(
         grandchild_node = manager._child_node(grandchild_uid)
         updated_root = base.isel(x=slice(2, 4))
 
-        manager._tool_graph.root_wrappers[0].set_detached_provenance(
-            selection(IselOperation(kwargs={"x": slice(2, 4)})),
-            replay_source_data=None,
-        )
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated_root)
 

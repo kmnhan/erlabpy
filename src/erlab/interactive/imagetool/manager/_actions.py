@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import html
 import logging
@@ -18,12 +19,15 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import Follow, _kspace_memory
+from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._graph import DisplayFilter
 from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     compose_display_provenance,
+    compose_full_provenance,
+    full_data,
 )
 from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
@@ -64,8 +68,16 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
+    from erlab.interactive.imagetool.viewer_state import _PreparedInputData
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Replacement:
+    data: xr.DataArray
+    provenance: ToolProvenanceSpec | None = None
+    replay_source: xr.DataArray | None = None
 
 
 class _DuplicateMaterializationError(RuntimeError):
@@ -1259,6 +1271,38 @@ class _ActionsController:
             ),
         )
 
+    def _prepare_replacement(
+        self, target: int | str, source: xr.DataArray, *, watched: bool = False
+    ) -> _Replacement:
+        """Use one frame for the displayed values and the input to metadata edits."""
+        operations = self._manager._metadata_editor.preserved_assignments(target)
+        if not operations and not watched:
+            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(source)
+            return _Replacement(source)
+
+        # A live child keeps its parent binding and needs no detached replay input.
+        node = self._manager._node_for_target(target)
+        if watched or not node.has_source_binding:
+            source = source.compute()
+        display = source.astype(image_display_dtype(source.dtype), copy=False)
+        if not operations:
+            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(display)
+            return _Replacement(display)
+
+        if not node.has_source_binding:
+            display = protected_data(display)
+        spec = full_data(*operations)
+        processed = spec.apply(display).rename(display.name)
+        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(processed)
+        if isinstance(node, _ImageToolWrapper):
+            base = node._watched_input_provenance_spec(source_input_dtype=source.dtype)
+            if base is not None:
+                # The watched variable's script includes the display cast.
+                return _Replacement(
+                    processed, compose_full_provenance(base, spec), source
+                )
+        return _Replacement(processed, spec, display)
+
     def _data_replace(
         self, data_list: list[xr.DataArray], indices: list[int | str]
     ) -> None:
@@ -1270,14 +1314,7 @@ class _ActionsController:
         if prepared_data is None:
             return
 
-        plans: list[
-            tuple[
-                bool,
-                int | str,
-                xr.DataArray,
-                tuple[xr.DataArray, ToolProvenanceSpec | None] | None,
-            ]
-        ] = []
+        plans: list[tuple[int | str, _PreparedInputData, _Replacement | None]] = []
         planned_next_idx = self._manager.next_idx
         for prepared, idx in zip(prepared_data, indices, strict=True):
             darr = prepared.data
@@ -1287,30 +1324,28 @@ class _ActionsController:
             add_new = isinstance(idx, int) and idx == planned_next_idx
             if add_new:
                 erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(darr)
-                plans.append((True, idx, darr, None))
+                plans.append((idx, prepared, None))
                 planned_next_idx += 1
                 continue
-            replacement = self._manager._metadata_editor.prepare_replacement(
-                idx, darr, source_input_dtype=prepared.source_dtype
-            )
-            if replacement is None:
-                erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(darr)
-            plans.append((False, idx, darr, replacement))
+            plans.append((idx, prepared, self._prepare_replacement(idx, darr)))
 
         data_changed = False
-        for add_new, idx, darr, replacement in plans:
-            if add_new:
+        for idx, prepared, replacement in plans:
+            if replacement is None:
                 # If not yet created, add new tool.
                 if idx != self._manager.next_idx:
                     break
-                if self._manager._data_ingress.receive_data([darr], {}) != [True]:
+                if self._manager._data_ingress.receive_data([prepared.data], {}) != [
+                    True
+                ]:
                     break
-            elif replacement is None:
-                self._manager.get_imagetool(idx).slicer_area.replace_source_data(darr)
             else:
-                processed, provenance = replacement
-                self._manager._metadata_editor.commit_replacement(
-                    idx, darr, processed, provenance
+                self._manager._node_for_target(idx).replace_external_data(
+                    replacement.data,
+                    replacement.provenance,
+                    replay_source=replacement.replay_source,
+                    source_ndim=prepared.source_ndim,
+                    source_dtype=prepared.source_dtype,
                 )
             data_changed = True
         if data_changed:
@@ -1403,22 +1438,11 @@ class _ActionsController:
             if prepared_data is None:  # pragma: no cover - no dialog is shown here
                 return
             prepared = prepared_data[0]
-            # Read a delayed scan once for both replay and display. Apply
-            # metadata and the filter to the same values that ImageTool uses.
-            source = prepared.data.rename(
-                _normalize_dataarray_name(wrapper.name)
-            ).compute()
-            processed = source.astype(image_display_dtype(source.dtype), copy=False)
-            replacement = self._manager._metadata_editor.prepare_replacement(
-                idx, processed, source_input_dtype=prepared.source_dtype
+            replacement = self._prepare_replacement(
+                idx,
+                prepared.data.rename(_normalize_dataarray_name(wrapper.name)),
+                watched=True,
             )
-            if replacement is None:
-                erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
-                    processed
-                )
-                provenance = None
-            else:
-                processed, provenance = replacement
 
             def commit_watch() -> None:
                 wrapper.set_watched_binding(
@@ -1444,9 +1468,9 @@ class _ActionsController:
                 wrapper.set_source_input_dtype(prepared.source_dtype)
 
             wrapper.replace_with_detached_data(
-                processed,
-                provenance,
-                replay_source_data=None if replacement is None else source,
+                replacement.data,
+                replacement.provenance,
+                replay_source_data=replacement.replay_source,
                 preserve_filter=True,
                 on_commit=commit_watch,
                 materialize=False,

@@ -42,6 +42,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
+from erlab._provenance._checkpoint import checkpoint_data, has_deferred_variables
 from erlab._provenance._files import (
     _default_load_source_name,
     _deserialize_loader_kwargs,
@@ -3032,6 +3033,61 @@ class _ManagedWindowNode(QtCore.QObject):
                     self.uid, state
                 )
 
+    def replace_external_data(
+        self,
+        data: xr.DataArray,
+        provenance: ToolProvenanceSpec | None,
+        *,
+        replay_source: xr.DataArray | None,
+        source_ndim: int,
+        source_dtype: np.dtype[typing.Any],
+    ) -> None:
+        """Install an incoming scan before notifying its dependents."""
+
+        def commit_input() -> None:
+            if isinstance(self, _ImageToolWrapper):
+                self.set_source_input_ndim(source_ndim)
+                self.set_source_input_dtype(source_dtype)
+            if not self.has_source_binding:
+                # Keep the old bindings until the new tokens release unused inputs.
+                self._legacy_source_history_id = None
+
+        if provenance is not None and not self.has_source_binding:
+            self.replace_with_detached_data(
+                data,
+                provenance,
+                replay_source_data=replay_source,
+                on_commit=commit_input,
+                materialize=False,
+            )
+            return
+
+        # A tracked input already needs a checkpoint. Read delayed values
+        # before plotting so the viewer cannot fetch a different frame.
+        area = self.manager.get_imagetool(self.uid).slicer_area
+        capture = self.uid in self.manager._operations.graph and has_deferred_variables(
+            data
+        )
+        area.set_data(checkpoint_data(data) if capture else data)
+        commit_input()
+        if not self.has_source_binding and self._provenance_spec is not None:
+            self.set_displayed_provenance(None, advance_snapshot=False)
+        if not capture:
+            area._notify_source_replaced()
+            return
+
+        # Share the protected public layout after ImageTool has applied casts
+        # and axis changes. A second checkpoint would copy all the chunks.
+        key = uuid.uuid4().hex
+        self.manager._provenance_revisions.adopt_result(
+            key, self.data_for_role("displayed"), self.provenance_spec, self.uid
+        )
+        self._stage_snapshot_token()
+        self.bind_graph_source(key)
+        self._publish_snapshot_token(defer_refresh=True)
+        with self._suspend_snapshot_updates():
+            area._notify_source_replaced()
+
     def replace_with_detached_data(
         self,
         data: xr.DataArray,
@@ -3758,6 +3814,8 @@ class _ImageToolWrapper(_ManagedWindowNode):
 
     def set_source_input_ndim(self, ndim: int | None) -> None:
         """Track the latest dimensionality of the root source before UI promotion."""
+        if self._source_input_ndim == ndim:
+            return
         self._source_input_ndim = ndim
         self.manager._mark_node_state_dirty(self.uid)
 

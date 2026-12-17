@@ -523,6 +523,13 @@ def _read_versioned_file(
     return opened
 
 
+def has_deferred_variables(data: xr.DataArray) -> bool:
+    """Return whether the values or a coordinate still need a read."""
+    return not data.variable._in_memory or any(
+        not coord._in_memory for coord in data.coords.variables.values()
+    )
+
+
 def checkpoint_data(
     data: xr.DataArray, *, backing: FileVersion | None = None
 ) -> xr.DataArray:
@@ -532,9 +539,7 @@ def checkpoint_data(
     if backing is not None:
         backing.verify()
         data = _guard_file_variables(data, backing)
-    elif not data.variable._in_memory or any(
-        not coord.variable._in_memory for coord in data.coords.values()
-    ):
+    elif has_deferred_variables(data):
         # A delayed task can close over a mutable buffer. Evaluate all variables
         # together, then keep their calculation layout using only owned values.
         captured = protected_data(data.compute())

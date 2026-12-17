@@ -800,7 +800,9 @@ def test_graph_captures_the_signaled_public_data(manager_context, monkeypatch, c
         stored = operations.graph.data(key)
         xr.testing.assert_identical(stored, expected)
         if case == "promoted_1d":
-            assert stored.attrs["_erlab_promoted_from_1d_source"]
+            xr.testing.assert_identical(
+                stored, (arr + 3).assign_attrs(arr.attrs).rename(arr.name)
+            )
         if case == "filtered":
             assert not stored.equals(data_for_role("source"))
         with pytest.raises(ValueError, match="read-only"):

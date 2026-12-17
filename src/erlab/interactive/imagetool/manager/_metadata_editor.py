@@ -2101,7 +2101,7 @@ class _MetadataEditorController(QtCore.QObject):
             self.manager._sigDataReplaced.emit()
         return True
 
-    def _preserved_assignments(
+    def preserved_assignments(
         self, target: int | str
     ) -> tuple[ToolProvenanceOperation, ...]:
         node = self.manager._node_for_target(target)
@@ -2142,49 +2142,3 @@ class _MetadataEditorController(QtCore.QObject):
             else:
                 operations.append(operation)
         return tuple(operations)
-
-    def prepare_replacement(
-        self,
-        target: int | str,
-        source_data: xr.DataArray,
-        *,
-        source_input_dtype: np.dtype[typing.Any] | str | None = None,
-    ) -> tuple[xr.DataArray, ToolProvenanceSpec | None] | None:
-        operations = self._preserved_assignments(target)
-        if not operations:
-            return None
-        local_spec = full_data(*operations)
-        processed = local_spec.apply(source_data).rename(source_data.name)
-        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(processed)
-        node = self.manager._node_for_target(target)
-        watched_input = getattr(node, "_watched_input_provenance_spec", None)
-        base_spec = (
-            watched_input(source_input_dtype=source_input_dtype)
-            if callable(watched_input)
-            else None
-        )
-        provenance = (
-            compose_full_provenance(base_spec, local_spec)
-            if base_spec is not None
-            else local_spec
-        )
-        return processed, provenance
-
-    def commit_replacement(
-        self,
-        target: int | str,
-        source_data: xr.DataArray,
-        processed: xr.DataArray,
-        provenance: ToolProvenanceSpec | None,
-    ) -> None:
-        node = self.manager._node_for_target(target)
-        if node.has_source_binding:
-            self.manager.get_imagetool(target).slicer_area.replace_source_data(
-                processed
-            )
-            return
-        node.replace_with_detached_data(
-            processed,
-            provenance,
-            replay_source_data=source_data,
-        )

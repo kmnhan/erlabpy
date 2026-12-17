@@ -2509,12 +2509,16 @@ def test_pending_workspace_1d_roles_match_materialized_provenance_input(
             xr.testing.assert_identical(wrapper.data_for_role(role), pending[role])
 
 
-def test_detached_pending_workspace_source_preserves_promoted_1d_marker(
+@pytest.mark.parametrize("promoted", [False, True])
+def test_detached_pending_workspace_marks_only_promoted_1d_data(
+    promoted,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
     data = xr.DataArray(np.arange(3.0), dims=("x",), name="source")
+    if promoted:
+        data = data.expand_dims("stack_dim", axis=-1)
     opened = xr.Dataset({_persistence_constants.ITOOL_DATA_NAME: data})
 
     with manager_context() as manager:
@@ -2528,8 +2532,10 @@ def test_detached_pending_workspace_source_preserves_promoted_1d_marker(
                 source_input_ndim=1,
             )
 
-            assert restored.name == "restored"
-            assert restored.attrs["_erlab_promoted_from_1d_source"] is True
+            expected = data.rename("restored")
+            if promoted:
+                expected = expected.assign_attrs(_erlab_promoted_from_1d_source=True)
+            xr.testing.assert_identical(restored, expected)
 
 
 def test_pending_workspace_filter_validation(monkeypatch) -> None:

@@ -4544,7 +4544,11 @@ def to_replay_provenance_spec(
 
 
 def mark_promoted_1d_source(data: xr.DataArray) -> xr.DataArray:
-    """Return ``data`` tagged as originating from a promoted 1D source."""
+    """Identify a synthetic dimension on a previously promoted 1D source."""
+    # The renderer can add an axis without changing the public input. Only
+    # a stored array that still has that extra axis needs cleanup on replay.
+    if data.ndim == 1:
+        return data
     data.attrs = dict(data.attrs)
     data.attrs[_PROMOTED_1D_SOURCE_ATTR] = True
     return data
