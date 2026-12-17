@@ -4491,8 +4491,10 @@ def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
         _load_source: typing.Any,
         *,
         extension_loader_executor: typing.Any = None,
+        backing=None,
     ) -> xr.DataArray:
         nonlocal load_count
+        assert backing is None
         del extension_loader_executor
         load_count += 1
         return source
