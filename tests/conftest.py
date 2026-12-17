@@ -392,6 +392,14 @@ def _isolate_qt_clipboard() -> Iterator[InMemoryClipboard]:
         reset_test_qt_clipboard()
 
 
+@pytest.fixture
+def reloadable_interactive_utils(monkeypatch):
+    """Keep reloads from replacing the Qt classes imported by other tests."""
+    monkeypatch.delattr(erlab.interactive, "utils")
+    monkeypatch.delitem(sys.modules, "erlab.interactive.utils")
+    return importlib.import_module("erlab.interactive.utils")
+
+
 @pytest.fixture(autouse=True)
 def _drain_deferred_qt_deletes_after_test() -> Iterator[None]:
     yield

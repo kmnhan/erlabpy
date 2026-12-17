@@ -2168,7 +2168,9 @@ def test_load_fit_ui_requires_approval_before_decode(monkeypatch, tmp_path, outc
         "_deserialize_fit_dataset_blob",
         lambda _: pytest.fail("Unexpected decode"),
     )
-    monkeypatch.setattr(MessageDialog, "critical", lambda *_: events.append("error"))
+    monkeypatch.setattr(
+        utils.MessageDialog, "critical", lambda *_: events.append("error")
+    )
     assert load_fit_ui() is None
     assert events == {"cancel": [], "invalid": ["error"]}.get(outcome, ["review"])
 
@@ -2200,7 +2202,7 @@ def test_load_fit_ui_safe_inputs_need_no_review(monkeypatch, tmp_path, kind):
         utils, "confirm_code_trust", lambda *_a, **_k: pytest.fail("Unexpected review")
     )
     monkeypatch.setattr(
-        MessageDialog, "critical", lambda *_: pytest.fail("Load failed")
+        utils.MessageDialog, "critical", lambda *_: pytest.fail("Load failed")
     )
     result = load_fit_ui()
     xr.testing.assert_identical(
@@ -3546,7 +3548,9 @@ def test_close_shortcut_filter_ignores_missing_callback(qtbot) -> None:
     assert not event.isAccepted()
 
 
-def test_qt_object_is_valid_uses_shiboken_when_available(monkeypatch) -> None:
+def test_qt_object_is_valid_uses_shiboken_when_available(
+    monkeypatch, reloadable_interactive_utils
+) -> None:
     sentinel = object()
     other = object()
     calls: list[object] = []
@@ -3558,38 +3562,29 @@ def test_qt_object_is_valid_uses_shiboken_when_available(monkeypatch) -> None:
 
     fake_shiboken6.isValid = _fake_is_valid
 
-    try:
-        with monkeypatch.context() as context:
-            context.setattr(qtpy, "PYSIDE6", True, raising=False)
-            context.setattr(qtpy, "PYQT6", False, raising=False)
-            context.setitem(sys.modules, "shiboken6", fake_shiboken6)
+    monkeypatch.setattr(qtpy, "PYSIDE6", True)
+    monkeypatch.setattr(qtpy, "PYQT6", False)
+    monkeypatch.setitem(sys.modules, "shiboken6", fake_shiboken6)
+    reloaded = importlib.reload(reloadable_interactive_utils)
 
-            reloaded = importlib.reload(erlab.interactive.utils)
-
-            assert reloaded._qt_object_is_valid(sentinel)
-            assert not reloaded._qt_object_is_valid(other)
-            assert not reloaded._qt_object_is_valid(None)
-            assert calls.count(sentinel) == 1
-            assert calls.count(other) == 1
-            assert None not in calls
-    finally:
-        importlib.reload(erlab.interactive.utils)
+    assert reloaded._qt_object_is_valid(sentinel)
+    assert not reloaded._qt_object_is_valid(other)
+    assert not reloaded._qt_object_is_valid(None)
+    assert calls == [sentinel, other]
 
 
-def test_toolwindow_subclass_checks_survive_utils_reload(qtbot) -> None:
-    class _ReloadedBaseTool(erlab.interactive.utils.ToolWindow):
+def test_toolwindow_subclass_checks_survive_utils_reload(
+    qtbot, reloadable_interactive_utils
+) -> None:
+    class _ReloadedBaseTool(reloadable_interactive_utils.ToolWindow):
         pass
 
-    try:
-        reloaded = importlib.reload(erlab.interactive.utils)
+    reloaded = importlib.reload(reloadable_interactive_utils)
+    tool = _ReloadedBaseTool()
+    qtbot.addWidget(tool)
 
-        tool = _ReloadedBaseTool()
-        qtbot.addWidget(tool)
-
-        assert issubclass(_ReloadedBaseTool, reloaded.ToolWindow)
-        assert isinstance(tool, reloaded.ToolWindow)
-    finally:
-        importlib.reload(erlab.interactive.utils)
+    assert issubclass(_ReloadedBaseTool, reloaded.ToolWindow)
+    assert isinstance(tool, reloaded.ToolWindow)
 
 
 def test_format_kwargs_treats_python_keywords_as_mapping_keys() -> None:

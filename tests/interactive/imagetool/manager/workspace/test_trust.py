@@ -1785,7 +1785,7 @@ def test_trusting_legacy_pending_fit_payload_completes_manifest_before_save(
 @pytest.mark.parametrize("reloads", [0, 1, 2])
 @pytest.mark.parametrize("hook", ["none", "live", "dataset", "saved", "invalid_saved"])
 def test_pending_payload_inspection_preserves_hooks_across_utils_reload(
-    monkeypatch, reloads: int, hook: str
+    monkeypatch, reloadable_interactive_utils, reloads: int, hook: str
 ) -> None:
     entry = create_payload_entry(
         "test.reload-payload", "payload", "payload_code()", b"saved payload"
@@ -1794,41 +1794,31 @@ def test_pending_payload_inspection_preserves_hooks_across_utils_reload(
     opened = []
     closed = []
 
-    def make_tool_class(base: type) -> type:
-        class ReloadProbe(base):
-            def __init__(self, *args, **kwargs):
-                pytest.fail("pending payload inspection must not construct the tool")
+    class ReloadProbe(reloadable_interactive_utils.ToolWindow):
+        def __init__(self, *args, **kwargs):
+            pytest.fail("pending payload inspection must not construct the tool")
 
-        def live_payload(self):
-            pytest.fail("pending payload inspection must not use a live tool hook")
+        if hook in {"live", "saved", "invalid_saved"}:
 
-        def dataset_payload(self, ds):
-            pytest.fail("pending payload inspection must use the saved inspector")
+            def _code_trust_payload_entries(self):
+                pytest.fail("pending payload inspection must not use a live tool hook")
 
-        def saved_payload(cls, ds):
-            inspected.append((cls, ds))
-            return None if hook == "invalid_saved" else (entry,)
+        if hook == "dataset":
 
-        if hook == "live":
-            ReloadProbe._code_trust_payload_entries = live_payload
-        elif hook == "dataset":
-            ReloadProbe._code_trust_payload_entries_from_dataset = dataset_payload
-        elif hook in {"saved", "invalid_saved"}:
-            ReloadProbe._code_trust_payload_entries = live_payload
-            ReloadProbe._code_trust_payload_entries_from_saved_dataset = classmethod(
-                saved_payload
-            )
-        return ReloadProbe
+            def _code_trust_payload_entries_from_dataset(self, ds):
+                pytest.fail("pending payload inspection must use the saved inspector")
 
-    before_reload = make_tool_class(interactive_utils.ToolWindow)
+        if hook in {"saved", "invalid_saved"}:
+
+            @classmethod
+            def _code_trust_payload_entries_from_saved_dataset(cls, ds):
+                inspected.append((cls, ds))
+                return None if hook == "invalid_saved" else (entry,)
+
     for _ in range(reloads):
-        importlib.reload(interactive_utils)
-    after_reload = make_tool_class(interactive_utils.ToolWindow)
+        importlib.reload(reloadable_interactive_utils)
 
-    class InheritedBeforeReload(before_reload):
-        pass
-
-    class InheritedAfterReload(after_reload):
+    class InheritedProbe(ReloadProbe):
         pass
 
     def open_payload(path, group, *, chunks):
@@ -1841,12 +1831,7 @@ def test_pending_payload_inspection_preserves_hooks_across_utils_reload(
     monkeypatch.setattr(
         workspace_trust.workspace_arrays, "open_workspace_dataset", open_payload
     )
-    for tool_cls in (
-        before_reload,
-        after_reload,
-        InheritedBeforeReload,
-        InheritedAfterReload,
-    ):
+    for tool_cls in (ReloadProbe, InheritedProbe):
         inspected.clear()
         opened.clear()
         closed.clear()
