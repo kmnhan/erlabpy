@@ -7,7 +7,8 @@ contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
 **Status.** The migration of the supported Manager workflows is complete.
-The next step is review of [PR #682](https://github.com/kmnhan/erlabpy/pull/682).
+[Phase 58](#58-input-identity-and-replay-correctness) corrects eight
+issues found in the review of [PR #682](https://github.com/kmnhan/erlabpy/pull/682).
 Use the [workflow evidence](#workflow-coverage), the
 [developer guide](../../docs/source/contributing/imagetool-transforms.md)
 and the [performance measurements](#performance-and-large-workspaces).
@@ -99,6 +100,7 @@ because the value already exists when the user chooses a window.
 | Transforms | [Thin and Aggregate](#41-recorded-history-for-thin-and-aggregate) and the [other single-input transforms](#42-recorded-history-for-single-input-transforms) use recorded inputs for editing and export. The [schema-v2 reader](../../src/erlab/_provenance/_operations/_selection.py) alone needs the old coordinate order step. |
 | Selections, filters and metadata | [Plot actions](#17-new-window-and-open-associated-coordinate-complete) keep the original selection and bin widths. [Grouped edits](#43-recorded-history-for-grouped-operations) and [accepted filters](#44-recorded-history-for-accepted-display-filters) keep their order after copy or reopen. Preview leaves the result unchanged. |
 | File, notebook, server and watched inputs | [File selection](#55-mixed-workspace-review) preserves the chosen variable or array. [Replacement](#57-external-replacement-and-contributor-guide) captures one scan. [Watched updates](../../tests/interactive/imagetool/manager/provenance/test_watched_tools.py) reapply the filter. The [live measurements](#growing-scans-and-target-grids) cover growing grids. |
+| Console and replay | [Console checks](../../tests/interactive/imagetool/manager/test_console.py) compare the recorded input, the display, executed Python and Refresh for a changing scan. [Phase 58](#58-input-identity-and-replay-correctness) also covers selections, replacement and sampling factors. |
 | Tools and Figure Composer | [Accepted results](#25-shared-result-declarations-complete) outlive their editors. [KspaceTool](#26-kspacetool-conversion-complete) tracks conversion settings independently of overlays. [Fit2D figures](#22-fit2d-parameter-plots-in-figure-composer-complete-for-supported-fits) use the accepted parameter table until Refresh. |
 | Fits and extensions | [Fit2D](../../tests/interactive/test_fit2d.py) and [GoldTool](../../tests/interactive/test_fermiedge.py) reject obsolete results. [Extension jobs](../../tests/interactive/imagetool/manager/test_extensions.py) check inputs and script identity before publication. [Approval](#46-recorded-input-labels-and-code-approval) stays with the recorded owner. |
 | History, status and workspaces | [Dependencies](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py) and [Auto](#40-child-imagetool-update-settings) use the recipe. [Copies](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py) retain the correct inputs, file versions and layout. [Failed replacements](../../tests/interactive/imagetool/manager/workspace/test_loading.py) restore queued updates. |
@@ -2772,6 +2774,79 @@ local plan links and the HTML build passed. The new guide's links
 resolved. Linkcheck received HTTP 403 for 11 existing bibliography
 links and two existing Stack Overflow links. CI covers both Qt bindings.
 
+### 58. Input identity and replay correctness
+
+Two failures could silently change the data. A scan could acquire a second
+scale factor when a workspace reopened. A console expression could record
+one frame and calculate with the next. The checks below compare the values
+seen by a user with the input recorded by the graph.
+
+**Workspace values.** A scan with `scale_factor=2` and `add_offset=4`
+already contains the values that the window displays. A NetCDF reader
+could apply those attributes again to the saved graph input. Thin then
+returned 4, 8, 12 instead of 0, 2, 4 after Refresh. The
+[workspace writer](../../src/erlab/interactive/imagetool/manager/_workspace/_format.py)
+stores decoding attributes separately from the instructions for reading
+the file. The reader decodes the stored variable before it restores the
+user attributes. [Reopen checks](../../tests/interactive/imagetool/manager/workspace/test_saving.py)
+cover both eager and chunked arrays, including coordinate attributes.
+
+**Delayed inputs.** The [console](../../src/erlab/interactive/imagetool/manager/_console.py)
+gets the data and revision from the same graph entry. At the first capture,
+the [viewer](../../src/erlab/interactive/imagetool/viewer.py) adopts that
+frame, retains its chunk sizes and rebuilds any active preview separately
+from the accepted filter. Opening the hidden test window does no acquisition
+work. Each of seven cases reads one frame across capture, calculation,
+publication, copied Python and Refresh. They cover new, replaced and watched
+scans, two ways of applying a filter, an existing filter and an open preview.
+Directly opened file arrays remain lazy. Versioned files retain their
+existing read checks.
+
+**Other console actions.** The [console tests](../../tests/interactive/imagetool/manager/test_console.py)
+exercise three more corrections.
+
+- Integer scalar arrays and Python ranges work with both brackets and
+  `isel`. Save, reopen, Refresh and Copy Full Code preserve the selection.
+  A range stores only its start, stop and step.
+- `tools[0].replace(scan)` records the new dimension count and dtype before
+  dependents can update. Replacing a 1D input with a 2D scan and exporting
+  the refreshed result to NetCDF no longer carries a synthetic axis marker.
+- Thin and Coarsen reject fractional factors before they can truncate
+  them. They use the same integer check as interpolation and boxcar sizes.
+
+**Fits and figures.** With **Refit after update**, a worker starts before
+the new input binding becomes current. [Fit1D and Fit2D](../../tests/interactive/test_fit2d.py)
+now record the inputs submitted to that worker. The curve in Figure
+Composer and the Fit2D parameter table identify the replacement revision.
+The test executes the table's Python after the automatic refit.
+
+The [fit helper](../../src/erlab/analysis/fit/_parameter.py) and fit tools
+require uncertainty dimensions to belong to the data and shared indexes
+to match exactly. An unrelated axis could silently change a weighted fit.
+A curve dimension named `param` also works when requesting one coefficient
+directly. [Fit checks](../../tests/analysis/fit/test_models.py) compare the
+direct result with the table and an independent weighted polynomial fit.
+
+**Local verification** passed 5,152 distinct tests. These included 1,631
+workspace cases, 1,834 provenance cases, 671 Manager and graph cases,
+669 fit cases, 291 Figure Composer cases and 56 display cases. The Qt
+tests used PyQt6. Five file handling tests require Linux or Windows.
+Ruff, mypy, the test partition, the plan links and a fresh HTML build
+passed. The fit tool guide links to the updated uncertainty requirements.
+CI covers both Qt bindings.
+
+#### Numerical limit of the review
+
+One separate stress case depends on the summation order. A Fortran-ordered
+4 × 6 × 65 `float32` array had 10⁸, −10⁸ and 63 ones along its last axis.
+With both `use_numbagg` and `use_bottleneck` disabled in xarray, the mean
+was 0.96923. Reopening preserved every input and the saved mean. Refresh
+on the contiguous last axis gave 0.75385. Direct NumPy reductions on the
+two layouts reproduce the difference. With both options enabled, both
+layouts gave 0.96923 in this check. The workspace stores values and
+dimensions without a guarantee about memory order. Assess this separately
+with representative scans before adding copies to every save or refresh.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
@@ -2936,8 +3011,9 @@ exercise Qt lifetime and compatibility paths under both bindings.
   dialog. Use smaller cases for differences between operations. Include a mixed
   chain such as Interpolate → Aggregate → Interpolate.
   Verify that a stale input cannot make a downstream result appear current.
-- Review [the changes in section 57](#57-external-replacement-and-contributor-guide)
-  alongside the [mixed workspace checks](#55-mixed-workspace-review). The
+- Review [input identity and replay](#58-input-identity-and-replay-correctness)
+  alongside [external replacement](#57-external-replacement-and-contributor-guide)
+  and the [mixed workspace checks](#55-mixed-workspace-review). The
   supported workflows have no open migration decisions. Reopen a shared
   rule only when a concrete action exposes a gap.
 
