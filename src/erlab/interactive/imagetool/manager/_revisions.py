@@ -873,7 +873,7 @@ class _ProvenanceRevisionStore:
                 or source._recording is not None
             ):
                 return None
-            return self._expand_scripts(source, {}).model_copy(deep=True)
+            return self._expand_scripts(source).model_copy(deep=True)
 
         history = RecordedHistory.from_graph(graph, roots, script=script)
         for key in history.revisions:
@@ -885,28 +885,35 @@ class _ProvenanceRevisionStore:
         return history
 
     def _expand_scripts(
-        self, spec: ToolProvenanceSpec, roots: dict[str, str]
+        self, spec: ToolProvenanceSpec, roots: dict[str, str] | None = None
     ) -> ToolProvenanceSpec:
         """Keep authored fallback code and refer to native calculations by ID."""
 
         def expand(
-            current: ToolProvenanceSpec, path: frozenset[str]
+            current: ToolProvenanceSpec, path: frozenset[str], recorded: Collection[str]
         ) -> ToolProvenanceSpec:
-            if current._recording is not None or current.recorded_inputs is not None:
+            if current._recording is not None:
                 return current
+            if current.recorded_inputs is not None:
+                recorded = current.recorded_inputs.roots
             inputs = []
             for item in current.replay_inputs:
                 revision = item.producer_revision_id
                 if revision is not None and revision in path:
                     raise ValueError("Cycle in recorded input provenance")
-                if revision is not None and self.has_native_producer(revision):
-                    roots[revision] = self.output_name(revision)
+                if revision is not None and (
+                    revision in recorded or self.has_native_producer(revision)
+                ):
+                    if roots is not None and revision not in recorded:
+                        roots[revision] = self.output_name(revision)
                     inputs.append(item)
                     continue
                 producer = self.input_producer(item)
                 if producer is not None:
                     producer = expand(
-                        producer, path if revision is None else path | {revision}
+                        producer,
+                        path if revision is None else path | {revision},
+                        recorded,
                     )
                 inputs.append(
                     item.model_copy(
@@ -919,7 +926,7 @@ class _ProvenanceRevisionStore:
                 )
             return current.with_replay_inputs(inputs) if inputs else current
 
-        return expand(spec, frozenset())
+        return expand(spec, frozenset(), ())
 
     def portable_spec(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
         """Export scripts with a single table of all referenced native results."""
@@ -927,9 +934,7 @@ class _ProvenanceRevisionStore:
         portable = self._expand_scripts(spec, roots)
         if not roots:
             return portable
-        return portable.model_copy(
-            update={"recorded_inputs": self.recorded_history(roots)}
-        )
+        return self.recorded_history(roots).bind_inputs(portable)
 
     def has_data(self, revision_id: str) -> bool:
         record = self._records.get(revision_id)

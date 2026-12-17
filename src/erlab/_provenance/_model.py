@@ -4845,7 +4845,7 @@ def compose_full_provenance(
 
     parent_replay = parent_value.to_replay_spec()
     local_replay = local_value.to_replay_spec()
-    if local_replay.root_input is not None:
+    if local_replay._recording is not None or local_replay.root_input is not None:
         return local_replay
     if local_replay.kind == "script" and local_replay.primary_input is not None:
         primary_index = next(
@@ -4855,14 +4855,36 @@ def compose_full_provenance(
         )
         primary = local_replay.script_inputs[primary_index]
         inputs = list(local_replay.script_inputs)
+        if history := parent_replay._recording:
+            (key,) = history.roots
+            inputs[primary_index] = primary.model_copy(
+                update={
+                    "provenance_spec": None,
+                    "revision_id": key,
+                    "resolved_revision_id": key
+                    if primary.source_spec is None
+                    else None,
+                    "input_version": 2,
+                    "fallback_role": "raw",
+                }
+            )
+            return history.bind_inputs(local_replay.with_replay_inputs(inputs))
+
+        history = parent_replay.recorded_inputs
+        program = (
+            parent_replay
+            if history is None
+            else parent_replay.model_copy(update={"recorded_inputs": None})
+        )
         inputs[primary_index] = primary.model_copy(
             update={
-                "provenance_spec": parent_replay.model_dump(mode="json"),
+                "provenance_spec": program.model_dump(mode="json"),
                 "input_version": 2,
                 "fallback_role": "raw",
             }
         )
-        return local_replay.model_copy(update={"script_inputs": tuple(inputs)})
+        composed = local_replay.with_replay_inputs(inputs)
+        return composed if history is None else history.bind_inputs(composed)
 
     with contextlib.suppress(TypeError):
         local_live = require_live_source_spec(local_value)
@@ -4987,7 +5009,7 @@ def compose_full_provenance(
             }
         )
 
-    return ToolProvenanceSpec(
+    composed = ToolProvenanceSpec(
         kind="script",
         start_label=typing.cast("str", parent_spec.start_label),
         seed_code=parent_spec.seed_code,
@@ -4996,9 +5018,12 @@ def compose_full_provenance(
         script_inputs=(*parent_spec.script_inputs, *local_spec.script_inputs),
         primary_input=parent_spec.primary_input or local_spec.primary_input,
         root_input=parent_spec.root_input,
-        recorded_inputs=parent_spec.recorded_inputs,
+        recorded_inputs=local_spec.recorded_inputs,
         steps=(*parent_spec.steps, *local_steps),
     )
+    if parent_spec.recorded_inputs is not None:
+        return parent_spec.recorded_inputs.bind_inputs(composed)
+    return composed
 
 
 def require_live_source_spec(

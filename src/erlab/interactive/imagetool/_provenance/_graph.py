@@ -1042,8 +1042,11 @@ def _compile_script_input(
 ) -> tuple[str, str | None]:
     live_data = None
     refreshed = _normalize_legacy_script_input(script_input)
-    if recorded_inputs is None:
-        recorded_inputs = replay_inputs.recorded()
+    key = script_input.producer_revision_id
+    history = recorded_inputs
+    if key is not None and (history is None or key not in history.roots):
+        # Pasting can pair an imported input with a local destination.
+        history = replay_inputs.recorded()
     input_spec = None
     live_resolved = False
     value_role: typing.Literal["raw", "resolved"] = "raw"
@@ -1065,30 +1068,26 @@ def _compile_script_input(
             cacheable=False,
             payload={"data": live_data},
         )
-    elif (
-        replay_inputs.compiled is not None
-        and (key := script_input.producer_revision_id) is not None
-        and key in replay_inputs.compiled
-    ):
-        # This script is a checkpoint within the same recorded calculation.
-        raw_key = replay_inputs.compiled[key]
-    elif (
-        recorded_inputs is not None
-        and (recorded_key := script_input.producer_revision_id) is not None
-        and recorded_key in recorded_inputs.roots
-    ):
+    elif history is not None and key is not None and key in history.roots:
         from erlab.interactive.imagetool._provenance._recorded_code import (
             _compile_recorded_history,
         )
 
         raw_key = _compile_recorded_history(
             graph,
-            recorded_inputs,
-            root=recorded_key,
-            selected=replay_inputs.selected.get(id(recorded_inputs)),
+            history,
+            root=key,
+            selected=replay_inputs.selected.get(id(history)),
             external_inputs=external_inputs,
             allow_unresolved_inputs=allow_unresolved_inputs,
         )
+    elif (
+        replay_inputs.compiled is not None
+        and key is not None
+        and key in replay_inputs.compiled
+    ):
+        # This script is a checkpoint within the same recorded calculation.
+        raw_key = replay_inputs.compiled[key]
     else:
         input_spec = replay_inputs.script(script_input)
         if input_spec is None:

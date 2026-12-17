@@ -124,6 +124,15 @@ class _RecordedRevision(_Record):
             **fields,
         )
 
+    def facts(self, calls: list[_Call | _Load]) -> tuple[object, ...]:
+        """Compare the accepted calculation independently of the table index."""
+        result = (
+            None
+            if self.calculation is None
+            else calls[self.calculation].model_dump_json()
+        )
+        return self.operands, self.origins, self.backing, result
+
     def application(self, call: _Call) -> Application:
         return Application(
             call.operation,
@@ -354,6 +363,36 @@ class RecordedHistory(_Record):
                 names[key] = self.input_names.get(key, {}).get("data", self.roots[key])
         return names
 
+    def bind_inputs(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+        """Keep one table for all the recorded roots used by a composed script."""
+        previous = spec.recorded_inputs
+        if previous is None or previous is self:
+            return spec.model_copy(update={"recorded_inputs": self})
+
+        unbound = spec.model_copy(update={"recorded_inputs": None})
+        used = set(script_input_revisions(unbound))
+        roots = {key: name for key, name in previous.roots.items() if key in used}
+        if not roots:
+            return unbound.model_copy(update={"recorded_inputs": self})
+
+        rows = {row.revision_id: row for row in self.lineage()}
+        for row in previous.lineage(roots):
+            key = row.revision_id
+            if key in rows and (
+                self.revisions[key].facts(self.calculations)
+                != previous.revisions[key].facts(previous.calculations)
+                or self.scripts.get(key) != previous.scripts.get(key)
+            ):
+                raise ValueError("Conflicting recorded revision ID")
+            rows.setdefault(key, row)
+        history = RecordedHistory.capture(
+            tuple(rows.values()),
+            {**roots, **self.roots},
+            input_names={**previous.input_names, **self.input_names},
+            scripts={**previous.scripts, **self.scripts},
+        )
+        return unbound.model_copy(update={"recorded_inputs": history})
+
     def without_final_rename(self) -> ToolProvenanceSpec:
         """Keep the accepted input of a Rename and release the old name."""
         ((key, name),) = self.roots.items()
@@ -530,23 +569,7 @@ class GraphDocument(_Record):
             # A new recipe, different placement or pending edit is independent.
             calls = _Calculations()
             local = _RecordedRevision.capture(graph._revisions[key].record, calls)
-            previous = None if local.calculation is None else calls.values[0]
-            incoming = (
-                None
-                if saved.calculation is None
-                else self.calculations[saved.calculation]
-            )
-            if (
-                local.operands != saved.operands
-                or local.origins != saved.origins
-                or local.backing != saved.backing
-                or (previous is None) != (incoming is None)
-                or (
-                    previous is not None
-                    and incoming is not None
-                    and previous.model_dump_json() != incoming.model_dump_json()
-                )
-            ):
+            if local.facts(calls.values) != saved.facts(self.calculations):
                 raise ValueError("Conflicting workspace provenance revision ID")
 
     def file_calls(self) -> Iterator[FileReplayCall]:

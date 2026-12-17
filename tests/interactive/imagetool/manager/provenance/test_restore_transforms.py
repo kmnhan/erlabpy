@@ -2439,6 +2439,50 @@ def test_copy_script_after_file_changes(
             xr.testing.assert_identical(result[spec.active_name], scan * 3)
 
 
+def test_pasted_script_keeps_both_managers_recorded_files(
+    qtbot, manager_context, tmp_path
+):
+    from erlab._provenance._model import parse_tool_provenance_spec
+    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    with manager_context() as sender:
+        result, spec = _add_script_with_shared_file(
+            qtbot, sender, tmp_path / "first.nc", scan
+        )
+        copied = result.imagetool._portable_provenance(spec).model_dump(mode="json")
+        sender_id = sender._manager_record.internal_id
+
+    target = scan + 100
+    path = tmp_path / "second.nc"
+    target.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as receiver:
+        receiver._workspace_controller.local_code_edit = _authorize_local_edit
+        open_netcdf_scans(qtbot, receiver, [path])
+        node = receiver._node_for_target(0)
+        receiver._provenance_edit_controller._paste_steps_into_node(
+            node,
+            parse_tool_provenance_spec(copied),
+            source_manager_id=sender_id,
+        )
+        expected = target + scan * 2
+        xr.testing.assert_equal(node.current_public_data(), expected)
+        graph, output = node._derivation_replay_graph()
+        code = emit_replay_code(graph, output_name=output)
+        assert code.count("read_file_version(") == 2
+        xr.testing.assert_equal(_exec_generated_code(code, {})[output], expected)
+        exported = node.imagetool._portable_provenance(node.provenance_spec)
+        saved = exported.model_dump(mode="json")
+
+    restored = parse_tool_provenance_spec(saved)
+    assert len(restored.recorded_inputs.roots) == 2
+    code = restored.display_code()
+    assert code.count("read_file_version(") == 2
+    xr.testing.assert_equal(
+        _exec_generated_code(code, {})[restored.active_name], expected
+    )
+
+
 def test_shared_native_and_script_inputs_have_one_history(
     qtbot, manager_context, tmp_path, monkeypatch
 ):

@@ -3675,6 +3675,60 @@ def test_composed_python_uses_the_recorded_input_after_export(accepted_samples):
     xr.testing.assert_identical(namespace["derived"], scan.thin(x=2) * 2)
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_composing_a_script_shares_the_recorded_primary_and_other_inputs(
+    accepted_samples, selected
+):
+    from erlab._provenance._model import (
+        ScriptInput,
+        compose_full_provenance,
+        parse_tool_provenance_spec,
+        script,
+        selection,
+    )
+    from erlab._provenance._operations import (
+        IselOperation,
+        RenameOperation,
+        ScriptCodeOperation,
+    )
+
+    scan, original, key, history = accepted_samples
+    parent = history.append((RenameOperation(name="renamed"),), "values")
+    (renamed,) = parent._recording.roots
+    relative = selection(IselOperation(kwargs={"x": 1})) if selected else None
+    local = script(
+        ScriptCodeOperation(label="Add", code="out = left + right"),
+        start_label="Use samples",
+        active_name="out",
+        primary_input="left",
+        script_inputs=(
+            ScriptInput(
+                name="left",
+                revision_id=key,
+                resolved_revision_id=key,
+                source_spec=relative,
+            ),
+            ScriptInput(name="right", revision_id=key, resolved_revision_id=key),
+        ),
+    ).model_copy(update={"recorded_inputs": history})
+    composed = compose_full_provenance(parent, local)
+    restored = parse_tool_provenance_spec(composed.model_dump(mode="json"))
+    left, right = restored.script_inputs
+    assert left.producer_revision_id == renamed
+    assert left.resolved_revision_id == (None if selected else renamed)
+    assert right.producer_revision_id == key
+    assert set(restored.recorded_inputs.roots) == {renamed, key}
+    assert set(restored.recorded_inputs.revisions) == {original, key, renamed}
+    namespace = {"scan": scan}
+    code = restored.display_code()
+    exec(code, namespace)  # noqa: S102
+    assert code.count(".thin(") == 1
+    values = scan.thin(x=2)
+    left_values = values.rename("renamed")
+    expected = (left_values.isel(x=1) if selected else left_values) + values
+    xr.testing.assert_identical(namespace["out"], expected)
+
+
 def test_recorded_code_preserves_each_steps_settings():
     from erlab._provenance._operations import NormalizeOperation
     from erlab.interactive.imagetool._provenance._recorded_code import (
