@@ -29,6 +29,7 @@ from erlab._provenance._model import (
     FileReplayCall,
     ScriptInput,
     _ProvenanceDisplayRow,
+    compose_display_provenance,
     compose_full_provenance,
     file_load,
     full_data,
@@ -1424,6 +1425,17 @@ def test_standalone_console_shared_operands(manager_context, qtbot):
         _execution.replay_script_provenance(spec, {"data": scan}), scan * 512
     )
     assert json.loads(restored.to_dataset().attrs[attr]) == history
+
+    transpose = full_data(TransposeOperation(dims=("x", "y")))
+    for compose in (compose_full_provenance, compose_display_provenance):
+        continued = compose(spec, transpose)
+        assert len(continued.model_dump(mode="json")["revisions"]) == 11
+        namespace = _exec_generated_code(continued.display_code(), {"data": scan})
+        xr.testing.assert_identical(namespace[continued.active_name], (scan * 512).T)
+        xr.testing.assert_identical(
+            _execution.replay_script_provenance(continued, {"data": scan}),
+            (scan * 512).T,
+        )
 
 
 def test_native_history_is_read_from_the_recorded_revision(

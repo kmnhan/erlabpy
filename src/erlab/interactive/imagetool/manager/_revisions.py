@@ -18,7 +18,7 @@ from erlab._provenance._checkpoint import (
     _copy_checkpoint_metadata,
     checkpoint_data,
 )
-from erlab._provenance._document import RecordedHistory, RecordedSpec
+from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import is_unary_group
 from erlab._provenance._model import (
@@ -130,7 +130,7 @@ class _BoundProvenanceRevision:
 
 
 def _spec_revision_ids(spec: ToolProvenanceSpec | None) -> frozenset[str]:
-    if spec is None or (isinstance(spec, RecordedSpec) and spec.recording is not None):
+    if spec is None or spec._recording is not None:
         return frozenset()
     return _script_input_revision_ids(spec.replay_inputs)
 
@@ -777,7 +777,7 @@ class _ProvenanceRevisionStore:
         def expand(
             current: ToolProvenanceSpec, path: frozenset[str]
         ) -> ToolProvenanceSpec:
-            if isinstance(current, RecordedSpec) and current.recording is not None:
+            if current._recording is not None:
                 return current
             inputs = []
             for item in current.replay_inputs:
@@ -976,9 +976,7 @@ class _ProvenanceRevisionStore:
         *,
         replay_source_revision_id: str | None = None,
     ) -> ToolProvenanceSpec | None:
-        if spec is None or (
-            isinstance(spec, RecordedSpec) and spec.recording is not None
-        ):
+        if spec is None or spec._recording is not None:
             return spec
         inputs = []
         for item in spec.replay_inputs:

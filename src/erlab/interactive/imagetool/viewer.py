@@ -3289,18 +3289,22 @@ class ImageSlicerArea(QtWidgets.QWidget):
             "xr.DataArray | xr.Dataset | xr.DataTree",
             _read_versioned_file(func, file_path, load_func[1], backing),
         )
-        data, selection = _select_loaded_file_data(reloaded, load_func[2])
+        data, selection = _select_loaded_file_data(
+            reloaded, load_func[2], backing=backing
+        )
         if selection != load_func[2]:
             self._load_func = (load_func[0], load_func[1], selection)
         return data
 
     def _fetch_for_provenance_reload(
         self,
+        provenance_spec: ToolProvenanceSpec | None = None,
         *,
         authorize: Callable[[tuple[typing.Any, ...]], object | None] | None = None,
     ) -> xr.DataArray:
         """Replay file-rooted provenance and return the active displayed data."""
-        provenance_spec = self.provenance_spec
+        if provenance_spec is None:
+            provenance_spec = self.provenance_spec
         if provenance_spec is None:
             raise RuntimeError("Data cannot be reloaded from provenance")
         load_source = provenance_spec.file_load_source
@@ -3354,33 +3358,30 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self,
         *,
         authorize: Callable[[tuple[typing.Any, ...]], object | None] | None = None,
-    ) -> tuple[xr.DataArray, dict[str, typing.Any]]:
-        """Return reload data and replacement kwargs for the active reload source."""
-        provenance_spec = self.provenance_spec
-        if (
-            provenance_spec is not None
-            and provenance_requires_code_trust(provenance_spec)
-            and authorize is None
-        ):
-            raise RuntimeError(
-                "Recorded code requires authorization from ImageTool Manager"
-            )
-        if (
-            provenance_spec is not None
-            and authorize is not None
-            and provenance_requires_code_trust(provenance_spec)
-            and self._provenance_reloadable()
-        ):
-            return (
-                self._fetch_for_provenance_reload(authorize=authorize),
-                {},
-            )
-        if (
-            provenance_spec is not None
-            and (provenance_spec.kind == "script" or bool(provenance_spec.steps))
-            and self._provenance_reloadable()
-        ):
-            return self._fetch_for_provenance_reload(), {}
+    ) -> tuple[xr.DataArray, dict[str, typing.Any], ToolProvenanceSpec | None]:
+        """Prepare data, file metadata and any new history before publication."""
+        spec = self.provenance_spec
+        if spec is not None:
+            needs_approval = provenance_requires_code_trust(spec)
+            if needs_approval and authorize is None:
+                raise RuntimeError(
+                    "Recorded code requires authorization from ImageTool Manager"
+                )
+            if (
+                needs_approval
+                or spec.kind == "script"
+                or spec.steps
+                or not self._direct_reloadable()
+            ) and self._provenance_reloadable():
+                history = (
+                    spec._recording.for_reload()
+                    if spec._recording is not None
+                    else None
+                )
+                data = self._fetch_for_provenance_reload(
+                    history or spec, authorize=authorize
+                )
+                return data, {}, history
         if self._direct_reloadable():
             kwargs: dict[str, typing.Any] = {"file_path": self._file_path}
             version = None
@@ -3393,9 +3394,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             data = self._fetch_for_reload(version)
             # Fetching resolves a saved positional selection against the opened file.
             kwargs["load_func"] = self._load_func
-            return data, kwargs
-        if self._provenance_reloadable():
-            return self._fetch_for_provenance_reload(), {}
+            return data, kwargs, None
         raise RuntimeError("Data cannot be reloaded")
 
     def _reload(self) -> bool:
@@ -3449,14 +3448,23 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     else manager._extensions.execution.capture_replay_sources()
                 )
                 with replay_capture as publication:
-                    data, kwargs = self._fetch_reload_data(
+                    data, kwargs, history = self._fetch_reload_data(
                         authorize=execution_authorizer
                     )
                     if publication is not None:
                         publication.require_current_for_publication()
+                    window = typing.cast(
+                        "erlab.interactive.imagetool.ImageTool", self.window()
+                    )
                     self._source_reload_in_progress = True
                     try:
+                        if history is not None:
+                            window.set_provenance_spec(history)
                         self._replace_reload_data(data, kwargs)
+                    except BaseException:
+                        if history is not None:
+                            window.set_provenance_spec(provenance_spec)
+                        raise
                     finally:
                         self._source_reload_in_progress = False
                     if publication is not None:
@@ -3616,6 +3624,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if view is None:
             return base_spec
         steps = view.steps(self._public_source_dims_for_current_layout())
+        if base_spec is not None and (history := base_spec._recording):
+            return history.append(steps, "derived", execution=view.execution)
         return compose_full_provenance(base_spec, full_data(*steps))
 
     def apply_func(

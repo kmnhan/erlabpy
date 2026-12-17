@@ -10,7 +10,6 @@ import pydantic
 
 from erlab._provenance._document import (
     GraphDocument,
-    RecordedSpec,
     _Bound,
     _Call,
     _Entry,
@@ -52,7 +51,7 @@ def parse_legacy_history(
         return script(
             start_label=f"{label} (unavailable operation {error.operation!r})"
         )
-    if spec is None or isinstance(spec, RecordedSpec) or not spec.replay_inputs:
+    if spec is None or spec._recording is not None or not spec.replay_inputs:
         return spec
     # Inline producers are plain mappings until the Manager binds an input.
     inputs = []

@@ -194,7 +194,11 @@ class RecordedHistory(_Record):
             roots=dict(roots),
             calculations=calls.values,
             revisions=revisions,
-            input_names=dict(input_names or {}),
+            input_names={
+                key: labels
+                for key, labels in (input_names or {}).items()
+                if key in revisions
+            },
         )
 
     def revision(self, key: str) -> DataRevision:
@@ -256,7 +260,7 @@ class RecordedHistory(_Record):
                     n += 1
                 names[key] = candidate
         for key in external - names.keys():
-            names[key] = self.roots[key]
+            names[key] = self.input_names.get(key, {}).get("data", self.roots[key])
         return names
 
     def bind_inputs(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
@@ -293,6 +297,72 @@ class RecordedHistory(_Record):
 
         return attach(spec)
 
+    def without_final_rename(self) -> ToolProvenanceSpec:
+        """Keep the accepted input of a Rename and release the old name."""
+        ((key, name),) = self.roots.items()
+        ((_, previous),) = self.revisions[key].operands
+        rows = self.lineage(previous)
+        labels = self.input_names
+        if rows[-1].producer is None:
+            labels = {previous: {"data": labels.get(key, {}).get("data", "data")}}
+        return RecordedHistory.capture(
+            rows, {previous: name}, input_names=labels
+        ).as_spec()
+
+    def append(
+        self,
+        operations: tuple[ToolProvenanceOperation, ...],
+        name: str,
+        *,
+        execution: ExecutionSettings | None = None,
+    ) -> ToolProvenanceSpec:
+        """Continue a detached result without changing its recorded inputs."""
+        (key,) = self.roots
+        rows = list(self.lineage(key))
+        settings = execution or ExecutionSettings.capture()
+        for operation in operations:
+            applied = Application(
+                operation.model_copy(deep=True), (("data", key),), settings
+            )
+            key = uuid.uuid4().hex
+            rows.append(DataRevision(key, applied, False))
+        return RecordedHistory.capture(
+            tuple(rows), {key: name}, input_names=self.input_names
+        ).as_spec()
+
+    def for_reload(self) -> ToolProvenanceSpec:
+        """Bind a new set of revisions to the files selected by an explicit Reload."""
+        from erlab._provenance._files import _capture_loader_file, _file_loader
+
+        (root,) = self.roots
+        keys: dict[str, str] = {}
+        revisions = {}
+        files: dict[str, FileVersion] = {}
+        for row in self.lineage(root):
+            old = row.revision_id
+            saved = self.revisions[old]
+            key = keys[old] = uuid.uuid4().hex
+            if isinstance(row.producer, FileLoad) and row.backing is not None:
+                path = row.producer.source.path
+                loader, kwargs, _ = _file_loader(row.producer.call)
+                if path not in files:
+                    version = _capture_loader_file(path, loader, kwargs)
+                    if version is None:
+                        raise ValueError(f"Cannot verify the new input file {path!r}.")
+                    files[path] = version
+                revisions[key] = saved.model_copy(update={"backing": files[path]})
+            elif isinstance(row.producer, Application):
+                inputs = tuple((slot, keys[parent]) for slot, parent in saved.operands)
+                revisions[key] = saved.model_copy(update={"operands": inputs})
+            else:
+                raise ValueError("Reload needs a file for every recorded input.")
+        return RecordedHistory(
+            roots={keys[root]: self.roots[root]},
+            calculations=self.calculations,
+            revisions=revisions,
+            input_names={keys[k]: v for k, v in self.input_names.items() if k in keys},
+        ).as_spec()
+
     def as_spec(self) -> ToolProvenanceSpec:
         """Expose the final operation through the public tool interface."""
         if len(self.roots) != 1:
@@ -300,15 +370,15 @@ class RecordedHistory(_Record):
         ((key, name),) = self.roots.items()
         lineage = self.lineage(key)
         result = lineage[-1].producer
-        if isinstance(result, FileLoad):
+        if not isinstance(result, Application):
             return RecordedSpec(
                 kind="script",
                 recording=self,
-                start_label="Load data from file",
+                start_label="Load data from file"
+                if result is not None
+                else "Input data",
                 active_name=name,
             )
-        if not isinstance(result, Application):
-            raise TypeError("Expected a recorded calculation")
         labels = self.input_names.get(key, {})
         by_id = {row.revision_id: row for row in lineage}
         payload = None
@@ -359,6 +429,10 @@ class RecordedSpec(ToolProvenanceSpec):
     """A detached public view. Only the recorded document goes to disk."""
 
     recording: RecordedHistory | None = pydantic.Field(exclude=True)
+
+    @property
+    def _recording(self) -> RecordedHistory | None:
+        return self.recording
 
     @pydantic.model_serializer(mode="wrap")
     def _serialize(

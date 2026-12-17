@@ -1148,7 +1148,11 @@ def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint
             monkeypatch.setattr(
                 slicer,
                 "_fetch_reload_data",
-                lambda *, authorize, increment=increment: (test_data + increment, {}),
+                lambda *, authorize, increment=increment: (
+                    test_data + increment,
+                    {},
+                    None,
+                ),
             )
             assert slicer._reload()
             revisions.append(node.current_revision_id)

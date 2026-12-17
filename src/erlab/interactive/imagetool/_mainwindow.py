@@ -197,7 +197,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
     def provenance_spec(
         self,
     ) -> ToolProvenanceSpec | None:
-        """Canonical replay provenance for the current ImageTool data."""
+        """Return the recorded calculation for the current ImageTool data."""
         if (
             self._managed_node is not None
             and (node := self._managed_node()) is not None
@@ -212,7 +212,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
         *,
         _code_trust: _DocumentTrust | None = None,
     ) -> None:
-        """Set canonical replay provenance for the current ImageTool data."""
+        """Set a standalone description or the fallback for a managed window."""
         self._provenance_spec = parse_tool_provenance_spec(provenance_spec)
         if _code_trust is not None:
             self._provenance_code_trust = _code_trust

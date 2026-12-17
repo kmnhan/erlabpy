@@ -116,8 +116,16 @@ coordinates, and metadata.
 
 To continue in Python, copy the selected steps or choose {guilabel}`Copy Full Code`.
 Inspect file paths, variable names, and operation parameters before running the code.
-Code for data loaded from files includes the load operation. Code for watched data uses
-the watched variable name.
+Code for watched data uses the watched variable name. For a file with a
+recorded version, the copied Python checks that version before it reads
+the data. If the file changed, choose {guilabel}`Reload Data` and refresh
+the result to work with the new scan.
+
+To reproduce the old result, use the saved array if the Manager still has
+an independent copy. When {guilabel}`Copy Full Code` asks for a notebook
+variable, enter a distinct Python name. In the Manager console, assign the
+result of the `tools.checkpoint(...)` call shown in the dialog to that name
+before you run the copied code.
 
 (how-to-gui-save-manager-workspace)=
 
@@ -139,8 +147,14 @@ needed by saved analyses. Superseded refresh arrays are released when no analysi
 needs them. Recorded operations and their restore checkpoints remain available.
 Identical arrays saved together share storage while keeping separate window and
 revision metadata.
-Older workspaces keep their existing checkpoints when refresh boundaries are not
-recorded.
+Older workspaces keep their existing checkpoints when the Manager cannot
+identify the inputs for Refresh.
+
+```{versionchanged} 3.31.0
+Saving a workspace writes the new file format. If you need to reopen the
+original in an earlier release, choose {menuselection}`File --> Save Workspace As…`
+and give the copy a different name.
+```
 
 To reclaim space from obsolete saved data, reopen the workspace and choose
 {menuselection}`File --> Compact Workspace`. Ordinary saves reuse unchanged data;

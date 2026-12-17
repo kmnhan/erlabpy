@@ -173,6 +173,16 @@ against the [performance criteria](#performance-and-large-workspaces).
    transposed file resolves its original load through the graph. All three
    cases passed locally on both bindings.
 
+   A standalone result keeps its input revisions when a user adds an
+   operation, replaces the final name or appends an approved script.
+   File selection checks the recorded version before and after the read.
+   If the file changes, the reader closes. Explicit Reload accepts the
+   new file and publishes the new history with the data. A rejected
+   replacement leaves the previous history and values in place. Filter
+   export uses the settings accepted with the filter. The 210 graph tests,
+   1,214 provenance and replay tests and 240 cases on each Qt binding
+   passed. Ruff, mypy and the partition check passed.
+
 ## Migration status
 
 The table separates the calculation used for execution and Python export

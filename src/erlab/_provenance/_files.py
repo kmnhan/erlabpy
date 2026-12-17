@@ -13,7 +13,11 @@ import numpy as np
 import xarray as xr
 
 import erlab
-from erlab._provenance._checkpoint import FileVersion, _read_versioned_file
+from erlab._provenance._checkpoint import (
+    FileVersion,
+    _guard_file_variables,
+    _read_versioned_file,
+)
 from erlab._provenance._code import _provenance_value_code
 from erlab._provenance._model import (
     FileDataSelection,
@@ -1265,19 +1269,25 @@ def _load_file_source_data(
     call = load_source.replay_call
     if call is None:
         raise ValueError("File load source does not define replay metadata")
+    if backing is not None:
+        backing.verify()
     loaded = _load_file_source_object(
         load_source,
         backing=backing,
         extension_loader_executor=extension_loader_executor,
     )
     data, _ = _select_loaded_file_data(
-        loaded, call.selection, cast_float64=call.cast_float64
+        loaded, call.selection, cast_float64=call.cast_float64, backing=backing
     )
     return data
 
 
 def _select_loaded_file_data(
-    loaded: typing.Any, selection: FileDataSelection, *, cast_float64: bool = False
+    loaded: typing.Any,
+    selection: FileDataSelection,
+    *,
+    cast_float64: bool = False,
+    backing: FileVersion | None = None,
 ) -> tuple[xr.DataArray, FileDataSelection]:
     """Transfer the file handle to the selected array or close it on failure."""
     close = erlab.io.utils._take_file_closer(loaded)
@@ -1286,8 +1296,12 @@ def _select_loaded_file_data(
             data, selection = _select_file_position(loaded, selection.value)
         else:
             data = _select_replay_input(loaded, selection)
+        if backing is not None:
+            data = _guard_file_variables(data, backing)
         if cast_float64:
             data = data.astype(np.float64)
+        if backing is not None:
+            backing.verify()
         data.set_close(close)
         close = None
         return data, selection

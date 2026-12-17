@@ -11067,6 +11067,28 @@ def test_console_operations_match_branch_specific_calls() -> None:
     )
 
 
+def test_file_replay_closes_the_reader_if_the_file_changes_during_selection(
+    tmp_path, monkeypatch
+):
+    from erlab._provenance._checkpoint import FileVersion
+
+    path = tmp_path / "scan.nc"
+    path.write_bytes(b"first")
+    version = FileVersion.capture(path)
+    closed = []
+
+    def read(_source, *, backing, extension_loader_executor):
+        data = xr.DataArray([[1.0, 2.0], [3.0, 4.0]])
+        data.set_close(lambda: closed.append(True))
+        path.write_bytes(b"second")
+        return data
+
+    monkeypatch.setattr(imagetool_load_source, "_load_file_source_object", read)
+    with pytest.raises(OSError, match="has changed"):
+        _load_file_source_data(_file_replay_source(path), backing=version)
+    assert closed == [True]
+
+
 @pytest.mark.parametrize("container", ["dataset", "tree", "sequence"])
 def test_migrated_file_selection_closes_its_reader_and_preserves_the_selected_array(
     tmp_path, monkeypatch, container

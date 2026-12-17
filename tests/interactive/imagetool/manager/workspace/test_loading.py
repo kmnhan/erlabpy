@@ -5311,9 +5311,8 @@ def test_imported_replacement_history_follows_the_imported_scan(
         )
 
 
-def test_standalone_history_loads_scan_after_source_window_closes(
-    qtbot, manager_context, tmp_path
-) -> None:
+@pytest.fixture
+def exported_scan(qtbot, manager_context, tmp_path):
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
     scan = xr.DataArray(
@@ -5350,10 +5349,20 @@ def test_standalone_history_loads_scan_after_source_window_closes(
         assert receiver._node_for_target(result).imagetool is None
         receiver.get_imagetool(result).to_file(exported)
 
-    # The exported Python has only the original scan file as an input.
     workspace.unlink()
     tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
     qtbot.addWidget(tool)
+    return tool, path, scan
+
+
+def test_standalone_history_loads_scan_after_source_window_closes(
+    exported_scan, qtbot, monkeypatch
+) -> None:
+    from erlab.interactive.imagetool._provenance._execution import (
+        replay_script_provenance,
+    )
+
+    tool, path, scan = exported_scan
     expected = scan.isel(x=slice(None, None, 2))
     xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
     code = tool.provenance_spec.display_code()
@@ -5364,7 +5373,72 @@ def test_standalone_history_loads_scan_after_source_window_closes(
     (scan + 10).to_netcdf(path, engine="h5netcdf")
     assert tool.provenance_spec.display_code() is None
     with pytest.raises(OSError, match="has changed"):
+        replay_script_provenance(tool.provenance_spec, {})
+
+    # Explicit Reload accepts the replacement. Old code and old exports
+    # still refer to the identified file version.
+    area = tool.slicer_area
+    assert area.reloadable
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *_args, **_kwargs: pytest.fail("Cannot reload the new scan"),
+    )
+    assert area._reload()
+    xr.testing.assert_identical(area.displayed_data, expected + 10)
+    restored = erlab.interactive.imagetool.ImageTool.from_dataset(tool.to_dataset())
+    qtbot.addWidget(restored)
+    namespace = {}
+    exec(restored.provenance_spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["thinned"], expected + 10)
+    with pytest.raises(OSError, match="has changed"):
         exec(code, {})  # noqa: S102
+
+
+def test_attaching_a_script_keeps_the_recorded_input_and_code_approval(exported_scan):
+    from erlab.interactive.imagetool._provenance._execution import (
+        can_reload_with_trusted_code,
+        can_reload_without_trust,
+    )
+
+    tool, path, scan = exported_scan
+    spec = tool.provenance_spec.append_operations(
+        ScriptCodeOperation(label="Offset", code="thinned = thinned + 1")
+    )
+    assert not can_reload_without_trust(spec)
+    assert can_reload_with_trusted_code(spec)
+    namespace = {}
+    exec(spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(
+        namespace["thinned"], scan.isel(x=slice(None, None, 2)) + 1
+    )
+    (scan + 5).to_netcdf(path, engine="h5netcdf")
+    assert spec.display_code() is None
+
+
+def test_rejected_reload_keeps_the_exported_scan_and_history(
+    exported_scan, monkeypatch
+) -> None:
+    tool, path, scan = exported_scan
+    area = tool.slicer_area
+    previous = tool.provenance_spec
+    expected = scan.isel(x=slice(None, None, 2))
+    (scan + 10).to_netcdf(path, engine="h5netcdf")
+    attempted = []
+
+    def reject(data, kwargs):
+        attempted.append(data)
+        raise ValueError("Cannot install the new scan")
+
+    monkeypatch.setattr(area, "_replace_reload_data", reject)
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog, "critical", lambda *_: None
+    )
+    assert not area._reload()
+    (loaded,) = attempted
+    xr.testing.assert_identical(loaded, expected + 10)
+    xr.testing.assert_identical(area.displayed_data, expected)
+    assert tool.provenance_spec is previous
 
 
 def test_hidden_result_exports_source_history_after_inputs_close(
@@ -5398,7 +5472,8 @@ def test_hidden_result_exports_source_history_after_inputs_close(
                 output_name=name,
             )
         result = manager.get_imagetool(source)
-        result.slicer_area.apply_filter_operation(smoothing)
+        with xr.set_options(keep_attrs=True):
+            result.slicer_area.apply_filter_operation(smoothing)
         result.hide()
         manager.remove_imagetool(0)
         manager.remove_imagetool(1)
@@ -5433,10 +5508,12 @@ def test_hidden_result_exports_source_history_after_inputs_close(
         spec = tool.provenance_spec
         assert spec.operations == (coarsen,)
         assert spec.replay_inputs[0].parsed_provenance_spec().operations == (sort,)
-        assert tool.slicer_area.displayed_provenance_spec().operations == (
-            coarsen,
-            smoothing,
-        )
+        with xr.set_options(keep_attrs=False):
+            displayed = tool.slicer_area.displayed_provenance_spec()
+            assert displayed.steps[-1].execution.as_dict()["keep_attrs"] is True
+            namespace = {"data": scan}
+            exec(displayed.display_code(), namespace)  # noqa: S102
+        xr.testing.assert_identical(namespace[displayed.active_name], expected)
         xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
 
 

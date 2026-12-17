@@ -17,7 +17,6 @@ import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
-from erlab._provenance._document import RecordedSpec
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import DisplayFilter, notify_after_commit
 from erlab._provenance._model import (
@@ -845,7 +844,7 @@ class _ProvenanceEditController:
         fallback = item.parsed_provenance_spec()
         if fallback is None or fallback.kind not in {"file", "script"}:
             raise ReplayGraphError(f"{item.label} has no portable recorded provenance")
-        if not isinstance(fallback, RecordedSpec) or fallback.recording is None:
+        if fallback._recording is None:
             fallback = fallback.with_replay_inputs(
                 tuple(
                     _ProvenanceEditController._portable_script_input(nested)

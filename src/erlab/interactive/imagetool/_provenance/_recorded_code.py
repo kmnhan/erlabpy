@@ -42,6 +42,15 @@ if typing.TYPE_CHECKING:
 def _add_recorded_file(
     graph: ReplayGraph, revision_id: str, load: FileLoad, backing: FileVersion
 ) -> None:
+    if graph.display:
+        # This also applies when a script uses a recorded result as its input.
+        try:
+            backing.verify()
+        except OSError as exc:
+            raise ReplayGraphError(
+                f"Supply a notebook name for checkpointed revision {revision_id!r} "
+                f"(file {load.source.path!r})."
+            ) from exc
     call = load.call
     source = FileLoadSource(
         path=load.source.path,
@@ -51,7 +60,7 @@ def _add_recorded_file(
         kwargs_text="",
     )
     setup = code = None
-    if call.kind != "extension_loader":
+    if graph.display and call.kind != "extension_loader":
         loader = (
             call.target
             if call.kind == "erlab_loader"
@@ -258,7 +267,6 @@ def _emit_recorded_lineage(
                 backing.verify()
                 if not verify_file(copy.deepcopy(node)):
                     raise ReplayGraphError(unavailable)
-                backing.verify()
             except OSError as exc:
                 raise ReplayGraphError(unavailable) from exc
             _add_recorded_file(replay, key, producer, backing)

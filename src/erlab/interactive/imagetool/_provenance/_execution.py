@@ -31,8 +31,6 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
     compose_full_provenance,
-    has_file_load_source,
-    iter_operation_refs,
     parse_tool_provenance_spec,
 )
 from erlab.extensions._api import _registered_script_capability_status
@@ -53,7 +51,6 @@ from erlab.interactive.imagetool._provenance._graph import (
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_replay_graph_code_trust_entries,
     provenance_replay_node_code_trust_entries,
-    provenance_requires_code_trust,
 )
 
 if typing.TYPE_CHECKING:
@@ -494,19 +491,18 @@ def _can_reload_provenance(
 ) -> bool:
     """Return whether provenance can replay with the selected extension scope."""
     spec = parse_tool_provenance_spec(value)
-    if spec is None:
+    if spec is None or spec.kind not in {"file", "script"}:
         return False
-    if not allow_code and provenance_requires_code_trust(spec):
+    # Ask the same compiler that executes Reload. This resolves input
+    # selections and checks for missing operands, including shared files.
+    try:
+        graph = compile_replay_graph(
+            spec, trusted_user_code=allow_code, structured_file_replay=True
+        )
+    except (ReplayGraphError, ValueError, TypeError):
         return False
-    if spec.kind not in {"file", "script"}:
-        return False
-    if (spec.kind == "file" or has_file_load_source(spec)) and file_load_source_status(
-        spec, extension_status_resolver=extension_status_resolver
-    ) != "loadable":
-        return False
-    if spec.kind == "script" and not _script_provenance_validates(
-        spec.as_bound_script(),
-        strict_replay_code=not allow_code,
+    if not allow_code and provenance_replay_graph_code_trust_entries(
+        graph, location_prefix="runtime"
     ):
         return False
     capability_status = (
@@ -514,39 +510,29 @@ def _can_reload_provenance(
         if extension_status_resolver is None
         else extension_status_resolver
     )
-    checked_specs = [
-        spec,
-        *(
-            source
-            for item in spec.replay_inputs
-            if item.fallback_role == "raw"
-            and (source := item.parsed_source_spec()) is not None
-        ),
-    ]
-    for _ref, operation in (
-        entry for checked in checked_specs for entry in iter_operation_refs(checked)
-    ):
-        if getattr(operation, "op", None) != "extension_routine":
-            continue
-        extension_operation = typing.cast("ExtensionRoutineOperation", operation)
-        if (
-            capability_status(
-                extension_operation.script_name,
-                extension_operation.source_hash,
-                "routine",
-                extension_operation.routine_id,
+    for node in graph.nodes:
+        if node.kind == "file_load":
+            status = _file_load_source_status(
+                node.payload["load_source"],
+                extension_status_resolver=extension_status_resolver,
             )
-            != "ready"
-        ):
-            return False
-    for script_input in spec.replay_inputs:
-        input_spec = script_input.parsed_provenance_spec()
-        if not _can_reload_provenance(
-            input_spec,
-            allow_code=allow_code,
-            extension_status_resolver=extension_status_resolver,
-        ):
-            return False
+            if status != "loadable":
+                return False
+        elif node.kind == "operation":
+            operation = node.payload["operation"]
+            if getattr(operation, "op", None) != "extension_routine":
+                continue
+            extension = typing.cast("ExtensionRoutineOperation", operation)
+            if (
+                capability_status(
+                    extension.script_name,
+                    extension.source_hash,
+                    "routine",
+                    extension.routine_id,
+                )
+                != "ready"
+            ):
+                return False
     return True
 
 

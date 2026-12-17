@@ -66,6 +66,20 @@ checks the batch, records the inputs and restores the calculation on reopen.
 Keep execution and Python generation in the operation. Overriding only
 `process_data()` would change the standalone path without changing Refresh.
 
+## Recording the result
+
+Suppose another window uses the thinned scan. To show which scan produced
+the values on screen, the Manager follows the input revision in the
+`Application`. The application also records the xarray options in effect
+when the operation ran. To refresh the result, the Manager resolves the
+bindings in the `Recipe`. A binding can follow a window or keep a specific
+revision. Moving the window in the tree changes only its position.
+
+Submit the operation and its inputs once. Let the graph retain the arrays
+needed for recovery. For example, an intermediate result can be calculated
+again from a retained scan. The dialog needs no second copy of that array
+or a script for its history.
+
 ## Checking the result
 
 Use the cases in `tests/interactive/imagetool/` as examples.

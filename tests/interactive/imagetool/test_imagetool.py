@@ -5281,15 +5281,11 @@ def test_itool_reload_reports_failure_and_nonreloadable_noop(
         "critical",
         lambda _parent, title, text: errors.append((title, text)),
     )
-    monkeypatch.setattr(
-        type(win.slicer_area), "reloadable", property(lambda _area: True)
-    )
-    monkeypatch.setattr(
-        win.slicer_area,
-        "_fetch_reload_data",
-        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
-    )
 
+    def failed_read(*, authorize):
+        raise OSError("Cannot read the scan.")
+
+    monkeypatch.setattr(win.slicer_area, "_fetch_reload_data", failed_read)
     assert not win.slicer_area._reload()
     assert errors == [("Error", "An error occurred while reloading data.")]
     win.close()
@@ -17375,8 +17371,13 @@ def test_itool_gaussian_filter_disables_unsupported_dimensions(qtbot) -> None:
     win.close()
 
 
-def test_standalone_dask_menu_replays_layout_after_reload(qtbot, tmp_path):
+@pytest.mark.parametrize("exported", [False, True])
+def test_standalone_dask_menu_replays_layout_after_reload(
+    qtbot, tmp_path, manager_context, exported
+):
     import dask
+
+    from erlab._provenance import FileVersion
 
     scan = xr.DataArray(np.arange(48.0).reshape(6, 8), dims=("x", "y"), name="scan")
     path = tmp_path / "chunked.h5"
@@ -17384,12 +17385,18 @@ def test_standalone_dask_menu_replays_layout_after_reload(qtbot, tmp_path):
     win = ImageTool(
         scan,
         file_path=path,
+        _file_backing=FileVersion.capture(path) if exported else None,
         load_func=(
             xr.load_dataarray,
             {"engine": "h5netcdf"},
             FileDataSelection(kind="dataarray"),
         ),
     )
+    if exported:
+        with manager_context() as manager:
+            manager.add_imagetool(win, show=False)
+            saved = win.to_dataset()
+        win = ImageTool.from_dataset(saved)
     qtbot.addWidget(win)
     area = win.slicer_area
     with dask.config.set({"array.chunk-size": "64 B"}):

@@ -115,6 +115,7 @@ from erlab.utils._code import format_kwargs
 if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from erlab._provenance._document import RecordedHistory
     from erlab.interactive.imagetool._provenance._graph import ReplayGraph
 
 _SourceKind: typing.TypeAlias = typing.Literal["full_data", "public_data", "selection"]
@@ -2497,7 +2498,7 @@ _EXECUTION_OPTIONS = pydantic.TypeAdapter(dict[str, bool | str])
 
 
 class ReplayStep(pydantic.BaseModel):
-    """One operation in the canonical ordered durable replay pipeline."""
+    """One operation and its input bindings in a file or script."""
 
     operation: pydantic.SerializeAsAny[ToolProvenanceOperation]
     # A step copied out of the graph keeps the options of that application.
@@ -3007,25 +3008,22 @@ class _ScriptContextBinding(pydantic.BaseModel):
 
 
 class ToolProvenanceSpec(pydantic.BaseModel):
-    """Saved provenance recipe for ImageTool data.
+    """Describe the input to a tool or the recorded result of a calculation.
 
-    Live child-tool refresh uses single-parent specs from :func:`full_data`,
-    :func:`public_data`, or :func:`selection`. Durable reload and copied code use replay
-    specs. The ``kind`` field selects the replay representation, not the user-visible
-    origin: ``file_load_source`` is the file-origin capability, and ``steps`` is the
-    single ordered operation sequence used by both ``file`` and ``script`` replay
-    specs. ``script`` specs can include ``script_inputs`` for saved actions that
-    combine several ImageTools.
-    Deserialize saved payloads with
-    :func:`parse_tool_provenance_spec`.
+    Use :func:`full_data`, :func:`public_data` or :func:`selection` to specify
+    what a child tool reads from its parent. The selection includes the cursor
+    and bin arguments needed to repeat it. A file or script can supply a
+    sequence of replay steps and named inputs.
 
-    A spec records exact operation arguments for live refresh, runtime replay, copied
-    code, and derivation display. Manager children opened from ImageTool cursor or bin
-    selections refresh by replaying those explicit arguments; legacy selection
-    bindings are converted to source specs once for compatibility.
+    In the Manager, the graph records which input revisions produced a result
+    and which inputs a future update will use. A spec exposes the accepted
+    calculation to a tool. Its steps can describe only the last operation
+    or group. Follow the inputs to inspect earlier calculations.
 
-    Treat a spec as a value snapshot. Manager caches use the owning node's provenance
-    revision. They do not inspect or wrap nested operation values.
+    .. versionchanged:: 3.31.0
+       A standalone result can retain its recorded input graph. Deserialize
+       saved data with :func:`parse_tool_provenance_spec`. This preserves
+       shared inputs and the settings of each operation.
     """
 
     schema_version: typing.Literal[3] = 3
@@ -3474,6 +3472,24 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             copied._check_kind_fields()
         return copied
 
+    @property
+    def _recording(self) -> RecordedHistory | None:
+        """A portable graph owns its inputs independently of the Manager."""
+        return None
+
+    def _script_with_recorded_input(self) -> ToolProvenanceSpec:
+        """Use the complete accepted result as the input to author-supplied code."""
+        name = self.active_name or "derived"
+        return script(
+            start_label=self.start_label or "Input data",
+            active_name=name,
+            root_input=ScriptInput(
+                name=name,
+                follow_source=False,
+                provenance_spec=self.model_dump(mode="json"),
+            ),
+        )
+
     def append_operations(
         self, *operations: ToolProvenanceOperation
     ) -> ToolProvenanceSpec:
@@ -3485,6 +3501,12 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         """
         appended = tuple(_require_operation_instance(op) for op in operations)
         if self.kind in {"script", "file"}:
+            if history := self._recording:
+                if any(_operation_is(op, "script_code") for op in appended):
+                    return self._script_with_recorded_input().append_operations(
+                        *appended
+                    )
+                return history.append(appended, self.active_name or "derived")
             return self.model_copy(
                 update={
                     "steps": (
@@ -3500,6 +3522,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     def drop_trailing_rename(self) -> ToolProvenanceSpec:
         if not self.operations or not _operation_is(self.operations[-1], "rename"):
             return self
+        if history := self._recording:
+            return history.without_final_rename()
         if self.kind in {"script", "file"}:
             return self.model_copy(update={"steps": self.steps[:-1]})
         return self.model_copy(
@@ -3536,9 +3560,10 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         """Compatibility alias for appending a live source as flat replay steps."""
         if self.kind not in {"file", "script"}:
             raise TypeError("Replay steps can only be appended to replay provenance")
-        return self.model_copy(
-            update={"steps": (*self.steps, *ReplayStep.from_source_spec(source))}
-        )
+        steps = ReplayStep.from_source_spec(source)
+        if self._recording is not None:
+            return self.append_operations(*(step.operation for step in steps))
+        return self.model_copy(update={"steps": (*self.steps, *steps)})
 
     def _operation_for_ref(
         self, ref: _ProvenanceStepRef
@@ -4648,6 +4673,8 @@ def compose_display_provenance(
             parent_data=parent_data,
         )
     )
+    if parent_spec is not None and (history := parent_spec._recording):
+        return history.append(display_operations, "derived")
     local_spec = ToolProvenanceSpec(
         kind="script",
         start_label=source._start_entry().label,
@@ -4760,6 +4787,8 @@ def replay_input_name(
 
 def _as_script_replay_spec(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
     """Return a generated-code replay spec for composition fallbacks."""
+    if spec._recording is not None:
+        return spec._script_with_recorded_input()
     if spec.kind == "script":
         return spec
     if spec.kind == "file":
@@ -4821,6 +4850,8 @@ def compose_full_provenance(
         if local_live is not None:
             if local_live.kind == "full_data" and not local_live.operations:
                 return parent_replay
+            if history := parent_replay._recording:
+                return history.append(local_live.operations, "derived")
             prefix_steps: tuple[ReplayStep, ...] = ()
             if (
                 parent_replay.kind == "script"

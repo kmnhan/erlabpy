@@ -45,7 +45,6 @@ from erlab._provenance._code import (
     _symbol_table_dependencies,
     _validate_script_replay_code,
 )
-from erlab._provenance._document import RecordedSpec
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -312,8 +311,8 @@ def _reserved_names_from_spec(
         visited.add(key)
         if current.active_name is not None:
             names.add(current.active_name)
-        if isinstance(current, RecordedSpec) and current.recording is not None:
-            for labels in current.recording.input_names.values():
+        if recording := current._recording:
+            for labels in recording.input_names.values():
                 names.update(labels.values())
             continue
         for script_input in reversed(current.replay_inputs):
@@ -1134,14 +1133,14 @@ def _compile_spec(
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None:
         raise ReplayGraphError("Expected provenance spec")
-    if isinstance(parsed, RecordedSpec) and parsed.recording is not None:
+    if recording := parsed._recording:
         from erlab.interactive.imagetool._provenance._recorded_code import (
             _compile_recorded_history,
         )
 
         return _compile_recorded_history(
             graph,
-            parsed.recording,
+            recording,
             external_inputs=external_inputs,
             allow_unresolved_inputs=allow_unresolved_inputs,
         )
