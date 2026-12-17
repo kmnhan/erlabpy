@@ -39,6 +39,7 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
     metadata_detail_map,
+    open_netcdf_scans,
     select_child_tool,
     select_metadata_rows,
     select_tools,
@@ -263,7 +264,6 @@ def test_reopened_interpolation_fork_shows_reloaded_grid_file(
 ) -> None:
     from erlab._provenance import Application, FileLoad
     from erlab.interactive.imagetool.dialogs import InterpolationDialog
-    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
     scan = xr.DataArray(
         np.arange(12.0).reshape(3, 4),
@@ -277,11 +277,7 @@ def test_reopened_interpolation_fork_shows_reloaded_grid_file(
     initial_grid.to_netcdf(path, engine="h5netcdf")
 
     with manager_context() as manager:
-        reader = _MultiFileHandler(
-            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(reader.sigFinished, timeout=10000):
-            reader.start()
+        open_netcdf_scans(qtbot, manager, [path])
         grid = manager._node_for_target(0)
         source = manager._node_for_target(
             manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)

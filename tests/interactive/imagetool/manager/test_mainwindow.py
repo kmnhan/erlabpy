@@ -141,54 +141,35 @@ if typing.TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def test_register_linked_nodes_invalidates_workspace_link_color_cache() -> None:
-    registered: list[tuple[str, object]] = []
-    observed = []
-    noted_uids: list[str] = []
-    queued_changes: list[tuple[str, _ManagedNodeChange]] = []
-    graph = types.SimpleNamespace(
-        register_root=lambda node: registered.append(("root", node)),
-        register_child=lambda node: registered.append(("child", node)),
-        register_figure=lambda node: registered.append(("figure", node)),
-    )
-    manager = types.SimpleNamespace(
-        _tool_graph=graph,
-        _operations=types.SimpleNamespace(observe_file=observed.append),
-        _dependency_tracker=types.SimpleNamespace(note_uid=noted_uids.append),
-        _queue_managed_node_change=lambda uid, change: queued_changes.append(
-            (uid, change)
-        ),
-        _workspace_link_color_cache_dirty=False,
-    )
-    manager._invalidate_workspace_link_color_cache = types.MethodType(
-        manager_mainwindow.ImageToolManager._invalidate_workspace_link_color_cache,
-        manager,
-    )
-    nodes = {
-        "root": types.SimpleNamespace(uid="root", workspace_link_key="root-link"),
-        "child": types.SimpleNamespace(
-            uid="child", workspace_link_key="child-link", tool_window=None
-        ),
-        "figure": types.SimpleNamespace(
-            uid="figure", workspace_link_key="figure-link", tool_window=None
-        ),
-    }
-
-    for kind, method_name in (
-        ("root", "_register_root_wrapper"),
-        ("child", "_register_child_node"),
-        ("figure", "_register_figure_node"),
-    ):
-        manager._workspace_link_color_cache_dirty = False
-        getattr(manager_mainwindow.ImageToolManager, method_name)(manager, nodes[kind])
-        assert manager._workspace_link_color_cache_dirty
-
-    assert registered == [(kind, nodes[kind]) for kind in nodes]
-    assert observed == [nodes["root"], nodes["child"]]
-    assert noted_uids == list(nodes)
-    assert queued_changes == [
-        (uid, _ManagedNodeChange.DEPENDENCY_INDEX) for uid in nodes
-    ]
+def test_register_linked_nodes_invalidates_workspace_link_color_cache(
+    manager_context,
+) -> None:
+    with manager_context() as manager:
+        root = manager_wrapper._ImageToolWrapper(manager, 0, "root", None)
+        child = manager_wrapper._ManagedWindowNode(
+            manager, "child", root.uid, None, window_kind="imagetool"
+        )
+        figure = manager_wrapper._ManagedWindowNode(
+            manager, "figure", None, None, window_kind="tool"
+        )
+        colors = set()
+        for node, register in (
+            (root, manager._register_root_wrapper),
+            (child, manager._register_child_node),
+            (figure, manager._register_figure_node),
+        ):
+            node.set_workspace_link_state(node.uid, link_colors=True)
+            # Populate the cache before this group is part of the tree.
+            manager.color_for_workspace_link_key(root.uid)
+            register(node)
+            assert manager._tool_graph.nodes[node.uid] is node
+            assert (
+                manager._pending_node_changes[node.uid]
+                & _ManagedNodeChange.DEPENDENCY_INDEX
+            )
+            colors.add(manager.color_for_workspace_link_key(node.uid).rgb())
+            assert node.uid in manager._workspace_link_color_indices
+        assert len(colors) == 3
 
 
 def test_color_for_linker_falls_back_without_structural_link_key() -> None:

@@ -24,6 +24,7 @@ from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
+from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
 if typing.TYPE_CHECKING:
     import pathlib
@@ -57,6 +58,18 @@ def activate_widget_shortcut(widget: QtWidgets.QWidget, sequence: str) -> None:
             shortcut.activated.emit()
             return
     raise AssertionError(f"{sequence!r} shortcut is not registered on {widget!r}")
+
+
+def open_netcdf_scans(
+    qtbot, manager: ImageToolManager, paths: list[pathlib.Path]
+) -> None:
+    """Load scans through the Manager so the graph can verify each file version."""
+    reader = _MultiFileHandler(
+        manager, paths, xr.load_dataarray, {"engine": "h5netcdf"}
+    )
+    with qtbot.wait_signal(reader.sigFinished, timeout=10000):
+        reader.start()
+    assert reader.loaded == paths
 
 
 def adopt_workspace_path(manager: ImageToolManager, path: str | pathlib.Path) -> None:

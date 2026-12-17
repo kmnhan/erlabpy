@@ -92,6 +92,7 @@ from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 from erlab.interactive.kspace import KspaceTool
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
+    open_netcdf_scans,
     select_tools,
     set_transform_launch_mode,
 )
@@ -1404,11 +1405,7 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
     path = tmp_path / "scan.nc"
     scan.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
-        reader = _MultiFileHandler(
-            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(reader.sigFinished, timeout=10000):
-            reader.start()
+        open_netcdf_scans(qtbot, manager, [path])
         node = manager._node_for_target(0)
         node.slicer_area.transpose_act.trigger()
         graph = manager._operations.graph
@@ -1611,11 +1608,7 @@ def test_file_details_edits_only_the_interpolation_file_load_owner(
     )
 
     with manager_context() as manager:
-        reader = _MultiFileHandler(
-            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(reader.sigFinished):
-            reader.start()
+        open_netcdf_scans(qtbot, manager, [path])
         grid = manager._node_for_target(0)
         source = manager._node_for_target(
             manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
@@ -1772,11 +1765,7 @@ def test_native_file_history_edit_batches_native_and_legacy_peers(
         (scan + i + 100).to_netcdf(new_dir / path.name, engine="h5netcdf")
 
     with manager_context() as manager:
-        reader = _MultiFileHandler(
-            manager, paths[:2], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(reader.sigFinished):
-            reader.start()
+        open_netcdf_scans(qtbot, manager, paths[:2])
         _add_file_replay_tool(manager, scan + 2, _manager_replay_file_spec(paths[2]))
         focused, native, legacy = [manager._node_for_target(i) for i in range(3)]
         for node in (focused, native):

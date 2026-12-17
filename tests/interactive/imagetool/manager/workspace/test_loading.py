@@ -76,7 +76,10 @@ from erlab.interactive.imagetool.manager._extensions._models import (
 from erlab.interactive.imagetool.manager._workspace._trust import (
     current_workspace_code_trust_manifest,
 )
-from tests.interactive.imagetool.manager.helpers import adopt_workspace_path
+from tests.interactive.imagetool.manager.helpers import (
+    adopt_workspace_path,
+    open_netcdf_scans,
+)
 from tests.interactive.imagetool.manager.workspace._support import (
     _AddedTimeChildTool,
     _current_workspace_manifest,
@@ -5313,7 +5316,6 @@ def test_imported_replacement_history_follows_the_imported_scan(
 
 @pytest.fixture
 def exported_scan(qtbot, manager_context, tmp_path):
-    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
     scan = xr.DataArray(
         np.arange(24.0).reshape(4, 6),
@@ -5325,11 +5327,7 @@ def exported_scan(qtbot, manager_context, tmp_path):
     workspace = tmp_path / "hidden.itws"
     exported = tmp_path / "thinned.h5"
     with manager_context() as sender:
-        reader = _MultiFileHandler(
-            sender, [path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(reader.sigFinished):
-            reader.start()
+        open_netcdf_scans(qtbot, sender, [path])
         source = sender._node_for_target(0).uid
         result = sender._operations.submit(
             ThinOperation(mode="per_dim", factors={"x": 2}),

@@ -68,6 +68,7 @@ from tests.interactive.imagetool.manager.helpers import (
     dependency_status_badge,
     metadata_detail_labels,
     metadata_detail_map,
+    open_netcdf_scans,
     select_child_tool,
     select_tools,
     show_legacy_script_result,
@@ -1350,7 +1351,6 @@ def test_standalone_console_preserves_alignment(manager_context, qtbot, monkeypa
 def test_console_copy_uses_saved_scan_after_file_changes(
     manager_context, qtbot, tmp_path, monkeypatch
 ):
-    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
     scan = xr.DataArray(
         np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}, name="scan"
@@ -1358,35 +1358,31 @@ def test_console_copy_uses_saved_scan_after_file_changes(
     path = tmp_path / "scan.h5"
     scan.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
-        handler = _MultiFileHandler(
-            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(handler.sigFinished):
-            handler.start()
+        open_netcdf_scans(qtbot, manager, [path])
         tools = manager_console.ToolsNamespace(manager)
         tools.itool(tools[0] + 1, manager=True, execute=False)
         path.unlink()
+        key = _console_application(manager, 1).inputs[0][1]
+        replies = iter([False, True])
         copied = []
-        inputs = {}
 
-        def checkpoint(key, _reserved):
-            inputs["original"] = tools.checkpoint(key)
-            return "original"
+        def name_scan(parent, title, prompt, **kwargs):
+            assert f"tools.checkpoint({key!r})" in prompt
+            return "original", next(replies)
 
-        monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *args: None)
+        monkeypatch.setattr(QtWidgets.QInputDialog, "getText", name_scan)
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
         manager._set_metadata_node(manager._node_for_target(1))
-        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", lambda *_: None)
         manager._copy_full_derivation_code()
         assert not copied
-        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
         manager._copy_full_derivation_code()
-        assert len(copied) == 1
-        assert str(path) not in copied[0]
-        xr.testing.assert_identical(inputs["original"], scan)
+        (code,) = copied
+        assert str(path) not in code
+        original = tools.checkpoint(key)
+        xr.testing.assert_identical(original, scan)
         output = manager._operations.output_name(tools[1].uid)
         xr.testing.assert_identical(
-            _exec_generated_code(copied[0], inputs)[output], scan + 1
+            _exec_generated_code(code, {"original": original})[output], scan + 1
         )
 
 

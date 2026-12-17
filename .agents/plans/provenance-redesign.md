@@ -11,7 +11,8 @@ the first migration of the supported Manager workflows. Independent review
 of [PR #682](https://github.com/kmnhan/erlabpy/pull/682) at `bea13844e`
 found differences between the recorded calculation, the exported Python
 and the arrays retained by the Manager. The [six follow-up phases](#native-graph-ownership)
-below take precedence over the earlier implementation decisions.
+address these differences. The [ownership rules](#ownership-after-migration)
+supersede the earlier migration notes.
 Use the [workflow evidence](#workflow-coverage), the
 [developer guide](../../docs/source/contributing/imagetool-transforms.md)
 and the [performance measurements](#performance-and-large-workspaces).
@@ -193,6 +194,29 @@ against the [performance criteria](#performance-and-large-workspaces).
    210 graph tests and the affected suites passed on PyQt6 and PySide6.
    Ruff, mypy and the partition check passed.
 
+   The Manager registration test now checks group colors on actual
+   nodes. The checkpoint test runs the suggested console command and
+   checks the copied Python. Twelve tests now share the same loader
+   and verify which NetCDF files the Manager accepted. All 33 affected
+   cases passed on each Qt binding.
+
+### Ownership after migration
+
+| Question | Owner | Removed path |
+| --- | --- | --- |
+| What produced these values? | [Graph revisions](../../src/erlab/_provenance/_graph.py) record the operation, settings and ordered inputs. [History rows](../../src/erlab/interactive/imagetool/manager/_revision_history.py) use the revision IDs. | Storing a generated script for each native result, comparing it with a reconstructed script and rebuilding it on open. |
+| What changes on Refresh? | The graph recipe specifies bindings and Auto. The Manager tree specifies placement. | A second parent link in the graph and separate copies of native update settings on tree nodes. |
+| Which arrays must survive? | The graph retains displayed values, independent inputs, required results and active readers. The [checkpoint index](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) locates the saved arrays. | Keeping a checkpoint for every replayable step or using the checkpoint index to infer a second history. |
+| What can leave the Manager? | [Recorded history](../../src/erlab/_provenance/_document.py) exports selected roots with their shared ancestors. The public tool interface can describe a result on request. | Recursively expanding each native input into a separate script tree. |
+| How does an edit take effect? | [Manager submissions](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) stage values and bindings before publication. | Separate installation paths for pasted operations, data layout and replacement of known selections. |
+
+The [released workspace reader](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py)
+uses the facts in the incoming file. It keeps saved values when it cannot
+identify the exact inputs. The Manager still needs original records for
+unresolved tools, stored code and approval. The clipboard reads versions
+1 through 3 and writes version 4. No reader converts an intermediate
+development graph to schema 8.
+
 ## Migration status
 
 The table separates the calculation used for execution and Python export
@@ -286,8 +310,8 @@ because the value already exists when the user chooses a window.
   point a calculation at an unrelated scan.
 - [Standalone files](#52-remaining-compatibility-retirement-review) keep
   their data and accepted results. Editors, exports and code review still
-  need records that the graph cannot reconstruct. The compatibility
-  audit found no further records to retire for this scope.
+  need the original records for calculations that the graph cannot
+  reconstruct. See the [current boundaries](#ownership-after-migration).
 - With the tested xarray version, Squeeze can fail on a dimension named
   `drop`. Rename the axis before squeezing it. The
   [review notes](#review-priorities) also cover numerical limits.
@@ -3157,8 +3181,9 @@ Use the [first audit](#37-compatibility-retirement-audit) and the
 [remaining reader review](#52-remaining-compatibility-retirement-review)
 to check each field against a current workflow. For example, the Manager
 needs checkpoint IDs to load arrays on demand and compact a workspace.
-It can omit a duplicate history when the graph reproduces it exactly.
-Reading a field from a released file does not require writing it back.
+Write native history only in the graph. Keep independent labels, output
+names and records required for code review. Reading a field from a
+released file does not require writing it back.
 
 Use the [mixed workspace review](#55-mixed-workspace-review) to verify
 changes to the writer. Open a released file and a new save in either

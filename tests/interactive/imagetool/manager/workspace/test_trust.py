@@ -76,6 +76,7 @@ from tests.interactive.imagetool.manager.helpers import (
     click_tree_view_pos,
     dependency_status_badge,
     make_fit2d_child,
+    open_netcdf_scans,
     select_tools,
     show_legacy_script_result,
 )
@@ -3621,7 +3622,6 @@ def test_saved_concat_keeps_trust_after_owned_change(
 def test_saved_missing_concat_reload_keeps_trust(
     qtbot, accept_dialog, tmp_path, manager_context, nested, legacy
 ) -> None:
-    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
     from tests.interactive.imagetool.manager.provenance._common import (
         _manager_replay_file_spec,
     )
@@ -3644,11 +3644,7 @@ def test_saved_missing_concat_reload_keeps_trust(
                     show=False,
                 )
                 continue
-            handler = _MultiFileHandler(
-                manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
-            )
-            with qtbot.waitSignal(handler.sigFinished):
-                handler.start()
+            open_netcdf_scans(qtbot, manager, [path])
         select_tools(manager, [0, 1])
         accept_dialog(
             manager.concat_action.trigger,

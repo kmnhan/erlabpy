@@ -1653,9 +1653,13 @@ def test_manager_source_bound_derivation_rows_are_metadata_only(
             monkeypatch.setattr(operation, "apply", unexpected_read)
         node = manager._node_for_target(child)
         node._mark_provenance_changed()
-        rows = node.derivation_display_rows
-        assert any(row.entry.label.startswith("Rotational Symmetrize") for row in rows)
-        assert any(row.entry.label.startswith("Convert to momentum") for row in rows)
+        rows = [row for row in node.derivation_display_rows if row.edit_ref]
+        assert [row.edit_ref for row in rows] == [
+            _ProvenanceStepRef("operation", operation_index=i) for i in (0, 1)
+        ]
+        assert [row.entry for row in rows] == [
+            operation.derivation_entry() for operation in source_spec.operations
+        ]
 
 
 def test_manager_derivation_cache_key_supports_deep_lineages() -> None:

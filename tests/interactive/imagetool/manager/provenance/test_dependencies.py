@@ -90,6 +90,7 @@ from tests.interactive.imagetool.manager.helpers import (
     metadata_derivation_texts,
     metadata_detail_map,
     metadata_items,
+    open_netcdf_scans,
     select_child_tool,
     select_metadata_rows,
     select_tools,
@@ -5384,12 +5385,7 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
 
     monkeypatch.setattr(erlab.analysis.mesh, "remove_mesh", counted)
     with manager_context() as manager:
-        handler = _MultiFileHandler(
-            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(handler.sigFinished, timeout=10000):
-            handler.start()
-        qtbot.wait_until(lambda: manager.ntools == 1)
+        open_netcdf_scans(qtbot, manager, [path])
         parent = manager.get_imagetool(0)
         parent.slicer_area.open_in_meshtool()
         root = manager._tool_graph.root_wrappers[0]
@@ -6322,12 +6318,7 @@ def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-        loader = _MultiFileHandler(
-            manager, [source_path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(loader.sigFinished, timeout=10000):
-            loader.start()
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        open_netcdf_scans(qtbot, manager, [source_path])
 
         model = erlab.analysis.fit.models.PolynomialModel(degree=1)
         child_uid, child = make_fit2d_child(manager, 0, model)
@@ -6626,12 +6617,7 @@ def test_manager_open_in_new_window_nests_image_tool_children(
 
         # Copy Full Code needs the version read by the Manager, including
         # when a second tool consumes this plot.
-        handler = _MultiFileHandler(
-            manager, [file_path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(handler.sigFinished):
-            handler.start()
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        open_netcdf_scans(qtbot, manager, [file_path])
 
         parent = manager._tool_graph.root_wrappers[0]
         manager.tree_view.clearSelection()
@@ -7390,11 +7376,7 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
         if verified:
-            loader = _MultiFileHandler(
-                manager, [file_path], xr.load_dataarray, {"engine": "h5netcdf"}
-            )
-            with qtbot.waitSignal(loader.sigFinished, timeout=10000):
-                loader.start()
+            open_netcdf_scans(qtbot, manager, [file_path])
         else:
             # A caller can attach a path to an array that differs from the file.
             test_data = test_data + 10

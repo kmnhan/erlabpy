@@ -37,6 +37,7 @@ from tests.interactive.imagetool.manager.helpers import (
     manager_preview_pixmap,
     metadata_detail_map,
     metadata_items,
+    open_netcdf_scans,
     select_child_tool,
     select_metadata_rows,
     select_tools,
@@ -1992,7 +1993,6 @@ def test_manager_dntool_uses_completed_results_after_reopen(
     qtbot, manager_context, monkeypatch, tmp_path
 ):
     from erlab.analysis.image.ml import _denoise
-    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
     # Keep the worker and the public resampling path. Count only model inference.
     predictions = []
@@ -2013,12 +2013,7 @@ def test_manager_dntool_uses_completed_results_after_reopen(
     data.to_netcdf(path, engine="h5netcdf")
 
     with manager_context() as manager:
-        loader = _MultiFileHandler(
-            manager, [path], xr.load_dataarray, {"engine": "h5netcdf"}
-        )
-        with qtbot.waitSignal(loader.sigFinished, timeout=10000):
-            loader.start()
-        qtbot.wait_until(lambda: manager.ntools == 1)
+        open_netcdf_scans(qtbot, manager, [path])
         parent = manager._node_for_target(0)
         parent.slicer_area.main_image.open_in_dntool()
         (editor_uid,) = parent._childtool_indices
