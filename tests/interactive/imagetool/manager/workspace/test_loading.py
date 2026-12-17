@@ -3156,7 +3156,9 @@ def test_workspace_migrates_legacy_file_and_slice(
         )
         source.hide()
         manager._child_node(child_uid).hide()
-        approvals = current_workspace_code_trust_manifest(manager).canonical_bytes()
+        # The released child repeated the generated load as Python. After
+        # migration only the structured file call is needed.
+        assert current_workspace_code_trust_manifest(manager).entries
         controller.saving._save_workspace_document(older)
         manifest = _current_workspace_manifest(older)
         assert "operation_graph" not in manifest
@@ -3176,10 +3178,7 @@ def test_workspace_migrates_legacy_file_and_slice(
             source = manager._node_for_target(0)
             child = manager._child_node(child_uid)
             assert child.imagetool is None
-            assert (
-                current_workspace_code_trust_manifest(manager).canonical_bytes()
-                == approvals
-            )
+            assert not current_workspace_code_trust_manifest(manager).entries
             graph = manager._operations.graph
             assert graph.has_recipe(source.uid)
             assert graph.followed_entries(child_uid) == {source.uid}

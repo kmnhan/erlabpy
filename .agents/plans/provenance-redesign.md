@@ -112,6 +112,16 @@ against the [performance criteria](#performance-and-large-workspaces).
    checkpoint to copy the original data. Clipboard and standalone checks
    passed on both bindings, including 106 checks on PySide6. Ruff, mypy
    and the test partition check passed.
+3. The Manager reads the recorded operands for history, including accepted
+   tool results. Rows identify the exact operation and group. Displaying a
+   long history does not require a nested script. The public script view
+   is available on request. An imported fixed selection uses one recorded
+   operation. A signed fallback stays with its original script. The tutorial
+   exposed a missing input when pasting a named calculation onto a script.
+   Paste now binds the current input explicitly. The 200 graph checks for
+   this phase and the 1,213 provenance and replay checks passed. Both Qt
+   bindings passed the preview, released workspace and tutorial cases.
+   Ruff, mypy, the test partition check and the HTML build passed.
 
 ## Migration status
 

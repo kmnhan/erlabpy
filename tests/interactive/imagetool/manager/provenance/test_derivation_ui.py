@@ -161,7 +161,6 @@ def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tm
                 name=name,
                 node_uid="closed",
                 revision_id=revision,
-                provenance_from_revision=True,
                 source_spec=full_data(IselOperation(kwargs={"y": slice(lo, lo + 2)})),
             )
             for name, lo in (("low", 0), ("high", 2))
@@ -220,7 +219,7 @@ def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tm
     reopened = erlab.interactive.imagetool.ImageTool.from_file(export)
     qtbot.addWidget(reopened)
     assert all(
-        edge.provenance_spec and not edge.provenance_from_revision
+        edge.provenance_spec and edge.producer_revision_id is None
         for edge in reopened.provenance_spec.script_inputs
     )
     xr.testing.assert_identical(
@@ -269,11 +268,7 @@ def test_compact_reload_uses_its_own_revision_code_approval(
                 start_label="Rename channel",
                 primary_input="data",
                 active_name="result",
-                script_inputs=(
-                    ScriptInput(
-                        name="data", revision_id=revision, provenance_from_revision=True
-                    ),
-                ),
+                script_inputs=(ScriptInput(name="data", revision_id=revision),),
             )
             _add_file_replay_tool(manager, (2 * data).rename("doubled"), spec)
             nodes.append(manager._node_for_target(len(nodes)))
@@ -6799,11 +6794,23 @@ def test_workspace_replays_recorded_settings_and_file_versions(
         replacement.replace(tmp_path / "scan.h5")
         with pytest.raises(OSError, match=r"scan\.h5.*changed"):
             _exec_generated_code(code, {})
-        warning = Mock()
-        monkeypatch.setattr(QtWidgets.QMessageBox, "warning", warning)
+        # The saved scan is still available as a checkpoint. Copying again
+        # can use the original data without opening the replacement file.
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["original"] = manager._operations.graph.data(key)
+            return "original"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
         manager._metadata_copy_full_action.trigger()
-        warning.assert_called_once()
-        clipboard.assert_called_once()
+        assert clipboard.call_count == 2
+        (recovered,) = clipboard.call_args.args
+        assert str(tmp_path / "scan.h5") not in recovered
+        xr.testing.assert_identical(inputs["original"], scan)
+        xr.testing.assert_identical(
+            _exec_generated_code(recovered, inputs)["interpolated"], expected
+        )
         xr.testing.assert_identical(result.data_for_role("source"), expected)
 
 

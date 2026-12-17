@@ -45,7 +45,7 @@ def _recorded_file_basename(
             )
         if isinstance(nested, Mapping):
             revision = nested.get("revision_id")
-            if nested.get("provenance_from_revision") and isinstance(revision, str):
+            if nested.get("provenance_spec") is None and isinstance(revision, str):
                 if revision in revisions:
                     continue
                 revisions.add(revision)

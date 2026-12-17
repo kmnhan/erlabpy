@@ -40,13 +40,7 @@ def check_output_id(identifier: str) -> None:
         raise ValueError("A named tool output must have a distinct display ID")
 
 
-@dataclass(frozen=True)
-class HistoryStep:
-    """Identity of a calculation row while the Manager displays this result."""
-
-    operation_type: type[ToolProvenanceOperation] | None
-    primary_input: str | None
-    editable: bool
+HistoryStep: typing.TypeAlias = typing.Literal["operation", "file", "internal"]
 
 
 @dataclass(frozen=True)
@@ -444,7 +438,11 @@ class DataRevision:
             marker = producer.operation.group
             if marker is not None and marker.index != marker.size - 1:
                 return None
-            return producer.operation._recorded_output_name()
+            return (
+                producer.operation._recorded_output_name()
+                or producer.operation.preferred_replay_output_name()
+                or "derived"
+            )
         return None
 
 

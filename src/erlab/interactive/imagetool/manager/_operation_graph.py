@@ -73,12 +73,10 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._files import _LoadFunc
     from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import (
-        ScriptInput,
         ScriptInputDataRole,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
-    from erlab._provenance._records import HistoryStep
     from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -300,7 +298,7 @@ class _ManagedOperations:
             ),
             checkpoint=self.revisions._captured_data,
         )
-        self.revisions.share_history(
+        self.revisions.use_graph_history(
             revision_ids.get(key, key) for key in document.revisions
         )
         for old in document.entries.keys() & nodes.keys():
@@ -334,7 +332,7 @@ class _ManagedOperations:
             entry_ids.values(), entry_ids, fork_revisions=branch.rebound_revisions
         )
         branch.attach(revision_ids)
-        self.revisions.share_history(revision_ids.values())
+        self.revisions.use_graph_history(revision_ids.values())
         for entry in branch.entries:
             self._bind_graph_entry(
                 self.manager._node_for_target(entry_ids[entry.entry_id])
@@ -737,9 +735,6 @@ class _ManagedOperations:
                             "node_snapshot_token": None,
                             "follow_source": False,
                             "revision_id": key,
-                            "provenance_from_revision": self.revisions.has_provenance(
-                                key
-                            ),
                         }
                     )
             pinned.append(item)
@@ -804,7 +799,7 @@ class _ManagedOperations:
 
     def _retain_host_revision(self, revision: str, uid: str) -> None:
         """Keep the host projection until the graph and its current row release it."""
-        self.revisions.share_history((revision,))
+        self.revisions.use_graph_history((revision,))
         self.graph.on_release(
             revision,
             functools.partial(
@@ -859,13 +854,6 @@ class _ManagedOperations:
         key = self.current_history(node)
         if (
             key is not None
-            and node.is_imagetool
-            and not self.revisions.has_provenance(key)
-            and self.revisions.fixed_selections(key, window=node.provenance_spec)
-        ):
-            return node.provenance_spec
-        if (
-            key is not None
             and (spec := self.revisions.application_history(key)) is not None
         ):
             return spec
@@ -873,24 +861,12 @@ class _ManagedOperations:
             return node.passive_displayed_provenance_spec
         return node.displayed_provenance_spec
 
-    def input_history(
-        self, item: ScriptInput, *, history: Mapping[str, HistoryStep]
-    ) -> ToolProvenanceSpec | None:
-        """Resolve a recorded input, including an owned file with no projection."""
-        key = item.revision_id
-        if (
-            key is not None
-            and (step := history.get(key)) is not None
-            and step.operation_type is None
-            and self.graph.has_revision(key)
-        ):
-            producer = self.graph.revision(key).producer
-            if isinstance(producer, FileLoad):
-                _, spec = _describe_file_load(
-                    pathlib.Path(producer.source.path), producer.call
-                )
-                return item.resolved_provenance_spec(lambda _: spec.to_replay_spec())
-        return self.revisions.input_history(item)
+    def file_history(self, key: str) -> ToolProvenanceSpec:
+        """Describe a recorded load without opening its file."""
+        load = self.graph.revision(key).producer
+        if not isinstance(load, FileLoad):
+            raise TypeError("The recorded revision is not a file load.")
+        return _describe_file_load(pathlib.Path(load.source.path), load.call)[1]
 
     def output_name(self, uid: str, *, output_id: str | None = None) -> str:
         """Get the recorded producer name, including when a display filter is active."""
@@ -1555,36 +1531,17 @@ class _ManagedOperations:
             self._release_unused_inputs(sources)
         return tuple(recipes)
 
-    def _previous_selections(self, uid: str, previous: str) -> dict[str, ScriptInput]:
-        # A signed inline producer stays on its original row. Only consult
-        # that row if it still owns the revision being replaced.
-        window = None
-        if not self.revisions.has_provenance(previous):
-            node = self.manager._tool_graph.nodes.get(uid)
-            if (
-                node is not None
-                and node.is_imagetool
-                and self.graph.has_recipe(uid)
-                and self.graph.source_revision(uid) == previous
-            ):
-                window = node.provenance_spec
-        return self.revisions.fixed_selections(previous, window=window)
-
     def _record_inputs(
         self,
         applications: tuple[Application, ...],
-        bindings: Recipe,
         revision_id: str,
         update: EvaluatedEntry,
-    ) -> tuple[dict[str, _InputLabel], dict[str, ScriptInput]]:
-        """Keep names across edits and copy selections only for the same inputs."""
+    ) -> _InputLabels:
+        """Keep the original labels while an edit uses the same operands."""
         previous = update.previous.get(revision_id)
         old = dict(self.revisions.input_labels(previous)) if previous else {}
-        saved = self._previous_selections(update.entry_id, previous) if previous else {}
         unchanged = (
-            set(self.graph.history_inputs(previous))
-            if previous and (old or saved)
-            else set()
+            set(self.graph.history_inputs(previous)) if previous and old else set()
         )
         placement = self._placements.get(update.entry_id)
         names = (
@@ -1592,7 +1549,6 @@ class _ManagedOperations:
             if placement is not None and revision_id == update.revision.revision_id
             else None
         )
-        selections = {}
         # Console expressions can outlive their windows. A group reads its
         # external operands in the first application.
         first = applications[1].inputs[0][1] if len(applications) > 1 else revision_id
@@ -1607,12 +1563,9 @@ class _ManagedOperations:
                 )
                 continue
             label = old.get(slot)
-            if (origin, key) in unchanged:
-                if slot in saved and (slot, Pin(key)) in bindings.inputs:
-                    selections[slot] = saved[slot]
-                if label is not None:
-                    labels[slot] = label
-                    continue
+            if label is not None and (origin, key) in unchanged:
+                labels[slot] = label
+                continue
             name = label.name if label is not None else slot
             if names is not None:
                 name = names.get(slot, name)
@@ -1626,39 +1579,23 @@ class _ManagedOperations:
                 )
             elif name != slot:
                 labels[slot] = _InputLabel(name, name, None)
-        return labels, selections
+        return tuple(labels.items())
 
-    def _legacy_projection(
+    def _presentation(
         self,
         revision: DataRevision,
-        bindings: Recipe | FileLoad | None,
         output_name: str,
-        earlier: Mapping[str, tuple[DataRevision, Recipe | FileLoad]],
+        earlier: Mapping[str, DataRevision],
         update: EvaluatedEntry,
-    ) -> tuple[ToolProvenanceSpec, _InputLabels]:
-        """Describe the evaluated edges for existing workspace and clipboard readers."""
+    ) -> tuple[str | None, _InputLabels]:
+        """Only names and labels belong to the Manager."""
         producer = revision.producer
-        if isinstance(producer, FileLoad):
-            _, spec = _describe_file_load(
-                pathlib.Path(producer.source.path), producer.call
-            )
-            return spec, ()
-        if not isinstance(producer, Application) or not isinstance(bindings, Recipe):
-            raise TypeError("The Manager expected an evaluated operation")
-        group = recorded_group(producer, bindings, earlier.get)
-        applications = tuple(step for step, _ in group) if group else (producer,)
-        labels, selections = self._record_inputs(
-            applications,
-            group[0][1] if group else bindings,
-            revision.revision_id,
-            update,
-        )
-        # Editing a tuple selection can change the result from corrected to mesh.
+        if not isinstance(producer, Application):
+            return None, ()
+        applications = recorded_group(producer, earlier.get) or (producer,)
         name = producer.operation.preferred_replay_output_name() or output_name
-        spec = self.revisions.describe_applications(
-            applications, name, labels, selections=selections
-        )
-        return spec, tuple(labels.items())
+        alias = name if name != revision.history_output_name else None
+        return alias, self._record_inputs(applications, revision.revision_id, update)
 
     @contextmanager
     def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[None]:
@@ -1732,7 +1669,6 @@ class _ManagedOperations:
                             self._tokens[uid] = node.snapshot_token
                     raise
                 rollback.pop_all()
-        self.revisions.share_history(published)
         for key in published:
             self.graph.on_release(key, self.revisions.release_graph_result)
         installed = {update.entry_id for update in updates}
@@ -1802,36 +1738,26 @@ class _ManagedOperations:
         )
         # An edited or refreshed step can have no window of its own. Its row
         # needs the recorded inputs while the graph owns the calculated array.
-        earlier = {item[0].revision_id: item for item in update.earlier}
-        for revision, bindings in update.earlier:
+        earlier = {rev.revision_id: rev for rev, _ in update.earlier}
+        for revision in earlier.values():
             key = revision.revision_id
             if key in self.revisions:
                 continue
-            projection, labels = self._legacy_projection(
+            alias, labels = self._presentation(
                 revision,
-                bindings,
                 revision.history_output_name or name,
                 earlier,
                 update,
             )
             track_revision(key)
-            # An intermediate group member can use the final result name.
-            alias = None
-            if (
-                isinstance(revision.producer, Application)
-                and projection.active_name
-                != revision.producer.operation._recorded_output_name()
-            ):
-                alias = projection.active_name
             self.revisions.add(
                 revision_id=key,
-                spec=projection,
                 output_alias=alias,
                 source_owner_uid=uid,
                 graph_owned=True,
                 input_labels=labels,
             )
-        labels = ()
+        alias, labels = self._presentation(update.revision, name, earlier, update)
         checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
         if checkpoint is not None and node is not None:
             spec = checkpoint(rollback, uid)
@@ -1855,17 +1781,16 @@ class _ManagedOperations:
         elif node is not None and isinstance(update.revision.producer, FileLoad):
             spec = self._install_file(node, update, update.revision.producer)
         else:
-            existing = self.revisions.get(update.revision.revision_id)
+            # Native calculations are available through the accepted revision.
+            # Only an independent checkpoint needs a stored description here.
+            spec = None
             if checkpoint is not None:
                 spec = checkpoint(rollback, uid)
-            elif existing is not None:
-                spec = existing.provenance_spec
             elif update.revision.producer is None:
-                spec = None
-            else:
-                spec, labels = self._legacy_projection(
-                    update.revision, update.recipe, name, earlier, update
-                )
+                spec = self.revisions.copy_provenance(update.revision.revision_id)
+            elif isinstance(update.revision.producer, FileLoad):
+                load = update.revision.producer
+                _, spec = _describe_file_load(pathlib.Path(load.source.path), load.call)
             if node is None:
                 if destination is None or destination.make_window is None:
                     raise RuntimeError("The destination window is no longer available.")
@@ -1932,23 +1857,18 @@ class _ManagedOperations:
                 )
                 self.manager.tree_view.refresh(uid)
         if update.revision.revision_id not in self.revisions:
-            # Crop and Select can use the same operation with different names.
-            default = update.revision.history_output_name
-            active = spec.active_name if spec is not None else None
             self.revisions.adopt_result(
                 update.revision.revision_id,
                 update.data,
                 spec,
                 uid,
-                output_alias=active
-                if default is not None and active != default
-                else None,
+                output_alias=alias,
                 input_labels=labels,
             )
         if update.source_changed:
             node.restore_current_revision_id(update.revision.revision_id)
         if update.display is not None or not update.source_changed:
-            self._install_display(node, update, spec)
+            self._install_display(node, update)
         else:
             node.bind_displayed_revision(update.revision.revision_id)
         self._tokens[uid] = node.snapshot_token
@@ -1957,7 +1877,6 @@ class _ManagedOperations:
         self,
         node: _ManagedWindowNode,
         update: EvaluatedEntry,
-        spec: ToolProvenanceSpec | None,
     ) -> None:
         area = node.slicer_area
         displayed = update.display
@@ -1979,9 +1898,7 @@ class _ManagedOperations:
             key = update.revision.revision_id
         else:
             key = displayed.revision.revision_id
-            self.revisions.adopt_result(
-                key, displayed.data, area.displayed_provenance_spec(spec), node.uid
-            )
+            self.revisions.adopt_result(key, displayed.data, None, node.uid)
         node.bind_displayed_revision(key)
 
     def input_labels(self, uid: str, *, summary: bool = False) -> Iterator[str]:

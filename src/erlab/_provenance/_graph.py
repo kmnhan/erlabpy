@@ -600,30 +600,21 @@ def recorded_display(
 
 def recorded_group(
     result: Application,
-    recipe: Recipe,
-    lookup: Callable[[str], tuple[DataRevision, Recipe | FileLoad] | None],
-) -> tuple[tuple[Application, Recipe], ...]:
-    """Read a group from staged or published revisions without opening checkpoints."""
+    lookup: Callable[[str], DataRevision | None],
+) -> tuple[Application, ...]:
+    """Read an accepted group along its actual primary operands."""
 
-    def previous(
-        member: tuple[Application, Recipe],
-    ) -> tuple[Application, Recipe] | None:
-        applied, binding = member
-        if not isinstance(binding._captured.inputs[0][1], EarlierStep):
+    def previous(member: Application) -> Application | None:
+        # A step that read a different window starts a separate calculation,
+        # even if both windows used the same group markers.
+        if member.origin("data").entry_id is not None:
             return None
-        parent = lookup(applied.inputs[0][1])
-        if parent is None:
+        parent = lookup(member.inputs[0][1])
+        if parent is None or not isinstance(parent.producer, Application):
             return None
-        revision, source = parent
-        if not isinstance(revision.producer, Application) or not isinstance(
-            source, Recipe
-        ):
-            return None
-        return revision.producer, source
+        return parent.producer
 
-    return _group_members(
-        (result, recipe), lambda member: member[0].operation, previous
-    )
+    return _group_members(result, lambda member: member.operation, previous)
 
 
 @dataclass(frozen=True)
@@ -920,36 +911,21 @@ class ProvenanceGraph:
     def revision(self, revision_id: str) -> DataRevision:
         return copy.deepcopy(self._revisions[revision_id].record)
 
-    def _history_record(self, revision_id: str) -> tuple[DataRevision, Recipe] | None:
+    def _history_record(self, revision_id: str) -> DataRevision | None:
         stored = self._revisions.get(revision_id)
-        # Accepted tool previews have their own input descriptions.
-        if stored is None or not isinstance(stored.recipe, Recipe):
-            return None
-        return stored.record, stored.recipe
+        return None if stored is None else stored.record
 
     def has_display_filter(self, revision_id: str) -> bool:
         """Check the recorded display, even after a later step consumes it."""
         stored = self._revisions.get(revision_id)
         return stored is not None and stored.display_filter is not None
 
-    def display_filter_index(
-        self, revision_id: str, operations: Sequence[ToolProvenanceOperation]
-    ) -> int | None:
-        """Identify the editable filter only in its complete recorded scope."""
-        if not self.has_display_filter(revision_id):
-            return None
-        block = self._history_block(revision_id)
-        if block is None or tuple(step.operation for step in block[0]) != operations:
-            return None
-        return len(operations) // 2
-
     def _history_applications(self, revision_id: str) -> tuple[Application, ...]:
         """Share sealed calls with the revision store, including intermediate steps."""
         record = self._history_record(revision_id)
         if record is None:
             return ()
-        revision, recipe = record
-        producer = revision.producer
+        producer = record.producer
         if not isinstance(producer, Application):
             return ()
         stored = self._revisions[revision_id]
@@ -958,8 +934,7 @@ class ProvenanceGraph:
         marker = producer.operation.group
         if marker is None or marker.index != marker.size - 1:
             return (producer,)
-        group = recorded_group(producer, recipe, self._history_record)
-        return tuple(application for application, _ in group)
+        return recorded_group(producer, self._history_record)
 
     def _history_block(
         self, revision_id: str
@@ -2321,21 +2296,15 @@ class ProvenanceGraph:
     def editable_history(self, entry_id: str) -> dict[str, HistoryStep]:
         """Locate the recorded calculations behind this entry's history rows."""
         steps = tuple(self._editable_steps(entry_id))
-        history = {
-            step.key.revision_id: HistoryStep(
-                type(step.applied.operation), step.applied.inputs[0][1], editable=True
-            )
-            for step in steps
+        history: dict[str, HistoryStep] = {
+            step.key.revision_id: "operation" for step in steps
         }
         for key in self._owned_file_load_ids(entry_id, steps):
-            history[key] = HistoryStep(None, None, editable=False)
+            history[key] = "file"
         filter_revision = self.display_filter_revision(entry_id)
         for revision, _ in self._display_steps(self._entries[entry_id]):
-            view = typing.cast("Application", self._revisions[revision].record.producer)
-            history[revision] = HistoryStep(
-                type(view.operation),
-                view.inputs[0][1],
-                editable=revision == filter_revision,
+            history[revision] = (
+                "operation" if revision == filter_revision else "internal"
             )
         return history
 

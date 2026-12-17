@@ -554,7 +554,7 @@ class _LineageController:
             script_input, target_node_uid=target_node_uid
         )
         if node is None:
-            if not script_input.has_recorded_producer:
+            if not self._manager._provenance_revisions.has_input_producer(script_input):
                 raw_id = script_input.revision_id
                 if raw_id is not None and store.can_resolve(raw_id):
                     return ResolvedReplayInput(
@@ -616,10 +616,19 @@ class _LineageController:
             primary_revision_id=script_input.revision_id,
             source_owner_uid=source_owner_uid,
         )
-        updates: dict[str, typing.Any] = {"revision_id": revision_id}
-        if script_input.provenance_from_revision:
-            updates["provenance_spec"] = None
-        return script_input.model_copy(update=updates)
+        return script_input.model_copy(update={"revision_id": revision_id})
+
+    def _can_use_checkpoint(self, item: ScriptInput, prefer_recorded: bool) -> bool:
+        store = self._manager._provenance_revisions
+        return (
+            item.revision_id is not None
+            and store.can_resolve(item.revision_id)
+            and (
+                prefer_recorded
+                or not item.follow_source
+                or not store.has_input_producer(item)
+            )
+        )
 
     def _live_input_resolver(
         self,
@@ -638,17 +647,7 @@ class _LineageController:
                 if (
                     live_uids is None
                     or item.node_uid in live_uids
-                    or (
-                        item.revision_id is not None
-                        and self._manager._provenance_revisions.can_resolve(
-                            item.revision_id
-                        )
-                        and (
-                            prefer_recorded_revisions
-                            or not item.follow_source
-                            or not item.has_recorded_producer
-                        )
-                    )
+                    or self._can_use_checkpoint(item, prefer_recorded_revisions)
                 )
                 else None
             )
@@ -683,17 +682,7 @@ class _LineageController:
 
             def resolve(item: ScriptInput):
                 if (
-                    (
-                        item.revision_id is not None
-                        and self._manager._provenance_revisions.can_resolve(
-                            item.revision_id
-                        )
-                        and (
-                            prefer_recorded_revisions
-                            or not item.follow_source
-                            or not item.has_recorded_producer
-                        )
-                    )
+                    self._can_use_checkpoint(item, prefer_recorded_revisions)
                     or (
                         item.follow_source
                         and self._live_script_input_node(
@@ -847,7 +836,9 @@ class _LineageController:
                     prefer_recorded_revisions
                     or not script_input.follow_source
                     or (
-                        not script_input.has_recorded_producer
+                        not self._manager._provenance_revisions.has_input_producer(
+                            script_input
+                        )
                         and self._manager._tool_graph.nodes.get(
                             script_input.node_uid or ""
                         )
@@ -1312,12 +1303,16 @@ class _LineageController:
                     return plan.unavailable_reason
                 resolved_live_uids = plan.live_uids
 
+            store = self._manager._provenance_revisions
+
             def resolve_live(item: ScriptInput):
                 if (
                     item.node_uid in (resolved_live_uids or ())
                     or (
                         self._has_recorded_script_input(item)
-                        and (not item.follow_source or not item.has_recorded_producer)
+                        and (
+                            not item.follow_source or not store.has_input_producer(item)
+                        )
                     )
                     or (
                         resolved_live_uids is None
@@ -1467,6 +1462,7 @@ class _LineageController:
             return {}
 
         nodes = []
+        store = self._manager._provenance_revisions
         compact_roots: set[str] = set(fork_revisions)
         for target in targets:
             try:
@@ -1486,6 +1482,7 @@ class _LineageController:
                     skip_producer=lambda item: item.producer_revision_id is not None,
                 )
                 if item.producer_revision_id is not None
+                and store.has_input_producer(item)
             }
             if compact:
                 compact_roots.update(compact)
@@ -1495,7 +1492,6 @@ class _LineageController:
             self._rebase_owned_node_uids(nodes, uid_map)
             return {}
 
-        store = self._manager._provenance_revisions
         applied = []
         with store.normalize_provenance_revisions(
             lambda spec: rebase_script_input_node_uids(spec, uid_map),
@@ -1910,7 +1906,6 @@ class _LineageController:
                         "revision_id": key,
                         "resolved_revision_id": None,
                         "provenance_spec": None,
-                        "provenance_from_revision": True,
                         "fallback_role": "raw",
                     }
                 ),
@@ -1943,10 +1938,6 @@ class _LineageController:
         return item.model_copy(
             update={
                 "node_snapshot_token": source.snapshot_token_for_role(item.data_role),
-                "provenance_from_revision": item.revision_id is not None
-                and self._manager._provenance_revisions.has_provenance(
-                    item.revision_id
-                ),
             }
         )
 

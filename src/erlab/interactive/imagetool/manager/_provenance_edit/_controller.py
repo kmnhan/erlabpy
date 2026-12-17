@@ -271,7 +271,6 @@ class _ProvenanceEditController:
                         "resolved_revision_id": None,
                         "source_spec": None,
                         "fallback_role": "raw",
-                        "provenance_from_revision": False,
                         "provenance_spec": None
                         if spec is None
                         else spec.model_dump(mode="json"),
@@ -370,7 +369,6 @@ class _ProvenanceEditController:
                 "source_spec": None,
                 "resolved_revision_id": None,
                 "fallback_role": "raw",
-                "provenance_from_revision": False,
                 "provenance_spec": None if raw is None else raw.model_dump(mode="json"),
             }
         )
@@ -1076,6 +1074,11 @@ class _ProvenanceEditController:
             else script(
                 start_label="Start from current ImageTool data",
                 active_name=output_name or "derived",
+                root_input=self._manager._lineage_controller._script_input_for_node(
+                    node,
+                    name="data",
+                    detached_input_uid=node.uid,
+                ),
                 steps=tuple(
                     ReplayStep(operation=op, execution=settings)
                     for op, settings in zip(operations, executions, strict=True)
@@ -2441,37 +2444,17 @@ class _ProvenanceEditController:
         *,
         passive: bool = False,
     ) -> ToolProvenanceSpec | None:
-        # A selected sequence can contain many nested steps. Read each
-        # recorded row once instead of walking every prefix from the root.
         operations = self._manager._operations
         if (
-            row.application_id is not None
-            and row.scope == "display"
-            and row.script_input_path
-            and row.replay_ref is not None
-            and row.replay_ref.operation_index == 0
+            row.block_revision is not None
             and operations.current_history(node) is not None
         ):
-            recorded = operations.revisions.application_history(row.application_id)
-            if recorded is not None:
-                return recorded
+            if row.replay_ref is not None and row.replay_ref.kind == "file_load":
+                return operations.file_history(row.block_revision)
+            return operations.revisions.application_history(row.block_revision)
         spec = self._root_display_spec_for_row(node, row, passive=passive)
         if spec is None or not row.script_input_path:
             return spec
-        if (
-            row.application_id is not None
-            and row.replay_ref is not None
-            and row.replay_ref.kind == "file_load"
-            and operations.graph.has_recorded_derivation(node.uid)
-        ):
-            return self._script_input_path_spec(
-                spec,
-                row.script_input_path,
-                input_history=functools.partial(
-                    operations.input_history,
-                    history=operations.graph.editable_history(node.uid),
-                ),
-            )
         return self._script_input_path_spec(spec, row.script_input_path)
 
     def _script_input_path_spec(
@@ -2541,7 +2524,6 @@ class _ProvenanceEditController:
                 "resolved_revision_id": None,
                 "source_spec": None,
                 "fallback_role": "raw",
-                "provenance_from_revision": False,
                 "provenance_spec": replaced.model_dump(mode="json"),
             }
         )

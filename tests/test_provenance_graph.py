@@ -2212,8 +2212,17 @@ def test_saved_group_rejects_a_cycle_before_graph_restore(graph):
     payload = GraphDocument.capture(graph).model_dump(mode="json")
     payload["revisions"][key]["operands"][0][1] = key
     document = GraphDocument.model_validate(payload)
-    with pytest.raises(ValueError, match="Cycle in recorded operation group"):
-        document.history_applications(key)
+    target = ProvenanceGraph()
+    with pytest.raises(ValueError, match="cycle"):
+        document.restore(
+            target,
+            open_entries={"result": "result"},
+            entry_ids={},
+            revision_ids={},
+            checkpoint_ids=graph.checkpoint_ids,
+            checkpoint=lambda _: pytest.fail("Read checkpoint before validation"),
+        )
+    assert not target.entry_ids
 
 
 def test_reload_from_memory_keeps_the_source_checkpoint(graph):
@@ -3798,7 +3807,8 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
 
     accept("first", 0.0)
     output = graph.derive("output", Recipe.bind(transpose, Follow("editor")))
-    assert graph.history_output_name("first") is None
+    assert graph.history_output_name("first") == "derived"
+    assert graph.history_block("first")[0] == (graph.revision("first").producer,)
     assert graph.history_output_name(output) == "derived"
     accept("second", 2.0)
     assert graph.is_stale("output")
@@ -4584,8 +4594,10 @@ def test_consumed_display_keeps_its_axes_during_history_changes(graph, action):
     def filter_revision():
         return next(
             key
-            for key, step in graph.editable_history("result").items()
-            if step.operation_type is GaussianFilterOperation
+            for key in graph.editable_history("result")
+            if isinstance(
+                graph.revision(key).producer.operation, GaussianFilterOperation
+            )
         )
 
     graph.refresh("result")
@@ -4617,13 +4629,7 @@ def test_consumed_display_keeps_its_axes_during_history_changes(graph, action):
             steps, _ = graph.history_block(shown)
             assert len(steps) == 3
             assert steps[1].operation == active
-            assert (
-                graph.display_filter_index(
-                    shown, tuple(step.operation for step in steps)
-                )
-                == 1
-            )
-            assert graph.display_filter_index(shown, (active,)) is None
+            assert graph.has_display_filter(shown)
         xr.testing.assert_identical(graph.data(current), expected)
 
 

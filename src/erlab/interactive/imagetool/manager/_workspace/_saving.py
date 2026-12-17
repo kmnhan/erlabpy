@@ -1649,13 +1649,9 @@ class _WorkspaceSaver:
             revision_records,
             graph=self._manager._operations.graph,
         )
-        # Only rows that the saved graph can reconstruct exactly can also
-        # supply a window's history. An explicit null means no description.
         graph_histories = {
-            record.revision_id: record
-            for record, row in zip(
-                revision_records, manifest["provenance_revisions"], strict=True
-            )
+            row["revision_id"]
+            for row in manifest["provenance_revisions"]
             if "provenance_spec" not in row
         }
         del revision_records
@@ -1762,9 +1758,6 @@ class _WorkspaceSaver:
                 and saved is not None
                 and "current_revision_id" not in entry
                 and saved["source"] in graph_histories
-                and workspace_revisions.matches_source_history(
-                    node.persistence_provenance_spec, graph_histories[saved["source"]]
-                )
             )
             if history_from_source:
                 entry["history_from_source"] = True

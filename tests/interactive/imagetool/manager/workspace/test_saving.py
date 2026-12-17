@@ -749,20 +749,16 @@ def test_retained_display_keeps_the_calculation_without_its_source_checkpoint(
         original = operations.graph.source_revision(source.uid)
         thinned = operations.graph.source_revision(result)
         displayed = operations.graph.current_revision(result)
-        snapshot = operations.revisions.copy()
-        assert (
-            snapshot._records[displayed]._history.source
-            is snapshot._records[thinned]._history
-        )
-        snapshot.discard_unreachable([displayed])
+        history = operations.revisions.recorded_history({displayed: "result"})
+        assert set(history.revisions) == {original, thinned, displayed}
+        assert operations.revisions._records[displayed].provenance_spec is None
+        assert operations.revisions._records[thinned].provenance_spec is None
 
-    assert snapshot.revision_ids == {original, displayed}
-    spec = snapshot.get(displayed).provenance_spec
-    assert spec.operations == (thin, normalize)
-    assert spec.replay_inputs[0].revision_id == original
-    xr.testing.assert_identical(
-        snapshot.resolve_data(displayed), normalize.apply(scan.thin(x=2))
-    )
+    # The detached document has the complete calculation without retaining
+    # either a workspace reader or a second copy of the source values.
+    namespace = {"data": scan}
+    exec(history.as_spec().display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["result"], normalize.apply(scan.thin(x=2)))
 
 
 def test_workspace_reimport_keeps_replaced_filter_virtual(
@@ -796,8 +792,7 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         assert graph.is_virtual(filtered)
         assert not store.has_data(filtered)
         assert store.application_history(filtered).operations == (normalize,)
-        history = store._records[filtered]._history
-        assert history.steps[0] is graph._revisions[filtered].record.producer
+        assert store._records[filtered].provenance_spec is None
 
         # Import must leave the original filter under graph ownership.
         manifest = _current_workspace_manifest(path)
@@ -836,28 +831,24 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         last = graph.source_revision(uid)
         first = graph.revision(last).producer.inputs[0][1]
         applied = graph._revisions[first].record.producer
-        final = graph._revisions[last].record.producer
-        assert store._records[first]._history.steps[0] is applied
-        steps = store._records[last]._history.steps
-        assert steps[-1] is final
-        if grouped:
-            assert steps[0] is applied
-        else:
-            assert len(steps) == 1
+        assert store._records[first].provenance_spec is None
+        assert store._records[last].provenance_spec is None
+        steps, _ = graph.history_block(last)
+        assert len(steps) == (2 if grouped else 1)
         # Collect the same input IDs without rebuilding the displayed recipe.
         expected = {key for _, key in steps[0].inputs}
         with monkeypatch.context() as patch:
             patch.setattr(
                 _revisions,
-                "description",
-                lambda _history: pytest.fail("Retention expanded a saved recipe"),
+                "describe_applications",
+                lambda *_args: pytest.fail("Retention expanded a saved recipe"),
             )
             assert expected <= retained_revision_ids(manager)
-        # A reader can edit a parameter without changing either stored history.
-        exported = store.get(first).provenance_spec
-        exported.operations[0].factors["z"] = 3
+        # An editor cannot mutate the parameter retained in the native graph.
+        exported = graph.revision(first).producer
+        exported.operation.factors["z"] = 3
         assert applied.operation.factors["z"] == 2
-        assert store.get(first).provenance_spec.operations == (thin,)
+        assert graph.revision(first).producer.operation == thin
 
     scan = xr.DataArray(
         np.arange(60.0).reshape(3, 4, 5),
@@ -945,9 +936,7 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         assert records[result_id]["output_alias"] == "profile"
 
 
-def test_reused_window_keeps_distinct_and_absent_source_history(
-    tmp_path, manager_context
-) -> None:
+def test_reused_window_reads_its_recorded_history(tmp_path, manager_context) -> None:
     scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"))
     path = tmp_path / "hidden.itws"
     key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
@@ -963,31 +952,29 @@ def test_reused_window_keeps_distinct_and_absent_source_history(
         manager.get_imagetool(result).hide()
         controller = manager._workspace_controller
         original = manager._node_for_target(result).provenance_spec
-        labelled = original.model_copy(update={"start_label": "Reference scan"})
         controller.saving._save_workspace_document(path)
         payload = _current_workspace_payload_path(path, "1")
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
-        for history in (original, labelled, None, original):
-            node = manager._node_for_target(result)
-            assert node.imagetool is None
-            if node.provenance_spec != history:
-                node.set_displayed_provenance(history, advance_snapshot=False)
-            controller.saving._save_workspace_document(path)
-            assert node.imagetool is None
-            entry = _current_workspace_manifest(path)["nodes"][1]
-            assert entry["payload_path"] == payload
-            assert entry.get("history_from_source", False) is (history is original)
-            attrs = _current_workspace_payload_attrs(path, "1")
-            if history is labelled:
-                assert json.loads(attrs[key]) == labelled.model_dump(mode="json")
-            else:
-                assert key not in attrs
-            assert controller.loading._load_workspace_file(
-                path, replace=True, associate=True, mark_dirty=False, select=False
-            )
-            assert manager._node_for_target(result).provenance_spec == history
+        node = manager._node_for_target(result)
+        assert node.imagetool is None
+        assert node.provenance_spec == original
+        # A legacy payload cannot override a graph result on resave.
+        attrs = node.pending_workspace_payload_attrs
+        attrs[key] = original.model_copy(
+            update={"start_label": "Reference scan"}
+        ).model_dump_json()
+        node.update_pending_workspace_payload_attrs(attrs)
+        controller.saving._save_workspace_document(path)
+        assert node.imagetool is None
+        entry = _current_workspace_manifest(path)["nodes"][1]
+        assert entry["payload_path"] == payload
+        assert key not in _current_workspace_payload_attrs(path, "1")
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._node_for_target(result).provenance_spec == original
 
 
 def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(

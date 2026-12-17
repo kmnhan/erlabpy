@@ -728,6 +728,9 @@ def _execute_rebuilt_graph(
                 item = item.model_copy(update={"resolved_revision_id": None})
                 if boundary.capture_raw and capture is not None:
                     item = capture(data, item)
+                    if boundary.original.producer_revision_id is not None:
+                        # The new revision owns the rebuilt producer.
+                        item = item.model_copy(update={"provenance_spec": None})
                 if not boundary.sources:
                     item = item.model_copy(
                         update={"resolved_revision_id": item.revision_id}

@@ -16,6 +16,7 @@ from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
     provenance_requires_code_trust,
 )
+from erlab.interactive.imagetool.manager._revisions import _imported_input_labels
 from erlab.interactive.imagetool.manager._workspace import _revisions
 from erlab.interactive.imagetool.manager._workspace._pending import (
     _PendingWorkspacePayloads,
@@ -200,17 +201,9 @@ class _WindowRevisions:
         self, spec: ToolProvenanceSpec, primary: str
     ) -> dict[str, LegacyInput] | None:
         """Recover a complete set of named inputs or leave the script unchanged."""
-        if (
-            len(spec.steps) > 1
-            and any(
-                not item.follow_source and item.source_spec is not None
-                for item in spec.replay_inputs
-            )
-            and not is_unary_group(spec.operations)
-            and provenance_requires_code_trust(spec)
-        ):
-            # A fixed selection with reviewed code can stay on the original
-            # row. Splitting it across revisions would move its approval.
+        # Approval applies to the complete input description at its original
+        # location. Splitting a signed input would change that location.
+        if provenance_requires_code_trust(spec):
             return None
         inputs = {}
         for item in spec.replay_inputs:
@@ -227,7 +220,7 @@ class _WindowRevisions:
         follow = item.node_uid if item.follow_source else None
         if item.follow_source and (
             (follow is not None and follow not in self._nodes)
-            or (follow is None and item.has_recorded_producer)
+            or (follow is None and self._store.has_input_producer(item))
         ):
             # A missing or unsupported live input must never become a fixed value.
             return None
@@ -346,9 +339,16 @@ def recover_legacy_graph(
                 if revisions.checkpoint(operand.follow) != operand.revision:
                     stale.add(uid)
         result = revisions.result(uid)
-        graph.calculation(result, steps, primary, inputs)
-        if node.source_spec is None and len(steps) > 1 and spec.replay_inputs:
-            operations.revisions.record_script_inputs(graph.document, result, owner=uid)
+        first = graph.calculation(result, steps, primary, inputs)
+        if (
+            first != result
+            and spec.replay_inputs
+            and not is_unary_group(spec.operations)
+        ):
+            labels = _imported_input_labels(
+                spec.model_copy(update={"steps": steps[:1]})
+            )
+            operations.revisions.set_input_labels(first, labels, owner=uid)
         participants.add(uid)
     if not participants:
         return

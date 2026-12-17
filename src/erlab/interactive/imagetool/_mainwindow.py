@@ -49,9 +49,11 @@ from erlab.interactive.imagetool.viewer_state import _select_input_dataarrays
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from weakref import ReferenceType
 
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._code_trust._core import CodeTrustManifest
+    from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
     from erlab.interactive.imagetool.slicer import ArraySlicer
 
 
@@ -91,6 +93,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
         state = kwargs.pop("state", None)
         transpose = bool(kwargs.pop("transpose", False))
         self._provenance_spec: ToolProvenanceSpec | None = None
+        self._managed_node: ReferenceType[_ManagedWindowNode] | None = None
         self._provenance_code_trust = new_document_trust()
         self._slicer_area = erlab.interactive.imagetool.viewer.ImageSlicerArea(
             self, data, **kwargs
@@ -195,6 +198,12 @@ class BaseImageTool(QtWidgets.QMainWindow):
         self,
     ) -> ToolProvenanceSpec | None:
         """Canonical replay provenance for the current ImageTool data."""
+        if (
+            self._managed_node is not None
+            and (node := self._managed_node()) is not None
+            and node.manager._operations.current_history(node) is not None
+        ):
+            return node.provenance_spec
         return self._provenance_spec
 
     def set_provenance_spec(
@@ -211,16 +220,14 @@ class BaseImageTool(QtWidgets.QMainWindow):
     def _portable_provenance(
         self, spec: ToolProvenanceSpec | None
     ) -> ToolProvenanceSpec | RecordedHistory | None:
-        manager = (
-            self.slicer_area._manager_instance if self.slicer_area._in_manager else None
-        )
-        if manager is not None:
-            target = manager.target_from_slicer_area(self.slicer_area)
-            if target is not None:
-                node = manager._node_for_target(target)
-                history = manager._operations.portable_history(node)
-                if history is not None:
-                    return history
+        if (
+            self._managed_node is not None
+            and (node := self._managed_node()) is not None
+        ):
+            manager = node.manager
+            history = manager._operations.portable_history(node)
+            if history is not None:
+                return history
             if spec is not None:
                 return manager._provenance_revisions.portable_spec(spec)
         return spec

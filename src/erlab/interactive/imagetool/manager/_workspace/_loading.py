@@ -1218,22 +1218,14 @@ class _WorkspaceLoader:
                 _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR
             )
             live_source_binding = ds.attrs.get("manager_node_live_source_binding")
-            if history_from_source:
-                # The incoming table was validated before merging. Read the
-                # original source before import remaps IDs or applies filters.
-                if self._incoming_graph is None or saved_uid is None:
-                    raise ValueError("Missing workspace entry for ImageTool history")
-                key = self._incoming_graph.entries[saved_uid].source
-                record = self._manager._provenance_revisions.get(key)
-                parsed_provenance_spec = (
-                    None if record is None else record.provenance_spec
-                )
-                if parsed_provenance_spec is None:
-                    raise ValueError("Missing workspace source history")
-            else:
-                parsed_provenance_spec = _workspace_imagetool_history(
+            # The graph supplies a native source after its IDs have been remapped.
+            parsed_provenance_spec = (
+                None
+                if history_from_source
+                else _workspace_imagetool_history(
                     ds.attrs, has_graph=self._incoming_graph is not None
                 )
+            )
             parsed_source_spec = None
             if live_source_spec is not None:
                 try:

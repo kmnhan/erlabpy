@@ -1047,7 +1047,6 @@ def test_manager_unavailable_replay_details_skip_replayable_script_inputs() -> N
                 name="data_3",
                 label="ImageTool 3: D10cu",
                 revision_id=revision,
-                provenance_from_revision=True,
             ),
         ),
     )
@@ -2349,7 +2348,7 @@ def test_selected_addition_uses_recorded_alignment(manager_context, monkeypatch)
             )
 
 
-@pytest.mark.parametrize("destination", ["calculated", "raw"])
+@pytest.mark.parametrize("destination", ["calculated", "raw", "script"])
 def test_paste_preserves_each_applications_options(
     manager_context, monkeypatch, destination
 ):
@@ -2375,16 +2374,38 @@ def test_paste_preserves_each_applications_options(
 
         if destination == "calculated":
             tools.itool(tools[0] + 1, manager=True, execute=False)
+        elif destination == "script":
+            # A named result such as a converted map must not use its
+            # output name to look up the input of the pasted operation.
+            copied = json.loads(payload)
+            copied["provenance_spec"]["active_name"] = "converted"
+            payload = json.dumps(copied).encode()
+            manager.add_imagetool(
+                _history_window(scan + 1),
+                show=False,
+                provenance_spec=script(
+                    start_label="Input",
+                    active_name="scan",
+                    seed_code="scan = data + 1",
+                ),
+                replay_source_data=scan,
+            )
         else:
             manager.add_imagetool(_history_window(scan + 1), show=False)
         graph = manager._operations.graph
         manager.tree_view.clearSelection()
         with xr.set_options(keep_attrs="default"):
             _paste_copied_steps(manager, 2, payload)
-            lineage = graph.recorded_lineage(graph.refresh(tools[2].uid))
-        assert [
-            record.producer.execution.as_dict()["keep_attrs"] for record in lineage[-2:]
-        ] == [False, True]
+            if destination == "script":
+                spec = manager._node_for_target(2).provenance_spec
+                steps = spec.steps[-2:]
+            else:
+                lineage = graph.recorded_lineage(graph.refresh(tools[2].uid))
+                steps = [row.producer for row in lineage[-2:]]
+        assert [step.execution.as_dict()["keep_attrs"] for step in steps] == [
+            False,
+            True,
+        ]
         xr.testing.assert_identical(tools[2].data, (scan + 1).thin(z=2).qsel.mean("x"))
 
 

@@ -317,7 +317,7 @@ def current_workspace_code_trust_manifest(
             attrs,
             tool_manifest,
             provenance_specs=(
-                (node.passive_displayed_provenance_spec,) if node.is_imagetool else ()
+                (node.persistence_provenance_spec,) if node.is_imagetool else ()
             ),
             saved_provenance_attrs=_PROVENANCE_ATTRS if node.is_imagetool else (),
             source_specs=(

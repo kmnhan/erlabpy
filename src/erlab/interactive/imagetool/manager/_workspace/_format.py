@@ -325,6 +325,8 @@ def _set_imagetool_provenance_attrs(
 
 
 _IMAGETOOL_UPDATE_ATTRS = (
+    _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR,
+    "manager_node_live_source_binding",
     "manager_node_source_state",
     "manager_node_source_auto_update",
 )

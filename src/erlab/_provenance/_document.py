@@ -12,10 +12,8 @@ from erlab._provenance._checkpoint import FileVersion  # noqa: TC001 - Pydantic 
 from erlab._provenance._graph import (
     DisplayFilter,
     ProvenanceGraph,
-    _group_members,
     _StoredRevision,
     recorded_ancestry,
-    recorded_display,
 )
 from erlab._provenance._model import (
     FileReplayCall,
@@ -274,7 +272,6 @@ class RecordedHistory(_Record):
                     item = item.model_copy(
                         update={
                             "provenance_spec": previous,
-                            "provenance_from_revision": False,
                         }
                     )
                 elif (
@@ -428,56 +425,33 @@ class GraphDocument(_Record):
     entries: dict[_Id, _Entry]
     closed: dict[_Id, dict[_Id, _Id]]
 
-    def _application(self, key: str) -> Application | None:
-        """Read the recorded call before the importer assigns new IDs."""
-        saved = self.revisions.get(key)
-        if saved is None or saved.calculation is None or saved.recipe is None:
-            return None
-        call = self.calculations[saved.calculation]
-        if not isinstance(call, _Call):
-            return None
-        return saved.application(call)
-
-    def history_applications(self, key: str) -> tuple[Application, ...]:
-        """Read a saved step, edit group or display without a checkpoint or window."""
-        result = self._application(key)
-        if result is None:
-            return ()
-        view = self.revisions[key].view
-        if view is not None:
-            return recorded_display(
-                result,
-                DisplayFilter(view.operation, view.dims, result.execution),
-                self._application,
+    def check_shared_revisions(self, graph: ProvenanceGraph) -> None:
+        """Share incoming IDs only for identical recorded calculations."""
+        for key, saved in self.revisions.items():
+            if not graph.has_revision(key):
+                continue
+            # Compare immutable recorded facts before remapping window IDs.
+            # A new recipe, different placement or pending edit is independent.
+            calls = _Calculations()
+            local = _RecordedRevision.capture(graph._revisions[key].record, calls)
+            previous = None if local.calculation is None else calls.values[0]
+            incoming = (
+                None
+                if saved.calculation is None
+                else self.calculations[saved.calculation]
             )
-        # Only the final member describes the complete group. Earlier
-        # revisions carry their own single step for a direct reference.
-        marker = result.operation.group
-        if marker is None or marker.index != marker.size - 1:
-            return (result,)
-
-        # This read precedes validation of the complete graph on import.
-        seen = {key}
-
-        def previous(member: tuple[str, Application]) -> tuple[str, Application] | None:
-            current, applied = member
-            recipe = self.revisions[current].recipe
-            inputs = () if recipe is None else self.recipes[recipe].inputs
-            if not inputs or inputs[0][1][0] != "earlier":
-                return None
-            parent = applied.inputs[0][1]
-            if parent in seen:
-                raise ValueError("Cycle in recorded operation group")
-            seen.add(parent)
-            step = self._application(parent)
-            return None if step is None else (parent, step)
-
-        return tuple(
-            step
-            for _, step in _group_members(
-                (key, result), lambda item: item[1].operation, previous
-            )
-        )
+            if (
+                local.operands != saved.operands
+                or local.origins != saved.origins
+                or local.backing != saved.backing
+                or (previous is None) != (incoming is None)
+                or (
+                    previous is not None
+                    and incoming is not None
+                    and previous.model_dump_json() != incoming.model_dump_json()
+                )
+            ):
+                raise ValueError("Conflicting workspace provenance revision ID")
 
     def file_calls(self) -> Iterator[FileReplayCall]:
         for calculation in self.calculations:

@@ -1,28 +1,26 @@
-"""Read compatibility descriptions from accepted calculations without their arrays."""
+"""Expose a recorded step or group through the public tool interface."""
 
 from __future__ import annotations
 
+import functools
 import typing
-from dataclasses import dataclass
+from dataclasses import replace
 
 from erlab._provenance._model import (
+    DerivationEntry,
     ReplayStep,
     ScriptInput,
     ToolProvenanceSpec,
-    compose_full_provenance,
-    full_data,
+    _ProvenanceDisplayRow,
+    _ProvenanceStepRef,
     recipe,
-)
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_requires_code_trust,
-    provenance_requires_code_trust,
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Container, Mapping
+    from collections.abc import Callable
 
     from erlab._provenance import Application
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevision
+    from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 
 
 class _InputLabel(typing.NamedTuple):
@@ -36,41 +34,39 @@ class _InputLabel(typing.NamedTuple):
 _InputLabels: typing.TypeAlias = tuple[tuple[str, _InputLabel], ...]
 
 
+def _inputs(application: Application, labels: _InputLabels) -> tuple[ScriptInput, ...]:
+    """Name the ordered operands of this application."""
+    names = dict(labels)
+    inputs = []
+    for origin, parent in application.recorded_inputs():
+        slot = origin.slot
+        label = names.get(slot) or _InputLabel(slot, slot, None)
+        item = ScriptInput(
+            name=label.name,
+            label=label.label,
+            node_uid=origin.entry_id,
+            node_snapshot_token=label.snapshot,
+            revision_id=parent,
+            resolved_revision_id=parent,
+            follow_source=origin.entry_id is not None,
+            data_role=origin.role,
+        )
+        inputs.append(item)
+    return tuple(inputs)
+
+
 def describe_applications(
     applications: tuple[Application, ...],
     name: str,
-    labels: Mapping[str, _InputLabel],
-    has_provenance: Callable[[str], bool],
-    *,
-    selections: Mapping[str, ScriptInput] | None = None,
+    labels: _InputLabels,
 ) -> ToolProvenanceSpec:
-    """Describe a calculation from its recorded inputs in the live or saved graph."""
+    """Adapt one recorded block for a public script reader."""
     application = applications[0]
-    inputs = []
-    bindings = {}
-    for origin, parent in application.recorded_inputs():
-        slot = origin.slot
-        label = labels.get(slot) or _InputLabel(slot, slot, None)
-        # The graph consumes the selected checkpoint. Standalone Python needs
-        # the raw input and its selection for as long as that edge stays fixed.
-        saved = selections.get(slot) if selections else None
-        if saved is not None:
-            item = saved.model_copy(deep=True)
-        else:
-            item = ScriptInput(
-                name=label.name,
-                label=label.label,
-                node_uid=origin.entry_id,
-                node_snapshot_token=label.snapshot,
-                revision_id=parent,
-                resolved_revision_id=parent,
-                follow_source=origin.entry_id is not None,
-                data_role=origin.role,
-                provenance_from_revision=has_provenance(parent),
-            )
-        inputs.append(item)
-        if slot != "data":
-            bindings[slot] = item.name
+    inputs = _inputs(application, labels)
+    bindings = {
+        slot: item.name
+        for (slot, _), item in zip(application.inputs[1:], inputs[1:], strict=True)
+    }
     return recipe(
         ReplayStep(
             operation=application.operation,
@@ -88,107 +84,139 @@ def describe_applications(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _RecordedRecipe:
-    """Share only sealed applications. The graph may release their checkpoints."""
+def history_rows(
+    operations: _ManagedOperations,
+    uid: str,
+    key: str,
+    source_label: Callable[[ScriptInput], str],
+) -> list[_ProvenanceDisplayRow]:
+    """Walk recorded primary inputs once. Expand other inputs only on request."""
+    graph = operations.graph
+    store = operations.revisions
+    owned = graph.editable_history(uid)
 
-    steps: tuple[Application, ...]
-    name: str
-    labels: _InputLabels
-    # An input may gain a description later, after a merge or a partial import.
-    producers: frozenset[str]
-
-
-@dataclass(frozen=True, slots=True)
-class _RecordedDisplay:
-    """The old display format appends filter operations to its source history."""
-
-    steps: tuple[Application, ...]
-    source: _RevisionHistory
-
-
-_RevisionHistory: typing.TypeAlias = (
-    _RecordedRecipe | _RecordedDisplay | ToolProvenanceSpec | None
-)
-
-
-def description(history: _RevisionHistory) -> ToolProvenanceSpec | None:
-    """Recreate the recorded description without consulting current window bindings."""
-    if history is None or isinstance(history, ToolProvenanceSpec):
-        return history
-    filters = []
-    while isinstance(history, _RecordedDisplay):
-        filters.append(history.steps)
-        history = history.source
-    if isinstance(history, _RecordedRecipe):
-        spec = describe_applications(
-            history.steps,
-            history.name,
-            dict(history.labels),
-            history.producers.__contains__,
-        )
-    else:
-        spec = history
-    for steps in reversed(filters):
-        spec = compose_full_provenance(
-            spec, full_data(*(step.operation for step in steps))
-        )
-    return spec
-
-
-def project_history(
-    steps: tuple[Application, ...],
-    record: _ProvenanceRevision,
-    records: Mapping[str, _ProvenanceRevision],
-    *,
-    display: bool,
-    omitted: Container[str] = (),
-) -> _RecordedRecipe | _RecordedDisplay | None:
-    """Use the same rules for live revisions, workspace saves and early import."""
-    if not steps:
-        return None
-    history: _RecordedRecipe | _RecordedDisplay
-    if display:
-        source = records.get(steps[0].inputs[0][1])
-        history = _RecordedDisplay(steps, None if source is None else source._history)
-    else:
-        name = record.output_alias or steps[-1].operation._recorded_output_name()
-        if name is None or any(
-            provenance_operation_requires_code_trust(step.operation) for step in steps
-        ):
-            return None
-        # Import can see a result before its inputs. An omitted description
-        # still supplies a producer, whereas an explicit null does not.
-        producers = frozenset(
-            parent
-            for _, parent in steps[0].inputs
-            if parent in omitted
-            or (parent in records and records[parent]._history is not None)
-        )
-        history = _RecordedRecipe(steps, name, record.input_labels, producers)
-        # An ordinary save borrows the very same operation settings. Compare
-        # their edges and names without constructing either full description.
-        previous = record._history
+    def owner_for(item: ScriptInput, parent: str | None) -> str | None:
         if (
-            isinstance(previous, _RecordedRecipe)
-            and len(previous.steps) == len(steps)
-            and all(
-                a.operation is b.operation
-                for a, b in zip(previous.steps, steps, strict=True)
-            )
-            and history == previous
+            owned
+            and item.revision_id not in owned
+            and item.follow_source
+            and item.node_uid
         ):
-            return previous
-        if previous is None:
-            return history
-    spec = description(history)
-    # A display can include its source script. Never remove or introduce a
-    # signed location when reconstructing it from the graph.
-    if spec is None or (display and provenance_requires_code_trust(spec)):
-        return None
-    # On import the missing field requests a description. Otherwise keep the
-    # original unless the persisted values (including NaNs) agree exactly.
-    original = description(record._history)
-    if original is not None and original.model_dump_json() != spec.model_dump_json():
-        return None
-    return history
+            return item.node_uid
+        return parent
+
+    def input_row(
+        item: ScriptInput,
+        index: int,
+        path: tuple[int, ...],
+        block: str,
+        primary: bool,
+        owner: str | None,
+    ) -> _ProvenanceDisplayRow:
+        label = source_label(item)
+        children = None
+        parent = item.revision_id
+        if (
+            index
+            and parent is not None
+            and (parent in owned or store.has_input_producer(item))
+        ):
+            children = functools.partial(
+                branch, parent, (*path, index), False, owner_for(item, owner)
+            )
+        return _ProvenanceDisplayRow(
+            DerivationEntry(
+                "Missing" if label == "Missing" else f"Use {item.name} from {label}",
+                None,
+                False,
+            ),
+            replay_ref=_ProvenanceStepRef("script_input", script_input_index=index),
+            script_input_path=path,
+            on_primary_chain=primary,
+            revision_id=parent,
+            block_revision=block,
+            _children_factory=children,
+        )
+
+    def branch(
+        current: str,
+        path: tuple[int, ...],
+        primary: bool,
+        owner: str | None,
+    ) -> tuple[_ProvenanceDisplayRow, ...]:
+        rows: list[_ProvenanceDisplayRow] = []
+        groups: list[tuple[str, list[_ProvenanceDisplayRow]]] = []
+        source = None
+        while (block := graph.history_block(current)) is not None:
+            steps, _ = block
+            operands = _inputs(steps[0], store.input_labels(current))
+            # Every subsequent member consumes the previous member's result.
+            ids = (*(step.inputs[0][1] for step in steps[1:]), current)
+            filtered = graph.has_display_filter(current)
+            if filtered:
+                middle = len(steps) // 2
+                visible = ((middle, steps[middle].operation),)
+            else:
+                visible = ToolProvenanceSpec._streamlined_operation_refs(
+                    tuple(step.operation for step in steps)
+                )
+            group = []
+            for index, operation in visible:
+                ref = _ProvenanceStepRef("operation", operation_index=index)
+                revision = ids[index]
+                editable = owner is None and owned.get(revision) == "operation"
+                group.append(
+                    _ProvenanceDisplayRow(
+                        operation.derivation_entry(),
+                        edit_ref=ref,
+                        replay_ref=ref,
+                        application_id=revision if editable else None,
+                        block_revision=current,
+                        edit_owner_uid=owner,
+                        is_display_filter=filtered,
+                        script_input_path=path,
+                        on_primary_chain=primary,
+                        children=tuple(
+                            input_row(item, i, path, current, False, owner)
+                            for i, item in enumerate(operands[1:], 1)
+                        )
+                        if index == 0
+                        else (),
+                    )
+                )
+            groups.append((current, group))
+            source = operands[0]
+            owner = owner_for(source, owner)
+            path = (*path, 0)
+            current = steps[0].inputs[0][1]
+
+        file = owned.get(current) == "file" and owner is None
+        spec = (
+            operations.file_history(current)
+            if file
+            else store.stored_provenance(current)
+        )
+        if spec is not None:
+            rows = spec.display_rows(
+                source_label_resolver=source_label,
+                _lazy_script_inputs=True,
+                _input_history=store.input_history,
+                _script_input_path=path,
+                _on_primary_chain=primary,
+                _edit_owner_uid=owner,
+            )
+            if rows and file:
+                rows[0] = replace(
+                    rows[0], application_id=current, block_revision=current
+                )
+            if rows and path:
+                rows[-1] = replace(rows[-1], revision_id=current)
+        elif source is not None:
+            rows.append(input_row(source, 0, path[:-1], groups[-1][0], primary, owner))
+        for result, group in reversed(groups):
+            rows.extend(group)
+            if rows and (result != key or not primary):
+                rows[-1] = replace(rows[-1], revision_id=result)
+        return tuple(rows)
+
+    return list(branch(key, (), True, None))

@@ -20,8 +20,6 @@ from erlab.interactive.imagetool._provenance._trust import (
 from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
     _InputLabels,
-    description,
-    project_history,
 )
 from erlab.interactive.imagetool.manager._revisions import (
     _imported_input_labels,
@@ -51,7 +49,6 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance._graph import ProvenanceGraph
-    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
@@ -133,7 +130,7 @@ def retained_revision_ids(
             ids.update(node.active_revision_ids())
         key = (
             manager._operations.displayed_recipe_revision(node)
-            if node.imagetool is not None
+            if node.is_imagetool
             else None
         )
         if key is None:
@@ -231,75 +228,18 @@ def revision_manifest_entry(
 def revision_manifest_entries(
     records: tuple[_ProvenanceRevision, ...], document: GraphDocument | None
 ) -> list[dict[str, typing.Any]]:
-    """Omit only descriptions that the workspace reader reproduces exactly."""
-    if document is None:
-        return [revision_manifest_entry(record) for record in records]
-    by_id = {row.revision_id: row for row in records}
+    """Persist the native calculation only in its graph record."""
     entries = []
     for record in records:
-        from_graph = False
-        if record._history is not None and record.revision_id in document.revisions:
-            key = record.revision_id
-            projected = project_history(
-                document.history_applications(key),
-                record,
-                by_id,
-                display=document.revisions[key].view is not None,
-            )
-            from_graph = projected is not None
-        entries.append(revision_manifest_entry(record, from_graph=from_graph))
-    return entries
-
-
-def matches_source_history(
-    spec: ToolProvenanceSpec | None, source: _ProvenanceRevision
-) -> bool:
-    """Compare saved settings without copying the sealed calculation or its data."""
-    if spec is None:
-        return False
-    history = description(source._history)
-    return history is not None and history.model_dump_json() == spec.model_dump_json()
-
-
-def _restore_graph_descriptions(
-    records: dict[str, _ProvenanceRevision],
-    omitted: set[str],
-    document: GraphDocument,
-) -> None:
-    """Resolve original IDs before conflict checks, partial imports and rebinding."""
-
-    def restore(key: str) -> None:
-        record = records[key]
-        projected = project_history(
-            document.history_applications(key),
-            record,
-            records,
-            display=document.revisions[key].view is not None,
-            omitted=omitted,
+        key = record.revision_id
+        native = (
+            document is not None
+            and key in document.revisions
+            and record.provenance_spec is None
+            and document.revisions[key].operands
         )
-        if projected is None:
-            raise ValueError(
-                "Cannot restore workspace history from the recorded calculation"
-            )
-        # Import compares complete descriptions and remaps IDs before it
-        # attaches the selected calculations to the live graph.
-        records[key] = replace(record, _history=description(projected))
-
-    # Direct recipes need only input IDs. A display also needs the complete
-    # source description, including any previously accepted filter.
-    displays: TopologicalSorter[str] = TopologicalSorter()
-    for key in omitted:
-        if document.revisions[key].view is None:
-            restore(key)
-            continue
-        displays.add(key)
-        steps = document.history_applications(key)
-        if steps:
-            parent = steps[0].inputs[0][1]
-            if parent in omitted and document.revisions[parent].view is not None:
-                displays.add(key, parent)
-    for key in displays.static_order():
-        restore(key)
+        entries.append(revision_manifest_entry(record, from_graph=bool(native)))
+    return entries
 
 
 def revision_object_writes(
@@ -479,6 +419,8 @@ def _read_revision_records(
     legacy = graph is None
     if document is None and graph is not None:
         document = GraphDocument.model_validate(graph)
+    if document is not None and store.graph is not None:
+        document.check_shared_revisions(store.graph)
     parse_history = parse_legacy_history if legacy else parse_tool_provenance_spec
     records: dict[str, _ProvenanceRevision] = {}
     omitted: set[str] = set()
@@ -540,8 +482,6 @@ def _read_revision_records(
             output_alias=output_alias,
             input_labels=labels,
         )
-    if omitted and document is not None:
-        _restore_graph_descriptions(records, omitted, document)
     _validate_window_histories(manifest, document, omitted)
     return records
 
@@ -564,11 +504,22 @@ def restore_revision_store(
     while records:
         revision_id, record = records.popitem()
         source = None if record.checkpoint is None else record.checkpoint.source
-        existing = store.get(revision_id)
+        existing = store._records.get(revision_id)
         if existing is not None:
             existing_metadata = revision_manifest_entry(existing)
             loaded_metadata = revision_manifest_entry(record)
             checkpoint_id = loaded_metadata["checkpoint_object_id"]
+            if (
+                document is None
+                and store.graph is not None
+                and store.graph.history_output_name(revision_id) is not None
+                and checkpoint_id is not None
+                and checkpoint_id == existing_metadata["checkpoint_object_id"]
+            ):
+                # A previous import moved this calculation into the graph.
+                # Only the immutable checkpoint is shared. The import forks
+                # its ID and recovers the calculation from the incoming window.
+                loaded_metadata["provenance_spec"] = None
             # A saved refresh may keep only metadata for a revision that another
             # workspace still uses as an exact input. Import can restore that data,
             # but must never discard an existing checkpoint or change its recipe.

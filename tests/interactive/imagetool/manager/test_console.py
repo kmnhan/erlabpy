@@ -1419,6 +1419,56 @@ def test_standalone_console_shared_operands(manager_context, qtbot):
     )
 
 
+def test_native_history_is_read_from_the_recorded_revision(
+    console_source, tmp_path, monkeypatch
+):
+    manager, tools, _ = console_source
+    tools.itool((tools[0] + 1) * 2, manager=True, execute=False)
+    key = manager._operations.graph.current_revision(tools[1].uid)
+
+    def check():
+        graph = manager._operations.graph
+        node = manager._node_for_target(1)
+        store = manager._provenance_revisions
+        result = graph.revision(key).producer
+        parent = result.inputs[0][1]
+        assert node._provenance_spec is None
+        for revision in (key, parent):
+            assert store._records[revision].provenance_spec is None
+        spec = node.provenance_spec
+        assert spec.operations == (result.operation,)
+        assert spec.replay_inputs[0].revision_id == parent
+        assert store.input_history(spec.replay_inputs[0]).operations == (
+            graph.revision(parent).producer.operation,
+        )
+        window = manager.get_imagetool(1)
+        assert window._provenance_spec is None
+        assert window.provenance_spec == spec
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                store,
+                "application_history",
+                lambda *_: pytest.fail(
+                    "Native rows cannot depend on a script description"
+                ),
+            )
+            node._derivation_display_rows_cache = None
+            assert [
+                row.application_id
+                for row in node.derivation_display_rows
+                if row.application_id
+            ] == [parent, key]
+
+    check()
+    workspace = manager._workspace_controller
+    path = tmp_path / "result.itws"
+    workspace.saving._save_workspace_document(path)
+    assert workspace.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    check()
+
+
 def test_manager_console_bare_expression_opens_provenance_root(
     qtbot,
     manager_context: Callable[

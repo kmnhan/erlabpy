@@ -8066,7 +8066,6 @@ def test_workspace_script_remap_updates_nested_and_loader_provenance(
                     ScriptInput(
                         name="nested",
                         revision_id=revision,
-                        provenance_from_revision=True,
                     ),
                 )
             )

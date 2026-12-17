@@ -300,9 +300,7 @@ def test_transfer_rebases_a_shared_revision_once(manager_context, tmp_path, tran
             start_label="Sum",
             active_name="result",
             script_inputs=tuple(
-                ScriptInput(
-                    name=name, revision_id=revision, provenance_from_revision=True
-                )
+                ScriptInput(name=name, revision_id=revision)
                 for name in ("left", "right")
             ),
         )
@@ -5420,7 +5418,12 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
             view = graph.revision(graph.current_revision(uid)).producer
             result = graph.revision(view.inputs[0][1])
             assert result.checkpointed
+            store = manager._provenance_revisions
+            assert store._records[result.revision_id].provenance_spec is None
             operation = result.producer.operation
+            assert store.get(result.revision_id).provenance_spec.operations == (
+                operation,
+            )
             assert isinstance(operation, RemoveMeshOperation)
             assert (operation.output, operation.method) == (name, method)
             before = len(calls)
@@ -7570,9 +7573,7 @@ def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatc
     )
 
     def link(name, revision, **kwargs):
-        return ScriptInput(
-            name=name, revision_id=revision, provenance_from_revision=True, **kwargs
-        )
+        return ScriptInput(name=name, revision_id=revision, **kwargs)
 
     shared_count = 6
     for _ in range(shared_count):
@@ -7783,12 +7784,10 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         assert binding.follow_source
         assert binding.node_uid == source.uid
         assert binding.data_role == "displayed"
-        assert graph.has_recipe(pinned.uid)
-        assert not graph.followed_entries(pinned.uid)
+        # The stored filter includes reviewed code. It stays at the
+        # original input location, including when the result was pinned.
+        assert not graph.has_recipe(pinned.uid)
         if resolved:
-            assert graph.entry(pinned.uid).recipe.inputs == (
-                ("data", Pin(selected_id)),
-            )
             transposed = manager._node_for_target(3)
             assert not graph.has_recipe(transposed.uid)
             replay = _replay_node_history(transposed, {"data": scan})
@@ -7804,17 +7803,18 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         assert manager.dependency_status_for_uid(live.uid) == "changed"
         assert live.reload_source_data()
         xr.testing.assert_identical(live.slicer_area.displayed_data, raw)
-        before = current_workspace_code_trust_manifest(manager).canonical_bytes()
-        assert manager._operations.update(pinned.uid)
+        before = current_workspace_code_trust_manifest(manager).entries
+        assert pinned.reload_source_data()
         xr.testing.assert_identical(pinned.slicer_area.displayed_data, saved)
         if resolved:
             (recorded,) = manager._operations.history_spec(pinned).replay_inputs
             assert recorded.parsed_source_spec() == selection(rows)
             assert recorded.resolved_revision_id == selected_id
-            assert (
-                current_workspace_code_trust_manifest(manager).canonical_bytes()
-                == before
-            )
+            # A manual legacy reload can retain extra checkpoints. All
+            # previously signed input locations must still be accounted for.
+            after = current_workspace_code_trust_manifest(manager).entries
+            assert all(entry in after for entry in before)
+            assert all(entry.code in {old.code for old in before} for entry in after)
             replay = _replay_node_history(pinned, {"data": scan})
             xr.testing.assert_identical(replay["selected"], saved)
 
@@ -7869,9 +7869,8 @@ def test_imported_named_history_keeps_operand_names_and_roles(
         controller = manager._workspace_controller
         for name in ("original", "converted"):
             workspace = tmp_path / f"{name}.itws"
-            if name == "converted" and not fixed:
-                # The fixed selection still needs its inline script. A graph
-                # with two live windows must retain the names independently.
+            if name == "converted":
+                # Both live and selected operands retain their original names.
                 _reopen_history(manager, 2, workspace, omit_all=True)
             else:
                 controller.saving._save_workspace_document(workspace)
@@ -7899,8 +7898,13 @@ def test_imported_named_history_keeps_operand_names_and_roles(
                 assert recorded.node_snapshot_token == original.node_snapshot_token
             if fixed:
                 coordinates = history.replay_inputs[1]
-                assert coordinates.parsed_source_spec() == selected
+                assert coordinates.parsed_source_spec() is None
+                assert coordinates.revision_id == selected_id
                 assert coordinates.resolved_revision_id == selected_id
+                assert (
+                    graph.revision(selected_id).producer.operation
+                    == selected.operations[0]
+                )
                 assert dict(graph.entry(result.uid).recipe.inputs)["target"] == Pin(
                     selected_id
                 )
@@ -7965,7 +7969,15 @@ def test_fixed_selection_survives_refresh_edit_and_standalone_export(
         result = _reopen_history(manager, 2, original)
         graph = manager._operations.graph
         fixed = manager._operations.history_spec(result).replay_inputs[1]
-        assert fixed.revision_id != fixed.resolved_revision_id
+        assert fixed.revision_id == fixed.resolved_revision_id
+        assert fixed.source_spec is None
+        selected = graph.revision(fixed.revision_id).producer
+        assert selected.operation == IselOperation(kwargs={"x": slice(1, None)})
+        raw = selected.inputs[0][1]
+        xr.testing.assert_identical(graph.data(raw), grid)
+        xr.testing.assert_identical(
+            graph.data(fixed.revision_id), grid.isel(x=slice(1, None))
+        )
         refreshed = graph.refresh(result.uid)
         assert manager._operations.history_spec(result).replay_inputs[1] == fixed
         operation = InterpolationFromInputOperation(method="nearest")

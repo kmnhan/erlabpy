@@ -687,10 +687,8 @@ def test_revision_input_labels_must_match_the_graph(slot):
     assert not registry.revision_ids
 
 
-def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts(
-    monkeypatch,
-):
-    from erlab.interactive.imagetool.manager import _revision_history
+def test_graph_history_has_one_owner_and_rejects_conflicting_imports(monkeypatch):
+    from erlab.interactive.imagetool.manager import _revisions
 
     graph = ProvenanceGraph()
     graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))
@@ -700,17 +698,13 @@ def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts(
     document = GraphDocument.capture(graph)
     registry = _ProvenanceRevisionStore()
     registry.bind_graph(graph)
-    spec = registry.application_history(key)
-    registry.add(revision_id=key, spec=spec)
-    registry.share_history([key])
-    assert (
-        registry._records[key]._history.steps[0]
-        is graph._revisions[key].record.producer
-    )
+    registry.add(revision_id=key)
     record = registry.get(key)
+    assert record.provenance_spec.operations == (thin,)
+    assert registry._records[key].provenance_spec is None
     with monkeypatch.context() as patch:
         patch.setattr(
-            _revision_history,
+            _revisions,
             "describe_applications",
             lambda *args: pytest.fail("Expanded history during collection or save"),
         )
@@ -719,24 +713,9 @@ def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts(
         snapshot = registry.reachable([key])
         compact = workspace_revisions.revision_manifest_entries(snapshot, document)
     assert "provenance_spec" not in compact[0]
-    # When the graph no longer supplies the calculation, the same snapshot
-    # must serialize the full original description.
-    (standalone,) = workspace_revisions.revision_manifest_entries(snapshot, None)
-    assert standalone["provenance_spec"] == spec.model_dump(mode="json")
-    snapshot[0].provenance_spec.operations[0].factors["x"] = 3
+    exported = registry.get(key).provenance_spec
+    exported.operations[0].factors["x"] = 3
     assert registry.get(key) == record
-
-    # The graph records the same operation, but it cannot supply a custom label.
-    other = spec.model_copy(update={"start_label": "Thin the reference scan"})
-    distinct = _ProvenanceRevisionStore()
-    distinct.bind_graph(graph)
-    distinct.add(revision_id=key, spec=other)
-    distinct.share_history([key])
-    assert distinct.get(key).provenance_spec == other
-    (complete,) = workspace_revisions.revision_manifest_entries(
-        (distinct.get(key),), document
-    )
-    assert complete["provenance_spec"] == other.model_dump(mode="json")
 
     payload = document.model_dump(mode="json")
     manifest = {"operation_graph": payload, "provenance_revisions": compact}
@@ -752,15 +731,13 @@ def test_graph_history_preserves_distinct_descriptions_and_rejects_conflicts(
         workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
     assert registry.get(key) == record
 
-    # A later import can supply a previously missing input description.
-    # It cannot change the producer flag recorded for the earlier result.
+    # A new description of the raw source cannot add a second calculation.
     registry.add(revision_id="original", spec=full_data())
-    assert registry.get(key) == record
     expanded = workspace_revisions.revision_manifest_entries(
         registry.reachable([key]), document
     )
     result = next(row for row in expanded if row["revision_id"] == key)
-    assert result["provenance_spec"] == spec.model_dump(mode="json")
+    assert "provenance_spec" not in result
 
 
 @pytest.mark.parametrize("damage", ["missing", "explicit", "uid", "conflict"])
@@ -810,45 +787,31 @@ def test_window_history_requires_an_unambiguous_incoming_source(damage):
     assert store.get(key).provenance_spec == spec
 
 
-def test_history_conversion_failure_keeps_published_result_and_cleanup(
-    manager_context, monkeypatch
-):
-    from erlab.interactive.imagetool.manager import _revisions
-
+def test_publication_does_not_retain_a_second_recipe(manager_context):
     scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"))
     thin = ThinOperation(mode="per_dim", factors={"x": 2})
-    attempted = []
-
-    def fail(steps, record, records, **kwargs):
-        attempted.append(record.revision_id)
-        raise ValueError("Cannot reproduce this description")
-
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         source = manager._node_for_target(0)
         operations = manager._operations
         store = operations.revisions
-        with monkeypatch.context() as patch:
-            patch.setattr(_revisions, "project_history", fail)
-            result = operations.submit(
-                thin,
-                {"data": Follow(source.uid)},
-                placement="detach",
-                make_window=lambda data: itool(data, manager=False, execute=False),
-                output_name="thinned",
-            )
+        result = operations.submit(
+            thin,
+            {"data": Follow(source.uid)},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
         key = operations.graph.current_revision(result)
-        assert key in attempted
+        assert store._records[key].provenance_spec is None
         assert store.get(key).provenance_spec.operations == (thin,)
         xr.testing.assert_identical(store.resolve_data(key), scan.thin(x=2))
         source.slicer_area.replace_source_data(scan + 1)
         operations.update(result)
         assert key not in store
         updated = operations.graph.current_revision(result)
-        assert (
-            store._records[updated]._history.steps[0]
-            is operations.graph._revisions[updated].record.producer
-        )
+        assert store._records[updated].provenance_spec is None
+        assert store.get(updated).provenance_spec.operations == (thin,)
 
 
 def test_completed_save_does_not_restore_released_refresh_checkpoint():
@@ -1648,9 +1611,7 @@ def test_restore_checks_compact_producer_cycles_before_publishing():
         )
 
     def reference(name, revision):
-        return ScriptInput(
-            name=name, revision_id=revision, provenance_from_revision=True
-        )
+        return ScriptInput(name=name, revision_id=revision)
 
     def import_recipe(revision, spec):
         entry = {
@@ -1664,16 +1625,17 @@ def test_restore_checks_compact_producer_cycles_before_publishing():
     # An unavailable producer is allowed until a later import supplies its recipe.
     store = _ProvenanceRevisionStore()
     import_recipe("A", recipe(reference("missing", "B")))
-    # A revision ID can also identify input data whose history is already inline
-    # or absent. Neither use establishes a producer edge back to this revision.
+    # Inline history needs no producer lookup. A bare revision reference
+    # must have a distinct input even when its data are unavailable.
+    with pytest.raises(ValueError, match="Cycle"):
+        import_recipe("saved", recipe(reference("checkpoint", "saved")))
     import_recipe(
         "saved",
         recipe(
-            ScriptInput(name="checkpoint", revision_id="saved"),
+            ScriptInput(name="checkpoint", revision_id="raw"),
             ScriptInput(
                 name="inline",
                 revision_id="saved",
-                provenance_from_revision=True,
                 provenance_spec=full_data(),
             ),
         ),
@@ -1990,6 +1952,7 @@ def test_revision_retention_includes_tool_inputs_and_current_role_caches() -> No
     )
     node = SimpleNamespace(
         _legacy_source_history_id=current,
+        is_imagetool=False,
         imagetool=None,
         active_revision_ids=lambda: iter((displayed,)),
         passive_displayed_provenance_spec=None,

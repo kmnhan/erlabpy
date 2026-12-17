@@ -160,7 +160,7 @@ class LegacyGraph:
         steps: tuple[ReplayStep, ...],
         primary: str,
         inputs: Mapping[str, LegacyInput],
-    ) -> None:
+    ) -> str:
         named = {}
         for name, operand in inputs.items():
             self.checkpoint(operand.revision)
@@ -180,9 +180,13 @@ class LegacyGraph:
             steps = (
                 ReplayStep(operation=_SourceViewOperation(source_kind="full_data")),
             )
+        first = None
         for i, step in enumerate(steps):
             target = key if i == len(steps) - 1 else uuid.uuid4().hex
             data = self._apply(target, step, data, named)
+            if first is None:
+                first = target
+        return first or key
 
     def entry(
         self, uid: str, key: str, *, parent: str | None, auto: bool, stale: bool

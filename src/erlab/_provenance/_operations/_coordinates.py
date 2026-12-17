@@ -222,6 +222,7 @@ class AssignCoordFromInputOperation(CallOperation):
     """Attach a coordinate supplied by another recorded calculation."""
 
     op: typing.Literal["assign_coord_from_input"] = "assign_coord_from_input"
+    history_output_name: typing.ClassVar[str] = "edited"
     coord_name: ProvenanceHashable
     live_applicable: typing.ClassVar[bool] = False
 

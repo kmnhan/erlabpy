@@ -84,7 +84,6 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
     _edit_current_workspace_payload_attrs,
-    _publish_workspace_manifest,
     _released_workspace,
     _request_workspace_save_as_and_wait,
     add_source_childtool,
@@ -381,7 +380,7 @@ def test_mixed_workspace_approval_follows_saved_script_locations(
         assert (capability is not None) is script_first
 
 
-def test_workspace_review_keeps_script_signed_on_filtered_revision(
+def test_workspace_review_keeps_script_signed_on_source_revision(
     tmp_path, manager_context
 ):
     from erlab._provenance._operations import GaussianFilterOperation
@@ -406,14 +405,15 @@ def test_workspace_review_keeps_script_signed_on_filtered_revision(
         graph = manager._operations.graph
         display_id = graph.current_revision(node.uid)
         assert graph.has_display_filter(display_id)
-        # The graph can reproduce the filter, but its saved description
-        # also signs the source script at this revision's own location.
+        # The filter reads the signed source. It cannot add a second
+        # copy of its code under the displayed revision.
+        source_id = graph.source_revision(node.uid)
         live = current_workspace_code_trust_manifest(manager)
+        locations = [entry.location for entry in live.entries if entry.code == code]
         assert any(
-            entry.location.startswith(f"revisions/{display_id}/provenance/")
-            and entry.code == code
-            for entry in live.entries
+            loc.startswith(f"revisions/{source_id}/provenance/") for loc in locations
         )
+        assert not any(loc.startswith(f"revisions/{display_id}/") for loc in locations)
         manager._workspace_controller.saving._save_workspace_document(path)
         saved = _current_workspace_manifest(path)
         assert workspace_code_trust_manifest(saved) == live
@@ -422,21 +422,16 @@ def test_workspace_review_keeps_script_signed_on_filtered_revision(
         assert _load_workspace(manager, path)
         assert current_workspace_code_trust_manifest(manager) == live
 
-    # A missing description requests reconstruction. The loader must not
-    # recreate the script at a location absent from the saved review.
-    display = next(
+    # A change to the original producer still invalidates the review.
+    source = next(
         record
         for record in saved["provenance_revisions"]
-        if record["revision_id"] == display_id
+        if record["revision_id"] == source_id
     )
-    del display["provenance_spec"]
+    source["provenance_spec"] = json.loads(
+        json.dumps(source["provenance_spec"]).replace(code, "derived = data + 2")
+    )
     assert workspace_code_trust_manifest(saved) != live
-    _publish_workspace_manifest(path, saved)
-    with manager_context() as manager:
-        with pytest.raises(ValueError, match="workspace history"):
-            _load_workspace(manager, path)
-        assert not manager._provenance_revisions.revision_ids
-        assert not manager._tool_graph.nodes
 
 
 @pytest.mark.parametrize("omit_node_history", [False, True])

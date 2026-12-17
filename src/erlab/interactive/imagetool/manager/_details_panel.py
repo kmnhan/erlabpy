@@ -1371,7 +1371,7 @@ class _DetailsPanelController:
             return (
                 selected_provenance_code(
                     scopes,
-                    input_provenance_resolver=self._manager._provenance_revisions.history_producer,
+                    input_provenance_resolver=self._manager._provenance_revisions.input_producer,
                 )
                 or None
             )
@@ -1640,7 +1640,7 @@ class _DetailsPanelController:
         roots: dict[str, str] = {}
         spec = revisions.portable_spec(
             payload.spec,
-            input_provenance_resolver=revisions.history_producer,
+            input_provenance_resolver=revisions.input_producer,
             recorded_inputs=roots,
         )
         payload_text = json.dumps(

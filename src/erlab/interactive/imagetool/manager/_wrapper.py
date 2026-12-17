@@ -56,6 +56,7 @@ from erlab._provenance._files import (
 )
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+from erlab.interactive.imagetool.manager._revision_history import history_rows
 from erlab.interactive.imagetool.manager._revisions import requires_legacy_replay_source
 from erlab.interactive.imagetool.manager._source_labels import script_input_source_label
 from erlab.interactive.imagetool.manager._widgets import _curve_preview_data
@@ -689,6 +690,7 @@ class _ManagedWindowNode(QtCore.QObject):
             value.slicer_area._take_manager_ownership()
             self._window_kind = "imagetool"
             self._imagetool = value
+            value._managed_node = weakref.ref(self)
             self._tool_window = None
             self.manager._workspace_controller._configure_imagetool_code_trust(
                 value,
@@ -903,6 +905,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if close and not self._close_window_for_detach(old):
             return None
         self._imagetool = None
+        old._managed_node = None
         manager = self._manager()
         if manager is not None:
             with contextlib.suppress(Exception):
@@ -1888,6 +1891,11 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> ToolProvenanceSpec | None:
         if self.tool_window is not None:
             return self._tool_provenance_spec(flush_deferred_restore=True)
+        operations = self.manager._operations
+        if operations.current_history(self) is not None:
+            key = operations.graph.source_revision(self.uid)
+            if (spec := operations.revisions.application_history(key)) is not None:
+                return spec
         if self._provenance_spec is not None:
             return self._provenance_spec
         return self._source_spec
@@ -2151,13 +2159,27 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def bind_graph_source(self, revision_id: str) -> None:
         """Expose the graph's current source without starting a legacy history."""
-        if self._source_spec is not None and self.manager._operations.graph.has_recipe(
-            self.uid
+        graph = self.manager._operations.graph
+        if (
+            graph.has_recipe(self.uid)
+            and graph.history_output_name(revision_id) is not None
         ):
-            # Keep the saved description, but let the graph alone follow the
-            # parent. Otherwise a source change can apply the selection twice.
-            self._provenance_spec = self.provenance_spec
+            # The graph supplies both the selection and its update bindings.
+            self._provenance_spec = None
             self._source_spec = None
+            if (attrs := self.pending_workspace_payload_attrs) is not None:
+                # A hidden migrated window no longer needs generated script
+                # text or live selection metadata from its original payload.
+                for name in (
+                    _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR,
+                    _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,
+                    _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR,
+                    "manager_node_live_source_binding",
+                ):
+                    attrs.pop(name, None)
+                self.update_pending_workspace_payload_attrs(attrs)
+            if self.imagetool is not None:
+                self.imagetool.set_provenance_spec(None)
             self._mark_provenance_changed()
         self._legacy_source_history_id = None
         self._revision_ids_by_role["source"] = (self.source_snapshot_token, revision_id)
@@ -2521,18 +2543,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
         source_spec = self.source_spec
         operations = self.manager._operations
-        graph = operations.graph
-        history = (
-            graph.editable_history(self.uid)
-            if graph.has_recorded_derivation(self.uid)
-            else {}
-        )
-        display_revision = graph.current_revision(self.uid) if history else None
-        input_history = (
-            functools.partial(operations.input_history, history=history)
-            if history
-            else self.manager._provenance_revisions.input_history
-        )
+        input_history = operations.revisions.input_history
         source_label_resolver = functools.partial(
             script_input_source_label,
             self.manager,
@@ -2540,8 +2551,18 @@ class _ManagedWindowNode(QtCore.QObject):
                 self.manager._lineage_controller._has_recorded_script_input,
             ),
         )
-        if self.parent_uid is not None and source_spec is not None:
-            rows: list[_ProvenanceDisplayRow] = []
+        key = operations.current_history(self)
+        if (
+            self.is_imagetool
+            and key is not None
+            and (
+                operations.graph.history_output_name(key) is not None
+                or operations.graph.has_recipe(self.uid)
+            )
+        ):
+            rows = history_rows(operations, self.uid, key, source_label_resolver)
+        elif self.parent_uid is not None and source_spec is not None:
+            rows = []
             parent = self.manager._parent_node(self)
             parent_provenance = parent.passive_displayed_provenance_spec
             if parent_provenance is not None:
@@ -2556,8 +2577,6 @@ class _ManagedWindowNode(QtCore.QObject):
             if source_spec is not None:
                 rows.extend(
                     source_spec.display_rows(
-                        _result_revision=display_revision,
-                        _editable_history=history,
                         scope="source",
                         _lazy_script_inputs=True,
                         _input_history=input_history,
@@ -2570,9 +2589,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 []
                 if provenance_spec is None
                 else provenance_spec.display_rows(
-                    _result_revision=display_revision,
-                    _editable_history=history,
-                    _display_filter_index=graph.display_filter_index,
                     _lazy_script_inputs=True,
                     _input_history=input_history,
                     source_label_resolver=source_label_resolver,
@@ -2642,6 +2658,12 @@ class _ManagedWindowNode(QtCore.QObject):
         return self.displayed_provenance_spec
 
     def _derivation_replay_graph(self) -> tuple[ReplayGraph, str] | None:
+        operations = self.manager._operations
+        if self.is_imagetool and (key := operations.current_history(self)) is not None:
+            history = operations.revisions.recorded_history(
+                {key: operations.output_name(self.uid)}
+            )
+            return history.as_spec()._generated_replay_graph()
         provenance_spec = self._derivation_provenance_spec
         if provenance_spec is None:
             return None

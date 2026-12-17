@@ -115,7 +115,6 @@ from erlab.utils._code import format_kwargs
 if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from erlab._provenance._records import HistoryStep
     from erlab.interactive.imagetool._provenance._graph import ReplayGraph
 
 _SourceKind: typing.TypeAlias = typing.Literal["full_data", "public_data", "selection"]
@@ -175,6 +174,7 @@ class _ProvenanceDisplayRow:
     on_primary_chain: bool = True
     revision_id: str | None = None
     application_id: str | None = None
+    block_revision: str | None = None
     edit_owner_uid: str | None = None
     is_display_filter: bool = False
     _children_factory: Callable[[], tuple[_ProvenanceDisplayRow, ...]] | None = field(
@@ -2458,6 +2458,7 @@ class ReplayStage(pydantic.BaseModel):
 
 
 class _SourceViewOperation(ToolProvenanceOperation):
+    history_output_name: typing.ClassVar[str] = "derived"
     op: typing.Literal["source_view"] = "source_view"
     source_kind: _SourceKind
 
@@ -2762,8 +2763,8 @@ class ScriptInput(pydantic.BaseModel):
     recorded revision. ``data_role`` selects its durable source or displayed view, and
     ``source_spec`` stores an optional immutable transform applied to raw live manager
     data or to a display-only external placeholder. ``provenance_spec`` stores the
-    raw producer fallback. Manager inputs can instead read it from the raw revision
-    when ``provenance_from_revision`` is set. ``fallback_role`` identifies older
+    raw producer fallback. The Manager looks up the raw revision if there is
+    no inline producer. ``fallback_role`` identifies older
     complete resolved fallbacks explicitly. ``revision_id`` selects the raw
     checkpoint. ``resolved_revision_id`` selects the value after the source transform.
     When omitted, ``label`` defaults to ``name``.
@@ -2798,9 +2799,6 @@ class ScriptInput(pydantic.BaseModel):
         exclude_if=lambda value: value is None,
     )
     provenance_spec: dict[str, typing.Any] | None = None
-    provenance_from_revision: bool = pydantic.Field(
-        default=False, exclude_if=lambda value: not value
-    )
 
     model_config = pydantic.ConfigDict(
         frozen=True,
@@ -2901,14 +2899,7 @@ class ScriptInput(pydantic.BaseModel):
     @property
     def producer_revision_id(self) -> str | None:
         """Return the producer to look up when this input has no inline history."""
-        if self.provenance_from_revision and self.provenance_spec is None:
-            return self.revision_id
-        return None
-
-    @property
-    def has_recorded_producer(self) -> bool:
-        """Return whether this input carries a producer or links to one."""
-        return self.provenance_spec is not None or self.producer_revision_id is not None
+        return self.revision_id if self.provenance_spec is None else None
 
     def parsed_provenance_spec(self) -> ToolProvenanceSpec | None:
         """Parse the current serialized snapshot.
@@ -4188,13 +4179,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         _script_input_path: tuple[int, ...] = (),
         _on_primary_chain: bool = True,
         _code_analyzer: _CodeAnalyzer | None = None,
-        _result_revision: str | None = None,
         _edit_owner_uid: str | None = None,
-        _editable_history: dict[str, HistoryStep] | None = None,
-        _display_filter_index: Callable[
-            [str, Sequence[ToolProvenanceOperation]], int | None
-        ]
-        | None = None,
     ) -> list[_ProvenanceDisplayRow]:
         """Return streamlined derivation rows for UI, editing, and copy-code output.
 
@@ -4211,25 +4196,9 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 _script_input_path=_script_input_path,
                 _on_primary_chain=_on_primary_chain,
                 _code_analyzer=_code_analyzer,
-                _result_revision=_result_revision,
                 _edit_owner_uid=_edit_owner_uid,
-                _editable_history=_editable_history,
-                _display_filter_index=_display_filter_index,
             )
-        # Bind rows to their exact revisions before hiding display-only steps.
-        # A spec can include older operations recorded before the native graph.
         operations = self.operations
-        applications = {}
-        current = _result_revision
-        if _editable_history and _edit_owner_uid is None:
-            for index in reversed(range(len(operations))):
-                if current is None or (step := _editable_history.get(current)) is None:
-                    break
-                if type(operations[index]) is not step.operation_type:
-                    break
-                if step.editable:
-                    applications[index] = current
-                current = step.primary_input
         code_analyzer = _code_analyzer or _CodeAnalyzer()
         start_ref = _ProvenanceStepRef(
             "file_load"
@@ -4237,20 +4206,9 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             or (self.kind == "script" and self.file_load_source is not None)
             else "start"
         )
-        file_revision = None
-        if (
-            start_ref.kind == "file_load"
-            and current is not None
-            and _editable_history
-            and _edit_owner_uid is None
-        ):
-            start_step = _editable_history.get(current)
-            if start_step is not None and start_step.operation_type is None:
-                file_revision = current
         rows = [
             _ProvenanceDisplayRow(
                 self._start_entry(),
-                application_id=file_revision,
                 edit_ref=start_ref if start_ref.kind == "file_load" else None,
                 replay_ref=start_ref,
                 scope=scope,
@@ -4285,17 +4243,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                         _script_input_path=child_path,
                         _on_primary_chain=on_primary_chain,
                         _code_analyzer=code_analyzer,
-                        _result_revision=revision_id,
-                        _edit_owner_uid=(
-                            script_input.node_uid
-                            if _editable_history
-                            and revision_id not in _editable_history
-                            and script_input.follow_source
-                            and script_input.node_uid is not None
-                            else _edit_owner_uid
-                        ),
-                        _editable_history=_editable_history,
-                        _display_filter_index=_display_filter_index,
+                        _edit_owner_uid=_edit_owner_uid,
                     )
                     if nested_rows and revision_id is not None:
                         final_index = next(
@@ -4313,14 +4261,10 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 children: tuple[_ProvenanceDisplayRow, ...] = ()
                 children_factory = None
                 if _lazy_script_inputs and not primary:
-                    raw_revision = script_input.revision_id
-                    owned_file = (
-                        raw_revision is not None
-                        and _editable_history is not None
-                        and (step := _editable_history.get(raw_revision)) is not None
-                        and step.operation_type is None
-                    )
-                    if script_input.has_recorded_producer or owned_file:
+                    if (
+                        script_input.provenance_spec is not None
+                        or revision_id is not None
+                    ):
                         children_factory = load_children
                 else:
                     children = load_children()
@@ -4346,17 +4290,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                     _children_factory=children_factory,
                 )
 
-            # A display scope contains just the filter and its optional axis
-            # conversions. Only the user's filter has a row of its own.
-            filter_index = (
-                _display_filter_index(_result_revision, operations)
-                if _result_revision is not None and _display_filter_index is not None
-                else None
-            )
-            if filter_index is not None:
-                displayed_operations = ((filter_index, operations[filter_index]),)
-            else:
-                displayed_operations = self._streamlined_operation_refs(operations)
+            displayed_operations = self._streamlined_operation_refs(operations)
             if self.primary_input is not None:
                 primary_index = next(
                     index
@@ -4402,9 +4336,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 rows.append(
                     _ProvenanceDisplayRow(
                         operation.derivation_entry(),
-                        application_id=applications.get(operation_index),
                         edit_owner_uid=_edit_owner_uid,
-                        is_display_filter=filter_index is not None,
                         edit_ref=(
                             None
                             if (
@@ -4435,7 +4367,6 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         rows.extend(
             _ProvenanceDisplayRow(
                 operation.derivation_entry(),
-                application_id=applications.get(operation_index),
                 edit_owner_uid=_edit_owner_uid,
                 edit_ref=_ProvenanceStepRef(
                     "operation", operation_index=operation_index
