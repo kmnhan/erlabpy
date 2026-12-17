@@ -8175,12 +8175,14 @@ def test_generated_code_cleanup_keeps_bindings_needed_by_deletion(
         cleaned = _remove_unused_generated_copies(code, {alias})
     elif cleanup == "display":
         cleaned = _simplify_display_code(code, inline_targets={alias})
+    elif cleanup == "adjacent":
+        cleaned = _inline_adjacent_replay_assignments(
+            code, deletions=_CodeAnalyzer()(code).deletions
+        )
+    elif cleanup == "single":
+        cleaned = _inline_single_use_replay_names(code)
     else:
-        cleaned = {
-            "adjacent": _inline_adjacent_replay_assignments,
-            "single": _inline_single_use_replay_names,
-            "simple": _inline_simple_name_aliases,
-        }[cleanup](code)
+        cleaned = _inline_simple_name_aliases(code)
     source = xr.DataArray(np.arange(6.0).reshape(3, 2), dims=("x", "eV"))
     namespace = _exec_generated_code(cleaned, {"data": source})
 

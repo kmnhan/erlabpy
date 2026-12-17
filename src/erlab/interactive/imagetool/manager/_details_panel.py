@@ -1860,8 +1860,9 @@ class _DetailsPanelController:
             QtWidgets.QMessageBox.warning(
                 self._manager,
                 "Copy Full Code",
-                f"Input {row.backing.path!r} changed or is unavailable. "
-                "Restore it or reload its source and refresh this result.",
+                f"Input {row.backing.path!r} has changed or is unavailable. "
+                "Restore the original file, or reload its source and use "
+                "Refresh on this result.",
             )
             return None
         return self._checkpoint_name(key, reserved)

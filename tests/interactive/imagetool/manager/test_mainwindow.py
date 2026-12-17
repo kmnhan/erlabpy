@@ -6128,70 +6128,36 @@ def test_batch_nonuniform_inputs_keep_physical_data_and_provenance(
 
 
 def test_manager_metadata_full_code_generated_only_when_copied(
-    qtbot,
-    monkeypatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
+    monkeypatch, manager_context
 ) -> None:
-    calls: list[str] = []
-    copied: list[str] = []
-    graph = types.SimpleNamespace(required_input_keys=lambda _kind: ())
+    from unittest.mock import Mock
 
-    def fake_derivation_replay_graph(wrapper):
-        calls.append(wrapper.uid)
-        return graph, "derived"
-
-    def fake_emit_replay_code(
-        received_graph,
-        *,
-        output_name: str,
-        input_name_overrides: dict[str, str],
-    ) -> str:
-        assert received_graph is graph
-        assert output_name == "derived"
-        assert input_name_overrides == {}
-        return "derived = xr.DataArray([1.0])"
-
-    monkeypatch.setattr(
-        erlab.interactive.utils,
-        "copy_to_clipboard",
-        lambda text: copied.append(text) or text,
+    copied = []
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    values = xr.DataArray([1.0], dims="x", name="renamed")
+    spec = provenance_model.script(
+        RenameOperation(name="renamed"),
+        start_label="Create data",
+        seed_code="derived = xr.DataArray([1.0], dims='x')",
+        active_name="derived",
     )
-
     with manager_context() as manager:
-        manager.show()
-        monkeypatch.setattr(
-            manager,
-            "_prompt_replay_input_name",
-            lambda _node: pytest.fail("input-independent replay must not prompt"),
+        index = manager.add_imagetool(
+            itool(values, manager=False, execute=False),
+            provenance_spec=spec,
+            show=False,
         )
-        itool(xr.DataArray([1.0], dims=("x",)), manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-        wrapper = manager._tool_graph.root_wrappers[0]
-        wrapper.set_detached_provenance(
-            full_data(RenameOperation(name="renamed")).to_replay_spec(),
-            replay_source_data=None,
-        )
-
-        monkeypatch.setattr(
-            type(wrapper),
-            "_derivation_replay_graph",
-            fake_derivation_replay_graph,
-        )
-        monkeypatch.setattr(
-            manager_details_panel,
-            "emit_replay_code",
-            fake_emit_replay_code,
-        )
+        wrapper = manager._node_for_target(index)
+        replay = Mock(wraps=wrapper._derivation_replay_graph)
+        monkeypatch.setattr(wrapper, "_derivation_replay_graph", replay)
         manager._set_metadata_node(wrapper)
-
-        assert not calls
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
+        replay.assert_not_called()
         trigger_menu_action(menu, manager._metadata_copy_full_action)
-        assert calls == [wrapper.uid]
-        assert copied == ["derived = xr.DataArray([1.0])"]
+        replay.assert_called_once_with()
+        (code,) = copied
+        xr.testing.assert_identical(_exec_generated_code(code, {})["derived"], values)
 
 
 def test_load_source_details_dialog_uses_native_readonly_details(
