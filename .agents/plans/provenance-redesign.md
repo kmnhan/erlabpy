@@ -6,70 +6,28 @@ The Manager must show these answers even after a workspace is reopened. A
 contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
+**Status.** The migration of the supported Manager workflows is complete.
+The next step is review of [PR #682](https://github.com/kmnhan/erlabpy/pull/682).
+Use the [workflow evidence](#workflow-coverage), the
+[developer guide](../../docs/source/contributing/imagetool-transforms.md)
+and the [performance measurements](#performance-and-large-workspaces).
+The [milestones](#milestones) record the changes and checks at each step.
+
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
 Older versions do not have to open workspaces saved by newer versions.
 Files from development builds have no compatibility guarantee.
 
-Identify the released writer or current workflow that requires each
-compatibility path. Remove code and tests that serve only unreleased
-formats. Label tests that inject missing or contradictory fields with the
-recovery behavior they check.
-
-[PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
-views affected by a graph Reload. Concatenate keeps the selected input order.
-Shift uses the same sign for calculation and Python export. Twenty-three
-transforms and three display filters use the graph for one window or a
-batch of selected rows. For example, accepting a filter changes the
-input for the next Select Data update. A scalar Shift uses the displayed
-values. Shift with an offset ImageTool uses the original values of both
-windows. A slice or mask from a region of interest
-(ROI) keeps the recorded vertices in axis coordinates when a grid changes.
-New Window and Open Associated Coordinate keep the choices made on the
-plot. Moving the cursor later leaves the saved selection unchanged.
-The Dask menu records chunk sizes or a load into memory on the source.
-ImageTool then applies the accepted display filter.
-DerivativeTool records each accepted calculation. With Auto off, changing
-the smoothing leaves a previous output and its copied code intact until
-the user updates that output.
-Fit2D accepts the results of its background fits. The Manager shares one
-table of values and standard errors across the parameter outputs. Opening or
-refreshing an output reads this table without repeating the fit.
-Figure Composer takes a copy from the same table. A new fit leaves the
-figure unchanged until the user refreshes its source.
-DenoiseTool and MeshTool keep the results of the last successful run.
-Opening a result or reopening a saved workspace does not repeat inference
-or mesh removal. The corrected scan and the mesh can refresh separately.
-Each tool declares a direct result once on its ImageTool output.
-The workspace stores these arrays in the graph. A standalone tool
-file includes the input and results so it can open on its own.
-KspaceTool uses the full angle scan for conversion. The preview slice
-and Brillouin zone overlays stay with the editor.
-GoldTool shares one fitted edge model between its two outputs. The edge
-uses the reference angles. A separate correction target can have a
-different set of angles.
-For a single ERLab polynomial edge, the Manager can reproduce
-the correction from the coefficients without reading the fit file again.
-In the Manager console, `tools[0].snapshot()` returns an editable copy and
-`tools[0].replace(result)` updates window 0. A console calculation keeps the
-values it used. If an input changes before the result opens, Copy Full Code
-still reproduces that result. Refresh uses the current input.
-If a calculation uses a file both directly and through an older script,
-Reload reads the file once for both branches. If the calculation fails or
-the user cancels, all three windows keep their previous data. A watched
-input contributes the last scan that the Manager accepted from the notebook.
-Opening an older workspace can recover a file load, a selection or a
-calculation with named inputs. The Manager uses saved values on open. A
-later Reload can read a changed file. Each imported copy follows its own
-windows. Changing an input in a recipe changes its dependencies even
-when the result stays in the same place in the tree.
+**Scope.** A graph application records the revisions used to produce a
+result. A recipe selects inputs for the next update. For example, changing
+the target grid of Interpolate with Auto off leaves the displayed values
+and Copy Full Code on the original grid. Refresh uses the new grid.
+Moving the result in the tree does not choose either grid.
 
 ## Migration status
 
-The Qt-free graph, shared call definitions and Manager commands
-are in use. Migration is partial. Track two decisions separately for each
-action. What defines the calculation for execution and Python export? Who
-selects its inputs and publishes the result?
+The table separates the calculation used for execution and Python export
+from the Manager action that selects inputs and publishes the result.
 
 | Action | Calculation and export | Manager action |
 | --- | --- | --- |
@@ -114,7 +72,8 @@ selects its inputs and publishes the result?
 | Console calculations | Operators, NumPy functions and supported xarray and ERLab calls use shared operations. | Each read captures a displayed revision. A result can use two revisions of the same window. |
 | Console publication | A window can receive an existing result, a recorded item assignment or an independent array. | A calculation opens or replaces a window without running again. A plain array starts a checkpoint. |
 | Older workspaces | Recover a calculation only from saved operations and identifiable inputs. | Save the recovered graph with the workspace. Keep explicit live inputs separate from the revisions used to produce the displayed data. |
-| Other operations | Two types remain outside the shared call and assignment classes. | These cover stored programs and legacy coordinate order. |
+| External replacement | Apply the retained metadata assignments to one incoming scan. | An explicit replacement clears the old file origin. A watched update also reapplies the accepted display filter. |
+| Special records | Stored Python requires code approval. Coordinate order cleanup belongs to the schema-v2 reader. | Neither needs another transform dialog or a new graph operation. |
 
 The [operation inventory](../../tests/interactive/imagetool/provenance_ports.csv)
 lists 62 operations and the `source_view` marker. Of the 62 operations,
@@ -132,75 +91,36 @@ The three Dask menu actions use
 revision. Chunk and Auto Chunk share one operation.
 The console uses [`publish_calculation`](../../src/erlab/_provenance/_graph.py)
 because the value already exists when the user chooses a window.
-A dialog, editor or worker can still choose its own inputs after its
-operation has a shared definition.
 
-Native workspaces preserve recorded applications and future bindings for
-migrated paths. The Manager also stores the information that its editors,
-exporters and approval checks need. Refresh and Reload stage older script
-and selection inputs with the requested graph result. Section 31 describes
-the publication boundary and the separate acceptance of background jobs.
-Section 32 covers recovery from workspaces that predate graph records.
-Section 33 identifies the compatibility records still needed for editing,
-transfer and saving. It also covers dependency lookups and save snapshots.
-Section 34 releases a previous filtered array when its last window stops
-displaying it and the graph can reproduce it for every remaining reader.
-Section 35 checks workspaces from three releases. Duplicated slices now
-follow their own parents. The source dialog explains when a tool needs
-to run again before its saved output can update.
-Section 36 compares performance and memory with the pre-redesign Manager.
-Section 37 identifies duplicate fields and shows which records still
-protect copied calculations, saved results and code approval.
-Section 38 removes two duplicate fields from new writes. The workspace
-schema version remains unchanged.
-Section 39 uses the saved graph to restore the ImageTool source. Imported
-history and Refresh now refer to the same copy of a scan.
-Section 40 saves Auto and stale state once for a child ImageTool with a
-recipe. An editor can take over updates again after a data replacement.
-Section 41 restores Thin and Aggregate history from the calculations that
-produced the displayed data, even when the next Refresh will use a
-different calculation.
-Section 42 extends the reader to the remaining ungrouped transforms with
-one data input. Duplicate and import keep the result name and the choice
-of original or displayed values.
-Section 43 gives the graph sole responsibility for the membership and
-order of grouped transforms. Each step stays visible. Selecting any member
-of a momentum conversion opens the same editor at the corresponding control.
-Section 44 reads accepted display filters from the graph. A filter has
-one history row even when the user later transposes the scan. Editing
-or copying the filter preserves its original calculation order.
-Section 45 reads each input of Interpolate, Shift and Concatenate from
-the recorded calculation. Two scans can use the same input name in
-different steps. Copied Python keeps the scans separate.
-Section 46 keeps input names, window labels and snapshots with the
-calculation that used them. Code review includes a closed script while
-a saved result still depends on it.
-Section 47 removes duplicate descriptions from the workspace revision
-table. The reader restores them before it compares revisions or assigns
-new window IDs. Descriptions that supply additional history or signed
-code stay in the file.
-Section 48 lets the revision store share those calculations in memory.
-A copy keeps its original inputs after the source windows close.
-Section 49 lets a saved ImageTool use the history of its source revision.
-Reopening a hidden result restores the calculation before applying any
-display filter. A standalone export still includes the full history.
-Section 50 prevents Reload from combining variables read from different
-versions of one file. If the versions disagree, the Manager keeps the
-previous result and the user can retry.
-Section 51 keeps explicit chunk sizes when you edit File Load from
-History or File Details. The editor limits the choices to readers that
-can return the recorded array or named variable.
-Section 52 identifies which compatibility records the readers still need.
-Section 53 keeps custom Python in code review and preserves the original
-input names and fixed selections in standalone exports after Refresh.
-Section 54 removes a duplicate input name from new tool references.
-Save As keeps hidden tools closed and preserves their selected data.
-[Section 55](#55-mixed-workspace-review) checks a released workspace and
-a current save in the same Manager. Figures retain the correct scan for
-Refresh. Closing a hidden MeshTool after Save As releases its plots safely.
-The file picker and Reload use one rule for variable order.
-[Section 56](#56-workspace-backup-and-restore) removes unused backup
-options and checks that a new workspace restores all its figures.
+### Workflow coverage
+
+| Workflow | Verified behavior and evidence |
+| --- | --- |
+| Transforms | [Thin and Aggregate](#41-recorded-history-for-thin-and-aggregate) and the [other single-input transforms](#42-recorded-history-for-single-input-transforms) use recorded inputs for editing and export. The [schema-v2 reader](../../src/erlab/_provenance/_operations/_selection.py) alone needs the old coordinate order step. |
+| Selections, filters and metadata | [Plot actions](#17-new-window-and-open-associated-coordinate-complete) keep the original selection and bin widths. [Grouped edits](#43-recorded-history-for-grouped-operations) and [accepted filters](#44-recorded-history-for-accepted-display-filters) keep their order after copy or reopen. Preview leaves the result unchanged. |
+| File, notebook, server and watched inputs | [File selection](#55-mixed-workspace-review) preserves the chosen variable or array. [Replacement](#57-external-replacement-and-contributor-guide) captures one scan. [Watched updates](../../tests/interactive/imagetool/manager/provenance/test_watched_tools.py) reapply the filter. The [live measurements](#growing-scans-and-target-grids) cover growing grids. |
+| Tools and Figure Composer | [Accepted results](#25-shared-result-declarations-complete) outlive their editors. [KspaceTool](#26-kspacetool-conversion-complete) tracks conversion settings independently of overlays. [Fit2D figures](#22-fit2d-parameter-plots-in-figure-composer-complete-for-supported-fits) use the accepted parameter table until Refresh. |
+| Fits and extensions | [Fit2D](../../tests/interactive/test_fit2d.py) and [GoldTool](../../tests/interactive/test_fermiedge.py) reject obsolete results. [Extension jobs](../../tests/interactive/imagetool/manager/test_extensions.py) check inputs and script identity before publication. [Approval](#46-recorded-input-labels-and-code-approval) stays with the recorded owner. |
+| History, status and workspaces | [Dependencies](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py) and [Auto](#40-child-imagetool-update-settings) use the recipe. [Copies](../../tests/interactive/imagetool/manager/provenance/test_derivation_ui.py) retain the correct inputs, file versions and layout. [Failed replacements](../../tests/interactive/imagetool/manager/workspace/test_loading.py) restore queued updates. |
+
+### Intentional boundaries
+
+- The graph owns published results. A background tool decides whether a
+  completed fit still matches its submitted settings and inputs. The
+  [Manager transaction](#31-publishing-mixed-calculations-together-verified-paths)
+  cannot undo external effects of approved Python.
+- The [released workspace reader](#35-released-workspace-compatibility-verified-paths)
+  restores only the history the file can support. A missing operation
+  leaves saved values and a label. An unresolved live input keeps its
+  existing binding. Recovering a parent from the current tree could
+  point a calculation at an unrelated scan.
+- [Standalone files](#52-remaining-compatibility-retirement-review) keep
+  their data and accepted results. Editors, exports and code review still
+  need records that the graph cannot reconstruct. The compatibility
+  audit found no further records to retire for this scope.
+- With the tested xarray version, Squeeze can fail on a dimension named
+  `drop`. Rename the axis before squeezing it. The
+  [review notes](#review-priorities) also cover numerical limits.
 
 ## Milestones
 
@@ -2799,22 +2719,71 @@ and the [released workspaces](../../tests/interactive/imagetool/manager/workspac
 One native painting test requires Windows. Ruff, mypy, the import
 checks and the test partition passed.
 
+### 57. External replacement and contributor guide
+
+A delayed acquisition returned a different frame on each read. With a
+saved metadata edit, the Manager recorded the first frame for replay and
+displayed the second. When a tracked scan stayed chunked, plotting could
+read the acquisition again even without a metadata edit.
+
+The [input actions](../../src/erlab/interactive/imagetool/manager/_actions.py)
+now prepare the display and the metadata replay input from one frame.
+The [window](../../src/erlab/interactive/imagetool/manager/_wrapper.py)
+shares an already captured array with the graph in the public layout.
+An untracked window without metadata edits keeps ImageTool's normal
+loading policy. An explicit replacement drops the previous file origin
+and updates the input type and dimension count before publication.
+A child with a live parent keeps its binding. Only an array with an
+extra axis from 1D promotion needs the history marker. Physical 1D data
+now reach analysis tools without that private attribute.
+
+The [replacement tests](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+check a changing integer scan with automatic loading off, both with and
+without a saved coordinate. They also check replacement of a file and a
+1D scan, and release of old inputs after the last follower closes.
+The [dependency tests](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+exercise a file change with Reload. Two results that use separate
+selections from the same file share one read of the new version.
+The [history test](../../tests/interactive/imagetool/manager/provenance/test_restore_transforms.py)
+checks that two manually replaced windows show no steps. Adding a
+window with Aggregate steps to the selection shows a difference.
+
+The [contributor guide](../../docs/source/contributing/imagetool-transforms.md)
+traces Thin from the operation and dialog to history, editing, Refresh,
+workspace restoration and Python export. The operation defines one public
+call. The dialog reads and restores the settings. The shared Manager code
+selects the displayed input and publishes the result. The
+[dialog instructions](../../src/erlab/interactive/imagetool/dialogs.py)
+previously asked authors to override standalone execution separately.
+That could make the calculation differ from Refresh.
+
+**Two workspace checks** used a delayed 10 × 12 integer scan in 5 × 6
+chunks. The reader would raise an error on a second call. Each check
+replaced a scan, saved a workspace with a stale console result and
+reopened it. The result still showed twice the original values. Refresh
+produced twice the replacement values. The reader ran once in each
+case, with and without a saved coordinate edit.
+
+**Local verification** covered 3,438 distinct cases across the graph,
+Manager, dialog and workspace suites. All passed after correcting two
+tests that assumed a replacement kept the previous history. The Qt tests
+used PyQt6. Ruff, mypy, package import checks, the test partition,
+local plan links and the HTML build passed. The new guide's links
+resolved. Linkcheck received HTTP 403 for 11 existing bibliography
+links and two existing Stack Overflow links. CI covers both Qt bindings.
+
 ## Review priorities
 
-Review the real action being moved, its inputs and the downstream results it
-can change. Reuse passing evidence for unchanged paths. A new finding should
-identify the user action, observable consequence and owner of the decision.
-Once the acceptance cases for a port hold and the old decision is retired,
-move to the next group. Reopen a shared rule only when a concrete workflow
-shows it is insufficient.
+Report the triggering action, the observable consequence and the code
+that owns the decision. Reuse passing evidence for unchanged paths.
 
 | Finding | Response |
 | --- | --- |
 | A supported workflow silently changes scientific data, loses history, resets a view without consent, bypasses code approval or has a reproducible resource regression | Correct the responsible path before calling that workflow complete. If several actions share the faulty rule, fix it once at that boundary. |
-| One editor rejects a valid choice or offers an unsupported one | Fix the editor and its capability check locally. Continue independent ports. |
-| A failure needs special timing or an extreme input | Record the trigger, impact and next occasion to revisit it. Assess any risk of silent corruption explicitly. Keep independent work moving. |
+| One editor rejects a valid choice or offers an unsupported one | Fix the editor and its capability check locally. |
+| A failure needs special timing or an extreme input | Record the trigger, impact and next occasion to revisit it. Assess any risk of silent corruption explicitly. |
 
-Track these findings separately from the remaining ports.
+The following limits apply to the verified workflows.
 
 - **Numerical limits.** Keep `chunks="auto"` automatic. Distinguish differences
   due to automatic chunk selection, integer conversion above 2⁵³ or small
@@ -2920,39 +2889,17 @@ never execute stored code. Registered routines need the recorded context at
 import, invocation, worker reuse and deferred computation.
 [Code trust](../../src/erlab/interactive/imagetool/_provenance/_trust.py)
 
-## Remaining migration
+## Maintenance
 
-Move callers in groups that share an input or publication rule. Extend native
-[workspace restoration](../../src/erlab/_provenance/_document.py) with each
-group. Share graph records by revision ID. The graph selects the inputs
-for a migrated action, even if an editor still needs a separate description.
+### Changes to a supported action
 
-| Group | Behavior that establishes completion |
-| --- | --- |
-| Other transforms | Keep coordinate order cleanup with the schema-v2 reader until its retirement. |
-| Selections, filters and metadata | Preserve cursor selection, binning, associated coordinates and dimension order. Record accepted filters separately from source data. A preview leaves the accepted result intact. Restore an editable group from any member. Paste and edit affect only the selected branch. |
-| File, notebook, server and watched inputs | Capture each replacement once with its effective metadata and display filter. Preserve file selections across Dataset, DataTree and sequence loads. A growing acquisition must remain responsive during slicing and publication. |
-| ToolWindows and figures | A tool edits durable recipes for its outputs. Changing a ktool conversion offset can make an output stale. Restoring it clears that cause. An overlay has no effect. Closing the editor preserves replay. Figure Composer can reference ftool without adding a data edge. |
-| Fits and extension completion | Publish only a result that still matches its submitted inputs and settings. Cover out-of-order completion and deferred worker results. Keep approvals tied to the recorded owner. |
-| History, status and workspace readers | Derive badges, availability and next inputs from the same graph. Preserve grouped edits, filter order, file versions, layout and Auto across save and reopen. A copied branch follows its own windows and retains external references. Restore a failed workspace replacement with its queued updates. |
-
-### Retirement of legacy paths
-
-For each group, follow the real UI or API action through to publication. Trace
-back from the [wrapper](../../src/erlab/interactive/imagetool/manager/_wrapper.py),
-[viewer](../../src/erlab/interactive/imagetool/viewer.py) and
-[revision store](../../src/erlab/interactive/imagetool/manager/_revisions.py)
-to find other writers. Include direct `set_data` and `replace_source_data` calls.
-Check readers in the [dependency index](../../src/erlab/interactive/imagetool/manager/_dependency.py),
-[history editor](../../src/erlab/interactive/imagetool/manager/_provenance_edit/_controller.py)
-and [exporter](../../src/erlab/interactive/imagetool/_provenance/_recorded_code.py).
-
-Where an old decision still exists, disable or contradict it **before**
-invoking the migrated action. Check the expected result, recorded inputs and
-next bindings. Remove obsolete decisions in the same change. Keep explicitly
-identified standalone, import or export consumers until their replacements
-work. Check for new callers of retired paths in the existing
-[module boundary tests](../../tests/interactive/imagetool/test_module_split.py).
+Use the [contributor guide](../../docs/source/contributing/imagetool-transforms.md)
+for an ordinary transform. Check the real UI or API action through to
+publication. Check History, the next inputs and exported Python separately.
+Keep the [module boundaries](../../tests/interactive/imagetool/test_module_split.py)
+intact. Require a released file or a current workflow to justify a
+compatibility path. A recovery test that injects damaged fields should
+state which behavior it protects.
 
 ### Reading released workspaces and writing new ones
 
@@ -2986,13 +2933,13 @@ exercise Qt lifetime and compatibility paths under both bindings.
   coordinates, dtype, values, name and attributes. Include settings or chunk
   boundaries when they affect the calculation.
 - For a shared handler, exercise the lifecycle through a representative real
-  dialog. Use smaller cases for differences between operations. Keep a mixed
-  chain such as Interpolate → Aggregate → Interpolate while the bridge exists.
+  dialog. Use smaller cases for differences between operations. Include a mixed
+  chain such as Interpolate → Aggregate → Interpolate.
   Verify that a stale input cannot make a downstream result appear current.
-- Commit and push verified milestones to the PR. Summarize the behavior,
-  removed paths, remaining limitations and checks at that revision. Link the
-  CI results. Distinguish completion of a port from completion of the migration.
-  Keep the next action and open decisions in this plan.
+- Review [the changes in section 57](#57-external-replacement-and-contributor-guide)
+  alongside the [mixed workspace checks](#55-mixed-workspace-review). The
+  supported workflows have no open migration decisions. Reopen a shared
+  rule only when a concrete action exposes a gap.
 
 ### Performance and large workspaces
 

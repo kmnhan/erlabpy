@@ -373,8 +373,7 @@ class _DataManipulationDialog(QtWidgets.QDialog):
     enable_copy: bool = False
     """Whether to show a button to copy the code to the clipboard.
 
-    If True, the button will be shown in the dialog box. The `make_code` method must be
-    overridden to provide the code to be copied.
+    Transform dialogs generate code from their operations by default.
     """
 
     operation_types: typing.ClassVar[
@@ -566,17 +565,19 @@ class _DataManipulationDialog(QtWidgets.QDialog):
 
 
 class DataTransformDialog(_DataManipulationDialog):
-    """Parent class for implementing data changes that affect both shape and values.
+    """Base dialog for transforming ImageTool data.
 
-    These changes are destructive and cannot be undone. The user can choose to open the
-    transformed data in a new window or replace the current data.
+    The user can open the result in a new window or replace the current data.
 
     - Override method `setup_widgets` to add widgets to the dialog.
 
-    - Override method `process_data` to implement the data transformation.
+    - Declare the operation classes in `operation_types`. Return the selected
+      operation from `source_transform_operation` or a sequence from
+      `source_operations`. The base dialog uses this definition for execution
+      and copied Python.
 
-    - Override `source_transform_operation` or `source_operations` to generate
-      operation-backed copy code, or override `make_code` only for non-operation code.
+    - Implement `restore_transform_operation` to edit a saved step. For a group
+      of steps, implement `restore_transform_operations` instead.
 
     - Override attribute `title` to set the title of the dialog window.
 
