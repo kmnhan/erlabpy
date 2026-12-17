@@ -1638,11 +1638,7 @@ class _DetailsPanelController:
             return
         revisions = self._manager._provenance_revisions
         roots: dict[str, str] = {}
-        spec = revisions.portable_spec(
-            payload.spec,
-            input_provenance_resolver=revisions.input_producer,
-            recorded_inputs=roots,
-        )
+        spec = revisions.portable_spec(payload.spec, recorded_inputs=roots)
         payload_text = json.dumps(
             {
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,

@@ -75,7 +75,10 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import GraphDocument
     from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+    from erlab.interactive.imagetool.manager._revisions import (
+        _ProvenanceRevision,
+        _ProvenanceRevisionStore,
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -1391,7 +1394,7 @@ class _LineageController:
         loaded_targets_by_uid: Mapping[str, int | str],
         *,
         replace: bool = False,
-        fork_revisions: Collection[str] = (),
+        fork_revisions: Mapping[str, _ProvenanceRevision] | None = None,
         document: GraphDocument | None = None,
     ) -> tuple[dict[str, str], Mapping[str, str]]:
         uid_map: dict[str, str] = {}
@@ -1454,7 +1457,7 @@ class _LineageController:
         targets: Iterable[int | str],
         uid_map: Mapping[str, str],
         *,
-        fork_revisions: Collection[str] = (),
+        fork_revisions: Mapping[str, _ProvenanceRevision] | None = None,
         graph_revisions: Collection[str] = (),
     ) -> Mapping[str, str]:
         """Rebase all framework and tool-owned references for selected nodes."""
@@ -1463,7 +1466,7 @@ class _LineageController:
 
         nodes = []
         store = self._manager._provenance_revisions
-        compact_roots: set[str] = set(fork_revisions)
+        compact_roots: set[str] = set(fork_revisions or ())
         for target in targets:
             try:
                 node = self._manager._node_for_target(target)

@@ -322,7 +322,9 @@ class _ManagedOperations:
         """Keep the exact calculation while rebinding inputs inside the copy."""
         branch = EntryBranch(self.graph, entry_ids)
         revision_ids = self.manager._lineage_controller._rebase_node_dependency_refs(
-            entry_ids.values(), entry_ids, fork_revisions=branch.rebound_revisions
+            entry_ids.values(),
+            entry_ids,
+            fork_revisions=self.revisions.fork_sources(branch.rebound_revisions),
         )
         branch.attach(revision_ids)
         self._register_revisions(revision_ids.values())

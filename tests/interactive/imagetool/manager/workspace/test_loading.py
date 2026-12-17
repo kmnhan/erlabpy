@@ -3199,8 +3199,21 @@ def test_workspace_migrates_legacy_file_and_slice(
             )
             if workspace == older:
                 controller.saving._save_workspace_document(saved)
-                assert "operation_graph" in _current_workspace_manifest(saved)
+                migrated = _current_workspace_manifest(saved)
+                assert "operation_graph" in migrated
+                # Only the graph names the operands, including the original
+                # file before Transpose and Rename.
+                for record in migrated["provenance_revisions"]:
+                    assert "primary_revision_id" not in record
+                    assert "provenance_spec" not in record
 
+        # The old file must also import alongside its migrated copy.
+        assert controller.loading._load_workspace_file(
+            older, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        copy = manager._node_for_target(1)
+        assert graph.has_recipe(copy.uid)
+        assert graph.followed_entries(copy._childtool_indices[0]) == {copy.uid}
         graph.refresh(child_uid)
         xr.testing.assert_identical(child.current_source_data(), view(scan).isel(z=1))
         graph.reload(child_uid)
@@ -3208,6 +3221,7 @@ def test_workspace_migrates_legacy_file_and_slice(
         xr.testing.assert_identical(
             child.current_source_data(), view(changed).isel(z=1)
         )
+        xr.testing.assert_identical(copy.current_source_data(), view(scan))
 
 
 @pytest.mark.parametrize("named", [False, True])

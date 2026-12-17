@@ -88,6 +88,21 @@ class _ProvenanceRevision:
     output_alias: str | None = None
     input_labels: _InputLabels = ()
 
+    def without_history(self) -> _ProvenanceRevision:
+        """Only the graph names the inputs of a recovered calculation."""
+        if (
+            self.provenance_spec is None
+            and self.primary_revision_id is None
+            and self.primary_checkpoint_required
+        ):
+            return self
+        return replace(
+            self,
+            provenance_spec=None,
+            primary_revision_id=None,
+            primary_checkpoint_required=True,
+        )
+
     def snapshot(self) -> _ProvenanceRevision:
         """Isolate the mutable arguments in a script owned by this checkpoint."""
         if self.provenance_spec is None:
@@ -277,12 +292,8 @@ class _ProvenanceRevisionStore:
             return
         self._graph_owned.add(key)
         graph = self.graph
-        if (
-            record.provenance_spec is not None
-            and graph is not None
-            and graph.has_producer(key)
-        ):
-            self._records[key] = replace(record, provenance_spec=None)
+        if graph is not None and graph.has_producer(key):
+            self._records[key] = record.without_history()
 
     def add(
         self,
@@ -502,6 +513,10 @@ class _ProvenanceRevisionStore:
             return None
         return replace(record, provenance_spec=self.copy_provenance(revision_id))
 
+    def fork_sources(self, keys: Iterable[str]) -> dict[str, _ProvenanceRevision]:
+        """Get the metadata to copy. Virtual steps exist only in the graph."""
+        return {key: self._records[key] for key in keys if key in self._records}
+
     @contextmanager
     def normalize_provenance_revisions(
         self,
@@ -509,28 +524,33 @@ class _ProvenanceRevisionStore:
         *,
         roots: Iterable[str],
         source_owner_uids: Mapping[str, str] | None = None,
-        fork_revisions: Iterable[str] = (),
+        fork_revisions: Mapping[str, _ProvenanceRevision] | None = None,
         graph_revisions: Collection[str] = (),
     ) -> Iterator[Mapping[str, str]]:
         """Publish normalized revisions and their dependents under new identities."""
         # Imported graph entries are bound only after this remap. Their
         # recorded inputs cannot depend on a window's current revision cache.
-        keys = self._reachable_ids(itertools.chain(roots, graph_revisions))
-        originals = {key: self._records[key].provenance_spec for key in keys}
+        forks = fork_revisions or {}
+        keys = self._reachable_ids(itertools.chain(roots, graph_revisions), forks=forks)
+        records = {key: forks.get(key, self._records[key]) for key in keys}
         normalized = {
-            key: None if spec is None else remap(spec)
-            for key, spec in originals.items()
+            key: None
+            if record.provenance_spec is None
+            else remap(record.provenance_spec)
+            for key, record in records.items()
         }
-        changed = {key for key in keys if originals[key] != normalized[key]}
-        changed.update(keys.intersection(fork_revisions))
+        changed = {
+            key
+            for key, record in records.items()
+            if key in forks or record.provenance_spec != normalized[key]
+        }
         if source_owner_uids:
             for key in keys.intersection(graph_revisions):
-                owner = self._records[key].source_owner_uid
+                owner = records[key].source_owner_uid
                 if owner is not None and source_owner_uids.get(owner, owner) != owner:
                     changed.add(key)
         dependents: dict[str, set[str]] = {}
-        for revision_id in keys:
-            record = self._records[revision_id]
+        for revision_id, record in records.items():
             dependencies = set(_spec_revision_ids(normalized[revision_id]))
             if record.primary_revision_id is not None:
                 dependencies.add(record.primary_revision_id)
@@ -545,7 +565,7 @@ class _ProvenanceRevisionStore:
         revision_ids = {revision_id: uuid.uuid4().hex for revision_id in changed}
         staged = self.stage()
         for previous_id, revision_id in revision_ids.items():
-            previous = self._records[previous_id]
+            previous = records[previous_id]
             spec = normalized[previous_id]
             staged._records[revision_id] = replace(
                 previous,
@@ -749,12 +769,9 @@ class _ProvenanceRevisionStore:
         self,
         spec: ToolProvenanceSpec,
         *,
-        input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
-        | None = None,
         recorded_inputs: dict[str, str] | None = None,
     ) -> ToolProvenanceSpec:
         """Include referenced producers for a consumer outside this revision store."""
-        resolve = input_provenance_resolver or self.input_producer
         graph = self.graph
 
         def expand(
@@ -770,8 +787,7 @@ class _ProvenanceRevisionStore:
                 if (
                     revision is not None
                     and graph is not None
-                    and graph.has_revision(revision)
-                    and graph.revision(revision).producer is not None
+                    and graph.has_producer(revision)
                 ):
                     name = self.output_name(revision)
                     if recorded_inputs is not None:
@@ -780,7 +796,7 @@ class _ProvenanceRevisionStore:
                         continue
                     producer = self.recorded_history({revision: name}).as_spec()
                 else:
-                    producer = resolve(item)
+                    producer = self.input_producer(item)
                     if producer is not None:
                         producer = expand(
                             producer, path if revision is None else path | {revision}
@@ -841,7 +857,12 @@ class _ProvenanceRevisionStore:
             raise ValueError("File-backed checkpoints must use their saved group")
         return _copy_checkpoint_metadata(self._captured_data(revision_id))
 
-    def _reachable_ids(self, revision_ids: Iterable[str]) -> set[str]:
+    def _reachable_ids(
+        self,
+        revision_ids: Iterable[str],
+        *,
+        forks: Mapping[str, _ProvenanceRevision] | None = None,
+    ) -> set[str]:
         pending = list(revision_ids)
         visited: set[str] = set()
         while pending:
@@ -854,9 +875,15 @@ class _ProvenanceRevisionStore:
                 # Their missing checkpoints cannot block retention of known data.
                 continue
             visited.add(revision_id)
+            if forks and revision_id in forks:
+                # A previous import may have moved a released description
+                # into the graph. Follow the incoming file's own inputs.
+                record = forks[revision_id]
+                pending.extend(record.input_ids())
+            else:
+                pending.extend(self.input_ids(revision_id))
             if record.primary_revision_id is not None:
                 pending.append(record.primary_revision_id)
-            pending.extend(self.input_ids(revision_id))
         return visited
 
     def reachable(self, revision_ids: Iterable[str]) -> tuple[_ProvenanceRevision, ...]:

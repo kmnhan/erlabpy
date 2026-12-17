@@ -1,4 +1,5 @@
 import contextlib
+import json
 import pathlib
 import sys
 import types
@@ -47,6 +48,7 @@ from erlab._provenance._operations import (
     SqueezeOperation,
     TransposeOperation,
 )
+from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive.imagetool import _kspace_conversion, itool
 from erlab.interactive.imagetool._provenance import _execution
@@ -1400,8 +1402,17 @@ def test_standalone_console_shared_operands(manager_context, qtbot):
         tools.itool(result, manager=True, execute=False)
         saved = manager.get_imagetool(1).to_dataset()
 
-    encoded = "".join(str(val) for val in saved.attrs.values())
-    assert encoded.count('"arithmetic"') == 9
+    attr = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    history = json.loads(saved.attrs[attr])
+    assert len(history["calculations"]) == 9
+    assert len(history["revisions"]) == 10
+    (key,) = history["roots"]
+    for _ in range(9):
+        left, right = history["revisions"][key]["operands"]
+        assert left[0] != right[0]
+        assert left[1] == right[1]
+        key = left[1]
+    assert history["revisions"][key]["calculation"] is None
     restored = erlab.interactive.imagetool.ImageTool.from_dataset(saved)
     qtbot.addWidget(restored)
     spec = restored.provenance_spec
@@ -1412,11 +1423,7 @@ def test_standalone_console_shared_operands(manager_context, qtbot):
     xr.testing.assert_identical(
         _execution.replay_script_provenance(spec, {"data": scan}), scan * 512
     )
-    second_save = restored.to_dataset()
-    assert (
-        "".join(str(val) for val in second_save.attrs.values()).count('"arithmetic"')
-        == 9
-    )
+    assert json.loads(restored.to_dataset().attrs[attr]) == history
 
 
 def test_native_history_is_read_from_the_recorded_revision(

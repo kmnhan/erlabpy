@@ -160,6 +160,13 @@ against the [performance criteria](#performance-and-large-workspaces).
    refresh checks and the four cases for per-operation settings. Ruff,
    mypy and the partition check passed.
 
+   Recovered file edits release the old primary revision link. A second
+   import of the released workspace uses its own records to identify the
+   original scan before Transpose and Rename. Reload on the first copy
+   leaves the second copy unchanged. The 308 workspace, clipboard and
+   duplication checks passed on each binding. Ruff, mypy and the partition
+   check passed.
+
 ## Migration status
 
 The table separates the calculation used for execution and Python export

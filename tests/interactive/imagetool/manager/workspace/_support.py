@@ -354,6 +354,7 @@ def _save_legacy_generation(
         manifest["schema_version"] = version
         for row in manifest["provenance_revisions"]:
             row.setdefault("provenance_spec", None)
+            row.setdefault("primary_revision_id", None)
             row.pop("input_labels", None)
             row.pop("output_alias", None)
         with workspace_store.WorkspaceStore(path, create=True) as store:

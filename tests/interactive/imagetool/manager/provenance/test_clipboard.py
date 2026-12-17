@@ -2435,8 +2435,14 @@ def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
                 manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
             )
         )
-        assert json.loads(raw)["version"] == 4
-        assert raw.count(b'"arithmetic"') == 6
+        document = json.loads(raw)
+        assert document["version"] == 4
+        assert len(document["provenance_spec"]["steps"]) == 1
+        assert len(document["recorded_inputs"]["calculations"]) == 5
+        assert all(
+            item.get("provenance_spec") is None
+            for item in document["provenance_spec"]["script_inputs"]
+        )
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
         )

@@ -75,6 +75,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._checkpoint import FileVersion
     from erlab._provenance._document import GraphDocument
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.manager._workspace._controller import (
         _WorkspaceController,
@@ -342,6 +343,7 @@ class _WorkspaceLoader:
         self._skipped_workspace_nodes: list[tuple[str, str, str, Exception]] = []
         self._revision_load_roots: set[str] | None = None
         self._incoming_graph: GraphDocument | None = None
+        self._incoming_histories: dict[str, _ProvenanceRevision] = {}
 
     @staticmethod
     def _require_workspace_root_tool_is_figure(
@@ -1071,8 +1073,10 @@ class _WorkspaceLoader:
         revisions = previous_operations.revisions
         previous_revision_ids = frozenset() if replace else revisions.revision_ids
         incoming_revisions = revisions.stage() if replace else revisions
+        previous_histories = self._incoming_histories
+        histories = {}
         if manifest is not None and workspace_path is not None:
-            workspace_revisions.restore_revision_store(
+            histories = workspace_revisions.restore_revision_store(
                 incoming_revisions,
                 manifest,
                 workspace_path,
@@ -1113,6 +1117,7 @@ class _WorkspaceLoader:
                 try:
                     with incoming_revisions.retain(incoming_ids) as roots:
                         self._incoming_graph = incoming_graph
+                        self._incoming_histories = histories
                         self._revision_load_roots = roots
                         if replace:
                             with (
@@ -1162,6 +1167,7 @@ class _WorkspaceLoader:
                             # A backup can reuse the rejected file's window IDs.
                             # Restore its own settings and checkpoints.
                             self._incoming_graph = previous_graph
+                            self._incoming_histories = previous_histories
                             self._manager._operations.discard_workspace()
                             try:
                                 self._restore_replaced_workspace_backup(backup)
@@ -1179,6 +1185,7 @@ class _WorkspaceLoader:
                     raise
         finally:
             self._incoming_graph = previous_graph
+            self._incoming_histories = previous_histories
             self._revision_load_roots = previous_roots
             if backup is not None:
                 backup.close()
@@ -2140,7 +2147,11 @@ class _WorkspaceLoader:
         )
         collisions = incoming & operations.graph.revision_ids
         uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
-            targets, replace=replace, fork_revisions=collisions, document=document
+            targets,
+            replace=replace,
+            fork_revisions=operations.revisions.fork_sources(collisions)
+            | self._incoming_histories,
+            document=document,
         )
         nodes = {
             uid: self._manager._node_for_target(target)

@@ -435,9 +435,9 @@ def test_workspace_review_keeps_script_signed_on_source_revision(
         for record in saved["provenance_revisions"]
         if record["revision_id"] == source_id
     )
-    source["provenance_spec"] = json.loads(
-        json.dumps(source["provenance_spec"]).replace(code, "derived = data + 2")
-    )
+    operation = source["provenance_spec"]["steps"][-1]["operation"]
+    assert operation["code"] == code
+    operation["code"] = "derived = data + 2"
     assert workspace_code_trust_manifest(saved) != live
 
 

@@ -770,7 +770,9 @@ def test_graph_history_has_one_owner_and_rejects_conflicting_imports(monkeypatch
     assert "provenance_spec" not in result
 
 
-@pytest.mark.parametrize("damage", ["missing", "explicit", "uid", "conflict", "auto"])
+@pytest.mark.parametrize(
+    "damage", ["missing", "explicit", "primary", "uid", "conflict", "auto"]
+)
 def test_window_history_requires_an_unambiguous_incoming_source(damage):
     graph = ProvenanceGraph()
     graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))
@@ -792,6 +794,8 @@ def test_window_history_requires_an_unambiguous_incoming_source(damage):
         rows.clear()
     elif damage == "explicit":
         rows[0]["provenance_spec"] = spec.model_dump(mode="json")
+    elif damage == "primary":
+        rows[0]["primary_revision_id"] = "new"
     elif damage == "uid":
         attrs["manager_node_uid"] = "scan"
     elif damage == "auto":
