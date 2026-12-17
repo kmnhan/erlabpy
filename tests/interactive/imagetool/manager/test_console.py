@@ -1519,6 +1519,41 @@ def test_manager_console_file_provenance_preserves_unary_grouping(
         InteractiveShell.clear_instance()
 
 
+@pytest.mark.parametrize("indexer", [np.array(1), range(4, 0, -2)])
+@pytest.mark.parametrize("method", ["getitem", "isel"])
+def test_console_indexers_survive_workspace_refresh(
+    manager_context, tmp_path, monkeypatch, indexer, method
+):
+    scan = xr.DataArray(
+        np.arange(120.0).reshape(5, 4, 6),
+        coords={"x": np.arange(5.0), "y": np.arange(4.0), "z": np.arange(6.0)},
+        name="scan",
+    )
+    expected = scan.isel(x=indexer)
+    with manager_context() as manager:
+        assert manager._data_ingress.receive_data([scan], {}, show=False) == [True]
+        tools = manager_console.ToolsNamespace(manager)
+        result = tools[0][indexer] if method == "getitem" else tools[0].isel(x=indexer)
+        tools.itool(result, manager=True, execute=False)
+        uid = tools[1].uid
+        xr.testing.assert_identical(tools[1].data, expected)
+        xr.testing.assert_identical(
+            _replay_console_result(monkeypatch, manager, 1), expected
+        )
+        workspace = manager._workspace_controller
+        path = tmp_path / "selection.itws"
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        manager.get_imagetool(uid)
+        assert manager._operations.update(uid)
+        xr.testing.assert_identical(tools[1].data, expected)
+        xr.testing.assert_identical(
+            _replay_console_result(monkeypatch, manager, 1), expected
+        )
+
+
 @pytest.mark.parametrize("dimension", ["some dim", "class", "µ", "|some dim|"])
 def test_manager_console_preserves_dimension_names(
     manager_context, test_data, dimension, monkeypatch
@@ -1739,6 +1774,29 @@ def test_console_captures_high_dimensional_selection(manager_context, monkeypatc
         xr.testing.assert_identical(
             _replay_console_result(monkeypatch, manager, 1), expected
         )
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        lambda scan, factor: scan.thin(alpha=factor),
+        lambda scan, factor: scan.thin(factor),
+        lambda scan, factor: scan.coarsen(alpha=factor).mean(),
+    ],
+    ids=["thin", "thin-all", "coarsen"],
+)
+def test_console_sampling_requires_integer_factors(console_source, monkeypatch, sample):
+    manager, tools, scan = console_source
+    for invalid in (2.9, 2.0, "2", True):
+        with pytest.raises(TypeError):
+            sample(tools[0], invalid)
+    assert manager.ntools == 1
+    tools.itool(sample(tools[0], np.int64(2)), manager=True, execute=False)
+    expected = sample(scan, 2)
+    xr.testing.assert_identical(tools[1].data, expected)
+    xr.testing.assert_identical(
+        _replay_console_result(monkeypatch, manager, 1), expected
+    )
 
 
 def test_manager_console_methods_read_current_data_and_coarsen_captures_input(

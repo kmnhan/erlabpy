@@ -38,6 +38,7 @@ from erlab._provenance._model import (
     ProvenanceHashable,
     ProvenanceHashablePair,
     ProvenanceHashableTuple,
+    ProvenanceInt,
     ProvenanceIntMapping,
     ProvenanceMapping,
     ToolProvenanceOperation,
@@ -50,19 +51,6 @@ from erlab._provenance._model import (
     encode_provenance_value,
 )
 from erlab._provenance._operations._core import _FitOperation
-
-
-def _require_integer_mapping(value: typing.Any, *, field_name: str) -> typing.Any:
-    """Reject lossy integer coercion before provenance mapping normalization."""
-    decoded = decode_provenance_value(value)
-    if not isinstance(decoded, Mapping):
-        return value
-    if any(
-        isinstance(item, bool) or not isinstance(item, Integral)
-        for item in decoded.values()
-    ):
-        raise TypeError(f"{field_name} must be integers")
-    return value
 
 
 class _ArrayOperator(CallOperation):
@@ -866,11 +854,6 @@ class UniformInterpolationOperation(CallOperation):
     sizes: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
     method: typing.Literal["linear", "nearest"] = "linear"
 
-    @pydantic.field_validator("sizes", mode="before")
-    @classmethod
-    def _validate_integer_sizes(cls, value: typing.Any) -> typing.Any:
-        return _require_integer_mapping(value, field_name="interpolation sizes")
-
     @pydantic.model_validator(mode="after")
     def _validate_sizes(self) -> typing.Self:
         if not self.sizes:
@@ -1005,11 +988,6 @@ class BoxcarFilterOperation(CallOperation):
     size: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
     mode: typing.Literal["reflect", "constant", "nearest", "mirror", "wrap"] = "nearest"
     cval: float = 0.0
-
-    @pydantic.field_validator("size", mode="before")
-    @classmethod
-    def _validate_integer_sizes(cls, value: typing.Any) -> typing.Any:
-        return _require_integer_mapping(value, field_name="boxcar filter sizes")
 
     @pydantic.model_validator(mode="after")
     def _validate_boxcar_filter(self) -> typing.Self:
@@ -1483,7 +1461,7 @@ class ThinOperation(CallOperation):
     history_output_name: typing.ClassVar[str] = "thinned"
     batch_available: typing.ClassVar[bool] = True
     mode: typing.Literal["global", "per_dim"]
-    factor: int | None = None
+    factor: ProvenanceInt | None = None
     factors: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
 
     @classmethod

@@ -155,7 +155,7 @@ def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
         real = _argument_code(value.real, names)
         imag = _argument_code(value.imag, names)
         return f"complex({real}, {imag})"
-    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+    if value is None or isinstance(value, (bool, int, float, str, bytes, range)):
         return repr(value)
     raise TypeError(f"Cannot emit a Python literal for {type(value).__name__}")
 

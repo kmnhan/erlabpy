@@ -85,6 +85,7 @@ import typing
 import uuid
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from numbers import Integral
 
 import numpy as np
 import pydantic
@@ -96,6 +97,7 @@ from erlab._provenance._code import (
     _DATASET_MARKER,
     _FIT_DATASET_MARKER,
     _MAPPING_MARKER,
+    _RANGE_MARKER,
     _SLICE_MARKER,
     _TUPLE_MARKER,
     _CodeAnalyzer,
@@ -466,8 +468,10 @@ def encode_provenance_value(value: typing.Any) -> typing.Any:
                 encode_provenance_value(value.step),
             ]
         }
+    if isinstance(value, range):
+        return {_RANGE_MARKER: [value.start, value.stop, value.step]}
     if isinstance(value, np.ndarray):
-        return [encode_provenance_value(item) for item in value.tolist()]
+        return encode_provenance_value(value.tolist())
     if isinstance(value, tuple):
         return {_TUPLE_MARKER: [encode_provenance_value(item) for item in value]}
     if isinstance(value, list):
@@ -507,6 +511,9 @@ def decode_provenance_value(
             return xr.DataArray.from_dict(
                 typing.cast("dict[str, typing.Any]", value[_DATAARRAY_MARKER])
             )
+        if _RANGE_MARKER in value:
+            start, stop, step = value[_RANGE_MARKER]
+            return range(start, stop, step)
         if _SLICE_MARKER in value:
             start, stop, step = typing.cast("list[typing.Any]", value[_SLICE_MARKER])
             return slice(
@@ -1778,11 +1785,10 @@ def _coerce_hashable_pair_field(value: typing.Any) -> tuple[Hashable, Hashable]:
     )
 
 
-def _coerce_int_mapping_field(value: typing.Any) -> dict[Hashable, int]:
-    return typing.cast(
-        "dict[Hashable, int]",
-        ToolProvenanceOperation._coerce_hashable_mapping_field(value, value_coerce=int),
-    )
+def _coerce_integer(value: typing.Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError("expected an integer")
+    return int(value)
 
 
 def _coerce_float_mapping_field(value: typing.Any) -> dict[Hashable, float]:
@@ -1862,9 +1868,13 @@ ProvenanceMapping: typing.TypeAlias = typing.Annotated[
     ),
 ]
 
+ProvenanceInt: typing.TypeAlias = typing.Annotated[
+    int, pydantic.BeforeValidator(_coerce_integer)
+]
+
 ProvenanceIntMapping: typing.TypeAlias = typing.Annotated[
-    dict[Hashable, int],
-    pydantic.BeforeValidator(_coerce_int_mapping_field),
+    dict[Hashable, ProvenanceInt],
+    pydantic.BeforeValidator(ToolProvenanceOperation._coerce_hashable_mapping_field),
     pydantic.PlainSerializer(
         ToolProvenanceOperation._json_encode_field, when_used="json"
     ),

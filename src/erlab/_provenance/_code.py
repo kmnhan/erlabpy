@@ -45,6 +45,8 @@ _LEGACY_NONUNIFORM_RESTORE_PATHS = {
 
 _SLICE_MARKER = "__erlab_slice__"
 
+_RANGE_MARKER = "__erlab_range__"
+
 _DATASET_MARKER = "__erlab_xarray_dataset__"
 
 _FIT_DATASET_MARKER = "__erlab_xarray_lmfit_dataset__"
@@ -124,7 +126,7 @@ def _provenance_value_code(value: typing.Any) -> str:
             f"complex({_provenance_value_code(float(value.real))}, "
             f"{_provenance_value_code(float(value.imag))})"
         )
-    if value is None or isinstance(value, (bool, int, str, bytes)):
+    if value is None or isinstance(value, (bool, int, str, bytes, range)):
         return repr(value)
     if isinstance(value, list):
         return "[" + ", ".join(_provenance_value_code(item) for item in value) + "]"
