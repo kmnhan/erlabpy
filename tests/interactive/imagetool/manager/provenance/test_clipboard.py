@@ -1980,6 +1980,7 @@ def test_manager_copy_paste_structured_provenance_steps(
             QtCore.Qt.Key.Key_C,
             QtCore.Qt.KeyboardModifier.ControlModifier,
         )
+        qtbot.keyRelease(manager.metadata_derivation_list, QtCore.Qt.Key.Key_Control)
 
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
@@ -2013,6 +2014,7 @@ def test_manager_copy_paste_structured_provenance_steps(
             QtCore.Qt.Key.Key_V,
             QtCore.Qt.KeyboardModifier.ControlModifier,
         )
+        qtbot.keyRelease(manager.metadata_derivation_list, QtCore.Qt.Key.Key_Control)
         xr.testing.assert_identical(dest_tool.slicer_area._data, expected)
 
         dest_node = manager._tool_graph.root_wrappers[dest_index]
@@ -2210,11 +2212,7 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         ]
         assert len(operation_rows) == 1
         select_metadata_rows(manager, operation_rows)
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
+        manager._copy_selected_derivation_code()
         payload = manager_details_panel._provenance_step_clipboard_payload(
             QtWidgets.QApplication.clipboard().mimeData()
         )
@@ -2790,11 +2788,7 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         ]
         assert len(rows) == 1
         select_metadata_rows(manager, rows)
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
+        manager._copy_selected_derivation_code()
         payload = manager_details_panel._provenance_step_clipboard_payload(
             QtWidgets.QApplication.clipboard().mimeData()
         )
@@ -4194,7 +4188,7 @@ def test_manager_paste_structured_provenance_steps_reports_partial_failures(
 
 @pytest.mark.parametrize("whole", [False, True], ids=["partial", "whole"])
 def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
-    qtbot, anglemap, manager_context, whole
+    anglemap, manager_context, whole
 ):
     source_base = anglemap.qsel(eV=-0.1).copy(deep=True)
     source_operations = stamp_operation_group(
@@ -4222,11 +4216,7 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
         select_tools(manager, [source_index])
         manager._update_info()
         select_metadata_rows(manager, [1, 2, 3] if whole else [1, 2])
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
+        manager._copy_selected_derivation_code()
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
         )

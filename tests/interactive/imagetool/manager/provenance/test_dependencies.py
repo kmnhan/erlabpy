@@ -7074,10 +7074,17 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
             lambda _: QtWidgets.QMessageBox.StandardButton.Yes,
         )
 
-        manager.promote_action.trigger()
+        # A shortcut modifier must not toggle the promoted row off.
+        tree = manager.tree_view
+        qtbot.keyPress(
+            tree, QtCore.Qt.Key.Key_Control, QtCore.Qt.KeyboardModifier.ControlModifier
+        )
+        try:
+            manager.promote_action.trigger()
+        finally:
+            qtbot.keyRelease(tree, QtCore.Qt.Key.Key_Control)
 
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-
+        assert manager.ntools == 2
         promoted_index = 1
         promoted = manager._tool_graph.root_wrappers[promoted_index]
         assert promoted.uid == child_uid
@@ -7091,12 +7098,9 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
         assert promoted.provenance_spec is not None
         assert promoted._childtool_indices == [nested_uid]
         assert manager._child_node(nested_uid).parent_uid == child_uid
-        qtbot.wait_until(
-            lambda: manager.tree_view.selected_imagetool_indices == [promoted_index],
-            timeout=5000,
-        )
-        assert manager.tree_view.selected_imagetool_indices == [promoted_index]
-        assert manager.tree_view.selected_childtool_uids == []
+        assert tree.currentIndex() == tree._model._row_index(promoted_index)
+        assert tree.selected_imagetool_indices == [promoted_index]
+        assert tree.selected_childtool_uids == []
         assert manager._root_wrapper_for_uid(nested_uid).index == promoted_index
         assert (
             manager.get_imagetool(promoted_index).windowTitle()

@@ -454,15 +454,14 @@ class _ActionsController:
         promoted_index = self._manager.tree_view._model._row_index(new_index)
         if was_expanded:
             self._manager.tree_view.expand(promoted_index)
-        self._manager.tree_view.deselect_all()
         selection_model = typing.cast(
             "QtCore.QItemSelectionModel", self._manager.tree_view.selectionModel()
         )
-        selection_model.select(
-            QtCore.QItemSelection(promoted_index, promoted_index),
-            QtCore.QItemSelectionModel.SelectionFlag.Select,
+        selection_model.setCurrentIndex(
+            promoted_index,
+            QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QtCore.QItemSelectionModel.SelectionFlag.Rows,
         )
-        self._manager.tree_view.setCurrentIndex(promoted_index)
         self._manager.tree_view.scrollTo(promoted_index)
         self._manager.tree_view.refresh(new_index)
         self._manager._refresh_dependency_dependents(uid)
