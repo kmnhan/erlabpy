@@ -1655,23 +1655,34 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 ):
                     item.clear()
 
+    @property
+    def _has_delayed_acquisition(self) -> bool:
+        """Identify a live task that can produce another frame on each read."""
+        return (
+            self._file_input is None
+            and has_deferred_variables(self._data)
+            and not self.data_file_backed
+        )
+
     def _adopt_source_checkpoint(self, data: xr.DataArray) -> None:
         """Keep plotting the captured frame in the source's original axis order."""
         if data.dims != self._data.dims:
             data = data.transpose(*self._data.dims, transpose_coords=True)
-        view = self._recorded_filter
-        if view is not None:
-            filtered = self._filter_operation_result_for_data(
-                data, view, tuple(self._rendered_data.dims)
+        dims = tuple(self._rendered_data.dims)
+        accepted, applied = self._recorded_filter, self._applied_filter
+        if accepted is not None:
+            self._accepted_filter_data = protected_data(
+                self._filter_operation_result_for_data(data, accepted, dims)
             )
-            self._accepted_filter_data = protected_data(filtered)
-            if self._applied_filter == view:
-                self._apply_filter_result(
-                    self._accepted_filter_data,
-                    view.apply,
-                    view=view,
-                    update=not self._update_delayed,
-                )
+        if applied is not None:
+            # A dialog may accept its preview after this capture. Rebuild
+            # it from the same frame without changing the accepted filter.
+            filtered = self._accepted_filter_data
+            if applied != accepted or filtered is None:
+                filtered = self._filter_operation_result_for_data(data, applied, dims)
+            self._apply_filter_result(
+                filtered, applied.apply, view=applied, update=not self._update_delayed
+            )
         self._data = protected_data(data)
         if self._obj_shares_data_values:
             self._restore_obj_from_source(update=not self._update_delayed)
@@ -3750,10 +3761,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 and self._applied_filter_data is not None
             ):
                 result = self._applied_filter_data
-            else:
-                result = self._filter_operation_result_for_data(
-                    self._data, view, tuple(self._rendered_data.dims)
-                )
         elif self._recorded_filter is None:
             # Deselecting all axes after a preview leaves the source current.
             if self._applied_func is not None:
@@ -3778,7 +3785,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
     ) -> Iterator[None]:
         """Try the renderer first. Commit history only after all targets succeed."""
         if view is not None and result is None:
-            raise ValueError("A display filter requires its calculated data")
+            # The Manager has now captured the source. Use that same frame
+            # when there is no reusable preview or staged batch result.
+            result = self._filter_operation_result_for_data(
+                self._data, view, tuple(self._rendered_data.dims)
+            )
         previous = self._applied_filter_data
         func, previous_view = self._applied_func, self._applied_filter
         try:
@@ -3817,8 +3828,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if (
             not preview
             and self._in_manager
-            and self._file_input is None
-            and has_deferred_variables(self._data)
+            and self._has_delayed_acquisition
             and (manager := self._manager_instance) is not None
             and (node := manager.node_from_slicer_area(self)) is not None
         ):

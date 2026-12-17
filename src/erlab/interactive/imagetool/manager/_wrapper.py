@@ -2252,20 +2252,20 @@ class _ManagedWindowNode(QtCore.QObject):
                 if normalized != base_spec:
                     self.set_displayed_provenance(normalized, advance_snapshot=False)
             spec = self.provenance_for_role(data_role)
+            area = self.slicer_area if self.imagetool is not None else None
             backing = None
             if (
-                self.imagetool is not None
-                and self.slicer_area._file_input is not None
-                and (data_role == "source" or not self.slicer_area.has_active_filter)
+                area is not None
+                and area._file_input is not None
+                and (data_role == "source" or not area.has_active_filter)
             ):
-                backing = self.slicer_area._file_input.backing
+                backing = area._file_input.backing
+            delayed = area is not None and area._has_delayed_acquisition
             if (
-                data_role == "displayed"
-                and self.imagetool is not None
+                delayed
+                and data_role == "displayed"
                 and self.recorded_display_filter is not None
                 and self.current_revision_id is None
-                and self.slicer_area._file_input is None
-                and has_deferred_variables(self.slicer_area._data)
             ):
                 # A filter may already be active when the window first enters
                 # a calculation. Resolve its source before taking the display.
@@ -2298,12 +2298,11 @@ class _ManagedWindowNode(QtCore.QObject):
             # The first capture of an unversioned delayed scan has already
             # evaluated the acquisition. Keep the same frame in the window.
             if (
-                backing is None
-                and self.imagetool is not None
+                delayed
+                and area is not None
                 and (data_role == "source" or self.recorded_display_filter is None)
-                and has_deferred_variables(data)
             ):
-                self.slicer_area._adopt_source_checkpoint(
+                area._adopt_source_checkpoint(
                     self.manager._provenance_revisions._captured_data(revision_id)
                 )
             self._revision_ids_by_role[data_role] = (token, revision_id)

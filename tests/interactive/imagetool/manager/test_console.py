@@ -1582,7 +1582,7 @@ def test_console_failed_open_keeps_graph_and_windows(console_source, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "entry", ["open", "replace", "watch", "filter", "direct", "prefiltered"]
+    "entry", ["open", "replace", "watch", "filter", "direct", "prefiltered", "preview"]
 )
 def test_console_uses_one_delayed_scan_for_display_and_replay(
     manager_context, monkeypatch, request, entry
@@ -1608,7 +1608,9 @@ def test_console_uses_one_delayed_scan_for_display_and_replay(
         reads += 1
         return frame
 
-    lazy = source.copy(data=da.from_delayed(read(), source.shape, source.dtype))
+    lazy = source.copy(
+        data=da.from_delayed(read(), source.shape, source.dtype).rechunk((2, 3))
+    )
     with manager_context() as manager:
         normalize = NormalizeOperation(dims=("y",), mode="min")
         watch = ("scan", "source") if entry == "watch" else None
@@ -1623,15 +1625,22 @@ def test_console_uses_one_delayed_scan_for_display_and_replay(
             ) == [True]
         if entry == "replace":
             manager._data_replace([lazy], [0])
+        assert reads == 0
         node = manager._node_for_target(0)
         tools = manager_console.ToolsNamespace(manager)
         if entry == "filter":
             node.slicer_area._accept_display_filter(normalize)
         elif entry == "direct":
             node.slicer_area.apply_filter_operation(normalize)
+        elif entry == "preview":
+            area = node.slicer_area
+            area.apply_filter_operation(normalize, update=False, preview=True)
+            xr.testing.assert_identical((tools[0] * 2).data, source * 2)
+            frame[:] = 100.0
+            area._accept_display_filter(normalize, reuse_preview=True)
         expected = (
             normalize.apply(source)
-            if entry in {"filter", "direct", "prefiltered"}
+            if entry in {"filter", "direct", "prefiltered", "preview"}
             else source
         )
         calculation = tools[0] * 2
@@ -1639,7 +1648,9 @@ def test_console_uses_one_delayed_scan_for_display_and_replay(
         tools.itool(calculation, manager=True, execute=False)
 
         graph = manager._operations.graph
-        xr.testing.assert_identical(graph.data(graph.source_revision(node.uid)), source)
+        captured = graph.data(graph.source_revision(node.uid))
+        assert captured.chunks == lazy.chunks
+        xr.testing.assert_identical(captured, source)
         xr.testing.assert_identical(tools[0].data, expected)
         xr.testing.assert_identical(tools[1].data, expected * 2)
         inputs = {"scan": source} if watch else {}

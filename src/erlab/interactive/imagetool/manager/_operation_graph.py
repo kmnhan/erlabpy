@@ -1021,10 +1021,10 @@ class _ManagedOperations:
                 raise ValueError("Select each filter window only once.")
             source = area._data
             self._observe_source(node, rollback)
-            if view is not None and source is not area._data:
-                # The preview still points at the live acquisition.
-                data = area._filter_operation_result_for_data(
-                    area._data, view, tuple(area._rendered_data.dims)
+            if data is not None and source is not area._data:
+                # Only the preview was rebound to the newly captured source.
+                data = (
+                    area._applied_filter_data if area._applied_filter == view else None
                 )
             # Hold the previous projection until this row has the new binding.
             renders.enter_context(
