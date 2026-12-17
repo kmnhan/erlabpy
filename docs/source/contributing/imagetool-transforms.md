@@ -80,6 +80,18 @@ needed for recovery. For example, an intermediate result can be calculated
 again from a retained scan. The dialog needs no second copy of that array
 or a script for its history.
 
+When a Python step consumes a graph result, put the accepted revision ID
+in its `ScriptInput`. If the step selects part of the input, keep the raw
+revision ID and record the selected result in `resolved_revision_id`.
+Two arguments can refer to the same revision. Keep both argument names.
+At export, `RecordedHistory` collects the required calculations once,
+including those on either side of a Python step.
+
+A batch can install several results before it becomes visible to other
+windows. Keep each installation reversible until the Manager has checked
+the file versions and the code approval for the whole batch. Send change
+notifications after the graph accepts the results.
+
 ## Checking the result
 
 Use the cases in `tests/interactive/imagetool/` as examples.

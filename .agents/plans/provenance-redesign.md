@@ -13,8 +13,9 @@ found differences between the recorded calculation, the exported Python
 and the arrays retained by the Manager. The [six follow-up phases](#native-graph-ownership)
 address these differences. A second review at `b2bef41bd` found six
 remaining failures when a script consumes graph data, a reader changes
-inputs or a batch fails. The [mixed workflow plan](#native-inputs-to-scripts)
-and [ownership rules](#ownership-after-migration) supersede the earlier
+inputs or a batch fails. All six changes are in place. The
+[mixed workflow results](#mixed-workflow-results) and
+[ownership rules](#ownership-after-migration) supersede the earlier
 migration notes.
 Use the [workflow evidence](#workflow-coverage), the
 [developer guide](../../docs/source/contributing/imagetool-transforms.md)
@@ -77,6 +78,43 @@ Keep readers for released workspaces and clipboards, the public tool API,
 stored Python and its approval records. Keep a checkpoint when a released
 file cannot identify the original calculation. Update schema 8 and clipboard
 version 4 directly. No intermediate development format requires a reader.
+
+### Mixed workflow results
+
+The graph records each accepted calculation once. Two arguments can refer
+to the same revision ID. The Manager presents a description to the step editor
+only when the editor requests it. Replay, export and code approval follow
+the recorded inputs. A paste between Managers rebinds the primary input
+and retains the other recorded inputs. After a standalone result is opened,
+later operations retain the earlier calculations even if only the final
+array is available. The workspace can reopen this history without reading
+the original data.
+
+The [history tests](../../tests/interactive/imagetool/manager/provenance/test_restore_transforms.py)
+execute the copied code and compare it with the displayed values. The
+[batch tests](../../tests/interactive/imagetool/manager/provenance/test_operation_editing.py)
+check rollback, retry, file changes and the state seen by observers.
+The [graph tests](../../tests/test_provenance_graph.py) change the settings
+in a returned snapshot and check that the original calculation is intact.
+
+Two local checks used a 12 by 16 scan and PyQt6 on an Apple M1 Pro.
+
+- After 100 replacements of a scan followed by an update of its result
+  and reader, `b2bef41bd` retained 202 arrays. The same workflow now retains
+  two. All 200 superseded arrays were released. The
+  [reader test](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+  checks the release after each change.
+- Starting with `scan + 1`, each stage doubled the previous result in Python
+  and added it to the previous result in the graph. At 10, 20 and 30 stages
+  the portable history had 22, 42 and 62 revisions. Its JSON occupied
+  14,609, 28,479 and 42,349 bytes. Each stage contributed one Python step.
+  No step contained a second table. The copied code reproduced all three
+  results.
+
+The graph benchmark still visited five entries and evaluated four operations
+for both 1,000 and 10,000 entries. The array benchmark read no signal data
+to capture metadata for either the 64 MiB or the 32 GiB source. Reading the
+requested plane took four signal chunks in each case.
 
 ## Native graph ownership
 

@@ -65,10 +65,13 @@ the original target grid if that grid is outside the copied branch. Both
 interpolations retain the calculation that produced their displayed data.
 
 After reopening a saved interpolation, use {guilabel}`Copy Full Code` to reproduce
-its recorded values and calculation settings. If a recorded input file has changed,
-the Manager reports which file changed. Reload the input and refresh the result
-to use the new file in your analysis. File verification is available for
-workspaces that recorded the version of the input file.
+its recorded values and calculation settings. If two steps use the same
+recorded input, the code loads it once. Each step can still apply its own
+selection. The Manager can verify a file if the workspace recorded its version.
+
+If the file changes during a reload or a batch edit, the Manager cancels the
+update and keeps the previous results. Wait until the file has finished
+saving. Then repeat the update.
 
 Reloading a result can also update its inputs. For example, the target grid
 of an interpolation can stay the same while a recalibrated scan loses some of
@@ -114,12 +117,18 @@ Use {guilabel}`Reorder Steps…` before copying when the recorded order must cha
 step can be reused only when the target data contains compatible dimensions,
 coordinates, and metadata.
 
+When you paste a Python step from another Manager, the selected ImageTool
+supplies the primary input. Other inputs keep their recorded sources. For
+example, if the step subtracts a reference scan from a sample, paste it
+onto the new sample. Check the reference file in the step list.
+
 To continue in Python, copy the selected steps or choose {guilabel}`Copy Full Code`.
 Inspect file paths, variable names, and operation parameters before running the code.
-Code for watched data uses the watched variable name. For a file with a
-recorded version, the copied Python checks that version before it reads
-the data. If the file changed, choose {guilabel}`Reload Data` and refresh
-the result to work with the new scan.
+For a connected watch, the code can use the current notebook variable.
+After disconnection, supply the array that originally produced the result.
+For a file with a recorded version, the copied Python checks that version
+before it reads the data. To use a changed file, choose {guilabel}`Reload Data`
+on the source and {guilabel}`Refresh` on the result.
 
 To reproduce the old result, use the saved array if the Manager still has
 an independent copy. When {guilabel}`Copy Full Code` asks for a notebook
