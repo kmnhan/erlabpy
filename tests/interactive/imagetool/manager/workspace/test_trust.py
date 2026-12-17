@@ -388,6 +388,109 @@ def test_mixed_workspace_approval_follows_saved_script_locations(
         assert (capability is not None) is script_first
 
 
+def test_replay_review_follows_a_closed_script_through_native_steps(manager_context):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    data = xr.DataArray(np.arange(5.0), dims="x")
+    first = "derived = data + 1"
+    last = "out = values + 3"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=_script_source(first),
+            replay_source_data=data,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        graph = manager._operations.graph
+        source = graph.current_revision(manager._node_for_target(0).uid)
+        node = manager._node_for_target(1)
+        item = manager._lineage_controller._script_input_for_node(node, name="values")
+        manager.remove_imagetool(0)
+        spec = script(
+            ScriptCodeOperation(label="Offset", code=last),
+            start_label="Use input",
+            active_name="out",
+            primary_input="values",
+            script_inputs=(item,),
+        )
+        store = manager._provenance_revisions
+        runtime = provenance_code_trust_entries(
+            spec,
+            location_prefix="runtime",
+            input_store=store,
+            external_input_names=set(),
+        )
+        assert {entry.code for entry in runtime} == {first, last}
+        located = workspace_trust.locate_replay_code_entries(
+            store, spec, runtime, location_prefix="target/provenance"
+        )
+        (owner,) = [entry for entry in located if entry.code == first]
+        assert owner.location.startswith(f"revisions/{source}/provenance/")
+        assert owner in current_workspace_code_trust_manifest(manager).entries
+        assert {entry.execution_identity() for entry in located} == {
+            entry.execution_identity() for entry in runtime
+        }
+
+        # A live input supplies the values directly. It runs no source code.
+        live = workspace_trust.locate_replay_code_entries(
+            store,
+            spec,
+            runtime,
+            location_prefix="target/provenance",
+            skip_producer=lambda edge: edge.name == "values",
+        )
+        assert [entry.code for entry in live] == [last]
+
+
+def test_replay_review_uses_the_recorded_fit_only():
+    from erlab._provenance import ProvenanceGraph
+    from erlab._provenance._document import GraphDocument
+    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+
+    graph = ProvenanceGraph()
+    store = _ProvenanceRevisionStore()
+    store.bind_graph(graph)
+    data = xr.DataArray(np.arange(5.0), dims="x")
+    for name in ("first", "other"):
+        graph.add_source(name, data)
+        graph.adopt_application(
+            name,
+            f"{name}-fit",
+            xr.DataArray(1.0),
+            _model_fit_operation(),
+            input_role="source",
+        )
+    spec = script(
+        ScriptCodeOperation(label="Offset", code="out = values + 3"),
+        start_label="Use fit",
+        active_name="out",
+        primary_input="values",
+        script_inputs=(ScriptInput(name="values", revision_id="first-fit"),),
+    )
+    runtime = provenance_code_trust_entries(
+        spec, location_prefix="runtime", input_store=store, external_input_names=set()
+    )
+    assert len(runtime) == 2
+    located = workspace_trust.locate_replay_code_entries(
+        store, spec, runtime, location_prefix="target/provenance"
+    )
+    document = GraphDocument.capture(graph)
+    calculation = document.revisions["first-fit"].calculation
+    (owner,) = [e for e in located if e.location.startswith("operation-graph/")]
+    assert owner.location.startswith(f"operation-graph/calculations/{calculation}/")
+    assert (
+        owner
+        in workspace_code_trust_manifest(
+            {
+                "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+                "operation_graph": document.model_dump(mode="json"),
+            }
+        ).entries
+    )
+
+
 def test_workspace_review_keeps_script_signed_on_source_revision(
     tmp_path, manager_context
 ):

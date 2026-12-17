@@ -554,11 +554,26 @@ class GraphDocument(_Record):
             if isinstance(calculation, _Load):
                 yield calculation.call
 
-    def operations(self) -> Iterator[tuple[str, ToolProvenanceOperation]]:
-        """Visit each operation that can run from this document."""
+    def operations(
+        self, *, recorded: set[str] | None = None
+    ) -> Iterator[tuple[str, ToolProvenanceOperation]]:
+        """Visit all operations, or just those applied to the recorded results."""
+        selected = (
+            None
+            if recorded is None
+            else {
+                self.revisions[key].calculation
+                for key in recorded
+                if key in self.revisions
+            }
+        )
         for index, calculation in enumerate(self.calculations):
-            if isinstance(calculation, _Call):
+            if isinstance(calculation, _Call) and (
+                selected is None or index in selected
+            ):
                 yield f"calculations/{index}", calculation.operation
+        if selected is not None:
+            return
         for key, revision in self.revisions.items():
             if revision.view is not None:
                 yield f"revisions/{key}/filter", revision.view.operation

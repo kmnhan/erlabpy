@@ -354,7 +354,7 @@ class _LineageController:
         revisions = self._manager._provenance_revisions
         matching_inputs = (
             item
-            for item, _ in revisions.walk_input_producers(inputs)
+            for item in revisions.script_inputs(inputs)
             if (item.name, item.node_uid, item.node_snapshot_token, item.data_role)
             in missing
         )
@@ -1387,9 +1387,7 @@ class _LineageController:
             pending.extend(node.tool_script_inputs)
             if node.provenance_spec is not None:
                 pending.extend(node.provenance_spec.replay_inputs)
-        for item, _ in self._manager._provenance_revisions.walk_input_producers(
-            pending
-        ):
+        for item in self._manager._provenance_revisions.script_inputs(pending):
             if item.node_uid is not None:
                 sources.add(item.node_uid)
         return sources
@@ -1480,14 +1478,14 @@ class _LineageController:
             nodes.append(node)
             compact = {
                 item.producer_revision_id
-                for item, _ in self._manager._provenance_revisions.walk_input_producers(
+                for item in store.script_inputs(
                     itertools.chain(
                         node.tool_script_inputs,
                         ()
                         if node.provenance_spec is None
                         else node.provenance_spec.replay_inputs,
                     ),
-                    skip_producer=lambda item: item.producer_revision_id is not None,
+                    inline_only=True,
                 )
                 if item.producer_revision_id is not None
                 and store.has_input_producer(item)

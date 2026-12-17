@@ -670,44 +670,107 @@ class _ProvenanceRevisionStore:
             return None
         return record.provenance_spec.model_copy(deep=True).to_replay_spec()
 
-    def walk_input_producers(
+    def walk_history(
         self,
-        inputs: Iterable[ScriptInput],
+        source: str | ToolProvenanceSpec | Iterable[ScriptInput] | None,
         *,
         primary_only: bool = False,
         skip_producer: Callable[[ScriptInput], bool] | None = None,
-    ) -> Iterator[tuple[ScriptInput, ToolProvenanceSpec | None]]:
-        """Yield inputs in depth-first order and expand each shared producer once."""
-        visited: set[str] = set()
-        for root in inputs:
-            pending = [root]
-            while pending:
-                item = pending.pop()
-                if skip_producer is not None and skip_producer(item):
-                    yield item, None
+    ) -> Iterator[
+        tuple[str | None, ScriptInput | ToolProvenanceSpec | Application | FileLoad]
+    ]:
+        """Visit each step with its Manager revision, if it has one.
+
+        Inline and portable steps belong to their containing document. Live
+        inputs can replace a script input, but never a recorded operand.
+        """
+        if source is None:
+            return
+        graph = self.graph
+        visited: set[tuple[int, str, bool]] = set()
+        live = skip_producer is not None
+        pending: list[
+            tuple[str | ToolProvenanceSpec | ScriptInput, RecordedHistory | None, bool]
+        ] = []
+        if isinstance(source, str | ToolProvenanceSpec):
+            pending.append((source, None, live))
+        else:
+            pending.extend((edge, None, live) for edge in reversed(tuple(source)))
+
+        while pending:
+            item, history, live = pending.pop()
+            if isinstance(item, ScriptInput):
+                yield None, item
+                if live and skip_producer is not None and skip_producer(item):
                     continue
-                revision = item.producer_revision_id
-                if revision is not None:
-                    if revision in visited:
-                        yield item, None
-                        continue
-                    visited.add(revision)
-                if revision is not None and self.has_native_producer(revision):
-                    yield item, None
+                if key := item.producer_revision_id:
+                    pending.append((key, history, live))
+                elif nested := item.parsed_provenance_spec():
+                    pending.append((nested, history, live))
+                continue
+
+            revision = None
+            if isinstance(item, str):
+                if history is not None and item not in history.revisions:
+                    history = None
+                identity = id(history), item, live
+                if identity in visited:
                     continue
-                producer = self.input_producer(item)
-                yield item, producer
-                if producer is None or producer._recording is not None:
-                    continue
-                if primary_only:
-                    primary = producer.replay_primary_input
-                    pending.extend(
-                        edge
-                        for edge in producer.replay_inputs
-                        if edge.name == primary or len(producer.replay_inputs) == 1
-                    )
+                visited.add(identity)
+                if history is not None:
+                    producer = history.revision(item).producer
+                    owner = history.scripts.get(item)
                 else:
-                    pending.extend(reversed(producer.replay_inputs))
+                    revision = item
+                    producer = (
+                        graph.revision(item).producer
+                        if graph is not None and graph.has_producer(item)
+                        else None
+                    )
+                    record = self._records.get(item)
+                    owner = None if record is None else record.provenance_spec
+                if producer is not None:
+                    yield revision, producer
+                    if isinstance(producer, Application):
+                        parents = (
+                            producer.inputs[:1] if primary_only else producer.inputs
+                        )
+                        pending.extend(
+                            (key, history, False) for _, key in reversed(parents)
+                        )
+                    continue
+                if owner is None:
+                    continue
+                item = owner
+
+            if recording := item._recording:
+                pending.extend(
+                    (key, recording, False) for key in reversed(recording.roots)
+                )
+                continue
+            yield revision, item
+            inputs = item.replay_inputs
+            for edge in reversed(inputs):
+                if (
+                    primary_only
+                    and len(inputs) > 1
+                    and edge.name != item.replay_primary_input
+                ):
+                    continue
+                pending.append((edge, item.recorded_inputs or history, live))
+
+    def script_inputs(
+        self, inputs: Iterable[ScriptInput], *, inline_only: bool = False
+    ) -> Iterator[ScriptInput]:
+        """Visit script bindings up to the next native calculation."""
+
+        def stop(item: ScriptInput) -> bool:
+            key = item.producer_revision_id
+            return key is not None and (inline_only or self.has_native_producer(key))
+
+        for _, step in self.walk_history(inputs, skip_producer=stop):
+            if isinstance(step, ScriptInput):
+                yield step
 
     def history(
         self,
@@ -715,76 +778,19 @@ class _ProvenanceRevisionStore:
         *,
         primary_only: bool = False,
     ) -> Iterator[ToolProvenanceOperation | FileLoad | FileLoadSource]:
-        """Read each recorded step once, including the inputs to Python."""
-        if source is None:
-            return
-        graph = self.graph
-        visited: set[tuple[int, str]] = set()
-        pending: list[
-            tuple[str | ToolProvenanceSpec | ScriptInput, RecordedHistory | None]
-        ] = []
-        if isinstance(source, str | ToolProvenanceSpec):
-            pending.append((source, None))
-        else:
-            pending.extend((edge, None) for edge in reversed(tuple(source)))
-
-        while pending:
-            item, history = pending.pop()
-            if isinstance(item, ScriptInput):
-                if relative := item.parsed_source_spec():
+        """Read each recorded operation once, including the inputs to Python."""
+        for _, step in self.walk_history(source, primary_only=primary_only):
+            if isinstance(step, ScriptInput):
+                if relative := step.parsed_source_spec():
                     yield from relative.operations
-                if key := item.producer_revision_id:
-                    pending.append((key, history))
-                elif nested := item.parsed_provenance_spec():
-                    pending.append((nested, history))
-                continue
-            if isinstance(item, ToolProvenanceSpec):
-                if recording := item._recording:
-                    pending.extend(
-                        (key, recording) for key in reversed(recording.roots)
-                    )
-                    continue
-                if item.file_load_source is not None:
-                    yield item.file_load_source
-                yield from item.operations
-                inputs = item.replay_inputs
-                for edge in reversed(inputs):
-                    if (
-                        primary_only
-                        and len(inputs) > 1
-                        and edge.name != item.replay_primary_input
-                    ):
-                        continue
-                    pending.append((edge, item.recorded_inputs or history))
-                continue
-
-            # A portable revision belongs to its document, even if the Manager
-            # has since imported another result with the same identifier.
-            if history is not None and item not in history.revisions:
-                history = None
-            identity = id(history), item
-            if identity in visited:
-                continue
-            visited.add(identity)
-            if history is not None:
-                producer = history.revision(item).producer
-                owner = history.scripts.get(item)
+            elif isinstance(step, ToolProvenanceSpec):
+                if step.file_load_source is not None:
+                    yield step.file_load_source
+                yield from step.operations
+            elif isinstance(step, Application):
+                yield step.operation
             else:
-                producer = (
-                    graph.revision(item).producer
-                    if graph is not None and graph.has_producer(item)
-                    else None
-                )
-                record = self._records.get(item)
-                owner = None if record is None else record.provenance_spec
-            if isinstance(producer, Application):
-                yield producer.operation
-                parents = producer.inputs[:1] if primary_only else producer.inputs
-                pending.extend((key, history) for _, key in reversed(parents))
-            elif isinstance(producer, FileLoad):
-                yield producer
-            elif owner is not None:
-                pending.append((owner, history))
+                yield step
 
     def file_paths(
         self,

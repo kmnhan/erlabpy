@@ -11,6 +11,7 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
+from erlab._provenance import Application
 from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import ToolProvenanceSpec, parse_tool_provenance_spec
 from erlab.interactive import _persistence_constants
@@ -26,6 +27,7 @@ from erlab.interactive._saved_tools import resolve_saved_tool_class
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_code_trust_entries,
     provenance_operation_code_trust_entries,
+    provenance_operation_requires_code_trust,
 )
 
 if typing.TYPE_CHECKING:
@@ -207,17 +209,32 @@ def locate_replay_code_entries(
     requested = {entry.execution_identity() for entry in entries}
     if not requested:
         return ()
-    owners = [(location_prefix, spec)]
-    for item, producer in store.walk_input_producers(
-        spec.replay_inputs, skip_producer=skip_producer
-    ):
-        revision = item.producer_revision_id
-        if revision is not None and producer is not None:
-            owners.append((_revision_location(revision), producer))
+    programs: dict[str, ToolProvenanceSpec] = {}
+    calculations: set[str] = set()
+    for revision, step in store.walk_history(spec, skip_producer=skip_producer):
+        if revision is None:
+            continue
+        if isinstance(step, ToolProvenanceSpec):
+            programs[revision] = step
+        elif isinstance(step, Application) and provenance_operation_requires_code_trust(
+            step.operation
+        ):
+            calculations.add(revision)
+
+    # Use the same indices as the signed workspace. A pending recipe or
+    # another calculation can contain exactly the same expression.
+    graph = store.graph
+    document = (
+        GraphDocument.capture(graph) if graph is not None and calculations else None
+    )
     return tuple(
         entry
-        for prefix, owner in owners
-        for entry in provenance_code_trust_entries(owner, location_prefix=prefix)
+        for entry in (
+            *provenance_code_trust_entries(spec, location_prefix=location_prefix),
+            *_history_code_trust_entries(
+                programs.items(), document, recorded=calculations
+            ),
+        )
         if entry.execution_identity() in requested
     )
 
@@ -237,6 +254,8 @@ def _saved_revision_specs(
 def _history_code_trust_entries(
     revisions: Iterable[tuple[str, ToolProvenanceSpec | None]],
     document: GraphDocument | None,
+    *,
+    recorded: set[str] | None = None,
 ) -> Iterator[CodeTrustEntry]:
     """Keep the same signed owners and order on save, review and reopen."""
     for revision_id, spec in revisions:
@@ -245,7 +264,7 @@ def _history_code_trust_entries(
                 spec, location_prefix=_revision_location(revision_id)
             )
     if document is not None:
-        for location, operation in document.operations():
+        for location, operation in document.operations(recorded=recorded):
             yield from provenance_operation_code_trust_entries(
                 operation, location_prefix=f"operation-graph/{location}"
             )
