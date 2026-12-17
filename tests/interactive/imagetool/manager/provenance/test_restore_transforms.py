@@ -2297,6 +2297,32 @@ def test_provenance_edit_captures_follow_validation_and_adoption(
         xr.testing.assert_identical(node.current_source_data(), data + 1)
 
 
+def _add_script_with_shared_file(qtbot, manager, path, scan):
+    scan.to_netcdf(path, engine="h5netcdf")
+    open_netcdf_scans(qtbot, manager, [path])
+    source = manager._node_for_target(0)
+    inputs = tuple(
+        manager._lineage_controller._script_input_for_node(
+            source, name=name, detached_input_uid=source.uid
+        )
+        for name in ("left", "right", "again")
+    )
+    spec = script(
+        ScriptCodeOperation(label="Add", code="result = left + right + again"),
+        start_label="Add scans",
+        active_name="result",
+        primary_input="left",
+        script_inputs=inputs,
+    )
+    index = manager.add_imagetool(
+        itool(scan * 3, manager=False, execute=False),
+        provenance_spec=spec,
+        show=False,
+    )
+    node = manager._node_for_target(index)
+    return node, spec
+
+
 @pytest.mark.parametrize("export", ["manager", "standalone", "clipboard"])
 def test_script_reads_shared_recorded_file_once(
     qtbot, manager_context, tmp_path, export
@@ -2306,35 +2332,15 @@ def test_script_reads_shared_recorded_file_once(
 
     scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
     path = tmp_path / "scan.nc"
-    scan.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
-        open_netcdf_scans(qtbot, manager, [path])
-        source = manager._node_for_target(0)
-        inputs = tuple(
-            manager._lineage_controller._script_input_for_node(
-                source, name=name, detached_input_uid=source.uid
-            )
-            for name in ("left", "right", "again")
-        )
-        spec = script(
-            ScriptCodeOperation(label="Add", code="result = left + right + again"),
-            start_label="Add scans",
-            active_name="result",
-            primary_input="left",
-            script_inputs=inputs,
-        )
-        index = manager.add_imagetool(
-            itool(scan * 3, manager=False, execute=False),
-            provenance_spec=spec,
-            show=False,
-        )
-        node = manager._node_for_target(index)
+        node, spec = _add_script_with_shared_file(qtbot, manager, path, scan)
+        assert all(item.provenance_spec is None for item in spec.script_inputs)
         if export == "manager":
             graph, output = node._derivation_replay_graph()
             code = emit_replay_code(graph, output_name=output)
         else:
             if export == "clipboard":
-                select_tools(manager, [index])
+                select_tools(manager, [node.index])
                 manager._update_info()
                 (row,) = [
                     n
@@ -2368,7 +2374,69 @@ def test_script_reads_shared_recorded_file_once(
         with pytest.raises(OSError, match="changed"):
             _exec_generated_code(code, values)
         assert code.count("read_file_version(") == 1
-        assert all(item.provenance_spec is None for item in inputs)
+
+
+@pytest.mark.parametrize("portable", [False, True])
+def test_copy_script_after_file_changes(
+    qtbot, manager_context, tmp_path, monkeypatch, portable
+):
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    with manager_context() as manager:
+        node, spec = _add_script_with_shared_file(qtbot, manager, path, scan)
+        exported = node.imagetool._portable_provenance(spec)
+        key = spec.script_inputs[0].revision_id
+        if portable:
+            # The exported history contains the calculation but no array.
+            manager._remove_imagetools([node.index, 0])
+            assert not manager._operations.graph.has_revision(key)
+            index = manager.add_imagetool(
+                itool(scan * 3, manager=False, execute=False),
+                provenance_spec=exported,
+                show=False,
+            )
+            node = manager._node_for_target(index)
+        select_tools(manager, [node.index])
+        manager._update_info()
+        replacement = tmp_path / "new.nc"
+        (scan + 1).to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        assert exported.display_code() is None
+
+        copied = []
+        warnings = []
+        keys = []
+
+        def name_checkpoint(revision, reserved):
+            keys.append(revision)
+            return "original_scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_show_unavailable_replay_code_dialog",
+            lambda *_: pytest.fail("Expected a specific file recovery action"),
+        )
+        monkeypatch.setattr(
+            QtWidgets.QMessageBox,
+            "warning",
+            lambda _, title, message: warnings.append(message),
+        )
+        manager._copy_full_derivation_code()
+        if portable:
+            assert keys == copied == []
+            (warning,) = warnings
+            assert path.name in warning
+            assert "reload" in warning.lower()
+        else:
+            assert not warnings
+            assert keys == [key]
+            (code,) = copied
+            assert str(path) not in code
+            checkpoint = ToolsNamespace(manager).checkpoint(key)
+            result = _exec_generated_code(code, {"original_scan": checkpoint})
+            xr.testing.assert_identical(result[spec.active_name], scan * 3)
 
 
 def test_file_label_after_shared_history_and_python_step(

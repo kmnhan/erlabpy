@@ -3657,7 +3657,12 @@ def emit_replay_code(
             continue
         name = names[node.key]
         if node.kind == "file_load":
-            if node.payload.get("backing") is not None:
+            if (backing := node.payload.get("backing")) is not None:
+                # A name prompt can run the event loop after compilation.
+                try:
+                    backing.verify()
+                except OSError as exc:
+                    raise ReplayGraphError(str(exc)) from exc
                 versioned_files.add(name)
             if _is_extension_loader_node(node):
                 from erlab._provenance._files import _extension_loader_load_code
@@ -3690,6 +3695,12 @@ def emit_replay_code(
                 raise ReplayGraphError("File replay code does not assign its output")
             append_code(code, allowed_accesses=(), group_imports=True)
         elif node.kind in {"caller_input", "external_input"}:
+            row = node.payload.get("checkpoint")
+            if row is not None and node.key not in input_name_overrides:
+                raise ReplayGraphError(
+                    f"Supply a notebook name for checkpointed revision "
+                    f"{row.revision_id!r} (file {row.backing.path!r})."
+                )
             continue
         elif node.kind == "live_input":
             raise ReplayGraphError("Live inputs cannot be emitted as replay code")

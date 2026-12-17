@@ -41,15 +41,6 @@ if typing.TYPE_CHECKING:
 def _add_recorded_file(
     graph: ReplayGraph, revision_id: str, load: FileLoad, backing: FileVersion
 ) -> None:
-    if graph.display:
-        # This also applies when a script uses a recorded result as its input.
-        try:
-            backing.verify()
-        except OSError as exc:
-            raise ReplayGraphError(
-                f"Supply a notebook name for checkpointed revision {revision_id!r} "
-                f"(file {load.source.path!r})."
-            ) from exc
     call = load.call
     source = FileLoadSource(
         path=load.source.path,
@@ -226,6 +217,17 @@ def _add_recorded_steps(
             else:
                 raise ReplayGraphError(f"Supply the recorded input {name!r}")
         elif isinstance(producer, FileLoad) and row.backing is not None:
+            if replay.display:
+                try:
+                    row.backing.verify()
+                except OSError:
+                    # Only a caller with the original data may name this input.
+                    replay.add_node(
+                        key,
+                        "external_input",
+                        payload={"name": "checkpoint", "checkpoint": row},
+                    )
+                    continue
             _add_recorded_file(replay, key, producer, row.backing)
         elif watched_sources and revision in watched_sources:
             _add_watched_source(replay, key, watched_sources[revision])

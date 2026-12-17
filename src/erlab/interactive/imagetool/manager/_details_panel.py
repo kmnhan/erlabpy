@@ -67,6 +67,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterable
 
     from erlab._provenance._files import _LoadSourceDetails
+    from erlab._provenance._records import DataRevision
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
@@ -1847,6 +1848,24 @@ class _DetailsPanelController:
                 "Choose a distinct Python variable name.",
             )
 
+    def _recorded_input_name(self, row: DataRevision, reserved: set[str]) -> str | None:
+        """Offer the original file input only if its data survive independently."""
+        key = row.revision_id
+        graph = self._manager._operations.graph
+        if row.backing is not None and not (
+            graph.has_revision(key)
+            and graph.revision(key).backing == row.backing
+            and graph.has_independent_checkpoint(key)
+        ):
+            QtWidgets.QMessageBox.warning(
+                self._manager,
+                "Copy Full Code",
+                f"Input {row.backing.path!r} changed or is unavailable. "
+                "Restore it or reload its source and refresh this result.",
+            )
+            return None
+        return self._checkpoint_name(key, reserved)
+
     def _copy_full_derivation_code(self) -> None:
         node = (
             None
@@ -1874,19 +1893,8 @@ class _DetailsPanelController:
                     if isinstance(revision.producer, Application):
                         continue
                     if isinstance(revision.producer, FileLoad) and revision.backing:
-                        try:
+                        with contextlib.suppress(OSError):
                             revision.backing.verify()
-                        except OSError as exc:
-                            if not native.has_independent_checkpoint(
-                                revision.revision_id
-                            ):
-                                QtWidgets.QMessageBox.warning(
-                                    self._manager,
-                                    "Copy Full Code",
-                                    f"{exc} Refresh this result after Reload.",
-                                )
-                                return
-                        else:
                             continue
                     if revision.producer is None:
                         watched = self._watched_checkpoint(revision.revision_id)
@@ -1894,9 +1902,7 @@ class _DetailsPanelController:
                             watched_sources[revision.revision_id] = watched
                             reserved.add(watched[0])
                             continue
-                    checkpoint_name = self._checkpoint_name(
-                        revision.revision_id, reserved
-                    )
+                    checkpoint_name = self._recorded_input_name(revision, reserved)
                     if checkpoint_name is None:
                         return
                     names[revision.revision_id] = checkpoint_name
@@ -1973,6 +1979,22 @@ class _DetailsPanelController:
                 else:
                     source_name, load_code = load_source
             input_name_overrides[source_input_key] = source_name
+        reserved = {
+            output_name,
+            "era",
+            "xr",
+            "np",
+            *graph.reserved_names,
+            *input_name_overrides.values(),
+        }
+        for step in graph.nodes:
+            if (row := step.payload.get("checkpoint")) is None:
+                continue
+            name = self._recorded_input_name(row, reserved)
+            if name is None:
+                return
+            input_name_overrides[step.key] = name
+            reserved.add(name)
         try:
             code = emit_replay_code(
                 graph,
