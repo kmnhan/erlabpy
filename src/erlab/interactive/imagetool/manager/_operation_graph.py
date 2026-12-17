@@ -672,12 +672,9 @@ class _ManagedOperations:
                 if tool is not None:
                     preview, install_preview = self._stage_preview(node, tool, inputs)
 
-                    def install_tool(
-                        undo: ExitStack, _owner: str
-                    ) -> ToolProvenanceSpec | None:
+                    def install_tool(undo: ExitStack, _owner: str) -> None:
                         install_preview(undo)
                         capture.publish()
-                        return tool.current_provenance_spec()
 
                     self._pending_checkpoints[key] = install_tool
                     resources.callback(self._pending_checkpoints.pop, key)
@@ -1709,7 +1706,12 @@ class _ManagedOperations:
             spec = checkpoint(rollback, uid)
             if not node.is_imagetool:
                 self.revisions.adopt_result(
-                    update.revision.revision_id, update.data, spec, uid
+                    update.revision.revision_id,
+                    update.data,
+                    spec,
+                    uid,
+                    output_alias=alias,
+                    input_labels=labels,
                 )
                 self._tokens[uid] = node.snapshot_token
                 self.manager.tree_view.refresh(uid)

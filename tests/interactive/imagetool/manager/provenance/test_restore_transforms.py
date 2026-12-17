@@ -241,8 +241,12 @@ def test_adopting_transposed_file_keeps_load_history(
         application = graph.revision(graph.source_revision(node.uid)).producer
         assert isinstance(application, Application)
         ((_, original),) = application.inputs
-        assert isinstance(graph.revision(original).producer, FileLoad)
-        assert not manager._provenance_revisions.has_provenance(original)
+        load = graph.revision(original).producer
+        assert isinstance(load, FileLoad)
+        assert load.source.path == str(path)
+        # The public history resolves the virtual load directly from the graph.
+        spec = manager._provenance_revisions.copy_provenance(original)
+        assert spec.file_load_source.replay_call == load.call
         manager._set_metadata_node(node)
         row = next(
             row

@@ -167,6 +167,12 @@ against the [performance criteria](#performance-and-large-workspaces).
    duplication checks passed on each binding. Ruff, mypy and the partition
    check passed.
 
+   CI identified a duplicate description of the refreshed DerivativeTool
+   preview. The installer now publishes only the calculated values and
+   labels. A raw input needs no script lookup. The public history of a
+   transposed file resolves its original load through the graph. All three
+   cases passed locally on both bindings.
+
 ## Migration status
 
 The table separates the calculation used for execution and Python export

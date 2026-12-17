@@ -638,9 +638,9 @@ class _ProvenanceRevisionStore:
 
     def copy_provenance(self, revision_id: str) -> ToolProvenanceSpec | None:
         """Give a public reader an isolated description of the accepted calculation."""
-        spec = self.recorded_spec(revision_id)
-        if spec is not None:
-            return spec
+        graph = self.graph
+        if graph is not None and graph.has_producer(revision_id):
+            return self.recorded_spec(revision_id)
         record = self._records.get(revision_id)
         return None if record is None else copy.deepcopy(record.provenance_spec)
 

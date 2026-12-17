@@ -4561,6 +4561,8 @@ def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tm
             xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
             _assert_transform_copy(manager, output, "result", expected, monkeypatch)
         graph.refresh(uid)
+        preview = graph.current_revision(editor_id)
+        assert manager._provenance_revisions._records[preview].provenance_spec is None
         assert output.source_state == "fresh"
         expected = editor.result.T.copy(deep=True)
         _assert_transform_copy(manager, output, "result", expected, monkeypatch)
