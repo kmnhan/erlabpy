@@ -1417,6 +1417,7 @@ class ImageToolManager(_ImageToolManagerBase):
     def _register_child_node(self, node: _ManagedWindowNode) -> None:
         self._operations.observe_source(node)
         self._tool_graph.register_child(node)
+        node._sync_input_readers()
         self._dependency_tracker.note_uid(node.uid)
         self._queue_managed_node_change(
             node.uid,
@@ -1450,6 +1451,7 @@ class ImageToolManager(_ImageToolManagerBase):
         """Unregister the wrapper. The caller handles the calculation lifetime."""
         node = self._tool_graph.unregister_node(uid)
         if node is not None:
+            self._operations.graph.retain_inputs(node, ())
             if node.workspace_link_key is not None:
                 self._invalidate_workspace_link_color_cache()
             self._cancel_managed_node_change(uid)
@@ -1752,6 +1754,7 @@ class ImageToolManager(_ImageToolManagerBase):
             if update_view:
                 self.tree_view.imagetool_removed(index)
 
+            self._operations.graph.retain_inputs(wrapper, ())
             self._operations.removed(wrapper.uid)
             self._tool_graph.unregister_root(index)
             removed_uids.add(wrapper.uid)

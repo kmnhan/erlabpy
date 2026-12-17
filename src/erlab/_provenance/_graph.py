@@ -791,6 +791,18 @@ class _Publication:
     ) -> None:
         key = entry.entry_id
         source = self._visible(entry.source_revision_id, source_data)
+        if (
+            source.stored.record.producer is None
+            and self.graph._checkpoint_inputs is not None
+            and source.stored not in self.graph._readers
+        ):
+            # A window can close while a recorded script still supplies a
+            # calculation. The checkpoint then owns its own input values.
+            self.graph.retain_inputs(
+                source.stored,
+                self.graph._checkpoint_inputs(entry.source_revision_id),
+                staged=self.visible,
+            )
         displayed = self._visible(entry.revision_id, displayed_data)
         roots: tuple[_VisibleRevision | _StoredRevision, ...] = (source, displayed)
         if entry.recipe is not None and entry.recipe is not source.stored.recipe:
@@ -929,6 +941,7 @@ class ProvenanceGraph:
         plan_checkpoint: Callable[[str, bool, ExitStack | None], CheckpointStep | None]
         | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
+        checkpoint_inputs: Callable[[str], Iterable[str]] | None = None,
         source_became_stale: Callable[[str], None] | None = None,
         release_checkpoint: Callable[[str], None] | None = None,
         install: Callable[
@@ -954,13 +967,18 @@ class ProvenanceGraph:
         self._displayed: weakref.WeakValueDictionary[str, _VisibleRevision] = (
             weakref.WeakValueDictionary()
         )
-        self._readers: dict[str, _VisibleRevision] = {}
+        # An owner can be a host window or a checkpoint used by another
+        # calculation. Neither should stay alive just because it read a value.
+        self._readers: weakref.WeakKeyDictionary[
+            object, dict[str, _VisibleRevision]
+        ] = weakref.WeakKeyDictionary()
         self._followers: dict[str, dict[str, set[str]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
         self._reviewing_history = False
         self._plan_checkpoint = plan_checkpoint
         self._checkpoint_sources = checkpoint_sources
+        self._checkpoint_inputs = checkpoint_inputs
         self._source_became_stale = source_became_stale
         self._release_checkpoint = release_checkpoint
         self._schedule_auto = schedule_auto
@@ -985,7 +1003,8 @@ class ProvenanceGraph:
             for roots in self._entry_roots.values()
             for root in roots
         ]
-        pending.extend(reader.stored for reader in self._readers.values())
+        for inputs in self._readers.values():
+            pending.extend(reader.stored for reader in inputs.values())
         for roles in self._closed.values():
             pending.extend(roles.values())
         reachable: set[str] = set()
@@ -1003,7 +1022,7 @@ class ProvenanceGraph:
         return frozenset(self._checkpoint_ids_for(self.workspace_revision_ids))
 
     def _checkpoint_ids_for(self, revisions: Iterable[str]) -> Iterator[str]:
-        required = set(self._readers)
+        required = {key for inputs in self._readers.values() for key in inputs}
         for entry in self._entries.values():
             required.update((entry.source_revision_id, entry.revision_id))
         return (
@@ -1012,23 +1031,41 @@ class ProvenanceGraph:
             if key in required or self._revisions[key].record.checkpointed
         )
 
-    def retain_inputs(self, keys: Iterable[str]) -> None:
-        """Keep the exact inputs of independent readers, including their history."""
+    def retain_inputs(
+        self,
+        owner: object,
+        keys: Iterable[str],
+        *,
+        staged: Mapping[str, _VisibleRevision] | None = None,
+    ) -> None:
+        """Replace one reader's operands only after acquiring all the new values."""
         pending = {}
         for key in keys:
-            if key not in self._revisions or key in self._readers:
+            if staged is not None and key in staged:
+                pending[key] = staged[key]
+                continue
+            if key not in self._revisions or key in pending:
                 continue
             payload = self._checkpoint_payload(key)
             if payload is None:
                 payload = protected_data(self.data(key))
-            pending[key] = payload
-        for key, payload in pending.items():
-            self._readers[key] = self._hold_visible(key, payload)
+            pending[key] = self._hold_visible(key, payload)
+        if pending:
+            self._readers[owner] = pending
+        else:
+            self._readers.pop(owner, None)
 
-    def release_inputs_except(self, keys: Collection[str]) -> None:
-        """Release a reader's values when it no longer refers to the input."""
-        for key in self._readers.keys() - keys:
-            del self._readers[key]
+    def restore_inputs_on_failure(self, owner: object) -> Callable[[], None]:
+        """Keep a pending installation's exact inputs available for rollback."""
+        previous = self._readers.get(owner)
+
+        def restore() -> None:
+            if previous:
+                self._readers[owner] = previous
+            else:
+                self._readers.pop(owner, None)
+
+        return restore
 
     def __contains__(self, entry_id: str) -> bool:
         return entry_id in self._entries

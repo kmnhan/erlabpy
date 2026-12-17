@@ -354,8 +354,6 @@ class _ProvenanceRevisionStore:
             output_alias=output_alias,
             input_labels=input_labels,
         )
-        if not graph_owned:
-            self.retain_inputs(parsed_spec, primary_revision_id)
         self._records[revision_id] = record
         if protected is not None:
             self._data[revision_id] = protected
@@ -382,17 +380,17 @@ class _ProvenanceRevisionStore:
             self._data[key] = self._data[revision_id]
         return key
 
-    def retain_inputs(
-        self, spec: ToolProvenanceSpec | None, primary: str | None = None
-    ) -> None:
-        """Keep the exact operands of an independent consumer."""
+    def checkpoint_inputs(self, key: str) -> frozenset[str]:
+        """Read only independent input bindings. Native parents belong to the graph."""
+        record = self._records.get(key)
+        return frozenset() if record is None else record.input_ids()
+
+    def retain_inputs(self, owner: object, roots: Collection[str]) -> None:
+        """Let the graph retain the native values read by this binding."""
         graph = self.graph
         if graph is None:
             return
-        roots = set(_spec_revision_ids(spec))
-        if primary is not None:
-            roots.add(primary)
-        graph.retain_inputs(roots)
+        graph.retain_inputs(owner, roots)
         for key in roots:
             if (
                 key in self._records

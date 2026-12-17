@@ -2069,32 +2069,45 @@ def test_pending_workspace_reload_reason_branches(
 
 
 def test_pending_workspace_provenance_edit_materialization_failures(
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
+    manager_context, monkeypatch, tmp_path
 ) -> None:
-    with manager_context() as manager:
-        node = types.SimpleNamespace(
-            materialize_pending_workspace_payload=lambda: False
-        )
-        operation = typing.cast("ToolProvenanceOperation", types.SimpleNamespace())
-        spec = full_data()
-        data = xr.DataArray(np.arange(4), dims=("x",))
+    from erlab._provenance._operations import NormalizeOperation
 
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        uid = manager.add_imagetool_child(
+            itool(scan, manager=False, execute=False),
+            index,
+            source_spec=full_data(),
+            show=False,
+        )
+        manager.get_imagetool(uid).hide()
+        path = tmp_path / "pending.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._node_for_target(uid)
+        pending = node.pending_workspace_memory_payload
+        assert pending is not None
+        monkeypatch.setattr(
+            node, "materialize_pending_workspace_payload", lambda: False
+        )
+        editor = manager._provenance_edit_controller
+        operation = NormalizeOperation(dims=("x",), mode="min")
         with pytest.raises(RuntimeError, match="saved data"):
-            manager._provenance_edit_controller._edit_active_filter(
-                typing.cast("manager_wrapper._ManagedWindowNode", node),
-                operation,
-                imagetool_dialogs.DataFilterDialog,
+            editor._edit_active_filter(
+                node, operation, imagetool_dialogs.DataFilterDialog
             )
-        with pytest.raises(RuntimeError, match="saved data"):
-            manager._provenance_edit_controller._replace_node_data(
-                typing.cast("manager_wrapper._ManagedWindowNode", node),
-                "display",
-                data,
-                spec,
-                None,
-            )
+        with pytest.raises(RuntimeError, match="workspace"):
+            editor._validate_and_replace(node, "source", full_data(operation))
+        assert node.pending_workspace_memory_payload is pending
+        assert node.imagetool is None
+        assert node.source_spec == full_data()
 
 
 def test_manager_workspace_data_backing_snapshot_includes_pending_memory(

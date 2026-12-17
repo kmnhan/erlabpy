@@ -183,6 +183,7 @@ class _ManagedOperations:
             read_file=_read_file,
             install=self._install,
             release_checkpoint=self.revisions.release_checkpoint,
+            checkpoint_inputs=self.revisions.checkpoint_inputs,
             schedule_auto=self._schedule_auto,
             plan_checkpoint=self._plan_checkpoint,
             checkpoint_sources=lambda uid: (
@@ -234,7 +235,6 @@ class _ManagedOperations:
         for uid in self.graph.entry_ids:
             self.graph.remove_entry(uid)
         self._tokens.clear()
-        self.graph.release_inputs_except(())
         self.revisions.discard_unreachable(())
 
     @contextmanager
@@ -266,10 +266,6 @@ class _ManagedOperations:
         *,
         checkpoint_ids: Iterable[str],
     ) -> None:
-        from erlab.interactive.imagetool.manager._workspace._revisions import (
-            retained_revision_ids,
-        )
-
         open_entries = {old: node.uid for old, node in nodes.items()}
         for call in document.file_calls():
             _file_loader(call)
@@ -282,9 +278,7 @@ class _ManagedOperations:
                 revision_ids.get(key, key) for key in checkpoint_ids
             ),
             checkpoint=self.revisions._captured_data,
-            reader_ids=retained_revision_ids(
-                self.manager, include_retained_roots=False, legacy_only=True
-            ),
+            readers={node: node.input_revision_ids() for node in nodes.values()},
         )
         self._register_revisions(
             revision_ids.get(key, key) for key in document.revisions
@@ -1691,12 +1685,9 @@ class _ManagedOperations:
                             # Revert can make an intermediate result the source again.
                             self.revisions.attach_checkpoint(key, update.data)
                             rollback.callback(self.revisions.release_checkpoint, key)
-                        if key in self._pending_checkpoints:
-                            self.revisions.retain_inputs(
-                                self.manager._node_for_target(
-                                    update.entry_id
-                                ).provenance_spec
-                            )
+                        self.manager._node_for_target(
+                            update.entry_id
+                        )._sync_input_readers()
                     yield after_commit
                 except BaseException:
                     rollback.close()

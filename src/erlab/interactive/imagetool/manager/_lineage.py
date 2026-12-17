@@ -1147,6 +1147,7 @@ class _LineageController:
                 self._propagate_source_state_from_uid(node.uid, "unavailable")
                 return fail_refresh()
 
+            node._sync_input_readers()
             if updated:
                 self._propagate_source_change_from_uid(target_uid)
                 self._resume_pending_source_refreshes(target_uid)

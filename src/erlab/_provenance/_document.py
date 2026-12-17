@@ -47,7 +47,7 @@ from erlab._provenance._records import (
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     import xarray as xr
 
@@ -597,7 +597,7 @@ class GraphDocument(_Record):
         revision_ids: Mapping[str, str],
         checkpoint_ids: frozenset[str],
         checkpoint: Callable[[str], xr.DataArray],
-        reader_ids: frozenset[str] = frozenset(),
+        readers: Mapping[object, Iterable[str]] | None = None,
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
         graph._write_generation()
@@ -742,9 +742,20 @@ class GraphDocument(_Record):
                 revision(key)
                 for key in (self.entries[old].source, self.entries[old].displayed)
             )
-        for key in records.keys() & reader_ids:
-            required.add(key)
-            staged._readers[key] = staged._hold_visible(key, checkpoint)
+        owners = dict(readers or {})
+        if graph._checkpoint_inputs is not None:
+            for key, record in records.items():
+                if record.record.producer is None:
+                    owners[record] = graph._checkpoint_inputs(key)
+        for owner, inputs in owners.items():
+            pending = {
+                key: staged._hold_visible(key, checkpoint)
+                for key in inputs
+                if key in records
+            }
+            if pending:
+                staged._readers[owner] = pending
+                required.update(pending)
         if missing := required - checkpoint_ids:
             raise ValueError(
                 f"Workspace is missing graph checkpoints: {sorted(missing)}"

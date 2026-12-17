@@ -1830,11 +1830,18 @@ def test_filtered_replacement_releases_only_unclaimed_display(
         filtered = graph.current_revision(node.uid)
         assert store._captured_data(filtered).chunks is not None
         if legacy_capture:
-            store.add(
-                spec=script(
+            manager.add_imagetool(
+                itool(
+                    graph.data(filtered),
+                    manager=False,
+                    execute=False,
+                    auto_compute=False,
+                ),
+                provenance_spec=script(
                     start_label="Saved filter",
                     root_input=ScriptInput(name="data", revision_id=filtered),
-                )
+                ),
+                show=False,
             )
 
         graph.adopt_checkpoint("second", filtered, graph.data(filtered))
@@ -2443,3 +2450,136 @@ def test_rebuild_script_preserves_recorded_file_input_twice(
             spec = store.normalize_provenance(rebuilt)
             xr.testing.assert_equal(data, scan[1:3])
             assert store.has_data(spec.root_input.revision_id)
+
+
+def _double_input(manager, node):
+    return script(
+        ScriptCodeOperation(label="Double", code="result = data * 2"),
+        start_label="Double",
+        active_name="result",
+        primary_input="data",
+        script_inputs=(
+            manager._lineage_controller._script_input_for_node(node, name="data"),
+        ),
+    )
+
+
+def _reopen_hidden(manager, path, *nodes):
+    uids = [node.uid for node in nodes]
+    for node in nodes:
+        node.imagetool.hide()
+    workspace = manager._workspace_controller
+    workspace.saving._save_workspace_document(path)
+    assert workspace.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    restored = [manager._node_for_target(uid) for uid in uids]
+    assert all(node.imagetool is None for node in restored)
+    return restored
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_script_rebinding_releases_only_the_last_reader(
+    manager_context, tmp_path, reopen, monkeypatch
+):
+    import gc
+    import weakref
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
+        graph = manager._operations.graph
+        source = manager._node_for_target(1)
+        store = manager._provenance_revisions
+        readers = [
+            manager._node_for_target(
+                manager.add_imagetool(
+                    itool((scan + 1) * 2, manager=False, execute=False), show=False
+                )
+            )
+            for _ in range(2)
+        ]
+
+        first = graph.current_revision(source.uid)
+        for reader in readers:
+            reader.set_displayed_provenance(
+                _double_input(manager, source), advance_snapshot=False
+            )
+        if reopen:
+            source, *readers = _reopen_hidden(
+                manager, tmp_path / "readers.itws", source, *readers
+            )
+            graph = manager._operations.graph
+            store = manager._provenance_revisions
+            assert first not in store._data
+        old = []
+        for n in range(6):
+            tools[0].replace(scan + n + 1)
+            assert manager._operations.update(source.uid)
+            readers[0].set_displayed_provenance(
+                _double_input(manager, source), advance_snapshot=False
+            )
+            key = graph.current_revision(source.uid)
+            old.append(weakref.ref(store._data[key]))
+        gc.collect()
+        xr.testing.assert_equal(store.resolve_data(first), scan + 1)
+        assert all(ref() is None for ref in old[:-1])
+        # A rejected edit must not drop the last reference to the old input.
+        second = readers[1]
+        replace = second.replace_with_detached_data
+
+        def reject(*args, **kwargs):
+            replace(*args, **kwargs)
+            raise RuntimeError("rejected edit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(second, "replace_with_detached_data", reject)
+            with pytest.raises(RuntimeError, match="rejected edit"):
+                manager._provenance_edit_controller._validate_and_replace(
+                    second, "display", _double_input(manager, source)
+                )
+        assert second.provenance_spec.replay_inputs[0].revision_id == first
+        xr.testing.assert_equal(store.resolve_data(first), scan + 1)
+        second.set_displayed_provenance(None, advance_snapshot=False)
+        gc.collect()
+        assert not store.has_data(first)
+        assert old[-1]() is not None
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_closed_script_keeps_native_inputs_until_its_last_result_closes(
+    manager_context, tmp_path, reopen
+):
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
+        source = manager._node_for_target(1)
+        spec = _double_input(manager, source)
+        manager.add_imagetool(
+            itool((scan + 1) * 2, manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        tools.itool(tools[2] + 3, manager=True, execute=False)
+        result = manager._node_for_target(3)
+        scan = scan + 10
+        tools[0].replace(scan)
+        assert manager._operations.update(result.uid)
+        xr.testing.assert_equal(result.current_public_data(), (scan + 1) * 2 + 3)
+        first = manager._operations.graph.current_revision(source.uid)
+        for index in (2, 1, 0):
+            manager.remove_imagetool(index)
+        if reopen:
+            (result,) = _reopen_hidden(manager, tmp_path / "closed.itws", result)
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        assert graph.has_revision(first)
+        assert first in graph.checkpoint_ids
+        xr.testing.assert_equal(store.resolve_data(first), scan + 1)
+        manager.remove_imagetool(result.index)
+        assert not graph.has_revision(first)
+        assert not store.has_data(first)

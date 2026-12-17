@@ -5166,11 +5166,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         elif primary_input is not None:
             raise ValueError("primary_input requires at least one script input")
 
+        # Restoring the accepted inputs can still discard a pending result.
+        changed = (
+            self._pending_input_transaction is not None
+            or normalized != self._script_inputs
+            or primary_input != self._primary_input
+        )
         self._discard_input_transaction()
         self._source_refresh_rerun_requested = False
-        changed = (
-            normalized != self._script_inputs or primary_input != self._primary_input
-        )
         with self._coalesce_provenance_changes():
             self._script_inputs = normalized
             self._primary_input = primary_input

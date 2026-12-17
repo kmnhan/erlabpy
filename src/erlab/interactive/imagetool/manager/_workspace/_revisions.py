@@ -26,7 +26,6 @@ from erlab.interactive.imagetool.manager._revisions import (
     _ProvenanceRevisionStore,
     _RevisionCheckpoint,
     _RevisionCheckpointSource,
-    _script_input_revision_ids,
     _spec_revision_ids,
     _transform_output_alias,
 )
@@ -116,23 +115,19 @@ def retained_revision_ids(
     )
     graph = manager._operations.graph if legacy_only else None
     for node in manager._tool_graph.nodes.values():
-        if node._legacy_source_history_id is not None:
-            ids.add(node._legacy_source_history_id)
-        ids.update(_spec_revision_ids(node.source_spec))
-        ids.update(_script_input_revision_ids(node.active_tool_script_inputs))
+        ids.update(node.input_revision_ids())
         # An independent reader can require an array that the graph can replay.
         if graph is not None and node.is_imagetool and node.uid in graph:
             source = graph.source_revision(node.uid)
             if not graph.has_producer(source):
                 ids.add(source)
-                ids.update(_spec_revision_ids(node.persistence_provenance_spec))
             continue
         ids.update(node.active_revision_ids())
         key = manager._operations.current_history(node) if node.is_imagetool else None
-        if key is None:
-            ids.update(_spec_revision_ids(node.passive_displayed_provenance_spec))
-        else:
+        if key is not None:
             ids.update(manager._provenance_revisions.input_ids(key))
+        elif not node.is_imagetool:
+            ids.update(_spec_revision_ids(node.passive_displayed_provenance_spec))
     return frozenset(ids)
 
 

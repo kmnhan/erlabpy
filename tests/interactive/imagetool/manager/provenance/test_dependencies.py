@@ -9422,8 +9422,9 @@ def test_rebuilt_tool_input_captures_follow_adoption(
 
 
 @pytest.mark.parametrize("outcome", ["accept", "abort", "replace", "close"])
+@pytest.mark.parametrize("native", [False, True])
 def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
-    qtbot, manager_context, tmp_path, outcome: str
+    manager_context, tmp_path, outcome: str, native: bool
 ) -> None:
     from erlab.interactive.imagetool.manager._workspace._revisions import (
         retained_revision_ids,
@@ -9447,6 +9448,8 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
             for _ in range(2)
         ]
         source = manager._node_for_target(source_index)
+        if native:
+            manager._operations.observe(source)
         tool = _DeferredDisplayedInputTool(data, data_role="displayed")
         target_uid = manager.add_childtool(
             tool, script_inputs={"data": source_index}, show=False
@@ -9467,6 +9470,8 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
             GaussianFilterOperation(sigma={"x": 1.5}), emit_edited=True
         )
         assert source.revision_id_for_role("displayed") != captured
+        graph = manager._operations.graph
+        assert (captured in graph.checkpoint_ids) is native
         assert captured in retained_revision_ids(manager)
         manager.remove_imagetool(unrelated)
         assert manager._provenance_revisions.has_data(captured)
@@ -9497,6 +9502,9 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
             else:
                 assert tool.close()
             assert captured not in retained_revision_ids(manager)
+            assert captured not in graph.checkpoint_ids
+            if native:
+                assert not manager._provenance_revisions.has_data(captured)
             assert tool.script_inputs == accepted_inputs
         assert tool._input_state().pending is None
         assert not tool._source_refresh_deferred
