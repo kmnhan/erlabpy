@@ -845,15 +845,15 @@ def test_publication_does_not_retain_a_second_recipe(manager_context):
             output_name="thinned",
         )
         key = operations.graph.current_revision(result)
-        assert store._records[key].provenance_spec is None
-        assert store.get(key).provenance_spec.operations == (thin,)
+        assert store.get(key).provenance_spec is None
+        assert operations.graph.revision(key).producer.operation == thin
         xr.testing.assert_identical(store.resolve_data(key), scan.thin(x=2))
         source.slicer_area.replace_source_data(scan + 1)
         operations.update(result)
         assert key not in store
         updated = operations.graph.current_revision(result)
-        assert store._records[updated].provenance_spec is None
-        assert store.get(updated).provenance_spec.operations == (thin,)
+        assert store.get(updated).provenance_spec is None
+        assert operations.graph.revision(updated).producer.operation == thin
 
 
 def test_completed_save_does_not_restore_released_refresh_checkpoint():

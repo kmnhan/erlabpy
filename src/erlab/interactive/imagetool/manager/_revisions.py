@@ -511,10 +511,9 @@ class _ProvenanceRevisionStore:
             del self._retained_roots[token]
 
     def get(self, revision_id: str) -> _ProvenanceRevision | None:
+        """Return stored checkpoint metadata without describing a graph operation."""
         record = self._records.get(revision_id)
-        if record is None:
-            return None
-        return replace(record, provenance_spec=self.copy_provenance(revision_id))
+        return None if record is None else record.snapshot()
 
     def fork_sources(self, keys: Iterable[str]) -> dict[str, _ProvenanceRevision]:
         """Get the metadata to copy. Virtual steps exist only in the graph."""
@@ -665,10 +664,10 @@ class _ProvenanceRevisionStore:
             return item.parsed_provenance_spec()
         if self.has_native_producer(key):
             return None
-        record = self._records.get(key)
+        record = self.get(key)
         if record is None or record.provenance_spec is None:
             return None
-        return record.provenance_spec.model_copy(deep=True).to_replay_spec()
+        return record.provenance_spec.to_replay_spec()
 
     def walk_history(
         self,

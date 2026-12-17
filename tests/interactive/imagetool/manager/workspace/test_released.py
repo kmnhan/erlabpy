@@ -161,12 +161,13 @@ def test_selected_import_of_migrated_duplicate_keeps_its_own_sources(
                 key = graph.source_revision(node.uid)
                 assert node.current_revision_id == key
                 assert store.get(key).source_owner_uid == node.uid
-            record = store.get(graph.current_revision(result.uid))
-            source, target = record.provenance_spec.replay_inputs
-            assert source.node_uid == child.uid
-            assert target.node_uid not in manager._tool_graph.nodes
-            assert store.get(target.revision_id).source_owner_uid == target.node_uid
-            assert graph.followed_entries(result.uid) == {child.uid, target.node_uid}
+            application = graph.revision(graph.current_revision(result.uid)).producer
+            (source, source_id), (target, target_id) = application.recorded_inputs()
+            assert source.entry_id == child.uid
+            assert source_id == graph.current_revision(child.uid)
+            assert target.entry_id not in manager._tool_graph.nodes
+            assert store.get(target_id).source_owner_uid == target.entry_id
+            assert graph.followed_entries(result.uid) == {child.uid, target.entry_id}
             controller.saving._save_workspace_document(combined)
             graph = _open(manager, combined)
 

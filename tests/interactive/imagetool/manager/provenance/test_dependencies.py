@@ -5415,11 +5415,8 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
             result = graph.revision(view.inputs[0][1])
             assert result.checkpointed
             store = manager._provenance_revisions
-            assert store._records[result.revision_id].provenance_spec is None
+            assert store.get(result.revision_id).provenance_spec is None
             operation = result.producer.operation
-            assert store.get(result.revision_id).provenance_spec.operations == (
-                operation,
-            )
             assert isinstance(operation, RemoveMeshOperation)
             assert (operation.output, operation.method) == (name, method)
             before = len(calls)

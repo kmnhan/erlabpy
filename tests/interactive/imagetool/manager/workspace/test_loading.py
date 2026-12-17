@@ -5303,9 +5303,11 @@ def test_imported_replacement_history_follows_the_imported_scan(
         history = aggregate.provenance_spec
         manager.get_imagetool(3)
         assert aggregate.displayed_provenance_spec == history
-        thin_id = history.replay_inputs[0].producer_revision_id
-        thin = manager._provenance_revisions.get(thin_id)
-        assert thin.provenance_spec.replay_inputs[0].node_uid == imported.uid
+        graph = manager._operations.graph
+        applied = graph.revision(graph.current_revision(aggregate.uid)).producer
+        ((_, thin_id),) = applied.inputs
+        thin = graph.revision(thin_id).producer
+        assert thin.origin("data").entry_id == imported.uid
 
         manager.get_imagetool(2).slicer_area.replace_source_data(scan + 10)
         manager._operations.graph.refresh(aggregate.uid)

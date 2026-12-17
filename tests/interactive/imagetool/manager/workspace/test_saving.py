@@ -792,7 +792,7 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         assert graph.is_virtual(filtered)
         assert not store.has_data(filtered)
         assert store.recorded_spec(filtered).operations == (normalize,)
-        assert store._records[filtered].provenance_spec is None
+        assert store.get(filtered).provenance_spec is None
 
         # Import must leave the original filter under graph ownership.
         manifest = _current_workspace_manifest(path)
@@ -831,8 +831,8 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         last = graph.source_revision(uid)
         first = graph.revision(last).producer.inputs[0][1]
         applied = graph._revisions[first].record.producer
-        assert store._records[first].provenance_spec is None
-        assert store._records[last].provenance_spec is None
+        assert store.get(first).provenance_spec is None
+        assert store.get(last).provenance_spec is None
         steps, _ = graph.history_block(last)
         assert len(steps) == (2 if grouped else 1)
         # Collect the same input IDs without rebuilding the displayed recipe.

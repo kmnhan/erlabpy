@@ -1496,7 +1496,7 @@ def test_native_history_is_read_from_the_recorded_revision(
         parent = result.inputs[0][1]
         assert node._provenance_spec is None
         for revision in (key, parent):
-            assert store._records[revision].provenance_spec is None
+            assert store.get(revision).provenance_spec is None
         spec = node.provenance_spec
         assert spec.operations == (result.operation,)
         assert spec.replay_inputs[0].revision_id == parent
