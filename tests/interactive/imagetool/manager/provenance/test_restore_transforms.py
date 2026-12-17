@@ -2122,6 +2122,13 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         select_child_tool(manager, child_uid)
         manager._update_info()
         assert metadata_detail_map(manager) == {}
+        # Both windows now contain replacement data with no calculation steps.
+        assert metadata_derivation_texts(manager) == []
+        assert manager._build_metadata_derivation_menu() is None
+
+        # Only the detached result still has the two Aggregate steps.
+        select_tools(manager, [1])
+        manager._update_info()
         assert manager.metadata_derivation_list.topLevelItemCount() == 1
         assert manager.metadata_derivation_list.topLevelItem(0).isDisabled()
         menu = manager._build_metadata_derivation_menu()
