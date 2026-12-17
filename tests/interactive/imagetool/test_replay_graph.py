@@ -6796,7 +6796,6 @@ def test_recorded_code_requires_the_applied_extension_version(
         return _emit_recorded_lineage(
             graph.recorded_lineage(revision),
             output_name="scan",
-            verify_file=lambda _revision: data_path.read_text() == "5",
         )
 
     code = copy_code()

@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 
 import xarray as xr
 
+from erlab._provenance import Application, FileLoad
 from erlab._provenance._checkpoint import (
     FileVersion,
     _copy_checkpoint_metadata,
@@ -20,8 +21,9 @@ from erlab._provenance._checkpoint import (
 )
 from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import is_unary_group
+from erlab._provenance._graph import is_unary_group, recorded_ancestry
 from erlab._provenance._model import (
+    FileLoadSource,
     ReplayStep,
     ScriptInput,
     ToolProvenanceSpec,
@@ -132,7 +134,10 @@ class _BoundProvenanceRevision:
 def _spec_revision_ids(spec: ToolProvenanceSpec | None) -> frozenset[str]:
     if spec is None or spec._recording is not None:
         return frozenset()
-    return _script_input_revision_ids(spec.replay_inputs)
+    ids = _script_input_revision_ids(spec.replay_inputs)
+    if spec.recorded_inputs is not None:
+        return ids.difference(spec.recorded_inputs.roots)
+    return ids
 
 
 def _remap_provenance_revision_ids(
@@ -626,12 +631,12 @@ class _ProvenanceRevisionStore:
             deep=True,
         )
 
-    def has_provenance(self, revision_id: str) -> bool:
+    def has_native_producer(self, revision_id: str) -> bool:
         graph = self.graph
-        if graph is not None and (
-            graph.history_output_name(revision_id) is not None
-            or graph.recorded_load(revision_id) is not None
-        ):
+        return graph is not None and graph.has_producer(revision_id)
+
+    def has_provenance(self, revision_id: str) -> bool:
+        if self.has_native_producer(revision_id):
             return True
         record = self._records.get(revision_id)
         return record is not None and record.provenance_spec is not None
@@ -656,18 +661,22 @@ class _ProvenanceRevisionStore:
         )
 
     def input_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None:
-        """Read the recorded producer from this store or a portable input."""
+        """Read an authored program. Native inputs use the graph directly."""
         key = item.producer_revision_id
         if key is None:
             return item.parsed_provenance_spec()
-        producer = self.copy_provenance(key)
-        return None if producer is None else producer.to_replay_spec()
+        if self.has_native_producer(key):
+            return None
+        record = self._records.get(key)
+        if record is None or record.provenance_spec is None:
+            return None
+        return record.provenance_spec.model_copy(deep=True).to_replay_spec()
 
     def walk_input_producers(
         self,
         inputs: Iterable[ScriptInput],
         *,
-        stop_at_file: bool = False,
+        primary_only: bool = False,
         skip_producer: Callable[[ScriptInput], bool] | None = None,
     ) -> Iterator[tuple[ScriptInput, ToolProvenanceSpec | None]]:
         """Yield inputs in depth-first order and expand each shared producer once."""
@@ -685,21 +694,94 @@ class _ProvenanceRevisionStore:
                         yield item, None
                         continue
                     visited.add(revision)
+                if revision is not None and self.has_native_producer(revision):
+                    yield item, None
+                    continue
                 producer = self.input_producer(item)
                 yield item, producer
-                if producer is not None and (
-                    not stop_at_file or producer.file_load_source is None
-                ):
+                if producer is None or producer._recording is not None:
+                    continue
+                if primary_only:
+                    primary = producer.replay_primary_input
+                    pending.extend(
+                        edge
+                        for edge in producer.replay_inputs
+                        if edge.name == primary or len(producer.replay_inputs) == 1
+                    )
+                else:
                     pending.extend(reversed(producer.replay_inputs))
 
-    def resolve_input(self, item: ScriptInput) -> ScriptInput:
-        """Look up one reference for a reader of legacy input specifications."""
-        if (
-            item.producer_revision_id is None
-            or (spec := self.input_producer(item)) is None
+    def history(
+        self,
+        source: str | ToolProvenanceSpec | Iterable[ScriptInput] | None,
+        *,
+        primary_only: bool = False,
+    ) -> Iterator[ToolProvenanceOperation | FileLoad | FileLoadSource]:
+        """Read each recorded step once, including the inputs to Python."""
+        if source is None:
+            return
+        roots: dict[str, None] = {}
+        inputs: Iterable[ScriptInput] = ()
+        recordings: list[RecordedHistory] = []
+
+        def steps(
+            spec: ToolProvenanceSpec,
+        ) -> Iterator[ToolProvenanceOperation | FileLoadSource]:
+            if spec.recorded_inputs is not None:
+                recordings.append(spec.recorded_inputs)
+            if recording := spec._recording:
+                recordings.append(recording)
+                return
+            if spec.file_load_source is not None:
+                yield spec.file_load_source
+            yield from spec.operations
+
+        if isinstance(source, str):
+            roots[source] = None
+        elif isinstance(source, ToolProvenanceSpec):
+            yield from steps(source)
+            if source._recording is None:
+                inputs = source.replay_inputs
+        else:
+            inputs = source
+        for edge, producer in self.walk_input_producers(
+            inputs, primary_only=primary_only
         ):
-            return item
-        return item.model_copy(update={"provenance_spec": spec.model_dump(mode="json")})
+            if relative := edge.parsed_source_spec():
+                yield from relative.operations
+            if producer is not None:
+                yield from steps(producer)
+            elif (
+                key := edge.producer_revision_id
+            ) is not None and self.has_native_producer(key):
+                roots[key] = None
+
+        graph = self.graph
+        groups = [
+            recorded_ancestry(
+                history.roots, history.revision, primary_only=primary_only
+            )
+            for history in recordings
+        ]
+        if graph is not None and roots:
+            groups.append(graph.recorded_revisions(roots, primary_only=primary_only))
+        for row in itertools.chain.from_iterable(groups):
+            if isinstance(row.producer, Application):
+                yield row.producer.operation
+            elif isinstance(row.producer, FileLoad):
+                yield row.producer
+
+    def file_paths(
+        self,
+        source: str | ToolProvenanceSpec | Iterable[ScriptInput] | None,
+        *,
+        primary_only: bool = False,
+    ) -> Iterator[str]:
+        for step in self.history(source, primary_only=primary_only):
+            if isinstance(step, FileLoad):
+                yield step.source.path
+            elif isinstance(step, FileLoadSource):
+                yield step.path
 
     def set_input_labels(self, key: str, labels: _InputLabels, *, owner: str) -> None:
         """Name the external operands of a calculation imported from a release."""
@@ -749,58 +831,60 @@ class _ProvenanceRevisionStore:
         )
 
     def input_history(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        """Expose one block with its input labels to the public step editor."""
+        if (key := item.producer_revision_id) is not None and self.has_native_producer(
+            key
+        ):
+            return item.resolved_provenance_spec(lambda _: self.recorded_spec(key))
         return item.resolved_provenance_spec(self.input_producer)
 
     def recorded_history(self, roots: Mapping[str, str]) -> RecordedHistory:
         graph = self.graph
         if graph is None:
             raise ValueError("The operation graph is unavailable")
-        rows = graph.recorded_revisions(roots)
-        names = {}
-        for row in rows:
-            labels = self.input_labels(row.revision_id)
+        history = RecordedHistory.from_graph(graph, roots)
+        for key, row in history.revisions.items():
+            if row.calculation is None:
+                record = self._records.get(key)
+                source = None if record is None else record.provenance_spec
+                if (
+                    source is not None
+                    and source.kind in {"file", "script"}
+                    and source._recording is None
+                ):
+                    history.scripts[key] = self.portable_spec(source).model_copy(
+                        deep=True
+                    )
+            labels = self.input_labels(key)
             if labels:
-                names[row.revision_id] = {
+                history.input_names[key] = {
                     slot: label.name for slot, label in labels if label.name != slot
                 }
-        return RecordedHistory.capture(rows, roots, input_names=names)
+        return history
 
-    def portable_spec(
-        self,
-        spec: ToolProvenanceSpec,
-        *,
-        recorded_inputs: dict[str, str] | None = None,
-    ) -> ToolProvenanceSpec:
-        """Include referenced producers for a consumer outside this revision store."""
-        graph = self.graph
+    def portable_spec(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+        """Export scripts with a single table of all referenced native results."""
+        roots: dict[str, str] = {}
 
         def expand(
             current: ToolProvenanceSpec, path: frozenset[str]
         ) -> ToolProvenanceSpec:
-            if current._recording is not None:
+            if current._recording is not None or current.recorded_inputs is not None:
                 return current
             inputs = []
             for item in current.replay_inputs:
                 revision = item.producer_revision_id
                 if revision is not None and revision in path:
                     raise ValueError("Cycle in recorded input provenance")
-                if (
-                    revision is not None
-                    and graph is not None
-                    and graph.has_producer(revision)
-                ):
-                    name = self.output_name(revision)
-                    if recorded_inputs is not None:
-                        recorded_inputs[revision] = name
-                        inputs.append(item)
-                        continue
-                    producer = self.recorded_history({revision: name}).as_spec()
-                else:
-                    producer = self.input_producer(item)
-                    if producer is not None:
-                        producer = expand(
-                            producer, path if revision is None else path | {revision}
-                        )
+                if revision is not None and self.has_native_producer(revision):
+                    roots[revision] = self.output_name(revision)
+                    inputs.append(item)
+                    continue
+                producer = self.input_producer(item)
+                if producer is not None:
+                    producer = expand(
+                        producer, path if revision is None else path | {revision}
+                    )
                 inputs.append(
                     item.model_copy(
                         update={
@@ -812,7 +896,12 @@ class _ProvenanceRevisionStore:
                 )
             return current.with_replay_inputs(inputs) if inputs else current
 
-        return expand(spec, frozenset())
+        portable = expand(spec, frozenset())
+        if not roots:
+            return portable
+        return portable.model_copy(
+            update={"recorded_inputs": self.recorded_history(roots)}
+        )
 
     def has_data(self, revision_id: str) -> bool:
         record = self._records.get(revision_id)

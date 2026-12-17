@@ -510,7 +510,7 @@ class _ManagedOperations:
         if tool is None or node.source_spec is not None:
             return False
         spec = tool._provenance_spec
-        if spec is None or (history := spec._recording) is None:
+        if spec is None or (history := spec._recording) is None or history.scripts:
             return False
         (root,) = history.roots
         lineage = history.lineage(root)

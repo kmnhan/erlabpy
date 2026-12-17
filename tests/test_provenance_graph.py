@@ -1684,8 +1684,7 @@ def test_auto_failure_is_isolated_and_retried_on_next_change(graph):
 
 
 def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_graph):
-    import hashlib
-
+    from erlab._provenance import FileVersion
     from erlab._provenance._operations import ConcatOperation, IselOperation
     from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
     from erlab.interactive.imagetool._provenance._recorded_code import (
@@ -1693,8 +1692,14 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
     )
 
     graph, path, load, reads = file_graph
-    original_hash = hashlib.sha256(path.read_bytes()).digest()
-    f0 = graph.derive("F", load)
+    f0 = "original"
+    graph.adopt_checkpoint(
+        "F",
+        f0,
+        xr.load_dataarray(path, **load.call.kwargs),
+        file_load=load,
+        backing=FileVersion.capture(path),
+    )
     a0 = graph.add_source("A", xr.DataArray([10, 20]))
     b0 = graph.derive(
         "B",
@@ -1713,22 +1718,15 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
     assert graph.is_stale("C")
     assert [node.revision_id for node in graph.recorded_lineage(c0)] == [f0, a0, b0, c0]
 
-    def verified(node):
-        return (
-            node.revision_id == f0
-            and hashlib.sha256(path.read_bytes()).digest() == original_hash
-        )
-
     code = _emit_recorded_lineage(
         graph.recorded_lineage(c0),
         output_name="cut",
         source_names={a0: "sample"},
-        verify_file=verified,
     )
     namespace = {"sample": graph.data(a0)}
     exec(code, namespace)  # noqa: S102
     xr.testing.assert_identical(namespace["cut"], graph.data(c0))
-    assert len(reads) == 1
+    assert not reads
 
     xr.DataArray([100, 200]).to_netcdf(path, engine="h5netcdf")
     with pytest.raises(OSError, match="has changed"):
@@ -1738,7 +1736,6 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
             graph.recorded_lineage(c0),
             output_name="cut",
             source_names={a0: "sample"},
-            verify_file=verified,
         )
     # The historical Python still works when the original file is gone.
     path.unlink()
@@ -1749,7 +1746,6 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
             graph.recorded_lineage(c0),
             output_name="cut",
             source_names={a0: "sample"},
-            verify_file=verified,
         )
     code = _emit_recorded_lineage(
         graph.recorded_lineage(c0),
@@ -2783,7 +2779,6 @@ def test_versioned_copy_keeps_unchunked_selected_variable_and_cast_lazy(
     code = _emit_recorded_lineage(
         graph.recorded_lineage("original"),
         output_name="measured",
-        verify_file=lambda _: True,
     )
     assert "measured = erlab.io.read_file_version(\n" in code
     assert "\n    xarray.open_dataset," in code
@@ -2856,7 +2851,6 @@ def test_recorded_file_code_distinguishes_none_and_tuple_variable_keys(
             _emit_recorded_lineage(
                 graph.recorded_lineage(entry),
                 output_name="measured",
-                verify_file=lambda _: True,
             )
         )
     monkeypatch.setattr(xr, "open_dataset", restore_keys)
@@ -2957,7 +2951,6 @@ def test_xarray_loader_does_not_pin_only_the_container_of_multifile_data(
         _emit_recorded_lineage(
             graph.recorded_lineage("old_file"),
             output_name="sample",
-            verify_file=lambda _: True,
         )
     code = _emit_recorded_lineage(
         graph.recorded_lineage("old_file"),

@@ -16,7 +16,6 @@ import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad
-from erlab._provenance._document import RecordedHistory
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -145,9 +144,6 @@ def _provenance_step_clipboard_payload(
                 return None
             if source_manager_id is not None and not isinstance(source_manager_id, str):
                 return None
-            if version == 4 and payload.get("recorded_inputs") is not None:
-                history = RecordedHistory.model_validate(payload["recorded_inputs"])
-                spec = history.bind_inputs(spec)
             result = _ProvenanceStepsClipboardPayload(spec, source_manager_id)
             return result if result.steps else None
         if version == 1:
@@ -1371,7 +1367,7 @@ class _DetailsPanelController:
             return (
                 selected_provenance_code(
                     scopes,
-                    input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                    input_store=self._manager._provenance_revisions,
                 )
                 or None
             )
@@ -1637,18 +1633,12 @@ class _DetailsPanelController:
             erlab.interactive.utils.copy_to_clipboard(code)
             return
         revisions = self._manager._provenance_revisions
-        roots: dict[str, str] = {}
-        spec = revisions.portable_spec(payload.spec, recorded_inputs=roots)
+        spec = revisions.portable_spec(payload.spec)
         payload_text = json.dumps(
             {
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
                 "version": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
                 "provenance_spec": spec.model_dump(mode="json"),
-                "recorded_inputs": revisions.recorded_history(roots).model_dump(
-                    mode="json"
-                )
-                if roots
-                else None,
                 "source_manager_id": payload.source_manager_id,
             },
             separators=(",", ":"),
@@ -1720,7 +1710,7 @@ class _DetailsPanelController:
                 script_inputs_code(
                     (script_input,),
                     display=True,
-                    input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                    input_store=self._manager._provenance_revisions,
                 )
             except ReplayGraphError:
                 continue
@@ -1932,7 +1922,6 @@ class _DetailsPanelController:
                             revision_id: spec
                             for revision_id, (_, spec) in watched_sources.items()
                         },
-                        verify_file=lambda revision: revision.backing is not None,
                     )
                 except ReplayGraphError as exc:
                     QtWidgets.QMessageBox.warning(

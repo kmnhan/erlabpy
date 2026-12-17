@@ -3293,7 +3293,7 @@ def test_unsigned_structured_concat_preserves_input_code_trust(
         entries = provenance_code_trust_entries(
             provenance,
             location_prefix="runtime",
-            input_provenance_resolver=manager._provenance_revisions.input_producer,
+            input_store=manager._provenance_revisions,
         )
         assert bool(entries) is upstream_code
         assert all(entry.code == source_code for entry in entries)
@@ -3320,7 +3320,7 @@ def test_unsigned_structured_concat_preserves_input_code_trust(
             entries = provenance_code_trust_entries(
                 target.provenance_spec,
                 location_prefix="runtime",
-                input_provenance_resolver=manager._provenance_revisions.input_producer,
+                input_store=manager._provenance_revisions,
             )
             assert entries
             assert target.slicer_area._stored_code_authorizer(entries) is None
@@ -3582,7 +3582,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
         runtime = provenance_code_trust_entries(
             node.provenance_spec,
             location_prefix="runtime",
-            input_provenance_resolver=manager._provenance_revisions.input_producer,
+            input_store=manager._provenance_revisions,
         )
         assert bool(runtime) is (capture != "concat-new")
         assert all(entry.code == source_code for entry in runtime)
@@ -3593,7 +3593,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
             entries = provenance_code_trust_entries(
                 record.provenance_spec,
                 location_prefix=f"revisions/{revision_id}/provenance",
-                input_provenance_resolver=manager._provenance_revisions.input_producer,
+                input_store=manager._provenance_revisions,
             )
             assert entries
             assert (
@@ -3767,7 +3767,7 @@ def test_owned_capture_keeps_partial_approval_at_its_source(
             runtime = provenance_code_trust_entries(
                 node.provenance_spec,
                 location_prefix="runtime",
-                input_provenance_resolver=manager._provenance_revisions.input_producer,
+                input_store=manager._provenance_revisions,
             )
             assert runtime
             assert (node.slicer_area._stored_code_authorizer(runtime) is not None) is (

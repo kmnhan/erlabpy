@@ -116,6 +116,7 @@ from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
     _ProvenanceReorderListModel,
     _ProvenanceReorderListView,
 )
+from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
@@ -170,9 +171,7 @@ def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tm
             manager_source_labels.script_input_source_label(manager, edges[0])
             == path.name
         )
-        resolve = Mock(wraps=store.input_producer)
-        graph, output = spec._generated_replay_graph(input_provenance_resolver=resolve)
-        assert resolve.call_count == 1
+        graph, output = spec._generated_replay_graph(input_store=store)
         code = emit_replay_code(
             graph,
             output_name=output,
@@ -3472,7 +3471,10 @@ def test_source_label_closed_input_retention(retained: bool) -> None:
 def test_source_label_nested_recorded_file_without_disk_access(
     node_uid: str | None, monkeypatch
 ) -> None:
-    manager = types.SimpleNamespace(_tool_graph=types.SimpleNamespace(nodes={}))
+    manager = types.SimpleNamespace(
+        _tool_graph=types.SimpleNamespace(nodes={}),
+        _provenance_revisions=_ProvenanceRevisionStore(),
+    )
     file_spec = _manager_replay_file_spec(pathlib.Path("/absent/source/scan.h5"))
     nested = script(
         start_label="Run script",
@@ -3500,12 +3502,14 @@ def test_source_label_nested_recorded_file_without_disk_access(
     )
 
 
-def test_source_label_recursive_payload_cycle() -> None:
-    manager = types.SimpleNamespace(_tool_graph=types.SimpleNamespace(nodes={}))
-    payload: dict[str, typing.Any] = {"script_inputs": []}
-    payload["script_inputs"].append({"provenance_spec": payload})
-    source = ScriptInput(name="data", label="ImageTool 42").model_copy(
-        update={"provenance_spec": payload}
+def test_source_label_revision_cycle() -> None:
+    store = _ProvenanceRevisionStore()
+    manager = types.SimpleNamespace(
+        _tool_graph=types.SimpleNamespace(nodes={}), _provenance_revisions=store
+    )
+    source = ScriptInput(name="data", revision_id="loop")
+    store.add(
+        spec=script(start_label="Cycle", script_inputs=(source,)), revision_id="loop"
     )
     assert manager_source_labels.script_input_source_label(manager, source) == "Missing"
 
@@ -3528,6 +3532,7 @@ def test_source_label_live_managed_tool() -> None:
 @pytest.mark.parametrize("retained", [False, True])
 def test_details_closed_source_label_has_no_historical_number(retained: bool) -> None:
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _tool_graph=types.SimpleNamespace(nodes={}),
         _lineage_controller=types.SimpleNamespace(
             _has_recorded_script_input=lambda item: retained
@@ -3609,7 +3614,10 @@ def test_details_source_menu_opens_exact_selected_input(qtbot, available: bool) 
 @pytest.mark.parametrize("primary", [None, "shift"])
 @pytest.mark.parametrize("retained", [False, True])
 def test_source_label_generic_merge_uses_only_primary_file(primary, retained) -> None:
-    manager = types.SimpleNamespace(_tool_graph=types.SimpleNamespace(nodes={}))
+    manager = types.SimpleNamespace(
+        _tool_graph=types.SimpleNamespace(nodes={}),
+        _provenance_revisions=_ProvenanceRevisionStore(),
+    )
     inputs = tuple(
         ScriptInput(
             name=name,

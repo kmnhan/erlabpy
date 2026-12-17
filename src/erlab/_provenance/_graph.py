@@ -717,7 +717,10 @@ class _EntryResult:
 
 
 def recorded_ancestry(
-    roots: Iterable[str], read: Callable[[str], DataRevision]
+    roots: Iterable[str],
+    read: Callable[[str], DataRevision],
+    *,
+    primary_only: bool = False,
 ) -> tuple[DataRevision, ...]:
     """Follow each accepted edge once, irrespective of the next update."""
     order: TopologicalSorter[str] = TopologicalSorter()
@@ -734,6 +737,8 @@ def recorded_ancestry(
             if isinstance(producer, Application)
             else ()
         )
+        if primary_only:
+            parents = parents[:1]
         order.add(key, *parents)
         pending.extend(reversed(parents))
     return tuple(records[key] for key in order.static_order())
@@ -1276,10 +1281,16 @@ class ProvenanceGraph:
         """Return each recorded ancestor once, before the revision that used it."""
         return self.recorded_revisions((revision_id,))
 
-    def recorded_revisions(self, roots: Iterable[str]) -> tuple[DataRevision, ...]:
+    def recorded_revisions(
+        self, roots: Iterable[str], *, primary_only: bool = False
+    ) -> tuple[DataRevision, ...]:
         """Read accepted operands only. Future bindings do not belong to the export."""
         return copy.deepcopy(
-            recorded_ancestry(roots, lambda key: self._revisions[key].record)
+            recorded_ancestry(
+                roots,
+                lambda key: self._revisions[key].record,
+                primary_only=primary_only,
+            )
         )
 
     def _check_new_entry(self, entry_id: str) -> None:

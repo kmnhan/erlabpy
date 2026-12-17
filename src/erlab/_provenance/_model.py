@@ -114,7 +114,11 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
     from erlab._provenance._document import RecordedHistory
-    from erlab.interactive.imagetool._provenance._graph import ReplayGraph
+    from erlab.interactive.imagetool._provenance._graph import ReplayGraph, ReplayStore
+else:
+    # The document uses the operation classes defined here. Resolve its model
+    # lazily at the input boundary to keep the two modules importable.
+    RecordedHistory = typing.Any
 
 _SourceKind: typing.TypeAlias = typing.Literal["full_data", "public_data", "selection"]
 _ReplayInputPolicy: typing.TypeAlias = typing.Literal["current", "restored"]
@@ -3037,6 +3041,9 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         )
     )
     steps: tuple[ReplayStep, ...] = ()
+    recorded_inputs: RecordedHistory | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     file_load_source: FileLoadSource | None = None
     script_inputs: tuple[ScriptInput, ...] = ()
     root_input: ScriptInput | None = pydantic.Field(
@@ -3065,6 +3072,17 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         if payload.get("kind") == "script" and "active_name" not in payload:
             raise ValueError("script provenance specs must define `active_name`")
         return payload
+
+    @pydantic.field_validator("recorded_inputs", mode="before")
+    @classmethod
+    def _validate_recorded_inputs(cls, value: typing.Any) -> RecordedHistory | None:
+        if value is None:
+            return None
+        from erlab._provenance._document import RecordedHistory
+
+        history = RecordedHistory.model_validate(value)
+        history.lineage()
+        return history
 
     @staticmethod
     def _migrate_legacy_replay_shape(
@@ -3477,14 +3495,20 @@ class ToolProvenanceSpec(pydantic.BaseModel):
 
     def _script_with_recorded_input(self) -> ToolProvenanceSpec:
         """Use the complete accepted result as the input to author-supplied code."""
-        name = self.active_name or "derived"
-        return script(
+        history = self._recording
+        if history is None:
+            raise ValueError("A recorded input needs a history")
+        ((key, name),) = history.roots.items()
+        return ToolProvenanceSpec(
+            kind="script",
             start_label=self.start_label or "Input data",
             active_name=name,
+            recorded_inputs=history,
             root_input=ScriptInput(
                 name=name,
                 follow_source=False,
-                provenance_spec=self.model_dump(mode="json"),
+                revision_id=key,
+                resolved_revision_id=key,
             ),
         )
 
@@ -4164,8 +4188,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         self,
         *,
         parent_data: xr.DataArray | None = None,
-        input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
-        | None = None,
+        input_store: ReplayStore | None = None,
     ) -> tuple[ReplayGraph, str] | None:
         """Compile the graph used for concise public replay code.
 
@@ -4191,7 +4214,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             graph = compile_replay_graph(
                 source,
                 display=True,
-                input_provenance_resolver=input_provenance_resolver,
+                input_store=input_store,
             )
             output_name = typing.cast("str", source.active_name)
         except ReplayGraphError:
@@ -4522,7 +4545,7 @@ def script_inputs_dependency_refs(
             if input_provenance_resolver is None
             else input_provenance_resolver(script_input)
         )
-        if producer is not None:
+        if producer is not None and producer._recording is None:
             pending.extend(reversed(producer.replay_inputs))
     return tuple(refs)
 

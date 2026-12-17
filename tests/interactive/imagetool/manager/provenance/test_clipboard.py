@@ -2436,7 +2436,7 @@ def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
         document = json.loads(raw)
         assert document["version"] == 4
         assert len(document["provenance_spec"]["steps"]) == 1
-        assert len(document["recorded_inputs"]["calculations"]) == 5
+        assert len(document["provenance_spec"]["recorded_inputs"]["calculations"]) == 5
         assert all(
             item.get("provenance_spec") is None
             for item in document["provenance_spec"]["script_inputs"]
@@ -2445,9 +2445,16 @@ def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
             clipboard.mimeData()
         )
         assert len(payload.steps) == 1
-        other = payload.spec.replay_inputs[1].parsed_provenance_spec()
-        copied = _exec_generated_code(other.display_code(), {"data": scan + 10})
-        xr.testing.assert_identical(copied[other.active_name], (scan + 10) * 32)
+        other = payload.spec.replay_inputs[1]
+        assert other.provenance_spec is None
+        assert other.revision_id in payload.spec.recorded_inputs.roots
+        copied = _exec_generated_code(
+            payload.spec.display_code(),
+            {"data": scan, "data_2": scan + 10},
+        )
+        xr.testing.assert_identical(
+            copied[payload.spec.active_name], scan + (scan + 10) * 32
+        )
 
 
 def test_copy_concat_of_selected_thin_inputs(manager_context):

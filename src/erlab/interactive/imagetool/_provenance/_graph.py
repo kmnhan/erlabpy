@@ -59,6 +59,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance import FileVersion
+    from erlab._provenance._document import RecordedHistory
     from erlab._provenance._operations import ScriptCodeOperation
 
 
@@ -66,7 +67,15 @@ class ReplayGraphError(Exception):
     """Raised when provenance cannot be compiled, emitted, or replayed."""
 
 
-InputProvenanceResolver = Callable[[ScriptInput], ToolProvenanceSpec | None]
+class ReplayStore(typing.Protocol):
+    """Read stored programs and detach the requested graph branches together."""
+
+    def input_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None: ...
+    def has_native_producer(self, revision_id: str) -> bool: ...
+    def output_name(self, key: str) -> str: ...
+    def recorded_history(self, roots: Mapping[str, str]) -> RecordedHistory: ...
+
+
 _T = typing.TypeVar("_T")
 _R = typing.TypeVar("_R")
 
@@ -86,24 +95,33 @@ def _memoized_by_identity(resolver: Callable[[_T], _R]) -> Callable[[_T], _R]:
     return resolve
 
 
-def _memoized_input_provenance_resolver(
-    resolver: InputProvenanceResolver | None = None,
-) -> InputProvenanceResolver:
-    """Resolve each shared producer once within a replay decision."""
-    if resolver is None:
-        return _memoized_by_identity(ScriptInput.parsed_provenance_spec)
-    inline = _memoized_by_identity(resolver)
-    revisions: dict[str, ToolProvenanceSpec | None] = {}
+class _ReplayInputs:
+    """Resolve each script once and collect native roots during the name scan."""
 
-    def resolve(item: ScriptInput) -> ToolProvenanceSpec | None:
-        revision = item.producer_revision_id
-        if revision is None:
-            return inline(item)
-        if revision not in revisions:
-            revisions[revision] = resolver(item)
-        return revisions[revision]
+    def __init__(self, store: ReplayStore | None = None) -> None:
+        self.store = store
+        self.scripts: dict[str, ToolProvenanceSpec | None] = {}
+        self.inline = _memoized_by_identity(ScriptInput.parsed_provenance_spec)
+        self.roots: dict[str, str] = {}
+        self.history: RecordedHistory | None = None
+        self.selected: dict[int, dict[str, None]] = {}
 
-    return resolve
+    def script(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        key = item.producer_revision_id
+        if key is None or self.store is None:
+            return self.inline(item)
+        if key not in self.scripts:
+            if self.store.has_native_producer(key):
+                self.roots[key] = self.store.output_name(key)
+                self.scripts[key] = None
+            else:
+                self.scripts[key] = self.store.input_producer(item)
+        return self.scripts[key]
+
+    def recorded(self) -> RecordedHistory | None:
+        if self.history is None and self.roots and self.store is not None:
+            self.history = self.store.recorded_history(self.roots)
+        return self.history
 
 
 class SelectedProvenanceScope(typing.NamedTuple):
@@ -163,6 +181,7 @@ class ReplayGraph:
         "_cacheable_keys",
         "_external_names",
         "_input_producers",
+        "_recorded",
         "_reserved_names",
         "aliases",
         "display",
@@ -186,6 +205,7 @@ class ReplayGraph:
         self._external_names: set[str] = set()
         self._reserved_names = set(reserved_names or ())
         self._input_producers: dict[str, str | None] = {}
+        self._recorded: dict[int, dict[str, str]] = {}
         self.aliases: list[tuple[str, str]] = []
         self.display = bool(display)
         self.trusted_user_code = bool(trusted_user_code)
@@ -293,7 +313,7 @@ def _is_semantic_replay_name(name: str) -> bool:
 
 def _reserved_names_from_spec(
     spec: ToolProvenanceSpec | None,
-    input_provenance_resolver: InputProvenanceResolver,
+    replay_inputs: _ReplayInputs,
     *,
     external_input_names: Collection[str] = (),
     live_input_resolver: LiveInputResolver | None = None,
@@ -301,10 +321,10 @@ def _reserved_names_from_spec(
     if spec is None:
         return set()
     names: set[str] = set()
-    pending = [(spec, frozenset(external_input_names))]
+    pending = [(spec, frozenset(external_input_names), spec.recorded_inputs)]
     visited: set[tuple[int, frozenset[str]]] = set()
     while pending:
-        current, external = pending.pop()
+        current, external, history = pending.pop()
         key = (id(current), external)
         if key in visited:
             continue
@@ -315,6 +335,10 @@ def _reserved_names_from_spec(
             for labels in recording.input_names.values():
                 names.update(labels.values())
             continue
+        if current.recorded_inputs is not None:
+            history = current.recorded_inputs
+            for labels in history.input_names.values():
+                names.update(labels.values())
         for script_input in reversed(current.replay_inputs):
             names.add(script_input.name)
             if script_input.name in external or (
@@ -322,9 +346,16 @@ def _reserved_names_from_spec(
                 and live_input_resolver(script_input) is not None
             ):
                 continue
-            nested = input_provenance_resolver(script_input)
+            if (
+                history is not None
+                and (revision := script_input.producer_revision_id) is not None
+                and revision in history.roots
+            ):
+                replay_inputs.selected.setdefault(id(history), {})[revision] = None
+                continue
+            nested = replay_inputs.script(script_input)
             if nested is not None:
-                pending.append((nested, frozenset()))
+                pending.append((nested, frozenset(), history))
     return names
 
 
@@ -999,11 +1030,14 @@ def _compile_script_input(
     external_inputs: Mapping[str, xr.DataArray] | None,
     live_input_resolver: LiveInputResolver | None,
     allow_unresolved_inputs: bool,
-    input_provenance_resolver: InputProvenanceResolver,
+    replay_inputs: _ReplayInputs,
     code_analyzer: _CodeAnalyzer,
+    recorded_inputs: RecordedHistory | None = None,
 ) -> tuple[str, str | None]:
     live_data = None
     refreshed = _normalize_legacy_script_input(script_input)
+    if recorded_inputs is None:
+        recorded_inputs = replay_inputs.recorded()
     input_spec = None
     live_resolved = False
     value_role: typing.Literal["raw", "resolved"] = "raw"
@@ -1025,8 +1059,25 @@ def _compile_script_input(
             cacheable=False,
             payload={"data": live_data},
         )
+    elif (
+        recorded_inputs is not None
+        and (recorded_key := script_input.producer_revision_id) is not None
+        and recorded_key in recorded_inputs.roots
+    ):
+        from erlab.interactive.imagetool._provenance._recorded_code import (
+            _compile_recorded_history,
+        )
+
+        raw_key = _compile_recorded_history(
+            graph,
+            recorded_inputs,
+            root=recorded_key,
+            selected=replay_inputs.selected.get(id(recorded_inputs)),
+            external_inputs=external_inputs,
+            allow_unresolved_inputs=allow_unresolved_inputs,
+        )
     else:
-        input_spec = input_provenance_resolver(script_input)
+        input_spec = replay_inputs.script(script_input)
         if input_spec is None:
             if allow_unresolved_inputs:
                 raw_key = graph.add_node(
@@ -1068,8 +1119,9 @@ def _compile_script_input(
                     external_inputs=None,
                     live_input_resolver=live_input_resolver,
                     allow_unresolved_inputs=allow_unresolved_inputs,
-                    input_provenance_resolver=input_provenance_resolver,
+                    replay_inputs=replay_inputs,
                     code_analyzer=code_analyzer,
+                    recorded_inputs=recorded_inputs,
                 )
                 if revision is not None:
                     graph._input_producers[revision] = raw_key
@@ -1125,9 +1177,10 @@ def _compile_spec(
     external_inputs: Mapping[str, xr.DataArray] | None,
     live_input_resolver: LiveInputResolver | None,
     allow_unresolved_inputs: bool,
-    input_provenance_resolver: InputProvenanceResolver,
+    replay_inputs: _ReplayInputs,
     input_keys: Mapping[str, str] | None = None,
     code_analyzer: _CodeAnalyzer | None = None,
+    recorded_inputs: RecordedHistory | None = None,
 ) -> str:
     code_analyzer = code_analyzer or _CodeAnalyzer()
     parsed = parse_tool_provenance_spec(spec)
@@ -1225,8 +1278,9 @@ def _compile_spec(
                         external_inputs=external_inputs,
                         live_input_resolver=live_input_resolver,
                         allow_unresolved_inputs=allow_unresolved_inputs,
-                        input_provenance_resolver=input_provenance_resolver,
+                        replay_inputs=replay_inputs,
                         code_analyzer=code_analyzer,
+                        recorded_inputs=parsed.recorded_inputs or recorded_inputs,
                     )
                 binding = (script_input.name, input_key)
                 bindings.append(binding)
@@ -1685,7 +1739,7 @@ def compile_replay_graph(
     external_inputs: Mapping[str, xr.DataArray] | None = None,
     live_input_resolver: LiveInputResolver | None = None,
     allow_unresolved_inputs: bool = False,
-    input_provenance_resolver: InputProvenanceResolver | None = None,
+    input_store: ReplayStore | None = None,
 ) -> ReplayGraph:
     """Compile provenance for code output or structured runtime execution.
 
@@ -1695,9 +1749,7 @@ def compile_replay_graph(
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None:
         raise ReplayGraphError("Expected provenance spec")
-    resolve_input_provenance = _memoized_input_provenance_resolver(
-        input_provenance_resolver
-    )
+    replay_inputs = _ReplayInputs(input_store)
     resolve_live = (
         None
         if live_input_resolver is None
@@ -1705,7 +1757,7 @@ def compile_replay_graph(
     )
     reserved_names = _reserved_names_from_spec(
         parsed,
-        resolve_input_provenance,
+        replay_inputs,
         external_input_names=set(external_inputs or ()),
         live_input_resolver=resolve_live,
     )
@@ -1725,7 +1777,7 @@ def compile_replay_graph(
         external_inputs=external_inputs,
         live_input_resolver=resolve_live,
         allow_unresolved_inputs=allow_unresolved_inputs,
-        input_provenance_resolver=resolve_input_provenance,
+        replay_inputs=replay_inputs,
     )
     return graph
 
@@ -4076,17 +4128,15 @@ def selected_steps_spec(
 def selected_provenance_code(
     scopes: Sequence[SelectedProvenanceScope],
     *,
-    input_provenance_resolver: InputProvenanceResolver | None = None,
+    input_store: ReplayStore | None = None,
 ) -> str:
     """Emit notebook scopes in order with each public binding visible immediately."""
     code_analyzer = _CodeAnalyzer()
-    resolve_input_provenance = _memoized_input_provenance_resolver(
-        input_provenance_resolver
-    )
+    replay_inputs = _ReplayInputs(input_store)
     notebook_specs = tuple(_selected_notebook_spec(scope.spec) for scope in scopes)
     reserved_names: set[str] = set()
     for scope, spec in zip(scopes, notebook_specs, strict=True):
-        reserved_names.update(_reserved_names_from_spec(spec, resolve_input_provenance))
+        reserved_names.update(_reserved_names_from_spec(spec, replay_inputs))
         for item in spec.script_inputs:
             if item.name not in scope.input_scopes:
                 _validate_external_input_name(item.name)
@@ -4133,7 +4183,7 @@ def selected_provenance_code(
             external_inputs=None,
             live_input_resolver=None,
             allow_unresolved_inputs=False,
-            input_provenance_resolver=resolve_input_provenance,
+            replay_inputs=replay_inputs,
             input_keys={
                 name: public_inputs[value] for name, value in input_names.items()
             },
@@ -4386,18 +4436,16 @@ def script_inputs_code(
     script_inputs: Sequence[typing.Any],
     *,
     display: bool,
-    input_provenance_resolver: InputProvenanceResolver | None = None,
+    input_store: ReplayStore | None = None,
 ) -> str:
-    resolve_input_provenance = _memoized_input_provenance_resolver(
-        input_provenance_resolver
-    )
+    replay_inputs = _ReplayInputs(input_store)
     reserved_names: set[str] = set()
     for script_input in script_inputs:
         reserved_names.add(script_input.name)
         reserved_names.update(
             _reserved_names_from_spec(
-                resolve_input_provenance(script_input),
-                resolve_input_provenance,
+                replay_inputs.script(script_input),
+                replay_inputs,
             )
         )
     graph = ReplayGraph(reserved_names=reserved_names, display=display)
@@ -4411,7 +4459,7 @@ def script_inputs_code(
             external_inputs=None,
             live_input_resolver=None,
             allow_unresolved_inputs=False,
-            input_provenance_resolver=resolve_input_provenance,
+            replay_inputs=replay_inputs,
             code_analyzer=_CodeAnalyzer(),
         )
         graph.add_alias(script_input.name, input_key)

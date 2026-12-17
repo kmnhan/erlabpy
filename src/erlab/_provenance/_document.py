@@ -185,8 +185,21 @@ class RecordedHistory(_Record):
     roots: dict[_Id, str]
     calculations: list[_Call | _Load]
     revisions: dict[_Id, _RecordedRevision]
+    # A checkpoint at the start of a native branch can itself be a Python result.
+    scripts: dict[_Id, pydantic.SerializeAsAny[ToolProvenanceSpec]] = pydantic.Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     # Presentation only. The ordered edges above supply all input identities.
     input_names: dict[_Id, dict[str, str]] = pydantic.Field(default_factory=dict)
+
+    @classmethod
+    def from_graph(
+        cls, graph: ProvenanceGraph, roots: Mapping[str, str]
+    ) -> typing.Self:
+        """Copy settings once per calculation without copying intermediate arrays."""
+        return cls.capture(
+            recorded_ancestry(roots, lambda key: graph._revisions[key].record), roots
+        )
 
     @classmethod
     def capture(
@@ -195,6 +208,7 @@ class RecordedHistory(_Record):
         roots: Mapping[str, str],
         *,
         input_names: Mapping[str, dict[str, str]] | None = None,
+        scripts: Mapping[str, ToolProvenanceSpec] | None = None,
     ) -> typing.Self:
         calls = _Calculations()
         revisions = {
@@ -204,6 +218,9 @@ class RecordedHistory(_Record):
             roots=dict(roots),
             calculations=calls.values,
             revisions=revisions,
+            scripts={
+                key: value for key, value in (scripts or {}).items() if key in revisions
+            },
             input_names={
                 key: labels
                 for key, labels in (input_names or {}).items()
@@ -216,6 +233,8 @@ class RecordedHistory(_Record):
         if saved is None:
             raise ValueError(f"Missing recorded revision {key!r}")
         index = saved.calculation
+        if index is not None and key in self.scripts:
+            raise ValueError("A revision cannot have both a calculation and a script")
         if index is not None and index >= len(self.calculations):
             raise ValueError("Missing recorded calculation")
         step = None if index is None else self.calculations[index]
@@ -235,8 +254,8 @@ class RecordedHistory(_Record):
                 producer = None
         return DataRevision(key, producer, False, saved.backing)
 
-    def lineage(self, root: str) -> tuple[DataRevision, ...]:
-        return recorded_ancestry((root,), self.revision)
+    def lineage(self, root: str | None = None) -> tuple[DataRevision, ...]:
+        return recorded_ancestry(self.roots if root is None else (root,), self.revision)
 
     def source_names(self, lineage: tuple[DataRevision, ...]) -> dict[str, str]:
         """Allocate one notebook name per distinct external input."""
@@ -253,7 +272,7 @@ class RecordedHistory(_Record):
         external = {
             row.revision_id
             for row in lineage
-            if row.producer is None
+            if (row.producer is None and row.revision_id not in self.scripts)
             or (isinstance(row.producer, FileLoad) and row.backing is None)
         }
         for row in lineage:
@@ -262,50 +281,19 @@ class RecordedHistory(_Record):
             for slot, key in row.producer.inputs:
                 if key not in external or key in names:
                     continue
-                name = preferred.get(key, slot)
+                name = self.input_names.get(key, {}).get(
+                    "data", preferred.get(key, slot)
+                )
                 candidate = name
                 n = 2
                 while candidate in names.values():
                     candidate = f"{name}_{n}"
                     n += 1
                 names[key] = candidate
-        for key in external - names.keys():
-            names[key] = self.input_names.get(key, {}).get("data", self.roots[key])
+        for key in self.roots:
+            if key in external and key not in names:
+                names[key] = self.input_names.get(key, {}).get("data", self.roots[key])
         return names
-
-    def bind_inputs(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
-        """Attach the shared portable table to the selected workflow's inputs."""
-        recorded_ancestry(self.roots, self.revision)
-        payload = self.model_dump(mode="json")
-
-        def attach(current: ToolProvenanceSpec) -> ToolProvenanceSpec:
-            inputs = []
-            for item in current.replay_inputs:
-                key = item.producer_revision_id
-                if key is not None and key in self.roots:
-                    previous = {**payload, "roots": {key: self.roots[key]}}
-                    item = item.model_copy(
-                        update={
-                            "provenance_spec": previous,
-                        }
-                    )
-                elif (
-                    item.provenance_spec
-                    and item.provenance_spec.get("kind") != "recorded"
-                ):
-                    nested = item.parsed_provenance_spec()
-                    if nested is not None:
-                        item = item.model_copy(
-                            update={
-                                "provenance_spec": attach(nested).model_dump(
-                                    mode="json"
-                                )
-                            }
-                        )
-                inputs.append(item)
-            return current.with_replay_inputs(inputs)
-
-        return attach(spec)
 
     def without_final_rename(self) -> ToolProvenanceSpec:
         """Keep the accepted input of a Rename and release the old name."""
@@ -316,7 +304,7 @@ class RecordedHistory(_Record):
         if rows[-1].producer is None:
             labels = {previous: {"data": labels.get(key, {}).get("data", "data")}}
         return RecordedHistory.capture(
-            rows, {previous: name}, input_names=labels
+            rows, {previous: name}, input_names=labels, scripts=self.scripts
         ).as_spec()
 
     def append(
@@ -335,7 +323,7 @@ class RecordedHistory(_Record):
             key = uuid.uuid4().hex
             rows.append(DataRevision(key, applied, False))
         return RecordedHistory.capture(
-            tuple(rows), {key: name}, input_names=self.input_names
+            tuple(rows), {key: name}, input_names=self.input_names, scripts=self.scripts
         ).as_spec()
 
     def for_reload(self) -> ToolProvenanceSpec:
@@ -388,22 +376,10 @@ class RecordedHistory(_Record):
                 active_name=name,
             )
         labels = self.input_names.get(key, {})
-        by_id = {row.revision_id: row for row in lineage}
-        payload = None
         inputs = []
         bindings = {}
         for slot, parent in result.inputs:
             label = labels.get(slot, slot)
-            previous = None
-            if by_id[parent].producer is not None:
-                # The public input API can ask for a producer independently.
-                # All immediate inputs share this table without expanding it.
-                if payload is None:
-                    payload = self.model_dump(mode="json")
-                previous = {
-                    **payload,
-                    "roots": {parent: by_id[parent].history_output_name or label},
-                }
             inputs.append(
                 ScriptInput(
                     name=label,
@@ -411,7 +387,6 @@ class RecordedHistory(_Record):
                     resolved_revision_id=parent,
                     follow_source=False,
                     data_role=result.origin(slot).role,
-                    provenance_spec=previous,
                 )
             )
             if slot != "data":
@@ -436,36 +411,17 @@ class RecordedHistory(_Record):
 class RecordedSpec(ToolProvenanceSpec):
     """A detached public view. Only the recorded document goes to disk."""
 
-    recording: RecordedHistory | None = pydantic.Field(exclude=True)
+    recording: RecordedHistory = pydantic.Field(exclude=True)
 
     @property
-    def _recording(self) -> RecordedHistory | None:
+    def _recording(self) -> RecordedHistory:
         return self.recording
 
-    @pydantic.model_serializer(mode="wrap")
-    def _serialize(
-        self,
-        handler: pydantic.SerializerFunctionWrapHandler,
-        info: pydantic.SerializationInfo,
-    ) -> typing.Any:
-        if self.recording is None:
-            return handler(self)
+    @pydantic.model_serializer
+    def _serialize(self, info: pydantic.SerializationInfo) -> typing.Any:
         return self.recording.model_dump(mode=info.mode)
 
-    def model_copy(
-        self,
-        *,
-        update: Mapping[str, typing.Any] | None = None,
-        deep: bool = False,
-    ) -> typing.Self:
-        # A caller that edits this public description is authoring a new spec.
-        return super().model_copy(
-            update={"recording": None, **update} if update else None, deep=deep
-        )
-
     def display_code(self, *, parent_data: xr.DataArray | None = None) -> str | None:
-        if self.recording is None:
-            return super().display_code(parent_data=parent_data)
         from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
         from erlab.interactive.imagetool._provenance._recorded_code import (
             _emit_recorded_lineage,
@@ -478,7 +434,7 @@ class RecordedSpec(ToolProvenanceSpec):
                 lineage,
                 output_name=name,
                 source_names=self.recording.source_names(lineage),
-                verify_file=lambda row: row.backing is not None,
+                scripts=self.recording.scripts,
             )
         except ReplayGraphError:
             return None

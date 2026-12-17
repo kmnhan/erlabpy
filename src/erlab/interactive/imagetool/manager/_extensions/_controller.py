@@ -15,8 +15,9 @@ from collections import defaultdict, deque
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance import FileLoad
 from erlab._provenance._files import _deserialize_loader_kwargs
-from erlab._provenance._model import iter_operation_refs
+from erlab._provenance._model import FileLoadSource, iter_operation_refs
 from erlab.extensions import EXTENSION_API_VERSION, LoaderDescriptor, RoutineDescriptor
 from erlab.extensions._models import _script_name_key
 from erlab.interactive.imagetool.manager._extensions._catalog import (
@@ -51,15 +52,11 @@ from erlab.interactive.imagetool.manager._registry import (
 from erlab.io.dataloader import _filename_matches_extensions
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator
+    from collections.abc import Callable, Collection, Iterable
 
     import xarray as xr
 
-    from erlab._provenance._model import (
-        FileLoadSource,
-        FileReplayCall,
-        ToolProvenanceSpec,
-    )
+    from erlab._provenance._model import FileReplayCall, ToolProvenanceSpec
     from erlab._provenance._operations import ExtensionRoutineOperation
     from erlab.extensions._api import _CapabilityStatus
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
@@ -1154,25 +1151,18 @@ class _ExtensionController(QtCore.QObject):
         loader_files: dict[tuple[str, str, str], set[str]] = defaultdict(set)
         loader_script_names: dict[tuple[str, str, str], str] = {}
 
-        def histories(root: ToolProvenanceSpec) -> Iterator[ToolProvenanceSpec]:
-            yield root
-            for (
-                edge,
-                producer,
-            ) in self._manager._provenance_revisions.walk_input_producers(
-                root.replay_inputs
-            ):
-                if producer is not None:
-                    yield producer
-                if (source := edge.parsed_source_spec()) is not None:
-                    yield source
-
         for uid, node in self._manager._tool_graph.nodes.items():
-            spec = node.passive_displayed_provenance_spec
-            if spec is None:
-                continue
-            for current_spec in histories(spec):
-                for _ref, operation in iter_operation_refs(current_spec):
+            key_id = self._manager._operations.current_history(node)
+            for operation in self._manager._provenance_revisions.history(
+                key_id or node.passive_displayed_provenance_spec
+            ):
+                if isinstance(operation, FileLoad):
+                    path = operation.source.path
+                    replay_call = operation.call
+                elif isinstance(operation, FileLoadSource):
+                    path = operation.path
+                    replay_call = operation.replay_call
+                else:
                     if getattr(operation, "op", None) != "extension_routine":
                         continue
                     extension_operation = typing.cast(
@@ -1185,9 +1175,7 @@ class _ExtensionController(QtCore.QObject):
                     )
                     references[key].add(uid)
                     operations[key] = extension_operation
-                if current_spec.file_load_source is None:
                     continue
-                replay_call = current_spec.file_load_source.replay_call
                 if replay_call is None or replay_call.kind != "extension_loader":
                     continue
                 key = (
@@ -1196,7 +1184,7 @@ class _ExtensionController(QtCore.QObject):
                     typing.cast("str", replay_call.capability_id),
                 )
                 loader_references[key].add(uid)
-                loader_files[key].add(current_spec.file_load_source.path)
+                loader_files[key].add(path)
                 loader_script_names[key] = replay_call.target
         requirements: list[_WorkspaceScriptRequirement] = []
         for key, node_uids in references.items():

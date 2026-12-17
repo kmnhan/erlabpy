@@ -246,11 +246,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
             provenance_code_trust_entries(
                 self.slicer_area.displayed_provenance_spec(),
                 location_prefix="runtime",
-                input_provenance_resolver=(
-                    None
-                    if manager is None
-                    else manager._provenance_revisions.input_producer
-                ),
+                input_store=None if manager is None else manager._provenance_revisions,
             ),
         )
 

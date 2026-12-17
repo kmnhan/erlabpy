@@ -359,11 +359,8 @@ class _LineageController:
             in missing
         )
         return any(
-            pathlib.Path(producer.file_load_source.path).exists()
-            for _, producer in revisions.walk_input_producers(
-                matching_inputs, stop_at_file=True
-            )
-            if producer is not None and producer.file_load_source is not None
+            pathlib.Path(path).exists()
+            for path in revisions.file_paths(matching_inputs)
         )
 
     def _refresh_dependency_dependents(self, uid: str) -> None:
@@ -456,15 +453,17 @@ class _LineageController:
         data_role: ScriptInputDataRole = "displayed",
     ) -> ScriptInput:
         revision_id = node.revision_id_for_role(data_role)
-        bound = self._manager._provenance_revisions.bind(
-            revision_id, node.provenance_for_role(data_role)
-        )
-        input_provenance = to_replay_provenance_spec(bound.provenance_spec)
-        provenance_spec = (
-            input_provenance.model_dump(mode="json")
-            if input_provenance is not None
-            else fallback_provenance_spec
-        )
+        store = self._manager._provenance_revisions
+        provenance_spec = None
+        if not store.has_native_producer(revision_id):
+            # Only an authored program or an external source needs a fallback.
+            bound = store.bind(revision_id, node.provenance_for_role(data_role))
+            producer = to_replay_provenance_spec(bound.provenance_spec)
+            provenance_spec = (
+                producer.model_dump(mode="json")
+                if producer is not None
+                else fallback_provenance_spec
+            )
         source_payload = (
             None if source_spec is None else source_spec.model_dump(mode="json")
         )
@@ -480,22 +479,15 @@ class _LineageController:
             label = node.display_text or fallback_label
         if isinstance(node, _ImageToolWrapper) and node.name:
             label += f": {node.name}"
-        if node.uid == detached_input_uid:
-            return ScriptInput(
-                name=input_name,
-                label=label,
-                revision_id=revision_id,
-                resolved_revision_id=revision_id if source_spec is None else None,
-                follow_source=False,
-                data_role=data_role,
-                source_spec=source_payload,
-                provenance_spec=provenance_spec,
-            )
+        detached = node.uid == detached_input_uid
         return ScriptInput(
             name=input_name,
             label=label,
-            node_uid=node.uid,
-            node_snapshot_token=node.snapshot_token_for_role(data_role),
+            node_uid=None if detached else node.uid,
+            node_snapshot_token=None
+            if detached
+            else node.snapshot_token_for_role(data_role),
+            follow_source=not detached,
             revision_id=revision_id,
             resolved_revision_id=revision_id if source_spec is None else None,
             data_role=data_role,
@@ -701,7 +693,7 @@ class _LineageController:
             validation = _script_replay_validation(
                 spec,
                 live_input_resolver=resolve,
-                input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                input_store=self._manager._provenance_revisions,
             )
             return validation.permissive_replayable
 
@@ -899,7 +891,17 @@ class _LineageController:
                 elif force:
                     return f"{script_input.label} is not connected to a reload source."
 
-            spec = self._manager._provenance_revisions.input_producer(script_input)
+            store = self._manager._provenance_revisions
+            key = script_input.producer_revision_id
+            if key is not None and store.has_native_producer(key):
+                for path in store.file_paths(key):
+                    if not pathlib.Path(path).exists():
+                        return (
+                            f"The source file for {script_input.label} "
+                            f"is not available:\n{path}"
+                        )
+                return None
+            spec = store.input_producer(script_input)
             if spec is None:
                 return f"{script_input.label} has no recorded reload source."
             if spec.kind == "file" or has_file_load_source(spec):
@@ -1108,7 +1110,7 @@ class _LineageController:
             try:
                 resolved, refreshed_inputs = rebuild_script_inputs(
                     plan.script_inputs,
-                    input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                    input_store=self._manager._provenance_revisions,
                     live_input_resolver=resolve_live,
                     extension_executor=(
                         self._manager._extensions.execution.run_operation
@@ -1221,7 +1223,7 @@ class _LineageController:
         try:
             data, rebuilt_spec = rebuild_script_provenance(
                 spec,
-                input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                input_store=self._manager._provenance_revisions,
                 live_input_resolver=resolve_live,
                 extension_executor=self._manager._extensions.execution.run_operation,
                 extension_loader_executor=self._manager._extensions.replay_loader,
@@ -1332,7 +1334,7 @@ class _LineageController:
             validation = _script_replay_validation(
                 spec,
                 live_input_resolver=resolve_live,
-                input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+                input_store=self._manager._provenance_revisions,
             )
             if validation.permissive_replayable:
                 return None

@@ -39,6 +39,7 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
     metadata_detail_map,
+    metadata_items,
     open_netcdf_scans,
     select_child_tool,
     select_metadata_rows,
@@ -2291,3 +2292,158 @@ def test_provenance_edit_captures_follow_validation_and_adoption(
         assert store.has_data(captured)
         xr.testing.assert_identical(store.resolve_data(captured), data + 1)
         xr.testing.assert_identical(node.current_source_data(), data + 1)
+
+
+@pytest.mark.parametrize("export", ["manager", "standalone", "clipboard"])
+def test_script_reads_shared_recorded_file_once(
+    qtbot, manager_context, tmp_path, export
+):
+    from erlab._provenance._model import parse_tool_provenance_spec
+    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        source = manager._node_for_target(0)
+        inputs = tuple(
+            manager._lineage_controller._script_input_for_node(
+                source, name=name, detached_input_uid=source.uid
+            )
+            for name in ("left", "right", "again")
+        )
+        spec = script(
+            ScriptCodeOperation(label="Add", code="result = left + right + again"),
+            start_label="Add scans",
+            active_name="result",
+            primary_input="left",
+            script_inputs=inputs,
+        )
+        index = manager.add_imagetool(
+            itool(scan * 3, manager=False, execute=False),
+            provenance_spec=spec,
+            show=False,
+        )
+        node = manager._node_for_target(index)
+        if export == "manager":
+            graph, output = node._derivation_replay_graph()
+            code = emit_replay_code(graph, output_name=output)
+        else:
+            if export == "clipboard":
+                select_tools(manager, [index])
+                manager._update_info()
+                (row,) = [
+                    n
+                    for n, entry in enumerate(
+                        metadata_items(manager.metadata_derivation_list)
+                    )
+                    if (
+                        item := entry.data(
+                            0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
+                        )
+                    )
+                    and item.replay_ref is not None
+                    and item.replay_ref.kind == "operation"
+                    and not item.script_input_path
+                ]
+                select_metadata_rows(manager, [row])
+                manager._copy_selected_derivation_code()
+                copied = manager_details_panel._provenance_step_clipboard_payload(
+                    QtWidgets.QApplication.clipboard().mimeData()
+                ).spec
+            else:
+                portable = node.imagetool._portable_provenance(spec)
+                copied = parse_tool_provenance_spec(portable.model_dump(mode="json"))
+            code, output = copied.display_code(), copied.active_name
+        # Paste substitutes the destination for the selected primary input.
+        values = {"left": scan} if export == "clipboard" else {}
+        xr.testing.assert_equal(_exec_generated_code(code, values)[output], scan * 3)
+        replacement = tmp_path / "new.nc"
+        (scan + 1).to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        with pytest.raises(OSError, match="changed"):
+            _exec_generated_code(code, values)
+        assert code.count("read_file_version(") == 1
+        assert all(item.provenance_spec is None for item in inputs)
+
+
+def test_file_label_after_shared_history_and_python_step(
+    qtbot, manager_context, tmp_path
+):
+    from erlab._provenance._model import parse_tool_provenance_spec
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = ToolsNamespace(manager)
+        data = tools[0]
+        for _ in range(9):
+            data = data + data
+        tools.itool(data, manager=True, execute=False)
+        result = manager._node_for_target(1)
+        key = manager._operations.graph.current_revision(result.uid)
+        history = manager._provenance_revisions.recorded_history({key: "out"})
+        assert len(history.revisions) == 10
+        spec = history.as_spec().append_operations(
+            ScriptCodeOperation(label="Scale", code="out = out / 2")
+        )
+        saved = spec.model_dump(mode="json")
+
+    with manager_context() as manager:
+        reopened = parse_tool_provenance_spec(saved)
+        index = manager.add_imagetool(
+            itool(scan * 256, manager=False, execute=False),
+            provenance_spec=reopened,
+            show=False,
+        )
+        assert manager._node_for_target(index)._file_label_paths() == (path,)
+
+
+def test_rebuild_script_preserves_recorded_file_input_twice(
+    qtbot, manager_context, tmp_path
+):
+    import functools
+
+    from erlab.interactive.imagetool._provenance._execution import (
+        rebuild_script_provenance,
+    )
+
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        store = manager._provenance_revisions
+        key = manager._operations.graph.current_revision(
+            manager._node_for_target(0).uid
+        )
+        spec = script(
+            IselOperation(kwargs={"x": slice(1, 3)}),
+            start_label="Select",
+            active_name="selected",
+            root_input=ScriptInput(
+                name="scan",
+                follow_source=False,
+                provenance_spec=store.recorded_history({key: "raw"}).model_dump(
+                    mode="json"
+                ),
+            ),
+        )
+        for _ in range(2):
+            staged = store.stage()
+            data, rebuilt = rebuild_script_provenance(
+                spec,
+                input_store=store,
+                _capture_input_revision=functools.partial(
+                    manager._lineage_controller._capture_rebuilt_script_input,
+                    staged,
+                    source_owner_uid="result",
+                ),
+            )
+            store.merge(staged)
+            spec = store.normalize_provenance(rebuilt)
+            xr.testing.assert_equal(data, scan[1:3])
+            assert store.has_data(spec.root_input.revision_id)

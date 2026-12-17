@@ -106,7 +106,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Collection, Sequence
 
     import xarray as xr
 
@@ -833,14 +833,32 @@ class _ProvenanceEditController:
             )
 
     @staticmethod
-    def _portable_script_input(item: ScriptInput) -> ScriptInput:
+    def _portable_script_input(
+        item: ScriptInput, recorded: Collection[str]
+    ) -> ScriptInput:
+        if item.producer_revision_id in recorded:
+            return item.model_copy(
+                update={
+                    "follow_source": False,
+                    "node_uid": None,
+                    "node_snapshot_token": None,
+                    "resolved_revision_id": None
+                    if item.source_spec is not None
+                    else item.revision_id,
+                }
+            )
         fallback = item.parsed_provenance_spec()
         if fallback is None or fallback.kind not in {"file", "script"}:
             raise ReplayGraphError(f"{item.label} has no portable recorded provenance")
         if fallback._recording is None:
             fallback = fallback.with_replay_inputs(
                 tuple(
-                    _ProvenanceEditController._portable_script_input(nested)
+                    _ProvenanceEditController._portable_script_input(
+                        nested,
+                        recorded
+                        if fallback.recorded_inputs is None
+                        else fallback.recorded_inputs.roots,
+                    )
                     for nested in fallback.replay_inputs
                 )
             )
@@ -860,13 +878,18 @@ class _ProvenanceEditController:
         spec: ToolProvenanceSpec,
         *,
         portable_inputs: bool,
+        recorded: Collection[str] = (),
     ) -> ToolProvenanceSpec:
         """Bind selected primary scopes to the destination's captured data."""
+        if spec.recorded_inputs is not None:
+            recorded = spec.recorded_inputs.roots
         inputs: list[ScriptInput] = []
         for item in spec.replay_inputs:
             if item.name != spec.replay_primary_input:
                 inputs.append(
-                    self._portable_script_input(item) if portable_inputs else item
+                    self._portable_script_input(item, recorded)
+                    if portable_inputs
+                    else item
                 )
                 continue
             nested = item.parsed_provenance_spec()
@@ -884,7 +907,7 @@ class _ProvenanceEditController:
                 )
                 continue
             rebound = self._rebind_pasted_workflow(
-                node, nested, portable_inputs=portable_inputs
+                node, nested, portable_inputs=portable_inputs, recorded=recorded
             )
             inputs.append(
                 item.model_copy(
@@ -902,6 +925,7 @@ class _ProvenanceEditController:
         )
         return spec.with_replay_inputs(inputs).model_copy(
             update={
+                "recorded_inputs": spec.recorded_inputs if portable_inputs else None,
                 "steps": tuple(
                     step.model_copy(update={"operation": operation})
                     for step, operation in zip(spec.steps, operations, strict=True)

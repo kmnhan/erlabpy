@@ -1300,15 +1300,11 @@ class _ManagedWindowNode(QtCore.QObject):
         paths: list[pathlib.Path] = []
         if self.imagetool is not None and self.slicer_area._file_path is not None:
             _append_unique_path(paths, self.slicer_area._file_path)
-        spec = self.displayed_provenance_spec
-        if spec is not None:
-            if spec.file_load_source is not None:
-                _append_unique_path(paths, spec.file_load_source.path)
-            for _, producer in self.manager._provenance_revisions.walk_input_producers(
-                spec.replay_inputs
-            ):
-                if producer is not None and producer.file_load_source is not None:
-                    _append_unique_path(paths, producer.file_load_source.path)
+        key = self.manager._operations.current_history(self)
+        for path in self.manager._provenance_revisions.file_paths(
+            key or self.displayed_provenance_spec
+        ):
+            _append_unique_path(paths, path)
         return tuple(paths)
 
     @property
@@ -2701,12 +2697,12 @@ class _ManagedWindowNode(QtCore.QObject):
                 compile_replay_graph(
                     provenance_spec,
                     trusted_user_code=True,
-                    input_provenance_resolver=self.manager._provenance_revisions.input_producer,
+                    input_store=self.manager._provenance_revisions,
                 )
             except ReplayGraphError:
                 return None
         return provenance_spec._generated_replay_graph(
-            input_provenance_resolver=self.manager._provenance_revisions.input_producer
+            input_store=self.manager._provenance_revisions
         )
 
     def add_child_reference(self, uid: str, window: QtWidgets.QWidget | None) -> None:
