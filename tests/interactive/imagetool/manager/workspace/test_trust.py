@@ -3691,18 +3691,22 @@ def test_saved_concat_keeps_trust_after_owned_change(
         assert all(entry.code == source_code for entry in runtime)
         assert node.slicer_area._stored_code_authorizer(runtime) is not None
         if revision_id is not None:
-            record = manager._provenance_revisions.get(revision_id)
-            assert record is not None
-            entries = provenance_code_trust_entries(
-                record.provenance_spec,
-                location_prefix=f"revisions/{revision_id}/provenance",
-                input_store=manager._provenance_revisions,
+            assert node.revision_id_for_role("source") == revision_id
+            controller = manager._workspace_controller
+            entries = controller._locate_imagetool_code_trust_entries(
+                runtime, node_getter=lambda: node
             )
             assert entries
-            assert (
-                manager._workspace_controller.issue_code_execution_capability(entries)
-                is not None
-            )
+            signed = current_workspace_code_trust_manifest(manager)
+            assert all(entry in signed.entries for entry in entries)
+            if capture == "source":
+                # The two original scripts own the approval. Concatenating
+                # their values cannot introduce a third copy of either script.
+                applied = manager._operations.graph.revision(revision_id).producer
+                assert {entry.location.split("/")[1] for entry in entries} == {
+                    key for _, key in applied.inputs
+                }
+            assert controller.issue_code_execution_capability(entries) is not None
 
 
 @pytest.mark.parametrize("legacy", [False, True])

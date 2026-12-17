@@ -729,23 +729,23 @@ def test_graph_history_has_one_owner_and_rejects_conflicting_imports(monkeypatch
     registry = _ProvenanceRevisionStore()
     registry.bind_graph(graph)
     registry.add(revision_id=key)
-    record = registry.get(key)
-    assert record.provenance_spec.operations == (thin,)
-    assert registry._records[key].provenance_spec is None
     with monkeypatch.context() as patch:
         patch.setattr(
             _revisions,
             "describe_applications",
             lambda *args: pytest.fail("Expanded history during collection or save"),
         )
+        record = registry.get(key)
+        assert record.provenance_spec is None
         assert registry.has_provenance(key)
         assert registry.checkpoint_revision_ids([key]) == {key}
         snapshot = registry.reachable([key])
         compact = [workspace_revisions.revision_manifest_entry(row) for row in snapshot]
     assert "provenance_spec" not in compact[0]
-    exported = registry.get(key).provenance_spec
+    exported = registry.recorded_spec(key)
+    assert exported.operations == (thin,)
     exported.operations[0].factors["x"] = 3
-    assert registry.get(key) == record
+    assert graph.revision(key).producer.operation == thin
 
     payload = document.model_dump(mode="json")
     manifest = {
@@ -826,7 +826,8 @@ def test_window_history_requires_an_unambiguous_incoming_source(damage):
     with pytest.raises(ValueError, match="ImageTool history"):
         workspace_revisions.restore_revision_store(store, manifest, "incoming.itws")
     assert store.revision_ids == {key}
-    assert store.get(key).provenance_spec == spec
+    assert store.get(key).provenance_spec is None
+    assert store.recorded_spec(key) == spec
 
 
 def test_publication_does_not_retain_a_second_recipe(manager_context):
