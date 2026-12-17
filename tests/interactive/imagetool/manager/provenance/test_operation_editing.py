@@ -184,16 +184,91 @@ def test_manager_metadata_history_shares_protected_values(
             xr.testing.assert_identical(replayed, expected)
 
 
-def test_metadata_batch_rolls_back_after_last_install(manager_context, monkeypatch):
+def test_metadata_on_a_calculation_preserves_refresh_and_revert(
+    manager_context, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = _provenance_paste_test_data("scan").isel(z=0, drop=True)
+    temperature = MetadataField(kind="coordinate", name="temperature")
+    sample = MetadataField(kind="attribute", name="sample")
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *_args: pytest.fail(str(_args[-1])),
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
+        root, result = (manager._node_for_target(i) for i in (0, 1))
+        graph = manager._operations.graph
+        calculate = graph.current_revision(result.uid)
+        for value in (10.0, 20.0):
+            if value == 20.0:
+                tools[0].replace(scan + 4)
+            assert manager._metadata_editor.apply_edits(
+                {
+                    1: (
+                        MetadataCellEdit(temperature, value),
+                        MetadataCellEdit(sample, str(value)),
+                    )
+                }
+            )
+            assert graph.followed_entries(result.uid) == {root.uid}
+            assert len(graph.editable_history(result.uid)) == 3
+            assert calculate in graph.editable_history(result.uid)
+            assert graph.is_stale(result.uid) == (value == 20.0)
+            xr.testing.assert_identical(
+                result.current_public_data(),
+                (scan + 1)
+                .assign_coords(temperature=value)
+                .assign_attrs(sample=str(value)),
+            )
+        assert manager._operations.update(result.uid)
+        xr.testing.assert_identical(
+            result.current_public_data(),
+            (scan + 5).assign_coords(temperature=20.0).assign_attrs(sample="20.0"),
+        )
+        assert manager._metadata_editor.apply_edits(
+            {
+                1: (
+                    MetadataCellEdit(temperature, revert=True),
+                    MetadataCellEdit(sample, revert=True),
+                )
+            }
+        )
+        assert len(graph.editable_history(result.uid)) == 1
+        assert graph.followed_entries(result.uid) == {root.uid}
+        xr.testing.assert_identical(result.current_public_data(), scan + 5)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_metadata_batch_rolls_back_after_last_install(
+    manager_context, monkeypatch, mixed
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
     scan = _provenance_paste_test_data("scan")
     with manager_context() as manager:
-        for _ in range(2):
-            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
-        nodes = [manager._node_for_target(i) for i in (0, 1)]
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        if mixed:
+            tools = ToolsNamespace(manager)
+            tools.itool(tools[0] + 1, manager=True, execute=False)
+            normalize = NormalizeOperation(dims=("y",), mode="min")
+            manager._node_for_target(1).slicer_area.apply_filter_operation(normalize)
+        peer = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        targets = (1 if mixed else 0, peer)
+        nodes = [manager._node_for_target(i) for i in targets]
+        originals = [node.current_public_data().copy(deep=True) for node in nodes]
+        graph = manager._operations.graph
+        revisions = graph.revision_ids
         store = manager._provenance_revisions
         before = store.revision_ids
         field = MetadataField(kind="attribute", name="sample")
-        edits = {index: (MetadataCellEdit(field, value="new"),) for index in (0, 1)}
+        edits = {index: (MetadataCellEdit(field, value="new"),) for index in targets}
         with monkeypatch.context() as patch:
             errors = []
             patch.setattr(
@@ -209,12 +284,20 @@ def test_metadata_batch_rolls_back_after_last_install(manager_context, monkeypat
             assert not manager._metadata_editor.apply_edits(edits)
             assert errors == ["second window rejected"]
         assert store.revision_ids == before
-        for node in nodes:
-            xr.testing.assert_identical(node.current_public_data(), scan)
+        assert graph.revision_ids == revisions
+        for node, original in zip(nodes, originals, strict=True):
+            xr.testing.assert_identical(node.current_public_data(), original)
         assert manager._metadata_editor.apply_edits(edits)
-        for node in nodes:
+        for node, original in zip(nodes, originals, strict=True):
             xr.testing.assert_identical(
-                node.current_public_data(), scan.assign_attrs(sample="new")
+                node.current_public_data(), original.assign_attrs(sample="new")
+            )
+        if mixed:
+            assert (
+                nodes[0].slicer_area._accepted_filter_provenance_operation == normalize
+            )
+            xr.testing.assert_identical(
+                nodes[0].data_for_role("source"), (scan + 1).assign_attrs(sample="new")
             )
 
 

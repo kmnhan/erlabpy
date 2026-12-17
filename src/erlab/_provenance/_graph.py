@@ -514,16 +514,20 @@ class _RetainedCalculation:
 
 @dataclass(frozen=True)
 class HistoryChange:
-    """A change to one recorded operation or complete group in a Manager entry."""
+    """An edit to one window, including a batch of assignments to unary steps."""
 
     entry_id: str
     revision_id: str
-    action: typing.Literal["edit", "delete", "revert", "reorder"]
+    action: typing.Literal["edit", "delete", "revert", "reorder", "amend"]
     operation: ToolProvenanceOperation | None = None
     changed_inputs: dict[str, Follow] = field(default_factory=dict)
     file_load: FileLoad | None = None
     group_operations: tuple[ToolProvenanceOperation, ...] = ()
     order: tuple[str, ...] = ()
+    replacements: dict[str, ToolProvenanceOperation | None] = field(
+        default_factory=dict
+    )
+    append: tuple[ToolProvenanceOperation, ...] = ()
 
 
 def is_unary_group(
@@ -2385,6 +2389,11 @@ class ProvenanceGraph:
     ) -> None:
         """Keep intermediate revisions in history and publish only the last step."""
         previous, data = result.entries[entry_id].source
+        binding = (
+            self._previous_step(previous, result.retained_recipes.pop(entry_id))
+            if entry_id in result.retained_recipes
+            else EarlierStep(previous)
+        )
         for operation, execution in steps:
             _check_cancelled(is_cancelled)
             key = uuid.uuid4().hex
@@ -2392,13 +2401,14 @@ class ProvenanceGraph:
                 result.revisions[previous],
                 key,
                 operation,
-                EarlierStep(previous),
+                binding,
                 execution=execution,
             )
             application = typing.cast("Application", stored.record.producer)
             data = protected_data(application.apply({previous: data}))
             result.revisions[key] = stored
             previous = key
+            binding = EarlierStep(key)
         raw = previous, data
         result.entries[entry_id] = _EntryResult(raw, raw)
 
@@ -2748,18 +2758,39 @@ class ProvenanceGraph:
             recipe = self._revisions[key].recipe
         return tuple(reversed(steps))
 
-    def _reorder_edits(
+    def _unary_edits(
         self, change: HistoryChange
-    ) -> dict[EarlierStep, _EditedCalculation]:
+    ) -> dict[EarlierStep, _EditedCalculation] | _RetainedCalculation:
+        """Rebuild from the first edit and retain the original input bindings."""
+        entry = self._entries[change.entry_id]
+        if change.revision_id != entry.source_revision_id:
+            raise ValueError("The calculation changed. Reopen the editor.")
+        if change.action == "amend" and not change.replacements:
+            return _RetainedCalculation(entry.source_revision_id, entry.recipe)
         steps = self.reorderable_steps(change.entry_id)
-        if (
-            not steps
-            or steps[-1] != change.revision_id
-            or len(steps) != len(change.order)
-            or set(steps) != set(change.order)
-        ):
-            raise ValueError("The calculation changed. Reopen the reorder dialog.")
-        edits: dict[EarlierStep, _EditedCalculation] = {}
+        if change.action == "reorder":
+            if (
+                not steps
+                or len(steps) != len(change.order)
+                or set(steps) != set(change.order)
+            ):
+                raise ValueError("The calculation changed. Reopen the reorder dialog.")
+            order = change.order
+            positions = steps
+        else:
+            if not change.replacements.keys() <= set(steps):
+                raise ValueError("The calculation changed. Reopen the editor.")
+            start = next(i for i, key in enumerate(steps) if key in change.replacements)
+            steps = steps[start:]
+            order = tuple(
+                key
+                for key in steps
+                if key not in change.replacements
+                or change.replacements[key] is not None
+            )
+            # The graph binds the last surviving operation to the window.
+            positions = (*order[:-1], change.revision_id)
+
         # The first position keeps both the recorded input and the live
         # binding. Each operation moves together with its execution settings.
         first = self._revisions[steps[0]]
@@ -2767,18 +2798,39 @@ class ProvenanceGraph:
         following = typing.cast("Recipe", first.recipe)._captured
         used: Binding = Pin(original.inputs[0][1])
         future = following.inputs[0][1]
-        for position, key in zip(steps, change.order, strict=True):
+        if not order:
+            return _RetainedCalculation(
+                original.inputs[0][1],
+                self._earlier_recipe(future)
+                if isinstance(future, EarlierStep)
+                else None,
+            )
+        edits: dict[EarlierStep, _EditedCalculation] = {}
+        for position, key in zip(positions, order, strict=True):
             applied = typing.cast("Application", self._revisions[key].record.producer)
+            operation = applied.operation
+            if key in change.replacements:
+                replacement = change.replacements[key]
+                if (
+                    replacement is None
+                    or replacement.input_slots()
+                    or not replacement.live_applicable
+                ):
+                    raise ValueError(
+                        "An amended calculation requires a unary operation."
+                    )
+                operation = replacement.model_copy(deep=True)
             target = EarlierStep(position)
+            recorded = Recipe._from_snapshot(
+                operation,
+                (("data", used),),
+                execution=applied.execution,
+                origins=original.origins if not edits else (),
+            )
             edits[target] = _EditedCalculation(
+                recorded,
                 Recipe._from_snapshot(
-                    applied.operation,
-                    (("data", used),),
-                    execution=applied.execution,
-                    origins=original.origins if not edits else (),
-                ),
-                Recipe._from_snapshot(
-                    applied.operation,
+                    operation,
                     (("data", future),),
                     execution=applied.execution,
                     origins=following.origins if not edits else (),
@@ -2791,8 +2843,8 @@ class ProvenanceGraph:
         self, change: HistoryChange
     ) -> dict[EarlierStep, _EditedCalculation] | _RetainedCalculation:
         """Map each affected application to its recorded and future inputs."""
-        if change.action == "reorder":
-            return self._reorder_edits(change)
+        if change.action in {"reorder", "amend"}:
+            return self._unary_edits(change)
         if change.action == "revert":
             file = self._primary_file_history(change.entry_id)
             if file is not None and file.revision_id == change.revision_id:
@@ -3079,6 +3131,12 @@ class ProvenanceGraph:
                 )
                 evaluated = self._evaluate(plan, files=result.files)
                 stale = self._restore_edit_bindings(uid, evaluated, edits)
+            if change.append:
+                self._apply_unary_steps(
+                    evaluated,
+                    uid,
+                    tuple((op, ExecutionSettings.capture()) for op in change.append),
+                )
             if change.action != "revert":
                 self._restore_history_display(evaluated, uid, view)
             if stale:
