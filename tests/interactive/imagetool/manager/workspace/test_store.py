@@ -9,7 +9,6 @@ import shutil
 import threading
 import typing
 import uuid
-from types import SimpleNamespace
 
 import dask
 import dask.array as da
@@ -490,16 +489,22 @@ def test_workspace_retains_graph_result_and_inputs_across_refresh(
                 assert intermediate not in store
 
                 # An independent recorded result also needs the original grid.
-                store.add(
-                    spec=script(
+                reader = manager.add_imagetool(
+                    itool(grid, manager=False, execute=False),
+                    provenance_spec=script(
                         start_label="Old grid",
-                        root_input=ScriptInput(name="grid", revision_id=grid_id),
-                    )
+                        root_input=ScriptInput(
+                            name="grid", revision_id=grid_id, follow_source=False
+                        ),
+                    ),
+                    show=False,
                 )
             assert result_id not in store
             xr.testing.assert_identical(store.resolve_data(scan_id), scan)
         assert scan_id not in store
         xr.testing.assert_identical(store.resolve_data(grid_id), grid)
+        manager._remove_imagetool(reader, preflight=False)
+        assert grid_id not in store
 
 
 def test_refresh_retention_roundtrip_keeps_metadata_without_reading_old_arrays(
@@ -1975,46 +1980,65 @@ def test_revision_retention_preserves_unavailable_input_references() -> None:
         registry.resolve_data("missing-input")
 
 
-def test_revision_retention_includes_tool_inputs_and_current_role_caches() -> None:
-    registry = _ProvenanceRevisionStore()
-    data = xr.DataArray([1.0], dims="x")
-    current, displayed, stale, nested_id, tool_id = [
-        registry.add(data) for _ in range(5)
-    ]
-    nested = script(
-        start_label="Nested",
-        active_name="derived",
-        seed_code="derived = inner",
-        script_inputs=(ScriptInput(name="inner", revision_id=nested_id),),
-    )
-    node = SimpleNamespace(
-        _legacy_source_history_id=current,
-        is_imagetool=False,
-        imagetool=None,
-        active_revision_ids=lambda: iter((displayed,)),
-        passive_displayed_provenance_spec=None,
-        source_spec=None,
-        active_tool_script_inputs=(
-            ScriptInput(
-                name="outer",
-                revision_id=tool_id,
-                provenance_spec=nested.model_dump(mode="json"),
+def test_revision_retention_includes_tool_inputs_and_current_role_caches(
+    manager_context,
+):
+    from erlab.interactive.utils import ToolWindow
+
+    data = xr.DataArray(np.ones((2, 3)), dims=("x", "y"))
+    with manager_context() as manager:
+        parent = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        tool = ToolWindow()
+        tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        uid = manager.add_childtool(tool, script_inputs={"data": parent}, show=False)
+        node = manager._node_for_target(uid)
+        registry = manager._provenance_revisions
+        current, displayed, stale, nested_id, tool_id, leased = (
+            registry.add(data) for _ in range(6)
+        )
+        nested = script(
+            start_label="Nested",
+            active_name="inner",
+            primary_input="inner",
+            script_inputs=(ScriptInput(name="inner", revision_id=nested_id),),
+        )
+        tool.set_script_inputs(
+            (
+                ScriptInput(
+                    name="data",
+                    revision_id=tool_id,
+                    provenance_spec=nested.model_dump(mode="json"),
+                ),
             ),
-        ),
-    )
-    manager = SimpleNamespace(
-        _tool_graph=SimpleNamespace(nodes={"tool": node}),
-        _provenance_revisions=registry,
-    )
-    expected = {current, displayed, nested_id, tool_id}
-    leased = registry.add(data)
-    with registry.retain((leased,)):
-        assert workspace_revisions.retained_revision_ids(manager) == expected | {leased}
-    retained = workspace_revisions.retained_revision_ids(manager)
-    assert retained == expected
-    registry.discard_unreachable(retained)
-    assert stale not in registry
-    assert leased not in registry
+            primary_input="data",
+        )
+        node.restore_revision_bindings(
+            (
+                current,
+                {
+                    "displayed": (node.snapshot_token_for_role("displayed"), displayed),
+                    "source": ("superseded", stale),
+                },
+            )
+        )
+        expected = {
+            current,
+            displayed,
+            nested_id,
+            tool_id,
+            *manager._node_for_target(parent).active_revision_ids(),
+        }
+        with registry.retain((leased,)):
+            assert workspace_revisions.retained_revision_ids(manager) == expected | {
+                leased
+            }
+        retained = workspace_revisions.retained_revision_ids(manager)
+        assert retained == expected
+        registry.discard_unreachable(retained)
+        assert stale not in registry
+        assert leased not in registry
 
 
 @pytest.mark.parametrize("factory", [full_data, public_data, selection])
