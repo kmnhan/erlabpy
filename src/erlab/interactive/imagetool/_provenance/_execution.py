@@ -402,6 +402,8 @@ def _require_file_load_source(load_source: FileLoadSource) -> None:
         message = "The recorded source file is not available"
     elif status == "missing-loader":
         message = "The recorded source loader is not available"
+    elif status == "no-replay-call":
+        message = "Reopen the source file to record its loader and array selection."
     else:
         message = "The recorded extension loader is not available"
     raise ReplayGraphError(message)
@@ -410,8 +412,8 @@ def _require_file_load_source(load_source: FileLoadSource) -> None:
 def _validate_replay_graph_file_sources(graph: ReplayGraph) -> None:
     """Require every reachable file node to have an available loader."""
     for node in graph.nodes:
-        if node.kind == "file_load":
-            _require_file_load_source(node.payload["load_source"])
+        if (load_source := node.payload.get("load_source")) is not None:
+            _require_file_load_source(load_source)
 
 
 def _script_provenance_validates(
@@ -511,9 +513,9 @@ def _can_reload_provenance(
         else extension_status_resolver
     )
     for node in graph.nodes:
-        if node.kind == "file_load":
+        if (load_source := node.payload.get("load_source")) is not None:
             status = _file_load_source_status(
-                node.payload["load_source"],
+                load_source,
                 extension_status_resolver=extension_status_resolver,
             )
             if status != "loadable":

@@ -1574,7 +1574,6 @@ def test_manager_detached_file_provenance_metadata_and_reload_roundtrip(
 
 
 def test_manager_workspace_loads_legacy_321_provenance_payload(
-    qtbot,
     tmp_path: pathlib.Path,
     test_data,
     manager_context: Callable[
@@ -1615,25 +1614,17 @@ def test_manager_workspace_loads_legacy_321_provenance_payload(
     }
 
     with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-
-        itool(test_data, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-
-        tree = manager._workspace_controller.saving._to_datatree()
+        manager.add_imagetool(
+            itool(test_data, manager=False, execute=False), show=False
+        )
+        controller = manager._workspace_controller
+        tree = controller.saving._to_datatree()
         tree["0/imagetool"].attrs["manager_node_provenance_spec"] = json.dumps(
             legacy_payload
         )
         manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        controller.loading._load_workspace_node(tree["0"])
+        assert manager.ntools == 1
         loaded = manager._tool_graph.root_wrappers[0]
         assert loaded.provenance_spec is not None
         assert loaded.provenance_spec.schema_version == 3

@@ -1372,37 +1372,27 @@ def _compile_spec(
                     owner = owners.setdefault(value_revision, input_name)
                     if owner != input_name:
                         shared_inputs[input_name] = owner
+            payload: dict[str, typing.Any] = {
+                "active_name": output_name,
+                "bindings": current_bindings,
+                "shared_inputs": shared_inputs,
+                "codes": tuple(pending_codes),
+                "external_names": tuple(pending_code_external_names),
+                "uses_implicit_framework_imports": tuple(pending_code_implicit_imports),
+                "document_codes": tuple(pending_document_codes),
+                "hoist_imports": tuple(pending_code_hoist_imports),
+            }
+            key = _canonical_key("script", payload)
+            if script_current_key is None and parsed.file_load_source is not None:
+                # An older file seed can contain only Python. Reload must still
+                # require the recorded file and a structured loader call.
+                payload["load_source"] = parsed.file_load_source
             script_current_key = graph.add_node(
-                _canonical_key(
-                    "script",
-                    {
-                        "active_name": output_name,
-                        "bindings": current_bindings,
-                        "shared_inputs": shared_inputs,
-                        "codes": tuple(pending_codes),
-                        "external_names": tuple(pending_code_external_names),
-                        "uses_implicit_framework_imports": tuple(
-                            pending_code_implicit_imports
-                        ),
-                        "document_codes": tuple(pending_document_codes),
-                        "hoist_imports": tuple(pending_code_hoist_imports),
-                    },
-                ),
+                key,
                 "script",
                 parents=tuple(key for _name, key in current_bindings),
                 cacheable=False,
-                payload={
-                    "active_name": output_name,
-                    "bindings": current_bindings,
-                    "shared_inputs": shared_inputs,
-                    "codes": tuple(pending_codes),
-                    "external_names": tuple(pending_code_external_names),
-                    "uses_implicit_framework_imports": tuple(
-                        pending_code_implicit_imports
-                    ),
-                    "document_codes": tuple(pending_document_codes),
-                    "hoist_imports": tuple(pending_code_hoist_imports),
-                },
+                payload=payload,
             )
             current_name = output_name
             current_bindings = bind_name(output_name, script_current_key)

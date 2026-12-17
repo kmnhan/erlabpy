@@ -182,6 +182,7 @@ from erlab.interactive._code_trust import (
 )
 from erlab.interactive._code_trust._api import _document_trust_after_save
 from erlab.interactive.imagetool._provenance._execution import (
+    can_reload_with_trusted_code,
     can_reload_without_trust,
     execute_replay_graph,
     file_load_source_status,
@@ -7531,63 +7532,43 @@ def test_provenance_file_source_capabilities_cover_script_backed_files(
     assert can_reload_without_trust(file_spec)
     assert not provenance_requires_code_trust(file_spec)
     assert not can_reload_without_trust(script_spec)
+    assert can_reload_with_trusted_code(script_spec)
     assert provenance_requires_code_trust(script_spec)
 
     incomplete_file_spec = file_spec.model_copy(update={"file_load_source": None})
     assert file_load_source_status(incomplete_file_spec) == "no-file-load-source"
     assert not can_reload_without_trust(incomplete_file_spec)
 
-    missing_spec = script_spec.model_copy(
-        update={
-            "file_load_source": load_source.model_copy(
-                update={"path": str(tmp_path / "missing.h5")}
-            )
-        }
+    # Approval cannot supply a missing file or loader. Check both a direct
+    # load and a script that uses it as an input.
+    missing_loader = replay_call.model_copy(
+        update={"kind": "erlab_loader", "target": "definitely-missing-erlab-loader"}
     )
-    assert file_load_source_status(missing_spec) == "missing-file"
-    assert not can_reload_without_trust(missing_spec)
-
-    no_replay_call_spec = script_spec.model_copy(
-        update={
-            "file_load_source": load_source.model_copy(update={"replay_call": None})
-        }
+    missing_callable = replay_call.model_copy(
+        update={"target": "definitely_missing_erlab_callable.load"}
     )
-    assert file_load_source_status(no_replay_call_spec) == "no-replay-call"
-    assert not can_reload_without_trust(no_replay_call_spec)
+    for changes, status in (
+        ({"path": str(tmp_path / "missing.h5")}, "missing-file"),
+        ({"replay_call": None}, "no-replay-call"),
+        ({"replay_call": missing_loader}, "missing-loader"),
+        ({"replay_call": missing_callable}, "missing-loader"),
+    ):
+        source = load_source.model_copy(update=changes)
+        unavailable = script_spec.model_copy(update={"file_load_source": source})
+        assert file_load_source_status(unavailable) == status
+        assert not can_reload_without_trust(unavailable)
+        assert not can_reload_with_trusted_code(unavailable)
+        nested = script(
+            start_label="Use the saved result",
+            active_name="derived",
+            root_input=ScriptInput(
+                name="scan", provenance_spec=unavailable.model_dump(mode="json")
+            ),
+        )
+        assert not can_reload_with_trusted_code(nested)
 
-    missing_loader = "definitely-missing-erlab-loader"
-    missing_loader_spec = script_spec.model_copy(
-        update={
-            "file_load_source": load_source.model_copy(
-                update={
-                    "replay_call": replay_call.model_copy(
-                        update={"kind": "erlab_loader", "target": missing_loader}
-                    )
-                }
-            )
-        }
-    )
-    assert file_load_source_status(missing_loader_spec) == "missing-loader"
-    assert not can_reload_without_trust(missing_loader_spec)
 
-    missing_callable_spec = script_spec.model_copy(
-        update={
-            "file_load_source": load_source.model_copy(
-                update={
-                    "replay_call": replay_call.model_copy(
-                        update={
-                            "kind": "callable",
-                            "target": "definitely_missing_erlab_callable.load",
-                        }
-                    )
-                }
-            )
-        }
-    )
-
-    assert file_load_source_status(missing_callable_spec) == "missing-loader"
-    assert not can_reload_without_trust(missing_callable_spec)
-
+def test_script_without_a_file_requires_code_approval():
     plain_script = script(
         ScriptCodeOperation(
             label="Make data",

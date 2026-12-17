@@ -821,7 +821,7 @@ class _ProvenanceRevisionStore:
     def can_resolve(self, revision_id: str) -> bool:
         graph = self.graph
         return self.has_data(revision_id) or (
-            graph is not None and graph.has_revision(revision_id)
+            graph is not None and graph.can_resolve(revision_id)
         )
 
     def _captured_data(self, revision_id: str) -> xr.DataArray:

@@ -1833,12 +1833,18 @@ class _DetailsPanelController:
             suggested = None
         if suggested is None:
             suggested = f"source_{key[:8]}"
+        if self._manager._provenance_revisions.can_resolve(key):
+            hint = f"Retrieve it in the Manager console with tools.checkpoint({key!r})."
+        else:
+            hint = (
+                "The standalone result did not include this input. "
+                "Supply the original array in your notebook."
+            )
         while True:
             name, accepted = QtWidgets.QInputDialog.getText(
                 self._manager,
                 "Copy Full Code",
-                f"Notebook variable for revision {key[:8]}. Retrieve it in the "
-                f"Manager console with tools.checkpoint({key!r}).",
+                f"Notebook variable for revision {key[:8]}. {hint}",
                 text=suggested,
             )
             if not accepted:

@@ -1227,6 +1227,19 @@ class ProvenanceGraph:
                 inputs.append((slot, revision or binding))
         return tuple(inputs)
 
+    def can_resolve(self, revision_id: str) -> bool:
+        """Check whether a recorded input has values or a replay plan."""
+        if revision_id not in self._revisions:
+            return False
+        if self._checkpoint_payload(revision_id) is not None:
+            return True
+        try:
+            self._plan(Pin(revision_id))
+        except ValueError:
+            # Standalone histories can refer to external notebook inputs.
+            return False
+        return True
+
     def data(self, revision_id: str) -> xr.DataArray:
         """Read a revision, replaying virtual steps from their recorded inputs."""
         root = Pin(revision_id)
@@ -1339,6 +1352,74 @@ class ProvenanceGraph:
             owned,
             display=display,
         )
+
+    def adopt_recorded(
+        self,
+        entry_id: str,
+        source: tuple[str, xr.DataArray],
+        lineage: tuple[DataRevision, ...],
+        *,
+        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
+        | None = None,
+    ) -> dict[str, str]:
+        """Import detached history without connecting to any live window.
+
+        Only the final result has an array. An earlier calculation can run
+        again if every input leads to an identified file.
+        """
+        self._write_generation()
+        key, data = source
+        check_id(entry_id)
+        check_id(key)
+        root = lineage[-1].revision_id
+        keys: dict[str, str] = {}
+        staged: dict[str, _StoredRevision] = {}
+        for row in lineage:
+            final = row.revision_id == root
+            current = keys[row.revision_id] = key if final else uuid.uuid4().hex
+            producer = row.producer
+            recipe: Recipe | FileLoad | None = None
+            parents: tuple[_StoredRevision, ...] = ()
+            if isinstance(producer, Application):
+                inputs = tuple((slot, keys[parent]) for slot, parent in producer.inputs)
+                parents = tuple(staged[parent] for _, parent in inputs)
+                producer = Application(
+                    copy.deepcopy(producer.operation),
+                    inputs,
+                    producer.execution,
+                    origins=_fixed_origins(producer.origins),
+                )
+                if all(parent.recipe is not None for parent in parents):
+                    recipe = Recipe._from_snapshot(
+                        producer.operation,
+                        tuple((slot, EarlierStep(parent)) for slot, parent in inputs),
+                        execution=producer.execution,
+                        origins=producer.origins,
+                    )
+            elif isinstance(producer, FileLoad):
+                producer = FileLoad(
+                    self.file_source(producer.source.path), producer.call
+                )
+                if row.backing is not None:
+                    recipe = producer
+            staged[current] = _StoredRevision(
+                DataRevision(current, producer, final, row.backing),
+                current,
+                recipe,
+                data if final else None,
+                parents,
+            )
+        stored = staged[key]
+        sources = self._sources(stored.recipe, staged=staged)
+        self._publish_adopted(
+            entry_id,
+            stored,
+            data,
+            display=display,
+            ancestors=tuple(staged.values()),
+            sources=sources,
+        )
+        return keys
 
     def adopt_application(
         self,
@@ -3740,10 +3821,19 @@ class ProvenanceGraph:
         data = self._checkpoint_payload(binding.revision_id)
         if data is not None:
             return binding.revision_id, data
-        producer = self._revisions[binding.revision_id].record.producer
-        if not isinstance(producer, Application):
-            raise TypeError(f"Revision {binding.revision_id!r} needs a checkpoint")
-        return producer
+        record = self._revisions[binding.revision_id].record
+        producer = record.producer
+        if isinstance(producer, FileLoad) and record.backing is not None:
+            # A standalone file contains its result, not copies of all scans.
+            def recorded_scan(_key: str) -> xr.DataArray:
+                return self._read_scan(producer, record.backing)[0]
+
+            return binding.revision_id, recorded_scan
+        if isinstance(producer, Application):
+            return producer
+        raise ValueError(
+            f"The standalone result did not include input {binding.revision_id!r}."
+        )
 
     def _plan(
         self,
@@ -4028,6 +4118,24 @@ class ProvenanceGraph:
                 result.entries[binding.entry_id] = _EntryResult(raw, shown)
         return result
 
+    def _read_scan(
+        self, step: FileLoad, recorded_file: FileVersion | None
+    ) -> tuple[xr.DataArray, FileVersion | None]:
+        if self._read_file is None:
+            raise ValueError(f"No file reader for {step.source.path!r}")
+        if recorded_file is not None:
+            recorded_file.verify()
+        loaded = self._read_file(step.source, copy.deepcopy(step._captured))
+        array, backing = loaded if isinstance(loaded, tuple) else (loaded, None)
+        if recorded_file is not None:
+            if backing is not None and backing != recorded_file:
+                array.close()
+                raise OSError(
+                    f"Recorded input {recorded_file.path!r} changed during edit."
+                )
+            backing = recorded_file
+        return checkpoint_data(array, backing=backing), backing
+
     def _evaluate_step(
         self,
         result: _Evaluation,
@@ -4041,21 +4149,9 @@ class ProvenanceGraph:
         producer: Application | FileLoad
         backing = None
         if isinstance(step, FileLoad):
-            if self._read_file is None:
-                raise ValueError(f"No file reader for {step.source.path!r}")
-            if recorded_file is not None:
-                recorded_file.verify()
-            loaded = self._read_file(step.source, copy.deepcopy(step._captured))
-            array, backing = loaded if isinstance(loaded, tuple) else (loaded, None)
-            if recorded_file is not None:
-                if backing is not None and backing != recorded_file:
-                    raise OSError(
-                        f"Recorded input {recorded_file.path!r} changed during edit."
-                    )
-                backing = recorded_file
+            data, backing = self._read_scan(step, recorded_file)
             if mode == "reload" and backing is not None:
                 result.check_reload_version(backing)
-            data = checkpoint_data(array, backing=backing)
             producer = step
         else:
             inputs = tuple(

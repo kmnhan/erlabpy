@@ -2029,9 +2029,15 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
     ) -> ToolProvenanceSpec | None:
         if self.imagetool is not None:
-            key = self.manager._operations.displayed_recipe_revision(self)
-            if key is not None:
-                return self.manager._provenance_revisions.copy_provenance(key)
+            operations = self.manager._operations
+            if (
+                (key := operations.current_history(self)) is not None
+                and operations.graph.has_producer(
+                    operations.graph.source_revision(self.uid)
+                )
+                and (spec := operations.revisions.recorded_spec(key)) is not None
+            ):
+                return spec
             return self.slicer_area.displayed_provenance_spec(self.provenance_spec)
         return self.provenance_spec
 
@@ -2166,8 +2172,8 @@ class _ManagedWindowNode(QtCore.QObject):
     def bind_graph_source(self, revision_id: str) -> None:
         """Expose the graph's current source without starting a legacy history."""
         graph = self.manager._operations.graph
-        if graph.has_recipe(self.uid) and graph.has_producer(revision_id):
-            # The graph supplies both the selection and its update bindings.
+        if graph.has_producer(revision_id):
+            # The graph supplies the accepted history and any update bindings.
             self._provenance_spec = None
             self._source_spec = None
             if (attrs := self.pending_workspace_payload_attrs) is not None:

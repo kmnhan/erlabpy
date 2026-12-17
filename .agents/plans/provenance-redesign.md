@@ -183,6 +183,16 @@ against the [performance criteria](#performance-and-large-workspaces).
    1,214 provenance and replay tests and 240 cases on each Qt binding
    passed. Ruff, mypy and the partition check passed.
 
+   A standalone scan imported into the Manager now retains its original
+   load and each calculation. A later edit uses that history after save
+   and reopen. Import reads no scan values. A notebook input stays an
+   external input unless its values are available. Two imports have
+   independent revision IDs. The Manager offers a checkpoint only when
+   it can supply the values. A released 3.21 script whose loader call
+   was not recorded cannot use Reload, even after code approval. The
+   210 graph tests and the affected suites passed on PyQt6 and PySide6.
+   Ruff, mypy and the partition check passed.
+
 ## Migration status
 
 The table separates the calculation used for execution and Python export

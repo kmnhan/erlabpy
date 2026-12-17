@@ -136,9 +136,9 @@ class _Revision(_RecordedRevision):
     producer_id: _Id
     recipe: pydantic.NonNegativeInt | None
     view: _Filter | None = None
-    retain_result: bool = pydantic.Field(
-        default=False, exclude_if=lambda value: not value
-    )
+    # An imported standalone result has values, but its inputs can be
+    # historical references without arrays in this workspace.
+    checkpointed: bool
 
 
 class _Calculations:
@@ -588,15 +588,13 @@ class GraphDocument(_Record):
         revisions = {}
         for key in sorted(graph.workspace_revision_ids):
             stored = graph._revisions[key]
-            producer = stored.record.producer
             view = stored.display_filter
             revisions[key] = _Revision.capture(
                 stored.record,
                 calls,
                 producer_id=stored.producer_id,
                 recipe=recipe(stored.recipe),
-                retain_result=isinstance(producer, Application)
-                and stored.record.checkpointed,
+                checkpointed=stored.record.checkpointed,
                 view=None
                 if view is None
                 else _Filter(operation=view.operation, dims=view.input_dims),
@@ -754,9 +752,7 @@ class GraphDocument(_Record):
                 and backing.path != producer.source.path
             ):
                 raise ValueError("Workspace file version refers to a different path")
-            checkpointed = (
-                not isinstance(producer, Application) or saved_revision.retain_result
-            )
+            checkpointed = saved_revision.checkpointed
             view = saved_revision.view
             if view is not None and not isinstance(producer, Application):
                 raise ValueError(

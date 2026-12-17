@@ -105,7 +105,11 @@ class LegacyGraph:
             recipe = len(document.recipes)
             document.recipes.append(_Recipe(calculation=calculation, inputs=()))
         document.revisions[key] = _Revision(
-            producer_id=key, calculation=calculation, operands=(), recipe=recipe
+            producer_id=key,
+            calculation=calculation,
+            operands=(),
+            recipe=recipe,
+            checkpointed=True,
         )
 
     def _apply(
@@ -140,6 +144,7 @@ class LegacyGraph:
         )
         document.revisions[key] = _Revision(
             producer_id=key,
+            checkpointed=False,
             calculation=calculation,
             operands=tuple(
                 (slot, operand.revision) for slot, operand in operands.items()

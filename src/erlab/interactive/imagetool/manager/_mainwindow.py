@@ -1403,7 +1403,7 @@ class ImageToolManager(_ImageToolManagerBase):
         return self._tool_graph.next_uid(preferred)
 
     def _register_root_wrapper(self, wrapper: _ImageToolWrapper) -> None:
-        self._operations.observe_file(wrapper)
+        self._operations.observe_source(wrapper)
         self._tool_graph.register_root(wrapper)
         self._dependency_tracker.note_uid(wrapper.uid)
         self._queue_managed_node_change(
@@ -1414,7 +1414,7 @@ class ImageToolManager(_ImageToolManagerBase):
             self._invalidate_workspace_link_color_cache()
 
     def _register_child_node(self, node: _ManagedWindowNode) -> None:
-        self._operations.observe_file(node)
+        self._operations.observe_source(node)
         self._tool_graph.register_child(node)
         self._dependency_tracker.note_uid(node.uid)
         self._queue_managed_node_change(

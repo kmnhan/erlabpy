@@ -122,16 +122,13 @@ def retained_revision_ids(
         ids.update(_script_input_revision_ids(node.active_tool_script_inputs))
         # An independent reader can require an array that the graph can replay.
         if graph is not None and node.is_imagetool and node.uid in graph:
-            if graph.has_recipe(node.uid):
-                continue
-            ids.add(graph.source_revision(node.uid))
-        else:
-            ids.update(node.active_revision_ids())
-        key = (
-            manager._operations.displayed_recipe_revision(node)
-            if node.is_imagetool
-            else None
-        )
+            source = graph.source_revision(node.uid)
+            if not graph.has_producer(source):
+                ids.add(source)
+                ids.update(_spec_revision_ids(node.persistence_provenance_spec))
+            continue
+        ids.update(node.active_revision_ids())
+        key = manager._operations.current_history(node) if node.is_imagetool else None
         if key is None:
             ids.update(_spec_revision_ids(node.passive_displayed_provenance_spec))
         else:

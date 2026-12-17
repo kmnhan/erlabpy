@@ -5416,6 +5416,68 @@ def test_attaching_a_script_keeps_the_recorded_input_and_code_approval(exported_
     assert spec.display_code() is None
 
 
+def test_manager_continues_a_standalone_scan_after_reopen(
+    exported_scan, manager_context, qtbot, tmp_path
+):
+    tool, path, scan = exported_scan
+    workspace = tmp_path / "continued.itws"
+    with manager_context() as manager:
+        source = manager.add_imagetool(tool, show=False)
+        target = manager._operations.submit(
+            TransposeOperation(dims=("y", "x")),
+            {"data": Follow(manager._node_for_target(source).uid, "source")},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="transposed",
+        )
+        manager.remove_imagetool(source)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        exported = manager.get_imagetool(target).to_dataset()
+
+    restored = erlab.interactive.imagetool.ImageTool.from_dataset(exported)
+    qtbot.addWidget(restored)
+    history = restored.provenance_spec
+    namespace = {}
+    exec(history.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["transposed"], scan[::2].T)
+    (scan + 1).to_netcdf(path, engine="h5netcdf")
+    assert history.display_code() is None
+
+
+def test_imported_scan_reads_only_the_identified_file_until_reload(
+    exported_scan, manager_context, monkeypatch
+):
+    tool, path, scan = exported_scan
+    with manager_context() as manager:
+        graph = manager._operations.graph
+        read = graph._read_file
+        opened = []
+
+        def observe(source, call):
+            opened.append(source.path)
+            return read(source, call)
+
+        monkeypatch.setattr(graph, "_read_file", observe)
+        source = manager.add_imagetool(tool, show=False)
+        uid = manager._node_for_target(source).uid
+        raw, result = graph.recorded_lineage(graph.current_revision(uid))
+        assert not opened
+        assert graph.checkpoint_ids == {result.revision_id}
+        xr.testing.assert_identical(graph.data(raw.revision_id), scan)
+        (scan + 1).to_netcdf(path, engine="h5netcdf")
+        with pytest.raises(OSError, match="has changed"):
+            graph.data(raw.revision_id)
+        assert len(opened) == 1
+        xr.testing.assert_identical(tool.slicer_area.displayed_data, scan[::2])
+        assert manager._operations.update(uid, reload=True)
+        assert len(opened) == 2
+        xr.testing.assert_identical(tool.slicer_area.displayed_data, (scan + 1)[::2])
+
+
 def test_rejected_reload_keeps_the_exported_scan_and_history(
     exported_scan, monkeypatch
 ) -> None:

@@ -304,13 +304,16 @@ class _ManagedOperations:
             node.bind_displayed_revision(self.graph.current_revision(uid))
         self._tokens[uid] = node.snapshot_token
 
-    def observe_file(self, node: _ManagedWindowNode) -> None:
-        """Record a verified file when it enters the Manager."""
+    def observe_source(self, node: _ManagedWindowNode) -> None:
+        """Adopt a verified file or detached calculation when its window opens."""
         if self.manager._workspace_state.loading_depth:
             return  # The incoming workspace supplies its own records.
         if node.imagetool is not None:
             origin = node.slicer_area._file_input
-            if origin is not None and origin.call is not None:
+            spec = node.imagetool._provenance_spec
+            if (origin is not None and origin.call is not None) or (
+                spec is not None and spec._recording is not None
+            ):
                 self.observe(node)
 
     def promote(self, node: _ManagedWindowNode) -> None:
@@ -496,6 +499,51 @@ class _ManagedOperations:
             return None
         return self.revisions.recorded_history({key: self.revisions.output_name(key)})
 
+    def _adopt_recording(
+        self,
+        node: _ManagedWindowNode,
+        source: tuple[str, xr.DataArray],
+        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
+        | None,
+    ) -> bool:
+        tool = node.imagetool
+        if tool is None or node.source_spec is not None:
+            return False
+        spec = tool._provenance_spec
+        if spec is None or (history := spec._recording) is None:
+            return False
+        (root,) = history.roots
+        lineage = history.lineage(root)
+        for row in lineage:
+            producer = row.producer
+            if isinstance(producer, FileLoad):
+                call = producer.call
+                if (
+                    call.kind != "callable"
+                    or call.target not in _file_loaders_for_selection(call.selection)
+                ):
+                    return False
+            elif isinstance(producer, Application) and (
+                isinstance(producer.operation, ExtensionRoutineOperation)
+                or provenance_operation_requires_code_trust(producer.operation)
+            ):
+                return False
+        keys = self.graph.adopt_recorded(node.uid, source, lineage, display=display)
+        for old, labels in history.input_names.items():
+            if labels and old in keys:
+                key = keys[old]
+                self.revisions.set_input_labels(
+                    key,
+                    tuple(
+                        (slot, _InputLabel(name, name, None))
+                        for slot, name in labels.items()
+                    ),
+                    owner=node.uid,
+                )
+                if old != root:
+                    self._retain_host_revision(key, node.uid)
+        return True
+
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
     ) -> None:
@@ -546,7 +594,7 @@ class _ManagedOperations:
                 source=(source_key, source_data),
                 display=display,
             )
-        else:
+        elif not self._adopt_recording(node, (source_key, source_data), display):
             self.graph.adopt_checkpoint(
                 uid,
                 source_key,
@@ -818,18 +866,6 @@ class _ManagedOperations:
             return
         store.release_graph_result(revision)
 
-    def displayed_recipe_revision(self, node: _ManagedWindowNode) -> str | None:
-        """Return the saved recipe's revision while the window still displays it."""
-        uid = node.uid
-        if (
-            self._tokens.get(uid) != node.snapshot_token
-            or uid in self._installing
-            or not self.graph.has_recipe(uid)
-        ):
-            return None
-        key = self.graph.current_revision(uid)
-        return key if self.revisions.has_provenance(key) else None
-
     def current_history(self, node: _ManagedWindowNode) -> str | None:
         """Return the displayed revision while the window still matches the graph."""
         uid = node.uid
@@ -1060,7 +1096,7 @@ class _ManagedOperations:
             return
         if uid not in self.graph:
             node.release_inactive_graph_bindings()
-            self.observe_file(node)
+            self.observe_source(node)
             return
         source = self.graph.source_revision(uid)
         # Only a display publication on the same source can keep its recipe.

@@ -1438,6 +1438,53 @@ def test_standalone_console_shared_operands(manager_context, qtbot):
         )
 
 
+def test_imported_memory_result_keeps_external_inputs_independent(
+    console_source, qtbot, monkeypatch, tmp_path
+):
+    manager, tools, scan = console_source
+    tools.itool(tools[0] + tools[0], manager=True, execute=False)
+    saved = manager.get_imagetool(1).to_dataset()
+    imported = manager.add_imagetool(
+        erlab.interactive.imagetool.ImageTool.from_dataset(saved), show=False
+    )
+    tools.itool(tools[imported] + 1, manager=True, execute=False)
+    workspace = manager._workspace_controller
+    path = tmp_path / "continued.itws"
+    workspace.saving._save_workspace_document(path)
+    assert workspace.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    original = graph.current_revision(tools[0].uid)
+    result = manager.get_imagetool(3)
+    exported = erlab.interactive.imagetool.ImageTool.from_dataset(result.to_dataset())
+    qtbot.addWidget(exported)
+    spec = exported.provenance_spec
+    namespace = _exec_generated_code(spec.display_code(), {"data": scan})
+    xr.testing.assert_identical(namespace[spec.active_name], scan * 2 + 1)
+    lineage = graph.recorded_lineage(graph.current_revision(tools[3].uid))
+    raw, addition, final = lineage
+    assert raw.revision_id != original
+    assert raw.revision_id not in graph.checkpoint_ids
+    assert addition.revision_id in graph.checkpoint_ids
+    assert final.revision_id in graph.checkpoint_ids
+    assert not graph.followed_entries(tools[imported].uid)
+    assert not manager._provenance_revisions.can_resolve(raw.revision_id)
+    copied = []
+
+    def supply_scan(parent, title, prompt, **kwargs):
+        assert "tools.checkpoint" not in prompt
+        return "original", True
+
+    manager._set_metadata_node(manager._node_for_target(3))
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getText", supply_scan)
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    manager._copy_full_derivation_code()
+    (code,) = copied
+    namespace = _exec_generated_code(code, {"original": scan})
+    xr.testing.assert_identical(namespace[spec.active_name], scan * 2 + 1)
+
+
 def test_native_history_is_read_from_the_recorded_revision(
     console_source, tmp_path, monkeypatch
 ):
