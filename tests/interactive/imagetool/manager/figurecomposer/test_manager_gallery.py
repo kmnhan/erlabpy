@@ -1666,7 +1666,7 @@ def test_manager_workspace_figure_sources_save_as_references(
             figure.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
                 references
             )
-            assert manager._from_datatree(
+            assert manager._workspace_controller.loading._from_datatree(
                 tree, replace=True, mark_dirty=False, select=False
             )
             legacy = _materialized_figure_tool(manager, figure_uid)
@@ -2685,7 +2685,7 @@ def test_manager_workspace_restores_figures_ui(
             manager.remove_all_tools()
             assert not manager.left_tabs.tabBar().isVisible()
 
-            restored = manager._from_datatree(
+            restored = manager._workspace_controller.loading._from_datatree(
                 workspace, replace=True, mark_dirty=False, select=False
             )
             assert restored is True
@@ -2696,36 +2696,31 @@ def test_manager_workspace_restores_figures_ui(
             workspace.close()
 
 
-def test_manager_workspace_close_serializes_all_figures(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+def test_manager_workspace_reopens_all_figures(manager_context, tmp_path) -> None:
+    path = tmp_path / "figures.itws"
+    expected: dict[str, xr.DataArray] = {}
     with manager_context() as manager:
-        itool(
-            xr.DataArray(
-                np.arange(4.0),
-                dims=("x",),
-                coords={"x": np.arange(4.0)},
-                name="line",
-            ),
-            manager=True,
-        )
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-
-        figure_uids: list[str] = []
-        for _ in range(2):
-            uid = manager.create_figure_from_targets((0,), show=False)
+        for index in range(2):
+            line = xr.DataArray(
+                np.arange(4.0) + 10 * index, coords={"x": np.arange(4.0)}, name="line"
+            )
+            manager.add_imagetool(itool(line, manager=False, execute=False), show=False)
+            uid = manager.create_figure_from_targets((index,), show=False)
             assert uid is not None
-            figure_uids.append(uid)
+            # The Manager marks a 1D source when it prepares it for display.
+            expected[uid] = manager._node_for_target(index).current_source_data().copy()
+            xr.testing.assert_equal(expected[uid], line)
 
-        workspace = manager._workspace_controller.saving._to_datatree(close=True)
-        try:
-            assert "figures" in workspace
-            figures = typing.cast("xr.DataTree", workspace["figures"])
-            assert all(uid in figures for uid in figure_uids)
-            assert manager.ntools == 0
-            assert manager._tool_graph.figure_uids == []
-        finally:
-            workspace.close()
+        manager._workspace_controller.saving._save_workspace_document(path)
+        assert manager.ntools == 2
+        assert manager._figure_uids() == list(expected)
+
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._figure_uids() == list(expected)
+        for uid, data in expected.items():
+            figure = _materialized_figure_tool(manager, uid)
+            (source,) = figure.source_states()
+            xr.testing.assert_identical(figure.source_data()[source.name], data)

@@ -2561,48 +2561,6 @@ class ImageToolManager(_ImageToolManagerBase):
             source, manual_limits
         )
 
-    def _finish_workspace_file_load(self, loaded: bool) -> bool:
-        return self._workspace_controller.loading._finish_workspace_file_load(loaded)
-
-    def _from_datatree(
-        self,
-        tree: xr.DataTree,
-        *,
-        replace: bool = False,
-        mark_dirty: bool = True,
-        select: bool = True,
-        workspace_file_path: str | os.PathLike[str] | None = None,
-        profiler: typing.Any | None = None,
-    ) -> bool:
-        return self._workspace_controller.loading._from_datatree(
-            tree,
-            replace=replace,
-            mark_dirty=mark_dirty,
-            select=select,
-            workspace_file_path=workspace_file_path,
-            profiler=profiler,
-        )
-
-    def _is_datatree_workspace(self, tree: xr.DataTree) -> bool:
-        return self._workspace_controller.loading._is_datatree_workspace(tree)
-
-    def _associate_loaded_workspace_file(
-        self,
-        fname: str | os.PathLike[str],
-        schema_version: int,
-        *,
-        native: bool = True,
-        workspace_access: _WorkspaceDocumentAccess | None = None,
-        rebind_data: bool = True,
-    ) -> None:
-        self._workspace_controller._associate_loaded_workspace_file(
-            fname,
-            schema_version,
-            native=native,
-            workspace_access=workspace_access,
-            rebind_data=rebind_data,
-        )
-
     def offload_to_workspace(
         self, targets: Iterable[int | str], *, native: bool = True
     ) -> bool:

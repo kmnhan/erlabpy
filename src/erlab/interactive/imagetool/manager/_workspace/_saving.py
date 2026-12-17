@@ -703,25 +703,21 @@ class _WorkspaceSaver:
 
     def _to_datatree(
         self,
-        close: bool = False,
-        include_children: bool = True,
         *,
         capture_pending_image: Callable[[_ManagedWindowNode, str], xr.Dataset | None]
         | None = None,
     ) -> xr.DataTree:
-        """Convert the current state of the manager to a DataTree object."""
+        """Capture all windows for rollback if workspace replacement fails."""
         constructor: dict[str, xr.Dataset] = {}
         for index in self._workspace_root_indices():
             self._serialize_workspace_node(
                 constructor,
                 self._manager._tool_graph.root_wrappers[index],
                 str(index),
-                include_children=include_children,
+                include_children=True,
                 capture_pending_image=capture_pending_image,
             )
-            if close:
-                self._manager.remove_imagetool(index)
-        for uid in list(self._manager._tool_graph.figure_uids):
+        for uid in self._manager._tool_graph.figure_uids:
             node = self._manager._tool_graph.nodes.get(uid)
             if not isinstance(node, _ManagedWindowNode):
                 continue
@@ -731,8 +727,6 @@ class _WorkspaceSaver:
                 f"figures/{uid}",
                 include_children=False,
             )
-            if close:
-                self._manager._remove_childtool(uid)
         tree = xr.DataTree.from_dict(constructor)
         workspace_format._set_legacy_workspace_schema(tree.attrs)
         return tree

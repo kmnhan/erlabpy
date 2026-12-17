@@ -4985,7 +4985,9 @@ def test_manager_file_loads_with_loader_extensions(
         tree = manager._workspace_controller.saving._to_datatree()
         manager.remove_all_tools()
         qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-        accept_dialog(lambda: manager._from_datatree(tree))
+        accept_dialog(
+            lambda: manager._workspace_controller.loading._from_datatree(tree)
+        )
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         restored_area = manager.get_imagetool(0).slicer_area

@@ -278,7 +278,9 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
         assert blocker.args[0]["watched"][0]["source_label"] == "notebook-a"
         assert blocker.args[0]["watched"][0]["source_uid"] == "kernel-a"
 
-        manager._from_datatree(tree, replace=True, select=False)
+        manager._workspace_controller.loading._from_datatree(
+            tree, replace=True, select=False
+        )
         assert manager._workspace_state.link_id == workspace_link_id
 
 

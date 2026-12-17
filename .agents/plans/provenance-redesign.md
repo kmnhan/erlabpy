@@ -6,12 +6,15 @@ The Manager must show these answers even after a workspace is reopened. A
 contributor should be able to add an ordinary calculation without deciding
 those rules again.
 
-**Compatibility applies to released versions.** Identify the released
-writer or current workflow that requires each compatibility path. Test
-imports from released versions and files that the current code writes.
-Development builds provide no compatibility guarantee. Remove code and
-tests that serve only unreleased formats. Label tests that inject missing
-or contradictory fields with the recovery behavior they check.
+**Workspace compatibility runs in one direction.** The current Manager
+must open workspaces from supported releases and reopen its own saves.
+Older versions do not have to open workspaces saved by newer versions.
+Files from development builds have no compatibility guarantee.
+
+Identify the released writer or current workflow that requires each
+compatibility path. Remove code and tests that serve only unreleased
+formats. Label tests that inject missing or contradictory fields with the
+recovery behavior they check.
 
 [PR #682](https://github.com/kmnhan/erlabpy/pull/682) now checks all
 views affected by a graph Reload. Concatenate keeps the selected input order.
@@ -133,10 +136,10 @@ A dialog, editor or worker can still choose its own inputs after its
 operation has a shared definition.
 
 Native workspaces preserve recorded applications and future bindings for
-migrated paths. The Manager still exports compatibility records and accepts
-legacy inputs. Refresh and Reload stage older script and selection inputs
-with the requested graph result. Section 31 describes the publication
-boundary and the separate acceptance of background jobs.
+migrated paths. The Manager also stores the information that its editors,
+exporters and approval checks need. Refresh and Reload stage older script
+and selection inputs with the requested graph result. Section 31 describes
+the publication boundary and the separate acceptance of background jobs.
 Section 32 covers recovery from workspaces that predate graph records.
 Section 33 identifies the compatibility records still needed for editing,
 transfer and saving. It also covers dependency lookups and save snapshots.
@@ -196,6 +199,8 @@ Save As keeps hidden tools closed and preserves their selected data.
 a current save in the same Manager. Figures retain the correct scan for
 Refresh. Closing a hidden MeshTool after Save As releases its plots safely.
 The file picker and Reload use one rule for variable order.
+[Section 56](#56-workspace-backup-and-restore) removes unused backup
+options and checks that a new workspace restores all its figures.
 
 ## Milestones
 
@@ -1682,7 +1687,7 @@ temporary files or writers. They do not change the workspace format.
 | --- | --- |
 | Omit `source` inside new Figure Composer `manager_node` references. Completed in section 38. | The recipe and variable key identify the source. The independent fit parameter snapshot stays fixed until the user refreshes the figure. |
 | Use one ImageTool history attribute when a window needs its own description. Completed in sections 38 and 49. | Older writers repeated the same JSON in `manager_node_provenance_spec` and `itool_provenance_spec`. Removing both hid all three history rows before the window opened. The reader can now restore an exact match from the saved source. |
-| Omit a node's `current_revision_id` only when the saved graph restores the same ImageTool source. Completed in section 39. | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) binds both source and displayed revisions on restore. Import must also remap the recorded inputs before it binds the windows. The [older importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) still uses the saved revision ID to match a captured source. Keep the runtime binding. |
+| Omit a node's `current_revision_id` only when the saved graph restores the same ImageTool source. Completed in section 39. | The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) binds both source and displayed revisions on restore. Import must also remap the recorded inputs before it binds the windows. The [importer for older files](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py) still uses the saved revision ID to match a captured source. Keep the runtime binding. |
 | Omit `manager_node_source_state` and `manager_node_source_auto_update` only on children that retain their recipe. Completed in section 40. | The [wrapper](../../src/erlab/interactive/imagetool/manager/_wrapper.py) reads stale state and Auto from the graph. A child that uses an editor callback still needs its own settings. Preserve them in exports without a graph and when a callback takes over again. |
 
 #### Records with active readers
@@ -1714,7 +1719,6 @@ duplicate, opening a hidden window and saving again.
 Nine Figure Composer cases passed with the reference name omitted.
 The 3.24.0 and 3.30.1 writers and readers each passed two more checks
 with that field omitted. These tests used each release's own files.
-They do not establish that an older application can open a new format.
 
 The section 36 local type check covered `src`. CI also checked the
 benchmark scripts and found import and fixture errors. The
@@ -2508,10 +2512,11 @@ package imports, the test partition and 350 local plan links passed.
 
 ### 52. Remaining compatibility retirement review
 
-**Decision.** Keep the current workspace format. Sections 47 to 49
-already share history that the graph can reproduce exactly. The remaining
-records have readers outside the live graph. Section 53 addresses both
-failures found in this review. Section 54 removes one redundant field.
+**Decision.** Keep the records that current workflows still use. Sections
+47 to 49 already share history that the graph can reproduce exactly.
+The remaining records support operations such as standalone export and
+code review. Section 53 addresses both failures found in this review.
+Section 54 removes one redundant field.
 
 #### Failures reproduced before section 53
 
@@ -2772,13 +2777,27 @@ excludes the temporary checks and repeated runs. Ruff, mypy, package imports,
 the test partition and 402 local links passed. CI checks PyQt6 and
 PySide6. See the [measurements](#measurements-for-section-55).
 
-### Next compatibility work
+### 56. Workspace backup and restore
 
-Workspace schema 7 remains the default. Standalone files still contain
-their data and accepted results. The next decision is which released
-applications must be able to open new saves. Test those readers before
-removing records that they use. Continue to open files from supported
-releases. Development builds have no compatibility guarantee.
+The [workspace loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+can take a temporary snapshot of the open windows before replacing a
+workspace. If loading fails, it can restore unsaved changes from that
+snapshot. The [saver](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
+uses a DataTree for this backup. New workspace files still use schema 7.
+
+The backup includes each window's saved children. Taking the snapshot
+leaves the windows open. Only a test used the option to close them.
+The [figure test](../../tests/interactive/imagetool/manager/figurecomposer/test_manager_gallery.py)
+now saves two figures with different input values, opens the file in a
+new Manager and checks their order and source data. Tests of older files
+call the workspace loader directly. This cleanup also removes four
+unused private methods that forwarded calls to the workspace controller.
+
+**Verification.** 1,309 local tests passed with PyQt6, including the
+[replacement and rollback cases](../../tests/interactive/imagetool/manager/workspace/test_loading.py)
+and the [released workspaces](../../tests/interactive/imagetool/manager/workspace/test_released.py).
+One native painting test requires Windows. Ruff, mypy, the import
+checks and the test partition passed.
 
 ## Review priorities
 
@@ -2905,8 +2924,8 @@ import, invocation, worker reuse and deferred computation.
 
 Move callers in groups that share an input or publication rule. Extend native
 [workspace restoration](../../src/erlab/_provenance/_document.py) with each
-group. Keep graph records shared by revision ID. A compatibility description
-may serve a legacy reader. It must never choose the inputs for a migrated action.
+group. Share graph records by revision ID. The graph selects the inputs
+for a migrated action, even if an editor still needs a separate description.
 
 | Group | Behavior that establishes completion |
 | --- | --- |
@@ -2935,22 +2954,26 @@ identified standalone, import or export consumers until their replacements
 work. Check for new callers of retired paths in the existing
 [module boundary tests](../../tests/interactive/imagetool/test_module_split.py).
 
-### Older workspaces and the default switch
+### Reading released workspaces and writing new ones
 
-Sections 32 and 35 cover constructed documents and released workspaces.
-Recovery runs in memory when a document has no graph. A subsequent save
-persists the recovered entries. The default format and compatibility
-records remain in place. Keep the original binding whenever
-the available records cannot prove what a calculation used.
+When a released workspace has no graph, recover its entries in memory.
+Keep the original binding whenever the available records cannot prove
+what a calculation used. A subsequent save stores the recovered entries
+in the current format. Standalone exports must contain their own data
+and accepted results.
 
 Use the [first audit](#37-compatibility-retirement-audit) and the
-[remaining reader review](#52-remaining-compatibility-retirement-review) to
-retire one writer at a time. The [mixed workspace review](#55-mixed-workspace-review)
-checks the current reader in both import orders. This establishes that it
-can combine the tested saves. An older reader can still need a description
-or array that the graph can reconstruct. Check that reader before removing
-a writer. Repeat the affected fixture, approval and resource checks when
-a reader changes.
+[remaining reader review](#52-remaining-compatibility-retirement-review)
+to check each field against a current workflow. For example, the Manager
+needs checkpoint IDs to load arrays on demand and compact a workspace.
+It can omit a duplicate history when the graph reproduces it exactly.
+Reading a field from a released file does not require writing it back.
+
+Use the [mixed workspace review](#55-mixed-workspace-review) to verify
+changes to the writer. Open a released file and a new save in either
+order with the current Manager. Save the combined workspace, close the
+originals and reopen the new file. Check the affected results, history,
+exports, code approval and resource use.
 
 ## Verification and handoff
 
