@@ -5106,3 +5106,53 @@ def test_reload_publishes_only_the_chosen_branch(file_graph, destination):
     assert graph.source_revision("file") == file
     assert graph.source_revision("doubled") == doubled
     assert len(reads) == 3
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_recorded_datetime_indexer(graph, reopen):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import SelOperation
+
+    times = np.arange(4).astype("datetime64[s]").astype("datetime64[ns]")
+    sample = times + np.timedelta64(400, "ns")
+    scan = xr.DataArray(
+        np.arange(16.0).reshape(2, 8),
+        dims=("angle", "time"),
+        coords={"time": np.column_stack((times, sample)).ravel()},
+    )
+    labels = xr.DataArray(
+        sample,
+        dims="point",
+        coords={
+            "point": np.arange(4, dtype=np.float32),
+            "timestamp": ("point", sample),
+        },
+    )
+    expected = scan.sel(time=labels)
+    np.testing.assert_array_equal(expected[0], [1, 3, 5, 7])
+    source = graph.add_source("scan", scan)
+    key = graph.derive(
+        "result", Recipe.bind(SelOperation(kwargs={"time": labels}), Follow("scan"))
+    )
+    if reopen:
+        restored = ProvenanceGraph()
+        GraphDocument.model_validate_json(
+            GraphDocument.capture(graph).model_dump_json()
+        ).restore(
+            restored,
+            open_entries={uid: uid for uid in graph.entry_ids},
+            entry_ids={},
+            revision_ids={},
+            checkpoint_ids=graph.checkpoint_ids,
+            checkpoint=graph.data,
+        )
+        graph = restored
+        key = graph.refresh("result")
+    actual = graph.data(key)
+    code = graph.revision(key).producer.code({source: "scan"}, output_name="result")
+    env = {"scan": scan, "xr": xr, "np": np}
+    exec(code, env)  # noqa: S102
+    for result in (actual, env["result"]):
+        xr.testing.assert_identical(result, expected)
+        assert result.point.dtype == np.float32
+        assert result.timestamp.dtype == np.dtype("datetime64[ns]")

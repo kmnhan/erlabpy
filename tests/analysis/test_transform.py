@@ -1792,3 +1792,38 @@ def test_symmetrize_singleton_coord() -> None:
         match="Coordinate along dimension x must contain at least two values",
     ):
         symmetrize(da, "x", center=0.0)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("minmax", [[0, 0.5, 1], [0, 2 / 3, 1]]),
+        ("min", [[0, 30000, 60000], [0, 40000, 60000]]),
+        ("min_area", [[np.nan, np.nan, np.nan], [0, 12, 18]]),
+    ],
+)
+def test_normalize_signed_range(chunked, mode, expected):
+    scan = xr.DataArray(
+        np.array([[-30000, 0, 30000], [-30000, 10000, 30000]], dtype=np.int16),
+        dims=("scan", "energy"),
+    )
+    if chunked:
+        scan = scan.chunk({"scan": 1})
+    result = erlab.analysis.transform.normalize(scan, ("energy",), mode=mode)
+    assert (result.chunks is not None) == chunked
+    xr.testing.assert_allclose(result, xr.DataArray(expected, dims=scan.dims))
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_normalize_min_full_int64_range(chunked):
+    scan = xr.DataArray(
+        np.array([[-(2**63), 2**63 - 1], [2**62, 2**62 + 1]], dtype=np.int64),
+        dims=("scan", "energy"),
+    )
+    if chunked:
+        scan = scan.chunk({"scan": 1})
+    result = erlab.analysis.transform.normalize(scan, ("energy",), mode="min")
+    np.testing.assert_array_equal(
+        result, np.array([[0, 2**64 - 1], [0, 1]], dtype=np.uint64)
+    )

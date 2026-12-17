@@ -15,12 +15,12 @@ import numpy as np
 import pydantic
 import xarray as xr
 
-from erlab._provenance._code import (
-    _code_uses_name_any_scope,
-    _expression_receiver_code,
-    _provenance_value_code,
+from erlab._provenance._code import _code_uses_name_any_scope, _expression_receiver_code
+from erlab._provenance._model import (
+    ToolProvenanceOperation,
+    _assignment_code,
+    _xarray_payload,
 )
-from erlab._provenance._model import ToolProvenanceOperation, _assignment_code
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
@@ -86,15 +86,6 @@ def _grid_code(values: np.ndarray) -> str | None:
     return None
 
 
-def _dataarray_payload(value: xr.DataArray) -> dict[str, typing.Any]:
-    # xarray.to_dict converts time coordinates to microseconds, even in array
-    # mode. Keep the original precision in saved calls and copied Python.
-    payload = value.to_dict(data="array")
-    for name, coord in value.coords.items():
-        payload["coords"][name]["data"] = coord.values
-    return payload
-
-
 def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
     if isinstance(value, InputRef):
         expression = names[value.slot]
@@ -103,9 +94,10 @@ def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
         return expression
     if isinstance(value, Call):
         return value.expression(names)
-    if isinstance(value, xr.Dataset):
-        payload = _provenance_value_code(value.to_dict(data="list"))
-        return f"xr.Dataset.from_dict({payload})"
+    if isinstance(value, xr.Dataset | xr.DataArray):
+        payload = _argument_code(_xarray_payload(value), names)
+        cls = "Dataset" if isinstance(value, xr.Dataset) else "DataArray"
+        return f"xr.{cls}.from_dict({payload})"
     if isinstance(value, NegatedInput):
         return f"-{_expression_receiver_code(names[value.slot])}"
     if isinstance(value, list):
@@ -124,10 +116,6 @@ def _argument_code(value: typing.Any, names: Mapping[str, str]) -> str:
         if value.step is None:
             items = items[:2]
         return "slice(" + ", ".join(_argument_code(item, names) for item in items) + ")"
-    if isinstance(value, xr.DataArray):
-        # Labeled interpolation indexers can share a path and auxiliary coordinates.
-        payload = _argument_code(_dataarray_payload(value), names)
-        return f"xr.DataArray.from_dict({payload})"
     if isinstance(value, np.ndarray | np.generic):
         if isinstance(value, np.ndarray) and (grid := _grid_code(value)) is not None:
             return grid

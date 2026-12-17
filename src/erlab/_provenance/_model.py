@@ -97,6 +97,7 @@ from erlab._provenance._code import (
     _DATASET_MARKER,
     _FIT_DATASET_MARKER,
     _MAPPING_MARKER,
+    _NDARRAY_MARKER,
     _RANGE_MARKER,
     _SLICE_MARKER,
     _TUPLE_MARKER,
@@ -451,15 +452,69 @@ def _is_whole_array_rename_entry(entry: DerivationEntry) -> bool:
     )
 
 
+def _xarray_payload(value: xr.DataArray | xr.Dataset) -> dict[str, typing.Any]:
+    """Collect the original variables for both saved arguments and Python.
+
+    Even in array mode, xarray's to_dict converts timestamps to microseconds.
+    """
+
+    def variable(array: xr.DataArray) -> dict[str, typing.Any]:
+        return {"dims": array.dims, "attrs": array.attrs, "data": array.values}
+
+    coords = {k: variable(v) for k, v in value.coords.items()}
+    if isinstance(value, xr.DataArray):
+        return {**variable(value), "name": value.name, "coords": coords}
+    return {
+        "attrs": value.attrs,
+        "coords": coords,
+        "data_vars": {k: variable(v) for k, v in value.data_vars.items()},
+    }
+
+
+def _encode_array(
+    value: np.ndarray | np.datetime64 | np.timedelta64,
+) -> dict[str, typing.Any]:
+    array = np.asarray(value)
+    dtype = array.dtype
+    if dtype.hasobject:
+        if dtype.fields:
+            raise TypeError("Cannot record structured arrays with object fields")
+        items = encode_provenance_value(array.ravel().tolist())
+    else:
+        # Preserve units, nonfinite values and the exact bits of large integers.
+        items = base64.b64encode(array.tobytes()).decode("ascii")
+    return {
+        "dtype": encode_provenance_value(dtype.descr) if dtype.fields else dtype.str,
+        "shape": list(array.shape) if isinstance(value, np.ndarray) else None,
+        "data": items,
+    }
+
+
+def _decode_array(payload: dict[str, typing.Any]) -> typing.Any:
+    dtype = np.dtype(decode_provenance_value(payload["dtype"]))
+    items = payload["data"]
+    if dtype.hasobject:
+        if dtype.fields or not isinstance(items, list):
+            raise ValueError("Invalid provenance object array")
+        array = np.empty(len(items), dtype=object)
+        array[:] = decode_provenance_value(items)
+    else:
+        raw = base64.b64decode(items, validate=True)
+        array = np.frombuffer(raw, dtype=dtype).copy()
+    shape = payload["shape"]
+    return array.reshape(())[()] if shape is None else array.reshape(tuple(shape))
+
+
 def encode_provenance_value(value: typing.Any) -> typing.Any:
     """Encode non-JSON provenance values into a JSON-safe representation."""
     if isinstance(value, xr.Dataset):
         if any(str(var).endswith("modelfit_results") for var in value.data_vars):
             return {_FIT_DATASET_MARKER: _encode_fit_dataset(value)}
-        return {_DATASET_MARKER: value.to_dict(data="list")}
+        return {_DATASET_MARKER: encode_provenance_value(_xarray_payload(value))}
     if isinstance(value, xr.DataArray):
-        return {_DATAARRAY_MARKER: value.to_dict(data="list")}
-    value = erlab.utils.misc._convert_to_native(value)
+        return {_DATAARRAY_MARKER: encode_provenance_value(_xarray_payload(value))}
+    if isinstance(value, np.ndarray | np.datetime64 | np.timedelta64):
+        return {_NDARRAY_MARKER: _encode_array(value)}
     if isinstance(value, slice):
         return {
             _SLICE_MARKER: [
@@ -470,8 +525,6 @@ def encode_provenance_value(value: typing.Any) -> typing.Any:
         }
     if isinstance(value, range):
         return {_RANGE_MARKER: [value.start, value.stop, value.step]}
-    if isinstance(value, np.ndarray):
-        return encode_provenance_value(value.tolist())
     if isinstance(value, tuple):
         return {_TUPLE_MARKER: [encode_provenance_value(item) for item in value]}
     if isinstance(value, list):
@@ -483,7 +536,7 @@ def encode_provenance_value(value: typing.Any) -> typing.Any:
                 for key, item in value.items()
             ]
         }
-    return value
+    return erlab.utils.misc._convert_to_native(value)
 
 
 def decode_provenance_value(
@@ -503,13 +556,18 @@ def decode_provenance_value(
                     "Opaque lmfit result payload requires code authorization"
                 )
             return _decode_fit_dataset(value[_FIT_DATASET_MARKER])
-        if _DATASET_MARKER in value:
-            return xr.Dataset.from_dict(
-                typing.cast("dict[str, typing.Any]", value[_DATASET_MARKER])
-            )
-        if _DATAARRAY_MARKER in value:
-            return xr.DataArray.from_dict(
-                typing.cast("dict[str, typing.Any]", value[_DATAARRAY_MARKER])
+        if _NDARRAY_MARKER in value:
+            return _decode_array(value[_NDARRAY_MARKER])
+        if _DATASET_MARKER in value or _DATAARRAY_MARKER in value:
+            dataset = _DATASET_MARKER in value
+            payload = value[_DATASET_MARKER if dataset else _DATAARRAY_MARKER]
+            # Released files used plain xarray dictionaries with list data.
+            if _MAPPING_MARKER in payload:
+                payload = decode_provenance_value(payload)
+            return (
+                xr.Dataset.from_dict(payload)
+                if dataset
+                else xr.DataArray.from_dict(payload)
             )
         if _RANGE_MARKER in value:
             start, stop, step = value[_RANGE_MARKER]
@@ -546,6 +604,8 @@ def decode_provenance_value(
             decode_provenance_value(item, allow_code_payload=allow_code_payload)
             for item in value
         ]
+    if isinstance(value, np.datetime64 | np.timedelta64):
+        return value
     return erlab.utils.misc._convert_to_native(value)
 
 

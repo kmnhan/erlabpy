@@ -93,6 +93,17 @@ save after migration even when it reuses immutable array objects. Measure
 retained buffers, serialized records, update latency and unrelated reads
 against the [performance criteria](#performance-and-large-workspaces).
 
+### Follow-up results
+
+1. The regression cases reproduced signed overflow, timestamp loss, the
+   difference between detached and Manager Python, an unchecked file read,
+   repeated operands, extra checkpoints, old Refresh inputs and a failed
+   notification. Signed subtraction now preserves the full count range.
+   A shared array codec keeps data and coordinates in their original
+   dtype. It replaces the two private interpolation formats. The graph and
+   transform checks passed (374 tests), as did the provenance and replay
+   checks (1,213 tests), mypy, Ruff and the test partition check.
+
 ## Migration status
 
 The table separates the calculation used for execution and Python export

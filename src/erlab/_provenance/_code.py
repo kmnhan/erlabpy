@@ -53,6 +53,8 @@ _FIT_DATASET_MARKER = "__erlab_xarray_lmfit_dataset__"
 
 _DATAARRAY_MARKER = "__erlab_xarray_dataarray__"
 
+_NDARRAY_MARKER = "__erlab_ndarray__"
+
 _TUPLE_MARKER = "__erlab_tuple__"
 
 _MAPPING_MARKER = "__erlab_mapping__"

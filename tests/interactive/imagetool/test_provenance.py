@@ -1598,6 +1598,12 @@ def test_copied_call_preserves_calibration_literal_type_shape_and_value(value):
         assert type(restored) is type(value)
         assert np.asarray(restored).dtype == np.asarray(value).dtype
         np.testing.assert_array_equal(restored, value)
+    if isinstance(value, np.ndarray | np.datetime64):
+        saved = json.loads(json.dumps(encode_provenance_value(value)))
+        decoded = decode_provenance_value(saved)
+        assert type(decoded) is type(value)
+        assert decoded.dtype == value.dtype
+        np.testing.assert_array_equal(decoded, value)
     assert not data.attrs
 
 
@@ -2491,22 +2497,23 @@ def test_normalize_preserves_other_dtypes(mode, dtype) -> None:
     )
     before = data.copy(deep=True)
     operation = NormalizeOperation(dims=("x",), mode=mode)
-    minimum = data.min("x")
+    reference = data.astype(np.float64) if dtype == np.int16 else data
+    minimum = reference.min("x")
     if mode == "min":
-        expected = data - minimum
+        expected = reference - minimum
     else:
-        maximum = data.max("x")
+        maximum = reference.max("x")
         scale = (
             xr.where(abs(minimum) > abs(maximum), abs(minimum), abs(maximum))
             if mode == "minmax"
-            else abs(data).where(np.isfinite(data)).max("x", skipna=True)
+            else abs(reference).where(np.isfinite(reference)).max("x", skipna=True)
         )
         denominator = erlab.analysis.transform._safe_denominator(
-            maximum - minimum if mode == "minmax" else data.mean("x"),
+            maximum - minimum if mode == "minmax" else reference.mean("x"),
             scale,
             operation.denominator_rtol,
         )
-        expected = (data if mode == "area" else data - minimum) / denominator
+        expected = (reference if mode == "area" else reference - minimum) / denominator
 
     actual = operation.apply(data)
 
@@ -5806,7 +5813,7 @@ def test_tool_provenance_roundtrip_correct_with_edge(shift_coords) -> None:
     assert last.code is not None
     namespace = _exec_generated_code(
         typing.cast("str", reparsed_spec.display_code()),
-        {"data": data.copy(deep=True), "era": erlab.analysis, "xr": xr},
+        {"data": data.copy(deep=True), "era": erlab.analysis, "xr": xr, "np": np},
     )
     xr.testing.assert_identical(namespace["derived"], expected)
 
@@ -5824,8 +5831,6 @@ def test_correct_with_edge_code_handles_nonfinite_dataset(monkeypatch) -> None:
     spec = full_data(CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False))
     code = typing.cast("str", spec.display_code())
 
-    assert "np.nan" in code
-    assert "np.inf" in code
     assert "imagetool" not in code
     assert "xr.Dataset.from_dict" in code
     namespace = _exec_generated_code(

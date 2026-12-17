@@ -1643,19 +1643,39 @@ def _safe_denominator(
     )
 
 
+def _abs_extrema(minimum: xr.DataArray, maximum: xr.DataArray) -> xr.DataArray:
+    # The absolute value of the most negative signed integer does not fit.
+    if minimum.dtype.kind == "i":
+        minimum = minimum.astype(np.float64)
+        maximum = maximum.astype(np.float64)
+    return typing.cast("xr.DataArray", np.maximum(abs(minimum), abs(maximum)))
+
+
 def _finite_abs_scale(data: xr.DataArray, dims: tuple[Hashable, ...]) -> xr.DataArray:
+    if data.dtype.kind in "iu":
+        return _abs_extrema(data.min(dims), data.max(dims))
     if data.chunks is not None or data.dtype.kind != "f":
         return abs(data).where(np.isfinite(data)).max(dims, skipna=True)
     finite = np.isfinite(data.data)
     minimum = data.reduce(np.min, dims, where=finite, initial=np.inf)
     maximum = data.reduce(np.max, dims, where=finite, initial=-np.inf)
-    return typing.cast("xr.DataArray", np.maximum(abs(minimum), abs(maximum)))
+    return _abs_extrema(minimum, maximum)
+
+
+def _subtract_minimum(data: xr.DataArray, minimum: xr.DataArray) -> xr.DataArray:
+    if data.dtype.kind == "i":
+        if data.dtype.itemsize == 8:
+            # The nonnegative difference fits exactly in uint64, even when
+            # consecutive counts above 2**53 would round to the same float.
+            return data.astype(np.uint64) - minimum.astype(np.uint64)
+        minimum = minimum.astype(np.int64)
+    return data - minimum
 
 
 def _subtract_and_divide(
     data: xr.DataArray, minimum: xr.DataArray, denominator: xr.DataArray
 ) -> xr.DataArray:
-    shifted = data - minimum
+    shifted = _subtract_minimum(data, minimum)
     if (
         shifted.dtype.kind in "fc"
         and np.result_type(shifted.dtype, denominator.dtype) == shifted.dtype
@@ -1696,21 +1716,16 @@ def normalize(
     if mode == "minmax":
         minimum = data.min(dims)
         maximum = data.max(dims)
-        finite_abs_scale = xr.where(
-            abs(minimum) > abs(maximum),
-            abs(minimum),
-            abs(maximum),
-        )
         denominator = _safe_denominator(
-            maximum - minimum,
-            finite_abs_scale,
+            _subtract_minimum(maximum, minimum),
+            _abs_extrema(minimum, maximum),
             denominator_rtol,
         )
         return _subtract_and_divide(data, minimum, denominator)
 
     if mode == "min":
         minimum = data.min(dims)
-        return data - minimum
+        return _subtract_minimum(data, minimum)
 
     minimum = data.min(dims)
     finite_abs_scale = _finite_abs_scale(data, dims)

@@ -22,7 +22,6 @@ from erlab._provenance._calls import (
     NegatedInput,
     Reduction,
     TupleOutputOperation,
-    _dataarray_payload,
 )
 from erlab._provenance._code import (
     _DATASET_MARKER,
@@ -708,21 +707,7 @@ class InterpolationOperation(CallOperation):
     @staticmethod
     def _decode_indexer(value: typing.Any) -> np.ndarray | xr.DataArray:
         indexer = decode_provenance_value(value)
-        if isinstance(indexer, Mapping) and set(indexer) == {"labeled"}:
-            payload = indexer["labeled"]
-            for variable in (payload, *payload["coords"].values()):
-                variable["data"] = np.asarray(variable["data"], dtype=variable["dtype"])
-            return xr.DataArray.from_dict(payload)
-        if isinstance(indexer, Mapping) and set(indexer) == {"values", "dtype"}:
-            dtype = np.dtype(indexer["dtype"])
-            if dtype.kind not in "iuf":
-                raise TypeError("Interpolation values must be real numeric values.")
-            return np.asarray(indexer["values"], dtype=dtype)
-        return (
-            indexer.copy(deep=True)
-            if isinstance(indexer, xr.DataArray)
-            else np.asarray(indexer)
-        )
+        return indexer if isinstance(indexer, xr.DataArray) else np.asarray(indexer)
 
     @pydantic.field_validator("coords")
     @classmethod
@@ -738,23 +723,12 @@ class InterpolationOperation(CallOperation):
             erlab.analysis.interpolate._validate_interpolation_coordinate(
                 values, dim, "target"
             )
-            if isinstance(indexer, xr.DataArray):
-                # Keep path labels and auxiliary coordinates, including time units.
-                payload = _dataarray_payload(indexer)
-                for variable in (payload, *payload["coords"].values()):
-                    array = np.asarray(variable["data"])
-                    variable["dtype"] = array.dtype.str
-                    if array.dtype.kind in "mM":
-                        array = array.astype(np.int64)
-                    variable["data"] = array.tolist()
-                result[dim] = {"labeled": payload}
-            else:
-                items = values.tolist()
-                result[dim] = (
-                    items
-                    if np.asarray(items).dtype == values.dtype
-                    else {"values": items, "dtype": values.dtype.str}
-                )
+            result[dim] = (
+                values.tolist()
+                if not isinstance(indexer, xr.DataArray)
+                and values.dtype in (np.float64, np.int64)
+                else encode_provenance_value(indexer)
+            )
         return result
 
     @property
