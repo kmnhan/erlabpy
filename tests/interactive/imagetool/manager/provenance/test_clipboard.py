@@ -1550,12 +1550,9 @@ def _paste_copied_steps(receiver, index, payload):
     return receiver._node_for_target(index).current_source_data()
 
 
-@pytest.mark.parametrize(
-    ("omitted_history", "live_target"),
-    [(None, False), ("intermediate", False), ("all", False), ("all", True)],
-)
+@pytest.mark.parametrize("live_target", [False, True])
 def test_paste_reopened_history_into_another_manager(
-    manager_context, tmp_path, monkeypatch, omitted_history, live_target
+    manager_context, tmp_path, monkeypatch, live_target
 ) -> None:
     scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
     target = (scan + 100).rename("target")
@@ -1575,7 +1572,6 @@ def test_paste_reopened_history_into_another_manager(
             output_name="thinned",
         )
         graph = sender._operations.graph
-        thin_id = graph.source_revision(result)
         sender._operations.submit(
             QSelAggregationOperation(dims=("x",), func="mean"),
             {"data": Follow(result)},
@@ -1594,13 +1590,7 @@ def test_paste_reopened_history_into_another_manager(
                 graph.entry(result).recipe.inputs,
             ),
         )
-        node = _reopen_history(
-            sender,
-            result,
-            tmp_path / "history.itws",
-            omit_all=omitted_history == "all",
-            omit_revision=thin_id if omitted_history == "intermediate" else None,
-        )
+        node = _reopen_history(sender, result, tmp_path / "history.itws")
         graph = sender._operations.graph
         assert graph.is_stale(result)
         assert sender._operations.output_name(result) == "aggregated"
@@ -1670,7 +1660,7 @@ def test_copy_reopened_selection_preserves_the_output_name(
             make_window=window,
             output_name="cropped",
         )
-        _reopen_history(sender, result, tmp_path / "selection.itws", omit_all=True)
+        _reopen_history(sender, result, tmp_path / "selection.itws")
         assert sender._operations.output_name(result) == "cropped"
         expected = target.isel(x=indices)
         replay = _replay_full_copy(sender, target, monkeypatch)
@@ -1713,7 +1703,7 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
             make_window=window,
             output_name="coarsened",
         )
-        node = _reopen_history(sender, result, tmp_path / "coords.itws", omit_all=True)
+        node = _reopen_history(sender, result, tmp_path / "coords.itws")
         full = _replay_full_copy(sender, target, monkeypatch)
         xr.testing.assert_identical(
             full["coarsened"], sorted_target.coarsen(z=2, boundary="trim").mean()
@@ -1756,11 +1746,7 @@ def _check_transposed_filter_copy(sender, target, operation, full_copy):
     )
 
 
-@pytest.mark.parametrize(
-    ("role", "omit_history"),
-    [("displayed", False), ("displayed", True), ("source", True)],
-    ids=["displayed-saved", "displayed-graph", "source-graph"],
-)
+@pytest.mark.parametrize("role", ["displayed", "source"])
 @pytest.mark.parametrize(
     "operation",
     [
@@ -1771,7 +1757,7 @@ def _check_transposed_filter_copy(sender, target, operation, full_copy):
     ids=["normalize", "boxcar", "gaussian-transposed"],
 )
 def test_copy_reopened_transform_after_display_filter(
-    manager_context, tmp_path, monkeypatch, operation, role, omit_history
+    manager_context, tmp_path, monkeypatch, operation, role
 ) -> None:
     rng = np.random.default_rng(77)
     scan = xr.DataArray(
@@ -1826,9 +1812,7 @@ def test_copy_reopened_transform_after_display_filter(
             output_name="coarsened",
         )
         xr.testing.assert_identical(area.displayed_data, expected(scan))
-        node = _reopen_history(
-            sender, result, tmp_path / "filtered.itws", omit_all=omit_history
-        )
+        node = _reopen_history(sender, result, tmp_path / "filtered.itws")
         replay = _replay_full_copy(sender, target, monkeypatch)
         xr.testing.assert_identical(replay["coarsened"], expected_target)
         sender.metadata_derivation_list.selectAll()
@@ -1851,9 +1835,8 @@ def test_copy_reopened_transform_after_display_filter(
         )
 
 
-@pytest.mark.parametrize("omit_history", [False, True], ids=["saved", "graph-only"])
 def test_copy_reopened_kspace_group_without_following_thin(
-    qtbot, anglemap, manager_context, tmp_path, omit_history
+    qtbot, anglemap, manager_context, tmp_path
 ) -> None:
     from erlab.interactive.imagetool.dialogs import KspaceConversionDialog, ThinDialog
 
@@ -1891,9 +1874,7 @@ def test_copy_reopened_kspace_group_without_following_thin(
         thin.accept()
         assert thin.result() == QtWidgets.QDialog.DialogCode.Accepted
 
-        node = _reopen_history(
-            sender, result, tmp_path / "kspace.itws", omit_all=omit_history
-        )
+        node = _reopen_history(sender, result, tmp_path / "kspace.itws")
         rows = _application_rows(sender)
         assert len(rows) == 4
         select_metadata_rows(sender, rows[:2])
@@ -2533,7 +2514,7 @@ def test_copy_reopened_concat_preserves_repeated_inputs(
             make_window=_history_window,
             output_name="derived",
         )
-        node = _reopen_history(manager, result, tmp_path / "concat.itws", omit_all=True)
+        node = _reopen_history(manager, result, tmp_path / "concat.itws")
         (row,) = _application_rows(manager)
         select_metadata_rows(manager, [row])
         clipboard = QtWidgets.QApplication.clipboard()
@@ -2611,7 +2592,7 @@ def test_copy_reopened_successive_shifts_keeps_both_corrections(
                 make_window=_history_window,
                 output_name="shifted",
             )
-        _reopen_history(manager, uid, tmp_path / "shifts.itws", omit_all=True)
+        _reopen_history(manager, uid, tmp_path / "shifts.itws")
         rows = _application_rows(manager)
         assert len(rows) == 2
         select_metadata_rows(manager, rows)

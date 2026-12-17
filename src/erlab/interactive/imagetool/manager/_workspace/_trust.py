@@ -283,8 +283,7 @@ def workspace_code_trust_manifest(
                 else (_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,)
             ),
         )
-    payload = workspace_manifest.get("operation_graph")
-    document = GraphDocument.model_validate(payload) if payload is not None else None
+    document = workspace_format._workspace_operation_graph(workspace_manifest)
     entries.extend(
         _history_code_trust_entries(_saved_revision_specs(workspace_manifest), document)
     )

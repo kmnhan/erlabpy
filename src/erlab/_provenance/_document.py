@@ -408,8 +408,6 @@ class _Entry(_Record):
     recipe: pydantic.NonNegativeInt | None
     auto: bool
     stale: bool
-    parent: _Id | None
-    order: int
     outputs: dict[_Id, _Id] = pydantic.Field(
         default_factory=dict, exclude_if=lambda value: not value
     )
@@ -540,8 +538,6 @@ class GraphDocument(_Record):
                     recipe=recipe(row.recipe),
                     auto=row.auto,
                     stale=graph.is_stale(uid),
-                    parent=row.parent_id,
-                    order=row.order,
                     outputs=dict(row.outputs),
                     preview_unavailable=row.preview_unavailable,
                 )
@@ -736,12 +732,7 @@ class GraphDocument(_Record):
                 role: records[revision(key)] for role, key in roles.items()
             }
         update = _Publication(staged)
-        next_order = (
-            max((entry.order for entry in graph._entries.values()), default=-1) + 1
-        )
-        for old, saved_entry in sorted(
-            self.entries.items(), key=lambda item: item[1].order
-        ):
+        for old, saved_entry in self.entries.items():
             uid = uid_map[old]
             source, shown = (
                 revision(saved_entry.source),
@@ -769,10 +760,6 @@ class GraphDocument(_Record):
                 shown,
                 future_recipe,
                 saved_entry.auto,
-                open_entries.get(saved_entry.parent)
-                if saved_entry.parent is not None
-                else None,
-                next_order + saved_entry.order,
                 source,
                 outputs=outputs,
                 preview_unavailable=saved_entry.preview_unavailable,

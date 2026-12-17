@@ -167,10 +167,6 @@ class EntryBranch:
                     (name, ids.get(key, key)) for name, key in original.outputs
                 ),
                 recipe=None if original.recipe is None else rebind(original.recipe),
-                parent_id=self.entry_ids.get(original.parent_id, original.parent_id)
-                if original.parent_id is not None
-                else None,
-                order=len(graph._entries) + len(update.entries),
             )
             update.bind(
                 entry,

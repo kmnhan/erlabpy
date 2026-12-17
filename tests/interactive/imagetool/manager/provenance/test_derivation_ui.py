@@ -142,7 +142,6 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _reopen_history,
     _set_aggregate,
     _set_provenance_steps_clipboard,
-    _set_saved_window_history,
 )
 
 
@@ -4401,7 +4400,7 @@ def test_aggregate_replace_keeps_live_interpolation(qtbot, manager_context):
 
 def _assert_transform_history(manager, revision, output_name=None):
     producer = manager._operations.graph.revision(revision).producer
-    history = manager._provenance_revisions.application_history(revision)
+    history = manager._provenance_revisions.recorded_spec(revision)
     assert history is not None
     assert history.operations == (producer.operation,)
     (item,) = history.replay_inputs
@@ -6760,7 +6759,6 @@ def test_workspace_replays_recorded_settings_and_file_versions(
                 manager.promote_action.trigger()
                 assert manager._node_for_target(uid).parent_uid is None
                 assert graph.current_revision(uid) == revision
-                assert graph.entry(uid).parent_id is None
                 assert graph.entry(uid).auto
                 assert graph.followed_entries(uid) == {source.uid, target.uid}
         assert expected.attrs == {"units": "counts"}
@@ -6960,7 +6958,7 @@ def test_reopened_interpolation_keeps_closed_grid_after_rebind(
     )
     # The accepted calculation is now the only reference to the original grid.
     manager.remove_imagetool(target.index)
-    result = _reopen_history(manager, uid, tmp_path / "rebound.itws", omit_all=True)
+    result = _reopen_history(manager, uid, tmp_path / "rebound.itws")
     graph = manager._operations.graph
     old = manager._operations.history_spec(result).replay_inputs[1]
     assert (old.node_uid, old.label, old.node_snapshot_token) == original
@@ -7333,10 +7331,6 @@ def test_edit_reopened_display_filter_from_recorded_history(
     transpose,
     materialize,
 ):
-    from tests.interactive.imagetool.manager.workspace._support import (
-        _current_workspace_manifest,
-        _publish_workspace_manifest,
-    )
 
     scan = xr.DataArray(
         np.random.default_rng(77).normal(size=(11, 25)).astype(np.float32),
@@ -7374,17 +7368,6 @@ def test_edit_reopened_display_filter_from_recorded_history(
         workspace = tmp_path / "filtered.itws"
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(workspace)
-        # Exercise recovery with missing descriptions and one conflicting view.
-        manifest = _current_workspace_manifest(workspace)
-        _set_saved_window_history(manifest, uid, None)
-        records = {r["revision_id"]: r for r in manifest["provenance_revisions"]}
-        for record in records.values():
-            record["provenance_spec"] = None
-        if materialize:
-            records[shown]["provenance_spec"] = full_data(replacement).model_dump(
-                mode="json"
-            )
-        _publish_workspace_manifest(workspace, manifest)
         assert controller.loading._load_workspace_file(
             workspace, replace=True, associate=True, mark_dirty=False, select=False
         )

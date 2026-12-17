@@ -30,6 +30,7 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.viewer as imagetool_viewer
 from erlab._provenance import Follow, ProvenanceGraph
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -85,11 +86,13 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
     _edit_current_workspace_payload_attrs,
+    _legacy_tree_manifest,
     _open_external_file_backed_hdf5_imagetool_data,
     _open_external_lazy_hdf5_imagetool_data,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
     _rich_workspace_attr_value,
+    _save_legacy_generation,
     _write_transaction_test_workspace,
     add_source_childtool,
     assert_numpy_backed,
@@ -305,8 +308,7 @@ def test_tool_result_checkpoint_before_first_output(
             with monkeypatch.context() as patch:
                 patch.setattr(manager._operations, "observe_preview", lambda _: False)
                 patch.setattr(tool, "to_dataset", lambda: saved)
-                controller.saving._save_workspace_document(path)
-            assert "operation_graph" not in _current_workspace_manifest(path)
+                _save_legacy_generation(manager, path)
             assert controller.loading._load_workspace_file(
                 path, replace=True, associate=True, mark_dirty=False, select=False
             )
@@ -577,7 +579,8 @@ def test_manager_workspace_restores_revision_history_without_recipe_execution(
         assert manager._provenance_revisions.revision_ids == {first, second}
         assert second is not None
         manifest = _current_workspace_manifest(path)
-        assert "operation_graph" not in manifest
+        assert manifest["schema_version"] == 8
+        assert not manifest["operation_graph"]["entries"]
         assert manifest["nodes"][0]["current_revision_id"] == second
         assert {entry["revision_id"] for entry in manifest["provenance_revisions"]} == {
             first,
@@ -653,7 +656,7 @@ def test_workspace_preserves_scan_values_with_netcdf_attributes(
         xr.testing.assert_identical(child.current_public_data(), expected)
 
 
-def test_workspace_keeps_revision_ids_without_an_equivalent_graph_binding(
+def test_workspace_rejects_an_image_binding_that_conflicts_with_the_graph(
     manager_context, test_data
 ) -> None:
     with manager_context() as manager:
@@ -671,16 +674,13 @@ def test_workspace_keeps_revision_ids_without_an_equivalent_graph_binding(
         child.current_revision_id = graph.source_revision(uid)
         saving = manager._workspace_controller.saving
 
-        # A node export alone has no saved graph, even when the Manager has one.
-        exported = saving._workspace_node_manifest_entries()
-        assert exported[0]["current_revision_id"] == graph.source_revision(image.uid)
-
-        other = manager._provenance_revisions.add(test_data)
-        image.current_revision_id = other
         manifest, _ = saving._workspace_manifest()
-        assert manifest["operation_graph"]["entries"][image.uid]["source"] != other
-        assert manifest["nodes"][0]["current_revision_id"] == other
+        assert "current_revision_id" not in manifest["nodes"][0]
         assert manifest["nodes"][1]["current_revision_id"] == graph.source_revision(uid)
+
+        image.current_revision_id = manager._provenance_revisions.add(test_data)
+        with pytest.raises(ValueError, match="Conflicting ImageTool source revision"):
+            saving._workspace_manifest()
 
 
 def test_workspace_keeps_live_selection_settings_for_a_graph_checkpoint(
@@ -791,7 +791,7 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         store = manager._provenance_revisions
         assert graph.is_virtual(filtered)
         assert not store.has_data(filtered)
-        assert store.application_history(filtered).operations == (normalize,)
+        assert store.recorded_spec(filtered).operations == (normalize,)
         assert store._records[filtered].provenance_spec is None
 
         # Import must leave the original filter under graph ownership.
@@ -902,7 +902,7 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         )
         store = manager._provenance_revisions
         check_shared_history(result)
-        last = store.application_history(result_id)
+        last = store.recorded_spec(result_id)
         assert last.active_name == "profile"
         if grouped:
             assert last.operations == (thin, mean)
@@ -910,7 +910,7 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         else:
             assert last.operations == (mean,)
             assert last.replay_inputs[0].revision_id == thin_id
-            first = store.application_history(thin_id)
+            first = store.recorded_spec(thin_id)
             assert first.operations == (thin,)
         operand = first.replay_inputs[0]
         assert operand.revision_id == source_id
@@ -920,7 +920,12 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
     for saved in (path, resaved):
         manifest = _current_workspace_manifest(saved)
         window = next(node for node in manifest["nodes"] if node["uid"] == result)
-        assert window["history_from_source"] is True
+        saved_entry = manifest["operation_graph"]["entries"][result]
+        assert {"parent", "order"}.isdisjoint(saved_entry)
+        assert window["parent_uid"] is None
+        assert saved_entry["source"] == result_id
+        assert {"current_revision_id", "history_from_source"}.isdisjoint(window)
+        assert manifest["schema_version"] == 8
         assert _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR not in (
             _current_workspace_payload_attrs(saved, window["path"])
         )
@@ -1034,9 +1039,7 @@ def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
         saved_graph = manifest["operation_graph"]
         calls = saved_graph["calculations"]
         serialized = operation.model_dump(mode="json")
-        assert {
-            node["uid"] for node in manifest["nodes"] if node.get("history_from_source")
-        } == set(uids[2:])
+        assert all("history_from_source" not in node for node in manifest["nodes"])
         for index, revision in enumerate(ids[2:], start=2):
             assert "provenance_spec" not in records[revision]
             step = saved_graph["revisions"][revision]
@@ -1503,8 +1506,8 @@ def test_reused_imagetool_payload_keeps_one_history(
         manager.add_imagetool(tool, show=False, provenance_spec=history)
         tool.hide()
         controller = manager._workspace_controller
-        controller.saving._save_workspace_document(path)
-        object_id = _current_workspace_manifest(path)["nodes"][0]["payload_object_id"]
+        old = _save_legacy_generation(manager, path)
+        object_id = old["nodes"][0]["payload_object_id"]
         with _edit_current_workspace_payload_attrs(path) as attrs:
             assert manager_key not in attrs
             attrs[manager_key] = attrs[itool_key]
@@ -2022,8 +2025,11 @@ def test_workspace_save_snapshot_selects_and_preserves_extension_objects(
         "embedded_extension_sources": [carried_entry.model_dump(mode="json")],
     }
     manifest = {
-        "schema_version": 6,
+        "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
         "nodes": [],
+        "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
+            mode="json"
+        ),
         "provenance_revisions": [],
         "embedded_extension_sources": [
             included_entry.model_dump(mode="json"),
@@ -5258,18 +5264,7 @@ def test_manager_opens_schema_5_immutable_generation_workspace(
         tool = itool(data, manager=False, execute=False)
         assert isinstance(tool, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool(tool, show=False)
-        manager._workspace_controller.saving._save_workspace_document(fname)
-
-        with h5py.File(fname, "r+") as h5_file:
-            h5_file.attrs["imagetool_workspace_schema_version"] = 5
-            generation_root = h5_file[
-                _persistence_constants.WORKSPACE_GENERATIONS_GROUP
-            ]
-            for generation in generation_root.values():
-                manifest = workspace_store.WorkspaceStore._read_manifest(generation)
-                manifest["schema_version"] = 5
-                del generation["manifest"]
-                workspace_store.WorkspaceStore._write_manifest(generation, manifest)
+        _save_legacy_generation(manager, fname, version=5)
 
         extra = itool(data + 1, manager=False, execute=False)
         assert isinstance(extra, erlab.interactive.imagetool.ImageTool)
@@ -7092,11 +7087,7 @@ def test_manager_workspace_save_deduplicates_legacy_payload_in_place(
         dirty_uid = manager._tool_graph.root_wrappers[1].uid
 
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
-        manifest["schema_version"] = schema_version
-        manifest.pop("provenance_revisions", None)
-        for entry in manifest["nodes"]:
-            entry.pop("current_revision_id", None)
+        manifest = _legacy_tree_manifest(manager, schema_version)
         tree.attrs["imagetool_workspace_schema_version"] = schema_version
         tree.attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
             manifest
@@ -7279,8 +7270,7 @@ def test_manager_workspace_save_as_and_compact_deduplicates_legacy_payload(
         manager.add_imagetool(tool, show=False)
 
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
-        manifest["schema_version"] = 4
+        manifest = _legacy_tree_manifest(manager)
         tree.attrs["imagetool_workspace_schema_version"] = 4
         tree.attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
             manifest
@@ -7376,8 +7366,7 @@ def test_manager_workspace_save_as_preserves_legacy_dependency_for_dirty_data(
             raise TypeError("Expected an ImageTool")
         manager.add_imagetool(tool, show=False)
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
-        manifest["schema_version"] = 4
+        manifest = _legacy_tree_manifest(manager)
         manifest["nodes"][0]["data_backing"] = "dask"
         tree.attrs["imagetool_workspace_schema_version"] = 4
         tree.attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
@@ -7462,8 +7451,7 @@ def test_manager_workspace_upgrade_repoints_pending_payload_before_compaction(
 
         fname = tmp_path / "schema-4-pending.itws"
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
-        manifest["schema_version"] = 4
+        manifest = _legacy_tree_manifest(manager)
         manifest["nodes"][0]["data_backing"] = "memory"
         tree.attrs["imagetool_workspace_schema_version"] = 4
         tree.attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(

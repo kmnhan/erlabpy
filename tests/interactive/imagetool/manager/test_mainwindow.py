@@ -11133,7 +11133,7 @@ def test_manager_shift_dialog_child_and_manual_reload(
         child_node = manager._child_node(child_uid)
         graph = manager._operations.graph
         assert graph.has_recipe(child_uid)
-        assert graph.entry(child_uid).parent_id == source_node.uid
+        assert child_node.parent_uid == source_node.uid
         spec = child_node.provenance_spec
         assert spec is not None
         assert spec.kind == "script"
@@ -11211,8 +11211,8 @@ def test_manager_shift_dialog_child_and_manual_reload(
         graph = manager._operations.graph
         assert graph.has_recipe(child_uid)
         assert graph.source_revision(child_uid) == saved_revision
-        assert graph.entry(child_uid).parent_id == source_node.uid
         restored = manager._child_node(child_uid)
+        assert restored.parent_uid == source_node.uid
         restored_spec = restored.provenance_spec
         assert restored_spec is not None
         assert restored_spec.primary_input == "data"
@@ -12836,9 +12836,7 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
         original = graph.current_revision(uid)
         used = dict(graph.revision(original).producer.inputs)
         assert used["target"] == graph.current_revision(target.uid)
-        assert graph.entry(uid).parent_id == (
-            source.uid if placement == "nest" else None
-        )
+        assert node.parent_uid == (source.uid if placement == "nest" else None)
         xr.testing.assert_identical(node.data_for_role("source"), expected)
         target.slicer_area.replace_source_data(new_grid)
         qtbot.wait_until(lambda: graph.is_stale(uid))
@@ -13710,7 +13708,7 @@ def test_graph_interpolation_incompatible_reload_choices(
 
         reload_with("Open as New")
         (fork,) = set(graph.entry_ids) - before
-        assert graph.entry(fork).parent_id is None
+        assert manager._node_for_target(fork).parent_uid is None
         assert graph.current_revision(output.uid) == original
         xr.testing.assert_identical(
             output.data_for_role("source"), source_data.interp_like(grid)

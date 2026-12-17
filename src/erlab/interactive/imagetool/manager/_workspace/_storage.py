@@ -472,7 +472,9 @@ def _write_workspace_generation(
             names
             and target_store.workspace_id is not None
             and workspace_format._workspace_schema_version_from_attrs(h5_file.attrs)
-            == workspace_format._current_workspace_schema_version()
+            == plan.manifest.get(
+                "schema_version", workspace_format._current_workspace_schema_version()
+            )
             and saved_version == str(erlab.__version__)
             and all(
                 target_store.object_path(item.object_id) in h5_file
@@ -481,8 +483,8 @@ def _write_workspace_generation(
             and all(item.target_path in h5_file for item in plan.preserved_groups)
         ):
             manifest = dict(plan.manifest)
-            manifest["schema_version"] = (
-                workspace_format._current_workspace_schema_version()
+            manifest.setdefault(
+                "schema_version", workspace_format._current_workspace_schema_version()
             )
             manifest.pop("generation", None)
             text = target_store._manifest_text(manifest)

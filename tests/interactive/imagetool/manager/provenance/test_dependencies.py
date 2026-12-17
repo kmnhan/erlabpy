@@ -108,6 +108,7 @@ from tests.interactive.imagetool.manager.provenance._common import (
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _assert_tool_results_stored_once,
+    _save_legacy_generation,
 )
 
 
@@ -7073,7 +7074,7 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
         child_before = fetch(child_uid).copy(deep=True)
         graph = manager._operations.graph
         original = graph.entry(child_uid)
-        assert original.parent_id == parent.uid
+        assert child_node.parent_uid == parent.uid
         assert graph.followed_entries(child_uid) == {parent.uid}
 
         child_tool.slicer_area.images[0].open_in_dtool()
@@ -7097,7 +7098,6 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
         assert child_uid not in parent._childtool_indices
         assert promoted.parent_uid is None
         entry = graph.entry(child_uid)
-        assert entry.parent_id is None
         assert entry.revision_id == original.revision_id
         assert entry.recipe == original.recipe
         assert not entry.auto
@@ -7280,7 +7280,7 @@ def test_manager_aggregate_child_refreshes_from_parent(
         child_node._set_source_auto_update(auto)
         entry = graph.entry(child_uid)
         assert entry.auto == auto
-        assert entry.parent_id == parent.uid
+        assert child_node.parent_uid == parent.uid
         assert entry.recipe.inputs == (("data", Follow(parent.uid, "displayed")),)
         assert entry.recipe.operation == QSelAggregationOperation(
             dims=("x",), func="sum"
@@ -7653,9 +7653,7 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
                 manager._node_for_target(index).revision_id_for_role("source")
         controller = manager._workspace_controller
         older = tmp_path / "older.itws"
-        manifest, _ = controller.saving._workspace_manifest()
-        assert "operation_graph" not in manifest
-        controller.saving._save_workspace_document(older)
+        _save_legacy_generation(manager, older)
         assert controller.loading._load_workspace_file(
             older, replace=False, associate=False, mark_dirty=True, select=False
         )
@@ -7768,9 +7766,7 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         trusted = current_workspace_code_trust_manifest(manager).canonical_bytes()
         controller = manager._workspace_controller
         path = tmp_path / "filtered.itws"
-        manifest, _ = controller.saving._workspace_manifest()
-        assert "operation_graph" not in manifest
-        controller.saving._save_workspace_document(path)
+        _save_legacy_generation(manager, path)
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -7866,21 +7862,10 @@ def test_imported_named_history_keeps_operand_names_and_roles(
             show=False,
             provenance_spec=spec,
         )
-        controller = manager._workspace_controller
         for name in ("original", "converted"):
-            workspace = tmp_path / f"{name}.itws"
-            if name == "converted":
-                # Both live and selected operands retain their original names.
-                _reopen_history(manager, 2, workspace, omit_all=True)
-            else:
-                controller.saving._save_workspace_document(workspace)
-                assert controller.loading._load_workspace_file(
-                    workspace,
-                    replace=True,
-                    associate=True,
-                    mark_dirty=False,
-                    select=False,
-                )
+            _reopen_history(
+                manager, 2, tmp_path / f"{name}.itws", schema7=name == "original"
+            )
             source, target, result = (manager._node_for_target(i) for i in range(3))
             graph = manager._operations.graph
             window = result.imagetool
@@ -7966,7 +7951,7 @@ def test_fixed_selection_survives_refresh_edit_and_standalone_export(
     exported = tmp_path / "aligned.h5"
     with manager_context() as manager:
         _add_interpolation_with_selected_grid(manager, scan, grid)
-        result = _reopen_history(manager, 2, original)
+        result = _reopen_history(manager, 2, original, schema7=True)
         graph = manager._operations.graph
         fixed = manager._operations.history_spec(result).replay_inputs[1]
         assert fixed.revision_id == fixed.resolved_revision_id
@@ -8036,7 +8021,7 @@ def test_imported_interpolation_keeps_named_selection_before_later_steps(
     )
     with manager_context() as manager:
         _add_interpolation_with_selected_grid(manager, scan, grid, *suffix)
-        result = _reopen_history(manager, 2, tmp_path / "original.itws")
+        result = _reopen_history(manager, 2, tmp_path / "original.itws", schema7=True)
         counts = scan + 10
         expected = counts.interp_like(grid.isel(x=slice(1, None))).isel(y=slice(0, 2))
         if grouped:
@@ -8076,7 +8061,7 @@ def test_interpolation_edit_keeps_recorded_grid_snapshot_until_refresh(
         target.slicer_area.replace_source_data(changed)
         manager._flush_idle_work(force=True)
         assert target.snapshot_token != recorded[1]
-        result = _reopen_history(manager, uid, tmp_path / "stale.itws", omit_all=True)
+        result = _reopen_history(manager, uid, tmp_path / "stale.itws")
         target = manager._node_for_target(1)
         graph = manager._operations.graph
         assert graph.is_stale(uid)
@@ -8087,7 +8072,7 @@ def test_interpolation_edit_keeps_recorded_grid_snapshot_until_refresh(
         edited = graph.edit_application(
             uid, previous, InterpolationFromInputOperation(method="nearest")
         )
-        history = manager._provenance_revisions.application_history(edited)
+        history = manager._provenance_revisions.recorded_spec(edited)
         coordinates = history.replay_inputs[1]
         assert coordinates == target_input
         assert graph.is_stale(uid)
@@ -8095,9 +8080,9 @@ def test_interpolation_edit_keeps_recorded_grid_snapshot_until_refresh(
             result.current_source_data(), scan.interp_like(grid, method="nearest")
         )
         refreshed = graph.refresh(uid)
-        current = manager._provenance_revisions.application_history(
-            refreshed
-        ).replay_inputs[1]
+        current = manager._provenance_revisions.recorded_spec(refreshed).replay_inputs[
+            1
+        ]
         assert current.revision_id != coordinates.revision_id
         assert current.label == target.display_text
         assert current.node_snapshot_token == target.snapshot_token
@@ -8156,9 +8141,7 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
         assert manager.dependency_status_for_uid(source.uid) == "changed"
         controller = manager._workspace_controller
         older = tmp_path / "interpolation.itws"
-        manifest, _ = controller.saving._workspace_manifest()
-        assert "operation_graph" not in manifest
-        controller.saving._save_workspace_document(older)
+        _save_legacy_generation(manager, older)
         for replace in (True, False):
             assert controller.loading._load_workspace_file(
                 older,
@@ -8249,9 +8232,7 @@ def test_graph_update_through_a_legacy_script(
         )
         controller = manager._workspace_controller
         older = tmp_path / "recorded_code.itws"
-        manifest, _ = controller.saving._workspace_manifest()
-        assert "operation_graph" not in manifest
-        controller.saving._save_workspace_document(older)
+        _save_legacy_generation(manager, older)
         assert controller.loading._load_workspace_file(
             older, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -9106,7 +9087,7 @@ def test_console_concat_keeps_repeated_inputs(manager_context, test_data):
         assert isinstance(application, Application)
         a, b = graph.current_revision(first), graph.current_revision(second)
         assert application.inputs == (("data", a), ("other_0", b), ("other_1", a))
-        history = manager._provenance_revisions.application_history(
+        history = manager._provenance_revisions.recorded_spec(
             graph.current_revision(result)
         )
         assert (
@@ -9176,6 +9157,33 @@ def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
         assert graph.is_stale(result.uid)
 
 
+def test_nesting_does_not_capture_an_unrelated_parent(manager_context):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+
+    def window(values):
+        return itool(values, manager=False, execute=False)
+
+    with manager_context() as manager:
+        source, parent = [
+            manager._node_for_target(manager.add_imagetool(window(data), show=False))
+            for data in (scan, scan + 10)
+        ]
+        before = parent.current_revision_id
+        result = manager._operations.submit(
+            AssignAttrsOperation(attrs={"sample": "a"}),
+            {"data": Follow(source.uid)},
+            placement="nest",
+            destination=parent.uid,
+            make_window=window,
+            output_name="tagged",
+        )
+        assert manager._child_node(result).parent_uid == parent.uid
+        assert manager._operations.graph.followed_entries(result) == {source.uid}
+        assert parent.current_revision_id == before
+        parent.slicer_area.replace_source_data(scan + 20)
+        assert not manager._operations.graph.is_stale(result)
+
+
 @pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
 def test_managed_submission_uses_shift_source_roles_and_explicit_destination(
     qtbot, manager_context, placement
@@ -9234,9 +9242,7 @@ def test_managed_submission_uses_shift_source_roles_and_explicit_destination(
         output = manager._node_for_target(uid)
         xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
         assert (uid == offset.uid) == (placement == "replace")
-        assert graph.entry(uid).parent_id == (
-            offset.uid if placement == "nest" else None
-        )
+        assert output.parent_uid == (offset.uid if placement == "nest" else None)
         assert graph.revision(graph.current_revision(uid)).producer.inputs[0] == (
             "data",
             graph.source_revision(source.uid),

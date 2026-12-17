@@ -62,6 +62,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _publish_workspace_manifest,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
+    _save_legacy_generation,
     _workspace_test_file_spec,
     _WorkspaceManagerReferenceFigureTool,
     _WorkspaceSweepFigureTool,
@@ -1327,9 +1328,7 @@ def test_manager_replay_source_survives_pending_workspace_load_and_duplicate(
         tool.hide()
 
         fname = tmp_path / "pending-replay-source.itws"
-        manager._workspace_controller.saving._save_workspace_document(
-            fname,
-        )
+        _save_legacy_generation(manager, fname)
         assert manager._workspace_controller.loading._load_workspace_file(
             fname,
             replace=True,
@@ -2108,7 +2107,7 @@ def test_manager_promote_pending_child_memory_uses_saved_payload(
         child.hide()
 
         fname = tmp_path / "promote-child-hidden-memory.itws"
-        manager._workspace_controller.saving._save_workspace_document(fname)
+        _save_legacy_generation(manager, fname)
         assert manager._workspace_controller.loading._load_workspace_file(
             fname, replace=True, associate=True, mark_dirty=False, select=False
         )

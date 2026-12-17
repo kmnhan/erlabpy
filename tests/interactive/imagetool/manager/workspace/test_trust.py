@@ -84,8 +84,10 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
     _edit_current_workspace_payload_attrs,
+    _legacy_tree_manifest,
     _released_workspace,
     _request_workspace_save_as_and_wait,
+    _save_legacy_generation,
     add_source_childtool,
 )
 
@@ -282,7 +284,12 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
     )
     graph.set_recipe("result", Recipe.bind(_model_fit_operation(), Follow("scan")))
     saved = GraphDocument.capture(graph).model_dump(mode="json")
-    manifest = workspace_code_trust_manifest({"operation_graph": saved})
+    manifest = workspace_code_trust_manifest(
+        {
+            "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+            "operation_graph": saved,
+        }
+    )
     assert any(
         entry.feature == "erlab.provenance.model-fit-parameter-expression"
         for entry in manifest.entries
@@ -1320,9 +1327,7 @@ def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
             replay_source_data=None,
         )
         later_revision_id = node.current_revision_id
-        manager._workspace_controller.saving._save_workspace_document(
-            original_workspace
-        )
+        _save_legacy_generation(manager, original_workspace)
 
     reset_saved_code_trust(domain="erlab.workspace")
     with manager_context() as manager:
@@ -1699,11 +1704,7 @@ def test_trusting_legacy_pending_fit_payload_completes_manifest_before_save(
         child.attrs[_persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR] = (
             json.dumps(full_data().model_dump(mode="json"))
         )
-        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
-        manifest["schema_version"] = 4
-        manifest.pop("provenance_revisions", None)
-        for entry in manifest["nodes"]:
-            entry.pop("current_revision_id", None)
+        manifest = _legacy_tree_manifest(manager)
 
         def _remove_new_revision_refs(payload) -> None:
             if isinstance(payload, dict):
@@ -2756,6 +2757,8 @@ def test_signed_imagetool_history_checks_conflicting_legacy_copy(
         original = current_workspace_code_trust_manifest(manager)
         manager._workspace_controller.saving._save_workspace_document(workspace)
         assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+        older = tmp_path / "older.itws"
+        _save_legacy_generation(manager, older)
 
     manager_key = _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
     itool_key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
@@ -2773,13 +2776,13 @@ def test_signed_imagetool_history_checks_conflicting_legacy_copy(
     # An older file can contain two different scripts at the same location.
     # The Manager copy wins on load, but both must pass the approval check.
     other = "derived = data + 99"
-    with _edit_current_workspace_payload_attrs(workspace) as attrs:
+    with _edit_current_workspace_payload_attrs(older) as attrs:
         attrs[manager_key] = attrs[itool_key]
         attrs[itool_key] = attrs[itool_key].replace(code, other)
-    changed = workspace_code_trust_manifest(_current_workspace_manifest(workspace))
+    changed = workspace_code_trust_manifest(_current_workspace_manifest(older))
     assert {entry.code for entry in changed.entries} == {code, other}
     with manager_context() as manager:
-        assert _load_workspace(manager, workspace, replace=False)
+        assert _load_workspace(manager, older, replace=False)
         assert not document_trust_is_trusted(manager._workspace_state.code_trust)
         manager.get_imagetool(0)
         assert current_workspace_code_trust_manifest(manager).entries == saved.entries
@@ -3389,8 +3392,7 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
             data_role="source",
         )
         assert target == 2
-        controller = manager._workspace_controller
-        controller.saving._save_workspace_document(workspace)
+        _save_legacy_generation(manager, workspace)
         saved = json.loads(
             _current_workspace_payload_attrs(workspace, "2")[
                 _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
@@ -3419,7 +3421,6 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         xr.testing.assert_identical(node.current_source_data(), expected)
         manager._workspace_controller.saving._save_workspace_document(workspace)
         saved = _current_workspace_manifest(workspace)
-        assert saved["nodes"][2]["history_from_source"] is True
         assert _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR not in (
             _current_workspace_payload_attrs(workspace, "2")
         )

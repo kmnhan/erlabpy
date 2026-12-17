@@ -19,6 +19,7 @@ from erlab._provenance._checkpoint import (
     checkpoint_data,
 )
 from erlab._provenance._document import RecordedHistory, RecordedSpec
+from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import is_unary_group
 from erlab._provenance._model import (
     ReplayStep,
@@ -279,7 +280,7 @@ class _ProvenanceRevisionStore:
         if (
             record.provenance_spec is not None
             and graph is not None
-            and graph.history_output_name(key) is not None
+            and graph.has_producer(key)
         ):
             self._records[key] = replace(record, provenance_spec=None)
 
@@ -607,20 +608,19 @@ class _ProvenanceRevisionStore:
 
     def has_provenance(self, revision_id: str) -> bool:
         graph = self.graph
-        if graph is not None and graph.history_output_name(revision_id) is not None:
+        if graph is not None and (
+            graph.history_output_name(revision_id) is not None
+            or graph.recorded_load(revision_id) is not None
+        ):
             return True
         record = self._records.get(revision_id)
         return record is not None and record.provenance_spec is not None
 
     def copy_provenance(self, revision_id: str) -> ToolProvenanceSpec | None:
         """Give a public reader an isolated description of the accepted calculation."""
-        spec = self.application_history(revision_id)
+        spec = self.recorded_spec(revision_id)
         if spec is not None:
             return spec
-        return self.stored_provenance(revision_id)
-
-    def stored_provenance(self, revision_id: str) -> ToolProvenanceSpec | None:
-        """Read an independent description at the boundary of a calculation."""
         record = self._records.get(revision_id)
         return None if record is None else copy.deepcopy(record.provenance_spec)
 
@@ -712,10 +712,14 @@ class _ProvenanceRevisionStore:
             return spec.active_name or "derived"
         return "derived"
 
-    def application_history(self, key: str) -> ToolProvenanceSpec | None:
+    def recorded_spec(self, key: str) -> ToolProvenanceSpec | None:
         """Materialize one recorded block only when a public reader needs it."""
         graph = self.graph
-        if graph is None or (block := graph.history_block(key)) is None:
+        if graph is None:
+            return None
+        if (load := graph.recorded_load(key)) is not None:
+            return _describe_file_load(load)
+        if (block := graph.history_block(key)) is None:
             return None
         steps, _ = block
         return describe_applications(

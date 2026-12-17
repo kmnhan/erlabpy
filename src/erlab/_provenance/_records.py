@@ -452,8 +452,6 @@ class ImageToolEntry:
     revision_id: str
     recipe: Recipe | FileLoad | None
     auto: bool
-    parent_id: str | None
-    order: int
     # The source recipe regenerates this revision. A display filter consumes it.
     source_revision_id: str
     # Additional arrays accepted with the primary tool result. A mesh can have

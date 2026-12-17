@@ -30,10 +30,9 @@ from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
     _SUPPORTED_CALLABLE_LOADERS,
     _capture_loader_file,
-    _deserialize_loader_kwargs,
+    _file_loader,
     _legacy_dataarray_selection,
     _load_file_source_data,
-    _load_provenance_from_file_details,
 )
 from erlab._provenance._graph import (
     BatchCalculationError,
@@ -71,7 +70,6 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument, RecordedHistory
-    from erlab._provenance._files import _LoadFunc
     from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import (
         ScriptInputDataRole,
@@ -114,26 +112,6 @@ def _file_loaders_for_selection(
 ) -> Mapping[str, Callable[..., typing.Any]]:
     """Return the graph readers that can keep this selection unchanged."""
     return _FILE_LOADERS_BY_SELECTION.get(selection.kind, {})
-
-
-def _file_loader(call: FileReplayCall) -> _LoadFunc:
-    """Only a built-in single-file loader can supply a verified native origin."""
-    loader = _SUPPORTED_CALLABLE_LOADERS.get(call.target.replace(":", "."))
-    if call.kind != "callable" or loader is None:
-        raise ValueError(f"Cannot reload file with loader {call.target!r}")
-    return loader, _deserialize_loader_kwargs(call.kwargs), call.selection
-
-
-def _describe_file_load(
-    path: pathlib.Path, call: FileReplayCall
-) -> tuple[_LoadFunc, ToolProvenanceSpec]:
-    loader = _file_loader(call)
-    spec = _load_provenance_from_file_details(
-        path, loader, cast_float64=call.cast_float64
-    )
-    if spec is None:
-        raise ValueError(f"Cannot describe the recorded load from {path!s}")
-    return loader, spec
 
 
 def _read_file(
@@ -284,6 +262,8 @@ class _ManagedOperations:
         nodes: Mapping[str, _ManagedWindowNode],
         entry_ids: Mapping[str, str],
         revision_ids: Mapping[str, str],
+        *,
+        checkpoint_ids: Iterable[str],
     ) -> None:
         from erlab.interactive.imagetool.manager._workspace._revisions import (
             retained_revision_ids,
@@ -298,9 +278,7 @@ class _ManagedOperations:
             entry_ids=entry_ids,
             revision_ids=revision_ids,
             checkpoint_ids=frozenset(
-                key
-                for key in self.revisions.revision_ids
-                if self.revisions.has_data(key)
+                revision_ids.get(key, key) for key in checkpoint_ids
             ),
             checkpoint=self.revisions._captured_data,
             reader_ids=retained_revision_ids(
@@ -335,7 +313,7 @@ class _ManagedOperations:
                 self.observe(node)
 
     def promote(self, node: _ManagedWindowNode) -> None:
-        self.graph.promote(node.uid)
+        """Bind the new root wrapper to the same calculation."""
         self._bind_graph_entry(node)
         self.graph.set_checkpoint_stale(node.uid, stale=node.source_state != "fresh")
 
@@ -868,21 +846,11 @@ class _ManagedOperations:
     ) -> ToolProvenanceSpec | None:
         """Read history without opening a hidden window or changing saved metadata."""
         key = self.current_history(node)
-        if (
-            key is not None
-            and (spec := self.revisions.application_history(key)) is not None
-        ):
+        if key is not None and (spec := self.revisions.recorded_spec(key)) is not None:
             return spec
         if passive:
             return node.passive_displayed_provenance_spec
         return node.displayed_provenance_spec
-
-    def file_history(self, key: str) -> ToolProvenanceSpec:
-        """Describe a recorded load without opening its file."""
-        load = self.graph.revision(key).producer
-        if not isinstance(load, FileLoad):
-            raise TypeError("The recorded revision is not a file load.")
-        return _describe_file_load(pathlib.Path(load.source.path), load.call)[1]
 
     def output_name(self, uid: str, *, output_id: str | None = None) -> str:
         """Get the recorded producer name, including when a display filter is active."""
@@ -1473,7 +1441,6 @@ class _ManagedOperations:
         following = {}
         sources: set[str] = set()
         recipes = {}
-        parents = {}
         placements = {}
         batch = len(targets) > 1 or install_peers is not None
         for target in targets:
@@ -1488,8 +1455,11 @@ class _ManagedOperations:
                     raise ValueError("A top-level result has no destination window.")
             elif destination is None:
                 raise ValueError("A child or replacement needs a destination window.")
-            else:
+            elif placement == "replace":
                 sources.add(destination)
+            else:
+                # A placement alone must not capture an unrelated window.
+                self.manager._node_for_target(destination)
             uid = (
                 typing.cast("str", destination)
                 if placement == "replace"
@@ -1497,8 +1467,6 @@ class _ManagedOperations:
             )
             if uid in recipes:
                 raise ValueError("Select each replacement window only once.")
-            if placement == "nest" and destination is not None:
-                parents[uid] = destination
             operation, *steps = target.operations
             recipes[uid] = Recipe.bind(
                 operation, execution=target.execution, **target.inputs
@@ -1514,7 +1482,7 @@ class _ManagedOperations:
                     source_binding.entry_id
                 ).display_text
             placements[uid] = _Placement(
-                parents.get(uid),
+                destination if placement == "nest" else None,
                 target.create,
                 output_name,
                 label,
@@ -1536,7 +1504,6 @@ class _ManagedOperations:
                 recipes,
                 then=following,
                 replace_existing=placement == "replace",
-                parents=parents,
                 install_peers=install_peers,
             )
             observed.clear()
@@ -1738,10 +1705,10 @@ class _ManagedOperations:
 
     def _install_file(
         self, node: _ManagedWindowNode, update: EvaluatedEntry, load: FileLoad
-    ) -> ToolProvenanceSpec:
+    ) -> None:
         call = load.call
         path = pathlib.Path(load.source.path)
-        loader, spec = _describe_file_load(path, call)
+        loader = _file_loader(call)
         with node._suspend_descendant_propagation(), node._suspend_snapshot_updates():
             node.slicer_area._replace_recorded_source(
                 protected_data(update.data),
@@ -1755,10 +1722,9 @@ class _ManagedOperations:
             origin = node.slicer_area._file_input
             if origin is not None:
                 node.slicer_area._file_input = replace(origin, call=call)
-            node.set_displayed_provenance(spec, advance_snapshot=False)
+            node.set_displayed_provenance(None, advance_snapshot=False)
         node._advance_snapshot_token(defer_refresh=True)
         self.manager.tree_view.refresh(node.uid)
-        return spec
 
     def _install_row(
         self,
@@ -1815,20 +1781,17 @@ class _ManagedOperations:
             )
             self.manager.tree_view.refresh(uid)
         elif not update.source_changed and node is not None:
-            spec = node.provenance_spec
+            spec = node.provenance_spec if update.revision.producer is None else None
         elif node is not None and isinstance(update.revision.producer, FileLoad):
-            spec = self._install_file(node, update, update.revision.producer)
+            self._install_file(node, update, update.revision.producer)
+            spec = None
         else:
-            # Native calculations are available through the accepted revision.
-            # Only an independent checkpoint needs a stored description here.
+            # Only an independent checkpoint needs a stored description.
             spec = None
             if checkpoint is not None:
                 spec = checkpoint(rollback, uid)
             elif update.revision.producer is None:
                 spec = self.revisions.copy_provenance(update.revision.revision_id)
-            elif isinstance(update.revision.producer, FileLoad):
-                load = update.revision.producer
-                _, spec = _describe_file_load(pathlib.Path(load.source.path), load.call)
             if node is None:
                 if destination is None or destination.make_window is None:
                     raise RuntimeError("The destination window is no longer available.")

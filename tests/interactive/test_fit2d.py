@@ -5926,6 +5926,8 @@ class _FakeFigureManager:
     ) -> None:
         self._managed = managed
         self._figure_workflows = self
+        self._tool_graph = self
+        self.outputs: dict[str, str] = {}
         self._figure_return = figure_return
         self._weighted_ftool_return = weighted_ftool_return
         self.parameter_figure_calls: list[tuple[Fit2DTool, str]] = []
@@ -5934,6 +5936,10 @@ class _FakeFigureManager:
 
     def _node_uid_from_window(self, widget) -> str | None:
         return "ftool" if widget is self._managed else None
+
+    def output_target(self, parent_uid: str, output_id: str) -> str | None:
+        assert parent_uid == "ftool"
+        return self.outputs.get(output_id)
 
     def add_fit_parameters_to_figure(
         self, tool: Fit2DTool, *, parameter: str
@@ -6252,13 +6258,7 @@ def test_fit2d_param_plot_open_parameter_values_does_not_launch_on_output_failur
         values_output_id = win._parameter_output_id(
             Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT, "p0_center"
         )
-        monkeypatch.setattr(
-            win,
-            "_output_imagetool_target",
-            lambda output_id: (
-                "values_target" if output_id == values_output_id else None
-            ),
-        )
+        manager.outputs[values_output_id] = "values_target"
     monkeypatch.setattr(win, "_parameter_output_target", _target_stub)
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -6320,39 +6320,12 @@ def test_fit2d_param_plot_open_parameter_values_cleans_up_failed_launch(
             else "stderr_target"
         ),
     )
-    output_ids = {
-        output: win._parameter_output_id(output, param_name)
-        for output in (
-            Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT,
-            Fit2DTool.Output.PARAMETER_STDERR,
-        )
-    }
-    monkeypatch.setattr(
-        win,
-        "_output_imagetool_target",
-        lambda output_id: (
-            "preexisting"
-            if any(output_id == output_ids[output] for output in preexisting)
-            else None
-        ),
-    )
-    cleared_output_ids: list[str] = []
-    monkeypatch.setattr(
-        win, "_clear_output_imagetool_target", cleared_output_ids.append
-    )
-
+    for output in preexisting:
+        manager.outputs[win._parameter_output_id(output, param_name)] = "preexisting"
     win.param_plot._open_parameter_values_in_ftool()
 
     assert manager.weighted_ftool_calls == [("values_target", "stderr_target")]
     assert manager.remove_calls == expected_removals
-    assert cleared_output_ids == [
-        output_ids[
-            Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
-            if target == "values_target"
-            else Fit2DTool.Output.PARAMETER_STDERR
-        ]
-        for target in expected_removals
-    ]
 
 
 def test_fit2d_param_plot_add_to_figure_requires_manager(qtbot, monkeypatch) -> None:

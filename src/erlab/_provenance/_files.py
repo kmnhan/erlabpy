@@ -29,6 +29,8 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from erlab._provenance._records import FileLoad
+
 
 _LOAD_KWARGS_NOT_FOR_IDENTIFY = frozenset(
     {
@@ -1037,6 +1039,26 @@ def _load_provenance_from_file_details(
         ),
         steps=replay_steps,
     )
+
+
+def _file_loader(call: FileReplayCall) -> _LoadFunc:
+    """Only a built-in single-file loader can supply a verified native origin."""
+    loader = _SUPPORTED_CALLABLE_LOADERS.get(call.target.replace(":", "."))
+    if call.kind != "callable" or loader is None:
+        raise ValueError(f"Cannot reload file with loader {call.target!r}")
+    return loader, _deserialize_loader_kwargs(call.kwargs), call.selection
+
+
+def _describe_file_load(load: FileLoad) -> ToolProvenanceSpec:
+    call = load.call
+    spec = _load_provenance_from_file_details(
+        pathlib.Path(load.source.path),
+        _file_loader(call),
+        cast_float64=call.cast_float64,
+    )
+    if spec is None:
+        raise ValueError(f"Cannot describe the recorded load from {load.source.path}")
+    return spec
 
 
 def _migrate_legacy_file_data_selection(

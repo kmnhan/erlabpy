@@ -360,8 +360,17 @@ def recover_legacy_graph(
         graph.entry(
             uid,
             key,
-            parent=node.parent_uid,
             auto=node.source_auto_update,
             stale=uid in stale,
         )
-    operations.restore_document(graph.document, nodes, {}, {})
+    operations.restore_document(
+        graph.document,
+        nodes,
+        {},
+        {},
+        checkpoint_ids=(
+            key
+            for key in graph.document.revisions
+            if operations.revisions.has_data(key)
+        ),
+    )

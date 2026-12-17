@@ -137,6 +137,15 @@ against the [performance criteria](#performance-and-large-workspaces).
    and Auto still runs. Reopen resolves every follower before it releases
    unused outputs from a closed tool. The 207 graph checks and 81 checks
    on each Qt binding passed. Ruff, mypy and the partition check passed.
+6. Schema 8 stores the calculation, its bindings and update settings in
+   the graph. The Manager tree records placement. A checkpoint index locates
+   immutable arrays without opening them. Compaction preserves the original
+   format until a save upgrades it. Import checks that the incoming file
+   supplies the required checkpoints even when the destination has a copy.
+   Reopened editors find their output windows through the Manager tree,
+   including hidden outputs. A standalone editor tracks its own windows.
+   The 76 file and reload cases and the 19 release and conflict cases
+   passed on each Qt binding. Ruff, mypy and the test partition check passed.
 
 ## Migration status
 
@@ -2818,7 +2827,8 @@ The [workspace loader](../../src/erlab/interactive/imagetool/manager/_workspace/
 can take a temporary snapshot of the open windows before replacing a
 workspace. If loading fails, it can restore unsaved changes from that
 snapshot. The [saver](../../src/erlab/interactive/imagetool/manager/_workspace/_saving.py)
-uses a DataTree for this backup. New workspace files still use schema 7.
+uses a DataTree for this backup. At this milestone, new workspace files
+used schema 7. Follow-up phase 6 introduces schema 8.
 
 The backup includes each window's saved children. Taking the snapshot
 leaves the windows open. Only a test used the option to close them.

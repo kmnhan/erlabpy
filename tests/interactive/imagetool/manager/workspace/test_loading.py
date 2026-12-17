@@ -32,7 +32,8 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.plot_items as imagetool_plot_items
 import erlab.interactive.imagetool.viewer as imagetool_viewer
-from erlab._provenance import FileLoad, Follow
+from erlab._provenance import FileLoad, Follow, ProvenanceGraph
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._files import _serialize_loader_kwargs
 from erlab._provenance._model import (
     FileDataSelection,
@@ -82,9 +83,9 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
     _edit_current_workspace_payload_attrs,
-    _publish_workspace_manifest,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
+    _save_legacy_generation,
     _workspace_test_file_spec,
     _WorkspaceSweepChildTool,
     _WorkspaceSweepFigureTool,
@@ -180,6 +181,7 @@ def test_workspace_script_inspection_keeps_exact_verified_sources(
         },
     ]
     manifest = workspace_format._workspace_manifest_payload(
+        document=GraphDocument.capture(ProvenanceGraph()),
         root_order=[],
         nodes=[],
         erlab_version="test",
@@ -276,6 +278,7 @@ def test_workspace_script_inspection_rejects_ambiguous_filenames(
         "object_id": f"extension-source-{source_hash}",
     }
     manifest = workspace_format._workspace_manifest_payload(
+        document=GraphDocument.capture(ProvenanceGraph()),
         root_order=[],
         nodes=[],
         erlab_version="test",
@@ -3159,9 +3162,7 @@ def test_workspace_migrates_legacy_file_and_slice(
         # The released child repeated the generated load as Python. After
         # migration only the structured file call is needed.
         assert current_workspace_code_trust_manifest(manager).entries
-        controller.saving._save_workspace_document(older)
-        manifest = _current_workspace_manifest(older)
-        assert "operation_graph" not in manifest
+        manifest = _save_legacy_generation(manager, older)
         if transformed:
             assert any(
                 record["primary_revision_id"]
@@ -3249,8 +3250,7 @@ def test_workspace_migrates_only_named_legacy_dataset_variable(
         )
         controller = manager._workspace_controller
         older = tmp_path / "older.itws"
-        controller.saving._save_workspace_document(older)
-        assert "operation_graph" not in _current_workspace_manifest(older)
+        _save_legacy_generation(manager, older)
         assert controller.loading._load_workspace_file(
             older, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -3288,9 +3288,7 @@ def test_workspace_legacy_transform_without_input_keeps_saved_data(
         )
         controller = manager._workspace_controller
         older = tmp_path / "older.itws"
-        controller.saving._save_workspace_document(older)
-        manifest = _current_workspace_manifest(older)
-        assert "operation_graph" not in manifest
+        manifest = _save_legacy_generation(manager, older)
         assert not manifest["provenance_revisions"]
         assert controller.loading._load_workspace_file(
             older, replace=True, associate=True, mark_dirty=False, select=False
@@ -3330,9 +3328,7 @@ def test_workspace_migrates_only_fresh_explicit_parent_links(tmp_path, manager_c
         fresh = add_child(selected, source_spec=selection)
         stale = add_child(previous, source_spec=selection, source_state="stale")
         controller = manager._workspace_controller
-        controller.saving._save_workspace_document(older)
-        manifest = _current_workspace_manifest(older)
-        assert "operation_graph" not in manifest
+        manifest = _save_legacy_generation(manager, older)
         assert not manifest["provenance_revisions"]
 
         for workspace in (older, saved):
@@ -3364,7 +3360,7 @@ def test_workspace_keeps_unknown_operation_as_descriptive_history(
         manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
         manager._node_for_target(0).hide()
         controller = manager._workspace_controller
-        controller.saving._save_workspace_document(older)
+        _save_legacy_generation(manager, older)
         payload = script(
             RenameOperation(name="scan"), start_label="Calibrated scan"
         ).model_dump(mode="json")
@@ -5203,6 +5199,45 @@ def test_workspace_import_deduplicates_owned_revision_sources(
         )
 
 
+def test_import_cannot_borrow_a_missing_checkpoint(manager_context, tmp_path):
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"))
+    path = tmp_path / "original.itws"
+    incoming = tmp_path / "copy.itws"
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        node = manager._node_for_target(index)
+        operations = manager._operations
+        operations.submit(
+            ThinOperation(mode="per_dim", factors={"x": 2}),
+            {"data": Follow(node.uid)},
+            placement="replace",
+            destination=node.uid,
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        shutil.copy2(path, incoming)
+        current = operations.graph.current_revision(node.uid)
+        original, _ = operations.graph.recorded_lineage(current)
+        manifest = _current_workspace_manifest(incoming)
+        row = next(
+            item
+            for item in manifest["provenance_revisions"]
+            if item["revision_id"] == original.revision_id
+        )
+        assert row.pop("checkpoint_object_id")
+        with pytest.raises(ValueError, match="missing graph checkpoints"):
+            controller.loading._from_h5py_workspace_file(
+                incoming, manifest, replace=False, mark_dirty=True
+            )
+        assert manager.ntools == 1
+        assert operations.graph.current_revision(node.uid) == current
+        xr.testing.assert_identical(operations.graph.data(original.revision_id), scan)
+
+
 def test_imported_replacement_history_follows_the_imported_scan(
     manager_context, tmp_path
 ) -> None:
@@ -5358,7 +5393,6 @@ def test_hidden_result_exports_source_history_after_inputs_close(
         controller.saving._save_workspace_document(path)
 
         (entry,) = _current_workspace_manifest(path)["nodes"]
-        assert entry["history_from_source"] is True
         key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
         assert key not in _current_workspace_payload_attrs(path, entry["path"])
         with h5py.File(path, "r") as saved:
@@ -5394,13 +5428,9 @@ def test_hidden_result_exports_source_history_after_inputs_close(
 
 @pytest.mark.parametrize("transfer", ["duplicate", "import"])
 @pytest.mark.parametrize("role", ["source", "displayed"])
-@pytest.mark.parametrize(
-    ("omit_history", "grouped"),
-    [(False, False), (True, False), (True, True)],
-    ids=["saved", "graph", "graph-group"],
-)
+@pytest.mark.parametrize("grouped", [False, True])
 def test_transferred_transform_history_keeps_the_recorded_input(
-    manager_context, tmp_path, transfer, role, omit_history, grouped
+    manager_context, tmp_path, transfer, role, grouped
 ) -> None:
     scan = xr.DataArray(
         np.arange(24.0).reshape(4, 6),
@@ -5439,17 +5469,6 @@ def test_transferred_transform_history_keeps_the_recorded_input(
         manager.get_imagetool(result).hide()
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(path)
-        if omit_history:
-            # Exercise the graph reader without requesting a window history.
-            manifest = _current_workspace_manifest(path)
-            child_entry = next(
-                node for node in manifest["nodes"] if node["uid"] == result
-            )
-            assert child_entry.pop("history_from_source") is True
-            for entry in manifest["provenance_revisions"]:
-                if entry["source_owner_uid"] == result:
-                    entry["provenance_spec"] = None
-            _publish_workspace_manifest(path, manifest)
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )

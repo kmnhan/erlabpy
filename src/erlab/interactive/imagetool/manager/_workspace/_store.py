@@ -503,9 +503,9 @@ class WorkspaceStore:
         return None
 
     @staticmethod
-    def _update_format_attrs(h5_file: typing.Any) -> None:
+    def _update_format_attrs(h5_file: typing.Any, schema_version: int) -> None:
         values = {
-            "imagetool_workspace_schema_version": _current_workspace_schema_version(),
+            "imagetool_workspace_schema_version": schema_version,
             "erlab_version": str(erlab.__version__),
         }
         for name, value in values.items():
@@ -553,7 +553,7 @@ class WorkspaceStore:
                 fs_persist=True,
             )
             self._workspace_id = self._ensure_workspace_id(h5_file, workspace_id)
-            self._update_format_attrs(h5_file)
+            self._update_format_attrs(h5_file, _current_workspace_schema_version())
             h5_file.require_group(_persistence_constants.WORKSPACE_OBJECTS_GROUP)
             h5_file.require_group(_persistence_constants.WORKSPACE_STAGING_GROUP)
             h5_file.require_group(_persistence_constants.WORKSPACE_GENERATIONS_GROUP)
@@ -1284,7 +1284,10 @@ class WorkspaceStore:
             staging_name = uuid.uuid4().hex
             staging = staging_root.create_group(staging_name)
             generation_manifest = dict(manifest)
-            generation_manifest["schema_version"] = _current_workspace_schema_version()
+            # Compaction copies the active manifest. Only a new save converts it.
+            generation_manifest.setdefault(
+                "schema_version", _current_workspace_schema_version()
+            )
             generation_manifest.pop("generation", None)
             try:
                 self._write_manifest(staging, generation_manifest)
@@ -1303,7 +1306,9 @@ class WorkspaceStore:
                 f"/{_persistence_constants.WORKSPACE_STAGING_GROUP}/{staging_name}",
                 f"/{_persistence_constants.WORKSPACE_GENERATIONS_GROUP}/{generation_name}",
             )
-            self._update_format_attrs(self.h5_file)
+            self._update_format_attrs(
+                self.h5_file, generation_manifest["schema_version"]
+            )
             self.flush(durable=True)
             return _WorkspaceGeneration(sequence, generation_manifest)
 

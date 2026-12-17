@@ -91,6 +91,14 @@ class _ManagerToolGraph:
             raise KeyError(f"Node {node.uid!r} has no parent")
         return self.nodes[node.parent_uid]
 
+    def output_target(self, parent_uid: str, output_id: str) -> str | None:
+        """Reuse the last matching child in the current Manager order."""
+        for uid in reversed(self.nodes[parent_uid]._childtool_indices):
+            node = self.nodes[uid]
+            if node.is_imagetool and node.output_id == output_id:
+                return uid
+        return None
+
     def root_for_uid(self, uid: str) -> _ImageToolWrapper:
         node = self.node(uid)
         while not isinstance(node, _ImageToolWrapper):

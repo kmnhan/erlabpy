@@ -973,10 +973,6 @@ class _PendingWorkspacePayloads:
                 payload_attrs=ds.attrs,
             )
             self._manager._register_child_node(node)
-            if node.output_id is not None and parent_node.tool_window is not None:
-                parent_node.tool_window._register_output_imagetool_target(
-                    node.output_id, node.uid
-                )
             self._manager.tree_view.childtool_added(node.uid, parent_target)
             self._controller._mark_node_added(node.uid)
             self._loader._record_workspace_loaded_node_target(

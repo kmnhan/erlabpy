@@ -1894,7 +1894,7 @@ class _ManagedWindowNode(QtCore.QObject):
         operations = self.manager._operations
         if operations.current_history(self) is not None:
             key = operations.graph.source_revision(self.uid)
-            if (spec := operations.revisions.application_history(key)) is not None:
+            if (spec := operations.revisions.recorded_spec(key)) is not None:
                 return spec
         if self._provenance_spec is not None:
             return self._provenance_spec
@@ -2046,7 +2046,13 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @property
     def persistence_provenance_spec(self) -> ToolProvenanceSpec | None:
-        """Return the saved recipe without reading data or deferred tool state."""
+        """Return only history that the workspace graph does not supply."""
+        if self.is_imagetool:
+            graph = self.manager._operations.graph
+            if self.uid in graph and graph.has_producer(
+                graph.source_revision(self.uid)
+            ):
+                return None
         if (
             isinstance(self, _ImageToolWrapper)
             and self.watched
@@ -2160,10 +2166,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def bind_graph_source(self, revision_id: str) -> None:
         """Expose the graph's current source without starting a legacy history."""
         graph = self.manager._operations.graph
-        if (
-            graph.has_recipe(self.uid)
-            and graph.history_output_name(revision_id) is not None
-        ):
+        if graph.has_recipe(self.uid) and graph.has_producer(revision_id):
             # The graph supplies both the selection and its update bindings.
             self._provenance_spec = None
             self._source_spec = None

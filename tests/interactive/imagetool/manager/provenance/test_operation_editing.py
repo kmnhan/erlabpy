@@ -107,11 +107,6 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _reopen_history,
     _set_aggregate,
     _set_provenance_steps_clipboard,
-    _set_saved_window_history,
-)
-from tests.interactive.imagetool.manager.workspace._support import (
-    _current_workspace_manifest,
-    _publish_workspace_manifest,
 )
 
 
@@ -401,15 +396,6 @@ def test_reopened_replacement_edits_the_recorded_thin_input(
         path = tmp_path / "stale.itws"
         workspace = manager._workspace_controller
         workspace.saving._save_workspace_document(path)
-        # Contradict both compatibility histories. The graph still records the
-        # two operations and the scan that was used before the replacement.
-        other = full_data(AssignAttrsOperation(attrs={"sample": "unrelated"}))
-        manifest = _current_workspace_manifest(path)
-        _set_saved_window_history(manifest, node.uid, other)
-        for record in manifest["provenance_revisions"]:
-            if record["revision_id"] in (thin_id, aggregate_id):
-                record["provenance_spec"] = other.model_dump(mode="json")
-        _publish_workspace_manifest(path, manifest)
         assert workspace.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -920,9 +906,7 @@ def test_edit_reopened_concat_keeps_fixed_and_closed_inputs(
         updated = scan + 30
         last.slicer_area.replace_source_data(updated)
         manager.remove_imagetool(last.index)
-        result = _reopen_history(
-            manager, result.uid, tmp_path / "concat.itws", omit_all=True
-        )
+        result = _reopen_history(manager, result.uid, tmp_path / "concat.itws")
         graph = manager._operations.graph
         revision = graph.source_revision(result.uid)
         recorded = graph.revision(revision).producer
@@ -1290,9 +1274,7 @@ def test_native_shift_edit_uses_recorded_offset(
     if offset_change in {"closed", "reopened"}:
         manager.remove_imagetool(offset.index)
     if offset_change == "reopened":
-        result = _reopen_history(
-            manager, result.uid, tmp_path / "shift.itws", omit_all=True
-        )
+        result = _reopen_history(manager, result.uid, tmp_path / "shift.itws")
         graph = manager._operations.graph
     assert graph.is_stale(result.uid)
     manager._set_metadata_node(result)
@@ -2031,9 +2013,7 @@ def test_edit_hidden_interpolation_uses_recorded_coordinates_until_reselected(
         assert create.result() == QtWidgets.QDialog.DialogCode.Accepted
         updated = target.assign_coords(x=[0.75, 1.25])
         grid.slicer_area.replace_source_data(updated)
-        result = _reopen_history(
-            manager, 2, tmp_path / "interp.itws", omit_all=not reselect
-        )
+        result = _reopen_history(manager, 2, tmp_path / "interp.itws")
         graph = manager._operations.graph
         row = next(
             row
@@ -3026,21 +3006,6 @@ def test_native_kspace_edit_and_delete_keep_following_transform(
         thin_id = graph.source_revision(uid)
         ((_, converted),) = graph.revision(thin_id).producer.inputs
         group = graph.operation_group(uid, converted)
-        if initial_override != edited_override:
-            # Change the group length with conflicting descriptions on disk.
-            extra = AssignAttrsOperation(attrs={"sample": "unrelated"})
-            members = tuple(graph.revision(key).producer.operation for key in group)
-            manifest = _current_workspace_manifest(path)
-            for record in manifest["provenance_revisions"]:
-                if record["revision_id"] in group:
-                    # Even a description with a matching suffix cannot add a step.
-                    other = (
-                        full_data(extra, *members)
-                        if record["revision_id"] == converted
-                        else full_data(extra)
-                    )
-                    record["provenance_spec"] = other.model_dump(mode="json")
-            _publish_workspace_manifest(path, manifest)
         assert workspace.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )

@@ -18,6 +18,7 @@ import numpy as np
 import pydantic
 from xarray.coding.times import TIME_UNITS
 
+from erlab._provenance._document import GraphDocument
 from erlab.extensions._models import _script_name_key, _validate_source_hash
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
@@ -243,10 +244,26 @@ def _workspace_schema_requires_conversion(schema_version: int) -> bool:
     return schema_version < _persistence_constants.WORKSPACE_LEGACY_SCHEMA_VERSION
 
 
+def _workspace_operation_graph(
+    manifest: Mapping[str, typing.Any],
+) -> GraphDocument | None:
+    """Use the schema version to distinguish a released file from a damaged save."""
+    if int(manifest.get("schema_version", 1)) < 8:
+        if "operation_graph" in manifest:
+            raise ValueError(
+                "Unsupported development workspace with an operation graph"
+            )
+        return None
+    if "operation_graph" not in manifest:
+        raise ValueError("Missing workspace operation graph")
+    return GraphDocument.model_validate(manifest["operation_graph"])
+
+
 def _workspace_manifest_payload(
     *,
     root_order: Iterable[typing.Any],
     nodes: Iterable[Mapping[str, typing.Any]],
+    document: GraphDocument,
     erlab_version: str,
     workspace_link_id: str | None = None,
     manager_layout: Mapping[str, typing.Any] | None = None,
@@ -260,6 +277,7 @@ def _workspace_manifest_payload(
     manifest: dict[str, typing.Any] = {
         "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
         "erlab_version": erlab_version,
+        "operation_graph": document.model_dump(mode="json"),
         # HDF5 group order is not the manager's authoritative top-level order.
         "root_order": list(root_order),
         # Stable manager UIDs map to payload groups and link/data metadata here.
@@ -336,11 +354,8 @@ def _workspace_node_manifest_attrs(
     attrs: MutableMapping[typing.Any, typing.Any],
     *,
     graph_updates: bool,
-    history_from_source: bool,
 ) -> list[list[dict[str, typing.Any]]]:
     """Keep new node payloads and the active manifest in agreement."""
-    if history_from_source:
-        attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
     if graph_updates:
         for name in _IMAGETOOL_UPDATE_ATTRS:
             attrs.pop(name, None)

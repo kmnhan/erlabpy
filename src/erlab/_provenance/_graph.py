@@ -1064,6 +1064,16 @@ class ProvenanceGraph:
         stored = self._revisions.get(revision_id)
         return None if stored is None else stored.record
 
+    def has_producer(self, revision_id: str) -> bool:
+        record = self._history_record(revision_id)
+        return record is not None and record.producer is not None
+
+    def recorded_load(self, revision_id: str) -> FileLoad | None:
+        record = self._history_record(revision_id)
+        if record is not None and isinstance(record.producer, FileLoad):
+            return record.producer
+        return None
+
     def has_display_filter(self, revision_id: str) -> bool:
         """Check the recorded display, even after a later step consumes it."""
         stored = self._revisions.get(revision_id)
@@ -1259,12 +1269,10 @@ class ProvenanceGraph:
             recorded_ancestry(roots, lambda key: self._revisions[key].record)
         )
 
-    def _check_new_entry(self, entry_id: str, parent_id: str | None) -> None:
+    def _check_new_entry(self, entry_id: str) -> None:
         check_id(entry_id)
         if entry_id in self._entries or entry_id in self._closed:
             raise ValueError(f"ImageTool entry {entry_id!r} already exists")
-        if parent_id is not None and parent_id not in self._entries:
-            raise KeyError(parent_id)
 
     def add_source(
         self,
@@ -1273,13 +1281,12 @@ class ProvenanceGraph:
         *,
         backing: FileVersion | None = None,
         auto: bool = False,
-        parent_id: str | None = None,
     ) -> str:
-        self._check_new_entry(entry_id, parent_id)
+        self._check_new_entry(entry_id)
         generation = self._write_generation()
         owned = checkpoint_data(data, backing=backing)
         if self._generation != generation:
-            self._check_new_entry(entry_id, parent_id)
+            self._check_new_entry(entry_id)
         revision_id = uuid.uuid4().hex
         stored = _StoredRevision(
             DataRevision(revision_id, None, True, backing), revision_id, None, owned, ()
@@ -1290,8 +1297,6 @@ class ProvenanceGraph:
             revision_id,
             None,
             auto,
-            parent_id,
-            len(self._entries),
             revision_id,
         )
         update.bind(entry, owned, owned)
@@ -1636,14 +1641,12 @@ class ProvenanceGraph:
         if sources is None:
             sources = self._sources(recipe)
         if current is None:
-            self._check_new_entry(entry_id, None)
+            self._check_new_entry(entry_id)
             entry = ImageToolEntry(
                 entry_id,
                 revision_id,
                 recipe,
                 auto,
-                None,
-                len(self._entries),
                 source_id,
                 outputs=outputs,
             )
@@ -1827,14 +1830,6 @@ class ProvenanceGraph:
         update.commit()
         return keys
 
-    def promote(self, entry_id: str) -> None:
-        """Move a window to the top level while retaining its calculation."""
-        self._write_generation()
-        entry = self._entries[entry_id]
-        if entry.parent_id is not None:
-            self._entries[entry_id] = replace(entry, parent_id=None)
-            self._generation += 1
-
     def remove_entry(self, entry_id: str) -> None:
         """Close a window and keep its last revisions for live input bindings."""
         self._write_generation()
@@ -1874,13 +1869,11 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad,
         *,
         auto: bool = False,
-        parent_id: str | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> str:
         self.submit(
             {entry_id: recipe},
             auto=auto,
-            parents={entry_id: parent_id} if parent_id is not None else None,
             is_cancelled=is_cancelled,
         )
         return self.current_revision(entry_id)
@@ -2030,17 +2023,14 @@ class ProvenanceGraph:
         data: xr.DataArray,
         *,
         replace_existing: bool = False,
-        parent_id: str | None = None,
     ) -> str:
         """Publish an evaluated expression without executing any of its steps again."""
         generation = self._write_generation()
         if replace_existing:
             if entry_id not in self._entries:
                 raise KeyError(entry_id)
-            if parent_id is not None:
-                raise ValueError("Replacement preserves the existing parent")
         else:
-            self._check_new_entry(entry_id, parent_id)
+            self._check_new_entry(entry_id)
         if not isinstance(data, xr.DataArray):
             raise TypeError("Expected a DataArray result")
 
@@ -2093,7 +2083,6 @@ class ProvenanceGraph:
             recipes={entry_id: root},
             historical={entry_id} if historical else set(),
             check_current=check_current,
-            parents={entry_id: parent_id} if parent_id is not None else None,
         )
         return revision_id
 
@@ -2104,7 +2093,6 @@ class ProvenanceGraph:
         then: Sequence[ToolProvenanceOperation]
         | Mapping[str, Sequence[ToolProvenanceOperation]] = (),
         replace_existing: bool = False,
-        parents: Mapping[str, str] | None = None,
         auto: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
         install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
@@ -2133,7 +2121,7 @@ class ProvenanceGraph:
             if replace_existing:
                 recipe = self._replacement_recipe(uid, recipe)
             else:
-                self._check_new_entry(uid, parents.get(uid) if parents else None)
+                self._check_new_entry(uid)
             recipes[uid] = recipe
         self._check_recipes(recipes)
         plans = {
@@ -2147,9 +2135,7 @@ class ProvenanceGraph:
                 for uid, plan in plans.items():
                     self._check_current(plan)
                     if not replace_existing:
-                        self._check_new_entry(
-                            uid, parents.get(uid) if parents else None
-                        )
+                        self._check_new_entry(uid)
                 self._check_recipes(recipes)
 
         result = _Evaluation()
@@ -2183,7 +2169,6 @@ class ProvenanceGraph:
             check_current=check_current,
             install_peers=install_peers,
             auto=auto,
-            parents=parents,
         )
 
     def _apply_unary_steps(
@@ -3490,7 +3475,7 @@ class ProvenanceGraph:
                 ):
                     raise ValueError("Each requested result needs its own destination")
                 for target in targets.values():
-                    self._check_new_entry(target, None)
+                    self._check_new_entry(target)
                 forks = result.fork(targets)
                 entry_id = targets[entry_id]
 
@@ -3499,7 +3484,7 @@ class ProvenanceGraph:
             if self._generation != generation:
                 self._check_current(plan)
                 for target in forks:
-                    self._check_new_entry(target, None)
+                    self._check_new_entry(target)
 
         # The host can change a selection or withdraw approval during the
         # destination prompt without replacing a graph entry.
@@ -3526,7 +3511,6 @@ class ProvenanceGraph:
         check_current: Callable[[], None],
         install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
         auto: bool = False,
-        parents: Mapping[str, str] | None = None,
     ) -> None:
         sources = {
             uid: self._sources(recipe, staged=result.revisions)
@@ -3589,8 +3573,6 @@ class ProvenanceGraph:
                         revision_id,
                         effective,
                         auto,
-                        parents.get(target) if parents else None,
-                        len(self._entries) + len(update.entries),
                         source_id,
                     )
                 else:

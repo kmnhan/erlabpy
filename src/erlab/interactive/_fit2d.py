@@ -2331,7 +2331,6 @@ class Fit2DTool(Fit1DTool):
                 return values_target, stderr_target
             if previous_values_target is None:
                 manager._remove_childtool(values_target)
-                self._clear_output_imagetool_target(values_output_id)
         self._show_warning(
             "Could not open parameter data",
             "Could not open the selected parameter values and standard errors "
@@ -2373,12 +2372,9 @@ class Fit2DTool(Fit1DTool):
 
         if manager.open_weighted_ftool(*targets) is not None:
             return
-        for output_id, previous_target, target in zip(
-            output_ids, previous_targets, targets, strict=True
-        ):
+        for previous_target, target in zip(previous_targets, targets, strict=True):
             if previous_target is None:
                 manager._remove_childtool(target)
-                self._clear_output_imagetool_target(output_id)
 
     def _add_parameter_plot_to_figure(self) -> None:
         current = self.param_plot._current_param_dataarrays()

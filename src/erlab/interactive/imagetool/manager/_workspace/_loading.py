@@ -28,7 +28,6 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
-from erlab._provenance._document import GraphDocument
 from erlab._provenance._files import _deserialize_loader_kwargs, _file_path_stem
 from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import (
@@ -74,6 +73,7 @@ if typing.TYPE_CHECKING:
     import h5py
 
     from erlab._provenance._checkpoint import FileVersion
+    from erlab._provenance._document import GraphDocument
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.manager._workspace._controller import (
@@ -242,18 +242,22 @@ def _workspace_payload_attrs_h5py(
 def _workspace_imagetool_history(
     attrs: Mapping[typing.Any, typing.Any], *, has_graph: bool
 ) -> ToolProvenanceSpec | None:
-    # Older files can have two different histories. Keep the Manager's
-    # precedence here. Approval inspects both in the original manifest.
-    parse = parse_tool_provenance_spec if has_graph else parse_legacy_history
-    for key in (
-        _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR,
-        _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,
-    ):
+    manager_key = _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+    image_key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    if has_graph:
+        if manager_key in attrs:
+            raise ValueError("Conflicting ImageTool history in workspace")
+        raw = attrs.get(image_key)
+        return None if raw is None else parse_tool_provenance_spec(json.loads(raw))
+
+    # Released files can have two different histories. The Manager copy
+    # takes precedence. Approval inspects both in the original manifest.
+    for key in (manager_key, image_key):
         raw = attrs.get(key)
         if raw is None:
             continue
         try:
-            spec = parse(json.loads(raw))
+            spec = parse_legacy_history(json.loads(raw))
         except Exception:
             logger.warning(
                 "Ignoring invalid %s for node %s",
@@ -1057,9 +1061,10 @@ class _WorkspaceLoader:
         selected_paths: Collection[str] | None = None,
     ) -> Iterator[dict[str, str]]:
         """Commit workspace nodes and their checkpoint sources together."""
-        payload = None if manifest is None else manifest.get("operation_graph")
         incoming_graph = (
-            None if payload is None else GraphDocument.model_validate(payload)
+            None
+            if manifest is None
+            else workspace_format._workspace_operation_graph(manifest)
         )
         previous_graph = self._incoming_graph
         previous_operations = self._manager._operations
@@ -1204,7 +1209,6 @@ class _WorkspaceLoader:
         *,
         parent_target: int | str | None,
         node_path: str | None,
-        history_from_source: bool = False,
         loaded_targets_by_uid: dict[str, int | str] | None = None,
         profiler: _WorkspaceLoadProfiler | None = None,
         pending_workspace_memory_payload: tuple[str | os.PathLike[str], str]
@@ -1218,13 +1222,8 @@ class _WorkspaceLoader:
                 _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR
             )
             live_source_binding = ds.attrs.get("manager_node_live_source_binding")
-            # The graph supplies a native source after its IDs have been remapped.
-            parsed_provenance_spec = (
-                None
-                if history_from_source
-                else _workspace_imagetool_history(
-                    ds.attrs, has_graph=self._incoming_graph is not None
-                )
+            parsed_provenance_spec = _workspace_imagetool_history(
+                ds.attrs, has_graph=self._incoming_graph is not None
             )
             parsed_source_spec = None
             if live_source_spec is not None:
@@ -2127,6 +2126,7 @@ class _WorkspaceLoader:
     def _restore_workspace_dependencies(
         self,
         targets: Mapping[str, int | str],
+        manifest: Mapping[str, typing.Any] | None,
         *,
         replace: bool,
     ) -> None:
@@ -2152,7 +2152,21 @@ class _WorkspaceLoader:
         # Some virtual graph revisions have no legacy metadata to rebase.
         ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}
         ids.update(revision_map)
-        operations.restore_document(document, nodes, uid_map, ids)
+        if manifest is None:
+            raise ValueError("Missing workspace manifest")
+        # Import can reuse an existing ID. Only the incoming manifest can
+        # establish which data are available when the file opens on its own.
+        operations.restore_document(
+            document,
+            nodes,
+            uid_map,
+            ids,
+            checkpoint_ids=(
+                row["revision_id"]
+                for row in manifest.get("provenance_revisions", ())
+                if row.get("checkpoint_object_id") is not None
+            ),
+        )
 
     def _from_h5py_workspace_file(
         self,
@@ -2336,7 +2350,6 @@ class _WorkspaceLoader:
                     ds,
                     parent_target=parent_target,
                     node_path=path,
-                    history_from_source=entry.get("history_from_source", False),
                     loaded_targets_by_uid=loaded_targets_by_uid,
                     profiler=profiler,
                     pending_workspace_memory_payload=pending_payload,
@@ -2434,7 +2447,7 @@ class _WorkspaceLoader:
                 self._raise_no_workspace_windows_loaded()
             with profiler.stage("link/layout restore"):
                 self._restore_workspace_dependencies(
-                    loaded_targets_by_uid, replace=replace
+                    loaded_targets_by_uid, manifest, replace=replace
                 )
                 self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
             if replace:
@@ -2664,7 +2677,7 @@ class _WorkspaceLoader:
                     self._raise_no_workspace_windows_loaded()
                 with profiler.stage("link/layout restore"):
                     self._restore_workspace_dependencies(
-                        loaded_targets_by_uid, replace=replace
+                        loaded_targets_by_uid, manifest, replace=replace
                     )
                     self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
                 if replace:

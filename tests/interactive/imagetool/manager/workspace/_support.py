@@ -14,6 +14,7 @@ import xarray as xr
 import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
+import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab._provenance._model import (
     FileLoadSource,
@@ -324,6 +325,45 @@ def _current_workspace_payload_attrs(
     if payload_attrs is None:
         raise AssertionError(f"No saved payload attributes for node path {node_path!r}")
     return workspace_format._restore_workspace_manifest_attrs(payload_attrs)
+
+
+def _legacy_tree_manifest(manager, version: int = 4) -> dict[str, typing.Any]:
+    """Use the tree layout before the Manager wrote revision objects."""
+    manifest, _ = manager._workspace_controller.saving._workspace_manifest()
+    graph = manifest.pop("operation_graph")
+    assert not graph["revisions"]
+    manifest["schema_version"] = version
+    del manifest["provenance_revisions"]
+    for entry in manifest["nodes"]:
+        entry.pop("current_revision_id", None)
+    return manifest
+
+
+def _save_legacy_generation(
+    manager, path: pathlib.Path, *, version: int = 7
+) -> dict[str, typing.Any]:
+    """Write a synthetic graph-free generation to exercise released import rules."""
+    controller = manager._workspace_controller
+    with contextlib.closing(
+        controller.saving._workspace_save_snapshot(path)
+    ) as snapshot:
+        plan = snapshot.generation_plan
+        manifest = plan.manifest
+        graph = manifest.pop("operation_graph")
+        assert not graph["revisions"]
+        manifest["schema_version"] = version
+        for row in manifest["provenance_revisions"]:
+            row.setdefault("provenance_spec", None)
+            row.pop("input_labels", None)
+            row.pop("output_alias", None)
+        with workspace_store.WorkspaceStore(path, create=True) as store:
+            saved = workspace_storage._write_workspace_generation(
+                store, plan, compression_mode=snapshot.compression_mode
+            )
+        controller._record_saved_workspace_code_trust(
+            saved.manifest, trusted_lineage=snapshot.trusted_lineage
+        )
+        return saved.manifest
 
 
 def _publish_workspace_manifest(

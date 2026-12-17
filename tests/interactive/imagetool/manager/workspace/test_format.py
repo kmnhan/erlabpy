@@ -17,6 +17,8 @@ import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._loading as workspace_loading
+from erlab._provenance import ProvenanceGraph
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import ScriptInput, script
 from erlab.extensions._models import _script_name_key
 from erlab.interactive import _persistence_constants
@@ -1269,6 +1271,7 @@ def test_workspace_attr_typed_encoding_roundtrips_safe_values(caplog) -> None:
 
 def test_workspace_metadata_helpers_cover_invalid_payloads() -> None:
     manifest = workspace_format._workspace_manifest_payload(
+        document=GraphDocument.capture(ProvenanceGraph()),
         root_order=["1"],
         nodes=[{"path": "1"}],
         erlab_version="test",

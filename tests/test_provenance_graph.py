@@ -50,9 +50,8 @@ def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph):
     total = CapturedCalculation(Add(), (doubled, doubled))
     graph.adopt_checkpoint("scan", "changed", xr.DataArray(3))
     result = xr.DataArray(8)
-    key = graph.publish_calculation("result", total, result, parent_id="scan")
+    key = graph.publish_calculation("result", total, result)
     result.values[...] = -1
-    assert graph.entry("result").parent_id == "scan"
     assert graph.is_stale("result")
     assert graph.followed_entries("result") == {"scan"}
     assert graph.data(key).item() == 8
@@ -498,7 +497,7 @@ def test_cycle_checks_apply_to_followed_entries_only(graph) -> None:
     from erlab._provenance import Pin
 
     a0 = graph.add_source("A", xr.DataArray([1]))
-    b0 = graph.derive("B", Recipe.bind(Scale(factor=2), Follow("A")), parent_id="A")
+    b0 = graph.derive("B", Recipe.bind(Scale(factor=2), Follow("A")))
     with pytest.raises(ValueError, match="cycle"):
         graph.replace("A", Recipe.bind(Add(), Follow("A"), other=Follow("B")))
     with pytest.raises(ValueError, match="cycle"):
@@ -510,7 +509,6 @@ def test_cycle_checks_apply_to_followed_entries_only(graph) -> None:
     assert graph.revision(a1).producer.inputs == (("data", a0), ("other", b0))
     graph.set_auto("B", enabled=True)
     assert graph.entry("B").auto
-    assert graph.entry("B").parent_id == "A"
     assert not graph.is_stale("B")
     xr.testing.assert_identical(
         graph.data(graph.entry("B").revision_id), xr.DataArray([6])
@@ -848,7 +846,7 @@ def test_batch_replace_uses_both_displays_before_auto_refresh() -> None:
     callbacks = []
     graph = ProvenanceGraph(schedule_auto=callbacks.append)
     a0 = graph.add_source("A", xr.DataArray(2))
-    b0 = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), parent_id="A", auto=True)
+    b0 = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), auto=True)
     graph.submit(
         {
             "A": Recipe.bind(Scale(2), Follow("A")),
@@ -861,7 +859,6 @@ def test_batch_replace_uses_both_displays_before_auto_refresh() -> None:
     assert graph.revision(a1).producer.inputs == (("data", a0),)
     assert graph.revision(b1).producer.inputs == (("data", b0),)
     xr.testing.assert_identical(graph.data(b1), xr.DataArray(30))
-    assert graph.entry("B").parent_id == "A"
     assert graph.entry("B").auto
     assert graph.is_stale("B")
     assert len(callbacks) == 1
@@ -887,7 +884,6 @@ def test_batch_rejects_a_change_to_a_later_input_during_calculation(graph) -> No
                 "C": Recipe.bind(ReplaceLaterInput(2), Follow("A")),
                 "D": Recipe.bind(Scale(3), Follow("B")),
             },
-            parents={"C": "A", "D": "B"},
         )
     assert graph.entry_ids == ("A", "B")
     xr.testing.assert_identical(
@@ -949,7 +945,7 @@ def test_editing_a_binding_keeps_the_recorded_step_and_pinned_input(graph) -> No
     a = graph.add_source("A", xr.DataArray(1))
     graph.add_source("B", xr.DataArray(10))
     b = graph.derive("B view", Recipe.bind(Scale(2), Follow("B")))
-    c = graph.derive("C", Recipe.bind(Scale(3), Follow("A")), parent_id="A")
+    c = graph.derive("C", Recipe.bind(Scale(3), Follow("A")))
     graph.set_recipe("C", Recipe.bind(Scale(5), Pin(b)))
     graph.replace("B view", Recipe.bind(Scale(4), Follow("B")))
     assert graph.revision(c).producer.inputs == (("data", a),)
@@ -958,7 +954,6 @@ def test_editing_a_binding_keeps_the_recorded_step_and_pinned_input(graph) -> No
     xr.testing.assert_identical(graph.data(updated), xr.DataArray(100))
     graph.replace("A", Recipe.bind(Scale(10), Follow("A")))
     assert not graph.is_stale("C")
-    assert graph.entry("C").parent_id == "A"
 
 
 def test_replacing_a_stale_derived_value_records_what_was_on_screen(graph) -> None:
@@ -4011,8 +4006,6 @@ def test_checkpoint_notifications_and_editor_errors_preserve_current_data(graph)
         graph.edit_application("source", "saved", RenameOperation(name="bad"))
     with pytest.raises(ValueError, match="Reopen the editor"):
         graph.edit_application("copy", "obsolete", RenameOperation(name="bad"))
-    with pytest.raises(KeyError, match="missing-parent"):
-        graph.add_source("other", data, parent_id="missing-parent")
     with pytest.raises(ValueError, match="Expected refresh or reload"):
         graph.plan_update("copy", command="replace")
 
@@ -4483,7 +4476,7 @@ def test_display_batch_publishes_before_invalidating_selected_followers():
         schedule_auto=callbacks.append, source_became_stale=record_display
     )
     a = graph.add_source("A", xr.DataArray(2))
-    b = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), parent_id="A", auto=True)
+    b = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), auto=True)
     raw = graph.derive("raw", Recipe.bind(Scale(5), Follow("A", "source")), auto=True)
     graph.derive("C", Recipe.bind(Scale(7), Follow("B", "source")), auto=True)
     keys = graph.set_display_operations(
@@ -4497,7 +4490,6 @@ def test_display_batch_publishes_before_invalidating_selected_followers():
     assert graph.revision(keys["A"]).producer.inputs == (("data", a),)
     assert graph.revision(keys["B"]).producer.inputs == (("data", b),)
     assert graph.data(keys["B"]).item() == 30
-    assert graph.entry("B").parent_id == "A"
     assert graph.entry("B").auto
     assert graph.next_inputs("B") == (("data", keys["A"]),)
     assert observed == [(uid, keys["A"], keys["B"]) for uid in ("B", "C")]

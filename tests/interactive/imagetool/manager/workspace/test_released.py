@@ -17,7 +17,6 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_manifest,
     _current_workspace_manifest_entry,
     _current_workspace_payload_attrs,
-    _edit_current_workspace_payload_attrs,
     _released_workspace,
 )
 
@@ -574,10 +573,9 @@ def test_hidden_mesh_output_keeps_updates_in_graph_free_exports(
             assert "manager_node_source_state" not in attrs
             assert "manager_node_source_auto_update" not in attrs
 
-        # Inject conflicting settings to check that the graph takes precedence.
-        with _edit_current_workspace_payload_attrs(saved, node_path) as attrs:
-            attrs["manager_node_source_state"] = "stale"
-            attrs["manager_node_source_auto_update"] = False
+        attrs = _current_workspace_payload_attrs(saved, node_path)
+        assert "manager_node_source_state" not in attrs
+        assert "manager_node_source_auto_update" not in attrs
         _open(manager, saved)
         node = manager._child_node(uid)
         assert node.imagetool is None

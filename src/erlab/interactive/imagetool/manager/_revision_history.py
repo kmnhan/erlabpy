@@ -191,11 +191,7 @@ def history_rows(
             current = steps[0].inputs[0][1]
 
         file = owned.get(current) == "file" and owner is None
-        spec = (
-            operations.file_history(current)
-            if file
-            else store.stored_provenance(current)
-        )
+        spec = store.copy_provenance(current)
         if spec is not None:
             rows = spec.display_rows(
                 source_label_resolver=source_label,

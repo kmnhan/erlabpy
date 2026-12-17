@@ -830,7 +830,11 @@ class _WorkspaceSaver:
                 "parent_uid": node.parent_uid,
                 "display_name": node.display_text,
             }
-            if node.current_revision_id is not None:
+            graph = self._manager._operations.graph
+            if node.is_imagetool and uid in graph:
+                if node.current_revision_id not in (None, graph.source_revision(uid)):
+                    raise ValueError("Conflicting ImageTool source revision")
+            elif node.current_revision_id is not None:
                 entry["current_revision_id"] = node.current_revision_id
             if node.is_imagetool:
                 # Distinguishes embedded data from lazy file-backed/dask payloads.
@@ -875,7 +879,9 @@ class _WorkspaceSaver:
         if script_snapshot is None:
             script_snapshot = self._workspace_script_snapshot()
         requirements, scripts, source_keys = script_snapshot
+        document = GraphDocument.capture(self._manager._operations.graph)
         manifest = workspace_format._workspace_manifest_payload(
+            document=document,
             root_order=self._workspace_root_indices(),
             nodes=self._workspace_node_manifest_entries(),
             erlab_version=str(erlab.__version__),
@@ -888,29 +894,12 @@ class _WorkspaceSaver:
         manifest["embedded_extension_sources"] = scripts.source_manifest_value(
             source_keys
         )
-        graph = self._manager._operations.graph
-        # The saved graph already selected the reachable revisions. A console
-        # expression alone must not keep an extra checkpoint in the workspace.
-        document = GraphDocument.capture(graph)
-        if document.revisions:
-            saved = document.model_dump(mode="json")
-            manifest["operation_graph"] = saved
-            # The graph binds both ImageTool roles on restore. A filter can
-            # make the displayed revision differ from the source saved here.
-            for node in manifest["nodes"]:
-                if node["kind"] == "imagetool" and "current_revision_id" in node:
-                    entry = saved["entries"].get(node["uid"])
-                    if (
-                        entry is not None
-                        and entry["source"] == node["current_revision_id"]
-                    ):
-                        del node["current_revision_id"]
         revision_records = workspace_revisions.workspace_records(
             self._manager, document.revisions
         )
-        manifest["provenance_revisions"] = (
-            workspace_revisions.revision_manifest_entries(revision_records, document)
-        )
+        manifest["provenance_revisions"] = [
+            workspace_revisions.revision_manifest_entry(row) for row in revision_records
+        ]
         return manifest, revision_records
 
     def _workspace_metadata_snapshot(self) -> dict[str, typing.Any]:
@@ -1647,11 +1636,6 @@ class _WorkspaceSaver:
             revision_records,
             graph=self._manager._operations.graph,
         )
-        graph_histories = {
-            row["revision_id"]
-            for row in manifest["provenance_revisions"]
-            if "provenance_spec" not in row
-        }
         del revision_records
         object_writes = {
             item.object_id: item
@@ -1741,7 +1725,7 @@ class _WorkspaceSaver:
                         dataset = repaired
             return dataset
 
-        saved_entries = manifest.get("operation_graph", {}).get("entries", {})
+        saved_entries = manifest["operation_graph"]["entries"]
         for entry in base_entries:
             uid = str(entry["uid"])
             node = self._manager._tool_graph.nodes.get(uid)
@@ -1749,16 +1733,6 @@ class _WorkspaceSaver:
                 continue
             kind = typing.cast("typing.Literal['imagetool', 'tool']", entry["kind"])
             saved = saved_entries.get(uid)
-            # A display may add a filter. The window stores the source before
-            # filtering, even when the next update uses a different recipe.
-            history_from_source = (
-                kind == "imagetool"
-                and saved is not None
-                and "current_revision_id" not in entry
-                and saved["source"] in graph_histories
-            )
-            if history_from_source:
-                entry["history_from_source"] = True
             # Only the recipe in this save can restore a child's update settings.
             # A checkpoint alone still relies on the original editor callback.
             graph_updates = (
@@ -1855,7 +1829,6 @@ class _WorkspaceSaver:
                     attrs_payload = workspace_format._workspace_node_manifest_attrs(
                         pending_attrs,
                         graph_updates=graph_updates,
-                        history_from_source=history_from_source,
                     )
                 else:
                     dataset = _serialize(uid)
@@ -1866,7 +1839,6 @@ class _WorkspaceSaver:
                         attrs_payload = workspace_format._workspace_node_manifest_attrs(
                             dataset.attrs,
                             graph_updates=graph_updates,
-                            history_from_source=history_from_source,
                         )
                         serialized_datasets.append(dataset)
                         serialized_dataset_ids.add(id(dataset))
@@ -1874,9 +1846,7 @@ class _WorkspaceSaver:
                 if kind == "imagetool" and not needs_current_attrs:
                     attrs_payload = workspace_format._reused_imagetool_manifest_attrs(
                         attrs_payload,
-                        None
-                        if history_from_source
-                        else node.persistence_provenance_spec,
+                        node.persistence_provenance_spec,
                         graph_updates=graph_updates,
                     )
                 entry["payload_attrs"] = attrs_payload
@@ -1932,7 +1902,6 @@ class _WorkspaceSaver:
                             workspace_format._workspace_node_manifest_attrs(
                                 dataset.attrs,
                                 graph_updates=graph_updates,
-                                history_from_source=history_from_source,
                             )
                         )
                     if id(dataset) not in serialized_dataset_ids:
@@ -2006,9 +1975,6 @@ class _WorkspaceSaver:
                         ),
                     ),
                 )
-        manifest["schema_version"] = (
-            workspace_format._current_workspace_schema_version()
-        )
         manifest["storage_model"] = "immutable-generations-v1"
         manifest.pop("transaction_protocol", None)
         preserved_groups: tuple[workspace_storage._WorkspaceGroupCopy, ...] = ()

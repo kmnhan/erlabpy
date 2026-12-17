@@ -18,6 +18,7 @@ import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._document import RecordedSpec
+from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import DisplayFilter, notify_after_commit
 from erlab._provenance._model import (
     DerivationEntry,
@@ -72,7 +73,6 @@ from erlab.interactive.imagetool.manager._extensions._dialogs import (
     _ExtensionParameterDialog,
 )
 from erlab.interactive.imagetool.manager._operation_graph import (
-    _describe_file_load,
     _file_loaders_for_selection,
 )
 from erlab.interactive.imagetool.manager._provenance_edit._editors import (
@@ -2510,9 +2510,7 @@ class _ProvenanceEditController:
             row.block_revision is not None
             and operations.current_history(node) is not None
         ):
-            if row.replay_ref is not None and row.replay_ref.kind == "file_load":
-                return operations.file_history(row.block_revision)
-            return operations.revisions.application_history(row.block_revision)
+            return operations.revisions.recorded_spec(row.block_revision)
         spec = self._root_display_spec_for_row(node, row, passive=passive)
         if spec is None or not row.script_input_path:
             return spec
@@ -2614,7 +2612,7 @@ class _ProvenanceEditController:
         if not isinstance(file, FileLoad):
             raise TypeError("The recorded revision is not a file load")
         path = pathlib.Path(file.source.path)
-        _, spec = _describe_file_load(path, file.call)
+        spec = _describe_file_load(file)
         load_source = spec.file_load_source
         if load_source is None:
             raise RuntimeError("The recorded file load is not available")
@@ -2917,7 +2915,7 @@ class _ProvenanceEditController:
             file = graph.revision(file_revision).producer
             if not isinstance(file, FileLoad):
                 raise RuntimeError("Selected row is not a recorded file load step")
-            _, spec = _describe_file_load(pathlib.Path(file.source.path), file.call)
+            spec = _describe_file_load(file)
         if (
             spec is None
             or spec.kind not in {"file", "script"}

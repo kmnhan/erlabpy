@@ -67,6 +67,9 @@ if typing.TYPE_CHECKING:
 def _manifest(*object_ids: str) -> dict[str, object]:
     return {
         "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+        "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
+            mode="json"
+        ),
         "nodes": [
             {
                 "uid": f"node-{index}",
@@ -567,7 +570,10 @@ def test_revision_import_validates_saved_output_names():
     entry = workspace_revisions.revision_manifest_entry(registry.get(key))
 
     def restore(record, *, legacy=False):
-        manifest = {"provenance_revisions": [record]}
+        manifest = {
+            "schema_version": 7 if legacy else 8,
+            "provenance_revisions": [record],
+        }
         if not legacy:
             manifest["operation_graph"] = GraphDocument.capture(
                 ProvenanceGraph()
@@ -598,13 +604,14 @@ def test_revision_input_labels_round_trip_and_conflicts():
     )
     key = registry.add(input_labels=labels)
     entry = workspace_revisions.revision_manifest_entry(registry.get(key))
-    assert entry["provenance_spec"] is None
+    assert "provenance_spec" not in entry
     restored = _ProvenanceRevisionStore()
 
     def restore():
         workspace_revisions.restore_revision_store(
             restored,
             {
+                "schema_version": 8,
                 "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
                     mode="json"
                 ),
@@ -640,6 +647,7 @@ def test_revision_input_labels_round_trip_and_conflicts():
 def test_revision_import_rejects_invalid_input_labels(labels):
     registry = _ProvenanceRevisionStore()
     manifest = {
+        "schema_version": 8,
         "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
             mode="json"
         ),
@@ -687,6 +695,23 @@ def test_revision_input_labels_must_match_the_graph(slot):
     assert not registry.revision_ids
 
 
+@pytest.mark.parametrize("version", [7, 8])
+def test_workspace_schema_determines_the_history_reader(version):
+    store = _ProvenanceRevisionStore()
+    manifest = {
+        "schema_version": version,
+        "provenance_revisions": [{"revision_id": "new", "provenance_spec": None}],
+    }
+    if version == 7:
+        # No released schema 7 workspace contained an operation graph.
+        manifest["operation_graph"] = GraphDocument.capture(
+            ProvenanceGraph()
+        ).model_dump(mode="json")
+    with pytest.raises(ValueError, match="operation graph"):
+        workspace_revisions.restore_revision_store(store, manifest, "incoming.itws")
+    assert not store.revision_ids
+
+
 def test_graph_history_has_one_owner_and_rejects_conflicting_imports(monkeypatch):
     from erlab.interactive.imagetool.manager import _revisions
 
@@ -711,14 +736,18 @@ def test_graph_history_has_one_owner_and_rejects_conflicting_imports(monkeypatch
         assert registry.has_provenance(key)
         assert registry.checkpoint_revision_ids([key]) == {key}
         snapshot = registry.reachable([key])
-        compact = workspace_revisions.revision_manifest_entries(snapshot, document)
+        compact = [workspace_revisions.revision_manifest_entry(row) for row in snapshot]
     assert "provenance_spec" not in compact[0]
     exported = registry.get(key).provenance_spec
     exported.operations[0].factors["x"] = 3
     assert registry.get(key) == record
 
     payload = document.model_dump(mode="json")
-    manifest = {"operation_graph": payload, "provenance_revisions": compact}
+    manifest = {
+        "schema_version": 8,
+        "operation_graph": payload,
+        "provenance_revisions": compact,
+    }
     workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
     # The same ID must still reject a different recorded calculation.
     index = payload["revisions"][key]["calculation"]
@@ -733,14 +762,15 @@ def test_graph_history_has_one_owner_and_rejects_conflicting_imports(monkeypatch
 
     # A new description of the raw source cannot add a second calculation.
     registry.add(revision_id="original", spec=full_data())
-    expanded = workspace_revisions.revision_manifest_entries(
-        registry.reachable([key]), document
-    )
+    expanded = [
+        workspace_revisions.revision_manifest_entry(row)
+        for row in registry.reachable([key])
+    ]
     result = next(row for row in expanded if row["revision_id"] == key)
     assert "provenance_spec" not in result
 
 
-@pytest.mark.parametrize("damage", ["missing", "explicit", "uid", "conflict"])
+@pytest.mark.parametrize("damage", ["missing", "explicit", "uid", "conflict", "auto"])
 def test_window_history_requires_an_unambiguous_incoming_source(damage):
     graph = ProvenanceGraph()
     graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))
@@ -752,32 +782,35 @@ def test_window_history_requires_an_unambiguous_incoming_source(damage):
     document = GraphDocument.capture(graph)
     store = _ProvenanceRevisionStore()
     store.bind_graph(graph)
-    spec = store.application_history(key)
+    spec = store.recorded_spec(key)
     # A matching revision already in the destination cannot stand in for
     # missing or inconsistent records in the file being imported.
-    store.add(revision_id=key, spec=spec)
+    store.add(revision_id=key)
     attrs = {"manager_node_uid": "result"}
-    rows = [{"revision_id": key}]
+    rows = [{"revision_id": key, "checkpoint_object_id": f"revision-{key}"}]
     if damage == "missing":
         rows.clear()
     elif damage == "explicit":
         rows[0]["provenance_spec"] = spec.model_dump(mode="json")
     elif damage == "uid":
         attrs["manager_node_uid"] = "scan"
+    elif damage == "auto":
+        attrs["manager_node_source_auto_update"] = True
     elif damage == "conflict":
         attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = (
             full_data().model_dump_json()
         )
     rows.append({"revision_id": "new", "provenance_spec": None})
     manifest = {
+        "schema_version": 8,
         "operation_graph": document.model_dump(mode="json"),
         "provenance_revisions": rows,
         "nodes": [
             {
                 "kind": "imagetool",
                 "uid": "result",
+                "parent_uid": "scan",
                 "payload_attrs": workspace_format._workspace_manifest_attrs(attrs),
-                "history_from_source": True,
             }
         ],
     }
@@ -4497,8 +4530,10 @@ def test_workspace_raw_reads_reuse_active_store_handle(
         assert h5_file is store.h5_file
 
 
+@pytest.mark.parametrize("schema", [7, 8])
 def test_workspace_compaction_keeps_current_state_and_reopens_store(
     tmp_path: pathlib.Path,
+    schema: int,
 ) -> None:
     path = tmp_path / "workspace.itws"
     with workspace_store.WorkspaceStore(path, create=True) as store:
@@ -4511,7 +4546,11 @@ def test_workspace_compaction_keeps_current_state_and_reopens_store(
                 "data", data=np.arange(10, dtype=np.float64)
             )
         store.publish(_manifest("obsolete"))
-        store.publish(_manifest("current"))
+        current = _manifest("current")
+        if schema == 7:
+            current.pop("operation_graph")
+            current["schema_version"] = 7
+        store.publish(current)
         size_before = path.stat().st_size
         workspace_id = store.workspace_id
 
@@ -4526,7 +4565,8 @@ def test_workspace_compaction_keeps_current_state_and_reopens_store(
         generations = store.generations()
         assert len(generations) == 2
         assert generations[0].manifest == generations[1].manifest
-        assert store.current_generation().manifest == _manifest("current")
+        assert store.current_generation().manifest == current
+        assert store.h5_file.attrs["imagetool_workspace_schema_version"] == schema
         assert path.stat().st_size < size_before
 
 

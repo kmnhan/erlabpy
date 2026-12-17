@@ -3587,6 +3587,10 @@ def test_manager_file_reload_restores_the_recorded_source_and_refreshes_its_view
         current = graph.current_revision(source.uid)
         assert current != first
         assert graph.is_stale(output)
+        assert source.provenance_spec.kind == "file"
+        assert source.imagetool.provenance_spec == source.provenance_spec
+        assert source._provenance_spec is None
+        assert operations.revisions._records[current].provenance_spec is None
         data = source.slicer_area.displayed_data
         xr.testing.assert_identical(data, expected)
         captured = manager._provenance_revisions._captured_data(current)

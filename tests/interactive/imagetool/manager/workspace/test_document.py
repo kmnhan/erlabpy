@@ -2666,7 +2666,16 @@ def test_manager_workspace_roundtrip_preserves_controls_visibility(
         assert not manager.is_workspace_modified
 
 
+def _reopen_tool_workspace(manager, path: pathlib.Path) -> None:
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+
+
 def test_manager_workspace_roundtrip_goldtool_child(
+    tmp_path: pathlib.Path,
     qtbot,
     monkeypatch,
     gold,
@@ -2693,20 +2702,7 @@ def test_manager_workspace_roundtrip_goldtool_child(
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
         output_uid = child_node._childtool_indices[0]
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        assert (
-            tree[f"0/childtools/{child_uid}/tool"].attrs["manager_node_uid"]
-            == child_uid
-        )
-
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         loaded_root = manager._tool_graph.root_wrappers[0]
         assert loaded_root._childtool_indices == [child_uid]
@@ -2733,6 +2729,7 @@ def test_manager_workspace_roundtrip_goldtool_child(
 
 
 def test_manager_workspace_roundtrip_dtool_child(
+    tmp_path: pathlib.Path,
     qtbot,
     monkeypatch,
     test_data,
@@ -2766,20 +2763,7 @@ def test_manager_workspace_roundtrip_dtool_child(
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
         output_uid = child_node._childtool_indices[0]
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        assert (
-            tree[f"0/childtools/{child_uid}/tool"].attrs["manager_node_uid"]
-            == child_uid
-        )
-
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         loaded_root = manager._tool_graph.root_wrappers[0]
         assert loaded_root._childtool_indices == [child_uid]
@@ -2806,6 +2790,7 @@ def test_manager_workspace_roundtrip_dtool_child(
 
 
 def test_manager_workspace_roundtrip_fit1d_child(
+    tmp_path: pathlib.Path,
     qtbot,
     exp_decay_model,
     manager_context: Callable[
@@ -2839,15 +2824,7 @@ def test_manager_workspace_roundtrip_fit1d_child(
         expected_fit_ds = child._last_result_ds.copy(deep=True)
         expected_status = child.tool_status.model_dump()
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         loaded_child = manager.get_childtool(child_uid)
         assert isinstance(loaded_child, Fit1DTool)
@@ -2866,6 +2843,7 @@ def test_manager_workspace_roundtrip_fit1d_child(
 
 
 def test_manager_workspace_roundtrip_weighted_ftool_preserves_both_input_uids(
+    tmp_path: pathlib.Path,
     qtbot,
     test_data,
     manager_context: Callable[
@@ -2893,15 +2871,7 @@ def test_manager_workspace_roundtrip_weighted_ftool_preserves_both_input_uids(
         child_uid = manager.open_weighted_ftool(data_node.uid, uncertainty_node.uid)
 
         assert child_uid is not None
-        tree = manager._workspace_controller.saving._to_datatree()
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
         loaded_child = manager.get_childtool(child_uid)
         assert isinstance(loaded_child, (Fit1DTool, Fit2DTool))
@@ -2916,6 +2886,7 @@ def test_manager_workspace_roundtrip_weighted_ftool_preserves_both_input_uids(
 
 
 def test_manager_workspace_roundtrip_fit2d_child(
+    tmp_path: pathlib.Path,
     qtbot,
     exp_decay_model,
     manager_context: Callable[
@@ -2955,15 +2926,7 @@ def test_manager_workspace_roundtrip_fit2d_child(
         ]
         expected_status = child.tool_status.model_dump()
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         loaded_child = manager.get_childtool(child_uid)
         assert isinstance(loaded_child, Fit2DTool)

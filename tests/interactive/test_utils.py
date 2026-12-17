@@ -5059,64 +5059,19 @@ def test_tool_window_copy_provenance_code_handles_empty_specs(
     assert copied == [expected_code]
 
 
-def test_tool_window_output_target_cleanup_branches(qtbot, monkeypatch) -> None:
-    manager_module = erlab.interactive.imagetool.manager
+def test_standalone_output_destruction_keeps_the_new_target(qtbot) -> None:
     tool = _PersistentTool(xr.DataArray(np.arange(4.0), dims=("x",), name="data"))
     qtbot.addWidget(tool)
-
-    tool._output_imagetool_targets["out"] = "child"
-    monkeypatch.setattr(manager_module, "_manager_instance", None)
+    first = QtWidgets.QWidget()
+    second = QtWidgets.QWidget()
+    tool._track_standalone_output("out", first)
+    tool._track_standalone_output("out", second)
+    with qtbot.wait_signal(first.destroyed):
+        first.deleteLater()
+    assert tool._output_imagetool_target("out") is second
+    with qtbot.wait_signal(second.destroyed):
+        second.deleteLater()
     assert tool._output_imagetool_target("out") is None
-    assert "out" not in tool._output_imagetool_targets
-
-    widget = QtWidgets.QWidget()
-    qtbot.addWidget(widget)
-    tool._output_imagetool_targets["out"] = widget
-    monkeypatch.setattr(erlab.interactive.utils, "qt_is_valid", lambda *_args: False)
-    assert tool._output_imagetool_target("out") is None
-
-    class _FakeManager:
-        def __init__(self) -> None:
-            self._tool_graph = _ManagerToolGraph()
-
-        def _node_uid_from_window(self, window: object) -> str:
-            assert window is tool
-            return "parent"
-
-        def _node_for_target(self, target: int | str) -> object:
-            return self._tool_graph.node(target)
-
-    fake_manager = _FakeManager()
-    monkeypatch.setattr(manager_module, "_manager_instance", fake_manager)
-    monkeypatch.setattr(erlab.interactive.utils, "qt_is_valid", lambda *_args: True)
-
-    stale_widget = QtWidgets.QWidget()
-    qtbot.addWidget(stale_widget)
-    tool._output_imagetool_targets["out"] = stale_widget
-    assert tool._output_imagetool_target("out") is None
-    assert "out" not in tool._output_imagetool_targets
-
-    tool._output_imagetool_targets["out"] = "missing"
-    assert tool._output_imagetool_target("out") is None
-
-    fake_manager._tool_graph.nodes["wrong-parent"] = types.SimpleNamespace(
-        is_imagetool=True,
-        parent_uid="other",
-    )
-    tool._output_imagetool_targets["out"] = "wrong-parent"
-    assert tool._output_imagetool_target("out") is None
-
-    fake_manager._tool_graph.nodes["child"] = types.SimpleNamespace(
-        is_imagetool=True,
-        parent_uid="parent",
-        output_id="out",
-    )
-    tool._output_imagetool_targets["out"] = "child"
-    assert tool._output_imagetool_target("out") == "child"
-
-    del tool._output_imagetool_targets
-    tool._clear_output_imagetool_target_if_matches("out", "child")
-    assert tool._output_imagetool_targets == {}
 
 
 def test_tool_window_prompt_existing_output_choices(qtbot, monkeypatch) -> None:

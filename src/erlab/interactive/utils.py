@@ -3890,7 +3890,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             Callable[[QtWidgets.QWidget], None] | None
         ) = None
         self._managed_reveal_callback: Callable[[], bool] | None = None
-        self._output_imagetool_targets: dict[str, str | QtWidgets.QWidget] = {}
+        self._standalone_outputs: dict[str, QtWidgets.QWidget] = {}
         self._plot_state_registry = ToolPlotStateRegistry(
             self,
             state_changed=self.sigStateChanged.emit,
@@ -4367,73 +4367,30 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             )
         return normalized_id, definition
 
-    def _output_imagetool_target_map(self) -> dict[str, str | QtWidgets.QWidget]:
-        targets = getattr(self, "_output_imagetool_targets", None)
-        if targets is None:
-            targets = {}
-            self._output_imagetool_targets = targets
-        return targets
+    def _track_standalone_output(self, key: str, tool: QtWidgets.QWidget) -> None:
+        self._standalone_outputs[key] = tool
 
-    def _clear_output_imagetool_target(self, key: str) -> None:
-        self._output_imagetool_target_map().pop(key, None)
+        def forget() -> None:
+            if self._standalone_outputs.get(key) is tool:
+                del self._standalone_outputs[key]
 
-    def _clear_output_imagetool_target_if_matches(
-        self, key: str, expected: str | QtWidgets.QWidget
-    ) -> None:
-        current = self._output_imagetool_target_map().get(key)
-        if isinstance(expected, str):
-            if current == expected:
-                self._clear_output_imagetool_target(key)
-            return
-        if current is expected:
-            self._clear_output_imagetool_target(key)
-
-    def _register_output_imagetool_target(
-        self, key: str, target: str | QtWidgets.QWidget
-    ) -> None:
-        self._output_imagetool_target_map()[key] = target
-        if isinstance(target, QtWidgets.QWidget):
-            target.destroyed.connect(
-                lambda _=None, target_key=key, widget=target: (
-                    self._clear_output_imagetool_target_if_matches(target_key, widget)
-                )
-            )
+        tool.destroyed.connect(forget)
 
     def _output_imagetool_target(self, key: str) -> str | QtWidgets.QWidget | None:
-        target = self._output_imagetool_target_map().get(key)
-        if target is None:
-            return None
-
         manager, parent_uid = self._managed_output_imagetool_parent()
+        target = self._standalone_outputs.get(key)
+        if target is not None and not qt_is_valid(target):
+            del self._standalone_outputs[key]
+            target = None
         if manager is None or parent_uid is None:
-            if isinstance(target, str):
-                self._clear_output_imagetool_target(key)
-                return None
-            if not qt_is_valid(target):
-                self._clear_output_imagetool_target(key)
-                return None
             return target
-
-        if not isinstance(target, str):
-            if qt_is_valid(target):
-                target.close()
-                target.deleteLater()
-            self._clear_output_imagetool_target(key)
-            return None
-
-        try:
-            node = manager._node_for_target(target)
-        except KeyError:
-            self._clear_output_imagetool_target(key)
-            return None
-        if (
-            not node.is_imagetool
-            or node.parent_uid != parent_uid
-            or node.output_id != key
-        ):
-            self._clear_output_imagetool_target(key)
-            return None
-        return target
+        if target is not None:
+            del self._standalone_outputs[key]
+            target.close()
+            target.deleteLater()
+        # A restored editor may open long after its output. The Manager tree
+        # also records hidden children that do not yet have a widget.
+        return manager._tool_graph.output_target(parent_uid, key)
 
     def current_provenance_spec(
         self, *, flush_deferred_restore: bool = True
@@ -5009,7 +4966,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 return None
             tool.set_provenance_spec(provenance_spec, _code_trust=provenance_trust)
             tool.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
-            self._register_output_imagetool_target(output_id, tool)
+            self._track_standalone_output(output_id, tool)
             activate_window(tool)
             return tool
 
@@ -5043,7 +5000,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
             return None
         tool.set_provenance_spec(provenance_spec)
-        child_uid = manager.add_imagetool_child(
+        manager.add_imagetool_child(
             tool,
             parent_uid,
             show=True,
@@ -5053,7 +5010,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             source_state=output_source_state,
             output_id=output_id,
         )
-        self._track_managed_output(tool, output_id, child_uid)
         return tool
 
     def _open_graph_output(
@@ -5089,24 +5045,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             )
             return None
         tool = manager.get_imagetool(uid)
-        if existing is None:
-            self._track_managed_output(tool, output_id, uid)
-        else:
+        if existing is not None:
             manager.show_childtool(uid)
         return tool
-
-    def _track_managed_output(
-        self,
-        tool: erlab.interactive.imagetool.ImageTool,
-        output_id: str,
-        child_uid: str,
-    ) -> None:
-        self._register_output_imagetool_target(output_id, child_uid)
-        tool.destroyed.connect(
-            lambda _=None, target_output_id=output_id, uid=child_uid: (
-                self._clear_output_imagetool_target_if_matches(target_output_id, uid)
-            )
-        )
 
     @property
     def tool_status(self) -> M:

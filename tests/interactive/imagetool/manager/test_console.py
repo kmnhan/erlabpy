@@ -1447,7 +1447,7 @@ def test_native_history_is_read_from_the_recorded_revision(
         with monkeypatch.context() as patch:
             patch.setattr(
                 store,
-                "application_history",
+                "recorded_spec",
                 lambda *_: pytest.fail(
                     "Native rows cannot depend on a script description"
                 ),
