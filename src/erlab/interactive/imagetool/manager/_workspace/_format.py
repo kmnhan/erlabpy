@@ -16,6 +16,7 @@ import typing
 
 import numpy as np
 import pydantic
+from xarray.coding.times import TIME_UNITS
 
 from erlab.extensions._models import _script_name_key, _validate_source_hash
 from erlab.interactive import _persistence_constants
@@ -454,6 +455,22 @@ def _workspace_file_is_workspace(h5_file) -> bool:
     return h5_file.attrs.get("is_itool_workspace", 0) == 1
 
 
+# These keys describe the scan. If written as native NetCDF attributes,
+# xarray can interpret them as instructions to transform the saved values.
+_NETCDF_ENCODING_ATTRS = frozenset(
+    {
+        "_Encoding",
+        "_FillValue",
+        "_Unsigned",
+        "add_offset",
+        "calendar",
+        "dtype",
+        "missing_value",
+        "scale_factor",
+    }
+)
+
+
 def _workspace_serializable_attrs(
     attrs: Mapping[typing.Any, typing.Any],
 ) -> dict[str, typing.Any]:
@@ -467,8 +484,15 @@ def _workspace_serializable_attrs(
             if existing_entries is not None:
                 encoded_entries.extend(existing_entries)
                 continue
+        time_units = (
+            key == "units"
+            and isinstance(value, str)
+            and ("since" in value or value in TIME_UNITS)
+        )
         if (
             key != _persistence_constants.WORKSPACE_ENCODED_ATTRS_ATTR
+            and key not in _NETCDF_ENCODING_ATTRS
+            and not time_units
             and _serialization.attr_value_writes_natively(value)
         ):
             serializable[key] = value

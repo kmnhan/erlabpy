@@ -609,6 +609,50 @@ def test_manager_workspace_restores_revision_history_without_recipe_execution(
         )
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+def test_workspace_preserves_scan_values_with_netcdf_attributes(
+    manager_context, tmp_path, chunked
+) -> None:
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+        attrs={"scale_factor": 2.0, "add_offset": 4.0, "missing_value": 0.0},
+    )
+    scan.x.attrs.update({"scale_factor": 3.0, "_FillValue": 0.0})
+    scan.y.attrs["units"] = "seconds since start"
+    expected = scan.isel(y=slice(None, None, 2))
+    path = tmp_path / "scan.itws"
+    with manager_context() as manager:
+        source = scan.chunk({"y": 2}) if chunked else scan
+        window = itool(source, manager=False, execute=False, auto_compute=False)
+        index = manager.add_imagetool(window, show=False)
+        operations = manager._operations
+        operations.submit(
+            ThinOperation(mode="per_dim", factors={"y": 2}),
+            {"data": Follow(manager._node_for_target(index).uid)},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+
+        graph = manager._operations.graph
+        for index, data in enumerate((scan, expected)):
+            node = manager._node_for_target(index)
+            xr.testing.assert_identical(node.current_public_data(), data)
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(node.uid)), data
+            )
+        child = manager._node_for_target(1)
+        assert manager._operations.update(child.uid)
+        xr.testing.assert_identical(child.current_public_data(), expected)
+
+
 def test_workspace_keeps_revision_ids_without_an_equivalent_graph_binding(
     manager_context, test_data
 ) -> None:

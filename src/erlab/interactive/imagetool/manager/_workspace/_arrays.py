@@ -942,7 +942,7 @@ def _ensure_h5_parent_group(h5_file, path: str):
 
 
 def _h5py_attrs_to_dict(
-    attrs: typing.Any, *, exclude: Iterable[typing.Hashable] = ()
+    attrs: typing.Any, *, exclude: Iterable[typing.Hashable] = (), restore: bool = True
 ) -> dict[typing.Hashable, typing.Any]:
     excluded = set(exclude)
     out: dict[typing.Hashable, typing.Any] = {}
@@ -953,7 +953,7 @@ def _h5py_attrs_to_dict(
         if isinstance(value, bytes):
             value = value.decode()
         out[key] = value
-    return _restore_workspace_serialized_attrs(out)
+    return _restore_workspace_serialized_attrs(out) if restore else out
 
 
 def _read_workspace_root_attrs_h5py(
@@ -1094,9 +1094,13 @@ def _workspace_h5py_dataset_variable(
     variable = xr.Variable(
         dims,
         _workspace_h5py_read_values(dataset),
-        _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs),
+        _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs, restore=False),
     )
-    return _workspace_h5py_decode_coord_variable(variable, name)
+    # Decode dates written by the storage backend before restoring user units.
+    decoded = _workspace_h5py_decode_coord_variable(variable, name)
+    if decoded is not None:
+        decoded.attrs = _restore_workspace_serialized_attrs(decoded.attrs)
+    return decoded
 
 
 def _workspace_h5py_create_kwargs(
@@ -2237,7 +2241,6 @@ def _write_workspace_dataset_group_to_file(
         "source",
     }
     for variable in ds.variables.values():
-        variable.attrs.pop("_FillValue", None)
         for key in stale_encoding_keys:
             variable.encoding.pop(key, None)
 
