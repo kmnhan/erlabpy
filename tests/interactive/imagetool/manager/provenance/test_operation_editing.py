@@ -1720,6 +1720,55 @@ def test_file_details_edits_only_the_interpolation_file_load_owner(
             )
 
 
+def test_batch_file_edit_uses_one_version_for_native_and_replayed_inputs(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    from erlab.interactive.imagetool._provenance import _execution
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    old, target, new = (tmp_path / f"{name}.nc" for name in ("old", "target", "new"))
+    for offset, path in enumerate((old, target, new)):
+        (scan + offset).to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [old])
+        _add_file_replay_tool(manager, scan, _manager_replay_file_spec(old))
+        native, replayed = (manager._node_for_target(i) for i in (0, 1))
+        native.slicer_area.transpose_act.trigger()
+        graph = manager._operations.graph
+        (origin,) = graph.owned_file_loads(native.uid)
+        change = graph.file_load_change(
+            native.uid, origin.revision_id, str(target), origin.producer.call
+        )
+        candidate = provenance_edit_controller._ProvenanceCandidate(
+            replayed, "display", _manager_replay_file_spec(target)
+        )
+
+        def apply():
+            manager._provenance_edit_controller._apply_candidates(
+                [candidate], where="Edit", native_changes=[change]
+            )
+
+        read = _execution._load_file_source_data
+
+        def swap_after_read(*args, **kwargs):
+            data = read(*args, **kwargs)
+            new.replace(target)
+            return data
+
+        before = graph.revision_ids
+        with monkeypatch.context() as patch:
+            patch.setattr(_execution, "_load_file_source_data", swap_after_read)
+            with pytest.raises(OSError, match="changed"):
+                apply()
+        assert graph.revision_ids == before
+        xr.testing.assert_identical(native.current_source_data(), scan.T)
+        xr.testing.assert_identical(replayed.current_source_data(), scan)
+        apply()
+        xr.testing.assert_identical(native.current_source_data(), (scan + 2).T)
+        xr.testing.assert_identical(replayed.current_source_data(), scan + 2)
+
+
 def test_native_file_history_edit_batches_native_and_legacy_peers(
     qtbot, manager_context, monkeypatch, tmp_path
 ) -> None:

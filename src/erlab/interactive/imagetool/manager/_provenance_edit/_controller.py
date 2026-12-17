@@ -17,6 +17,7 @@ import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
+from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import DisplayFilter, notify_after_commit
 from erlab._provenance._model import (
@@ -133,6 +134,7 @@ class _ValidatedProvenanceEdit:
     data: xr.DataArray
     spec: ToolProvenanceSpec
     filter_operation: ToolProvenanceOperation | None
+    files: FileReads = dataclasses.field(default_factory=FileReads)
     replace_filter: bool = False
     recorded_revision: _BoundProvenanceRevision | None = None
     replay_result: _ProvenanceReplayResult | None = None
@@ -2341,9 +2343,13 @@ class _ProvenanceEditController:
         approval: contextlib.ExitStack,
     ) -> None:
         publication.require_current_for_publication()
+        files = FileReads()
+        for edit in edits:
+            files.include(edit.files)
         with self._manager._workspace_ui_refresh_context():
             self._manager._operations.graph.change_history(
                 changes,
+                files=files,
                 install_peers=functools.partial(
                     self._install_history_peers, edits, approval, publication
                 ),
@@ -4218,11 +4224,13 @@ class _ProvenanceEditController:
         else:
             base_candidate, filter_operation = candidate, None
         try:
+            files = FileReads()
             replay_result = self._replay_candidate_result(
                 node,
                 scope,
                 base_candidate,
                 authorization=authorization,
+                files=files,
             )
             source_data = replay_result.data
             base_candidate = replay_result.provenance_spec
@@ -4258,6 +4266,7 @@ class _ProvenanceEditController:
             data=source_data,
             spec=base_candidate,
             replay_result=replay_result,
+            files=files,
             replay_source_data=(
                 node.resolved_replay_source_data() if scope == "display" else None
             ),
@@ -4443,9 +4452,12 @@ class _ProvenanceEditController:
         spec: ToolProvenanceSpec,
         *,
         authorization: object | None = None,
+        files: FileReads | None = None,
     ) -> _ProvenanceReplayResult:
         if spec.kind == "file":
-            return _ProvenanceReplayResult(self._replay_file_candidate(spec), spec)
+            return _ProvenanceReplayResult(
+                self._replay_file_candidate(spec, files=files), spec
+            )
         if spec.is_live_source:
             if scope == "source" and node.parent_uid is not None:
                 parent_data = self._manager._parent_node(node).current_source_data()
@@ -4473,6 +4485,7 @@ class _ProvenanceEditController:
                     replay_script_provenance(
                         spec,
                         replay_inputs,
+                        files=files,
                         extension_executor=(
                             self._manager._extensions.execution.run_operation
                         ),
@@ -4495,12 +4508,15 @@ class _ProvenanceEditController:
                 target_node_uid=node.uid,
                 authorization=authorization,
                 prefer_recorded_revisions=True,
+                files=files,
             )
         raise RuntimeError("Unsupported provenance kind")
 
     def _replay_file_candidate(
         self,
         spec: ToolProvenanceSpec,
+        *,
+        files: FileReads | None = None,
     ) -> xr.DataArray:
         load_source = spec.file_load_source
         if load_source is not None:
@@ -4512,6 +4528,7 @@ class _ProvenanceEditController:
             try:
                 return replay_file_provenance(
                     spec,
+                    files=files,
                     extension_executor=(
                         self._manager._extensions.execution.run_operation
                     ),

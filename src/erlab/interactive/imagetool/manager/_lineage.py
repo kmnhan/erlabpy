@@ -18,7 +18,7 @@ import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import Follow
-from erlab._provenance._checkpoint import editable_data
+from erlab._provenance._checkpoint import FileReads, editable_data
 from erlab._provenance._model import (
     ScriptInput,
     ScriptInputDataRole,
@@ -1184,6 +1184,7 @@ class _LineageController:
         target_node_uid: str | None = None,
         authorization: object | None = None,
         prefer_recorded_revisions: bool = False,
+        files: FileReads | None = None,
         staged_resolver: LiveInputResolver | None = None,
     ) -> _ProvenanceReplayResult:
         resolve_live = staged_resolver or self._live_input_resolver(
@@ -1229,6 +1230,7 @@ class _LineageController:
                 extension_executor=self._manager._extensions.execution.run_operation,
                 extension_loader_executor=self._manager._extensions.replay_loader,
                 authorize=authorize,
+                files=files,
                 _capture_input_revision=functools.partial(
                     self._capture_rebuilt_script_input,
                     revisions,
@@ -1845,6 +1847,7 @@ class _LineageController:
         self,
         node: _ManagedWindowNode,
         inputs: Mapping[Follow, tuple[str, xr.DataArray]],
+        files: FileReads,
     ) -> _ProvenanceReplayResult:
         """Replay an older ImageTool against the graph's proposed input revisions."""
         if node.has_source_binding:
@@ -1870,6 +1873,7 @@ class _LineageController:
         if spec.kind == "file":
             data = replay_file_provenance(
                 spec,
+                files=files,
                 extension_executor=self._manager._extensions.execution.run_operation,
                 extension_loader_executor=self._manager._extensions.replay_loader,
                 authorize=self._provenance_execution_authorizer(
@@ -1881,6 +1885,7 @@ class _LineageController:
         return self._rebuild_script_provenance(
             spec,
             target_node_uid=node.uid,
+            files=files,
             staged_resolver=self._checkpoint_resolver(node, inputs),
         )
 

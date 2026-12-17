@@ -1512,7 +1512,7 @@ def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles():
         assert uid == "window"
         assert not reload
 
-        def evaluate(revision_id, inputs):
+        def evaluate(revision_id, inputs, files):
             reads.append(revision_id)
             assert not inputs
             return xr.DataArray(4)
@@ -1577,7 +1577,7 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
         assert uid == "legacy"
         assert not reload
 
-        def evaluate(revision_id, inputs):
+        def evaluate(revision_id, inputs, files):
             stack.callback(released.append, revision_id)
             key, data = inputs[input_window]
             assert key != graph.current_revision("doubled")
@@ -5155,7 +5155,7 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
         assert uid == "legacy"
         assert reload
 
-        def evaluate(revision_id, inputs):
+        def evaluate(revision_id, inputs, files):
             revision, data = inputs[source]
             staged.append((revision_id, revision))
             return 3 * data
@@ -5443,3 +5443,68 @@ def test_workspace_document_owns_its_operation_settings(graph):
             "view": 1
         }
         assert owner.data(owner.refresh("out")).attrs == {"kind": "raw", "view": 1}
+
+
+@pytest.mark.parametrize("request_kind", ["edit", "submit"])
+def test_batch_rejects_different_versions_of_one_path(
+    file_graph, tmp_path, request_kind
+):
+    from erlab._provenance import FileLoad, FileVersion
+    from erlab._provenance._graph import BatchCalculationError
+
+    _, path, initial, _ = file_graph
+    target = tmp_path / "target.nc"
+    replacement = tmp_path / "replacement.nc"
+    xr.DataArray([3, 4]).to_netcdf(target, engine="h5netcdf")
+    xr.DataArray([5, 6]).to_netcdf(replacement, engine="h5netcdf")
+    reads = []
+
+    def read(source, call):
+        if source.path == str(target):
+            if len(reads) == 1:
+                replacement.replace(target)
+            reads.append(source.path)
+        version = FileVersion.capture(source.path)
+        return xr.load_dataarray(source.path, **call.kwargs), version
+
+    graph = ProvenanceGraph(read_file=read)
+    load = FileLoad(graph.file_source(str(path)), initial.call)
+    before = {uid: graph.derive(uid, load) for uid in ("a", "b")}
+    changes = [
+        graph.file_load_change(uid, key, str(target), load.call)
+        for uid, key in before.items()
+    ]
+
+    def submit():
+        if request_kind == "edit":
+            graph.change_history(changes)
+        else:
+            new_load = FileLoad(graph.file_source(str(target)), load.call)
+            graph.submit(dict.fromkeys(before, new_load), replace_existing=True)
+
+    error = OSError if request_kind == "edit" else BatchCalculationError
+    with pytest.raises(error, match="changed between reads"):
+        submit()
+    assert {uid: graph.current_revision(uid) for uid in before} == before
+    assert graph.checkpoint_ids == set(before.values())
+    submit()
+    assert len(reads) == 4
+    for uid in before:
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(uid)), xr.DataArray([5, 6])
+        )
+
+
+def test_reload_rechecks_files_after_choosing_destination(file_graph):
+    graph, path, load, _ = file_graph
+    initial = graph.derive("scan", load)
+
+    def replace_scan(_updates):
+        xr.DataArray([5, 6]).to_netcdf(path, engine="h5netcdf")
+        return "another"
+
+    with pytest.raises(OSError, match="changed"):
+        graph.reload("scan", choose_destination=replace_scan)
+    assert graph.entry_ids == ("scan",)
+    assert graph.current_revision("scan") == initial
+    assert graph.checkpoint_ids == {initial}

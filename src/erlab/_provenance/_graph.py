@@ -20,6 +20,7 @@ import pydantic
 import xarray as xr
 
 from erlab._provenance._checkpoint import (
+    FileReads,
     FileVersion,
     _copy_checkpoint_metadata,
     checkpoint_data,
@@ -252,7 +253,7 @@ class CheckpointStep:
 
     inputs: tuple[Follow, ...]
     evaluate: Callable[
-        [str, Mapping[Follow, tuple[str, xr.DataArray]]],
+        [str, Mapping[Follow, tuple[str, xr.DataArray]], FileReads],
         xr.DataArray | EvaluatedPreview,
     ]
     check_current: Callable[[], None] | None = None
@@ -445,17 +446,7 @@ class _Evaluation:
     previous: dict[str, str] = field(default_factory=dict)
     entries: dict[str, _EntryResult] = field(default_factory=dict)
     retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
-    _reload_versions: dict[str, FileVersion] | None = field(default=None, init=False)
-
-    def check_reload_version(self, version: FileVersion) -> None:
-        """Compare versions already captured by separate reads of one file."""
-        if self._reload_versions is None:
-            self._reload_versions = {version.path: version}
-        elif self._reload_versions.setdefault(version.path, version) != version:
-            raise OSError(
-                f"File {version.path!r} changed between reads. "
-                "Wait for the file to finish saving"
-            )
+    files: FileReads = field(default_factory=FileReads)
 
     def fork(
         self, destinations: Mapping[str, str]
@@ -2354,7 +2345,9 @@ class ProvenanceGraph:
         result = _Evaluation()
         for uid, plan in plans.items():
             try:
-                evaluated = self._evaluate(plan, is_cancelled=is_cancelled)
+                evaluated = self._evaluate(
+                    plan, is_cancelled=is_cancelled, files=result.files
+                )
                 if steps := following.get(uid):
                     self._apply_unary_steps(
                         evaluated, uid, steps, is_cancelled=is_cancelled
@@ -3043,6 +3036,7 @@ class ProvenanceGraph:
         self,
         changes: Sequence[HistoryChange],
         *,
+        files: FileReads | None = None,
         install_peers: Callable[
             [_Publication], AbstractContextManager[Callable[[], None]]
         ]
@@ -3050,7 +3044,7 @@ class ProvenanceGraph:
     ) -> None:
         """Evaluate the whole selection, then install all of its results together."""
         generation = self._write_generation()
-        result = _Evaluation()
+        result = _Evaluation(files=files if files is not None else FileReads())
         plans = []
         recipes: dict[str, Recipe | FileLoad | None] = {}
         historical = set()
@@ -3083,7 +3077,7 @@ class ProvenanceGraph:
                 plan = self._plan(
                     Follow(uid), recipe=edits[source].recorded, edits=edits
                 )
-                evaluated = self._evaluate(plan)
+                evaluated = self._evaluate(plan, files=result.files)
                 stale = self._restore_edit_bindings(uid, evaluated, edits)
             if change.action != "revert":
                 self._restore_history_display(evaluated, uid, view)
@@ -3772,6 +3766,7 @@ class ProvenanceGraph:
                 ):
                     update.stale.add(uid)
                     update.auto.add(uid)
+            result.files.verify()
         update.commit(after_commit, after_peers)
 
     def _restore_edit_bindings(
@@ -4078,9 +4073,15 @@ class ProvenanceGraph:
         )
 
     def _evaluate(
-        self, plan: _Plan, *, is_cancelled: Callable[[], bool] | None = None
+        self,
+        plan: _Plan,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        files: FileReads | None = None,
     ) -> _Evaluation:
-        result = _Evaluation(sources=plan.sources)
+        result = _Evaluation(
+            sources=plan.sources, files=files if files is not None else FileReads()
+        )
         generation = self._generation
         for binding, step in plan.steps:
             _check_cancelled(is_cancelled)
@@ -4114,7 +4115,7 @@ class ProvenanceGraph:
                 uid = typing.cast("Follow", binding).entry_id
                 key = uuid.uuid4().hex
                 inputs = {source: result.values[source] for source in step.inputs}
-                value = step.evaluate(key, inputs)
+                value = step.evaluate(key, inputs, result.files)
                 if isinstance(value, EvaluatedPreview):
                     data = protected_data(value.data)
                     parent = self._stage_tool_input(
@@ -4235,9 +4236,10 @@ class ProvenanceGraph:
         producer: Application | FileLoad
         backing = None
         if isinstance(step, FileLoad):
+            result.files.watch(step.source.path)
             data, backing = self._read_scan(step, recorded_file)
-            if mode == "reload" and backing is not None:
-                result.check_reload_version(backing)
+            if backing is not None:
+                result.files.record(backing)
             producer = step
         else:
             inputs = tuple(

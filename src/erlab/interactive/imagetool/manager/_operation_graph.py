@@ -24,7 +24,7 @@ from erlab._provenance import (
     ProvenanceGraph,
     Recipe,
 )
-from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._checkpoint import FileReads, protected_data
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
     _SUPPORTED_CALLABLE_LOADERS,
@@ -741,7 +741,9 @@ class _ManagedOperations:
                 validate_sources()
 
         def evaluate(
-            key: str, inputs: Mapping[Follow, tuple[str, xr.DataArray]]
+            key: str,
+            inputs: Mapping[Follow, tuple[str, xr.DataArray]],
+            files: FileReads,
         ) -> xr.DataArray | EvaluatedPreview:
             nonlocal validate_sources
             if resources is None:
@@ -763,7 +765,7 @@ class _ManagedOperations:
                     self._pending_checkpoints[key] = install_tool
                     resources.callback(self._pending_checkpoints.pop, key)
                     return preview
-                result = lineage._evaluate_checkpoint(node, inputs)
+                result = lineage._evaluate_checkpoint(node, inputs, files)
             except _TrustedProvenanceReplayCancelled as exc:
                 raise CancelledError(
                     "The recorded operation was not approved."

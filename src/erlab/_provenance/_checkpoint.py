@@ -69,6 +69,39 @@ class FileVersion:
             )
 
 
+class FileReads:
+    """Compare reads in one command without sharing arrays or changing old pins."""
+
+    def __init__(self) -> None:
+        self._versions: dict[str, FileVersion] = {}
+
+    def watch(self, path: str) -> None:
+        """Check local files even when the reader returns an owned array."""
+        try:
+            version = FileVersion.capture(path)
+        except (OSError, ValueError):
+            # A loader may read a directory, a remote source or a virtual path.
+            return
+        self.record(version)
+
+    def record(self, version: FileVersion) -> None:
+        if self._versions.setdefault(version.path, version) != version:
+            raise OSError(
+                f"File {version.path!r} changed between reads. "
+                "Wait for the file to finish saving"
+            )
+
+    def include(self, other: FileReads) -> None:
+        """Combine independently validated results selected for publication."""
+        for version in other._versions.values():
+            self.record(version)
+
+    def verify(self) -> None:
+        """Reject changes made while selecting or installing results."""
+        for version in self._versions.values():
+            version.verify()
+
+
 def _buffer_owner(array: object) -> object:
     while isinstance(array, np.ndarray | memoryview):
         if isinstance(array, memoryview):

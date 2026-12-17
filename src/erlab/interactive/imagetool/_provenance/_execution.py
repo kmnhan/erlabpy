@@ -15,6 +15,7 @@ import numpy as np
 import xarray as xr
 
 import erlab
+from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._code import (
     _SCRIPT_REPLAY_ALLOWED_BUILTINS,
     _code_uses_name_any_scope,
@@ -92,21 +93,27 @@ def execute_replay_graph(
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     authorization: object | None = None,
     authorize: ExecutionAuthorizer | None = None,
+    files: FileReads | None = None,
     _on_value: Callable[[str, xr.DataArray], None] | None = None,
 ) -> xr.DataArray:
     # Replay runs from manager actions; avoid optional native reduction accelerators
     # that can crash PySide6/Python 3.14 while Qt threads are alive.
     if authorization is None:
         authorization = _authorize_replay_graph(graph, authorize)
+    reads = files if files is not None else FileReads()
     with xr.set_options(use_numbagg=False):
-        return _execute_replay_graph(
+        output = _execute_replay_graph(
             graph,
             cache=cache,
             extension_executor=extension_executor,
             extension_loader_executor=extension_loader_executor,
             authorization=authorization,
             on_value=_on_value,
+            files=reads,
         )
+    if files is None:
+        reads.verify()
+    return output
 
 
 def _execute_replay_graph(
@@ -117,6 +124,7 @@ def _execute_replay_graph(
     | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     authorization: object | None = None,
+    files: FileReads,
     on_value: Callable[[str, xr.DataArray], None] | None = None,
 ) -> xr.DataArray:
     values: dict[str, xr.DataArray] = {}
@@ -142,9 +150,15 @@ def _execute_replay_graph(
             continue
 
         if node.kind == "file_load":
+            source = node.payload["load_source"]
+            backing = node.payload.get("backing")
+            if backing is None:
+                files.watch(source.path)
+            else:
+                files.record(backing)
             data = _load_file_source_data(
-                node.payload["load_source"],
-                backing=node.payload.get("backing"),
+                source,
+                backing=backing,
                 extension_loader_executor=extension_loader_executor,
             )
         elif node.kind == "setup":
@@ -301,6 +315,7 @@ def replay_file_provenance(
     extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
     | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
+    files: FileReads | None = None,
     authorize: ExecutionAuthorizer | None = None,
 ) -> xr.DataArray:
     """Replay structured file provenance without executing generated Python."""
@@ -315,6 +330,7 @@ def replay_file_provenance(
             cache=cache,
             extension_executor=extension_executor,
             extension_loader_executor=extension_loader_executor,
+            files=files,
             authorize=authorize,
         )
     except ReplayGraphError as exc:
@@ -589,6 +605,7 @@ def replay_script_provenance(
     extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
     | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
+    files: FileReads | None = None,
     authorize: ExecutionAuthorizer | None = None,
 ) -> xr.DataArray:
     """Execute script provenance from already resolved input arrays."""
@@ -603,6 +620,7 @@ def replay_script_provenance(
             graph,
             extension_executor=extension_executor,
             extension_loader_executor=extension_loader_executor,
+            files=files,
             authorize=authorize,
         )
     except ReplayGraphError as exc:
@@ -620,6 +638,7 @@ def _execute_rebuilt_graph(
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None,
     authorize: ExecutionAuthorizer | None,
     capture: Callable[[xr.DataArray, ScriptInput], ScriptInput] | None,
+    files: FileReads | None = None,
     collect_resolved: bool,
     input_store: ReplayStore | None,
 ) -> tuple[xr.DataArray, ToolProvenanceSpec, dict[int, xr.DataArray]]:
@@ -765,6 +784,7 @@ def _execute_rebuilt_graph(
         extension_executor=extension_executor,
         extension_loader_executor=extension_loader_executor,
         authorize=authorize,
+        files=files,
         _on_value=on_value,
     )
     return output, rebuilt(spec), resolved_data
@@ -779,6 +799,7 @@ def rebuild_script_provenance(
     extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
     | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
+    files: FileReads | None = None,
     authorize: ExecutionAuthorizer | None = None,
     _capture_input_revision: Callable[[xr.DataArray, ScriptInput], ScriptInput]
     | None = None,
@@ -800,6 +821,7 @@ def rebuild_script_provenance(
         cache=cache,
         extension_executor=extension_executor,
         extension_loader_executor=extension_loader_executor,
+        files=files,
         authorize=authorize,
         capture=_capture_input_revision,
         collect_resolved=False,
