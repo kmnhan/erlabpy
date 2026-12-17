@@ -8,7 +8,7 @@ import uuid
 from dataclasses import replace
 from graphlib import TopologicalSorter
 
-from erlab._provenance._graph import _StoredRevision, _VisibleRevision
+from erlab._provenance._graph import _Publication, _StoredRevision, _VisibleRevision
 from erlab._provenance._records import (
     Application,
     EarlierStep,
@@ -122,6 +122,7 @@ class EntryBranch:
             return recipes[key]
 
         copies: dict[_StoredRevision, _StoredRevision] = {}
+        revisions: dict[str, _StoredRevision] = {}
         for stored in self.records:
             record = stored.record
             if record.revision_id not in ids:
@@ -145,7 +146,7 @@ class EntryBranch:
                     ),
                 )
             key = ids[record.revision_id]
-            copies[stored] = graph._revisions[key] = replace(
+            copies[stored] = revisions[key] = replace(
                 stored,
                 record=replace(record, revision_id=key, producer=producer),
                 producer_id=ids.get(stored.producer_id, stored.producer_id),
@@ -153,7 +154,7 @@ class EntryBranch:
                 parents=tuple(copies[p] for p in stored.parents),
             )
 
-        # Install all the windows before indexing their mutual live references.
+        update = _Publication(graph, revisions)
         for original in self.entries:
             uid = self.entry_ids[original.entry_id]
             source, shown = original.source_revision_id, original.revision_id
@@ -169,17 +170,20 @@ class EntryBranch:
                 parent_id=self.entry_ids.get(original.parent_id, original.parent_id)
                 if original.parent_id is not None
                 else None,
-                order=len(graph._entries),
+                order=len(graph._entries) + len(update.entries),
             )
-            graph._bind_entry(
-                entry, graph._displayed[source].payload, graph._displayed[shown].payload
+            update.bind(
+                entry,
+                graph._displayed[source].payload,
+                graph._displayed[shown].payload,
+                {
+                    self.entry_ids.get(parent, parent): roles
+                    for parent, roles in graph._sources(original.recipe).items()
+                },
             )
             if graph.is_stale(original.entry_id):
-                graph._stale.add(uid)
-        for original in self.entries:
-            uid = self.entry_ids[original.entry_id]
-            graph._index_sources(uid, None, graph._sources(graph._entries[uid].recipe))
-        graph._generation += 1
+                update.stale.add(uid)
+        update.commit()
         graph._queue_auto(
             self.entry_ids[entry.entry_id]
             for entry in self.entries

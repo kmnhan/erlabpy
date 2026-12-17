@@ -20,7 +20,7 @@ import erlab.interactive.imagetool.manager._workspace._saving as workspace_savin
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import Follow, _kspace_memory
 from erlab._provenance._checkpoint import protected_data
-from erlab._provenance._graph import DisplayFilter
+from erlab._provenance._graph import DisplayFilter, notify_after_commit
 from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
@@ -63,7 +63,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
 
 if typing.TYPE_CHECKING:
     import datetime
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -866,15 +866,33 @@ class _ActionsController:
                     f"{node.display_text} changed. Try the transform again."
                 )
 
+        def publish_legacy() -> None:
+            # A selected parent can refresh this child through Auto at commit.
+            lineage = self._manager._lineage_controller
+            for node, *_ in legacy:
+                if node.snapshot_token != tokens[node.uid]:
+                    continue
+                notify_after_commit(node._publish_snapshot_token, defer_refresh=True)
+                if node.source_state == "fresh":
+                    notify_after_commit(
+                        lineage._propagate_source_change_from_uid, node.uid
+                    )
+                else:
+                    notify_after_commit(
+                        lineage._propagate_source_state_from_uid,
+                        node.uid,
+                        node.source_state,
+                    )
+
         @contextlib.contextmanager
-        def install_legacy() -> Iterator[None]:
+        def install_legacy() -> Iterator[Callable[[], None]]:
             with contextlib.ExitStack() as rollback:
                 for node, data, source, displayed in legacy:
                     check_input(node)
                     with batch_target(node.display_text):
                         node._stage_parent_transform(data, source, displayed, rollback)
                         tokens[node.uid] = node.snapshot_token
-                yield
+                yield publish_legacy
                 rollback.pop_all()
 
         if legacy:
@@ -887,21 +905,10 @@ class _ActionsController:
             output_name=output_name,
             install_peers=install_legacy() if legacy else None,
         )
-        # Notify descendants only after both installers have committed. A
-        # selected parent may already have refreshed this child through Auto.
-        lineage = self._manager._lineage_controller
-        for node, *_ in legacy:
-            if node.snapshot_token != tokens[node.uid]:
-                continue
-            node._publish_snapshot_token(defer_refresh=True)
-            if node.source_state == "fresh":
-                lineage._propagate_source_change_from_uid(node.uid)
-            else:
-                lineage._propagate_source_state_from_uid(node.uid, node.source_state)
         if launch_mode == "replace":
             for _, area, *_ in plan:
-                area.sigDataEdited.emit()
-            self._manager._sigDataReplaced.emit()
+                notify_after_commit(area.sigDataEdited.emit)
+            notify_after_commit(self._manager._sigDataReplaced.emit)
 
     def apply_batch_filter_dialog(self, dialog: typing.Any) -> bool:
         try:

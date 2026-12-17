@@ -18,7 +18,7 @@ import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._document import RecordedSpec
-from erlab._provenance._graph import DisplayFilter
+from erlab._provenance._graph import DisplayFilter, notify_after_commit
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -2333,13 +2333,32 @@ class _ProvenanceEditController:
     @contextlib.contextmanager
     def _install_history_peers(
         self, edits: Sequence[_ValidatedProvenanceEdit]
-    ) -> typing.Iterator[None]:
-        """Roll back older workspace rows if a shared history edit fails."""
+    ) -> typing.Iterator[Callable[[], None]]:
+        """Keep legacy windows and their checkpoints reversible with a native edit."""
+        installed: dict[str, str] = {}
+
+        def publish() -> None:
+            for edit in edits:
+                node = edit.node
+                if node.snapshot_token != installed[node.uid]:
+                    continue
+                notify_after_commit(node._publish_snapshot_token, defer_refresh=True)
+                notify_after_commit(node._set_source_state, "fresh")
+                notify_after_commit(self._manager._mark_node_data_dirty, node.uid)
+                notify_after_commit(
+                    self._manager._lineage_controller._propagate_source_change_from_uid,
+                    node.uid,
+                    updated_uids=installed.keys(),
+                )
+                notify_after_commit(self._manager._update_info, uid=node.uid)
+
         with contextlib.ExitStack() as rollback:
+            revisions = rollback.enter_context(contextlib.ExitStack())
             for edit in edits:
                 rollback.callback(edit.node._undo_data_installation())
-                self._apply_validated_edit(edit)
-            yield
+                self._apply_validated_edit(edit, installation=revisions)
+                installed[edit.node.uid] = edit.node.snapshot_token
+            yield publish
             rollback.pop_all()
 
     def _approved_recorded_revision_entries(
@@ -4230,7 +4249,12 @@ class _ProvenanceEditController:
                 exc,
             ) from exc
 
-    def _apply_validated_edit(self, edit: _ValidatedProvenanceEdit) -> None:
+    def _apply_validated_edit(
+        self,
+        edit: _ValidatedProvenanceEdit,
+        *,
+        installation: contextlib.ExitStack | None = None,
+    ) -> None:
         if edit.recorded_revision is not None:
             original_spec = edit.recorded_revision.provenance_spec
             unchanged_recipe = _same_bound_provenance(
@@ -4243,8 +4267,10 @@ class _ProvenanceEditController:
                 restored_revision_id=(
                     edit.recorded_revision.revision_id if unchanged_recipe else None
                 ),
+                installation=installation,
             )
-            self._manager._update_info(uid=edit.node.uid)
+            if installation is None:
+                self._manager._update_info(uid=edit.node.uid)
             return
         replacement_filter = (
             edit.node.slicer_area._replacement_filter(
@@ -4253,26 +4279,35 @@ class _ProvenanceEditController:
             if edit.replace_filter
             else None
         )
+
+        def commit() -> None:
+            replay = edit.replay_result
+            if replay is not None:
+                store = self._manager._provenance_revisions
+                replay.commit_revisions(store)
+                if installation is not None and replay.revisions is not None:
+                    for key in replay.revisions.revision_ids:
+                        installation.callback(store.discard_unpublished, key)
+
         self._replace_node_data(
             edit.node,
             edit.scope,
             edit.data,
             edit.spec,
             None if edit.replace_filter else edit.filter_operation,
-            on_commit=(
-                None
-                if edit.replay_result is None
-                else functools.partial(
-                    edit.replay_result.commit_revisions,
-                    self._manager._provenance_revisions,
-                )
-            ),
+            on_commit=commit if edit.replay_result is not None else None,
+            installation=installation,
         )
         if replacement_filter is not None:
-            edit.node.slicer_area._apply_recorded_filter(
-                replacement_filter, update=True, emit_edited=True, preview=False
-            )
-        self._manager._update_info(uid=edit.node.uid)
+            with contextlib.ExitStack() as staging:
+                if installation is not None:
+                    staging.enter_context(edit.node._suspend_descendant_propagation())
+                    staging.enter_context(edit.node._suspend_snapshot_updates())
+                edit.node.slicer_area._apply_recorded_filter(
+                    replacement_filter, update=True, emit_edited=True, preview=False
+                )
+        if installation is None:
+            self._manager._update_info(uid=edit.node.uid)
 
     def _file_load_batch_peers(
         self,
@@ -4515,6 +4550,7 @@ class _ProvenanceEditController:
         filter_operation: ToolProvenanceOperation | None,
         *,
         on_commit: Callable[[], None] | None = None,
+        installation: contextlib.ExitStack | None = None,
         metadata_operations: Sequence[ToolProvenanceOperation] = (),
     ) -> None:
         if not node.materialize_pending_workspace_payload():
@@ -4535,7 +4571,7 @@ class _ProvenanceEditController:
                 live_spec,
                 parent_data=parent_data,
             )
-            node.revision_id_for_role("source")
+            node.revision_id_for_role("source", rollback=installation)
             with node._suspend_snapshot_updates():
                 node.set_source_binding(
                     live_spec,
@@ -4549,6 +4585,7 @@ class _ProvenanceEditController:
                 propagate_descendants=True,
                 preserve_filter=preserve_filter,
                 metadata_operations=metadata_operations,
+                installation=installation,
             )
             return
         replay_source_data = node.resolved_replay_source_data()
@@ -4559,6 +4596,7 @@ class _ProvenanceEditController:
             replay_source_data=replay_source_data,
             on_commit=on_commit,
             metadata_operations=metadata_operations,
+            installation=installation,
         )
 
     def _active_filter_ref(

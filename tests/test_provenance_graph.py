@@ -3950,9 +3950,6 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     graph.derive("primary", Recipe.bind(view, Follow("copy")))
     graph.remove_entry("copy")
     assert "first3" in graph.checkpoint_ids
-    graph.remove_entry("primary")
-    assert "first3" not in graph.checkpoint_ids
-    assert GraphDocument.capture(graph).closed["copy"] == {"second": "other3"}
 
     def restore():
         restored = ProvenanceGraph()
@@ -3966,6 +3963,18 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
             checkpoint=graph.data,
         )
         return restored
+
+    # Both followers must keep their distinct roles when the producer is closed.
+    restored = restore()
+    xr.testing.assert_identical(
+        restored.data(restored.refresh("primary")), scan.fillna(3)
+    )
+    xr.testing.assert_identical(
+        restored.data(restored.refresh("result")), scan.fillna(-3)
+    )
+    graph.remove_entry("primary")
+    assert "first3" not in graph.checkpoint_ids
+    assert GraphDocument.capture(graph).closed["copy"] == {"second": "other3"}
 
     restored = restore()
     xr.testing.assert_identical(
@@ -4393,6 +4402,74 @@ def test_filtered_entry_keeps_source_recipe_and_historical_display(graph):
         xr.testing.assert_identical(graph.data(newest), source * 40)
         xr.testing.assert_identical(graph.data(old), source * 6)
         assert graph.is_stale("C")
+
+
+def test_rejected_peer_preserves_bindings_and_never_notifies():
+    from contextlib import contextmanager
+
+    stale = []
+    callbacks = []
+    graph = ProvenanceGraph(
+        source_became_stale=stale.append, schedule_auto=callbacks.append
+    )
+    graph.add_source("a", xr.DataArray(2))
+    graph.add_source("b", xr.DataArray(5))
+    old = graph.derive("row", Recipe.bind(Scale(2), Follow("a")))
+    graph.derive("child", Recipe.bind(Scale(3), Follow("row")), auto=True)
+    revisions = graph.revision_ids
+
+    @contextmanager
+    def reject():
+        yield
+        raise RuntimeError("peer rejected the update")
+
+    change = {"row": Recipe.bind(Scale(3), Follow("b"))}
+    with pytest.raises(RuntimeError, match="peer rejected"):
+        graph.submit(change, replace_existing=True, install_peers=reject())
+    assert graph.current_revision("row") == old
+    assert graph.revision_ids == revisions
+    assert graph.followed_entries("row") == {"a"}
+    assert graph.has_followers("a")
+    assert not graph.has_followers("b")
+    assert not graph.is_stale("child")
+    assert not stale
+    assert not callbacks
+    graph.submit(change, replace_existing=True)
+    assert stale == ["child"]
+    callbacks.pop()()
+    assert graph.data(graph.current_revision("child")).item() == 45
+
+
+@pytest.mark.parametrize("action", ["replace", "adopt", "filter", "recipe"])
+def test_observer_failure_keeps_the_commit_and_auto(action, caplog):
+    callbacks = []
+    seen = []
+
+    def observe(uid):
+        seen.append(uid)
+        if len(seen) == 1:
+            raise RuntimeError("broken observer")
+
+    graph = ProvenanceGraph(schedule_auto=callbacks.append, source_became_stale=observe)
+    graph.add_source("input", xr.DataArray(2))
+    graph.derive("a", Recipe.bind(Scale(3), Follow("input")), auto=True)
+    graph.derive("b", Recipe.bind(Scale(5), Follow("a")), auto=True)
+    if action == "adopt":
+        graph.adopt_checkpoint("input", "next", xr.DataArray(4))
+    elif action == "filter":
+        graph.set_display_operation("input", Scale(2))
+    elif action == "recipe":
+        graph.set_recipe("a", Recipe.bind(Scale(6), Follow("input")))
+    else:
+        graph.replace("input", Recipe.bind(Scale(2), Follow("input")))
+    assert set(seen) == {"a", "b"}
+    assert graph.is_stale("a")
+    assert graph.is_stale("b")
+    assert "broken observer" in caplog.text
+    assert len(callbacks) == 1
+    callbacks.pop()()
+    assert graph.data(graph.current_revision("b")).item() == 60
+    assert not graph.is_stale("b")
 
 
 def test_display_batch_publishes_before_invalidating_selected_followers():

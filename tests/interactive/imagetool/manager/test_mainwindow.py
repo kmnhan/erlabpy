@@ -5700,8 +5700,9 @@ def test_batch_filter_failure_preserves_prior_display(
         assert not changes
 
 
+@pytest.mark.parametrize("failure", ["conflict", "binding", "history"])
 def test_batch_filter_first_publication_failure_releases_checkpoints(
-    qtbot, monkeypatch, manager_context
+    qtbot, monkeypatch, manager_context, failure
 ) -> None:
     messages = _block_message_dialog(monkeypatch)
     scans = (_batch_data("one"), _batch_data("two", offset=10.0))
@@ -5714,15 +5715,17 @@ def test_batch_filter_first_publication_failure_releases_checkpoints(
         revisions = graph.revision_ids
         stored = manager._provenance_revisions.revision_ids
         assert all(node.uid not in graph for node in nodes)
+        tokens = [node.snapshot_token for node in nodes]
         publish = graph.set_display_operations
-        attempts = []
 
         def conflict(changes):
             # Reject the second display after both source captures and renders.
-            attempts.append(tuple(changes))
             uid = nodes[1].uid
             view, _, result = changes[uid]
             return publish({**changes, uid: (view, graph.source_revision(uid), result)})
+
+        def reject(*args, **kwargs):
+            raise RuntimeError("Cannot bind second filter")
 
         dialog = imagetool_dialogs._BoxcarFilterDialog(
             nodes[0].slicer_area, batch_manager=manager
@@ -5730,9 +5733,14 @@ def test_batch_filter_first_publication_failure_releases_checkpoints(
         qtbot.addWidget(dialog)
         dialog.dim_checks["x"].setChecked(True)
         with monkeypatch.context() as patch:
-            patch.setattr(graph, "set_display_operations", conflict)
+            if failure == "conflict":
+                patch.setattr(graph, "set_display_operations", conflict)
+            elif failure == "binding":
+                patch.setattr(nodes[1], "bind_displayed_revision", reject)
+            else:
+                patch.setattr(nodes[1].slicer_area, "record_history_mutation", reject)
             assert not manager.apply_batch_filter_dialog(dialog)
-        assert attempts == [tuple(node.uid for node in nodes)]
+        assert [node.snapshot_token for node in nodes] == tokens
         assert messages
         assert graph.revision_ids == revisions
         assert manager._provenance_revisions.revision_ids == stored

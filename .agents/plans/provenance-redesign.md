@@ -131,6 +131,12 @@ against the [performance criteria](#performance-and-large-workspaces).
    by revision ID. Reorder preserves each call's settings and its live input.
    The 202 graph checks passed, as did 26 targeted checks on PyQt6 and 33
    on PySide6. Ruff, mypy and the test partition check passed.
+5. A failed installation now restores the previous windows, their revision
+   bindings and the filter undo history. A mixed edit also releases the
+   abandoned checkpoints. Observer failures are logged after publication
+   and Auto still runs. Reopen resolves every follower before it releases
+   unused outputs from a closed tool. The 207 graph checks and 81 checks
+   on each Qt binding passed. Ruff, mypy and the partition check passed.
 
 ## Migration status
 

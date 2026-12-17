@@ -5,6 +5,7 @@ import pathlib
 import types
 import typing
 import uuid
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -1707,6 +1708,73 @@ def test_file_details_edits_only_the_interpolation_file_load_owner(
             assert graph.source_revision(grid.uid) == original_grid
             xr.testing.assert_identical(
                 selected.current_source_data(), scan.interp_like(new_grid)
+            )
+
+
+def test_failed_mixed_history_edit_restores_both_windows_and_checkpoints(
+    manager_context,
+):
+    from erlab._provenance import HistoryChange
+
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        for _ in range(2):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        native, legacy = (manager._node_for_target(i) for i in (0, 1))
+        child = manager.add_imagetool_child(
+            itool(data, manager=False, execute=False),
+            legacy.index,
+            source_spec=full_data(),
+            show=False,
+        )
+        manager._operations.submit(
+            AssignAttrsOperation(attrs={"tag": 1}),
+            {"data": Follow(native.uid)},
+            placement="replace",
+            destination=native.uid,
+            make_window=lambda values: itool(values, manager=False, execute=False),
+            output_name="tagged",
+        )
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        editor = manager._provenance_edit_controller
+        key = graph.source_revision(native.uid)
+        operation = AssignAttrsOperation(attrs={"tag": 2})
+        change = HistoryChange(native.uid, key, "edit", operation)
+        edit = provenance_edit_controller._ValidatedProvenanceEdit(
+            node=legacy,
+            scope="display",
+            data=operation.apply(data),
+            spec=full_data(operation),
+            filter_operation=None,
+        )
+        before = store.revision_ids
+        snapshots = native.snapshot_token, legacy.snapshot_token
+
+        @contextlib.contextmanager
+        def reject():
+            with editor._install_history_peers([edit]):
+                yield
+                raise RuntimeError("last peer failed")
+
+        with pytest.raises(RuntimeError, match="last peer failed"):
+            graph.change_history((change,), install_peers=reject())
+        assert (native.snapshot_token, legacy.snapshot_token) == snapshots
+        assert graph.source_revision(native.uid) == key
+        assert store.revision_ids == before
+        assert manager._child_node(child).source_state == "fresh"
+        xr.testing.assert_identical(
+            native.current_source_data(), data.assign_attrs(tag=1)
+        )
+        xr.testing.assert_identical(legacy.current_source_data(), data)
+
+        graph.change_history(
+            (change,), install_peers=editor._install_history_peers([edit])
+        )
+        assert manager._child_node(child).source_state == "stale"
+        for node in (native, legacy):
+            xr.testing.assert_identical(
+                node.current_source_data(), data.assign_attrs(tag=2)
             )
 
 
@@ -5432,46 +5500,8 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
         parent_uid="parent",
         source_display_spec=selection(),
     )
-    replaced: list[
-        tuple[
-            xr.DataArray,
-            ToolProvenanceSpec,
-            bool,
-            bool,
-            tuple[ToolProvenanceOperation, ...],
-        ]
-    ] = []
-    source_bindings: list[
-        tuple[
-            ToolProvenanceSpec,
-            bool,
-            str,
-            ToolProvenanceSpec,
-        ]
-    ] = []
-
-    def replace_imagetool_data(
-        data,
-        spec,
-        *,
-        propagate_descendants,
-        preserve_filter,
-        metadata_operations,
-    ) -> None:
-        replaced.append(
-            (
-                data,
-                spec,
-                propagate_descendants,
-                preserve_filter,
-                tuple(metadata_operations),
-            )
-        )
-
-    node._replace_imagetool_data = replace_imagetool_data
-    node.set_source_binding = lambda spec, *, auto_update, state, provenance_spec: (
-        source_bindings.append((spec, auto_update, state, provenance_spec))
-    )
+    node._replace_imagetool_data = Mock()
+    node.set_source_binding = Mock()
     controller = _fake_edit_controller(node, parent=parent)
     spec = selection(IselOperation(kwargs={"x": 1}))
 
@@ -5493,18 +5523,20 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
         metadata_operations=metadata_operations,
     )
 
-    assert source_bindings
-    assert source_bindings[-1][0] == spec
-    assert source_bindings[-1][1:] == (
-        True,
-        "fresh",
-        compose_display_provenance(
-            parent.displayed_provenance_spec,
-            spec,
-            parent_data=parent_data,
-        ),
+    displayed = compose_display_provenance(
+        parent.displayed_provenance_spec, spec, parent_data=parent_data
     )
-    assert replaced[-1][2:] == (True, True, metadata_operations)
+    node.set_source_binding.assert_called_once_with(
+        spec, auto_update=True, state="fresh", provenance_spec=displayed
+    )
+    node._replace_imagetool_data.assert_called_once_with(
+        data,
+        displayed,
+        propagate_descendants=True,
+        preserve_filter=True,
+        metadata_operations=metadata_operations,
+        installation=None,
+    )
 
     with pytest.raises(RuntimeError, match="Live provenance"):
         controller._replay_candidate_result(

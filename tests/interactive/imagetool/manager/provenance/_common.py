@@ -435,7 +435,7 @@ def _fake_edit_node(
         _derivation_display_rows_lineage_generation=(0,),
         provenance_revision=0,
         current_revision_id=None,
-        revision_id_for_role=lambda _role: None,
+        revision_id_for_role=lambda _role, *, rollback=None: None,
         _suspend_snapshot_updates=contextlib.nullcontext,
         replay_source_data=None,
         has_replay_source=False,

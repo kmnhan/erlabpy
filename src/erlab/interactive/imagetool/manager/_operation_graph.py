@@ -40,6 +40,7 @@ from erlab._provenance._graph import (
     CheckpointStep,
     EvaluatedPreview,
     PreviewInput,
+    notify_after_commit,
     recorded_group,
 )
 from erlab._provenance._model import FileDataSelection, FileLoadSource, FileReplayCall
@@ -1064,21 +1065,27 @@ class _ManagedOperations:
 
         with ExitStack() as renders, ExitStack() as rollback:
             yield install
+            for uid, node in targets.items():
+                change = changes[uid]
+                key = self.graph.source_revision(uid) if change is None else change[1]
+                node.stage_displayed_revision(key, rollback)
+                rollback.callback(self._tokens.__setitem__, uid, self._tokens[uid])
+                self._tokens[uid] = node.snapshot_token
             keys = self.graph.set_display_operations(changes)
             rollback.pop_all()
-            for uid, node in targets.items():
-                node._stage_displayed_snapshot_token()
-                node.bind_displayed_revision(keys[uid])
-                node._schedule_snapshot_token_refresh(defer_refresh=True)
+            for uid, key in keys.items():
                 if changes[uid] is not None:
-                    self._retain_host_revision(keys[uid], uid)
-                self._tokens[uid] = node.snapshot_token
+                    self._retain_host_revision(key, uid)
 
-        # All selected windows have their filter before a parent signal can
-        # refresh a legacy child. Each signal must leave the new binding intact.
+        # An observer of one window must not suppress another window's signal.
         for node in targets.values():
+            notify_after_commit(
+                node._schedule_snapshot_token_refresh, defer_refresh=True
+            )
             with node._suspend_snapshot_updates():
-                node.slicer_area._notify_filter_change(accepted=True, edited=True)
+                notify_after_commit(
+                    node.slicer_area._notify_filter_change, accepted=True, edited=True
+                )
 
     def changed(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
@@ -1460,7 +1467,7 @@ class _ManagedOperations:
         *,
         placement: typing.Literal["nest", "detach", "replace"],
         output_name: str,
-        install_peers: AbstractContextManager[None] | None = None,
+        install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
     ) -> tuple[str, ...]:
         """Prepare all inputs and window placements for a single publication."""
         following = {}
@@ -1616,8 +1623,10 @@ class _ManagedOperations:
         return alias, self._record_inputs(applications, revision.revision_id, update)
 
     @contextmanager
-    def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[None]:
-        """Restore every affected view if installation or the graph commit fails."""
+    def _install(
+        self, updates: tuple[EvaluatedEntry, ...]
+    ) -> Iterator[Callable[[], None]]:
+        """Keep every affected view reversible until all installers succeed."""
         for update in updates:
             placement = self._placements.get(update.entry_id)
             if placement is not None and placement.batch_label is not None:
@@ -1625,6 +1634,23 @@ class _ManagedOperations:
                     erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
                         update.data
                     )
+
+        def after_commit() -> None:
+            for key in published:
+                self.graph.on_release(key, self.revisions.release_graph_result)
+            installed = {update.entry_id for update in updates}
+            for update in updates:
+                uid = update.entry_id
+                if update.source_changed:
+                    notify_after_commit(
+                        self.manager._lineage_controller._propagate_source_change_from_uid,
+                        uid,
+                        updated_uids=installed,
+                    )
+                notify_after_commit(
+                    self.manager._schedule_selected_details_refresh, changed_uid=uid
+                )
+
         published: set[str] = set()
         with ExitStack() as rollback:
             # Restore the windows before discarding the revisions they may still use.
@@ -1675,7 +1701,19 @@ class _ManagedOperations:
                                 self._install_row(
                                     update, placement, track_revision, revisions
                                 )
-                    yield
+                    for update in updates:
+                        key = update.revision.revision_id
+                        if key in self.revisions and not self.revisions.has_data(key):
+                            # Revert can make an intermediate result the source again.
+                            self.revisions.attach_checkpoint(key, update.data)
+                            rollback.callback(self.revisions.release_checkpoint, key)
+                        if key in self._pending_checkpoints:
+                            self.revisions.retain_inputs(
+                                self.manager._node_for_target(
+                                    update.entry_id
+                                ).provenance_spec
+                            )
+                    yield after_commit
                 except BaseException:
                     rollback.close()
                     for update in updates:
@@ -1687,24 +1725,6 @@ class _ManagedOperations:
                             self._tokens[uid] = node.snapshot_token
                     raise
                 rollback.pop_all()
-        for key in published:
-            self.graph.on_release(key, self.revisions.release_graph_result)
-        installed = {update.entry_id for update in updates}
-        for update in updates:
-            uid = update.entry_id
-            key = update.revision.revision_id
-            if key in self.revisions and not self.revisions.has_data(key):
-                # Revert can make an intermediate result the source again.
-                self.revisions.attach_checkpoint(key, update.data)
-            if update.revision.revision_id in self._pending_checkpoints:
-                self.revisions.retain_inputs(
-                    self.manager._node_for_target(uid).provenance_spec
-                )
-            if update.source_changed:
-                self.manager._lineage_controller._propagate_source_change_from_uid(
-                    uid, updated_uids=installed
-                )
-            self.manager._schedule_selected_details_refresh(changed_uid=uid)
 
     def _remove_uncommitted_window(self, uid: str) -> None:
         node = self.manager._tool_graph.nodes.get(uid)

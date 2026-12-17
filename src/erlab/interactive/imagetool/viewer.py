@@ -48,7 +48,7 @@ from erlab._provenance._files import (
     _select_loaded_file_data,
     _serialize_loader_kwargs,
 )
-from erlab._provenance._graph import DisplayFilter
+from erlab._provenance._graph import DisplayFilter, notify_after_commit
 from erlab._provenance._model import (
     FileDataSelection,
     FileReplayCall,
@@ -3783,7 +3783,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     def _stage_display_filter(
         self, view: DisplayFilter | None, result: xr.DataArray | None
     ) -> Iterator[None]:
-        """Try the renderer first. Commit history only after all targets succeed."""
+        """Stage the rendered filter and undo entry without notifying other windows."""
         if view is not None and result is None:
             # The Manager has now captured the source. Use that same frame
             # when there is no reusable preview or staged batch result.
@@ -3792,21 +3792,37 @@ class ImageSlicerArea(QtWidgets.QWidget):
             )
         previous = self._applied_filter_data
         func, previous_view = self._applied_func, self._applied_filter
+        accepted = self._recorded_filter, self._accepted_filter_data
+        revision = self._accepted_filter_revision
+        # Finish the previous interaction first. The filter only appends an
+        # entry and clears redo, so the history arrays do not need copying.
+        self.finalize_history_entry()
+        undo, redo = self._prev_states.copy(), self._next_states.copy()
         try:
             if view is None:
                 self._apply_filter_func(None)
             elif result is not None:
                 self._apply_filter_result(result, view.apply, view=view)
+            with QtCore.QSignalBlocker(self):
+                self.record_history_mutation(
+                    None,
+                    lambda: self._set_accepted_filter(view, self._applied_filter_data),
+                )
             yield
         except BaseException:
+            self._recorded_filter, self._accepted_filter_data = accepted
+            self._accepted_filter_revision = revision
+            self._discard_pending_history_entry()
+            self._prev_states, self._next_states = undo, redo
             if previous is None or func is None:
                 self._apply_filter_func(None)
             else:
                 self._apply_filter_result(previous, func, view=previous_view)
             raise
-        self.record_history_mutation(
-            None, lambda: self._set_accepted_filter(view, self._applied_filter_data)
-        )
+        if self._accepted_filter_revision != revision:
+            notify_after_commit(self.sigDisplayedProvenanceChanged.emit)
+        if self._write_history:
+            notify_after_commit(self.sigHistoryChanged.emit)
 
     def apply_filter_operation(
         self,

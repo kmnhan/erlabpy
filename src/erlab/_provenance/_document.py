@@ -12,6 +12,7 @@ from erlab._provenance._checkpoint import FileVersion  # noqa: TC001 - Pydantic 
 from erlab._provenance._graph import (
     DisplayFilter,
     ProvenanceGraph,
+    _Publication,
     _StoredRevision,
     recorded_ancestry,
 )
@@ -734,6 +735,7 @@ class GraphDocument(_Record):
             staged._closed[uid_map[old]] = {
                 role: records[revision(key)] for role, key in roles.items()
             }
+        update = _Publication(staged)
         next_order = (
             max((entry.order for entry in graph._entries.values()), default=-1) + 1
         )
@@ -775,10 +777,11 @@ class GraphDocument(_Record):
                 outputs=outputs,
                 preview_unavailable=saved_entry.preview_unavailable,
             )
-            staged._bind_entry(entry, checkpoint, checkpoint)
+            update.bind(entry, checkpoint, checkpoint)
             if saved_entry.stale:
-                staged._stale.add(uid)
-        for uid, entry in staged._entries.items():
+                update.stale.add(uid)
+        update.commit()
+        for entry in staged._entries.values():
             key = entry.revision_id
             while key != entry.source_revision_id:
                 display = records[key]
@@ -790,12 +793,13 @@ class GraphDocument(_Record):
                 ):
                     raise ValueError("Invalid workspace display filter revisions")
                 key = producer.inputs[0][1]
-            if entry.recipe is not None:
-                staged._index_sources(
-                    uid, None, staged._check_recipe(uid, entry.recipe)
-                )
-        # The host owns any skipped windows. Keep a closed input only while
-        # one of the imported entries still follows it.
+        # Resolve every selector before pruning the outputs of a closed tool.
+        sources = staged._check_recipes(
+            {uid: entry.recipe for uid, entry in staged._entries.items()}
+        )
+        for uid, parents in sources.items():
+            for source, roles in parents.items():
+                staged._followers.setdefault(source, {})[uid] = roles
         for uid in staged._closed.keys() & staged._followers.keys():
             staged._trim_closed_outputs(uid)
         graph._files.update(staged._files)

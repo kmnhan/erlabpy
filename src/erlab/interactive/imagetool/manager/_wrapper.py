@@ -2184,6 +2184,21 @@ class _ManagedWindowNode(QtCore.QObject):
         self._legacy_source_history_id = None
         self._revision_ids_by_role["source"] = (self.source_snapshot_token, revision_id)
 
+    def stage_displayed_revision(
+        self, revision_id: str, rollback: contextlib.ExitStack
+    ) -> None:
+        """Bind a rendered filter while the whole selection can still roll back."""
+        previous = self.snapshot_revision_bindings()
+        token = self._snapshot_token
+
+        def restore() -> None:
+            self._snapshot_token = token
+            self.restore_revision_bindings(previous)
+
+        rollback.callback(restore)
+        self._stage_displayed_snapshot_token()
+        self.bind_displayed_revision(revision_id)
+
     def bind_displayed_revision(self, revision_id: str) -> None:
         self._revision_ids_by_role["displayed"] = (self.snapshot_token, revision_id)
 
@@ -2988,6 +3003,7 @@ class _ManagedWindowNode(QtCore.QObject):
         metadata_operations: Sequence[ToolProvenanceOperation] = (),
         restored_revision_id: str | None = None,
         materialize: bool = True,
+        installation: contextlib.ExitStack | None = None,
     ) -> None:
         # Refresh of an older parent binding still goes through this installer.
         # Honor an explicit chunk layout even for a small result.
@@ -2995,7 +3011,9 @@ class _ManagedWindowNode(QtCore.QObject):
             materialize = False
         if materialize:
             data = data.compute()
-        previous_revision_id = self.revision_id_for_role("source")
+        previous_revision_id = self.revision_id_for_role(
+            "source", rollback=installation
+        )
         view = None
         filtered = None
         if preserve_filter and self.imagetool is not None:
@@ -3051,8 +3069,13 @@ class _ManagedWindowNode(QtCore.QObject):
             self.restore_current_revision_id(revision_id)
         else:
             self.revision_id_for_role(
-                "source", primary_checkpoint_required=primary_checkpoint_required
+                "source",
+                primary_checkpoint_required=primary_checkpoint_required,
+                rollback=installation,
             )
+        if installation is not None:
+            # The batch publishes this token and source state after all peers succeed.
+            return
         if not self._suspend_snapshot_token_updates:
             self._publish_snapshot_token(
                 defer_refresh=not propagate_descendants or bind_revision_before_refresh
@@ -3142,6 +3165,7 @@ class _ManagedWindowNode(QtCore.QObject):
         metadata_operations: Sequence[ToolProvenanceOperation] = (),
         restored_revision_id: str | None = None,
         materialize: bool = True,
+        installation: contextlib.ExitStack | None = None,
     ) -> None:
         """Replace displayed ImageTool data with detached provenance."""
         if (
@@ -3169,7 +3193,9 @@ class _ManagedWindowNode(QtCore.QObject):
             def commit() -> None:
                 if on_commit is not None:
                     on_commit()
-                rollback.pop_all()
+                saved = rollback.pop_all()
+                if installation is not None:
+                    installation.callback(saved.close)
 
             self._replace_imagetool_data(
                 data,
@@ -3183,6 +3209,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 metadata_operations=metadata_operations,
                 restored_revision_id=restored_revision_id,
                 materialize=materialize,
+                installation=installation,
             )
 
     def _handle_tool_data_changed(self) -> None:

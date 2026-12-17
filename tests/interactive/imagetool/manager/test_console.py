@@ -1510,6 +1510,39 @@ def test_console_replacements_keep_only_required_arrays(console_source, tmp_path
     check(9)
 
 
+@pytest.mark.parametrize(
+    "callback",
+    ["_propagate_source_state_from_uid", "_propagate_source_change_from_uid"],
+)
+def test_console_publication_survives_notification_failure(
+    console_source, monkeypatch, callback
+):
+    manager, tools, scan = console_source
+    tools.itool(tools[0] + 2, manager=True, execute=False)
+    graph = manager._operations.graph
+    source, child = tools[0].uid, tools[1].uid
+    notifications = []
+
+    def fail(*args, **kwargs):
+        notifications.append(args)
+        raise RuntimeError("lineage observer failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager._lineage_controller, callback, fail)
+        tools[0].replace(tools[0] + 1)
+    assert notifications
+    key = graph.current_revision(source)
+    assert manager._node_for_target(0).revision_id_for_role("source") == key
+    xr.testing.assert_identical(
+        manager._provenance_revisions.resolve_data(key), scan + 1
+    )
+    xr.testing.assert_identical(tools[0].data, scan + 1)
+    assert graph.is_stale(child)
+    xr.testing.assert_identical(tools[1].data, scan + 2)
+    graph.refresh(child)
+    xr.testing.assert_identical(tools[1].data, scan + 3)
+
+
 def test_manager_console_bare_expression_opens_provenance_root(
     qtbot,
     manager_context: Callable[

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import os
 import struct
 import threading
@@ -738,6 +739,135 @@ def recorded_ancestry(
     return tuple(records[key] for key in order.static_order())
 
 
+def notify_after_commit(
+    callback: Callable[..., object], /, *args: typing.Any, **kwargs: typing.Any
+) -> None:
+    """Report observer failures without rejecting an accepted result."""
+    try:
+        callback(*args, **kwargs)
+    except Exception:
+        logging.getLogger(__name__).exception("Could not notify a provenance observer")
+
+
+class _Publication:
+    """Prepare only the entries, edges and stale transitions touched by an update."""
+
+    def __init__(
+        self,
+        graph: ProvenanceGraph,
+        revisions: Mapping[str, _StoredRevision] | None = None,
+    ) -> None:
+        self.graph = graph
+        self.revisions = revisions or {}
+        self.entries: dict[str, ImageToolEntry] = {}
+        self.roots: dict[str, tuple[_VisibleRevision | _StoredRevision, ...]] = {}
+        self.visible: dict[str, _VisibleRevision] = {}
+        self.edges: dict[str, dict[str, set[str] | None]] = {}
+        self.fresh: set[str] = set()
+        self.stale: set[str] = set()
+        self.notify: list[str] = []
+        self.auto: set[str] = set()
+
+    def _stored(self, key: str) -> _StoredRevision:
+        return self.revisions.get(key) or self.graph._revisions[key]
+
+    def _visible(self, key: str, payload: _Payload) -> _VisibleRevision:
+        visible = self.visible.get(key) or self.graph._displayed.get(key)
+        if visible is None:
+            visible = self.visible[key] = _VisibleRevision(self._stored(key), payload)
+        return visible
+
+    def bind(
+        self,
+        entry: ImageToolEntry,
+        source_data: _Payload,
+        displayed_data: _Payload,
+        sources: dict[str, set[str]] | None = None,
+    ) -> None:
+        key = entry.entry_id
+        source = self._visible(entry.source_revision_id, source_data)
+        displayed = self._visible(entry.revision_id, displayed_data)
+        roots: tuple[_VisibleRevision | _StoredRevision, ...] = (source, displayed)
+        if entry.recipe is not None and entry.recipe is not source.stored.recipe:
+            # Pending edits can refer to inputs outside the displayed history.
+            roots += tuple(
+                self._stored(k) for k in self.graph._recipe_revisions(entry.recipe)
+            )
+        if entry.outputs:
+            roots += tuple(self._stored(k) for _, k in entry.outputs)
+        self.entries[key] = entry
+        self.roots[key] = roots
+        if sources is not None:
+            old = self.graph._entries.get(key)
+            self.index_sources(key, old.recipe if old is not None else None, sources)
+
+    def index_sources(
+        self, uid: str, old: Recipe | FileLoad | None, sources: dict[str, set[str]]
+    ) -> None:
+        previous = self.graph._sources(old)
+        for source in previous.keys() | sources.keys():
+            if previous.get(source) != sources.get(source):
+                self.edges.setdefault(source, {})[uid] = sources.get(source)
+
+    def invalidate(
+        self,
+        changed: Collection[str],
+        *,
+        display_only: bool = False,
+    ) -> None:
+        """Walk current followers. Every changed binding has a staged result."""
+        pending = [(uid, display_only) for uid in changed]
+        while pending:
+            source, display = pending.pop()
+            for uid, roles in self.graph._followers.get(source, {}).items():
+                if uid in self.fresh or (display and "displayed" not in roles):
+                    continue
+                if self.graph._entries[uid].auto:
+                    self.auto.add(uid)
+                if uid not in self.stale and uid not in self.graph._stale:
+                    self.stale.add(uid)
+                    self.notify.append(uid)
+                    pending.append((uid, False))
+
+    def commit(self, *observers: Callable[[], None] | None) -> None:
+        """Publish prepared references before running any host callbacks."""
+        graph = self.graph
+        graph._revisions.update(self.revisions)
+        for key, visible in self.visible.items():
+            graph._register_visible(key, visible)
+        graph._entries.update(self.entries)
+        graph._entry_roots.update(self.roots)
+        for source, changes in self.edges.items():
+            followers = graph._followers.setdefault(source, {})
+            for uid, roles in changes.items():
+                if roles is None:
+                    followers.pop(uid, None)
+                else:
+                    followers[uid] = roles
+            # Trim a closed source only after all its new followers are known.
+            if not followers:
+                del graph._followers[source]
+                graph._closed.pop(source, None)
+            elif source in graph._closed:
+                graph._trim_closed_outputs(source)
+        graph._stale.difference_update(self.fresh)
+        graph._stale.update(self.stale)
+        for uid in self.fresh:
+            graph._auto_pending.pop(uid, None)
+            graph._auto_errors.pop(uid, None)
+        graph._generation += 1
+
+        for callback in observers:
+            if callback is not None:
+                notify_after_commit(callback)
+        if graph._source_became_stale is not None:
+            for uid in self.notify:
+                if uid in graph._stale:
+                    notify_after_commit(graph._source_became_stale, uid)
+        if self.auto:
+            graph._queue_auto(self.auto)
+
+
 class ProvenanceGraph:
     """A single-owner, synchronous graph with stable ImageTool entries.
 
@@ -772,7 +902,10 @@ class ProvenanceGraph:
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
         source_became_stale: Callable[[str], None] | None = None,
         release_checkpoint: Callable[[str], None] | None = None,
-        install: Callable[[tuple[EvaluatedEntry, ...]], AbstractContextManager[None]]
+        install: Callable[
+            [tuple[EvaluatedEntry, ...]],
+            AbstractContextManager[Callable[[], None] | None],
+        ]
         | None = None,
     ) -> None:
         self._read_file = read_file
@@ -1151,7 +1284,7 @@ class ProvenanceGraph:
         stored = _StoredRevision(
             DataRevision(revision_id, None, True, backing), revision_id, None, owned, ()
         )
-        self._revisions[revision_id] = stored
+        update = _Publication(self, {revision_id: stored})
         entry = ImageToolEntry(
             entry_id,
             revision_id,
@@ -1161,8 +1294,8 @@ class ProvenanceGraph:
             len(self._entries),
             revision_id,
         )
-        self._bind_entry(entry, owned, owned)
-        self._generation += 1
+        update.bind(entry, owned, owned)
+        update.commit()
         return revision_id
 
     def adopt_checkpoint(
@@ -1408,9 +1541,10 @@ class ProvenanceGraph:
         current = self._entries[entry_id]
         if current.preview_unavailable:
             return
-        self._entries[entry_id] = replace(current, preview_unavailable=True)
-        self._generation += 1
-        self._queue_auto(self._invalidate({entry_id}))
+        update = _Publication(self)
+        update.entries[entry_id] = replace(current, preview_unavailable=True)
+        update.invalidate((entry_id,))
+        update.commit()
 
     def adopt_file_view(
         self,
@@ -1523,63 +1657,33 @@ class ProvenanceGraph:
                 recipe=recipe,
                 auto=auto,
             )
-        self._index_sources(
-            entry_id, None if current is None else current.recipe, sources
-        )
-        for ancestor in ancestors:
-            self._revisions[ancestor.record.revision_id] = ancestor
-        self._revisions[source_id] = stored
-        self._revisions[revision_id] = shown
-        self._bind_entry(entry, owned, values)
+        revisions = {item.record.revision_id: item for item in ancestors}
+        revisions[source_id] = stored
+        revisions[revision_id] = shown
+        update = _Publication(self, revisions)
+        update.bind(entry, owned, values, sources)
+        update.fresh.add(entry_id)
         if stale:
-            self._stale.add(entry_id)
-        else:
-            self._stale.discard(entry_id)
-        self._auto_pending.pop(entry_id, None)
-        self._auto_errors.pop(entry_id, None)
-        self._generation += 1
-        candidates = self._invalidate({entry_id})
-        if stale and auto:
-            candidates.add(entry_id)
-        self._queue_auto(candidates)
+            update.stale.add(entry_id)
+            if auto:
+                update.auto.add(entry_id)
+        update.invalidate((entry_id,))
+        update.commit()
+
+    def _register_visible(self, key: str, visible: _VisibleRevision) -> None:
+        self._displayed[key] = visible
+        if (
+            self._release_checkpoint is not None
+            and not visible.stored.record.checkpointed
+        ):
+            weakref.finalize(visible, self._release_checkpoint, key).atexit = False
 
     def _hold_visible(self, key: str, data: _Payload) -> _VisibleRevision:
         visible = self._displayed.get(key)
         if visible is None:
             visible = _VisibleRevision(self._revisions[key], data)
-            self._displayed[key] = visible
-            # A later operation can keep the calculation alive long after the
-            # last window stops displaying its values.
-            if (
-                self._release_checkpoint is not None
-                and not visible.stored.record.checkpointed
-            ):
-                weakref.finalize(visible, self._release_checkpoint, key).atexit = False
+            self._register_visible(key, visible)
         return visible
-
-    def _bind_entry(
-        self,
-        entry: ImageToolEntry,
-        source_data: _Payload,
-        displayed_data: _Payload,
-    ) -> None:
-        """Hold each window's values until the last window that displays them closes."""
-        source = self._hold_visible(entry.source_revision_id, source_data)
-        displayed = (
-            source
-            if entry.source_revision_id == entry.revision_id
-            else self._hold_visible(entry.revision_id, displayed_data)
-        )
-        roots: tuple[_VisibleRevision | _StoredRevision, ...] = (source, displayed)
-        if entry.recipe is not None and entry.recipe is not source.stored.recipe:
-            # A pending edit may refer to inputs outside the displayed history.
-            roots += tuple(
-                self._revisions[key] for key in self._recipe_revisions(entry.recipe)
-            )
-        if entry.outputs:
-            roots += tuple(self._revisions[key] for _, key in entry.outputs)
-        self._entries[entry.entry_id] = entry
-        self._entry_roots[entry.entry_id] = roots
 
     def _previous_step(
         self, revision_id: str, recipe: Recipe | FileLoad | None
@@ -1715,17 +1819,12 @@ class ProvenanceGraph:
             or not revisions.keys().isdisjoint(self._revisions)
         ):
             raise _SupersededEvaluation("The filter source changed during evaluation")
-        self._revisions.update(revisions)
+        update = _Publication(self, revisions)
         for uid, (raw, displayed) in updates.items():
-            self._bind_entry(
-                replace(entries[uid], revision_id=keys[uid]), raw, displayed
-            )
-        self._generation += 1
+            update.bind(replace(entries[uid], revision_id=keys[uid]), raw, displayed)
         # A selected child still uses the old display of its selected parent.
-        candidates: set[str] = set()
-        for uid in updates:
-            candidates.update(self._invalidate({uid}, display_only=True))
-        self._queue_auto(candidates)
+        update.invalidate(updates, display_only=True)
+        update.commit()
         return keys
 
     def promote(self, entry_id: str) -> None:
@@ -1740,7 +1839,8 @@ class ProvenanceGraph:
         """Close a window and keep its last revisions for live input bindings."""
         self._write_generation()
         entry = self._entries[entry_id]
-        self._index_sources(entry_id, entry.recipe, {})
+        update = _Publication(self)
+        update.index_sources(entry_id, entry.recipe, {})
         followers = self._followers.get(entry_id, {})
         blocked_followers = followers if entry_id in self._stale else ()
         if followers:
@@ -1755,7 +1855,7 @@ class ProvenanceGraph:
         self._stale.discard(entry_id)
         self._auto_pending.pop(entry_id, None)
         self._auto_errors.pop(entry_id, None)
-        self._generation += 1
+        update.commit()
         self._queue_auto(blocked_followers)
 
     def file_source(self, path: str) -> FileSource:
@@ -2007,7 +2107,7 @@ class ProvenanceGraph:
         parents: Mapping[str, str] | None = None,
         auto: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
-        install_peers: AbstractContextManager[None] | None = None,
+        install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
     ) -> None:
         """Bind all inputs and publish the final result of each sequence together."""
         generation = self._write_generation()
@@ -2773,38 +2873,35 @@ class ProvenanceGraph:
         result.revisions.update((stage.record.revision_id, stage) for stage in stages)
         result.entries[uid] = _EntryResult(raw, shown)
 
-    def _check_recipes(self, recipes: dict[str, Recipe | FileLoad | None]) -> None:
-        """Check the dependencies that will exist after the whole selection changes."""
+    def _check_recipes(
+        self, recipes: Mapping[str, Recipe | FileLoad | None]
+    ) -> dict[str, dict[str, set[str]]]:
+        """Validate and return the dependencies after the whole selection changes."""
         if len(recipes) == 1:
             uid, recipe = next(iter(recipes.items()))
-            if recipe is not None:
-                self._check_recipe(uid, recipe)
-            return
-        order: TopologicalSorter[str] = TopologicalSorter()
-        pending = list(recipes)
-        visited = set()
+            return {uid: {} if recipe is None else self._check_recipe(uid, recipe)}
+        sources = {uid: self._sources(recipe) for uid, recipe in recipes.items()}
+        order: TopologicalSorter[str] = TopologicalSorter(sources)
+        pending = [parent for parents in sources.values() for parent in parents]
+        visited = set(sources)
         while pending:
             uid = pending.pop()
-            if uid in visited:
-                continue
-            visited.add(uid)
-            parents = (
-                self._sources(recipes[uid])
-                if uid in recipes
-                else self._live_sources(uid)
-            )
-            order.add(uid, *parents)
-            pending.extend(parents)
+            if uid not in visited:
+                visited.add(uid)
+                parents = self._live_sources(uid)
+                order.add(uid, *parents)
+                pending.extend(parents)
         try:
             order.prepare()
         except CycleError as exc:
             raise ValueError("Refresh bindings would create a cycle") from exc
+        return sources
 
     def change_history(
         self,
         changes: Sequence[HistoryChange],
         *,
-        install_peers: AbstractContextManager[None] | None = None,
+        install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
     ) -> None:
         """Evaluate the whole selection, then install all of its results together."""
         generation = self._write_generation()
@@ -2880,14 +2977,14 @@ class ProvenanceGraph:
             or stale == (entry_id in self._stale)
         ):
             return
+        update = _Publication(self)
         if stale:
-            self._stale.add(entry_id)
-            candidates = self._invalidate({entry_id})
+            update.stale.add(entry_id)
+            update.invalidate((entry_id,))
         else:
-            self._stale.remove(entry_id)
-            candidates = set(self._followers.get(entry_id, ()))
-        self._generation += 1
-        self._queue_auto(candidates)
+            update.fresh.add(entry_id)
+            update.auto.update(self._followers.get(entry_id, ()))
+        update.commit()
 
     def set_auto(self, entry_id: str, *, enabled: bool) -> None:
         self._write_generation()
@@ -2939,7 +3036,7 @@ class ProvenanceGraph:
             stale = (
                 bool(self.auto_blockers(entry_id))
                 or self._pending_application_changed(stored.recipe, applied)
-                or self._earlier_input_changed(stored.recipe)
+                or self._earlier_input_changed(stored.recipe, {})
             )
             self._set_recipe(entry_id, stored.recipe, stale=stale)
             return
@@ -2962,26 +3059,23 @@ class ProvenanceGraph:
         current = self._entries[entry_id]
         recipe = copy.deepcopy(recipe)
         sources = self._check_recipe(entry_id, recipe)
-        self._index_sources(entry_id, current.recipe, sources)
-        self._bind_entry(
+        update = _Publication(self)
+        update.bind(
             replace(current, recipe=recipe),
-            self._displayed[current.source_revision_id].data,
-            self._displayed[current.revision_id].data,
+            self._displayed[current.source_revision_id].payload,
+            self._displayed[current.revision_id].payload,
+            sources,
         )
-        self._auto_errors.pop(entry_id, None)
-        was_stale = entry_id in self._stale
-        if not stale:
-            self._stale.discard(entry_id)
-            self._auto_pending.pop(entry_id, None)
-            self._generation += 1
-            self._queue_auto(self._followers.get(entry_id, ()))
-            return
-        self._stale.add(entry_id)
-        candidates = self._invalidate({entry_id})
-        self._generation += 1
-        if not was_stale and self._source_became_stale is not None:
-            self._source_became_stale(entry_id)
-        self._queue_auto([entry_id, *candidates])
+        update.fresh.add(entry_id)
+        if stale:
+            update.stale.add(entry_id)
+            update.auto.add(entry_id)
+            if entry_id not in self._stale:
+                update.notify.append(entry_id)
+            update.invalidate((entry_id,))
+        else:
+            update.auto.update(self._followers.get(entry_id, ()))
+        update.commit()
 
     def plan_update(
         self, entry_id: str, *, command: typing.Literal["refresh", "reload"]
@@ -3113,7 +3207,9 @@ class ProvenanceGraph:
             raise ValueError("A source revision has no earlier producing step")
         return recipe
 
-    def _earlier_input_changed(self, recipe: Recipe | FileLoad) -> bool:
+    def _earlier_input_changed(
+        self, recipe: Recipe | FileLoad, staged: Mapping[str, _StoredRevision]
+    ) -> bool:
         """Check a consumed earlier step against the inputs it would use now."""
         if isinstance(recipe, FileLoad):
             return False
@@ -3128,7 +3224,7 @@ class ProvenanceGraph:
             if (binding, node) in visited:
                 continue
             visited.add((binding, node))
-            stored = self._revisions[node]
+            stored = staged.get(node) or self._revisions[node]
             recipe = stored.recipe
             if binding.pending is not None:
                 # Replacing an entry with its descendant can change only the
@@ -3167,30 +3263,6 @@ class ProvenanceGraph:
                     pending.append(child)
         return descendants
 
-    def _invalidate(self, changed: set[str], *, display_only: bool = False) -> set[str]:
-        """Mark followers stale and collect Auto candidates along the affected paths."""
-        pending = list(changed)
-        candidates: set[str] = set()
-        newly_stale: list[str] = []
-        while pending:
-            source = pending.pop()
-            for child, roles in self._followers.get(source, {}).items():
-                if display_only and source in changed and "displayed" not in roles:
-                    continue
-                if child in changed:
-                    continue
-                if self._entries[child].auto:
-                    candidates.add(child)
-                # The descendants of an already stale entry are already stale.
-                if child not in self._stale:
-                    self._stale.add(child)
-                    newly_stale.append(child)
-                    pending.append(child)
-        if self._source_became_stale is not None:
-            for uid in newly_stale:
-                self._source_became_stale(uid)
-        return candidates
-
     def auto_error(self, entry_id: str) -> str | None:
         """Return the last automatic refresh error for this entry."""
         if entry_id not in self._entries:
@@ -3203,7 +3275,7 @@ class ProvenanceGraph:
 
     def _queue_auto(self, candidates: Iterable[str]) -> None:
         for entry_id in candidates:
-            if self._entries[entry_id].auto and entry_id in self._stale:
+            if entry_id in self._stale and self._entries[entry_id].auto:
                 self._auto_pending[entry_id] = None
         self._schedule_pending_auto()
 
@@ -3329,27 +3401,6 @@ class ProvenanceGraph:
         for name in closed.keys() - needed:
             del closed[name]
 
-    def _index_sources(
-        self,
-        entry_id: str,
-        old: Recipe | FileLoad | None,
-        sources: dict[str, set[str]],
-    ) -> None:
-        previous = self._sources(old)
-        for source in previous.keys() - sources.keys():
-            followers = self._followers[source]
-            del followers[entry_id]
-            if not followers:
-                del self._followers[source]
-                self._closed.pop(source, None)
-            elif source in self._closed:
-                self._trim_closed_outputs(source)
-        for source, roles in sources.items():
-            if roles != previous.get(source):
-                self._followers.setdefault(source, {})[entry_id] = roles
-                if source in self._closed and source in previous:
-                    self._trim_closed_outputs(source)
-
     def _check_current(self, plan: _Plan) -> None:
         for target, (observed, stale) in plan.observed.items():
             if (
@@ -3473,7 +3524,7 @@ class ProvenanceGraph:
         recipes: dict[str, Recipe | FileLoad | None],
         historical: set[str],
         check_current: Callable[[], None],
-        install_peers: AbstractContextManager[None] | None = None,
+        install_peers: AbstractContextManager[Callable[[], None] | None] | None = None,
         auto: bool = False,
         parents: Mapping[str, str] | None = None,
     ) -> None:
@@ -3517,12 +3568,14 @@ class ProvenanceGraph:
         else:
             installation = nullcontext()
         with (
-            installation,
-            install_peers if install_peers is not None else nullcontext(),
+            installation as after_commit,
+            (
+                install_peers if install_peers is not None else nullcontext()
+            ) as after_peers,
         ):
             check_current()
-            # Install the values and edges after all operations succeed.
-            self._revisions.update(result.revisions)
+            update = _Publication(self, result.revisions)
+            update.fresh.update(result.entries)
             for target, value in result.entries.items():
                 revision_id, data = value.displayed
                 source_id, source_data = value.source
@@ -3537,7 +3590,7 @@ class ProvenanceGraph:
                         effective,
                         auto,
                         parents.get(target) if parents else None,
-                        len(self._entries),
+                        len(self._entries) + len(update.entries),
                         source_id,
                     )
                 else:
@@ -3547,30 +3600,28 @@ class ProvenanceGraph:
                         source_revision_id=source_id,
                         recipe=effective,
                     )
-                if target in sources:
-                    self._index_sources(
-                        target, old.recipe if old else None, sources[target]
-                    )
-                self._bind_entry(entry, source_data, data)
-                self._auto_errors.pop(target, None)
+                update.bind(entry, source_data, data, sources.get(target))
 
-            candidates = self._invalidate(source_changes)
-            candidates.update(self._invalidate(display_changes, display_only=True))
-            self._stale.difference_update(result.entries)
+            update.invalidate(source_changes)
+            update.invalidate(display_changes, display_only=True)
             for uid, recipe in recipes.items():
                 if uid in historical or (
                     recipe is not None
                     and (
-                        sources[uid].keys() & (self._stale | recipes.keys())
+                        any(
+                            parent in recipes
+                            or parent in update.stale
+                            or (parent in self._stale and parent not in update.fresh)
+                            for parent in sources[uid]
+                        )
                         or self._earlier_input_changed(
-                            self._entries[uid].recipe or recipe
+                            update.entries[uid].recipe or recipe, result.revisions
                         )
                     )
                 ):
-                    self._stale.add(uid)
-                    candidates.add(uid)
-            self._generation += 1
-        self._queue_auto(candidates)
+                    update.stale.add(uid)
+                    update.auto.add(uid)
+        update.commit(after_commit, after_peers)
 
     def _restore_edit_bindings(
         self,
