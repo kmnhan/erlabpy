@@ -26,6 +26,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab.analysis.fit._serialization as fit_serialization
 import erlab.interactive.utils
+from erlab.analysis.fit._parameter import _broadcast_uncertainty
 from erlab.interactive._code_trust import execution_capability_allows
 from erlab.interactive._fit_code_trust import (
     lmfit_expression_model_code_entries,
@@ -355,30 +356,7 @@ def _validate_uncertainty_input(
     """Validate an absolute standard-uncertainty input against fit data."""
     if uncertainty is None:
         return None
-    if not isinstance(uncertainty, xr.DataArray):
-        raise TypeError("`uncertainty` must be an xarray.DataArray")
-    if not np.issubdtype(uncertainty.dtype, np.number) or np.issubdtype(
-        uncertainty.dtype, np.complexfloating
-    ):
-        raise TypeError("`uncertainty` must contain real numeric values")
-    extra_dims = set(uncertainty.dims).difference(data.dims)
-    if extra_dims:
-        raise ValueError(
-            "`uncertainty` dimensions must be a subset of the data dimensions; "
-            f"unexpected dimensions: {sorted(map(str, extra_dims))}"
-        )
-    try:
-        aligned_data, aligned_uncertainty = xr.align(
-            data, uncertainty, join="exact", copy=False
-        )
-        broadcast_uncertainty = aligned_uncertainty.broadcast_like(
-            aligned_data
-        ).transpose(*aligned_data.dims)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(
-            "`uncertainty` must align exactly and broadcast to the shape of `data`"
-        ) from exc
-    _validate_uncertainty_values(aligned_data, broadcast_uncertainty)
+    _validate_uncertainty_values(data, _broadcast_uncertainty(data, uncertainty))
     return uncertainty
 
 
@@ -395,14 +373,6 @@ def _validate_uncertainty_values(
             "is finite"
         )
     return uncertainty_values
-
-
-def _broadcast_uncertainty(
-    data: xr.DataArray, uncertainty: xr.DataArray
-) -> xr.DataArray:
-    """Return uncertainty aligned and broadcast in data dimension order."""
-    _, aligned = xr.align(data, uncertainty, join="exact", copy=False)
-    return aligned.broadcast_like(data).transpose(*data.dims)
 
 
 def _validate_weights_input(

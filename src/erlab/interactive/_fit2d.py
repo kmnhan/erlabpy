@@ -46,9 +46,9 @@ from erlab._provenance._operations import (
     _ModelFitParameterSpec,
 )
 from erlab._provenance._settings import ExecutionSettings
+from erlab.analysis.fit._parameter import _broadcast_uncertainty
 from erlab.interactive._fit1d import (
     Fit1DTool,
-    _broadcast_uncertainty,
     _FitJob,
     _FitRestoreState,
     _FitSetup,

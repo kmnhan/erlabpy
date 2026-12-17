@@ -8,6 +8,35 @@ import numpy as np
 import xarray as xr
 
 
+def _broadcast_uncertainty(
+    data: xr.DataArray, uncertainty: xr.DataArray
+) -> xr.DataArray:
+    """Align uncertainty to the data axes without loading the values."""
+    if not isinstance(uncertainty, xr.DataArray):
+        raise TypeError("`uncertainty` must be an xarray.DataArray")
+    if not np.issubdtype(uncertainty.dtype, np.number) or np.issubdtype(
+        uncertainty.dtype, np.complexfloating
+    ):
+        raise TypeError("`uncertainty` must contain real numeric values")
+    extra_dims = set(uncertainty.dims).difference(data.dims)
+    if extra_dims:
+        raise ValueError(
+            "`uncertainty` dimensions must be a subset of the data dimensions. "
+            f"The data has no dimensions named {sorted(map(str, extra_dims))}."
+        )
+    try:
+        aligned_data, aligned_uncertainty = xr.align(
+            data, uncertainty, join="exact", copy=False
+        )
+        return aligned_uncertainty.broadcast_like(aligned_data).transpose(
+            *aligned_data.dims
+        )
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            "`uncertainty` must align exactly and broadcast to the shape of `data`"
+        ) from exc
+
+
 def _parameter_inputs(
     params: Mapping[str, typing.Any],
     data: xr.DataArray,
@@ -204,9 +233,10 @@ def fit_parameter(
         Divide each curve by its mean before fitting. Skip a mean that is
         nonfinite or close to zero. The result refers to the normalized curve.
     uncertainty
-        Standard uncertainties that broadcast to `data`. Each residual is
-        weighted by the reciprocal uncertainty. Normalization also divides
-        the uncertainties by the absolute value of the mean.
+        Standard uncertainties for the fit. Use a scalar array or a subset
+        of the dimensions of `data`. Shared indexes must match exactly.
+        Each residual is weighted by the reciprocal uncertainty. Normalization
+        also divides the uncertainties by the absolute value of the mean.
     method
         Minimization method for lmfit.
     scale_covar
@@ -236,12 +266,16 @@ def fit_parameter(
         raise ValueError("max_nfev must be positive")
 
     if uncertainty is not None:
-        uncertainty = uncertainty.broadcast_like(data)
+        uncertainty = _broadcast_uncertainty(data, uncertainty)
     # xarray-lmfit reserves "param" for its coefficient dimension.
     curve_dim = None
-    if parameter is None and "param" in data.dims and dim != "param":
+    if "param" in data.dims and dim != "param":
         curve_dim = "param_"
-        while curve_dim in data.dims or curve_dim in data.coords:
+        while (
+            curve_dim in data.dims
+            or curve_dim in data.coords
+            or (uncertainty is not None and curve_dim in uncertainty.coords)
+        ):
             curve_dim += "_"
         data = data.rename({"param": curve_dim})
         if uncertainty is not None:
@@ -284,6 +318,9 @@ def fit_parameter(
         if curve_dim is not None:
             table = table.rename({curve_dim: "param", "param": curve_dim})
         return table
-    return _parameter_output(
+    result = _parameter_output(
         fit.modelfit_coefficients, fit.modelfit_stderr, parameter, output
     )
+    if curve_dim is not None:
+        result = result.rename({curve_dim: "param"})
+    return result

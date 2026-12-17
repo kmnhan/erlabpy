@@ -680,6 +680,47 @@ def test_fit_parameter_table(curve_dim, param_dim, stat_dim) -> None:
             )
 
 
+@pytest.mark.parametrize("scalar", [False, True])
+def test_fit_parameter_preserves_curve_dimension_named_param(scalar) -> None:
+    x = np.arange(7.0)
+    data = xr.DataArray(
+        np.stack([1 + x, 1 + 3 * x]) + 0.25 * x**2,
+        coords={"param": [5, 1], "x": x},
+    )
+    uncertainty = xr.DataArray(0.5) if scalar else 1.0 + data.x
+    options = {
+        "model": models.PolynomialModel(degree=1),
+        "params": {"c0": [1.0, 1.0], "c1": 0.5},
+        "broadcast_dim": "param",
+        "uncertainty": uncertainty,
+    }
+    table = erlab.analysis.fit.fit_parameter(data, "x", **options)
+    result = erlab.analysis.fit.fit_parameter(data, "x", parameter="c1", **options)
+    xr.testing.assert_identical(
+        result, erlab.analysis.fit.select_parameter(table, "c1")
+    )
+    expected = np.polyfit(x, data.values.T, 1, w=1 / uncertainty.broadcast_like(data.x))
+    np.testing.assert_allclose(result, expected[0])
+
+
+@pytest.mark.parametrize("extra_dim", [False, True])
+def test_fit_parameter_rejects_misaligned_uncertainty(extra_dim) -> None:
+    x = np.arange(7.0)
+    data = xr.DataArray(1 + 2 * x + 0.25 * x**2, coords={"x": x})
+    uncertainty = xr.DataArray(
+        1 + x, coords={"scan": x} if extra_dim else {"x": x[::-1]}
+    )
+    with pytest.raises(ValueError, match="subset" if extra_dim else "align exactly"):
+        erlab.analysis.fit.fit_parameter(
+            data,
+            "x",
+            model=models.PolynomialModel(degree=1),
+            params={"c0": 0.0, "c1": 0.0},
+            parameter="c1",
+            uncertainty=uncertainty,
+        )
+
+
 def test_select_parameter_masks_invalid_errors() -> None:
     from erlab.analysis.fit._parameter import _parameter_table
 
