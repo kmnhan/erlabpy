@@ -67,45 +67,6 @@ class ReplayGraphError(Exception):
     """Raised when provenance cannot be compiled, emitted, or replayed."""
 
 
-def detached_script_input(
-    item: ScriptInput, recorded: Mapping[str, str] | None
-) -> ScriptInput:
-    """Keep accepted inputs without following windows in the original Manager."""
-    key = item.producer_revision_id
-    if recorded is not None and key is not None and key in recorded:
-        revision = recorded[key]
-        return item.model_copy(
-            update={
-                "follow_source": False,
-                "node_uid": None,
-                "node_snapshot_token": None,
-                "revision_id": revision,
-                "resolved_revision_id": revision if item.source_spec is None else None,
-            }
-        )
-    fallback = item.parsed_provenance_spec()
-    if fallback is None or fallback.kind not in {"file", "script"}:
-        raise ReplayGraphError(f"{item.label} has no portable recorded provenance")
-    if fallback._recording is None:
-        if fallback.recorded_inputs is not None:
-            recorded = {key: key for key in fallback.recorded_inputs.roots}
-        fallback = fallback.with_replay_inputs(
-            tuple(
-                detached_script_input(nested, recorded)
-                for nested in fallback.replay_inputs
-            )
-        )
-    return item.model_copy(
-        update={
-            "node_uid": None,
-            "node_snapshot_token": None,
-            "revision_id": None,
-            "resolved_revision_id": None,
-            "provenance_spec": fallback.model_dump(mode="json"),
-        }
-    )
-
-
 class ReplayStore(typing.Protocol):
     """Read stored programs and detach the requested graph branches together."""
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import typing
 import uuid
+from dataclasses import replace
 from graphlib import TopologicalSorter
 
 import pydantic
@@ -214,6 +215,50 @@ def script_input_revisions(
                 pending.append(nested)
 
 
+def detached_script(
+    spec: ToolProvenanceSpec, revisions: Mapping[str, str] | None
+) -> ToolProvenanceSpec:
+    """Bind a saved program to the input revisions in its new document."""
+    if spec._recording is not None:
+        return spec
+    if spec.recorded_inputs is not None:
+        revisions = {key: key for key in spec.recorded_inputs.roots}
+    return spec.with_replay_inputs(
+        tuple(detached_script_input(item, revisions) for item in spec.replay_inputs)
+    )
+
+
+def detached_script_input(
+    item: ScriptInput, revisions: Mapping[str, str] | None
+) -> ScriptInput:
+    """Keep the selection and release references to the original windows."""
+    key = item.producer_revision_id
+    if revisions is not None and key is not None and key in revisions:
+        revision = revisions[key]
+        return item.model_copy(
+            update={
+                "follow_source": False,
+                "node_uid": None,
+                "node_snapshot_token": None,
+                "revision_id": revision,
+                "resolved_revision_id": revision if item.source_spec is None else None,
+            }
+        )
+    fallback = item.parsed_provenance_spec()
+    if fallback is None or fallback.kind not in {"file", "script"}:
+        raise ValueError(f"{item.label} has no portable recorded provenance")
+    fallback = detached_script(fallback, revisions)
+    return item.model_copy(
+        update={
+            "node_uid": None,
+            "node_snapshot_token": None,
+            "revision_id": None,
+            "resolved_revision_id": None,
+            "provenance_spec": fallback.model_dump(mode="json"),
+        }
+    )
+
+
 class RecordedHistory(_Record):
     """Portable ancestry with no live entries, array owners or future recipes."""
 
@@ -300,7 +345,7 @@ class RecordedHistory(_Record):
             roots=dict(roots),
             calculations=calls.values,
             revisions=revisions,
-            scripts=programs,
+            scripts=copy.deepcopy(programs, calls.memo),
             input_names=labels,
         )
 
@@ -447,30 +492,35 @@ class RecordedHistory(_Record):
 
         (root,) = self.roots
         keys: dict[str, str] = {}
-        revisions = {}
+        rows = []
+        scripts = {}
         files: dict[str, FileVersion] = {}
         for row in self.lineage(root):
             old = row.revision_id
-            saved = self.revisions[old]
             key = keys[old] = uuid.uuid4().hex
-            if isinstance(row.producer, FileLoad) and row.backing is not None:
-                path = row.producer.source.path
-                loader, kwargs, _ = _file_loader(row.producer.call)
+            producer = row.producer
+            backing = row.backing
+            if isinstance(producer, FileLoad) and backing is not None:
+                path = producer.source.path
                 if path not in files:
+                    loader, kwargs, _ = _file_loader(producer.call)
                     version = _capture_loader_file(path, loader, kwargs)
                     if version is None:
                         raise ValueError(f"Cannot verify the new input file {path!r}.")
                     files[path] = version
-                revisions[key] = saved.model_copy(update={"backing": files[path]})
-            elif isinstance(row.producer, Application):
-                inputs = tuple((slot, keys[parent]) for slot, parent in saved.operands)
-                revisions[key] = saved.model_copy(update={"operands": inputs})
+                backing = files[path]
+            elif isinstance(producer, Application):
+                inputs = tuple((slot, keys[parent]) for slot, parent in producer.inputs)
+                producer = replace(producer, inputs=inputs)
+            elif old in self.scripts:
+                scripts[key] = detached_script(self.scripts[old], keys)
             else:
                 raise ValueError("Reload needs a file for every recorded input.")
-        return RecordedHistory(
-            roots={keys[root]: self.roots[root]},
-            calculations=self.calculations,
-            revisions=revisions,
+            rows.append(DataRevision(key, producer, False, backing))
+        return RecordedHistory.capture(
+            tuple(rows),
+            {keys[root]: self.roots[root]},
+            scripts=scripts,
             input_names={keys[k]: v for k, v in self.input_names.items() if k in keys},
         ).as_spec()
 

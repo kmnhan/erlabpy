@@ -872,7 +872,7 @@ class _ProvenanceRevisionStore:
                 or source._recording is not None
             ):
                 return None
-            return self._expand_scripts(source).model_copy(deep=True)
+            return self._expand_scripts(source)
 
         history = RecordedHistory.from_graph(graph, roots, script=script)
         for key in history.revisions:

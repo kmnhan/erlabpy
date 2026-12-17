@@ -48,6 +48,7 @@ from tests.interactive.imagetool.manager.helpers import (
     trigger_menu_action,
 )
 from tests.interactive.imagetool.manager.provenance._common import (
+    _authorize_execution,
     _authorize_local_edit,
     _legacy_two_input_spec,
     _manager_replay_file_spec,
@@ -2494,6 +2495,95 @@ def test_pasted_script_keeps_both_managers_recorded_files(
     xr.testing.assert_equal(
         _exec_generated_code(code, {})[restored.active_name], expected
     )
+
+
+@pytest.fixture
+def selected_script_result(qtbot, manager_context, tmp_path):
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        source = manager._lineage_controller._script_input_for_node(
+            manager._node_for_target(0),
+            name="values",
+            source_spec=selection(IselOperation(kwargs={"x": slice(1, None)})),
+        )
+        program = script(
+            ScriptCodeOperation(label="Double", code="result = values * 2"),
+            start_label="Select rows",
+            primary_input="values",
+            active_name="result",
+            script_inputs=(source,),
+        )
+        index = manager.add_imagetool(
+            itool(scan[1:] * 2, manager=False, execute=False),
+            provenance_spec=program,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[index] + 1, manager=True, execute=False)
+        saved = manager.get_imagetool(index + 1).to_dataset()
+    tool = erlab.interactive.imagetool.ImageTool.from_dataset(saved)
+    qtbot.addWidget(tool)
+    return tool, path, scan
+
+
+def test_appending_a_step_keeps_the_original_selection(selected_script_result):
+    tool, _, scan = selected_script_result
+    original = tool.provenance_spec
+    extended = original.append_operations(RenameOperation(name="new"))
+    (program,) = extended._recording.scripts.values()
+    (item,) = program.script_inputs
+    item.source_spec.update(
+        selection(IselOperation(kwargs={"x": slice(2, None)})).model_dump(mode="json")
+    )
+    code = original.display_code()
+    xr.testing.assert_identical(
+        _exec_generated_code(code, {})[original.active_name], scan[1:] * 2 + 1
+    )
+
+
+def test_reload_rebinds_the_selected_file_in_saved_python(
+    selected_script_result, monkeypatch
+):
+    tool, path, scan = selected_script_result
+    original = tool.provenance_spec
+    area = tool.slicer_area
+    assert not area.reloadable
+    changed = scan + 100
+    changed.to_netcdf(path, engine="h5netcdf")
+    approved = []
+
+    def authorize(entries):
+        approved.extend(entry.code for entry in entries)
+        return _authorize_execution(entries)
+
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *_args, **_kwargs: pytest.fail("Cannot reload the new scan"),
+    )
+    area._set_stored_code_authorizer(authorize)
+    assert area.reloadable
+    assert area._reload()
+    assert approved == ["result = values * 2"]
+    refreshed = tool.provenance_spec
+    assert original._recording.revisions.keys().isdisjoint(
+        refreshed._recording.revisions
+    )
+    (program,) = refreshed._recording.scripts.values()
+    (item,) = program.script_inputs
+    assert item.node_uid is None
+    assert item.resolved_revision_id is None
+    assert item.revision_id in refreshed._recording.revisions
+    expected = changed[1:] * 2 + 1
+    xr.testing.assert_identical(area.displayed_data, expected)
+    code = refreshed.display_code()
+    xr.testing.assert_identical(
+        _exec_generated_code(code, {})[refreshed.active_name], expected
+    )
+    assert original.display_code() is None
 
 
 def test_extend_an_imported_mixed_result_after_workspace_reopen(

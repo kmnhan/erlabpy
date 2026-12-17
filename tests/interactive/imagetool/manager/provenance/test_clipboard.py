@@ -60,7 +60,6 @@ from erlab.interactive.imagetool._provenance._execution import (
     replay_file_provenance,
     replay_script_provenance,
 )
-from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
 from erlab.interactive.imagetool.manager import replace_data
 from erlab.interactive.imagetool.manager._console import ToolsNamespace
 from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
@@ -3739,7 +3738,7 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
 
         before_data = tool.slicer_area._data.copy(deep=True)
         before_spec = node.provenance_spec
-        with pytest.raises(ReplayGraphError, match="no portable recorded provenance"):
+        with pytest.raises(ValueError, match="no portable recorded provenance"):
             manager._provenance_edit_controller._paste_steps_into_node(
                 node,
                 script(

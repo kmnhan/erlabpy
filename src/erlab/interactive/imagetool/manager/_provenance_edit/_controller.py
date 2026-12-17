@@ -18,6 +18,7 @@ import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._checkpoint import FileReads
+from erlab._provenance._document import detached_script_input
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import DisplayFilter, notify_after_commit
 from erlab._provenance._model import (
@@ -60,10 +61,7 @@ from erlab.interactive.imagetool._provenance._execution import (
     replay_script_provenance,
     script_provenance_replayable,
 )
-from erlab.interactive.imagetool._provenance._graph import (
-    ResolvedReplayInput,
-    detached_script_input,
-)
+from erlab.interactive.imagetool._provenance._graph import ResolvedReplayInput
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_code_trust_entries,
     provenance_operation_requires_code_trust,

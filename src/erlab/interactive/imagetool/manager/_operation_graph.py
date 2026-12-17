@@ -26,6 +26,7 @@ from erlab._provenance import (
     Recipe,
 )
 from erlab._provenance._checkpoint import FileReads, protected_data
+from erlab._provenance._document import detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
     _SUPPORTED_CALLABLE_LOADERS,
@@ -51,10 +52,6 @@ from erlab._provenance._operations import (
     TransposeOperation,
 )
 from erlab._provenance._settings import ExecutionSettings
-from erlab.interactive.imagetool._provenance._graph import (
-    ReplayGraphError,
-    detached_script_input,
-)
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_requires_code_trust,
 )
@@ -512,6 +509,8 @@ class _ManagedOperations:
         if spec is None or (history := spec._recording) is None:
             return False
         (root,) = history.roots
+        if root in history.scripts:
+            return False
         lineage = history.lineage(root)
         for row in lineage:
             producer = row.producer
@@ -535,18 +534,13 @@ class _ManagedOperations:
             for old, program in history.scripts.items():
                 if old not in keys:
                     continue
-                if old == root:
-                    return False
                 try:
-                    inputs = tuple(
-                        detached_script_input(item, keys)
-                        for item in program.replay_inputs
-                    )
-                except ReplayGraphError:
+                    rebound = detached_script(program, keys)
+                except ValueError:
                     # Keep the saved checkpoint if an input has no recorded source.
                     return False
                 self.revisions.add(
-                    spec=program.with_replay_inputs(inputs),
+                    spec=rebound,
                     revision_id=keys[old],
                     source_owner_uid=node.uid,
                     graph_owned=True,

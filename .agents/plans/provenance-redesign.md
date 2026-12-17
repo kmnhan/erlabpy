@@ -88,7 +88,9 @@ the recorded inputs. A paste between Managers rebinds the primary input
 and retains the other recorded inputs. After a standalone result is opened,
 later operations retain the earlier calculations even if only the final
 array is available. The workspace can reopen this history without reading
-the original data.
+the original data. A detached copy owns its selection settings. When a
+document host approves a reload, the Python step uses the new file revision
+and applies the recorded selection once.
 
 The [history tests](../../tests/interactive/imagetool/manager/provenance/test_restore_transforms.py)
 execute the copied code and compare it with the displayed values. The
