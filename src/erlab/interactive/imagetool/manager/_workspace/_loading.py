@@ -2153,20 +2153,6 @@ class _WorkspaceLoader:
         ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}
         ids.update(revision_map)
         operations.restore_document(document, nodes, uid_map, ids)
-        # Recover the ownership of both open filters and earlier filters that
-        # Revert can display again. Keep the import transaction out of the roots.
-        displays = {
-            ids.get(key, key)
-            for key, record in document.revisions.items()
-            if record.view is not None and not record.retain_result
-        }
-        if displays:
-            operations.revisions.recover_display_ownership(
-                displays,
-                workspace_revisions.retained_revision_ids(
-                    self._manager, include_retained_roots=False, legacy_only=True
-                ),
-            )
 
     def _from_h5py_workspace_file(
         self,

@@ -122,6 +122,15 @@ against the [performance criteria](#performance-and-large-workspaces).
    this phase and the 1,213 provenance and replay checks passed. Both Qt
    bindings passed the preview, released workspace and tutorial cases.
    Ruff, mypy, the test partition check and the HTML build passed.
+4. Replace now keeps two arrays after eight increments, including after
+   save and reopen. A temporary reader keeps its values without adding a
+   saved checkpoint. An independent window retains its exact input and
+   history even after the producing windows close. Refresh advances earlier
+   steps to the accepted revisions. Six scan changes now leave nine history
+   records instead of 36. An imported window can reorder its own unary steps
+   by revision ID. Reorder preserves each call's settings and its live input.
+   The 202 graph checks passed, as did 26 targeted checks on PyQt6 and 33
+   on PySide6. Ruff, mypy and the test partition check passed.
 
 ## Migration status
 

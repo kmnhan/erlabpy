@@ -3796,15 +3796,15 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             for segment_index, segment in enumerate(movable_segments, start=1)
         )
 
-    def _reorder_operation_blocks(
+    def _reorder_indices(
         self,
         sections: Sequence[_ProvenanceReorderSection],
         orders: Mapping[
             _ProvenanceReorderSectionRef,
             Sequence[_ProvenanceOperationBlockRef],
         ],
-    ) -> ToolProvenanceSpec:
-        """Return a validated spec with allowed provenance blocks permuted."""
+    ) -> list[int]:
+        """Validate the permutation and return the new order of the operations."""
         expected_section_refs = tuple(section.ref for section in sections)
         if len(set(expected_section_refs)) != len(expected_section_refs):
             raise ValueError("Provenance reorder sections must be unique")
@@ -3867,6 +3867,18 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 for index in range(block_ref.start, block_ref.stop)
             ]
 
+        return index_order
+
+    def _reorder_operation_blocks(
+        self,
+        sections: Sequence[_ProvenanceReorderSection],
+        orders: Mapping[
+            _ProvenanceReorderSectionRef,
+            Sequence[_ProvenanceOperationBlockRef],
+        ],
+    ) -> ToolProvenanceSpec:
+        """Return a validated spec with allowed provenance blocks permuted."""
+        index_order = self._reorder_indices(sections, orders)
         if self.kind in {"script", "file"}:
             candidate = self.model_copy(
                 update={"steps": tuple(self.steps[index] for index in index_order)}

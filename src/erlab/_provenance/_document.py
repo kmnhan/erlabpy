@@ -561,10 +561,11 @@ class GraphDocument(_Record):
         revision_ids: Mapping[str, str],
         checkpoint_ids: frozenset[str],
         checkpoint: Callable[[str], xr.DataArray],
+        reader_ids: frozenset[str] = frozenset(),
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
         graph._write_generation()
-        staged = ProvenanceGraph(release_display=graph._release_display)
+        staged = ProvenanceGraph(release_checkpoint=graph._release_checkpoint)
         uid_map = {
             key: (open_entries.get(key) or entry_ids.get(key) or uuid.uuid4().hex)
             for key in (*self.entries, *self.closed)
@@ -720,6 +721,9 @@ class GraphDocument(_Record):
                 revision(key)
                 for key in (self.entries[old].source, self.entries[old].displayed)
             )
+        for key in records.keys() & reader_ids:
+            required.add(key)
+            staged._readers[key] = staged._hold_visible(key, checkpoint)
         if missing := required - checkpoint_ids:
             raise ValueError(
                 f"Workspace is missing graph checkpoints: {sorted(missing)}"
@@ -797,6 +801,7 @@ class GraphDocument(_Record):
         graph._files.update(staged._files)
         graph._revisions.update(staged._revisions)
         graph._displayed.update(staged._displayed)
+        graph._readers.update(staged._readers)
         graph._entries.update(staged._entries)
         graph._entry_roots.update(staged._entry_roots)
         graph._closed.update(

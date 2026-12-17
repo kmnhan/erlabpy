@@ -664,13 +664,8 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
         xr.testing.assert_identical(
             node.slicer_area._data, (data + 200).isel(x=slice(1, 3))
         )
-        if pin_at is not None:
-            restored_input = node.provenance_spec.root_input
-            assert restored_input is not None
-            if restored_input.follow_source:
-                fallback = restored_input.parsed_provenance_spec()
-                assert fallback.root_input is not None
-                assert not fallback.root_input.follow_source
+        # The next reload must respect both direct pins and pins in a
+        # saved input, regardless of how the workspace represented them.
         (data + 400).to_netcdf(path, engine="h5netcdf", mode="w")
         assert manager._lineage_controller._reload_target_with_continuations(
             node.index, ()
@@ -1843,7 +1838,12 @@ def test_filtered_replacement_releases_only_unclaimed_display(
         filtered = graph.current_revision(node.uid)
         assert store._captured_data(filtered).chunks is not None
         if legacy_capture:
-            assert node.revision_id_for_role("displayed") == filtered
+            store.add(
+                spec=script(
+                    start_label="Saved filter",
+                    root_input=ScriptInput(name="data", revision_id=filtered),
+                )
+            )
 
         graph.adopt_checkpoint("second", filtered, graph.data(filtered))
         manager._operations.submit(
@@ -1862,7 +1862,7 @@ def test_filtered_replacement_releases_only_unclaimed_display(
         with Callback(start=lambda _graph: computations.append(None)):
             with store.retain((filtered,)):
                 graph.remove_entry("second")
-                assert graph.is_virtual(filtered)
+                assert (filtered in graph.checkpoint_ids) is legacy_capture
                 assert store.has_data(filtered)
             assert store.has_data(filtered) is legacy_capture
             assert filtered in store

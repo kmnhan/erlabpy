@@ -382,6 +382,12 @@ class _WorkspaceController:
     def _discard_unreachable_provenance_revisions(
         self, extra_roots: frozenset[str] = frozenset()
     ) -> None:
+        self._manager._operations.graph.release_inputs_except(
+            workspace_revisions.retained_revision_ids(
+                self._manager, include_retained_roots=False, legacy_only=True
+            )
+            | extra_roots
+        )
         self._manager._provenance_revisions.discard_unreachable(
             workspace_revisions.retained_revision_ids(self._manager)
             | self._manager._operations.graph.revision_ids

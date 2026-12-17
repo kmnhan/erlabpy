@@ -276,15 +276,19 @@ def test_replacing_a_derived_entry_reapplies_its_previous_step(graph) -> None:
     a1 = graph.replace("A", Recipe.bind(Scale(factor=10), Follow("A")))
     assert graph.is_stale("B")
 
-    b2 = graph.refresh("B")
-    ((_, crop),) = graph.revision(b2).producer.inputs
-    assert crop != b0
-    assert graph.is_virtual(crop)
-    with pytest.raises(ValueError, match="no data checkpoint"):
-        graph._checkpoint_data_for_save(crop)
-    assert graph.revision(crop).producer.inputs == (("data", a1),)
-    assert graph.revision(b0).producer.inputs == (("data", a0),)
-    xr.testing.assert_identical(graph.data(b0), xr.DataArray([2, 3], dims="x"))
+    # A reader of the original selection can keep it across Refresh.
+    with graph.retain(b0):
+        b2 = graph.refresh("B")
+        ((_, crop),) = graph.revision(b2).producer.inputs
+        assert crop != b0
+        assert graph.is_virtual(crop)
+        with pytest.raises(ValueError, match="no data checkpoint"):
+            graph._checkpoint_data_for_save(crop)
+        assert graph.revision(crop).producer.inputs == (("data", a1),)
+        assert graph.revision(b0).producer.inputs == (("data", a0),)
+        xr.testing.assert_identical(graph.data(b0), xr.DataArray([2, 3], dims="x"))
+        assert graph.next_inputs("B") == (("data", EarlierStep(crop)),)
+    assert not graph.has_revision(b0)
     xr.testing.assert_identical(graph.data(b2), xr.DataArray([40, 60], dims="x"))
     assert not graph.is_stale("B")
 
@@ -1019,14 +1023,16 @@ def test_replace_keeps_pending_producer_and_its_pinned_input(graph, derived) -> 
     xr.testing.assert_identical(graph.data(b2), xr.DataArray(16))
     assert graph.is_stale("B")
 
-    refreshed = graph.refresh("B")
-    xr.testing.assert_identical(graph.data(refreshed), xr.DataArray(120))
-    assert not graph.is_stale("B")
-    ((_, middle),) = graph.revision(refreshed).producer.inputs
-    ((_, earlier),) = graph.revision(middle).producer.inputs
-    assert graph.revision(earlier).producer.inputs == (("data", pin),)
-    assert graph.revision(pin).producer.inputs == (("data", a),)
-    assert graph.revision(b1).producer.inputs == (("data", b0),)
+    with graph.retain(b1):
+        refreshed = graph.refresh("B")
+        xr.testing.assert_identical(graph.data(refreshed), xr.DataArray(120))
+        assert not graph.is_stale("B")
+        ((_, middle),) = graph.revision(refreshed).producer.inputs
+        ((_, earlier),) = graph.revision(middle).producer.inputs
+        assert graph.revision(earlier).producer.inputs == (("data", pin),)
+        assert graph.revision(pin).producer.inputs == (("data", a),)
+        assert graph.revision(b1).producer.inputs == (("data", b0),)
+    assert not graph.has_revision(b1)
     graph.replace("B", Recipe.bind(Scale(1), Follow("B")))
     assert not graph.is_stale("B")
 
@@ -5196,3 +5202,57 @@ def test_recorded_datetime_indexer(graph, reopen):
         xr.testing.assert_identical(result, expected)
         assert result.point.dtype == np.float32
         assert result.timestamp.dtype == np.dtype("datetime64[ns]")
+
+
+def test_reorder_preserves_each_execution_and_follows_the_next_scan(graph):
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scan = xr.DataArray([1.0, 4.0], dims="x")
+    graph.add_source("scan", scan)
+    with xr.set_options(keep_attrs=True):
+        first = graph.derive(
+            "out", Recipe.bind(ArithmeticOperation.from_scalar("+", 1), Follow("scan"))
+        )
+    with xr.set_options(keep_attrs=False):
+        second = graph.replace(
+            "out", Recipe.bind(ArithmeticOperation.from_scalar("*", 2), Follow("out"))
+        )
+    change = HistoryChange("out", second, "reorder", order=(second, first))
+    graph.adopt_checkpoint("scan", "next", scan + 3)
+    graph.change_history((change,))
+    key = graph.current_revision("out")
+    xr.testing.assert_identical(graph.data(key), scan * 2 + 1)
+    assert graph.is_stale("out")
+    _, multiply, increment = graph.recorded_lineage(key)
+    assert multiply.producer.execution.as_dict()["keep_attrs"] is False
+    assert increment.producer.execution.as_dict()["keep_attrs"] is True
+    xr.testing.assert_identical(graph.data(graph.refresh("out")), (scan + 3) * 2 + 1)
+    assert graph.followed_entries("out") == {"scan"}
+    with pytest.raises(ValueError, match="calculation changed"):
+        graph.change_history((change,))
+
+
+def test_refresh_rebases_earlier_steps_on_current_inputs(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import ArithmeticOperation, ThinOperation
+
+    scan = xr.DataArray(np.arange(6.0).reshape(3, 2), dims=("x", "y"))
+    graph.add_source("scan", scan)
+    graph.derive(
+        "result",
+        Recipe.bind(ThinOperation(mode="per_dim", factors={"x": 2}), Follow("scan")),
+    )
+    increment = Recipe.bind(ArithmeticOperation.from_scalar("+", 1.0), Follow("result"))
+    graph.replace("result", increment)
+    for n in range(1, 7):
+        source = f"scan-{n}"
+        graph.adopt_checkpoint("scan", source, scan + n * 10)
+        graph.refresh("result")
+        key = graph.replace("result", increment)
+        xr.testing.assert_identical(graph.data(key), scan[::2] + n * 10 + n + 1)
+        assert not graph.is_stale("result")
+        lineage = {r.revision_id for r in graph.recorded_lineage(key)}
+        assert len(lineage) == n + 3
+        assert set(GraphDocument.capture(graph).revisions) == lineage
+        assert graph.checkpoint_ids == {source, key}

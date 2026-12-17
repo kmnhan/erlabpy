@@ -2150,7 +2150,7 @@ class _ManagedWindowNode(QtCore.QObject):
         """Bind a saved checkpoint without reading its data or running its recipe."""
         installing = self.manager._operations.installing(self.uid)
         if revision_id is not None and not installing:
-            self.manager._provenance_revisions.claim_graph_inputs(None, revision_id)
+            self.manager._provenance_revisions.retain_inputs(None, revision_id)
         self._revision_ids_by_role.clear()
         self._legacy_source_history_id = None if installing else revision_id
         if revision_id is None:
@@ -2235,6 +2235,7 @@ class _ManagedWindowNode(QtCore.QObject):
         *,
         primary_checkpoint_required: bool = True,
         graph_owned: bool = False,
+        output_alias: str | None = None,
         displayed_data: xr.DataArray | None = None,
         rollback: contextlib.ExitStack | None = None,
     ) -> str:
@@ -2242,8 +2243,6 @@ class _ManagedWindowNode(QtCore.QObject):
         token = self.snapshot_token_for_role(data_role)
         cached = self._revision_ids_by_role.get(data_role)
         if cached is not None and cached[0] == token:
-            if not graph_owned and not self.manager._operations.installing(self.uid):
-                self.manager._provenance_revisions.claim_graph_inputs(None, cached[1])
             return cached[1]
         if (
             data_role == "displayed"
@@ -2253,12 +2252,6 @@ class _ManagedWindowNode(QtCore.QObject):
             source = self._revision_ids_by_role.get("source")
             if source is not None and source[0] == token:
                 self._revision_ids_by_role[data_role] = source
-                if not graph_owned and not self.manager._operations.installing(
-                    self.uid
-                ):
-                    self.manager._provenance_revisions.claim_graph_inputs(
-                        None, source[1]
-                    )
                 return source[1]
         with self.manager._workspace_controller.local_provenance_change():
             base_spec = self.provenance_spec
@@ -2305,6 +2298,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 spec,
                 backing=backing,
                 graph_owned=graph_owned,
+                output_alias=output_alias,
                 source_owner_uid=self.uid,
                 primary_revision_id=(
                     self._legacy_source_history_id
@@ -2517,7 +2511,7 @@ class _ManagedWindowNode(QtCore.QObject):
         replay_source_data: xr.DataArray | None = None,
     ) -> None:
         if not self.manager._operations.installing(self.uid):
-            self.manager._provenance_revisions.claim_graph_inputs(provenance_spec)
+            self.manager._provenance_revisions.retain_inputs(provenance_spec)
         with self.manager._workspace_controller.local_provenance_change():
             self._provenance_spec = self._normalize_provenance(
                 parse_tool_provenance_spec(provenance_spec), replay_source_data

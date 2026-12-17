@@ -63,7 +63,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     import xarray as xr
@@ -202,7 +202,7 @@ class _ManagedOperations:
         self.graph = ProvenanceGraph(
             read_file=_read_file,
             install=self._install,
-            release_display=self.revisions.release_display,
+            release_checkpoint=self.revisions.release_checkpoint,
             schedule_auto=self._schedule_auto,
             plan_checkpoint=self._plan_checkpoint,
             checkpoint_sources=lambda uid: (
@@ -254,6 +254,7 @@ class _ManagedOperations:
         for uid in self.graph.entry_ids:
             self.graph.remove_entry(uid)
         self._tokens.clear()
+        self.graph.release_inputs_except(())
         self.revisions.discard_unreachable(())
 
     @contextmanager
@@ -283,6 +284,10 @@ class _ManagedOperations:
         entry_ids: Mapping[str, str],
         revision_ids: Mapping[str, str],
     ) -> None:
+        from erlab.interactive.imagetool.manager._workspace._revisions import (
+            retained_revision_ids,
+        )
+
         open_entries = {old: node.uid for old, node in nodes.items()}
         for call in document.file_calls():
             _file_loader(call)
@@ -297,12 +302,20 @@ class _ManagedOperations:
                 if self.revisions.has_data(key)
             ),
             checkpoint=self.revisions._captured_data,
+            reader_ids=retained_revision_ids(
+                self.manager, include_retained_roots=False, legacy_only=True
+            ),
         )
-        self.revisions.use_graph_history(
+        self._register_revisions(
             revision_ids.get(key, key) for key in document.revisions
         )
         for old in document.entries.keys() & nodes.keys():
             self._bind_graph_entry(nodes[old])
+
+    def _register_revisions(self, keys: Iterable[str]) -> None:
+        for key in keys:
+            if self.graph.has_revision(key) and key in self.revisions:
+                self._retain_host_revision(key, self.revisions.owner(key))
 
     def _bind_graph_entry(self, node: _ManagedWindowNode) -> None:
         uid = node.uid
@@ -332,7 +345,7 @@ class _ManagedOperations:
             entry_ids.values(), entry_ids, fork_revisions=branch.rebound_revisions
         )
         branch.attach(revision_ids)
-        self.revisions.use_graph_history(revision_ids.values())
+        self._register_revisions(revision_ids.values())
         for entry in branch.entries:
             self._bind_graph_entry(
                 self.manager._node_for_target(entry_ids[entry.entry_id])
@@ -797,9 +810,9 @@ class _ManagedOperations:
             preview.data, source, operation, preview.settings
         ), install
 
-    def _retain_host_revision(self, revision: str, uid: str) -> None:
+    def _retain_host_revision(self, revision: str, uid: str | None) -> None:
         """Keep the host projection until the graph and its current row release it."""
-        self.revisions.use_graph_history((revision,))
+        self.revisions.use_graph_history(revision)
         self.graph.on_release(
             revision,
             functools.partial(
@@ -811,13 +824,15 @@ class _ManagedOperations:
     def _release_input(
         store: _ProvenanceRevisionStore,
         manager_ref: weakref.ReferenceType[ImageToolManager],
-        uid: str,
+        uid: str | None,
         revision: str,
     ) -> None:
         manager = manager_ref()
         node = (
             None
-            if manager is None or manager._provenance_revisions is not store
+            if manager is None
+            or uid is None
+            or manager._provenance_revisions is not store
             else manager._tool_graph.nodes.get(uid)
         )
         if node is not None and revision in node.active_revision_ids():
@@ -899,10 +914,13 @@ class _ManagedOperations:
             yield
             return
         self.observe(node)
+        name = operation.preferred_replay_output_name() or self.output_name(node.uid)
         self._installing.add(node.uid)
         try:
             yield
-            key = node.revision_id_for_role("source", graph_owned=True)
+            key = node.revision_id_for_role(
+                "source", graph_owned=True, output_alias=name
+            )
             store = self.revisions
             display = None
             accepted = node.slicer_area._recorded_filter
@@ -1675,11 +1693,11 @@ class _ManagedOperations:
         for update in updates:
             uid = update.entry_id
             key = update.revision.revision_id
-            if self.graph.can_replay_display(key):
-                # Revert can make a previous filter the window's source again.
+            if key in self.revisions and not self.revisions.has_data(key):
+                # Revert can make an intermediate result the source again.
                 self.revisions.attach_checkpoint(key, update.data)
             if update.revision.revision_id in self._pending_checkpoints:
-                self.revisions.claim_graph_inputs(
+                self.revisions.retain_inputs(
                     self.manager._node_for_target(uid).provenance_spec
                 )
             if update.source_changed:

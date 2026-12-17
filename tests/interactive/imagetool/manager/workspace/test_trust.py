@@ -1169,14 +1169,12 @@ def test_fit_provenance_approval_preserves_saved_revision_history(
         with WorkspaceStore(after_approval) as store:
             normalized_manifest = store.current_generation().manifest
         assert not workspace_code_trust_manifest(normalized_manifest).entries
-        assert original_revision_id not in {
-            entry["revision_id"]
+        normalized_records = {
+            entry["revision_id"]: entry
             for entry in normalized_manifest["provenance_revisions"]
         }
-        assert normalized_revision_id in {
-            entry["revision_id"]
-            for entry in normalized_manifest["provenance_revisions"]
-        }
+        assert original_revision_id not in normalized_records
+        assert normalized_revision_id in normalized_records
         with WorkspaceStore(before_approval) as store:
             assert store.current_generation().manifest == original_manifest
 
@@ -1191,11 +1189,23 @@ def test_fit_provenance_approval_preserves_saved_revision_history(
         assert not document_trust_is_trusted(manager._workspace_state.code_trust)
         entries = current_workspace_code_trust_manifest(manager).entries
         assert any("serialized-callable" in entry.code for entry in entries)
-        for manifest in (original_manifest, normalized_manifest):
-            for entry in manifest["provenance_revisions"]:
-                retained = manager._provenance_revisions.get(entry["revision_id"])
-                assert retained is not None
-                assert revision_manifest_entry(retained) == entry
+        # The signed input keeps its exact owner and payload. An approved
+        # fit can become a graph operation, with a different display label.
+        revisions = manager._provenance_revisions
+        for entry in original_manifest["provenance_revisions"]:
+            retained = revisions.get(entry["revision_id"])
+            assert retained is not None
+            assert revision_manifest_entry(retained) == entry
+        approved = revisions.get(normalized_revision_id)
+        saved = normalized_records[normalized_revision_id]
+        assert approved.checkpoint_object_id == saved["checkpoint_object_id"]
+        assert (
+            approved.provenance_spec.operations[-1].model_dump(mode="json")
+            == saved["provenance_spec"]["steps"][-1]["operation"]
+        )
+        assert not provenance_operation_code_trust_entries(
+            approved.provenance_spec.operations[-1], location_prefix="operation"
+        )
         for target in (0, 1):
             manager.get_imagetool(target)
             node = manager._node_for_target(target)

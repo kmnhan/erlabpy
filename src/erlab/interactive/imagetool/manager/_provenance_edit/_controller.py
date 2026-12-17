@@ -138,7 +138,7 @@ class _ValidatedProvenanceEdit:
 @dataclasses.dataclass(frozen=True)
 class _ProvenanceReorderSession:
     node_uid: str
-    scope: typing.Literal["display", "source"]
+    scope: typing.Literal["display", "source", "graph"]
     spec: ToolProvenanceSpec
     sections: tuple[_ProvenanceReorderSection, ...]
     node_snapshot_token: str
@@ -450,9 +450,26 @@ class _ProvenanceEditController:
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
     ) -> tuple[
-        typing.Literal["display", "source"],
+        typing.Literal["display", "source", "graph"],
         ToolProvenanceSpec | None,
     ]:
+        operations = self._manager._operations
+        if operations.current_history(node) is not None and operations.graph.has_recipe(
+            node.uid
+        ):
+            # Only the labels and atomic block boundaries are needed for the
+            # dialog. The graph applies the permutation to the original calls.
+            keys = operations.graph.reorderable_steps(node.uid)
+            if len(keys) < 2:
+                return "graph", None
+            return "graph", full_data(
+                *(
+                    typing.cast(
+                        "Application", operations.graph.revision(key).producer
+                    ).operation
+                    for key in keys
+                )
+            )
         if node.parent_uid is not None and node.source_spec is not None:
             return "source", node.displayed_source_spec
         return "display", node.displayed_provenance_spec
@@ -498,7 +515,10 @@ class _ProvenanceEditController:
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         spec: ToolProvenanceSpec,
+        scope: typing.Literal["display", "source", "graph"],
     ) -> tuple[_ProvenanceReorderSection, ...]:
+        if scope == "graph":
+            return spec._reorder_sections()
         active_filter_ref = self._active_filter_ref(node, spec)
         return spec._reorder_sections(
             fixed_refs=(() if active_filter_ref is None else (active_filter_ref,))
@@ -618,12 +638,19 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         scope, spec = self._reorder_target(node)
         if spec is None:
+            if scope == "graph":
+                return (
+                    False,
+                    "Select a window with at least two movable steps of its own.",
+                )
             return False, "This ImageTool does not have replayable provenance."
-        if not self._reorder_sections(node, spec):
+        if not self._reorder_sections(node, spec, scope):
             return (
                 False,
                 "There are no two movable steps inside the same provenance section.",
             )
+        if scope == "graph":
+            return True, ""
         if reason := self._reorder_replay_unavailable_reason(node, scope, spec):
             return False, reason
         return True, ""
@@ -647,7 +674,7 @@ class _ProvenanceEditController:
         if spec is None:  # pragma: no cover - guarded by can_reorder_steps.
             self._show_unavailable("No provenance spec is available.")
             return
-        sections = self._reorder_sections(node, spec)
+        sections = self._reorder_sections(node, spec, scope)
         parent_snapshot_token = None
         if scope == "source":
             parent_snapshot_token = self._manager._parent_node(node).snapshot_token
@@ -691,7 +718,7 @@ class _ProvenanceEditController:
                 )
         if self._dependency_snapshot_tokens(spec) != session.dependency_snapshot_tokens:
             return None, "A provenance input changed while the dialog was open."
-        if self._reorder_sections(node, spec) != session.sections:
+        if self._reorder_sections(node, spec, scope) != session.sections:
             return (
                 None,
                 "The available provenance steps changed while the dialog was open.",
@@ -715,16 +742,31 @@ class _ProvenanceEditController:
 
         dialog.set_busy(True)
         try:
-            candidate = session.spec._reorder_operation_blocks(
-                session.sections,
-                dialog.reorder_plan(),
-            )
-            self._validate_and_replace(
-                node,
-                session.scope,
-                candidate,
-                where="validating the reordered provenance",
-            )
+            plan = dialog.reorder_plan()
+            if session.scope == "graph":
+                graph = self._manager._operations.graph
+                steps = graph.reorderable_steps(node.uid)
+                indices = session.spec._reorder_indices(session.sections, plan)
+                graph.change_history(
+                    (
+                        HistoryChange(
+                            node.uid,
+                            graph.source_revision(node.uid),
+                            "reorder",
+                            order=tuple(steps[index] for index in indices),
+                        ),
+                    )
+                )
+            else:
+                candidate = session.spec._reorder_operation_blocks(
+                    session.sections, plan
+                )
+                self._validate_and_replace(
+                    node,
+                    session.scope,
+                    candidate,
+                    where="validating the reordered provenance",
+                )
         except _TrustedProvenanceReplayCancelled:
             dialog.set_busy(False)
             return

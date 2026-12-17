@@ -21,7 +21,6 @@ import erlab.interactive.imagetool.manager._extensions._dialogs as extension_dia
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab._provenance import ProvenanceGraph
 from erlab._provenance._files import (
     _deserialize_loader_kwargs,
     _load_provenance_from_file_details,
@@ -1625,60 +1624,38 @@ def test_manager_selection_provenance_edit_restores_from_high_dimensional_source
 
 
 def test_manager_source_bound_derivation_rows_are_metadata_only(
-    monkeypatch: pytest.MonkeyPatch,
+    manager_context, monkeypatch
 ) -> None:
-    calls: list[str] = []
+    from erlab.interactive.imagetool import itool
 
-    def record_apply(
-        self: ToolProvenanceOperation,
-        data: xr.DataArray,
-    ) -> xr.DataArray:
-        calls.append(self.op)
-        return data
+    def unexpected_read(*_args, **_kwargs):
+        pytest.fail("History rows must not read or recompute the source")
 
-    monkeypatch.setattr(
-        SymmetrizeNfoldOperation,
-        "apply",
-        record_apply,
-    )
-    monkeypatch.setattr(
-        KspaceConvertOperation,
-        "apply",
-        record_apply,
-    )
+    data = xr.DataArray(np.zeros((3, 4)), dims=("x", "y"))
     source_spec = full_data(
         SymmetrizeNfoldOperation(fold=4, axes=("x", "y")),
         KspaceConvertOperation(),
     )
-    parent = _fake_edit_node(full_data(), uid="parent")
-    parent.current_source_data = lambda: pytest.fail(
-        "metadata rendering must not compute parent source data"
-    )
-    child = _fake_edit_node(
-        None,
-        uid="child",
-        parent_uid="parent",
-        source_spec=source_spec,
-        source_display_spec=source_spec,
-    )
-    child.manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        _parent_node=lambda _node: parent,
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _lineage_controller=types.SimpleNamespace(
-            _has_recorded_script_input=lambda _item: False
-        ),
-    )
-    child.derivation_display_rows_cache_key = (
-        manager_wrapper._ManagedWindowNode.derivation_display_rows_cache_key.fget(child)
-    )
-
-    rows = manager_wrapper._ManagedWindowNode.derivation_display_rows.fget(child)
-
-    assert calls == []
-    assert rows is not None
-    assert any(row.entry.label.startswith("Rotational Symmetrize") for row in rows)
-    assert any(row.entry.label.startswith("Convert to momentum") for row in rows)
+    with manager_context() as manager:
+        root = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        child = manager.add_imagetool_child(
+            itool(data, manager=False, execute=False),
+            root,
+            source_spec=source_spec,
+            show=False,
+        )
+        monkeypatch.setattr(
+            manager._node_for_target(root), "current_source_data", unexpected_read
+        )
+        for operation in (SymmetrizeNfoldOperation, KspaceConvertOperation):
+            monkeypatch.setattr(operation, "apply", unexpected_read)
+        node = manager._node_for_target(child)
+        node._mark_provenance_changed()
+        rows = node.derivation_display_rows
+        assert any(row.entry.label.startswith("Rotational Symmetrize") for row in rows)
+        assert any(row.entry.label.startswith("Convert to momentum") for row in rows)
 
 
 def test_manager_derivation_cache_key_supports_deep_lineages() -> None:

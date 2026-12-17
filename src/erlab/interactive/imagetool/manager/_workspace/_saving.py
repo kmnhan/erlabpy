@@ -39,7 +39,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     from erlab.interactive._options.schema import WorkspaceCompressionMode
     from erlab.interactive.imagetool.manager._extensions._models import (
@@ -891,12 +891,10 @@ class _WorkspaceSaver:
         graph = self._manager._operations.graph
         # The saved graph already selected the reachable revisions. A console
         # expression alone must not keep an extra checkpoint in the workspace.
-        graph_ids: Collection[str] = ()
-        document = GraphDocument.capture(graph) if graph.entry_ids else None
-        if document is not None:
+        document = GraphDocument.capture(graph)
+        if document.revisions:
             saved = document.model_dump(mode="json")
             manifest["operation_graph"] = saved
-            graph_ids = saved["revisions"]
             # The graph binds both ImageTool roles on restore. A filter can
             # make the displayed revision differ from the source saved here.
             for node in manifest["nodes"]:
@@ -908,7 +906,7 @@ class _WorkspaceSaver:
                     ):
                         del node["current_revision_id"]
         revision_records = workspace_revisions.workspace_records(
-            self._manager, graph_ids
+            self._manager, document.revisions
         )
         manifest["provenance_revisions"] = (
             workspace_revisions.revision_manifest_entries(revision_records, document)

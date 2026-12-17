@@ -526,11 +526,12 @@ class HistoryChange:
 
     entry_id: str
     revision_id: str
-    action: typing.Literal["edit", "delete", "revert"]
+    action: typing.Literal["edit", "delete", "revert", "reorder"]
     operation: ToolProvenanceOperation | None = None
     changed_inputs: dict[str, Follow] = field(default_factory=dict)
     file_load: FileLoad | None = None
     group_operations: tuple[ToolProvenanceOperation, ...] = ()
+    order: tuple[str, ...] = ()
 
 
 def is_unary_group(
@@ -770,7 +771,7 @@ class ProvenanceGraph:
         | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
         source_became_stale: Callable[[str], None] | None = None,
-        release_display: Callable[[str], None] | None = None,
+        release_checkpoint: Callable[[str], None] | None = None,
         install: Callable[[tuple[EvaluatedEntry, ...]], AbstractContextManager[None]]
         | None = None,
     ) -> None:
@@ -791,13 +792,14 @@ class ProvenanceGraph:
         self._displayed: weakref.WeakValueDictionary[str, _VisibleRevision] = (
             weakref.WeakValueDictionary()
         )
+        self._readers: dict[str, _VisibleRevision] = {}
         self._followers: dict[str, dict[str, set[str]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
         self._plan_checkpoint = plan_checkpoint
         self._checkpoint_sources = checkpoint_sources
         self._source_became_stale = source_became_stale
-        self._release_display = release_display
+        self._release_checkpoint = release_checkpoint
         self._schedule_auto = schedule_auto
         self._auto_pending: dict[str, None] = {}
         self._auto_scheduled = False
@@ -820,6 +822,7 @@ class ProvenanceGraph:
             for roots in self._entry_roots.values()
             for root in roots
         ]
+        pending.extend(reader.stored for reader in self._readers.values())
         for roles in self._closed.values():
             pending.extend(roles.values())
         reachable: set[str] = set()
@@ -837,25 +840,38 @@ class ProvenanceGraph:
         return frozenset(self._checkpoint_ids_for(self.workspace_revision_ids))
 
     def _checkpoint_ids_for(self, revisions: Iterable[str]) -> Iterator[str]:
+        required = set(self._readers)
+        for entry in self._entries.values():
+            required.update((entry.source_revision_id, entry.revision_id))
         return (
             key
             for key in revisions
-            if key in self._displayed or self._revisions[key].record.checkpointed
+            if key in required or self._revisions[key].record.checkpointed
         )
+
+    def retain_inputs(self, keys: Iterable[str]) -> None:
+        """Keep the exact inputs of independent readers, including their history."""
+        pending = {}
+        for key in keys:
+            if key not in self._revisions or key in self._readers:
+                continue
+            payload = self._checkpoint_payload(key)
+            if payload is None:
+                payload = protected_data(self.data(key))
+            pending[key] = payload
+        for key, payload in pending.items():
+            self._readers[key] = self._hold_visible(key, payload)
+
+    def release_inputs_except(self, keys: Collection[str]) -> None:
+        """Release a reader's values when it no longer refers to the input."""
+        for key in self._readers.keys() - keys:
+            del self._readers[key]
 
     def __contains__(self, entry_id: str) -> bool:
         return entry_id in self._entries
 
     def has_revision(self, revision_id: str) -> bool:
         return revision_id in self._revisions
-
-    def can_replay_display(self, revision_id: str) -> bool:
-        stored = self._revisions.get(revision_id)
-        return (
-            stored is not None
-            and stored.display_filter is not None
-            and not stored.record.checkpointed
-        )
 
     def current_revision(self, entry_id: str) -> str:
         return self._entries[entry_id].revision_id
@@ -985,9 +1001,11 @@ class ProvenanceGraph:
         finalizer.atexit = False
 
     @contextmanager
-    def retain(self, revision_id: str) -> Iterator[None]:
+    def retain(self, revision_id: str, *, checkpoint: bool = False) -> Iterator[None]:
         """Keep a selected revision and its inputs available across entry updates."""
-        saved = self._revisions[revision_id]
+        saved = (
+            self._displayed.get(revision_id) if checkpoint else None
+        ) or self._revisions[revision_id]
         try:
             yield
         finally:
@@ -1532,8 +1550,11 @@ class ProvenanceGraph:
             self._displayed[key] = visible
             # A later operation can keep the calculation alive long after the
             # last window stops displaying its values.
-            if self._release_display is not None and self.can_replay_display(key):
-                weakref.finalize(visible, self._release_display, key).atexit = False
+            if (
+                self._release_checkpoint is not None
+                and not visible.stored.record.checkpointed
+            ):
+                weakref.finalize(visible, self._release_checkpoint, key).atexit = False
         return visible
 
     def _bind_entry(
@@ -2467,10 +2488,76 @@ class ProvenanceGraph:
             filtered = owned[middle]
             yield owned[filtered.earlier["data"]], filtered, last
 
+    def reorderable_steps(self, entry_id: str) -> tuple[str, ...]:
+        """Return the window's unary steps, stopping at a separate input or edit."""
+        entry = self._entries[entry_id]
+        key = entry.source_revision_id
+        recipe = entry.recipe
+        steps = []
+        while isinstance(recipe, Recipe):
+            stored = self._revisions[key]
+            applied = stored.record.producer
+            if (
+                recipe is not stored.recipe
+                or not isinstance(applied, Application)
+                or len(applied.inputs) != 1
+                or applied.is_source_view
+                or stored.display_filter is not None
+            ):
+                break
+            steps.append(key)
+            source = recipe._captured.inputs[0][1]
+            if not isinstance(source, EarlierStep) or source.pending is not None:
+                break
+            key = source.revision_id
+            recipe = self._revisions[key].recipe
+        return tuple(reversed(steps))
+
+    def _reorder_edits(
+        self, change: HistoryChange
+    ) -> dict[EarlierStep, _EditedCalculation]:
+        steps = self.reorderable_steps(change.entry_id)
+        if (
+            not steps
+            or steps[-1] != change.revision_id
+            or len(steps) != len(change.order)
+            or set(steps) != set(change.order)
+        ):
+            raise ValueError("The calculation changed. Reopen the reorder dialog.")
+        edits: dict[EarlierStep, _EditedCalculation] = {}
+        # The first position keeps both the recorded input and the live
+        # binding. Each operation moves together with its execution settings.
+        first = self._revisions[steps[0]]
+        original = typing.cast("Application", first.record.producer)
+        following = typing.cast("Recipe", first.recipe)._captured
+        used: Binding = Pin(original.inputs[0][1])
+        future = following.inputs[0][1]
+        for position, key in zip(steps, change.order, strict=True):
+            applied = typing.cast("Application", self._revisions[key].record.producer)
+            target = EarlierStep(position)
+            edits[target] = _EditedCalculation(
+                Recipe._from_snapshot(
+                    applied.operation,
+                    (("data", used),),
+                    execution=applied.execution,
+                    origins=original.origins if not edits else (),
+                ),
+                Recipe._from_snapshot(
+                    applied.operation,
+                    (("data", future),),
+                    execution=applied.execution,
+                    origins=following.origins if not edits else (),
+                ),
+            )
+            used = future = target
+        return edits
+
     def _history_edits(
         self, change: HistoryChange
     ) -> dict[EarlierStep, _EditedCalculation] | _RetainedCalculation:
         """Map each affected application to its recorded and future inputs."""
+        if change.action == "reorder":
+            return self._reorder_edits(change)
         if change.action == "revert":
             file = self._primary_file_history(change.entry_id)
             if file is not None and file.revision_id == change.revision_id:
@@ -3057,23 +3144,12 @@ class ProvenanceGraph:
             if not isinstance(recipe, Recipe):
                 continue
             applied = typing.cast("Application", stored.record.producer)
-            for (slot, source), (_, used) in zip(
+            for (_, source), (_, used) in zip(
                 recipe._captured.inputs, applied.inputs, strict=True
             ):
                 if isinstance(source, EarlierStep):
-                    if binding.pending is not None and source.revision_id != used:
-                        # Refresh keeps the original producing step as a
-                        # binding even after it yields a newer revision.
-                        prior = (
-                            dict(stored.recipe._captured.inputs).get(slot)
-                            if isinstance(stored.recipe, Recipe)
-                            else None
-                        )
-                        if (
-                            not isinstance(prior, EarlierStep)
-                            or prior.revision_id != source.revision_id
-                        ):
-                            return True
+                    if source.revision_id != used:
+                        return True
                     pending.append((source, used))
                 elif self._bound_revision(source) != used:
                     return True
@@ -3960,25 +4036,21 @@ class ProvenanceGraph:
             values = dict(result.values[source] for _, source in step._captured.inputs)
             # Capture mutable results before the next step or the viewer uses them.
             data = protected_data(producer.apply(values))
-            if mode == "reload" or any(
-                isinstance(source, EarlierStep) and source.pending is not None
-                for _, source in step._captured.inputs
-            ):
-                # Use the file versions or pending steps this update accepted.
-                rebound = tuple(
-                    (
-                        slot,
-                        EarlierStep(used)
-                        if isinstance(source, EarlierStep)
-                        and source.revision_id != used
-                        else source,
-                    )
-                    for (slot, source), (_, used) in zip(
-                        step._captured.inputs, inputs, strict=True
-                    )
+            # The accepted earlier step supersedes its old revision. A pin
+            # still names an explicit checkpoint and a Follow stays live.
+            rebound = tuple(
+                (
+                    slot,
+                    EarlierStep(used)
+                    if isinstance(source, EarlierStep) and source.revision_id != used
+                    else source,
                 )
-                if rebound != step._captured.inputs:
-                    step = step._with_inputs(rebound)
+                for (slot, source), (_, used) in zip(
+                    step._captured.inputs, inputs, strict=True
+                )
+            )
+            if rebound != step._captured.inputs:
+                step = step._with_inputs(rebound)
         revision_id = self._stage_revision(
             result,
             step,

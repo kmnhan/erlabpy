@@ -257,9 +257,6 @@ class _ProvenanceRevisionStore:
         self._graph_owned: set[str] = set()
         self._graph: weakref.ReferenceType[ProvenanceGraph] | None = None
         self._retained_roots: dict[object, set[str]] = {}
-        self._deferred_graph_releases: dict[
-            str, typing.Literal["display", "record"]
-        ] = {}
 
     def __contains__(self, revision_id: object) -> bool:
         return revision_id in self._records
@@ -272,19 +269,19 @@ class _ProvenanceRevisionStore:
     def graph(self) -> ProvenanceGraph | None:
         return self._graph() if self._graph is not None else None
 
-    def use_graph_history(self, keys: Iterable[str]) -> None:
-        """Release imported descriptions after the graph has accepted the records."""
-        graph = self.graph
-        if graph is None:
+    def use_graph_history(self, key: str) -> None:
+        """Release the original description when the graph accepts an application."""
+        record = self._records.get(key)
+        if record is None:
             return
-        for key in keys:
-            record = self._records.get(key)
-            if (
-                record is not None
-                and record.provenance_spec is not None
-                and graph.history_output_name(key) is not None
-            ):
-                self._records[key] = replace(record, provenance_spec=None)
+        self._graph_owned.add(key)
+        graph = self.graph
+        if (
+            record.provenance_spec is not None
+            and graph is not None
+            and graph.history_output_name(key) is not None
+        ):
+            self._records[key] = replace(record, provenance_spec=None)
 
     def add(
         self,
@@ -340,14 +337,17 @@ class _ProvenanceRevisionStore:
             output_alias=output_alias,
             input_labels=input_labels,
         )
-        if not graph_owned and self._graph_owned:
-            self.claim_graph_inputs(parsed_spec, primary_revision_id)
+        if not graph_owned:
+            self.retain_inputs(parsed_spec, primary_revision_id)
         self._records[revision_id] = record
         if protected is not None:
             self._data[revision_id] = protected
         if graph_owned:
             self._graph_owned.add(revision_id)
         return revision_id
+
+    def owner(self, revision_id: str) -> str | None:
+        return self._records[revision_id].source_owner_uid
 
     def is_graph_owned(self, revision_id: str) -> bool:
         return revision_id in self._graph_owned
@@ -365,66 +365,40 @@ class _ProvenanceRevisionStore:
             self._data[key] = self._data[revision_id]
         return key
 
-    def recover_display_ownership(
-        self, displays: Iterable[str], other_roots: Iterable[str]
-    ) -> None:
-        """Leave a restored checkpoint intact if another reader can reach it."""
-        candidates = self._records.keys() & set(displays)
-        self._graph_owned.update(candidates - self._reachable_ids(other_roots))
-
-    def claim_graph_inputs(
+    def retain_inputs(
         self, spec: ToolProvenanceSpec | None, primary: str | None = None
     ) -> None:
-        """Transfer revisions used by a legacy owner to its regular retention rules."""
-        if not self._graph_owned:
+        """Keep the exact operands of an independent consumer."""
+        graph = self.graph
+        if graph is None:
             return
         roots = set(_spec_revision_ids(spec))
         if primary is not None:
             roots.add(primary)
-        # An existing legacy owner already claimed its inputs. Restored graph
-        # results can still lead to an earlier filter through their projection.
-        graph = self.graph
-        if self._graph_owned.isdisjoint(roots) and (
-            graph is None or not any(map(graph.has_revision, roots))
-        ):
-            return
-        claimed = self._reachable_ids(roots) & self._graph_owned
-        # A legacy reader can outlive the last graph window. Capture a virtual
-        # filter only on that handoff. Finish all reads before changing owners.
-        if graph is not None:
-            captured = {
-                key: graph.data(key)
-                for key in claimed
-                if not self.has_data(key) and graph.can_replay_display(key)
-            }
-            for key, data in captured.items():
-                self.attach_checkpoint(key, data)
-        self._graph_owned.difference_update(claimed)
+        graph.retain_inputs(roots)
+        for key in roots:
+            if (
+                key in self._records
+                and not self.has_data(key)
+                and graph.has_revision(key)
+            ):
+                self.attach_checkpoint(key, graph._checkpoint_data_for_save(key))
 
     def release_graph_result(self, revision_id: str) -> None:
-        if revision_id not in self._graph_owned:
-            return
-        if self._retained_roots and revision_id in self.checkpoint_revision_ids(()):
-            self._deferred_graph_releases[revision_id] = "record"
-        else:
+        if revision_id in self._graph_owned:
             self.discard_unpublished(revision_id)
 
-    def release_display(self, revision_id: str) -> None:
-        """Keep the filter description for history while the graph can replay it."""
-        if revision_id not in self._graph_owned:
-            return
-        if self._retained_roots and revision_id in self.checkpoint_revision_ids(()):
-            self._deferred_graph_releases.setdefault(revision_id, "display")
-            return
-        self._records[revision_id] = replace(
-            self._records[revision_id], checkpoint=None
-        )
-        self._data.pop(revision_id, None)
+    def release_checkpoint(self, revision_id: str) -> None:
+        """Release replayable values when the last reader stops using them."""
+        if self.has_data(revision_id):
+            self._records[revision_id] = replace(
+                self._records[revision_id], checkpoint=None
+            )
+            self._data.pop(revision_id, None)
 
     def discard_unpublished(self, revision_id: str) -> None:
         """Release a candidate after its installation was cancelled or failed."""
         self._graph_owned.discard(revision_id)
-        self._deferred_graph_releases.pop(revision_id, None)
         self._records.pop(revision_id, None)
         self._data.pop(revision_id, None)
 
@@ -457,7 +431,6 @@ class _ProvenanceRevisionStore:
         self.attach_checkpoint(revision_id, protected)
 
     def attach_checkpoint(self, revision_id: str, protected: xr.DataArray) -> None:
-        self._deferred_graph_releases.pop(revision_id, None)
         if self.has_data(revision_id):
             return
         self._records[revision_id] = replace(
@@ -517,18 +490,10 @@ class _ProvenanceRevisionStore:
                 if graph is not None:
                     for key in roots:
                         if graph.has_revision(key):
-                            readers.enter_context(graph.retain(key))
+                            readers.enter_context(graph.retain(key, checkpoint=True))
                 yield roots
         finally:
             del self._retained_roots[token]
-            if self._deferred_graph_releases:
-                still_retained = self.checkpoint_revision_ids(())
-                for key in self._deferred_graph_releases.keys() - still_retained:
-                    action = self._deferred_graph_releases.pop(key)
-                    if action == "display":
-                        self.release_display(key)
-                    elif key in self._graph_owned:
-                        self.discard_unpublished(key)
 
     def get(self, revision_id: str) -> _ProvenanceRevision | None:
         record = self._records.get(revision_id)
@@ -625,7 +590,6 @@ class _ProvenanceRevisionStore:
             raise KeyError(revision_id)
         if not _same_bound_provenance(record.provenance_spec, provenance_spec):
             raise ValueError("The bound recipe does not match the captured revision")
-        self.claim_graph_inputs(None, revision_id)
         return _BoundProvenanceRevision(record, copy.deepcopy(provenance_spec))
 
     def normalize_input(self, item: ScriptInput) -> ScriptInput:
@@ -834,15 +798,10 @@ class _ProvenanceRevisionStore:
         record = self._records.get(revision_id)
         return record is not None and record.checkpoint is not None
 
-    def _display_graph(self, revision_id: str) -> ProvenanceGraph | None:
-        graph = self.graph
-        if graph is not None and graph.can_replay_display(revision_id):
-            return graph
-        return None
-
     def can_resolve(self, revision_id: str) -> bool:
-        return (
-            self.has_data(revision_id) or self._display_graph(revision_id) is not None
+        graph = self.graph
+        return self.has_data(revision_id) or (
+            graph is not None and graph.has_revision(revision_id)
         )
 
     def _captured_data(self, revision_id: str) -> xr.DataArray:
@@ -857,8 +816,8 @@ class _ProvenanceRevisionStore:
 
     def resolve_data(self, revision_id: str) -> xr.DataArray:
         if not self.has_data(revision_id):
-            graph = self._display_graph(revision_id)
-            if graph is not None:
+            graph = self.graph
+            if graph is not None and graph.has_revision(revision_id):
                 return graph.data(revision_id)
         return self._captured_data(revision_id).copy(deep=True)
 

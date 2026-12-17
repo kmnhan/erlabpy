@@ -332,11 +332,9 @@ def current_workspace_code_trust_manifest(
             ),
         )
     graph = manager._operations.graph
-    document = GraphDocument.capture(graph) if graph.entry_ids else None
+    document = GraphDocument.capture(graph)
     # A closed script can still feed a graph result without a displayed description.
-    records = workspace_revisions.workspace_records(
-        manager, document.revisions if document is not None else ()
-    )
+    records = workspace_revisions.workspace_records(manager, document.revisions)
     entries.extend(
         _history_code_trust_entries(
             ((record.revision_id, record.provenance_spec) for record in records),

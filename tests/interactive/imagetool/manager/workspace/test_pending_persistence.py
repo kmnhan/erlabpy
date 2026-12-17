@@ -1301,6 +1301,7 @@ def test_manager_pending_memory_file_source_full_code_uses_saved_load_code(
 
 def test_manager_replay_source_survives_pending_workspace_load_and_duplicate(
     qtbot,
+    accept_dialog,
     tmp_path,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -1339,8 +1340,13 @@ def test_manager_replay_source_survives_pending_workspace_load_and_duplicate(
 
         wrapper = manager._tool_graph.root_wrappers[0]
         assert wrapper.pending_workspace_memory_payload is not None
-        source_revision = wrapper.provenance_spec.replay_inputs[0].revision_id
-        assert source_revision is not None
+        graph = manager._operations.graph
+        source_revision, first, _ = (
+            step.revision_id
+            for step in graph.recorded_lineage(graph.source_revision(wrapper.uid))
+        )
+        assert wrapper.provenance_spec.replay_inputs[0].revision_id == first
+        assert not manager._provenance_revisions.has_data(first)
         assert manager._provenance_revisions.has_data(source_revision)
         select_tools(manager, [0])
         manager._update_info(uid=wrapper.uid)
@@ -1354,11 +1360,30 @@ def test_manager_replay_source_survives_pending_workspace_load_and_duplicate(
 
         duplicate_index = typing.cast("int", manager.duplicate_imagetool(0))
         duplicate = manager._tool_graph.root_wrappers[duplicate_index]
-        assert duplicate.provenance_spec.replay_inputs[0].revision_id == source_revision
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(source_revision).compute(),
-            source,
+        duplicate_history = graph.recorded_lineage(graph.source_revision(duplicate.uid))
+        assert duplicate_history[0].revision_id == source_revision
+        assert (
+            duplicate.provenance_spec.replay_inputs[0].revision_id
+            == duplicate_history[1].revision_id
         )
+        # The two same-type steps must move by revision ID, even after import.
+        select_tools(manager, [0])
+        manager._update_info(uid=wrapper.uid)
+
+        def reorder(dialog):
+            assert dialog.current_view.move_current(1)
+            dialog.apply_button.click()
+
+        accept_dialog(
+            manager._provenance_edit_controller.open_reorder_dialog, accept_call=reorder
+        )
+        changed = graph.source_revision(wrapper.uid)
+        assert graph.data(changed).attrs["order"] == "first"
+        assert (
+            graph.data(graph.source_revision(duplicate.uid)).attrs["order"] == "second"
+        )
+        assert graph.recorded_lineage(changed)[0].revision_id == source_revision
+        assert graph.has_recipe(wrapper.uid)
 
 
 def test_generation_save_copies_pending_tools_without_construction(
@@ -2092,9 +2117,10 @@ def test_manager_promote_pending_child_memory_uses_saved_payload(
         root_node = manager._tool_graph.root_wrappers[0]
         assert child_node.pending_workspace_memory_payload is not None
         assert root_node.pending_workspace_memory_payload is not None
-        source_revision = root_node.provenance_spec.replay_inputs[0].revision_id
-        assert source_revision is not None
-        assert manager._provenance_revisions.has_data(source_revision)
+        graph = manager._operations.graph
+        source_revision = graph.recorded_lineage(graph.source_revision(root_node.uid))[
+            0
+        ].revision_id
 
         with monkeypatch.context() as patch:
             patch.setattr(
@@ -2114,12 +2140,12 @@ def test_manager_promote_pending_child_memory_uses_saved_payload(
         assert promoted_node.provenance_spec is not None
         select_tools(manager, [promoted_index])
         manager._update_info(uid=promoted_node.uid)
-        assert manager._provenance_edit_controller.can_reorder_steps()[0]
+        # The promoted child follows the root. Its only operation cannot
+        # be moved into the root's two-step history.
+        assert not manager._provenance_edit_controller.can_reorder_steps()[0]
+        assert graph.followed_entries(promoted_node.uid) == {root_node.uid}
         xr.testing.assert_identical(
-            manager._provenance_edit_controller._replay_candidate_result(
-                promoted_node, "display", promoted_node.provenance_spec
-            ).data,
-            child_data,
+            graph.data(graph.source_revision(promoted_node.uid)), child_data
         )
 
 

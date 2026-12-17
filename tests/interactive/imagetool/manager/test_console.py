@@ -1469,6 +1469,47 @@ def test_native_history_is_read_from_the_recorded_revision(
     check()
 
 
+def test_console_replacements_keep_only_required_arrays(console_source, tmp_path):
+    manager, tools, scan = console_source
+    uid = tools[0].uid
+    workspace = manager._workspace_controller
+    path = tmp_path / "replacements.itws"
+
+    def check(count):
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        key = graph.current_revision(uid)
+        history = graph.recorded_lineage(key)
+        assert len(history) == count + 1
+        required = {history[0].revision_id, key}
+        assert graph.checkpoint_ids == required
+        assert {key for key in graph.revision_ids if store.has_data(key)} == required
+        _, records = workspace.saving._workspace_manifest()
+        assert {r.revision_id for r in records if r.checkpoint is not None} == required
+        middle = history[3].revision_id
+        xr.testing.assert_identical(store.resolve_data(middle), scan + 3)
+        assert not store.has_data(middle)
+        xr.testing.assert_identical(tools[0].data, scan + count)
+
+    for _ in range(8):
+        tools[0].replace(tools[0] + 1)
+    check(8)
+    workspace.saving._save_workspace_document(path)
+    assert workspace.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    check(8)
+    graph = manager._operations.graph
+    store = manager._provenance_revisions
+    prior = graph.current_revision(uid)
+    with store.retain((prior,)):
+        tools[0].replace(tools[0] + 1)
+        xr.testing.assert_identical(store.resolve_data(prior), scan + 8)
+        _, records = workspace.saving._workspace_manifest()
+        assert prior not in {r.revision_id for r in records if r.checkpoint is not None}
+    check(9)
+
+
 def test_manager_console_bare_expression_opens_provenance_root(
     qtbot,
     manager_context: Callable[

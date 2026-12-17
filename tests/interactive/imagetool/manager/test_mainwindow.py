@@ -12634,13 +12634,13 @@ def test_streamed_inputs_release_superseded_host_checkpoints(qtbot, manager_cont
             }
             assert manager._provenance_revisions.revision_ids == current
 
-        # A source explicitly requested by another consumer keeps its prior values.
+        store = manager._provenance_revisions
         claimed = source.revision_id_for_role("source")
-        manager._data_replace([raw], [source.index])
-        assert manager._operations.update(child.uid)
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(claimed), scan
-        )
+        with store.retain((claimed,)):
+            manager._data_replace([raw], [source.index])
+            assert manager._operations.update(child.uid)
+            xr.testing.assert_identical(store.resolve_data(claimed), scan)
+        assert claimed not in store
 
 
 def test_clearing_filter_preview_does_not_publish_a_change(qtbot, manager_context):
@@ -13529,19 +13529,6 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
     def window(array):
         return itool(array, manager=False, execute=False)
 
-    def check_history(revisions, result_id, grid_id):
-        records = {row.revision_id: row for row in revisions.reachable([result_id])}
-        assert records.keys() == {result_id, scan_id, grid_id}
-        assert all(revisions.has_data(key) for key in records)
-        spec = records[result_id].provenance_spec
-        assert [(item.revision_id, item.data_role) for item in spec.replay_inputs] == [
-            (scan_id, "source"),
-            (grid_id, "displayed"),
-        ]
-        spec.steps[0].input_bindings.clear()
-        fresh = revisions.get(result_id).provenance_spec
-        assert fresh.steps[0].input_bindings == {"target": "target"}
-
     grid = xr.DataArray(
         np.arange(12.0).reshape(3, 4),
         dims=("x", "y"),
@@ -13567,43 +13554,41 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
         node = manager._node_for_target(result)
         scan_id = ops.graph.source_revision(data.uid)
         first_grid = ops.graph.current_revision(target.uid)
-        # A different owner can keep an immutable checkpoint for its own use.
-        claimed = node.revision_id_for_role("source")
-        original = store.resolve_data(claimed)
-        previous = ops.graph.current_revision(result)
-        for cycle in range(8):
-            target.slicer_area.replace_source_data(
-                grid.isel(x=[0, 2]).assign_coords(x=[cycle / 100, 2.0])
-            )
-            ops.update(result)
-            if previous != claimed:
-                assert previous not in store
-            # A still-claimed historical result retains the first target and source.
-            assert len(store.revision_ids) == 5
-            previous = ops.graph.current_revision(result)
-        xr.testing.assert_identical(store.resolve_data(claimed), original)
-        last_grid = ops.graph.current_revision(target.uid)
-        snapshot = store.copy()
-        with store.retain((claimed, previous)):
-            manager.remove_imagetool(node.index)
-            assert not ops.graph.entry_ids
-            assert not ops.graph.revision_ids
-            check_history(store, claimed, first_grid)
-            check_history(store, previous, last_grid)
-            retained = store.revision_ids
-            for cycle in range(3):
-                data.slicer_area.replace_source_data(grid + cycle)
-                assert store.revision_ids <= retained
-            xr.testing.assert_identical(store.resolve_data(claimed), original)
-        assert previous not in store
-
-    # A copy made before close can still resolve the last calculation on its own.
-    check_history(snapshot, previous, last_grid)
-    assert snapshot.checkpoint_revision_ids([previous]) == {
-        previous,
-        scan_id,
-        last_grid,
-    }
+        first = ops.graph.current_revision(result)
+        original = store.resolve_data(first)
+        previous = first
+        with store.retain((first,)):
+            for cycle in range(8):
+                target.slicer_area.replace_source_data(
+                    grid.isel(x=[0, 2]).assign_coords(x=[cycle / 100, 2.0])
+                )
+                ops.update(result)
+                if previous != first:
+                    assert previous not in store
+                previous = ops.graph.current_revision(result)
+                last_grid = ops.graph.current_revision(target.uid)
+                assert store.revision_ids == {
+                    scan_id,
+                    first_grid,
+                    first,
+                    last_grid,
+                    previous,
+                }
+            with store.retain((previous,)):
+                manager.remove_imagetool(node.index)
+                assert not ops.graph.workspace_revision_ids
+                for key, used_grid in ((first, first_grid), (previous, last_grid)):
+                    assert ops.graph.revision(key).producer.inputs == (
+                        ("data", scan_id),
+                        ("target", used_grid),
+                    )
+                    assert store.has_data(key)
+                data.slicer_area.replace_source_data(grid + 1)
+                xr.testing.assert_identical(store.resolve_data(first), original)
+            assert previous not in store
+        assert first not in store
+        assert first_grid not in store
+        assert not ops.graph.revision_ids
 
 
 def test_closed_follower_releases_inputs_as_each_window_changes(manager_context):

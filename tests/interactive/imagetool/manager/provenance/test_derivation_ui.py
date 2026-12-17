@@ -2111,6 +2111,7 @@ def test_manager_provenance_reorder_controller_tracks_dependencies_and_targets(
             return f"token-{role}"
 
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(current_history=lambda _node: None),
         _provenance_revisions=_ProvenanceRevisionStore(),
         _tool_graph=types.SimpleNamespace(nodes={"available": _Dependency()}),
         _workspace_controller=types.SimpleNamespace(
@@ -2461,6 +2462,7 @@ def test_manager_provenance_reorder_session_rejects_each_stale_input(
     )
     parent = types.SimpleNamespace(snapshot_token=parent_revision)
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(current_history=lambda _node: None),
         _provenance_revisions=_ProvenanceRevisionStore(),
         _tool_graph=types.SimpleNamespace(nodes={"node": node, "parent": parent}),
         _parent_node=lambda _node: parent,
@@ -2519,7 +2521,9 @@ def test_manager_provenance_reorder_session_rejects_each_stale_input(
     )
     assert controller._reorder_session_current(source_session)[0] is None
     monkeypatch.setattr(controller, "_dependency_snapshot_tokens", lambda _spec: ())
-    monkeypatch.setattr(controller, "_reorder_sections", lambda _node, _spec: ())
+    monkeypatch.setattr(
+        controller, "_reorder_sections", lambda _node, _spec, _scope: ()
+    )
     assert controller._reorder_session_current(source_session)[0] is None
 
 
@@ -7545,18 +7549,8 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     exec(copied.pop(), namespace)  # noqa: S102
     xr.testing.assert_identical(namespace["interpolated"], expected)
 
-    editor = manager._provenance_edit_controller
-    spec = result.displayed_provenance_spec
-    filter_ref = editor._active_filter_ref(result, spec)
-    assert spec._operation_for_ref(filter_ref) == filtered
-    edited_filter = GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5})
-    candidate = spec._replace_operation_ref(filter_ref, (edited_filter,))
-    base_spec, edit_filter = editor._split_active_filter(
-        result, candidate, active_filter_ref=filter_ref
-    )
-    assert base_spec.steps == result.provenance_spec.steps
-    assert base_spec.script_inputs == result.provenance_spec.script_inputs
-    assert edit_filter == edited_filter
+    filter_id = graph.display_filter_revision(result.uid)
+    assert graph.display_filter_for_edit(result.uid, filter_id).operation == filtered
 
     saved_data, state = area.persistence_data_and_state()
     reopened = itool(saved_data, manager=False, execute=False)
@@ -7582,6 +7576,15 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     refreshed = changed.interp_like(grid)
     xr.testing.assert_identical(
         area.displayed_data, filtered.apply(refreshed).transpose(*expected.dims)
+    )
+    edited = GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5})
+    saved_source = graph.source_revision(result.uid)
+    graph.edit_application(
+        result.uid, graph.display_filter_revision(result.uid), edited
+    )
+    assert graph.source_revision(result.uid) == saved_source
+    xr.testing.assert_identical(
+        area.displayed_data, edited.apply(refreshed).transpose(*expected.dims)
     )
     area.apply_filter_operation(None)
     xr.testing.assert_identical(

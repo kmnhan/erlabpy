@@ -302,19 +302,17 @@ def test_reopened_filters_support_open_input_and_revert(
         assert graph.source_revision(first) == primary
         assert store.has_data(primary)
         xr.testing.assert_identical(store.resolve_data(primary), normalize.apply(scan))
-        if reopen_result:
-            manager._operations.submit(
-                ThinOperation(mode="per_dim", factors={"y": 2}),
-                {"data": Follow(first)},
-                placement="replace",
-                destination=first,
-                make_window=lambda data: itool(data, manager=False, execute=False),
-                output_name="thinned",
-            )
-            assert not store.has_data(primary)
-        else:
-            assert node.revision_id_for_role("source") == primary
-            assert not store.is_graph_owned(primary)
+        # Looking up the source does not give it an independent reader.
+        assert node.revision_id_for_role("source") == primary
+        manager._operations.submit(
+            ThinOperation(mode="per_dim", factors={"y": 2}),
+            {"data": Follow(first)},
+            placement="replace",
+            destination=first,
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        assert not store.has_data(primary)
 
 
 @pytest.mark.parametrize("capture_before_reset", [True, False])
@@ -355,9 +353,21 @@ def test_legacy_history_keeps_filtered_input_after_graph_closes(
         )
         manager.remove_imagetool(1)
         manager.remove_imagetool(0)
-        assert not manager._operations.graph.has_revision(filtered)
+        graph = manager._operations.graph
+        assert not graph.entry_ids
+        assert filtered in graph.checkpoint_ids
         store = manager._provenance_revisions
         xr.testing.assert_identical(store.resolve_data(filtered), normalize.apply(scan))
+        # Save the independent reader without any of the original windows.
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert graph.revision(filtered).producer.operation == normalize
+        xr.testing.assert_identical(graph.data(filtered), normalize.apply(scan))
+        manager.remove_all_tools()
+        assert not graph.revision_ids
 
 
 def test_reopened_replacement_edits_the_recorded_thin_input(

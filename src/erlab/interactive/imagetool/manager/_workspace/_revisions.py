@@ -145,21 +145,26 @@ def workspace_records(
 ) -> tuple[_ProvenanceRevision, ...]:
     """Include each checkpoint needed by either a native or a legacy reader."""
     graph = manager._operations.graph
+    roots = retained_revision_ids(
+        manager, include_retained_roots=False, legacy_only=True
+    )
     existing = {
         record.revision_id: record
-        for record in manager._provenance_revisions.reachable(
-            retained_revision_ids(manager).union(graph_ids)
-        )
+        for record in manager._provenance_revisions.reachable(roots.union(graph_ids))
     }
-    for key in sorted(graph._checkpoint_ids_for(graph_ids)):
+    required = set(graph._checkpoint_ids_for(graph_ids))
+    for key in sorted(graph_ids):
         record = existing.get(key)
-        if record is None:
-            existing[key] = _ProvenanceRevision(
-                key, None, checkpoint=_RevisionCheckpoint()
-            )
-            continue
-        if record.checkpoint is None:
-            existing[key] = replace(record, checkpoint=_RevisionCheckpoint())
+        if key in required:
+            if record is None:
+                existing[key] = _ProvenanceRevision(
+                    key, None, checkpoint=_RevisionCheckpoint()
+                )
+            elif record.checkpoint is None:
+                existing[key] = replace(record, checkpoint=_RevisionCheckpoint())
+        elif record is not None and record.checkpoint is not None:
+            # A temporary reader can hold a value across a save.
+            existing[key] = replace(record, checkpoint=None)
     return tuple(existing.values())
 
 
