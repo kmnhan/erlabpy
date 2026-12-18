@@ -2136,6 +2136,7 @@ class _WorkspaceLoader:
         manifest: Mapping[str, typing.Any] | None,
         *,
         replace: bool,
+        legacy_payloads: Mapping[str, workspace_revisions.LegacyPayload] | None = None,
     ) -> None:
         operations = self._manager._operations
         lineage = self._manager._lineage_controller
@@ -2158,7 +2159,7 @@ class _WorkspaceLoader:
             for uid, target in targets.items()
         }
         if document is None:
-            recover_legacy_graph(operations, nodes.values())
+            recover_legacy_graph(operations, nodes.values(), legacy_payloads or {})
             return
         # Some virtual graph revisions have no legacy metadata to rebase.
         ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}
@@ -2228,6 +2229,7 @@ class _WorkspaceLoader:
             raise ValueError("Workspace manifest has no loadable root nodes")
 
         loaded_targets_by_uid: dict[str, int | str] = {}
+        legacy_payloads: dict[str, workspace_revisions.LegacyPayload] = {}
         child_paths: dict[str, list[str]] = {path: [] for path in entries_by_path}
         for path in entries_by_path:
             if "/childtools/" not in path:
@@ -2366,6 +2368,13 @@ class _WorkspaceLoader:
                     pending_workspace_memory_payload=pending_payload,
                     reserved_uids=reserved_uids,
                 )
+                if self._incoming_graph is None and entry.get("payload_object_id"):
+                    node = self._manager._node_for_target(target)
+                    payload = workspace_revisions.LegacyPayload.from_window(
+                        node, os.fsdecode(fname), payload_path, ds
+                    )
+                    if payload is not None:
+                        legacy_payloads[node.uid] = payload
             else:
                 target = self._load_workspace_tool_dataset(
                     ds,
@@ -2458,8 +2467,12 @@ class _WorkspaceLoader:
                 self._raise_no_workspace_windows_loaded()
             with profiler.stage("link/layout restore"):
                 self._restore_workspace_dependencies(
-                    loaded_targets_by_uid, manifest, replace=replace
+                    loaded_targets_by_uid,
+                    manifest,
+                    replace=replace,
+                    legacy_payloads=legacy_payloads,
                 )
+                legacy_payloads.clear()
                 self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
             if replace:
                 with profiler.stage("link/layout restore"):

@@ -175,6 +175,8 @@ without retaining a reference to a window or an open workspace.
 | Add a shared array to itself nine times | Store nine additions. Check both slots of each addition and execute the Python. |
 | Add one in place eight times | Keep the original and final arrays. Revert and editing still work. |
 | Replace a scan, refresh and extend its calculation six times | Release the six superseded scans unless another reader needs them. |
+| Open a clean workspace | Read the staging group. Request write access only if an interrupted save left entries to remove. |
+| Save a note on a schema 7 scan and its slice | In the migrated file, check that each window and its graph revision share the unchanged HDF5 datasets for the signal and coordinates. Reopen both and check the data. |
 | Fail installation or a notification | Check the windows, graph, store, follower state and subsequent retry together. |
 
 Repeat the released and mixed workspace cases, including partial imports,
@@ -327,6 +329,14 @@ identify the exact inputs. The Manager still needs original records for
 unresolved tools, stored code and approval. The clipboard reads versions
 1 through 3 and writes version 4. No reader converts an intermediate
 development graph to schema 8.
+
+On the first save, a recovered checkpoint can share the variables of an
+unchanged ImageTool object. The [writer](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py)
+matches the original file and group against the objects in the save.
+Each owner keeps its own attributes. When the saved layout differs or the
+window has new data, the checkpoint keeps the original input in the layout
+the calculation used. The [released workspace tests](../../tests/interactive/imagetool/manager/workspace/test_released.py)
+cover these cases for hidden and visible scans, import and Save As.
 
 ## Migration status
 

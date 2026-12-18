@@ -556,6 +556,15 @@ def _write_workspace_generation(
                     continue
                 created_object_ids.append(item.object_id)
                 if item.dataset is not None:
+                    if item.variables_from is not None:
+                        with target_store.lock:
+                            if sharing.link_existing(
+                                target_store.h5_file,
+                                target_path,
+                                item.dataset,
+                                target_store.object_path(item.variables_from),
+                            ):
+                                continue
                     if workspace_arrays._workspace_dataset_can_write_h5py(item.dataset):
                         with target_store.lock:
                             workspace_arrays._write_workspace_dataset_group_to_file(
@@ -564,11 +573,6 @@ def _write_workspace_generation(
                                 item.dataset,
                                 compression_mode=compression_mode,
                                 sharing=sharing,
-                                variables_from=(
-                                    target_store.object_path(item.variables_from)
-                                    if item.variables_from is not None
-                                    else None
-                                ),
                             )
                     else:
                         workspace_arrays._write_workspace_dataset_group_to_file(

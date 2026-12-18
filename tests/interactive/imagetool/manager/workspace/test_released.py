@@ -1,13 +1,17 @@
 """Manager workspaces written by released versions of ERLabPy."""
 
+import json
+
 import h5py
 import numpy as np
 import pytest
 import xarray as xr
 
 import erlab
+from erlab.interactive import _persistence_constants
 from erlab.interactive._mesh import MeshTool
 from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
+from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     select_child_tool,
@@ -17,6 +21,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_manifest,
     _current_workspace_manifest_entry,
     _current_workspace_payload_attrs,
+    _edit_current_workspace_payload_attrs,
     _released_workspace,
 )
 
@@ -178,6 +183,114 @@ def test_selected_import_of_migrated_duplicate_keeps_its_own_sources(
         xr.testing.assert_identical(
             graph.data(graph.current_revision(result.uid)),
             (values + 100).isel(z=1).interp_like(values.isel(z=1)),
+        )
+
+
+@pytest.mark.parametrize("mode", ["in-place", "save-as", "import", "visible-scan"])
+def test_released_slice_note_reuses_scan_and_slice_variables(
+    manager_context, tmp_path, monkeypatch, mode
+) -> None:
+    original = _released_workspace(tmp_path, "v3.29.1-slice")
+    saved = tmp_path / "saved.itws" if mode in {"save-as", "import"} else original
+    if mode == "visible-scan":
+        with _edit_current_workspace_payload_attrs(original) as attrs:
+            attrs.pop("itool_window_state", None)
+            attrs["itool_visible"] = True
+
+    read = h5py.Dataset.__getitem__
+
+    def reject_signal_read(dataset, *args, **kwargs):
+        if dataset.name.endswith(f"/{_persistence_constants.ITOOL_DATA_NAME}"):
+            pytest.fail("Saving a note read the signal")
+        return read(dataset, *args, **kwargs)
+
+    with manager_context() as manager:
+        if mode == "import":
+            assert manager._workspace_controller.loading._load_workspace_file(
+                original, replace=False, associate=False, mark_dirty=True, select=False
+            )
+            graph = manager._operations.graph
+        else:
+            graph = _open(manager, original)
+        source = manager._node_for_target(0)
+        assert (source.imagetool is not None) == (mode == "visible-scan")
+        source.note = "Measured before cooling"
+        manager._mark_node_state_dirty(source.uid)
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py.Dataset, "__getitem__", reject_signal_read)
+            manager._workspace_controller.saving._save_workspace_document(saved)
+
+        manifest = _current_workspace_manifest(saved)
+        assert len(manifest["nodes"]) == 2
+        with h5py.File(saved, "r") as file:
+            for entry in manifest["nodes"]:
+                uid = entry["uid"]
+                node = manager._node_for_target(uid)
+                assert (node.imagetool is not None) == (
+                    mode == "visible-scan" and uid == source.uid
+                )
+                revision = graph.current_revision(uid)
+                record = manager._provenance_revisions.get(revision)
+                checkpoint = file[
+                    WorkspaceStore.object_path(record.checkpoint_object_id)
+                ]
+                payload = file[entry["payload_path"]]
+                assert checkpoint.id != payload.id
+                assert set(checkpoint) == set(payload)
+                for name in payload:
+                    assert checkpoint[name].id == payload[name].id
+
+        graph = _open(manager, saved)
+        assert manager._node_for_target(0).note == "Measured before cooling"
+        for entry in manifest["nodes"]:
+            node = manager._node_for_target(entry["uid"])
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(node.uid)), node.current_source_data()
+            )
+
+
+@pytest.mark.parametrize("visible", [False, True], ids=["hidden", "visible"])
+def test_released_slice_checkpoint_preserves_saved_axis_order(
+    manager_context, tmp_path, visible
+) -> None:
+    path = _released_workspace(tmp_path, "v3.29.1-slice")
+    with _edit_current_workspace_payload_attrs(path) as attrs:
+        attrs.pop("itool_window_state", None)
+        attrs["itool_visible"] = visible
+        state = json.loads(attrs["itool_state"])
+        state["slice"]["dims"] = ["x", "z", "y"]
+        attrs["itool_state"] = json.dumps(state)
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        source = manager._node_for_target(0)
+        assert (source.imagetool is not None) == visible
+        key = graph.current_revision(source.uid)
+        expected = graph.data(key).load()
+        assert expected.dims == ("x", "z", "y")
+        manager._workspace_controller.saving._save_workspace_document(path)
+        graph = _open(manager, path)
+        xr.testing.assert_identical(graph.data(key), expected)
+
+
+def test_released_slice_replacement_keeps_the_original_input(
+    manager_context, tmp_path
+) -> None:
+    path = _released_workspace(tmp_path, "v3.29.1-slice")
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        source = manager._node_for_target(0)
+        (child,) = source._childtool_indices
+        original = graph.current_revision(source.uid)
+        scan = graph.data(original).load()
+        replacement = scan.copy(data=scan.values + 1000)
+        manager.get_imagetool(0).slicer_area.replace_source_data(replacement)
+        manager._workspace_controller.saving._save_workspace_document(path)
+
+        graph = _open(manager, path)
+        assert graph.is_stale(child)
+        xr.testing.assert_identical(graph.data(original), scan)
+        xr.testing.assert_identical(
+            manager._node_for_target(0).current_source_data(), replacement
         )
 
 

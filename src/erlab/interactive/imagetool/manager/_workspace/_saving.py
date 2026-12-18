@@ -1636,7 +1636,6 @@ class _WorkspaceSaver:
             revision_records,
             graph=self._manager._operations.graph,
         )
-        del revision_records
         object_writes = {
             item.object_id: item
             for item in sorted(
@@ -1922,6 +1921,9 @@ class _WorkspaceSaver:
             final_entries.append(entry)
 
         manifest["nodes"] = final_entries
+        object_writes = workspace_revisions.link_migrated_checkpoints(
+            revision_records, object_writes
+        )
         node_object_ids = {
             str(entry["payload_object_id"])
             for entry in final_entries

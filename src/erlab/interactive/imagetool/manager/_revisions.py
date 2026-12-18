@@ -76,6 +76,9 @@ class _RevisionCheckpointSource:
 @dataclass(frozen=True)
 class _RevisionCheckpoint:
     source: _RevisionCheckpointSource | None = None
+    # A migrated checkpoint can reuse this exact immutable ImageTool payload
+    # if the save also keeps it. The captured data remain the fallback.
+    matching_payload: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -309,6 +312,7 @@ class _ProvenanceRevisionStore:
         source_owner_uid: str | None = None,
         revision_id: str | None = None,
         source: _RevisionCheckpointSource | None = None,
+        matching_payload: tuple[str, str] | None = None,
         primary_checkpoint_required: bool = True,
         backing: FileVersion | None = None,
         graph_owned: bool = False,
@@ -339,11 +343,12 @@ class _ProvenanceRevisionStore:
         if data is not None and not isinstance(data, xr.DataArray):
             raise TypeError("Revision data must be a DataArray")
         owned_spec = None if parsed_spec is None else parsed_spec.model_copy(deep=True)
-        checkpoint = None if source is None else _RevisionCheckpoint(source)
+        checkpoint = None
         protected = None
         if data is not None:
             protected = checkpoint_data(data, backing=backing)
-            checkpoint = _RevisionCheckpoint()
+        if data is not None or source is not None:
+            checkpoint = _RevisionCheckpoint(source, matching_payload)
         record = _ProvenanceRevision(
             revision_id=revision_id,
             provenance_spec=owned_spec,

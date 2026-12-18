@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import typing
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 
 from erlab._provenance._code import _validate_active_name
@@ -52,7 +52,41 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
 
-def capture_legacy_source(node: _ManagedWindowNode) -> str:
+@dataclass(frozen=True)
+class LegacyPayload:
+    """An immutable ImageTool object as read, before restoring the window."""
+
+    file_path: str
+    group_path: str
+    dataset: xr.Dataset
+
+    @classmethod
+    def from_window(
+        cls, node: _ManagedWindowNode, file_path: str, group_path: str, ds: xr.Dataset
+    ) -> LegacyPayload | None:
+        if any(v.dtype.kind not in "biufcSU" for v in ds.variables.values()):
+            return None
+        if node.imagetool is not None:
+            # The live window can own a private buffer. Avoid retaining the
+            # original buffers for all visible windows until recovery ends.
+            source = node.data_for_role("source").to_dataset(
+                name=_persistence_constants.ITOOL_DATA_NAME
+            )
+            if not workspace_arrays._WorkspaceDatasetSharing._equal(ds, source):
+                return None
+            ds = source
+        return cls(file_path, group_path, ds)
+
+    def variables_for(self, data: xr.DataArray) -> tuple[str, str] | None:
+        restored = data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
+        if workspace_arrays._WorkspaceDatasetSharing._equal(self.dataset, restored):
+            return self.file_path, self.group_path
+        return None
+
+
+def capture_legacy_source(
+    node: _ManagedWindowNode, payload: LegacyPayload | None = None
+) -> str:
     """Capture a source revision without opening a hidden ImageTool."""
     pending = node.pending_workspace_memory_payload
     store = node.manager._provenance_revisions
@@ -62,11 +96,13 @@ def capture_legacy_source(node: _ManagedWindowNode) -> str:
     if spec is not None and provenance_requires_code_trust(spec):
         spec = None
     if pending is None:
+        data = node.data_for_role("source")
         return store.add(
-            node.data_for_role("source"),
+            data,
             spec,
             source_owner_uid=node.uid,
             graph_owned=True,
+            matching_payload=None if payload is None else payload.variables_for(data),
         )
 
     path, group = pending
@@ -76,22 +112,36 @@ def capture_legacy_source(node: _ManagedWindowNode) -> str:
         node.source_input_ndim if isinstance(node, _ImageToolWrapper) else None
     )
 
-    def read_source(file_path: str, group_path: str) -> xr.DataArray:
-        opened = workspace_arrays.open_workspace_dataset(
-            file_path, group_path, chunks={}
-        )
-        return _PendingWorkspacePayloads._workspace_imagetool_source_data_from_payload(
-            opened,
+    def restore(ds: xr.Dataset) -> xr.DataArray:
+        return _PendingWorkspacePayloads._restored_imagetool_source_data(
+            ds,
             attrs=attrs,
             name=name,
             source_input_ndim=source_input_ndim,
             data_role="source",
         )
 
+    # Loading already opened the lazy arrays. Keep only the captured source
+    # and never reopen its file on the GUI thread to prepare a save.
+    captured = None if payload is None else restore(payload.dataset)
+
+    def read_source(file_path: str, group_path: str) -> xr.DataArray:
+        if captured is not None:
+            return captured
+        opened = workspace_arrays.open_workspace_dataset(
+            file_path, group_path, chunks={}
+        )
+        return restore(workspace_format._restore_workspace_dataset_attrs(opened))
+
     return store.add(
         spec=spec,
         source_owner_uid=node.uid,
         graph_owned=True,
+        matching_payload=(
+            payload.variables_for(captured)
+            if payload is not None and captured is not None
+            else None
+        ),
         source=_RevisionCheckpointSource(
             str(path),
             group,
@@ -266,6 +316,39 @@ def revision_object_writes(
             )
         )
     return tuple(writes)
+
+
+def link_migrated_checkpoints(
+    records: Iterable[_ProvenanceRevision],
+    writes: dict[str, _WorkspaceObjectWrite],
+) -> dict[str, _WorkspaceObjectWrite]:
+    """Use only an unchanged copy of the exact payload captured on import."""
+    migrated = {
+        record.checkpoint_object_id: record.checkpoint.matching_payload
+        for record in records
+        if record.checkpoint is not None
+        and record.checkpoint.matching_payload is not None
+    }
+    if not migrated:
+        return writes
+
+    # Imported windows can have new object IDs. Replaced arrays can keep the
+    # same window ID. Match both the file and group of the planned group copy.
+    copies = {
+        (item.source_file, item.source_path.strip("/")): item
+        for item in writes.values()
+        if item.source_file is not None and item.source_path is not None
+    }
+    sources = {}
+    for checkpoint_id, (file_path, group_path) in migrated.items():
+        payload = copies.get((file_path, group_path.strip("/")))
+        if payload is not None:
+            sources[payload.object_id] = payload
+            writes[checkpoint_id] = replace(
+                writes[checkpoint_id], variables_from=payload.object_id
+            )
+    # Save As must install the source before linking its variables.
+    return sources | writes
 
 
 def _read_revision_checkpoint(path: str, group: str) -> xr.DataArray:

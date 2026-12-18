@@ -395,6 +395,24 @@ class _PendingWorkspacePayloads:
         ds = _serialization.restore_private_coords(
             ds, _persistence_constants.ITOOL_DATA_NAME
         )
+        return cls._restored_imagetool_source_data(
+            ds,
+            attrs=attrs,
+            data_role=data_role,
+            name=name,
+            source_input_ndim=source_input_ndim,
+        )
+
+    @classmethod
+    def _restored_imagetool_source_data(
+        cls,
+        ds: xr.Dataset,
+        *,
+        attrs: Mapping[typing.Any, typing.Any] | None,
+        data_role: ScriptInputDataRole,
+        name: str | None,
+        source_input_ndim: int | None = None,
+    ) -> xr.DataArray:
         if _persistence_constants.ITOOL_DATA_NAME not in ds:
             raise ValueError("Pending workspace payload has no ImageTool data")
         if attrs is None:

@@ -320,12 +320,11 @@ def test_workspace_sharing_does_not_materialize_lazy_arrays(monkeypatch):
     monkeypatch.setattr(
         workspace_arrays, "_workspace_dataset_can_write_h5py", no_payload_inspection
     )
-    assert (
-        workspace_arrays._WorkspaceDatasetSharing._key(
-            data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
-        )
-        is None
-    )
+    stored = data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
+    sharing = workspace_arrays._WorkspaceDatasetSharing
+    assert sharing._key(stored) is None
+    assert sharing._equal(stored, stored.copy(deep=False))
+    assert not sharing._equal(stored, stored + 1)
 
 
 def test_workspace_copy_sharing_does_not_reuse_replaced_source_file(tmp_path):

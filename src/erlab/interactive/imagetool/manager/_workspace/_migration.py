@@ -166,10 +166,14 @@ class _WindowRevisions:
     """Match old window bindings to the checkpoints used by the imported graph."""
 
     def __init__(
-        self, nodes: Mapping[str, _ManagedWindowNode], store: _ProvenanceRevisionStore
+        self,
+        nodes: Mapping[str, _ManagedWindowNode],
+        store: _ProvenanceRevisionStore,
+        payloads: Mapping[str, _revisions.LegacyPayload],
     ) -> None:
         self._nodes = nodes
         self._store = store
+        self._payloads = payloads
         self._keys = _known_revisions(nodes, store)
         self._copies: dict[str, str] = {}
         counts = Counter(self._keys.values())
@@ -179,7 +183,9 @@ class _WindowRevisions:
         if uid in self._copies:
             return self._copies[uid]
         if uid not in self._keys:
-            self._keys[uid] = _revisions.capture_legacy_source(self._nodes[uid])
+            self._keys[uid] = _revisions.capture_legacy_source(
+                self._nodes[uid], self._payloads.get(uid)
+            )
         return self._keys[uid]
 
     def result(self, uid: str) -> str:
@@ -263,12 +269,14 @@ class _WindowRevisions:
 
 
 def recover_legacy_graph(
-    operations: _ManagedOperations, incoming: Iterable[_ManagedWindowNode]
+    operations: _ManagedOperations,
+    incoming: Iterable[_ManagedWindowNode],
+    payloads: Mapping[str, _revisions.LegacyPayload],
 ) -> None:
     """Recover only calculations whose original inputs can be identified."""
     nodes = {node.uid: node for node in incoming if _eligible_window(node)}
     graph = LegacyGraph()
-    revisions = _WindowRevisions(nodes, operations.revisions)
+    revisions = _WindowRevisions(nodes, operations.revisions, payloads)
 
     stale: set[str] = set()
     participants: set[str] = set()
