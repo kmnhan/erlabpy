@@ -11,6 +11,9 @@ import erlab
 from erlab.interactive import _persistence_constants
 from erlab.interactive._mesh import MeshTool
 from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
+from erlab.interactive.imagetool.manager._workspace._arrays import (
+    _WorkspaceDatasetSharing,
+)
 from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
@@ -186,6 +189,31 @@ def test_selected_import_of_migrated_duplicate_keeps_its_own_sources(
         )
 
 
+def test_released_visible_scan_uses_one_read_only_buffer(
+    manager_context, tmp_path, monkeypatch
+) -> None:
+    path = _released_workspace(tmp_path, "v3.29.1-slice")
+    with _edit_current_workspace_payload_attrs(path) as attrs:
+        attrs.pop("itool_window_state", None)
+        attrs["itool_visible"] = True
+    tool = erlab.interactive.imagetool.ImageTool
+    restore = tool.from_dataset
+    signals = []
+
+    def remember_signal(ds, **kwargs):
+        signals.append(ds[_persistence_constants.ITOOL_DATA_NAME].data)
+        return restore(ds, **kwargs)
+
+    monkeypatch.setattr(tool, "from_dataset", remember_signal)
+    with manager_context() as manager:
+        _open(manager, path)
+        (signal,) = signals
+        assert not signal.flags.writeable
+        assert np.shares_memory(
+            signal, manager._node_for_target(0).current_source_data().data
+        )
+
+
 @pytest.mark.parametrize("mode", ["in-place", "save-as", "import", "visible-scan"])
 def test_released_slice_note_reuses_scan_and_slice_variables(
     manager_context, tmp_path, monkeypatch, mode
@@ -204,6 +232,9 @@ def test_released_slice_note_reuses_scan_and_slice_variables(
             pytest.fail("Saving a note read the signal")
         return read(dataset, *args, **kwargs)
 
+    def reject_checksum(_dataset):
+        pytest.fail("Saving a note calculated a checksum of unchanged data")
+
     with manager_context() as manager:
         if mode == "import":
             assert manager._workspace_controller.loading._load_workspace_file(
@@ -218,6 +249,9 @@ def test_released_slice_note_reuses_scan_and_slice_variables(
         manager._mark_node_state_dirty(source.uid)
         with monkeypatch.context() as patch:
             patch.setattr(h5py.Dataset, "__getitem__", reject_signal_read)
+            patch.setattr(
+                _WorkspaceDatasetSharing, "_key", staticmethod(reject_checksum)
+            )
             manager._workspace_controller.saving._save_workspace_document(saved)
 
         manifest = _current_workspace_manifest(saved)

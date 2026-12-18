@@ -2359,6 +2359,13 @@ class _WorkspaceLoader:
                 ds = ds.copy(deep=False)
                 ds.attrs = current_attrs
             if is_imagetool:
+                payload = None
+                if self._incoming_graph is None and entry.get("payload_object_id"):
+                    payload = workspace_revisions.LegacyPayload.prepare(
+                        os.fsdecode(fname), payload_path, ds
+                    )
+                    if payload is not None:
+                        ds = payload.dataset
                 target = self._load_workspace_imagetool_dataset(
                     ds,
                     parent_target=parent_target,
@@ -2368,13 +2375,9 @@ class _WorkspaceLoader:
                     pending_workspace_memory_payload=pending_payload,
                     reserved_uids=reserved_uids,
                 )
-                if self._incoming_graph is None and entry.get("payload_object_id"):
+                if payload is not None:
                     node = self._manager._node_for_target(target)
-                    payload = workspace_revisions.LegacyPayload.from_window(
-                        node, os.fsdecode(fname), payload_path, ds
-                    )
-                    if payload is not None:
-                        legacy_payloads[node.uid] = payload
+                    legacy_payloads[node.uid] = payload
             else:
                 target = self._load_workspace_tool_dataset(
                     ds,

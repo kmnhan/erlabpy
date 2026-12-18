@@ -516,6 +516,10 @@ def _write_workspace_generation(
 
     with target_store.write_session(on_contention=on_contention):
         sharing = workspace_arrays._WorkspaceDatasetSharing()
+        has_new_arrays = any(
+            obj.dataset is not None and obj.variables_from is None
+            for obj in plan.objects
+        )
         shared_groups: dict[tuple[typing.Any, ...], str] = {}
         created_object_ids: list[str] = []
         created_legacy_links: list[str] = []
@@ -563,6 +567,7 @@ def _write_workspace_generation(
                                 target_path,
                                 item.dataset,
                                 target_store.object_path(item.variables_from),
+                                index=has_new_arrays,
                             ):
                                 continue
                     if workspace_arrays._workspace_dataset_can_write_h5py(item.dataset):

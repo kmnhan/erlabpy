@@ -1427,7 +1427,13 @@ class _WorkspaceDatasetSharing:
         _replace_h5_attrs(group.attrs, ds.attrs)
 
     def link_existing(
-        self, target: typing.Any, path: str, ds: xr.Dataset, previous_path: str
+        self,
+        target: typing.Any,
+        path: str,
+        ds: xr.Dataset,
+        previous_path: str,
+        *,
+        index: bool,
     ) -> bool:
         """Link a verified source even when its values are lazy."""
         if (
@@ -1437,8 +1443,8 @@ class _WorkspaceDatasetSharing:
         ):
             return False
         self._link_variables(target, path, ds, previous_path)
-        # An in-memory view can also seed the index for newly saved windows.
-        if (key := self._key(ds)) is not None:
+        # Skip the checksum when all new groups link to known variables.
+        if index and (key := self._key(ds)) is not None:
             self.remember(key, previous_path, ds)
         return True
 

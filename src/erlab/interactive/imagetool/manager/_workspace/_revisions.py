@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 
+from erlab._provenance._checkpoint import _immutable_values
 from erlab._provenance._code import _validate_active_name
 from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import parse_tool_provenance_spec
@@ -61,20 +62,19 @@ class LegacyPayload:
     dataset: xr.Dataset
 
     @classmethod
-    def from_window(
-        cls, node: _ManagedWindowNode, file_path: str, group_path: str, ds: xr.Dataset
+    def prepare(
+        cls, file_path: str, group_path: str, ds: xr.Dataset
     ) -> LegacyPayload | None:
-        if any(v.dtype.kind not in "biufcSU" for v in ds.variables.values()):
+        name = _persistence_constants.ITOOL_DATA_NAME
+        if name not in ds or any(
+            v.dtype.kind not in "biufcSU" for v in ds.variables.values()
+        ):
             return None
-        if node.imagetool is not None:
-            # The live window can own a private buffer. Avoid retaining the
-            # original buffers for all visible windows until recovery ends.
-            source = node.data_for_role("source").to_dataset(
-                name=_persistence_constants.ITOOL_DATA_NAME
-            )
-            if not workspace_arrays._WorkspaceDatasetSharing._equal(ds, source):
-                return None
-            ds = source
+        if ds[name].variable._in_memory:
+            # Give the window its private buffer up front. The checkpoint can
+            # verify the same view without scanning or retaining a second copy.
+            ds = ds.copy(deep=False)
+            ds[name].data = _immutable_values(ds[name].values)
         return cls(file_path, group_path, ds)
 
     def variables_for(self, data: xr.DataArray) -> tuple[str, str] | None:
