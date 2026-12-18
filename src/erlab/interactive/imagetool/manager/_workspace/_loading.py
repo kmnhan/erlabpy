@@ -411,43 +411,23 @@ class _WorkspaceLoader:
             finally:
                 opened.close()
 
-        ds = workspace_arrays._read_workspace_dataset_group_h5py(
+        return workspace_arrays.load_workspace_dataset(
             workspace_path,
             payload_path,
-            preferred_data_name=_persistence_constants.ITOOL_DATA_NAME,
+            data_name=_persistence_constants.ITOOL_DATA_NAME,
             image_backup=image_backup,
         )
-        if ds is not None:
-            return ds
-
-        opened = workspace_arrays.open_workspace_dataset(
-            workspace_path, payload_path, chunks=None
-        )
-        try:
-            return workspace_format._restore_workspace_dataset_attrs(opened.load())
-        finally:
-            opened.close()
 
     @staticmethod
     def _read_workspace_tool_payload_dataset(
         workspace_path: str | os.PathLike[str],
         payload_path: str,
     ) -> xr.Dataset:
-        ds = workspace_arrays._read_workspace_dataset_group_h5py(
+        return workspace_arrays.load_workspace_dataset(
             workspace_path,
             payload_path,
-            preferred_data_name=_persistence_constants.SAVED_TOOL_DATA_NAME,
+            data_name=_persistence_constants.SAVED_TOOL_DATA_NAME,
         )
-        if ds is not None:
-            return ds
-
-        opened = workspace_arrays.open_workspace_dataset(
-            workspace_path, payload_path, chunks=None
-        )
-        try:
-            return workspace_format._restore_workspace_dataset_attrs(opened.load())
-        finally:
-            opened.close()
 
     @staticmethod
     def _close_workspace_reference_datasets(

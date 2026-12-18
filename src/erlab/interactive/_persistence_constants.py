@@ -51,3 +51,4 @@ WORKSPACE_STAGING_GROUP = "__itws_staging"
 WORKSPACE_GENERATIONS_GROUP = "__itws_generations"
 WORKSPACE_GENERATION_WIDTH = 20
 WORKSPACE_ID_ATTR = "imagetool_workspace_id"
+WORKSPACE_REVISION_COORDINATES_ATTR = "revision_coordinate_names"

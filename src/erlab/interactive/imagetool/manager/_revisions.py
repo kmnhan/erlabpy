@@ -68,12 +68,12 @@ if typing.TYPE_CHECKING:
 class _RevisionCheckpointSource:
     file_path: str
     group_path: str
-    reader: Callable[[str, str], xr.DataArray]
+    reader: Callable[[str, str, bool], xr.DataArray]
     ownership: object | None = None
     is_revision_group: bool = True
 
-    def read_data(self) -> xr.DataArray:
-        return self.reader(self.file_path, self.group_path)
+    def read_data(self, *, load_data: bool = False) -> xr.DataArray:
+        return self.reader(self.file_path, self.group_path, load_data)
 
 
 @dataclass(frozen=True)
@@ -1024,8 +1024,15 @@ class _ProvenanceRevisionStore:
                     return None
                 # Read one old input at replay time without retaining every
                 # scan from a reopened workspace in the data cache.
-                captured = source.read_data()
-            if layout.chunks is not None and layout.chunks != captured.chunks:
+                captured = source.read_data(load_data=True)
+            if (
+                layout.chunks != captured.chunks
+                or layout.coords.keys() != captured.coords.keys()
+                or any(
+                    coord.chunks != captured.coords.variables[name].chunks
+                    for name, coord in layout.coords.variables.items()
+                )
+            ):
                 return None
             if has_deferred_variables(captured):
                 captured = captured.compute()
@@ -1034,7 +1041,6 @@ class _ProvenanceRevisionStore:
             return None
         if (
             captured.name == data.name
-            and captured.coords.keys() == data.coords.keys()
             and captured.xindexes.keys() == data.xindexes.keys()
             and all(
                 _same_variable(coord, data.coords.variables[name])

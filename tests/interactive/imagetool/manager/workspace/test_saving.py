@@ -9333,9 +9333,9 @@ def test_memory_checkpoint_replays_float32_mean_after_reopen(
         checkpoint_reader = _revisions._read_revision_checkpoint
         reads = []
 
-        def read(path, group):
+        def read(path, group, load_data):
             reads.append(group)
-            return checkpoint_reader(path, group)
+            return checkpoint_reader(path, group, load_data)
 
         monkeypatch.setattr(_revisions, "_read_revision_checkpoint", read)
         with xr.set_options(use_numbagg=False):

@@ -39,7 +39,9 @@ else:
     h5py = _lazy.load("h5py")
 
 from erlab.interactive.imagetool.manager._workspace._format import (
+    _NETCDF_ENCODING_ATTRS,
     _restore_unlabeled_dims,
+    _restore_workspace_dataset_attrs,
     _restore_workspace_serialized_attrs,
     _sanitize_workspace_attr_names,
     _workspace_file_is_workspace,
@@ -1633,6 +1635,24 @@ class _WorkspaceImageBackupCache:
         self.backing_versions: dict[tuple[pathlib.Path, str], FileVersion] = {}
 
 
+def load_workspace_dataset(
+    path: str | os.PathLike[str],
+    group: str,
+    *,
+    data_name: str,
+    image_backup: _WorkspaceImageBackupCache | None = None,
+) -> xr.Dataset:
+    """Read all values now. Use the xarray backend for other encodings."""
+    dataset = _read_workspace_dataset_group_h5py(
+        path, group, preferred_data_name=data_name, image_backup=image_backup
+    )
+    if dataset is not None:
+        return dataset
+
+    with open_workspace_dataset(path, group, chunks=None) as opened:
+        return _restore_workspace_dataset_attrs(opened.load())
+
+
 def _read_workspace_dataset_group_h5py(
     fname: str | os.PathLike[str],
     group_path: str,
@@ -1682,17 +1702,27 @@ def _read_workspace_dataset_group_h5py(
                     ds.attrs = _h5py_attrs_to_dict(group.attrs)
                     return _restore_unlabeled_dims(ds)
         datasets: dict[str, h5py.Dataset] = {}
+        checkpoint = (
+            _persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR in group.attrs
+        )
         for name, obj in group.items():
             if not isinstance(
                 obj, h5py.Dataset
             ) or not _workspace_h5py_dataset_storage_supported(obj):
+                if checkpoint:
+                    return None
                 continue
-            marker = obj.attrs.get("CLASS")
-            if isinstance(marker, bytes):
-                marker = marker.decode()
-            if marker == "DIMENSION_SCALE":
-                continue
-            datasets[name] = obj
+            scale = _workspace_h5py_dataset_is_dimension_scale(obj)
+            # The comparison must see the same values and dimensions as a
+            # lazy checkpoint read. Let xarray decode NetCDF encodings and
+            # dimension placeholders that do not represent coordinates.
+            if checkpoint and (
+                not _NETCDF_ENCODING_ATTRS.isdisjoint(obj.attrs)
+                or (scale and _workspace_h5py_attr_text(obj.attrs.get("NAME")) != name)
+            ):
+                return None
+            if not scale:
+                datasets[name] = obj
         if preferred_data_name is not None and preferred_data_name in datasets:
             data_name = preferred_data_name
         elif len(datasets) == 1:

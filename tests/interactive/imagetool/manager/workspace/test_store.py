@@ -135,15 +135,15 @@ def test_checkpoint_reuse_checks_input_identity_and_exact_values():
     producer = full_data()
     key = store.add(data, producer)
 
-    def reused(other, spec=producer):
+    def reused(other, spec=producer, *, previous=key):
         return (
             store.capture_rebuilt_input(
                 store.stage(),
                 other,
                 ScriptInput(name="data", provenance_spec=spec),
-                key,
+                previous,
             )
-            == key
+            == previous
         )
 
     assert reused(data.copy())
@@ -152,7 +152,17 @@ def test_checkpoint_reuse_checks_input_identity_and_exact_values():
     assert not reused(data.rename("other"))
     assert not reused(data.assign_coords(x=[0, 2]))
     assert not reused(data.assign_attrs(units="counts"))
+    positions = np.array([2.0, 3.0])
+    measured = data.assign_attrs(scan={"motors": [("x", positions)]})
+    recorded = store.add(measured, producer)
+    assert reused(measured.copy(), previous=recorded)
+    positions[0] += 1
+    assert not reused(measured, previous=recorded)
     assert not reused(data, public_data())
+    assert not reused(data, previous=store.add(data.chunk({"x": 1}), producer))
+    offset = data.assign_coords(offset=("x", [3.0, 4.0]))
+    lazy_offset = offset.assign_coords(offset=offset.offset.chunk({"x": 1}))
+    assert not reused(lazy_offset, previous=store.add(offset, producer))
     store.use_graph_history(key)
     assert not reused(data)
 
@@ -415,7 +425,7 @@ def test_revision_save_snapshot_survives_checkpoint_release(tmp_path, release):
         registry, registry.reachable((revision_id,))
     )
 
-    def _no_read(_path, _group):
+    def _no_read(*_args):
         raise AssertionError("The pending save must retain the captured values")
 
     if release == "discard":
@@ -448,7 +458,7 @@ def test_revision_save_snapshot_survives_checkpoint_release(tmp_path, release):
 def test_revision_save_copies_file_checkpoint_without_loading():
     registry = _ProvenanceRevisionStore()
 
-    def _no_read(_path, _group):
+    def _no_read(*_args):
         raise AssertionError("Saving a file checkpoint must not load its values")
 
     revision_id = registry.add(
@@ -1043,7 +1053,7 @@ def test_revision_normalization_replaces_recipes_and_dependent_links() -> None:
     )
     reads = []
 
-    def read_checkpoint(_path, _group):
+    def read_checkpoint(*_args):
         reads.append(True)
         return data.isel(x=0)
 
@@ -1403,7 +1413,7 @@ def test_revision_consumer_releases_on_error_and_does_not_transfer_to_copy() -> 
     registry = _ProvenanceRevisionStore()
     reads = []
 
-    def _read(file_path, group_path):
+    def _read(file_path, group_path, _load_data):
         reads.append((file_path, group_path))
         return xr.DataArray([1])
 
@@ -1461,7 +1471,7 @@ def test_revision_capture_validates_before_reading_and_keeps_failures_atomic() -
                 "source": _RevisionCheckpointSource(
                     "source.itws",
                     "/checkpoint",
-                    lambda _file, _group: xr.DataArray([2]),
+                    lambda *_args: xr.DataArray([2]),
                 ),
             },
             "Supply revision data or a checkpoint source",
@@ -1481,7 +1491,7 @@ def test_revision_registration_rejects_ambiguous_checkpoints_and_inputs(
 def test_checkpoint_source_rebinds_reader_and_owner_together() -> None:
     calls = []
 
-    def read(file_path, group_path):
+    def read(file_path, group_path, _load_data):
         calls.append((file_path, group_path))
         return xr.DataArray([1.0 if file_path == "original.itws" else 2.0])
 
@@ -1547,7 +1557,7 @@ def test_staged_revision_captures_merge_without_copying_or_reading_sources() -> 
     captured = staged.add(xr.DataArray([3.0, 4.0], dims="x"))
     reads = []
 
-    def _read_checkpoint(file_path, group_path):
+    def _read_checkpoint(file_path, group_path, _load_data):
         assert (file_path, group_path) == ("source.itws", "/checkpoint")
         reads.append(True)
         return xr.DataArray([5.0, 6.0], dims="x")
@@ -1595,7 +1605,9 @@ def test_revision_lazy_checkpoint_cache_and_source_binding_are_isolated() -> Non
     data = xr.DataArray([1.0, 2.0], dims="x", attrs={"nested": {"value": 1}})
     calls = []
 
-    def read_checkpoint(file_path: str, group_path: str) -> xr.DataArray:
+    def read_checkpoint(
+        file_path: str, group_path: str, _load_data: bool
+    ) -> xr.DataArray:
         assert (file_path, group_path) == ("original.itws", "/checkpoint")
         calls.append("original")
         return data
@@ -1614,7 +1626,9 @@ def test_revision_lazy_checkpoint_cache_and_source_binding_are_isolated() -> Non
 
     replacement = data + 10
 
-    def read_replacement(file_path: str, group_path: str) -> xr.DataArray:
+    def read_replacement(
+        file_path: str, group_path: str, _load_data: bool
+    ) -> xr.DataArray:
         assert (file_path, group_path) == ("saved.itws", "/saved-checkpoint")
         calls.append("replacement")
         return replacement
@@ -1638,7 +1652,7 @@ def test_immutable_checkpoint_provider_keeps_array_reads_lazy() -> None:
         reads.append(True)
         return np.arange(6.0).reshape(2, 3)
 
-    def _open_checkpoint(_file_path, _group_path):
+    def _open_checkpoint(*_args):
         return xr.DataArray(
             da.from_delayed(dask.delayed(_read_values)(), shape=(2, 3), dtype=float),
             dims=("x", "eV"),
@@ -1822,21 +1836,31 @@ def test_provenance_revision_workspace_roundtrip_is_lazy_and_retains_objects(
             compression_mode="none",
         )
         restored = _ProvenanceRevisionStore()
-        original_open = workspace_arrays.open_workspace_dataset
 
-        def _forbid_open(*args, **kwargs):
-            raise AssertionError("restoration read a checkpoint")
+        def forbid_read(*_args, **_kwargs):
+            pytest.fail("Unexpected workspace checkpoint read")
 
-        monkeypatch.setattr(workspace_arrays, "open_workspace_dataset", _forbid_open)
-        workspace_revisions.restore_revision_store(restored, manifest, path)
-        assert restored.has_data(first)
-        writes = workspace_revisions.revision_object_writes(
-            restored, restored.reachable([second])
-        )
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace_arrays, "open_workspace_dataset", forbid_read)
+            patch.setattr(workspace_arrays, "load_workspace_dataset", forbid_read)
+            workspace_revisions.restore_revision_store(restored, manifest, path)
+            assert restored.has_data(first)
+            writes = workspace_revisions.revision_object_writes(
+                restored, restored.reachable([second])
+            )
         assert all(
             item.dataset is None and item.source_file == str(path) for item in writes
         )
-        monkeypatch.setattr(workspace_arrays, "open_workspace_dataset", original_open)
+        # Rebuilding needs the values of this one scan. Compare them directly
+        # without constructing a lazy array or retaining it in the registry.
+        item = ScriptInput(name="scan", provenance_spec=full_data())
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace_arrays, "open_workspace_dataset", forbid_read)
+            assert (
+                restored.capture_rebuilt_input(restored.stage(), data, item, first)
+                == first
+            )
+        assert not restored._data
         xr.testing.assert_identical(restored.resolve_data(first).compute(), data)
         assert store.manifest_revision_object_ids(manifest) == {
             record.checkpoint_object_id for record in records
@@ -1867,9 +1891,9 @@ def test_provenance_revision_workspace_roundtrip_is_lazy_and_retains_objects(
             )
             old_checkpoint_reader = workspace_revisions._read_revision_checkpoint
 
-            def _read_only_new_location(path, group):
+            def _read_only_new_location(path, group, load_data):
                 assert path == str(destination)
-                return old_checkpoint_reader(path, group)
+                return old_checkpoint_reader(path, group, load_data)
 
             monkeypatch.setattr(
                 workspace_revisions,
@@ -1934,7 +1958,7 @@ def test_revision_reimport_normalizes_metadata_and_compares_nan_values() -> None
         ),
     )
 
-    def _forbid_checkpoint_read(_file_path: str, _group_path: str) -> xr.DataArray:
+    def _forbid_checkpoint_read(*_args) -> xr.DataArray:
         raise AssertionError("metadata normalization read immutable data")
 
     source = _RevisionCheckpointSource(
@@ -2148,7 +2172,7 @@ def test_provenance_revision_migrates_only_the_known_legacy_owner_seed() -> None
     )
     reads = 0
 
-    def _read_immutable_legacy_seed(_file_path: str, _group_path: str) -> xr.DataArray:
+    def _read_immutable_legacy_seed(*_args) -> xr.DataArray:
         nonlocal reads
         reads += 1
         return xr.DataArray([1.0, 2.0], dims="x")
@@ -5288,8 +5312,38 @@ def test_workspace_store_conflict_keeps_lazy_data_for_save_as(
         assert replacement_store.current_generation().manifest == _manifest("external")
 
 
+@pytest.mark.parametrize("with_coordinates", [True, False])
+def test_checkpoint_comparison_preserves_netcdf_values(tmp_path, with_coordinates):
+    coords = {"x": [3, 4, 5]} if with_coordinates else {}
+    data = xr.DataArray([2.0, 3.0, 4.0], dims="x", coords=coords)
+    registry = _ProvenanceRevisionStore()
+    key = registry.add(data, full_data())
+    (write,) = workspace_revisions.revision_object_writes(
+        registry, registry.reachable((key,))
+    )
+    path = tmp_path / "encoded.itws"
+    encoding = (
+        {"scale_factor": 0.5, "add_offset": 1.0, "_FillValue": -999, "dtype": "int16"}
+        if with_coordinates
+        else {"_FillValue": None}
+    )
+    write.dataset.to_netcdf(
+        path,
+        group="scan",
+        engine="h5netcdf",
+        encoding={_persistence_constants.ITOOL_DATA_NAME: encoding},
+    )
+    loaded = workspace_revisions._read_revision_checkpoint(
+        str(path), "scan", load_data=True
+    )
+    xr.testing.assert_identical(loaded, data)
+
+
+@pytest.mark.parametrize("load_data", [True, False])
 @pytest.mark.parametrize("chunked", [True, False])
-def test_checkpoint_restores_each_variables_calculation_chunks(tmp_path, chunked):
+def test_checkpoint_restores_each_variables_calculation_chunks(
+    tmp_path, chunked, load_data
+):
     registry = _ProvenanceRevisionStore()
     data = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
     if chunked:
@@ -5306,7 +5360,9 @@ def test_checkpoint_restores_each_variables_calculation_chunks(tmp_path, chunked
     path = tmp_path / "layout.h5"
     ds = write.dataset
     ds.to_netcdf(path, group="current", engine="h5netcdf")
-    restored = workspace_revisions._read_revision_checkpoint(str(path), "current")
+    restored = workspace_revisions._read_revision_checkpoint(
+        str(path), "current", load_data
+    )
     assert restored.chunks == data.chunks
     assert restored.offset.chunks == data.offset.chunks
     assert restored.sample.chunks is None
@@ -5314,6 +5370,8 @@ def test_checkpoint_restores_each_variables_calculation_chunks(tmp_path, chunked
     del ds.attrs["revision_chunks"]
     legacy_path = tmp_path / "legacy.h5"
     ds.to_netcdf(legacy_path, group="legacy", engine="h5netcdf")
-    legacy = workspace_revisions._read_revision_checkpoint(str(legacy_path), "legacy")
-    assert legacy.chunks is not None
+    legacy = workspace_revisions._read_revision_checkpoint(
+        str(legacy_path), "legacy", load_data
+    )
+    assert (legacy.chunks is None) == load_data
     xr.testing.assert_identical(legacy, data)

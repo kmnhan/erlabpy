@@ -125,7 +125,7 @@ def capture_legacy_source(
     # and never reopen its file on the GUI thread to prepare a save.
     captured = None if payload is None else restore(payload.dataset)
 
-    def read_source(file_path: str, group_path: str) -> xr.DataArray:
+    def read_source(file_path: str, group_path: str, _load_data: bool) -> xr.DataArray:
         if captured is not None:
             return captured
         opened = workspace_arrays.open_workspace_dataset(
@@ -292,8 +292,8 @@ def revision_object_writes(
             _serialization.encode_attr_value(data.name)
         )
         dataset.attrs["revision_chunks"] = _serialization.calculation_chunks(dataset)
-        dataset.attrs["revision_coordinate_names"] = json.dumps(
-            [_serialization.encode_attr_key(name) for name in data.coords]
+        dataset.attrs[_persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR] = (
+            json.dumps([_serialization.encode_attr_key(name) for name in data.coords])
         )
         # The save snapshot already owns the variable metadata.
         dataset = workspace_format._sanitize_workspace_attr_names(
@@ -348,9 +348,18 @@ def link_migrated_checkpoints(
     return sources | writes
 
 
-def _read_revision_checkpoint(path: str, group: str) -> xr.DataArray:
-    dataset = workspace_arrays.open_workspace_dataset(path, group, chunks={})
-    dataset = workspace_format._restore_workspace_dataset_attrs(dataset)
+def _read_revision_checkpoint(
+    path: str, group: str, load_data: bool = False
+) -> xr.DataArray:
+    # A comparison needs the full scan. Avoid a lazy reader and a Dask graph
+    # per input when the workspace can supply these values directly.
+    if load_data:
+        dataset = workspace_arrays.load_workspace_dataset(
+            path, group, data_name=_persistence_constants.ITOOL_DATA_NAME
+        )
+    else:
+        dataset = workspace_arrays.open_workspace_dataset(path, group, chunks={})
+        dataset = workspace_format._restore_workspace_dataset_attrs(dataset)
     if "revision_chunks" in dataset.attrs:
         dataset = _serialization.restore_calculation_chunks(
             dataset, dataset.attrs["revision_chunks"]
@@ -358,7 +367,9 @@ def _read_revision_checkpoint(path: str, group: str) -> xr.DataArray:
     data = dataset[_persistence_constants.ITOOL_DATA_NAME]
     coordinate_names = {
         _serialization.decode_attr_key(name)
-        for name in json.loads(dataset.attrs["revision_coordinate_names"])
+        for name in json.loads(
+            dataset.attrs[_persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR]
+        )
     }
     data = data.drop_vars(
         [name for name in data.coords if name not in coordinate_names]

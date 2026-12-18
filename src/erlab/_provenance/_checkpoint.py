@@ -9,6 +9,7 @@ import os
 import stat
 import typing
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -19,7 +20,7 @@ from xarray.core.indexing import PandasIndexingAdapter
 from xarray.indexes import PandasIndex
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Hashable, Iterator, Mapping
+    from collections.abc import Callable, Hashable, Iterator
 
 
 @dataclass(frozen=True)
@@ -557,14 +558,67 @@ def _read_versioned_file(
     return opened
 
 
+def _same_array_bytes(first: np.ndarray, second: np.ndarray) -> bool:
+    """Compare aligned values of equal shape and dtype, without object pointers."""
+    if first.ctypes.data == second.ctypes.data and first.strides == second.strides:
+        return True
+    # Align blocks even when views have different strides. Compare bytes to
+    # preserve signed zero and NaN payloads.
+    for a, b in np.nditer(
+        [first, second],
+        flags=["external_loop", "buffered", "zerosize_ok"],
+        op_flags=[["readonly"], ["readonly"]],
+        order="C",
+        buffersize=max(1, (1 << 20) // max(1, first.dtype.itemsize)),
+    ):
+        if a.tobytes() != b.tobytes():
+            return False
+    return True
+
+
+def _same_attribute(left: typing.Any, right: typing.Any) -> bool:
+    """Compare nested scan metadata without asking an array for a truth value."""
+    if left is right:
+        return True
+    if isinstance(left, Mapping):
+        return isinstance(right, Mapping) and utils.dict_equiv(
+            left, right, compat=_same_attribute
+        )
+    if isinstance(left, list | tuple):
+        return (
+            type(left) is type(right)
+            and len(left) == len(right)
+            and all(_same_attribute(a, b) for a, b in zip(left, right, strict=True))
+        )
+    if isinstance(left, np.ndarray):
+        if (
+            not isinstance(right, np.ndarray)
+            or left.shape != right.shape
+            or left.dtype != right.dtype
+        ):
+            return False
+        if left.dtype.hasobject:
+            return all(
+                _same_attribute(a, b)
+                for a, b in zip(left.flat, right.flat, strict=True)
+            )
+        return _same_array_bytes(left, right)
+    return np.isscalar(left) and np.isscalar(right) and utils.equivalent(left, right)
+
+
 def _same_variable(left: xr.Variable, right: xr.Variable) -> bool:
     """Compare checkpoint metadata and exact values without reading lazy arrays."""
     if (
         left.dims != right.dims
         or left.shape != right.shape
         or left.dtype != right.dtype
-        or not utils.dict_equiv(left.attrs, right.attrs)
     ):
+        return False
+    try:
+        if not _same_attribute(left.attrs, right.attrs):
+            return False
+    except (TypeError, ValueError, RecursionError):
+        # An opaque or cyclic attribute cannot establish checkpoint identity.
         return False
     if left._data is right._data:
         return True
@@ -575,22 +629,7 @@ def _same_variable(left: xr.Variable, right: xr.Variable) -> bool:
         or left.dtype.hasobject
     ):
         return False
-    first = np.asarray(left.data)
-    second = np.asarray(right.data)
-    if first.ctypes.data == second.ctypes.data and first.strides == second.strides:
-        return True
-    # Align blocks even when views have different strides. Compare bytes to
-    # preserve signed zero and NaN payloads.
-    for a, b in np.nditer(
-        [first, second],
-        flags=["external_loop", "buffered", "zerosize_ok"],
-        op_flags=[["readonly"], ["readonly"]],
-        order="C",
-        buffersize=max(1, (1 << 20) // max(1, left.dtype.itemsize)),
-    ):
-        if a.tobytes() != b.tobytes():
-            return False
-    return True
+    return _same_array_bytes(np.asarray(left.data), np.asarray(right.data))
 
 
 def has_deferred_variables(data: xr.DataArray) -> bool:
