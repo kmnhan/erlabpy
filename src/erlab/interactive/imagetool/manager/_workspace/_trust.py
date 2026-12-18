@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import copy
+import dataclasses
 import hashlib
 import json
 import pathlib
@@ -166,6 +166,13 @@ class _CodeInventory:
         self._previous = previous
         self._current: ProvenanceInspections = {}
 
+    def _remember(
+        self, location: str, inspection: _InspectedProgram
+    ) -> tuple[CodeTrustEntry, ...]:
+        self._current[location] = inspection
+        # Each new entry validates and copies its own nested JSON context.
+        return tuple(dataclasses.replace(entry) for entry in inspection.entries)
+
     def inspect(
         self, program: _Program | ToolProvenanceOperation, location: str
     ) -> tuple[CodeTrustEntry, ...]:
@@ -185,8 +192,7 @@ class _CodeInventory:
         if isinstance(program, Mapping):
             saved = hashlib.sha256(json.dumps(program).encode()).digest()
             if previous is not None and saved == previous.saved:
-                self._current[location] = previous
-                return copy.deepcopy(previous.entries)
+                return self._remember(location, previous)
 
         # A released program can normalize on load. Only the typed result can
         # match a live program. Include all nested scripts and bindings.
@@ -204,9 +210,7 @@ class _CodeInventory:
                 saved = previous.saved
         else:
             entries = inspector(spec, location_prefix=location)
-        self._current[location] = _InspectedProgram(saved, parsed, entries)
-        # CodeTrustEntry owns its context, which can contain mutable JSON.
-        return copy.deepcopy(entries)
+        return self._remember(location, _InspectedProgram(saved, parsed, entries))
 
     def manifest(self, entries: Iterable[CodeTrustEntry]):
         manifest = create_manifest(*_MANIFEST_ID, entries)

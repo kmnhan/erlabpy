@@ -3203,11 +3203,28 @@ its nested inputs or its location requires inspection. Tool hooks still
 run on the saved metadata. The full signed content determines approval.
 
 On Python 3.15.1 with offscreen PyQt6, the median time for 18 visibility
-saves fell from 1,368 ms at `db3719304` to 91 ms. All 327 revisions and
+saves fell from 1,368 ms at `db3719304` to 92 ms. All 327 revisions and
 340 stored objects kept their IDs. Six separate instrumented saves each
 required zero replay compilations. With 1,536 synthetic scan inputs in
-64 windows, the median fell from 3,847 ms to 319 ms. The same workspace
-without a stored signature took 308 ms. These are local measurements.
+64 windows, the median fell from 3,847 ms to 308 ms. The same workspace
+without a stored signature took 311 ms. These are local measurements.
+
+Compare reopened inputs with the same eager reader used by ImageTool.
+Use xarray when a checkpoint needs NetCDF decoding. Ordinary reopening
+and saving still defer checkpoint reads. A change in calculation chunks
+on the signal or a coordinate also needs a new checkpoint. Compare nested
+metadata arrays as values, including their shape and data type.
+
+With 24 NetCDF files, four reloads each followed by a save and a reopen
+created 96 new scan revisions at `db3719304`. Only one scan changed.
+The new implementation created one new scan revision for that change.
+Each result kept its accepted input IDs and the saved signature remained
+valid after each reopen.
+
+As a control, the 154 pairs of stored scans were compared. All matched.
+The comparison took 1.09 s with the eager reader and 4.74 s with the lazy
+reader. Neither run kept the arrays in the revision store. This check
+excludes loading the incoming scans.
 
 ## Review priorities
 

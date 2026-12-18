@@ -477,11 +477,14 @@ def test_saved_inspections_preserve_parameter_order_and_private_contexts():
         "provenance_revisions": [{"revision_id": "fit", "provenance_spec": program}]
     }
     inspections = {}
-    original = workspace_code_trust_manifest(saved, inspections=inspections)
-    assert len(original.entries) == 2
-    original.entries[0].context["parameter"] = "modified"
-    clean = workspace_code_trust_manifest(saved, inspections=inspections)
-    assert clean == workspace_code_trust_manifest(saved)
+    clean = workspace_code_trust_manifest(saved)
+    assert len(clean.entries) == 2
+    # Neither the first review nor a later one can modify the stored context.
+    for _ in range(2):
+        review = workspace_code_trust_manifest(saved, inspections=inspections)
+        assert review == clean
+        review.entries[0].context["parameter"] = "modified"
+    assert workspace_code_trust_manifest(saved, inspections=inspections) == clean
 
     parameters = program["operations"][0]["parameters"]
     parameters["c0"] = parameters.pop("c0")
