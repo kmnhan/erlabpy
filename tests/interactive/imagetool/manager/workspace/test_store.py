@@ -129,6 +129,62 @@ def test_provenance_revision_checkpoints_isolate_data_and_nested_inputs() -> Non
     assert restored.attrs["nested"]["value"] == 1
 
 
+def test_checkpoint_reuse_checks_input_identity_and_exact_values():
+    store = _ProvenanceRevisionStore()
+    data = xr.DataArray([0.0, 1.0], coords={"x": [0, 1]}, name="signal")
+    producer = full_data()
+    key = store.add(data, producer)
+
+    def reused(other, spec=producer):
+        return (
+            store.capture_rebuilt_input(
+                store.stage(),
+                other,
+                ScriptInput(name="data", provenance_spec=spec),
+                key,
+            )
+            == key
+        )
+
+    assert reused(data.copy())
+    assert not reused(data.astype("float32"))
+    assert not reused(data.copy(data=[-0.0, 1.0]))
+    assert not reused(data.rename("other"))
+    assert not reused(data.assign_coords(x=[0, 2]))
+    assert not reused(data.assign_attrs(units="counts"))
+    assert not reused(data, public_data())
+    store.use_graph_history(key)
+    assert not reused(data)
+
+
+@pytest.mark.parametrize(("offset", "chunk"), [(0, 2), (1, 2), (0, 4)])
+def test_replayed_lazy_input_reads_once_and_keeps_chunks(offset, chunk):
+    reads = []
+
+    @dask.delayed
+    def load():
+        reads.append(None)
+        return np.arange(4.0) + offset
+
+    original = xr.DataArray(np.arange(4.0), dims="x").chunk({"x": 2})
+    current = original.copy(data=da.from_delayed(load(), (4,), float).rechunk(chunk))
+    store = _ProvenanceRevisionStore()
+    staged = store.stage()
+    source = full_data()
+    previous = store.add(original, source)
+    key = store.capture_rebuilt_input(
+        staged, current, ScriptInput(name="data", provenance_spec=source), previous
+    )
+    changed = offset != 0 or chunk != 2
+    assert (key != previous) == changed
+    assert staged.revision_ids == ({key} if changed else set())
+    store.merge(staged)
+    captured = store.resolve_data(key)
+    assert captured.chunks == current.chunks
+    np.testing.assert_array_equal(captured.values, np.arange(4.0) + offset)
+    assert reads == [None]
+
+
 @pytest.mark.parametrize("file_backed", [False, True])
 def test_metadata_revision_shares_protected_values(file_backed) -> None:
     registry = _ProvenanceRevisionStore()

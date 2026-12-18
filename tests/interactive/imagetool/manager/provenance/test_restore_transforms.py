@@ -2765,17 +2765,20 @@ def test_rebuild_script_preserves_recorded_file_input_twice(
                 ),
             ),
         )
-        for _ in range(2):
+        for attempt in range(2):
             staged = store.stage()
             data, rebuilt = rebuild_script_provenance(
                 spec,
                 input_store=store,
                 _capture_input_revision=functools.partial(
-                    manager._lineage_controller._capture_rebuilt_script_input,
+                    store.capture_rebuilt_input,
                     staged,
                     source_owner_uid="result",
                 ),
             )
+            if attempt:
+                assert not staged.revision_ids
+                assert rebuilt.root_input.revision_id == spec.root_input.revision_id
             store.merge(staged)
             spec = store.normalize_provenance(rebuilt)
             xr.testing.assert_equal(data, scan[1:3])

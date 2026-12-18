@@ -66,6 +66,7 @@ if typing.TYPE_CHECKING:
 
 
 ExecutionAuthorizer = Callable[[tuple[typing.Any, ...]], object | None]
+_CaptureInput = Callable[[xr.DataArray, ScriptInput, str | None], str]
 
 
 def _memoized_live_input_resolver(
@@ -637,7 +638,7 @@ def _execute_rebuilt_graph(
     extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray] | None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None,
     authorize: ExecutionAuthorizer | None,
-    capture: Callable[[xr.DataArray, ScriptInput], ScriptInput] | None,
+    capture: _CaptureInput | None,
     files: FileReads | None = None,
     collect_resolved: bool,
     input_store: ReplayStore | None,
@@ -695,7 +696,11 @@ def _execute_rebuilt_graph(
         return completed[id(current)]
 
     def on_value(key: str, data: xr.DataArray) -> None:
-        for boundary, source in events.get(key, ()):
+        # Multiple slots can select different regions of this one producer.
+        # Share the raw checkpoint, leaving each selection independent.
+        captured: dict[tuple[str, str | None], str] = {}
+        uses = events.get(key, ())
+        for boundary, source in uses:
             identity = id(boundary.original)
             if source is None:
                 producer = (
@@ -727,9 +732,11 @@ def _execute_rebuilt_graph(
                                 "fallback_role": "raw",
                             }
                         )
-                        selected = capture(data, selected)
+                        selected_id = capture(
+                            data, selected, boundary.original.resolved_revision_id
+                        )
                         item = item.model_copy(
-                            update={"resolved_revision_id": selected.revision_id}
+                            update={"resolved_revision_id": selected_id}
                         )
                     refreshed[identity] = item
                     if collect_resolved:
@@ -737,9 +744,20 @@ def _execute_rebuilt_graph(
                     continue
                 item = item.model_copy(update={"resolved_revision_id": None})
                 if boundary.capture_raw and capture is not None:
-                    item = capture(data, item)
+                    previous = boundary.original.revision_id
+                    # Inline programs can override the same recorded producer.
+                    if previous is None or len(uses) == 1:
+                        raw_id = capture(data, item, previous)
+                    else:
+                        slot = (
+                            previous,
+                            None if producer is None else producer.model_dump_json(),
+                        )
+                        if slot not in captured:
+                            captured[slot] = capture(data, item, previous)
+                        raw_id = captured[slot]
+                    item = item.model_copy(update={"revision_id": raw_id})
                     if boundary.original.producer_revision_id is not None:
-                        # The new revision owns the rebuilt producer.
                         item = item.model_copy(update={"provenance_spec": None})
                 if not boundary.sources:
                     item = item.model_copy(
@@ -751,7 +769,7 @@ def _execute_rebuilt_graph(
             else:
                 item = refreshed[identity]
                 previous = item.resolved_revision_id or item.revision_id
-                selected = item
+                selected_id = None
                 if capture is not None:
                     producer = compose_full_provenance(
                         source_producers[identity], source
@@ -767,13 +785,11 @@ def _execute_rebuilt_graph(
                             else producer.model_dump(mode="json"),
                         }
                     )
-                    selected = capture(data, selected)
+                    selected_id = capture(
+                        data, selected, boundary.original.resolved_revision_id
+                    )
                 refreshed[identity] = item.model_copy(
-                    update={
-                        "resolved_revision_id": selected.revision_id
-                        if capture is not None
-                        else None
-                    }
+                    update={"resolved_revision_id": selected_id}
                 )
                 if collect_resolved:
                     resolved_data[identity] = data.copy(deep=True)
@@ -801,8 +817,7 @@ def rebuild_script_provenance(
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     files: FileReads | None = None,
     authorize: ExecutionAuthorizer | None = None,
-    _capture_input_revision: Callable[[xr.DataArray, ScriptInput], ScriptInput]
-    | None = None,
+    _capture_input_revision: _CaptureInput | None = None,
 ) -> tuple[xr.DataArray, typing.Any]:
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None or parsed.kind != "script":
@@ -841,8 +856,7 @@ def rebuild_script_inputs(
     | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     authorize: ExecutionAuthorizer | None = None,
-    _capture_input_revision: Callable[[xr.DataArray, ScriptInput], ScriptInput]
-    | None = None,
+    _capture_input_revision: _CaptureInput | None = None,
 ) -> tuple[dict[str, xr.DataArray], tuple[ScriptInput, ...]]:
     """Resolve named inputs in one graph and stage their exact checkpoints."""
     if not script_inputs:

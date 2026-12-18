@@ -140,7 +140,67 @@ from tests.interactive.imagetool.manager.provenance._common import (
 )
 
 
-def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tmp_path):
+@pytest.mark.parametrize("inline", [False, True])
+def test_rebuilding_closed_scan_reuses_only_an_unchanged_input(
+    manager_context, tmp_path, inline
+):
+    path = tmp_path / "scan.nc"
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    data.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        store = manager._provenance_revisions
+        source = _manager_replay_file_spec(path)
+        original = store.add(data, source, source_owner_uid="closed")
+        spec = script(
+            ScriptCodeOperation(label="Double", code="result = scan * 2"),
+            start_label="Double scan",
+            active_name="result",
+            script_inputs=(
+                ScriptInput(
+                    name="scan",
+                    node_uid="closed",
+                    revision_id=original,
+                    resolved_revision_id=original,
+                    provenance_spec=source if inline else None,
+                ),
+            ),
+        )
+        if inline:
+            # Save the captured scan so replay has to compare the on-disk value.
+            _add_file_replay_tool(manager, data * 2, spec)
+            manager._workspace_controller.saving._save_workspace_document(
+                tmp_path / "map.itws"
+            )
+            assert store.get(original).checkpoint.source is not None
+        initial = store.revision_ids
+        rebuild = manager._lineage_controller._rebuild_script_provenance
+        unchanged = rebuild(spec)
+        unchanged.commit_revisions(store)
+        (item,) = unchanged.provenance_spec.script_inputs
+        assert item.node_uid is None
+        assert item.revision_id == item.resolved_revision_id == original
+        assert store.revision_ids == initial
+
+        changed = data.copy()
+        changed.values[1, 2] += 1
+        changed.to_netcdf(path, engine="h5netcdf")
+        updated = rebuild(unchanged.provenance_spec)
+        updated.commit_revisions(store)
+        (current,) = updated.provenance_spec.script_inputs
+        assert current.revision_id != original
+        xr.testing.assert_identical(store.resolve_data(original), data)
+        xr.testing.assert_identical(store.resolve_data(current.revision_id), changed)
+        xr.testing.assert_identical(updated.data, changed * 2)
+
+        repeated = rebuild(updated.provenance_spec)
+        repeated.commit_revisions(store)
+        assert store.revision_ids == initial | {current.revision_id}
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_shared_revision_reload_and_standalone_export(
+    qtbot, manager_context, tmp_path, inline
+):
     from erlab.interactive.imagetool._provenance._graph import emit_replay_code
 
     path = tmp_path / "sample.nc"
@@ -149,12 +209,14 @@ def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tm
     latest = (data + 100).rename("sample")
     with manager_context() as manager:
         store = manager._provenance_revisions
-        revision = store.add(data, _manager_replay_file_spec(path))
+        source = _manager_replay_file_spec(path)
+        revision = store.add(data, source)
         edges = tuple(
             ScriptInput(
                 name=name,
                 node_uid="closed",
                 revision_id=revision,
+                provenance_spec=source if inline else None,
                 source_spec=full_data(IselOperation(kwargs={"y": slice(lo, lo + 2)})),
             )
             for name, lo in (("low", 0), ("high", 2))
@@ -193,9 +255,12 @@ def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tm
         updated = lineage._rebuild_script_provenance(spec)
         refreshed = latest[:, :2] + latest[:, 2:]
         xr.testing.assert_identical(updated.data, refreshed)
+        low, high = updated.provenance_spec.script_inputs
+        assert low.revision_id == high.revision_id != revision
+        assert low.resolved_revision_id != high.resolved_revision_id
         for edge in updated.provenance_spec.script_inputs:
-            assert edge.producer_revision_id is not None
-            assert edge.provenance_spec is None
+            assert (edge.producer_revision_id is None) == inline
+            assert (edge.provenance_spec is not None) == inline
             xr.testing.assert_identical(
                 updated.revisions.resolve_data(edge.revision_id), latest
             )
@@ -205,6 +270,10 @@ def test_shared_revision_reload_and_standalone_export(qtbot, manager_context, tm
                 replay_file_provenance(selected),
                 latest.isel(y=slice(0, 2) if edge.name == "low" else slice(2, 4)),
             )
+        updated.commit_revisions(store)
+        repeated = lineage._rebuild_script_provenance(updated.provenance_spec)
+        assert not repeated.revisions.revision_ids
+        assert repeated.provenance_spec.script_inputs == (low, high)
         export = tmp_path / "standalone.h5"
         tool.to_file(export)
 

@@ -9556,14 +9556,18 @@ def test_rebuild_captures_raw_and_source_checkpoints_on_cache_hits(
         revisions = _ProvenanceRevisionStore()
 
         def capture(
-            value: xr.DataArray, item: ScriptInput, *, revisions=revisions
-        ) -> ScriptInput:
-            revision_id = revisions.add(
+            value: xr.DataArray,
+            item: ScriptInput,
+            previous: str | None,
+            *,
+            revisions=revisions,
+        ) -> str:
+            assert previous is None
+            return revisions.add(
                 value,
                 item.parsed_provenance_spec(),
                 primary_revision_id=item.revision_id,
             )
-            return item.model_copy(update={"revision_id": revision_id})
 
         result, rebuilt = rebuild_script_provenance(
             spec, cache=cache, _capture_input_revision=capture
@@ -9700,12 +9704,12 @@ def test_raw_provider_replaces_stale_selected_checkpoint_ancestry() -> None:
     )
     parents = []
 
-    def capture(value: xr.DataArray, item: ScriptInput) -> ScriptInput:
+    def capture(value: xr.DataArray, item: ScriptInput, previous: str | None) -> str:
+        assert previous == "stale-selected"
         parents.append(item.revision_id)
-        revision_id = revisions.add(
+        return revisions.add(
             value, item.parsed_provenance_spec(), primary_revision_id=item.revision_id
         )
-        return item.model_copy(update={"revision_id": revision_id})
 
     result, rebuilt = rebuild_script_provenance(
         spec,

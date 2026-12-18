@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import xarray as xr
+from xarray.core import utils
 from xarray.core.indexing import PandasIndexingAdapter
 from xarray.indexes import PandasIndex
 
@@ -556,11 +557,62 @@ def _read_versioned_file(
     return opened
 
 
+def _same_variable(left: xr.Variable, right: xr.Variable) -> bool:
+    """Compare checkpoint metadata and exact values without reading lazy arrays."""
+    if (
+        left.dims != right.dims
+        or left.shape != right.shape
+        or left.dtype != right.dtype
+        or not utils.dict_equiv(left.attrs, right.attrs)
+    ):
+        return False
+    if left._data is right._data:
+        return True
+    if (
+        not left._in_memory
+        or not right._in_memory
+        or not isinstance(left.dtype, np.dtype)
+        or left.dtype.hasobject
+    ):
+        return False
+    first = np.asarray(left.data)
+    second = np.asarray(right.data)
+    if first.ctypes.data == second.ctypes.data and first.strides == second.strides:
+        return True
+    # Align blocks even when views have different strides. Compare bytes to
+    # preserve signed zero and NaN payloads.
+    for a, b in np.nditer(
+        [first, second],
+        flags=["external_loop", "buffered", "zerosize_ok"],
+        op_flags=[["readonly"], ["readonly"]],
+        order="C",
+        buffersize=max(1, (1 << 20) // max(1, left.dtype.itemsize)),
+    ):
+        if a.tobytes() != b.tobytes():
+            return False
+    return True
+
+
 def has_deferred_variables(data: xr.DataArray) -> bool:
     """Return whether the values or a coordinate still need a read."""
     return not data.variable._in_memory or any(
         not coord._in_memory for coord in data.coords.variables.values()
     )
+
+
+def _with_checkpoint_chunks(source: xr.DataArray, values: xr.DataArray) -> xr.DataArray:
+    """Keep the original calculation layout after evaluating a lazy input."""
+
+    def with_chunks(original: xr.Variable, captured: xr.Variable) -> xr.Variable:
+        if original.chunks is None:
+            return captured
+        return captured.chunk(dict(zip(original.dims, original.chunks, strict=True)))
+
+    coords = {
+        key: with_chunks(coord, values.coords.variables[key])
+        for key, coord in source.coords.variables.items()
+    }
+    return values._replace(with_chunks(source.variable, values.variable), coords)
 
 
 def checkpoint_data(
@@ -575,18 +627,7 @@ def checkpoint_data(
     elif has_deferred_variables(data):
         # A delayed task can close over a mutable buffer. Evaluate all variables
         # together, then keep their calculation layout using only owned values.
-        captured = protected_data(data.compute())
-
-        def with_chunks(source: xr.Variable, owned: xr.Variable) -> xr.Variable:
-            if source.chunks is None:
-                return owned
-            return owned.chunk(dict(zip(source.dims, source.chunks, strict=True)))
-
-        coords = {
-            key: with_chunks(coord, captured.coords.variables[key])
-            for key, coord in data.coords.variables.items()
-        }
-        return captured._replace(with_chunks(data.variable, captured.variable), coords)
+        return _with_checkpoint_chunks(data, protected_data(data.compute()))
     captured = protected_data(data)
     if backing is not None:
         backing.verify()

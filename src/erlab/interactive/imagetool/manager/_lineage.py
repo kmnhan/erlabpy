@@ -75,10 +75,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import GraphDocument
     from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import (
-        _ProvenanceRevision,
-        _ProvenanceRevisionStore,
-    )
+    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevision
 
 
 logger = logging.getLogger(__name__)
@@ -597,22 +594,6 @@ class _LineageController:
             )
         )
 
-    @staticmethod
-    def _capture_rebuilt_script_input(
-        revisions: _ProvenanceRevisionStore,
-        data: xr.DataArray,
-        script_input: ScriptInput,
-        *,
-        source_owner_uid: str | None,
-    ) -> ScriptInput:
-        revision_id = revisions.add(
-            data,
-            revisions.input_producer(script_input),
-            primary_revision_id=script_input.revision_id,
-            source_owner_uid=source_owner_uid,
-        )
-        return script_input.model_copy(update={"revision_id": revision_id})
-
     def _can_use_checkpoint(self, item: ScriptInput, prefer_recorded: bool) -> bool:
         store = self._manager._provenance_revisions
         return (
@@ -1121,7 +1102,7 @@ class _LineageController:
                     ),
                     allow_recorded=allow_recorded,
                     _capture_input_revision=functools.partial(
-                        self._capture_rebuilt_script_input,
+                        self._manager._provenance_revisions.capture_rebuilt_input,
                         revisions,
                         source_owner_uid=target_uid,
                     ),
@@ -1232,7 +1213,7 @@ class _LineageController:
                 authorize=authorize,
                 files=files,
                 _capture_input_revision=functools.partial(
-                    self._capture_rebuilt_script_input,
+                    self._manager._provenance_revisions.capture_rebuilt_input,
                     revisions,
                     source_owner_uid=target_node_uid,
                 ),

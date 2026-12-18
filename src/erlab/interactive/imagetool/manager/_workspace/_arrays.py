@@ -18,11 +18,11 @@ import numpy as np
 import xarray as xr
 from xarray.backends import BackendArray, CachingFileManager, H5NetCDFStore
 from xarray.backends.common import ArrayWriter
-from xarray.core import indexing, utils
+from xarray.core import indexing
 from xarray.namedarray.utils import is_duck_dask_array
 
 import erlab
-from erlab._provenance._checkpoint import FileVersion
+from erlab._provenance._checkpoint import FileVersion, _same_variable
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool.manager._workspace import _store as workspace_store
@@ -1374,47 +1374,14 @@ class _WorkspaceDatasetSharing:
 
     @staticmethod
     def _equal(left: xr.Dataset, right: xr.Dataset) -> bool:
-        if (
-            set(left.coords) != set(right.coords)
-            or left.variables.keys() != right.variables.keys()
-        ):
-            return False
-        for name, variable in left.variables.items():
-            other = right.variables[name]
-            if (
-                variable.dims != other.dims
-                or variable.shape != other.shape
-                or variable.dtype != other.dtype
-                or not utils.dict_equiv(variable.attrs, other.attrs)
-            ):
-                return False
-            # During migration a hidden window and its restored source can
-            # still refer to the same lazy array. Never compute one to compare.
-            if variable._data is other._data:
-                continue
-            if not variable._in_memory or not other._in_memory:
-                return False
-            # A window and its revision can have separate NumPy views of
-            # the same bytes. Both views stay alive during this comparison.
-            first = np.asarray(variable.data)
-            second = np.asarray(other.data)
-            if (
-                first.ctypes.data == second.ctypes.data
-                and first.strides == second.strides
-            ):
-                continue
-            # Iterate together to align blocks even when array strides differ.
-            # Compare bytes to preserve signed zero and NaN payloads.
-            for a, b in np.nditer(
-                [first, second],
-                flags=["external_loop", "buffered", "zerosize_ok"],
-                op_flags=[["readonly"], ["readonly"]],
-                order="C",
-                buffersize=max(1, (1 << 20) // max(1, variable.dtype.itemsize)),
-            ):
-                if a.tobytes() != b.tobytes():
-                    return False
-        return True
+        return (
+            set(left.coords) == set(right.coords)
+            and left.variables.keys() == right.variables.keys()
+            and all(
+                _same_variable(variable, right.variables[name])
+                for name, variable in left.variables.items()
+            )
+        )
 
     @staticmethod
     def _link_variables(

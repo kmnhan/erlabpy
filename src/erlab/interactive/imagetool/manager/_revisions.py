@@ -17,7 +17,10 @@ from erlab._provenance import Application, FileLoad
 from erlab._provenance._checkpoint import (
     FileVersion,
     _copy_checkpoint_metadata,
+    _same_variable,
+    _with_checkpoint_chunks,
     checkpoint_data,
+    has_deferred_variables,
 )
 from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import _describe_file_load
@@ -943,6 +946,99 @@ class _ProvenanceRevisionStore:
     def has_data(self, revision_id: str) -> bool:
         record = self._records.get(revision_id)
         return record is not None and record.checkpoint is not None
+
+    def capture_rebuilt_input(
+        self,
+        staged: _ProvenanceRevisionStore,
+        data: xr.DataArray,
+        item: ScriptInput,
+        previous: str | None,
+        *,
+        source_owner_uid: str | None = None,
+    ) -> str:
+        """Stage only changed inputs. The previous ID is never a new parent."""
+        producer = staged.input_producer(item)
+        # A new checkpoint must evaluate the input anyway. Compare and store
+        # the same read, even for a measurement that changes on each read.
+        values = data.compute() if has_deferred_variables(data) else data
+        existing = self._matching_input_checkpoint(
+            previous, values, producer, parent=item.revision_id, layout=data
+        )
+        if existing is not None:
+            return existing
+        key = staged.add(
+            values,
+            producer,
+            primary_revision_id=item.revision_id,
+            source_owner_uid=source_owner_uid,
+        )
+        if values is not data:
+            staged._data[key] = _with_checkpoint_chunks(data, staged._data[key])
+        return key
+
+    def _matching_input_checkpoint(
+        self,
+        previous: str | None,
+        data: xr.DataArray,
+        spec: ToolProvenanceSpec | None,
+        *,
+        parent: str | None,
+        layout: xr.DataArray,
+    ) -> str | None:
+        """Reuse only the same captured input or the same step of its selection."""
+        if previous is None or (parent is not None and parent not in self._records):
+            return None
+        record = self._records.get(previous)
+        # A selection records its final checkpoint. Find the step immediately
+        # after the accepted parent without searching unrelated revisions.
+        seen: set[str] = set()
+        while record is not None and record.primary_revision_id != parent:
+            if (
+                parent is None
+                or record.primary_revision_id is None
+                or record.revision_id in seen
+            ):
+                return None
+            seen.add(record.revision_id)
+            record = self._records.get(record.primary_revision_id)
+        if (
+            record is None
+            or record.checkpoint is None
+            or self.is_graph_owned(record.revision_id)
+            or self.has_native_producer(record.revision_id)
+            or spec is None
+            or record.provenance_spec is None
+            or record.provenance_spec.model_dump_json() != spec.model_dump_json()
+        ):
+            return None
+        captured = self._data.get(record.revision_id)
+        try:
+            if captured is None:
+                source = record.checkpoint.source
+                if source is None or not source.is_revision_group:
+                    return None
+                # Read one old input at replay time without retaining every
+                # scan from a reopened workspace in the data cache.
+                captured = source.read_data()
+            if layout.chunks is not None and layout.chunks != captured.chunks:
+                return None
+            if has_deferred_variables(captured):
+                captured = captured.compute()
+        except (KeyError, OSError, RuntimeError, ValueError):
+            # An unavailable old checkpoint cannot veto a fresh measurement.
+            return None
+        if (
+            captured.name == data.name
+            and captured.coords.keys() == data.coords.keys()
+            and captured.xindexes.keys() == data.xindexes.keys()
+            and all(
+                _same_variable(coord, data.coords.variables[name])
+                for name, coord in captured.coords.variables.items()
+            )
+            and _same_variable(captured.variable, data.variable)
+        ):
+            return record.revision_id
+        return None
 
     def can_resolve(self, revision_id: str) -> bool:
         graph = self.graph

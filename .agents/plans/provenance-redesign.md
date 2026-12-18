@@ -3163,6 +3163,36 @@ layouts gave 0.96923 in this check. The workspace stores values and
 dimensions without a guarantee about memory order. Assess this separately
 with representative scans before adding copies to every save or refresh.
 
+### 59. Repeated inputs and visibility saves
+
+One measured workspace has six concatenated maps from 154 scans. Its
+earlier and later map states use different input IDs for identical arrays.
+A visibility change retains 327 revisions and triggers four inspections of
+the same executable content. A regression test must distinguish an unchanged
+input from a new measurement at the same path.
+
+- On replay, compare an input with its own previous checkpoint. Preserve
+  the producer, independent selections and earlier results. Let the native
+  graph own the identity and lifetime of its results.
+- Keep approval checks at the code boundary. Separate the conversion of
+  approved older fit payloads from ordinary saves. Reuse inspections only
+  for unchanged inputs. Check the exact saved content, its locations and
+  the order of its owners. Keep approval decisions separate from inspection.
+- Test changed and unchanged inputs, edits to signed content, partial
+  approval and repeated saves. Measure the Save action on a copy of the
+  original workspace and vary the number of revisions independently of
+  array size. Verify the saved contents after reopening.
+
+Replay now compares a rebuilt input only with its own earlier checkpoint.
+For a selection, each step must also have the same accepted parent. A changed
+input gets a new checkpoint. Shared slots keep one raw scan and their own
+selections. This comparison runs when a replay already needs the incoming
+values. It does not run when a window is shown, hidden or saved.
+
+Existing revisions retain their IDs. In the measured file, different map
+states still refer to both sets of scans. Merging those IDs would change
+recorded input bindings and could change the signed locations of code.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
