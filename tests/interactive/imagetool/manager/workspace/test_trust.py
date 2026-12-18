@@ -87,6 +87,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _edit_current_workspace_payload_attrs,
     _legacy_tree_manifest,
     _released_workspace,
+    _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
     _save_legacy_generation,
     add_source_childtool,
@@ -256,6 +257,18 @@ def _script_source(code: str = "derived = data + 1"):
     return full_data(ScriptCodeOperation(label="Stored code", code=code))
 
 
+@pytest.fixture
+def inspected_programs(monkeypatch):
+    locations = []
+
+    def inspect(spec, *, location_prefix):
+        locations.append(location_prefix)
+        return provenance_code_trust_entries(spec, location_prefix=location_prefix)
+
+    monkeypatch.setattr(workspace_trust, "provenance_code_trust_entries", inspect)
+    return locations
+
+
 def test_workspace_code_trust_manifest_uses_metadata_and_not_workspace_id() -> None:
     first = workspace_code_trust_manifest(
         _workspace_manifest("ax.plot([1])", workspace_id="first")
@@ -313,6 +326,168 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
         restored.refresh("result")
     assert restored.current_revision("result") == key
     xr.testing.assert_identical(restored.data(key), source.rename("result"))
+
+
+def test_saved_native_fit_inspection_tracks_the_recipe(monkeypatch):
+    from erlab._provenance import Follow, ProvenanceGraph, Recipe
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import RenameOperation
+
+    graph = ProvenanceGraph()
+    graph.add_source("scan", xr.DataArray([1.0, 2.0], dims="x"))
+    for name in ("a", "b"):
+        graph.derive(name, Recipe.bind(RenameOperation(name=name), Follow("scan")))
+        graph.set_recipe(name, Recipe.bind(_model_fit_operation(), Follow("scan")))
+    inspections = {}
+
+    def inspect():
+        return workspace_code_trust_manifest(
+            {
+                "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+                "operation_graph": GraphDocument.capture(graph).model_dump(mode="json"),
+            },
+            inspections=inspections,
+        )
+
+    models = []
+    load_model = ModelFitOperation._model
+
+    def model(self):
+        models.append(self)
+        return load_model(self)
+
+    monkeypatch.setattr(ModelFitOperation, "_model", model)
+    first = inspect()
+    assert len(first.entries) == len(models) == 2
+    models.clear()
+    assert inspect() == first
+    assert not models
+
+    changed = _model_fit_operation()
+    changed.parameters["c1"] = _ModelFitParameterSpec(expr="3 * c0")
+    graph.set_recipe("b", Recipe.bind(changed, Follow("scan")))
+    updated = inspect()
+    assert {entry.code for entry in updated.entries} == {"2 * c0", "3 * c0"}
+    assert len(models) == 1
+
+
+def test_signed_visibility_save_reuses_unchanged_scripts(
+    qtbot, tmp_path, manager_context, inspected_programs
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.provenance._common import (
+        _manager_replay_file_spec,
+    )
+
+    path = tmp_path / "signed.itws"
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        file = _manager_replay_file_spec(tmp_path / "scan.nc")
+        previous = manager._provenance_revisions.add(data, file)
+        spec = script(
+            ScriptCodeOperation(label="Offset", code="result = scan + 1"),
+            start_label="Offset scan",
+            active_name="result",
+            script_inputs=(
+                ScriptInput(name="scan", revision_id=previous, provenance_spec=file),
+            ),
+        )
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=spec,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2)
+        manager.remove_imagetool(0)
+        manager.add_imagetool(
+            ImageTool(data + 2, _in_manager=True),
+            provenance_spec=_script_source("derived = data + 2"),
+            replay_source_data=data,
+            show=False,
+        )
+        manager._workspace_controller.saving._save_workspace_document(path)
+
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        trust = manager._workspace_state.code_trust
+        assert _trust_uses_saved_signature(trust)
+        assert any(e.location.startswith("revisions/") for e in trust.manifest.entries)
+        node = manager._node_for_target(manager._tool_graph.displayed_indices[-1])
+        inspected_programs.clear()
+        for change in (node.show, node.hide):
+            change()
+            qtbot.wait_until(lambda: manager.is_workspace_modified)
+            assert _request_workspace_save_and_wait(qtbot, manager)
+            assert manager._workspace_state.code_trust == trust
+        assert not inspected_programs
+        saved = controller._workspace_store.current_generation().manifest
+        assert workspace_code_trust_manifest(saved) == trust.manifest
+
+
+@pytest.mark.parametrize(
+    ("change", "rechecked"),
+    [
+        ("edit", ["revisions/first/provenance"]),
+        ("move", ["revisions/third/provenance"]),
+        ("reorder", []),
+        ("remove", []),
+    ],
+)
+def test_signed_save_checks_current_code_owners_and_order(
+    manager_context, inspected_programs, change, rechecked
+):
+    def revision(name, code):
+        return {
+            "revision_id": name,
+            "provenance_spec": _script_source(code).model_dump(mode="json"),
+        }
+
+    first = revision("first", "derived = data + 1")
+    second = revision("second", "derived = data + 2")
+    snapshot = {"nodes": [], "provenance_revisions": [first, second]}
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        controller._record_saved_workspace_code_trust(snapshot, trusted_lineage=True)
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+        if change == "edit":
+            first["provenance_spec"]["operations"][0]["code"] = "derived = data + 3"
+        elif change == "move":
+            first["revision_id"] = "third"
+        elif change == "reorder":
+            snapshot["provenance_revisions"].reverse()
+        else:
+            snapshot["provenance_revisions"].pop()
+        inspected_programs.clear()
+        controller._record_saved_workspace_code_trust(snapshot, trusted_lineage=True)
+        trust = manager._workspace_state.code_trust
+        assert not document_trust_is_trusted(trust)
+        assert inspected_programs == rechecked
+        assert trust.manifest == workspace_code_trust_manifest(snapshot)
+
+
+def test_saved_inspections_preserve_parameter_order_and_private_contexts():
+    fit = _model_fit_operation()
+    fit.parameters["c0"] = _ModelFitParameterSpec(expr="1 + 1")
+    program = full_data(fit).model_dump(mode="json")
+    saved = {
+        "provenance_revisions": [{"revision_id": "fit", "provenance_spec": program}]
+    }
+    inspections = {}
+    original = workspace_code_trust_manifest(saved, inspections=inspections)
+    assert len(original.entries) == 2
+    original.entries[0].context["parameter"] = "modified"
+    clean = workspace_code_trust_manifest(saved, inspections=inspections)
+    assert clean == workspace_code_trust_manifest(saved)
+
+    parameters = program["operations"][0]["parameters"]
+    parameters["c0"] = parameters.pop("c0")
+    updated = workspace_code_trust_manifest(saved, inspections=inspections)
+    assert updated.entries == clean.entries[::-1]
+    assert updated == workspace_code_trust_manifest(saved)
 
 
 def test_workspace_review_follows_saved_node_order(tmp_path, manager_context):
@@ -2757,11 +2932,6 @@ def test_uninspectable_saved_workspace_fails_closed_for_current_document(
 ) -> None:
     save_calls: list[None] = []
     monkeypatch.setattr(
-        workspace_trust,
-        "workspace_code_trust_manifest",
-        lambda _manifest: (_ for _ in ()).throw(TypeError("unavailable tool")),
-    )
-    monkeypatch.setattr(
         "erlab.interactive.imagetool.manager._workspace._controller.save_document_trust",
         lambda *_args, **_kwargs: save_calls.append(None),
     )
@@ -2769,7 +2939,7 @@ def test_uninspectable_saved_workspace_fails_closed_for_current_document(
     with manager_context() as manager:
         initial_trust = manager._workspace_state.code_trust
         manager._workspace_controller._record_saved_workspace_code_trust(
-            {},
+            _workspace_manifest("print(1)", tool_identifier="missing.Tool"),
             trusted_lineage=True,
             current_document=current_document,
         )
@@ -2880,21 +3050,9 @@ def test_signed_imagetool_history_checks_conflicting_legacy_copy(
 
 
 def test_workspace_manifest_deduplicates_saved_imagetool_provenance(
-    monkeypatch: pytest.MonkeyPatch,
+    inspected_programs,
 ) -> None:
-    provenance = _script_source()
-    serialized = provenance.model_dump_json()
-    calls: list[None] = []
-
-    def counted_entries(spec, *, location_prefix):
-        calls.append(None)
-        return provenance_code_trust_entries(spec, location_prefix=location_prefix)
-
-    monkeypatch.setattr(
-        workspace_trust,
-        "provenance_code_trust_entries",
-        counted_entries,
-    )
+    serialized = _script_source().model_dump_json()
     manifest = workspace_code_trust_manifest(
         _workspace_manifest_from_attrs(
             {
@@ -2905,7 +3063,7 @@ def test_workspace_manifest_deduplicates_saved_imagetool_provenance(
     )
 
     assert len(manifest.entries) == 1
-    assert calls == [None]
+    assert inspected_programs == ["0/provenance"]
 
 
 @pytest.mark.parametrize("extra_statement", [False, True])

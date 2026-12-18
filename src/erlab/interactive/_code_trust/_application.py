@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import os
@@ -124,6 +125,11 @@ def save_document_trust(
         except (CodeTrustError, RuntimeError):
             logger.warning("Could not store durable code trust", exc_info=True)
             signature_stored = False
+        else:
+            if trust.reason == CodeTrustReason.SIGNATURE:
+                # The complete signed bytes matched above. Keep the immutable
+                # identities and use the fresh entry contexts from this save.
+                return dataclasses.replace(trust, manifest=manifest), True
     return (
         _document_trust_after_save(
             trust,

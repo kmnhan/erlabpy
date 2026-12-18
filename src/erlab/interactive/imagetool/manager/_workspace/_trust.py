@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import pathlib
 import typing
@@ -13,7 +15,11 @@ import erlab.interactive.imagetool.manager._workspace._format as workspace_forma
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
 from erlab._provenance import Application
 from erlab._provenance._document import GraphDocument
-from erlab._provenance._model import ToolProvenanceSpec, parse_tool_provenance_spec
+from erlab._provenance._model import (
+    ToolProvenanceOperation,
+    ToolProvenanceSpec,
+    parse_tool_provenance_spec,
+)
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
     create_manifest,
@@ -40,6 +46,8 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.utils import ToolWindow
+
+    _Program = ToolProvenanceSpec | Mapping[str, typing.Any] | None
 
 WORKSPACE_CODE_TRUST_DOMAIN = "erlab.workspace"
 WORKSPACE_CODE_TRUST_POLICY_VERSION = 8
@@ -142,7 +150,75 @@ def _tool_code_trust_from_attrs(
         raise TypeError("Workspace tool trust metadata could not be inspected") from exc
 
 
+class _InspectedProgram(typing.NamedTuple):
+    saved: bytes | None
+    parsed: bytes
+    entries: tuple[CodeTrustEntry, ...]
+
+
+ProvenanceInspections = dict[str, _InspectedProgram]
+
+
+class _CodeInventory:
+    """Reuse inspected programs for one document. Never cache an approval."""
+
+    def __init__(self, previous: ProvenanceInspections | None = None) -> None:
+        self._previous = previous
+        self._current: ProvenanceInspections = {}
+
+    def inspect(
+        self, program: _Program | ToolProvenanceOperation, location: str
+    ) -> tuple[CodeTrustEntry, ...]:
+        if program is None:
+            return ()
+        inspector = (
+            provenance_operation_code_trust_entries
+            if isinstance(program, ToolProvenanceOperation)
+            else provenance_code_trust_entries
+        )
+        if self._previous is None:
+            return inspector(program, location_prefix=location)
+        previous = self._previous.get(location)
+        # Preserve mapping order. It determines the signed order of fit
+        # expressions, including those inside a nested recorded history.
+        saved = None
+        if isinstance(program, Mapping):
+            saved = hashlib.sha256(json.dumps(program).encode()).digest()
+            if previous is not None and saved == previous.saved:
+                self._current[location] = previous
+                return copy.deepcopy(previous.entries)
+
+        # A released program can normalize on load. Only the typed result can
+        # match a live program. Include all nested scripts and bindings.
+        spec = (
+            program
+            if isinstance(program, ToolProvenanceOperation)
+            else parse_tool_provenance_spec(program)
+        )
+        if spec is None:
+            return ()
+        parsed = hashlib.sha256(spec.model_dump_json().encode()).digest()
+        if previous is not None and parsed == previous.parsed:
+            entries = previous.entries
+            if saved is None:
+                saved = previous.saved
+        else:
+            entries = inspector(spec, location_prefix=location)
+        self._current[location] = _InspectedProgram(saved, parsed, entries)
+        # CodeTrustEntry owns its context, which can contain mutable JSON.
+        return copy.deepcopy(entries)
+
+    def manifest(self, entries: Iterable[CodeTrustEntry]):
+        manifest = create_manifest(*_MANIFEST_ID, entries)
+        if self._previous is not None:
+            # Evict removed programs only after a complete inventory succeeds.
+            self._previous.clear()
+            self._previous.update(self._current)
+        return manifest
+
+
 def _node_code_trust_entries(
+    inventory: _CodeInventory,
     path: str,
     attrs: Mapping[str, typing.Any],
     tool_manifest,
@@ -155,12 +231,17 @@ def _node_code_trust_entries(
     """Return deduplicated provenance and relocated tool entries for one node."""
     entries = []
     entry_identities: set[bytes] = set()
-    seen_specs: list[tuple[str, ToolProvenanceSpec]] = []
+    # A released ImageTool can repeat the same JSON in both history attributes.
+    saved_programs = dict.fromkeys(
+        value
+        for attr in saved_provenance_attrs
+        if isinstance(value := attrs.get(attr), str)
+    )
     located_specs = [
         *((f"{path}/provenance", spec) for spec in provenance_specs),
         *(
-            (f"{path}/provenance", _decoded_json_mapping(attrs.get(attr)))
-            for attr in saved_provenance_attrs
+            (f"{path}/provenance", _decoded_json_mapping(value))
+            for value in saved_programs
         ),
         *source_specs,
     ]
@@ -172,17 +253,7 @@ def _node_code_trust_entries(
         for attr, segment in saved_source_attrs
     )
     for location, provenance_spec in located_specs:
-        parsed_spec = parse_tool_provenance_spec(provenance_spec)
-        if parsed_spec is None or any(
-            location == previous_location and parsed_spec == previous_spec
-            for previous_location, previous_spec in seen_specs
-        ):
-            continue
-        seen_specs.append((location, parsed_spec))
-        for entry in provenance_code_trust_entries(
-            parsed_spec,
-            location_prefix=location,
-        ):
+        for entry in inventory.inspect(provenance_spec, location):
             identity = entry.document_identity()
             if identity in entry_identities:
                 continue
@@ -232,7 +303,7 @@ def locate_replay_code_entries(
         for entry in (
             *provenance_code_trust_entries(spec, location_prefix=location_prefix),
             *_history_code_trust_entries(
-                programs.items(), document, recorded=calculations
+                _CodeInventory(), programs.items(), document, recorded=calculations
             ),
         )
         if entry.execution_identity() in requested
@@ -241,18 +312,19 @@ def locate_replay_code_entries(
 
 def _saved_revision_specs(
     workspace_manifest: Mapping[str, typing.Any],
-) -> Iterator[tuple[str, ToolProvenanceSpec | None]]:
+) -> Iterator[tuple[str, _Program]]:
     for entry in workspace_manifest.get("provenance_revisions", ()):
         if not isinstance(entry, Mapping):
             raise TypeError("Workspace provenance revision must be an object")
         revision_id = entry.get("revision_id")
         if not isinstance(revision_id, str) or not revision_id:
             raise ValueError("Workspace provenance revision has no ID")
-        yield revision_id, parse_tool_provenance_spec(entry.get("provenance_spec"))
+        yield revision_id, entry.get("provenance_spec")
 
 
 def _history_code_trust_entries(
-    revisions: Iterable[tuple[str, ToolProvenanceSpec | None]],
+    inventory: _CodeInventory,
+    revisions: Iterable[tuple[str, _Program]],
     document: GraphDocument | None,
     *,
     recorded: set[str] | None = None,
@@ -260,22 +332,20 @@ def _history_code_trust_entries(
     """Keep the same signed owners and order on save, review and reopen."""
     for revision_id, spec in revisions:
         if spec is not None:
-            yield from provenance_code_trust_entries(
-                spec, location_prefix=_revision_location(revision_id)
-            )
+            yield from inventory.inspect(spec, _revision_location(revision_id))
     if document is not None:
         for location, operation in document.operations(recorded=recorded):
-            yield from provenance_operation_code_trust_entries(
-                operation, location_prefix=f"operation-graph/{location}"
-            )
+            yield from inventory.inspect(operation, f"operation-graph/{location}")
 
 
 def workspace_code_trust_manifest(
     workspace_manifest: Mapping[str, typing.Any],
     *,
     selected_paths: set[str] | None = None,
+    inspections: ProvenanceInspections | None = None,
 ):
     """Build the signed executable manifest from workspace metadata only."""
+    inventory = _CodeInventory(inspections)
     entries = []
     for node_entry in workspace_format._iter_workspace_manifest_node_entries(
         workspace_manifest
@@ -293,6 +363,7 @@ def workspace_code_trust_manifest(
             attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
         tool_manifest = _tool_code_trust_from_attrs(attrs)
         entries += _node_code_trust_entries(
+            inventory,
             path,
             attrs,
             tool_manifest,
@@ -304,15 +375,18 @@ def workspace_code_trust_manifest(
         )
     document = workspace_format._workspace_operation_graph(workspace_manifest)
     entries.extend(
-        _history_code_trust_entries(_saved_revision_specs(workspace_manifest), document)
+        _history_code_trust_entries(
+            inventory, _saved_revision_specs(workspace_manifest), document
+        )
     )
-    return create_manifest(*_MANIFEST_ID, entries)
+    return inventory.manifest(entries)
 
 
 def current_workspace_code_trust_manifest(
     manager: ImageToolManager,
 ):
     """Build a review manifest from current metadata without reading data arrays."""
+    inventory = _CodeInventory(manager._workspace_controller._provenance_inspections)
     entries = []
     saving = manager._workspace_controller.saving
     for uid in saving._workspace_node_uids():
@@ -331,6 +405,7 @@ def current_workspace_code_trust_manifest(
         )
         include_source = node.is_imagetool or tool is None or tool_manifest is None
         entries += _node_code_trust_entries(
+            inventory,
             path,
             attrs,
             tool_manifest,
@@ -355,11 +430,12 @@ def current_workspace_code_trust_manifest(
     records = workspace_revisions.workspace_records(manager, document.revisions)
     entries.extend(
         _history_code_trust_entries(
+            inventory,
             ((record.revision_id, record.provenance_spec) for record in records),
             document,
         )
     )
-    return create_manifest(*_MANIFEST_ID, entries)
+    return inventory.manifest(entries)
 
 
 def owned_provenance_code_trust_entries(

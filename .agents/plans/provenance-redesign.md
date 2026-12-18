@@ -3193,6 +3193,22 @@ Existing revisions retain their IDs. In the measured file, different map
 states still refer to both sets of scans. Merging those IDs would change
 recorded input bindings and could change the signed locations of code.
 
+The Manager converts older fit payloads on load or approval. A save walks
+the reachable revisions and the native graph. The writer returns the
+verified manifest of the committed generation. The Manager uses it for
+the next delta and checks its executable content in document order.
+Each Manager retains one set of inspection results. An unchanged program
+at the same location can reuse its entries. A change to the program,
+its nested inputs or its location requires inspection. Tool hooks still
+run on the saved metadata. The full signed content determines approval.
+
+On Python 3.15.1 with offscreen PyQt6, the median time for 18 visibility
+saves fell from 1,368 ms at `db3719304` to 91 ms. All 327 revisions and
+340 stored objects kept their IDs. Six separate instrumented saves each
+required zero replay compilations. With 1,536 synthetic scan inputs in
+64 windows, the median fell from 3,847 ms to 319 ms. The same workspace
+without a stored signature took 308 ms. These are local measurements.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

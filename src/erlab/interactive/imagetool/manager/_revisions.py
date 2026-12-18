@@ -221,7 +221,14 @@ def _script_input_revision_ids(inputs: Iterable[ScriptInput]) -> frozenset[str]:
             ids.add(item.revision_id)
         if item.resolved_revision_id is not None:
             ids.add(item.resolved_revision_id)
-        if item.provenance_spec and item.provenance_spec.get("kind") == "recorded":
+        nested = item.provenance_spec
+        # File inputs usually have no child edges. Their loader metadata is
+        # irrelevant to reachability, and parsing it can dominate a long scan.
+        if (
+            not nested
+            or nested.get("kind") == "recorded"
+            or (not nested.get("script_inputs") and not nested.get("root_input"))
+        ):
             continue
         provenance = item.parsed_provenance_spec()
         if provenance is not None:
@@ -627,14 +634,12 @@ class _ProvenanceRevisionStore:
         """Normalize a released input and its nested fallback."""
         item = _normalize_legacy_script_input(item)
         normalized = self.normalize_provenance(item.parsed_provenance_spec())
-        return item.model_copy(
-            update={
-                "provenance_spec": (
-                    None if normalized is None else normalized.model_dump(mode="json")
-                ),
-            },
-            deep=True,
-        )
+        payload = None if normalized is None else normalized.model_dump(mode="json")
+        # Preserve the field order of an already current input. Rewriting each
+        # nested file description would invalidate its owner's code inspection.
+        if payload == item.provenance_spec:
+            return item.model_copy(deep=True)
+        return item.model_copy(update={"provenance_spec": payload}, deep=True)
 
     def has_native_producer(self, revision_id: str) -> bool:
         graph = self.graph
@@ -1108,10 +1113,18 @@ class _ProvenanceRevisionStore:
                 pending.append(record.primary_revision_id)
         return visited
 
+    def _reachable_records(
+        self, revision_ids: Iterable[str]
+    ) -> dict[str, _ProvenanceRevision]:
+        """Borrow records in signed order for immediate, read-only serialization."""
+        return {
+            key: self._records[key] for key in sorted(self._reachable_ids(revision_ids))
+        }
+
     def reachable(self, revision_ids: Iterable[str]) -> tuple[_ProvenanceRevision, ...]:
         return tuple(
-            self._records[revision_id].snapshot()
-            for revision_id in sorted(self._reachable_ids(revision_ids))
+            record.snapshot()
+            for record in self._reachable_records(revision_ids).values()
         )
 
     def copy(self) -> _ProvenanceRevisionStore:

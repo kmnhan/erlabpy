@@ -425,6 +425,15 @@ def provenance_code_trust_entries(
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None:
         return ()
+    if (
+        parsed.kind == "file"
+        and not parsed.steps
+        and not parsed.replay_inputs
+        and parsed._recording is None
+    ):
+        # A bare file load has no script or operation boundary. Its loader
+        # metadata is never an executable Python contribution.
+        return ()
     if external_input_names is None:
         external_input_names = set(script_replay_source_input_names(parsed))
     external_inputs = {

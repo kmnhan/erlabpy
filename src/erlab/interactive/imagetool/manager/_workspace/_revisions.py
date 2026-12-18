@@ -189,10 +189,7 @@ def workspace_records(
     roots = retained_revision_ids(
         manager, include_retained_roots=False, legacy_only=True
     )
-    existing = {
-        record.revision_id: record
-        for record in manager._provenance_revisions.reachable(roots.union(graph_ids))
-    }
+    existing = manager._provenance_revisions._reachable_records(roots.union(graph_ids))
     required = set(graph._checkpoint_ids_for(graph_ids))
     for key in sorted(graph_ids):
         record = existing.get(key)

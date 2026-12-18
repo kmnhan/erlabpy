@@ -162,6 +162,7 @@ class _WorkspaceController:
         self._workspace_save_after_gc: Callable[[], None] | None = None
         self._code_trust_manifest_binding_depth = 0
         self._code_trust_manifest_binding_pending = False
+        self._provenance_inspections: workspace_trust.ProvenanceInspections = {}
         self._local_provenance_changes: (
             list[
                 tuple[
@@ -186,7 +187,9 @@ class _WorkspaceController:
             return trusted_location_document_trust()
         try:
             imported_manifest = workspace_trust.workspace_code_trust_manifest(
-                manifest, selected_paths=selected_paths
+                manifest,
+                selected_paths=selected_paths,
+                inspections=self._provenance_inspections,
             )
         except (TypeError, ValueError):
             logger.warning(
@@ -197,7 +200,9 @@ class _WorkspaceController:
         if selected_paths is None:
             return load_document_trust(imported_manifest)
         try:
-            code_manifest = workspace_trust.workspace_code_trust_manifest(manifest)
+            code_manifest = workspace_trust.workspace_code_trust_manifest(
+                manifest, inspections=self._provenance_inspections
+            )
         except (TypeError, ValueError):
             # An unavailable unselected tool must not prevent a safe selected import.
             return load_document_trust(imported_manifest)
@@ -313,7 +318,9 @@ class _WorkspaceController:
     ) -> None:
         state = self._manager._workspace_state
         try:
-            code_manifest = workspace_trust.workspace_code_trust_manifest(manifest)
+            code_manifest = workspace_trust.workspace_code_trust_manifest(
+                manifest, inspections=self._provenance_inspections
+            )
         except (TypeError, ValueError):
             logger.warning(
                 "Saved workspace Python content could not be inspected",
@@ -379,6 +386,8 @@ class _WorkspaceController:
         self._prepare_workspace_provenance()
 
     def _prepare_workspace_provenance(self) -> None:
+        # Convert older fit payloads when they enter the document or receive
+        # approval. Saving a window state must not start a provenance edit.
         self._normalize_approved_workspace_provenance()
         self._discard_unreachable_provenance_revisions()
 
@@ -1435,13 +1444,13 @@ class _WorkspaceController:
         workspace_path: str | os.PathLike[str],
         snapshot: workspace_saving._WorkspaceSaveSnapshot,
         *,
-        manifest: Mapping[str, typing.Any],
+        manifest: dict[str, typing.Any],
     ) -> None:
         """Apply one committed generation to live manager references."""
         self.saving._adopt_figure_repair_cache(snapshot)
         state = self._manager._workspace_state
         if pathlib.Path(workspace_path) == state.path:
-            state.saved_manifest = copy.deepcopy(dict(manifest))
+            state.saved_manifest = manifest
             state.saved_extension_object_ids = (
                 workspace_store.WorkspaceStore.manifest_extension_object_ids(manifest)
                 & {item.object_id for item in snapshot.generation_plan.objects}
@@ -3070,7 +3079,7 @@ class _WorkspaceController:
                 f".{access.path.name}.tmp-{uuid.uuid4().hex}"
             )
             self._drain_workspace_deferred_events()
-            self._prepare_workspace_provenance()
+            self._discard_unreachable_provenance_revisions()
             generation = self._manager._workspace_state.dirty_generation
             self._manager._workspace_state.saving_depth += 1
             try:

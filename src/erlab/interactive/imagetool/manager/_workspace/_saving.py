@@ -293,11 +293,16 @@ class _WorkspaceSaveWorker(QtCore.QRunnable):
                 )
                 owned_store = True
             try:
-                workspace_storage._write_workspace_generation(
+                committed = workspace_storage._write_workspace_generation(
                     target_store,
                     self._snapshot.generation_plan,
                     compression_mode=self._snapshot.compression_mode,
                     on_contention=self._handle_contention,
+                )
+                # The store read and verified a private copy of the published
+                # metadata. Use it for adoption and the saved code signature.
+                self._snapshot.generation_plan = replace(
+                    self._snapshot.generation_plan, manifest=committed.manifest
                 )
                 self._snapshot._figure_source_ownership.close()
                 if self._snapshot.repair_embedded_figure_data:
@@ -1196,7 +1201,7 @@ class _WorkspaceSaver:
 
         fname = document_access.path
         _require_itws_workspace_path(fname, _WORKSPACE_SAVE_SUFFIX_ERROR)
-        self._controller._prepare_workspace_provenance()
+        self._controller._discard_unreachable_provenance_revisions()
         self._manager._workspace_state.saving_depth += 1
         snapshot: _WorkspaceSaveSnapshot | None = None
         target_store: workspace_store.WorkspaceStore | None = None
@@ -1503,7 +1508,7 @@ class _WorkspaceSaver:
         self, fname: str | os.PathLike[str]
     ) -> _WorkspaceSaveSnapshot:
         self._controller._drain_workspace_deferred_events()
-        self._controller._prepare_workspace_provenance()
+        self._controller._discard_unreachable_provenance_revisions()
         generation = self._manager._workspace_state.dirty_generation
         self._manager._workspace_state.saving_depth += 1
         try:
@@ -1581,9 +1586,9 @@ class _WorkspaceSaver:
             if workspace_format._workspace_schema_uses_immutable_generations(
                 state.schema_version
             ):
-                current_manifest = copy.deepcopy(state.saved_manifest)
+                current_manifest = state.saved_manifest
             else:
-                legacy_manifest = copy.deepcopy(state.saved_manifest)
+                legacy_manifest = state.saved_manifest
                 legacy_schema_version = state.schema_version
         elif source_store is not None and not source_store.closed:
             with contextlib.suppress(Exception):
@@ -1758,8 +1763,12 @@ class _WorkspaceSaver:
             )
 
             dataset: xr.Dataset | None = None
+            # Only reused node attributes can cross into the new generation.
+            # Its graph and revision records come from the current owners.
             attrs_payload = (
-                previous.get("payload_attrs") if previous is not None else None
+                copy.deepcopy(previous.get("payload_attrs"))
+                if previous is not None
+                else None
             )
             if (
                 kind == "tool"

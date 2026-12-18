@@ -3206,11 +3206,16 @@ def test_workspace_save_worker_closes_readers_only_after_contention(
     )
     close_calls: list[None] = []
 
-    def _write(*_args, on_contention=None, **_kwargs) -> None:
+    published = workspace_store._WorkspaceGeneration(
+        1, {"schema_version": 8, "nodes": []}
+    )
+
+    def _write(*_args, on_contention=None, **_kwargs):
         assert close_calls == []
         if contended:
             assert on_contention is not None
             on_contention()
+        return published
 
     monkeypatch.setattr(workspace_storage, "_write_workspace_generation", _write)
     worker = workspace_saving._WorkspaceSaveWorker(
@@ -3223,6 +3228,7 @@ def test_workspace_save_worker_closes_readers_only_after_contention(
 
     worker.run()
 
+    assert snapshot.generation_plan.manifest is published.manifest
     assert close_calls == ([None] if contended else [])
     assert waiting == ([None] if contended else [])
 
@@ -3332,7 +3338,7 @@ def test_workspace_save_reclaims_repaired_payloads(
         else:
             state = types.SimpleNamespace(saving_depth=0, dirty_generation=0)
             controller = types.SimpleNamespace(
-                _prepare_workspace_provenance=lambda: None,
+                _discard_unreachable_provenance_revisions=lambda: None,
                 _adopt_committed_workspace_generation=lambda *_args, **_kwargs: None,
                 _record_saved_workspace_code_trust=lambda *_args, **_kwargs: None,
                 _mark_workspace_clean=lambda: None,
