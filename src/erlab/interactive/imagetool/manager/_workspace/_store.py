@@ -1436,7 +1436,8 @@ class WorkspaceStore:
         """Remove unpublished staging groups left by interrupted saves."""
         with self.read_session() as h5_file:
             staging_root = h5_file.get(_persistence_constants.WORKSPACE_STAGING_GROUP)
-            if staging_root is None or not staging_root:
+            # A valid h5py group is truthy even when it has no members.
+            if staging_root is None or len(staging_root) == 0:
                 return
         with self.write_session():
             staging_root = self.h5_file.require_group(

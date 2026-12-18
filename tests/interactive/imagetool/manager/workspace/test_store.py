@@ -3162,21 +3162,30 @@ def test_workspace_store_reports_reopen_failure_after_successful_replace(
             store.replace_from(prepared, lambda source, target: source.replace(target))
 
 
-def test_workspace_store_rejects_invalid_gc_limit_and_clears_staging(
-    tmp_path,
-) -> None:
+def test_workspace_store_rejects_invalid_gc_limit(tmp_path) -> None:
+    path = tmp_path / "workspace.itws"
+    with (
+        workspace_store.WorkspaceStore(path, create=True) as store,
+        pytest.raises(ValueError, match="must be positive"),
+    ):
+        store.collect_garbage(max_objects=0)
+
+
+def test_workspace_store_clears_only_unfinished_saves(tmp_path, monkeypatch) -> None:
     path = tmp_path / "workspace.itws"
     with workspace_store.WorkspaceStore(path, create=True) as store:
-        with pytest.raises(ValueError, match="must be positive"):
-            store.collect_garbage(max_objects=0)
-
-        store.clear_staging()
         with store.write_session() as h5_file:
             h5_file[_persistence_constants.WORKSPACE_STAGING_GROUP].create_group(
                 "orphan"
             )
         store.clear_staging()
         assert len(store.h5_file[_persistence_constants.WORKSPACE_STAGING_GROUP]) == 0
+        monkeypatch.setattr(
+            store,
+            "write_session",
+            lambda: pytest.fail("Clean workspace opened for writing"),
+        )
+        store.clear_staging()
 
 
 def test_workspace_store_publishes_valid_generations(
