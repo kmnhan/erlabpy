@@ -3072,9 +3072,7 @@ def test_manager_workspace_roundtrip_recursive_nested_imagetools(
 
             loaded = workspace_arrays.open_workspace_datatree(filename, chunks="auto")
             try:
-                assert manager._workspace_controller.loading._is_datatree_workspace(
-                    loaded
-                )
+                assert workspace_format._has_workspace_marker(loaded.attrs)
                 assert loaded.attrs["imagetool_workspace_schema_version"] == 3
                 for node in loaded.values():
                     manager._workspace_controller.loading._load_workspace_node(

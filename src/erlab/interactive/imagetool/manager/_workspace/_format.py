@@ -575,10 +575,11 @@ def _workspace_root_keys(
     return root_keys
 
 
-def _workspace_file_is_workspace(h5_file) -> bool:
-    if "imagetool_workspace_schema_version" in h5_file.attrs:
-        return True
-    return h5_file.attrs.get("is_itool_workspace", 0) == 1
+def _has_workspace_marker(attrs: Mapping[typing.Any, typing.Any]) -> bool:
+    """Recognize current and legacy workspaces from the root attributes alone."""
+    return "imagetool_workspace_schema_version" in attrs or bool(
+        attrs.get("is_itool_workspace", 0) == 1
+    )
 
 
 # These keys describe the scan. If written as native NetCDF attributes,

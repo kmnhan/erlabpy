@@ -2583,7 +2583,7 @@ class _WorkspaceLoader:
         self._skipped_workspace_nodes = []
         opened_tree = tree
         try:
-            if not self._is_datatree_workspace(tree):
+            if not workspace_format._has_workspace_marker(tree.attrs):
                 raise ValueError("Not a valid workspace file")
 
             schema_version, manifest = (
@@ -2710,13 +2710,6 @@ class _WorkspaceLoader:
         converted = xr.DataTree.from_dict(constructor)
         converted.attrs["imagetool_workspace_schema_version"] = 3
         return converted
-
-    def _is_datatree_workspace(self, tree: xr.DataTree) -> bool:
-        """Check if the given DataTree object is a valid workspace file."""
-        if "imagetool_workspace_schema_version" in tree.attrs:
-            return True
-        # Legacy format
-        return tree.attrs.get("is_itool_workspace", 0) == 1
 
     @staticmethod
     def _tree_item_child_by_key(

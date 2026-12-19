@@ -39,11 +39,11 @@ else:
 
 from erlab.interactive.imagetool.manager._workspace._format import (
     _NETCDF_ENCODING_ATTRS,
+    _has_workspace_marker,
     _restore_unlabeled_dims,
     _restore_workspace_dataset_attrs,
     _restore_workspace_serialized_attrs,
     _sanitize_workspace_attr_names,
-    _workspace_file_is_workspace,
     _workspace_file_metadata_from_attrs,
     _workspace_schema_uses_immutable_generations,
     _workspace_schema_version_from_attrs,
@@ -966,7 +966,7 @@ def _read_workspace_header(
     """Read the document header and its exact validated generation together."""
     ensure_workspace_hdf5_filters_registered()
     with _open_workspace_h5_file_for_read(fname) as h5_file:
-        if not _workspace_file_is_workspace(h5_file):
+        if not _has_workspace_marker(h5_file.attrs):
             raise ValueError("Not a valid workspace file")
         attrs = _h5py_attrs_to_dict(h5_file.attrs)
         generation = None

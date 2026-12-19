@@ -3275,8 +3275,10 @@ The manifest supplies the current values.
    and current file attributes. The reader rejects missing, duplicate and
    foreign window IDs and unknown display fields. The loader, importer
    and compactor use the same restored manifest. The loader and importer
-   read the schema version of the recovered generation. If all generations
-   are damaged, they report the failure without scanning a legacy tree.
+   read the schema version of the recovered generation. A file drop
+   checks only the workspace marker in the root attributes before Open.
+   If all generations are damaged, the Manager reports the failure
+   without scanning a legacy tree on any of these paths.
 
 3. **Edit ownership.** Visibility and geometry use the existing list of
    dirty events. A note and a hide on the same window require a full save
@@ -3360,6 +3362,13 @@ across two runs fell from 94.9 to 9.9 ms. The 95th percentile fell
 from 105.4 to 16.8 ms.
 Reopening preserved all 12 arrays, 327 revisions, 340 object references
 and 17 code entries. Unapproved code stayed unapproved.
+
+**File drops.** On the same 0.96 GiB workspace, the earlier file check
+at `b15cf80c2` opened 349 groups before loading the workspace. Two drops
+in fresh sessions took 8.96 and 8.94 s. Checking the root marker took
+2.4 and 2.2 ms including dispatch. The full drops took 1.11 and 1.07 s.
+Each run used a fresh copy. The saved manifest, the values of all 12
+ImageTools and the approval state matched in all four runs.
 
 **Other edits.** In six cycles with 1,536 inputs, a note took 251 ms,
 a recipe change 288 ms and a data replacement 265 ms. The previous

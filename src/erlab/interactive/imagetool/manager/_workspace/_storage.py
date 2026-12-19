@@ -26,7 +26,7 @@ import erlab.interactive.imagetool.manager._workspace._format as workspace_forma
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool.manager._workspace._format import (
-    _workspace_file_is_workspace,
+    _has_workspace_marker,
     _workspace_path_is_itws,
 )
 
@@ -1250,7 +1250,7 @@ def _recover_workspace_transactions(fname: str | os.PathLike[str]) -> None:
             else h5py.File(fname, "r")
         )
         with read_context as h5_file:
-            if not _workspace_file_is_workspace(h5_file):
+            if not _has_workspace_marker(h5_file.attrs):
                 return
             transaction_names = {
                 name
@@ -1280,7 +1280,7 @@ def _recover_workspace_transactions(fname: str | os.PathLike[str]) -> None:
             else h5py.File(fname, "a")
         )
         with file_context as h5_file:
-            if not _workspace_file_is_workspace(h5_file):
+            if not _has_workspace_marker(h5_file.attrs):
                 return
             for name in list(h5_file):
                 if name.startswith(

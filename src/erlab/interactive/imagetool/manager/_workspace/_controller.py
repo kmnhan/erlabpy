@@ -1116,7 +1116,9 @@ class _WorkspaceController:
         path = pathlib.Path(fname).expanduser().resolve()
         explicit_workspace = workspace_format._workspace_path_is_itws(path)
         try:
-            tree = workspace_arrays.open_workspace_datatree(path, chunks=None)
+            # Recognition must not open every stored array before the real load.
+            with workspace_arrays._open_workspace_h5_file_for_read(path) as h5_file:
+                is_workspace = workspace_format._has_workspace_marker(h5_file.attrs)
         except Exception as exc:
             if workspace_storage._is_workspace_file_lock_error(exc):
                 logger.info(
@@ -1138,13 +1140,9 @@ class _WorkspaceController:
                     "An error occurred while loading the workspace file.",
                 )
                 return "handled"
-            logger.debug("Failed to open %s as datatree workspace", path, exc_info=True)
+            logger.debug("Failed to identify %s as a workspace", path, exc_info=True)
             return "not-workspace"
 
-        try:
-            is_workspace = self.loading._is_datatree_workspace(tree)
-        finally:
-            tree.close()
         if not is_workspace:
             if not explicit_workspace:
                 return "not-workspace"

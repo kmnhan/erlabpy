@@ -4298,6 +4298,7 @@ def test_manager_active_window_and_focus_restore_guards(
 
 def test_open_multiple_files_loads_workspace_and_reads_metadata(
     qtbot,
+    monkeypatch,
     tmp_path,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -4314,6 +4315,13 @@ def test_open_multiple_files_loads_workspace_and_reads_metadata(
 
         manager.remove_all_tools()
         qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
+        monkeypatch.setattr(
+            workspace_arrays,
+            "open_workspace_datatree",
+            lambda *args, **kwargs: pytest.fail(
+                "Opening a dropped workspace must not scan every group"
+            ),
+        )
         manager._data_ingress.open_multiple_files([fname], try_workspace=True)
 
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
