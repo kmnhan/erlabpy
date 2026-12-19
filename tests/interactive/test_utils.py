@@ -8264,6 +8264,7 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
     class _FakeManager(QtWidgets.QWidget):
         def __init__(self) -> None:
             super().__init__()
+            self._workspace_state = _ManagerWorkspaceState()
             self.tree_view = _FakeTreeView()
             self._operations = _ManagedOperations(self)
             self._provenance_revisions = self._operations.revisions
