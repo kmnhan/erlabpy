@@ -1439,13 +1439,19 @@ def test_application_does_not_sign_unregistered_manifest_changes(
         assert not document_trust_is_trusted(saved)
     assert signed_manifests == []
 
+    signed = _signed_trust(
+        CodeTrustManifest("test", 1, (_entry(code="first()"), second))
+    )
+    signed.manifest.entries[0].context["enabled"] = False
     saved, signature_stored = _application.save_document_trust(
-        _signed_trust(original),
+        signed,
         original,
         saved_trusted_lineage=True,
     )
 
     assert signature_stored
+    assert saved.execution_identities is signed.execution_identities
+    assert saved.manifest == original
     assert document_trust_is_trusted(saved)
     assert signed_manifests == [original]
 

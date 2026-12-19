@@ -6,7 +6,6 @@ import io
 import json
 import logging
 import sys
-import tempfile
 import types
 import typing
 import warnings
@@ -26,6 +25,25 @@ from qtpy import PYQT6, QtCore, QtGui, QtTest, QtWidgets
 import erlab.interactive._plot_state
 import erlab.interactive.colors
 import erlab.interactive.utils
+from erlab._provenance._model import (
+    FileDataSelection,
+    FileLoadSource,
+    FileReplayCall,
+    ScriptInput,
+    ToolProvenanceSpec,
+    compose_full_provenance,
+    file_load,
+    full_data,
+    script,
+    selection,
+)
+from erlab._provenance._operations import (
+    ImageToolSelectionSourceBinding,
+    IselOperation,
+    ModelFitOperation,
+    ScriptCodeOperation,
+    _ModelFitParameterSpec,
+)
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
     create_entry,
@@ -43,25 +61,6 @@ from erlab.interactive._file_loaders import (
 )
 from erlab.interactive.imagetool import ImageTool
 from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
-from erlab.interactive.imagetool._provenance._model import (
-    FileDataSelection,
-    FileLoadSource,
-    FileReplayCall,
-    ScriptInput,
-    ToolProvenanceSpec,
-    compose_full_provenance,
-    file_load,
-    full_data,
-    script,
-    selection,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    ImageToolSelectionSourceBinding,
-    IselOperation,
-    ModelFitOperation,
-    ScriptCodeOperation,
-    _ModelFitParameterSpec,
-)
 from erlab.interactive.imagetool._provenance._trust import (
     provenance_operation_code_trust_entries,
 )
@@ -74,8 +73,10 @@ from erlab.interactive.imagetool.manager._modelview import (
     _ImageToolWrapperItemModel,
 )
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
+from erlab.interactive.imagetool.manager._workspace._state import _ManagerWorkspaceState
 from erlab.interactive.imagetool.manager._wrapper import (
     _ImageToolWrapper,
     _ManagedWindowNode,
@@ -2101,24 +2102,116 @@ def fit_result_ds():
     return test_data.xlm.modelfit("x", model=model, params={"a": 2, "b": 0})
 
 
-def test_save_fit_ui(qtbot, accept_dialog, fit_result_ds):
-    tmp_dir = tempfile.TemporaryDirectory()
-    filename = f"{tmp_dir.name}/fit_save.h5"
+def test_save_fit_ui(accept_dialog, fit_result_ds, tmp_path):
+    path = tmp_path / "fit_save.h5"
 
     def _go_to_file(dialog: QtWidgets.QFileDialog):
-        dialog.setDirectory(tmp_dir.name)
-        dialog.selectFile(filename)
+        dialog.setDirectory(str(tmp_path))
+        dialog.selectFile(str(path))
         focused = dialog.focusWidget()
         if isinstance(focused, QtWidgets.QLineEdit):
-            focused.setText("fit_save.h5")
+            focused.setText(path.name)
 
-    # Save fit
+    def _approve_file(dialog: QtWidgets.QMessageBox):
+        # A file change while the user reviews the model must not affect the result.
+        path.write_bytes(b"replaced")
+        (approve,) = (
+            button
+            for button in dialog.buttons()
+            if dialog.buttonRole(button) == QtWidgets.QMessageBox.ButtonRole.AcceptRole
+        )
+        approve.click()
+
     accept_dialog(lambda: save_fit_ui(fit_result_ds), pre_call=_go_to_file)
+    loaded = []
+    accept_dialog(
+        lambda: loaded.append(load_fit_ui()),
+        chained_dialogs=2,
+        pre_call=_go_to_file,
+        accept_call=[None, _approve_file],
+    )
+    (result,) = loaded
+    xr.testing.assert_identical(
+        result.drop_vars("modelfit_results"),
+        fit_result_ds.drop_vars("modelfit_results"),
+    )
+    np.testing.assert_allclose(
+        result.modelfit_results.item().eval(),
+        fit_result_ds.modelfit_results.item().eval(),
+    )
 
-    # Load fit
-    accept_dialog(lambda: load_fit_ui(), pre_call=_go_to_file)
 
-    tmp_dir.cleanup()
+@pytest.mark.parametrize("outcome", ["cancel", "deny", "changed", "invalid"])
+def test_load_fit_ui_requires_approval_before_decode(monkeypatch, tmp_path, outcome):
+    import xarray_lmfit
+
+    utils = erlab.interactive.utils
+    path = tmp_path / "selected.h5"
+    if outcome == "invalid":
+        path.write_bytes(b"invalid file")
+    else:
+        data = _fit_dataset_with_hint("expression").drop_vars("sample temperature")
+        xarray_lmfit.save_fit(data, path, engine="h5netcdf")
+    events = []
+
+    def review(_parent, manifest, **_kwargs):
+        events.append("review")
+        if outcome == "changed":
+            manifest.entries[0].context["changed"] = True
+        return outcome != "deny"
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda _: outcome != "cancel")
+    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda _: [str(path)])
+    monkeypatch.setattr(utils, "confirm_code_trust", review)
+    monkeypatch.setattr(
+        utils,
+        "_deserialize_fit_dataset_blob",
+        lambda _: pytest.fail("Unexpected decode"),
+    )
+    monkeypatch.setattr(
+        utils.MessageDialog, "critical", lambda *_: events.append("error")
+    )
+    assert load_fit_ui() is None
+    assert events == {"cancel": [], "invalid": ["error"]}.get(outcome, ["review"])
+
+
+@pytest.mark.parametrize("kind", ["builtin", "erlab", "netcdf3", "coefficients"])
+def test_load_fit_ui_safe_inputs_need_no_review(monkeypatch, tmp_path, kind):
+    import xarray_lmfit
+
+    utils = erlab.interactive.utils
+    path = tmp_path / "selected.nc"
+    if kind == "erlab":
+        data = _fit_dataset_with_hint("erlab")
+        path.write_bytes(utils._serialize_fit_dataset_blob(data).tobytes())
+    elif kind == "coefficients":
+        data = xr.Dataset(
+            {"modelfit_coefficients": ("param", [0.1, 0.2])},
+            coords={"param": ["c0", "c1"]},
+        )
+        data.to_netcdf(path, engine="h5netcdf")
+    else:
+        data = _fit_dataset_with_hint("builtin").drop_vars("sample temperature")
+        xarray_lmfit.save_fit(
+            data, path, engine="scipy" if kind == "netcdf3" else "h5netcdf"
+        )
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda _: True)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda _: [str(path)])
+    monkeypatch.setattr(
+        utils, "confirm_code_trust", lambda *_a, **_k: pytest.fail("Unexpected review")
+    )
+    monkeypatch.setattr(
+        utils.MessageDialog, "critical", lambda *_: pytest.fail("Load failed")
+    )
+    result = load_fit_ui()
+    xr.testing.assert_identical(
+        result.modelfit_coefficients, data.modelfit_coefficients
+    )
+    if kind != "coefficients":
+        np.testing.assert_allclose(
+            result.modelfit_results.item().eval(), data.modelfit_results.item().eval()
+        )
 
 
 def test_fit_dataset_private_coord_data_name_edge_cases() -> None:
@@ -2239,6 +2332,8 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
 
 @pytest.mark.parametrize("consumer", ["figure", "provenance"])
 def test_builtin_fit_result_consumers_need_no_code_approval(qtbot, consumer):
+    from erlab._provenance._model import parse_tool_provenance_spec
+    from erlab._provenance._operations import CorrectWithEdgeOperation
     from erlab.interactive._figurecomposer import (
         FigureComposerTool,
         FigureOperationState,
@@ -2246,12 +2341,6 @@ def test_builtin_fit_result_consumers_need_no_code_approval(qtbot, consumer):
         _rendering,
     )
     from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
-    from erlab.interactive.imagetool._provenance._model import (
-        parse_tool_provenance_spec,
-    )
-    from erlab.interactive.imagetool._provenance._operations import (
-        CorrectWithEdgeOperation,
-    )
     from erlab.interactive.imagetool._provenance._trust import (
         provenance_requires_code_trust,
     )
@@ -3459,7 +3548,9 @@ def test_close_shortcut_filter_ignores_missing_callback(qtbot) -> None:
     assert not event.isAccepted()
 
 
-def test_qt_object_is_valid_uses_shiboken_when_available(monkeypatch) -> None:
+def test_qt_object_is_valid_uses_shiboken_when_available(
+    monkeypatch, reloadable_interactive_utils
+) -> None:
     sentinel = object()
     other = object()
     calls: list[object] = []
@@ -3471,38 +3562,29 @@ def test_qt_object_is_valid_uses_shiboken_when_available(monkeypatch) -> None:
 
     fake_shiboken6.isValid = _fake_is_valid
 
-    try:
-        with monkeypatch.context() as context:
-            context.setattr(qtpy, "PYSIDE6", True, raising=False)
-            context.setattr(qtpy, "PYQT6", False, raising=False)
-            context.setitem(sys.modules, "shiboken6", fake_shiboken6)
+    monkeypatch.setattr(qtpy, "PYSIDE6", True)
+    monkeypatch.setattr(qtpy, "PYQT6", False)
+    monkeypatch.setitem(sys.modules, "shiboken6", fake_shiboken6)
+    reloaded = importlib.reload(reloadable_interactive_utils)
 
-            reloaded = importlib.reload(erlab.interactive.utils)
-
-            assert reloaded._qt_object_is_valid(sentinel)
-            assert not reloaded._qt_object_is_valid(other)
-            assert not reloaded._qt_object_is_valid(None)
-            assert calls.count(sentinel) == 1
-            assert calls.count(other) == 1
-            assert None not in calls
-    finally:
-        importlib.reload(erlab.interactive.utils)
+    assert reloaded._qt_object_is_valid(sentinel)
+    assert not reloaded._qt_object_is_valid(other)
+    assert not reloaded._qt_object_is_valid(None)
+    assert calls == [sentinel, other]
 
 
-def test_toolwindow_subclass_checks_survive_utils_reload(qtbot) -> None:
-    class _ReloadedBaseTool(erlab.interactive.utils.ToolWindow):
+def test_toolwindow_subclass_checks_survive_utils_reload(
+    qtbot, reloadable_interactive_utils
+) -> None:
+    class _ReloadedBaseTool(reloadable_interactive_utils.ToolWindow):
         pass
 
-    try:
-        reloaded = importlib.reload(erlab.interactive.utils)
+    reloaded = importlib.reload(reloadable_interactive_utils)
+    tool = _ReloadedBaseTool()
+    qtbot.addWidget(tool)
 
-        tool = _ReloadedBaseTool()
-        qtbot.addWidget(tool)
-
-        assert issubclass(_ReloadedBaseTool, reloaded.ToolWindow)
-        assert isinstance(tool, reloaded.ToolWindow)
-    finally:
-        importlib.reload(erlab.interactive.utils)
+    assert issubclass(_ReloadedBaseTool, reloaded.ToolWindow)
+    assert isinstance(tool, reloaded.ToolWindow)
 
 
 def test_format_kwargs_treats_python_keywords_as_mapping_keys() -> None:
@@ -4585,6 +4667,96 @@ def test_tool_window_output_definition_rejects_duplicate_normalized_ids() -> Non
         _DuplicateOutputTool._image_output_definitions()
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "additional", "message"),
+    [
+        ("", "b", True, "non-empty"),
+        ("a", None, True, "non-empty"),
+        (_persistence_constants.SAVED_TOOL_DATA_NAME, "b", True, "reserved"),
+        ("a", "a", True, "Duplicate"),
+        ("a", "b", False, "one primary"),
+        (None, "b", True, "one primary"),
+    ],
+)
+def test_tool_window_rejects_ambiguous_results(first, second, additional, message):
+    output = erlab.interactive.utils.ToolImageOutputDefinition
+
+    class _InvalidTool(_PersistentTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "input.a": output("_first", result_key=first),
+            "input.b": output(
+                "_second", result_key=second, additional_result=additional
+            ),
+        }
+
+    with pytest.raises(ValueError, match=message):
+        _InvalidTool._result_definitions()
+
+
+def test_tool_results_require_the_same_replay_inputs() -> None:
+    from erlab._provenance._settings import ExecutionSettings
+    from erlab.interactive.utils import _ToolPreview
+
+    data = xr.DataArray(np.arange(4.0), dims="x")
+    step = IselOperation(kwargs={"x": slice(0, 2)})
+    recipe = script(step, start_label="Data", active_name="out")
+    settings = ExecutionSettings()
+    other = {"tool.extra": _ToolPreview(data[:2], settings, recipe)}
+    with pytest.raises(ValueError, match="replay"):
+        _ToolPreview(data, settings, None, outputs=other)
+    different_input = script(step, step, start_label="Data", active_name="out")
+    with pytest.raises(ValueError, match="inputs"):
+        _ToolPreview(data[:2], settings, different_input, outputs=other)
+
+
+def test_tool_results_require_one_complete_calculation(qtbot) -> None:
+    output = erlab.interactive.utils.ToolImageOutputDefinition
+
+    class _PairTool(_PersistentTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "pair.mean": output("_mean", result_key="mean"),
+            "pair.std": output("_std", result_key="std", additional_result=True),
+        }
+        deviation = None
+        average = None
+
+        def _mean(self):
+            return self.average
+
+        def _std(self):
+            return self.deviation
+
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    tool = _PairTool(data)
+    qtbot.addWidget(tool)
+    tool.average = data.mean("y")
+    with pytest.raises(ValueError, match="incomplete"):
+        tool.to_dataset()
+    tool.deviation = 1.0
+    with pytest.raises(TypeError, match="DataArray"):
+        tool._graph_preview()
+    tool.deviation = data.std("y")
+    with pytest.raises(ValueError, match="output_id"):
+        tool._launch_output_imagetool(data, output_id="pair.std")
+    with (
+        tool._save_tool_data_reference_context(graph_results=frozenset({"mean"})),
+        pytest.raises(ValueError, match="workspace checkpoints"),
+    ):
+        tool.to_dataset()
+    assert tool.to_dataset()["std"].size
+
+    class _ConflictingTool(_PairTool):
+        def _persistence_data_items(self):
+            return {**super()._persistence_data_items(), "std": self.tool_data}
+
+    conflict = _ConflictingTool(data)
+    qtbot.addWidget(conflict)
+    conflict.average = tool.average
+    conflict.deviation = tool.deviation
+    with pytest.raises(ValueError, match="conflicts"):
+        conflict.to_dataset()
+
+
 def test_tool_script_provenance_rejects_invalid_expression(qtbot) -> None:
     class _DummyState(pydantic.BaseModel):
         value: int = 0
@@ -4882,63 +5054,19 @@ def test_tool_window_copy_provenance_code_handles_empty_specs(
     assert copied == [expected_code]
 
 
-def test_tool_window_output_target_cleanup_branches(qtbot, monkeypatch) -> None:
-    manager_module = erlab.interactive.imagetool.manager
+def test_standalone_output_destruction_keeps_the_new_target(qtbot) -> None:
     tool = _PersistentTool(xr.DataArray(np.arange(4.0), dims=("x",), name="data"))
     qtbot.addWidget(tool)
-
-    tool._output_imagetool_targets["out"] = "child"
-    monkeypatch.setattr(manager_module, "_manager_instance", None)
+    first = QtWidgets.QWidget()
+    second = QtWidgets.QWidget()
+    tool._track_standalone_output("out", first)
+    tool._track_standalone_output("out", second)
+    with qtbot.wait_signal(first.destroyed):
+        first.deleteLater()
+    assert tool._output_imagetool_target("out") is second
+    with qtbot.wait_signal(second.destroyed):
+        second.deleteLater()
     assert tool._output_imagetool_target("out") is None
-    assert "out" not in tool._output_imagetool_targets
-
-    widget = QtWidgets.QWidget()
-    qtbot.addWidget(widget)
-    tool._output_imagetool_targets["out"] = widget
-    monkeypatch.setattr(erlab.interactive.utils, "qt_is_valid", lambda *_args: False)
-    assert tool._output_imagetool_target("out") is None
-
-    class _FakeManager:
-        def __init__(self) -> None:
-            self._tool_graph = _ManagerToolGraph()
-
-        def _node_uid_from_window(self, window: object) -> str:
-            assert window is tool
-            return "parent"
-
-        def _node_for_target(self, target: int | str) -> object:
-            return self._tool_graph.node(target)
-
-    fake_manager = _FakeManager()
-    monkeypatch.setattr(manager_module, "_manager_instance", fake_manager)
-    monkeypatch.setattr(erlab.interactive.utils, "qt_is_valid", lambda *_args: True)
-
-    stale_widget = QtWidgets.QWidget()
-    qtbot.addWidget(stale_widget)
-    tool._output_imagetool_targets["out"] = stale_widget
-    assert tool._output_imagetool_target("out") is None
-    assert "out" not in tool._output_imagetool_targets
-
-    tool._output_imagetool_targets["out"] = "missing"
-    assert tool._output_imagetool_target("out") is None
-
-    fake_manager._tool_graph.nodes["wrong-parent"] = types.SimpleNamespace(
-        is_imagetool=True,
-        parent_uid="other",
-    )
-    tool._output_imagetool_targets["out"] = "wrong-parent"
-    assert tool._output_imagetool_target("out") is None
-
-    fake_manager._tool_graph.nodes["child"] = types.SimpleNamespace(
-        is_imagetool=True,
-        parent_uid="parent",
-    )
-    tool._output_imagetool_targets["out"] = "child"
-    assert tool._output_imagetool_target("out") == "child"
-
-    del tool._output_imagetool_targets
-    tool._clear_output_imagetool_target_if_matches("out", "child")
-    assert tool._output_imagetool_targets == {}
 
 
 def test_tool_window_prompt_existing_output_choices(qtbot, monkeypatch) -> None:
@@ -6274,6 +6402,20 @@ def test_tool_window_rejects_unreplayable_saved_source_reference() -> None:
             )
 
 
+@pytest.mark.parametrize("name", ["denoised", "unknown"])
+def test_tool_window_requires_the_saved_graph_result(name) -> None:
+    from erlab.interactive._dntool import DenoiseTool
+
+    with pytest.raises(ValueError, match=name):
+        DenoiseTool._resolve_saved_tool_data_reference(
+            name,
+            {"kind": "graph_result"},
+            xr.Dataset(),
+            source_parent_data=None,
+            reference_resolver=lambda _reference: None,
+        )
+
+
 def test_tool_window_resolves_saved_reference_errors() -> None:
     data = xr.DataArray(np.arange(2.0), dims=("x",))
     ds = xr.Dataset({_persistence_constants.SAVED_TOOL_DATA_NAME: data})
@@ -6435,10 +6577,8 @@ def _released_tool_fit_input(kind: str):
 
     import xarray_lmfit
 
-    from erlab.interactive.imagetool._provenance._code import _FIT_DATASET_MARKER
-    from erlab.interactive.imagetool._provenance._operations import (
-        CorrectWithEdgeOperation,
-    )
+    from erlab._provenance._code import _FIT_DATASET_MARKER
+    from erlab._provenance._operations import CorrectWithEdgeOperation
 
     fitted = _fit_dataset_with_hint(
         "callable" if kind == "callable" else f"erlab-{kind}"
@@ -6577,10 +6717,10 @@ def test_standalone_tool_normalizes_approved_provenance_before_save(qtbot) -> No
 def test_standalone_fit_child_save_refresh_save_preserves_trust(
     qtbot, tmp_path, auto_update
 ) -> None:
+    from erlab._provenance._operations import NormalizeOperation
     from erlab.interactive._code_trust import document_trust_is_trusted
     from erlab.interactive._code_trust._core import CodeTrustReason
     from erlab.interactive._fit1d import Fit1DTool
-    from erlab.interactive.imagetool._provenance._operations import NormalizeOperation
     from erlab.interactive.imagetool._provenance._trust import (
         provenance_code_trust_entries,
     )
@@ -7577,6 +7717,9 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     class _FakeManager(QtWidgets.QWidget):
         def __init__(self) -> None:
             super().__init__()
+            self._workspace_state = _ManagerWorkspaceState()
+            self._operations = _ManagedOperations(self)
+            self._provenance_revisions = self._operations.revisions
             self.tree_view = _FakeTreeView()
             self.updated: list[str] = []
             self.propagated: list[tuple[str, object | None]] = []
@@ -7590,10 +7733,11 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
             self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
             self._tool_graph = _ManagerToolGraph(self._handle_node_change)
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+            self._dependency_tracker = _ManagerDependencyTracker(
+                self._tool_graph, operation_graph=lambda: self._operations.graph
+            )
             self._workspace_controller = types.SimpleNamespace(
                 _configure_tool_code_trust=lambda _tool, **_kwargs: None,
                 _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
@@ -7669,9 +7813,6 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
         def _release_retired_window(self, widget: QtWidgets.QWidget) -> None:
             with contextlib.suppress(ValueError):
                 self.retired_windows.remove(widget)
-
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
 
         def _queue_idle_work(
             self,
@@ -7772,7 +7913,6 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     assert node.source_state == "stale"
     assert node.source_auto_update is True
     assert node.has_source_binding is True
-    assert node.tree_uid_text == "child"
     with pytest.raises(TypeError, match="Window transfer"):
         node.take_window()
 
@@ -7870,6 +8010,9 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
     class _FakeManager(QtWidgets.QWidget):
         def __init__(self, parent_tool: _OutputTool) -> None:
             super().__init__()
+            self._workspace_state = _ManagerWorkspaceState()
+            self._operations = _ManagedOperations(self)
+            self._provenance_revisions = self._operations.revisions
             self.tree_view = _FakeTreeView()
             self.updated: list[str] = []
             self.marked: list[tuple[str, str]] = []
@@ -7878,11 +8021,11 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
             self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
             self._tool_graph = _ManagerToolGraph()
-            self._provenance_revisions = _ProvenanceRevisionStore()
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+            self._dependency_tracker = _ManagerDependencyTracker(
+                self._tool_graph, operation_graph=lambda: self._operations.graph
+            )
             self._extensions = types.SimpleNamespace(
                 execution=types.SimpleNamespace(
                     run_operation=lambda *_args, **_kwargs: pytest.fail(
@@ -7970,9 +8113,6 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
         def _release_retired_window(self, widget: QtWidgets.QWidget) -> None:
             with contextlib.suppress(ValueError):
                 self.retired_windows.remove(widget)
-
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
 
         def _queue_idle_work(
             self,
@@ -8067,7 +8207,10 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
 
     node.window = None
     node.set_detached_provenance(display_spec, replay_source_data=None)
-    assert node.derivation_lines == ["Start from data", "Use output"]
+    assert [row.entry.label for row in node.derivation_display_rows] == [
+        "Start from data",
+        "Use output",
+    ]
     node._handle_tool_data_changed()
     node.show()
 
@@ -8121,10 +8264,15 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
     class _FakeManager(QtWidgets.QWidget):
         def __init__(self) -> None:
             super().__init__()
+            self._workspace_state = _ManagerWorkspaceState()
             self.tree_view = _FakeTreeView()
+            self._operations = _ManagedOperations(self)
+            self._provenance_revisions = self._operations.revisions
             self._tool_graph = _ManagerToolGraph()
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+            self._dependency_tracker = _ManagerDependencyTracker(
+                self._tool_graph, operation_graph=lambda: self._operations.graph
+            )
             self._workspace_controller = types.SimpleNamespace(
                 _configure_tool_code_trust=lambda _tool, **_kwargs: None,
                 _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
@@ -8138,7 +8286,6 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
             self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
 
         def _update_info(self, *, uid: str) -> None:
             self.updated.append(uid)
@@ -8183,9 +8330,6 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
             self, widget: QtWidgets.QWidget | None
         ) -> None:
             self.unregistered_interaction_windows.append(widget)
-
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
 
         def _queue_idle_work(
             self,
@@ -8274,9 +8418,9 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
     assert not model.hasChildren(nonzero_column_index)
     assert model.mimeTypes() == [_MIME, _FIGURE_SOURCE_MIME, "text/plain"]
     with pytest.raises(KeyError):
-        model._childtool_uid(0, "missing-parent")
+        model._childtool_uids("missing-parent")
 
-    assert model._childtool(model.createIndex(0, 0, "child"), "parent") is child_node
+    assert model._childtool_uids("parent")[0] == "child"
     assert not model._row_index("orphan").isValid()
     assert model.data(child_index, QtCore.Qt.ItemDataRole.DisplayRole) == ""
     assert model.data(child_index, _TOOL_TYPE_ROLE) == "persistent-dummy"

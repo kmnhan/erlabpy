@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import gc
 import hashlib
 import itertools
@@ -27,11 +28,27 @@ import erlab.interactive.imagetool.manager._extensions._catalog as extension_cat
 import erlab.interactive.imagetool.manager._extensions._dialogs as extension_dialogs
 import erlab.interactive.imagetool.manager._extensions._execution as extension_execution
 import erlab.interactive.imagetool.manager._io as manager_io
-from erlab.extensions._models import _script_name_key
-from erlab.interactive.imagetool._load_source import (
+from erlab._provenance._files import (
     _load_source_details_from_provenance,
     _resolve_load_func,
 )
+from erlab._provenance._model import (
+    FileDataSelection,
+    FileLoadSource,
+    FileReplayCall,
+    ScriptInput,
+    ToolProvenanceSpec,
+    file_load,
+    full_data,
+    script,
+)
+from erlab._provenance._operations import (
+    ExtensionRoutineOperation,
+    GaussianFilterOperation,
+    ScriptCodeOperation,
+)
+from erlab.extensions._models import _script_name_key
+from erlab.extensions._routine import _detached_routine_output, _readonly_array
 from erlab.interactive.imagetool._provenance._execution import (
     can_reload_with_trusted_code,
     can_reload_without_trust,
@@ -43,21 +60,6 @@ from erlab.interactive.imagetool._provenance._graph import (
     ReplayGraphError,
     compile_replay_graph,
     emit_replay_code,
-)
-from erlab.interactive.imagetool._provenance._model import (
-    FileDataSelection,
-    FileLoadSource,
-    FileReplayCall,
-    ScriptInput,
-    ToolProvenanceSpec,
-    file_load,
-    full_data,
-    script,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    ExtensionRoutineOperation,
-    GaussianFilterOperation,
-    ScriptCodeOperation,
 )
 from erlab.interactive.imagetool.manager._extensions import (
     _controller as extension_controller,
@@ -73,12 +75,10 @@ from erlab.interactive.imagetool.manager._extensions._dialogs import (
     _RoutineSelectionDialog,
 )
 from erlab.interactive.imagetool.manager._extensions._execution import (
-    _detached_routine_output,
     _ExtensionLoaderCall,
     _ExtensionLoaderWorker,
     _ExtensionRoutineWorker,
     _ExtensionValidationWorker,
-    _readonly_array,
     _validate_script_snapshot,
 )
 from erlab.interactive.imagetool.manager._extensions._models import (
@@ -91,7 +91,6 @@ from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
-from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace import _state as workspace_state
 from erlab.interactive.imagetool.manager._workspace import _store as workspace_store
 from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -938,8 +937,7 @@ def test_routine_dialog_rejects_a_source_reloaded_while_open(
             controller.catalog.model.extensions["scale.py"].source_hash
             != old_source_hash
         )
-        assert controller.execution.active is None
-        assert controller.execution.queued == ()
+        assert not controller.execution.uses_script("scale.py")
         assert critical_calls == [None]
 
 
@@ -1843,11 +1841,6 @@ def test_extension_execution_value_guards_and_log_fields(
     assert tree_fields["shape"] == (1,)
     assert extension_execution._xarray_log_fields(array)["type"] == "DataArray"
 
-    with pytest.raises(
-        erlab.extensions.ExtensionExecutionError, match="expected DataArray"
-    ):
-        extension_execution._require_dataarray(dataset)
-
 
 def test_decorated_loader_adapter_preserves_loader_contract(
     tmp_path: pathlib.Path,
@@ -2320,8 +2313,6 @@ def test_execution_controller_ignores_unknown_queue_callbacks(
             input_snapshot="snapshot",
         )
 
-        execution.remove_queued("missing")
-        assert execution.queued == ()
         result = extension_execution._ExtensionRoutineResult(
             job=job,
             output=None,
@@ -2329,7 +2320,7 @@ def test_execution_controller_ignores_unknown_queue_callbacks(
             status="discarded",
         )
         execution._finished(result)
-        assert execution.active is None
+        assert not execution.uses_script("scale.py")
 
 
 def test_extension_replay_reports_all_controller_result_states(
@@ -2401,7 +2392,7 @@ def test_extension_replay_reports_all_controller_result_states(
         execution._pending.clear()
 
         active_worker = execution._routine_worker(queued_job)
-        execution._active = (queued_job, active_worker)
+        execution._active = active_worker
         with pytest.raises(
             erlab.extensions.ExtensionExecutionError,
             match="background extension routines to finish",
@@ -5689,8 +5680,8 @@ def test_collecting_requirements_merges_duplicate_loaded_capability(
     assert collected[0].referencing_nodes == (loaded_uid, "unresolved-existing")
     assert collected[0].script_name == "shared_routines.py"
     assert collected[0].capability_name == "Normalize"
-    attrs = workspace_arrays._read_workspace_root_attrs_h5py(workspace_path)
-    manifest = workspace_format._workspace_manifest_from_attrs(attrs)
+    _, manifest = workspace_arrays._read_workspace_metadata(workspace_path)
+    assert manifest is not None
     assert len(manifest["extension_requirements"]) == 1
     assert manifest["extension_requirements"][0]["referencing_nodes"] == [
         loaded_uid,
@@ -6306,7 +6297,7 @@ def marker_loader(path: pathlib.Path) -> xr.DataArray:
             target=0,
         )
         qtbot.wait_until(started.exists, timeout=5000)
-        assert manager._extensions.execution.active is not None
+        assert manager._extensions.execution.uses_script("serialized.py")
 
         def invoke_loader() -> None:
             try:
@@ -6342,7 +6333,7 @@ def marker_loader(path: pathlib.Path) -> xr.DataArray:
                 loader_thread.join(timeout=5)
                 assert not loader_thread.is_alive()
         qtbot.wait_until(
-            lambda: manager._extensions.execution.active is None,
+            lambda: not manager._extensions.execution.uses_script("serialized.py"),
             timeout=5000,
         )
 
@@ -6421,8 +6412,7 @@ def must_not_run(data: xr.DataArray) -> xr.DataArray:
             parameters={},
             target=0,
         )
-        assert manager._extensions.execution.active is None
-        assert len(manager._extensions.execution.queued) == 1
+        assert manager._extensions.execution.uses_script("loader_first.py")
         current = manager._extensions.catalog.store.read().extensions["loader_first.py"]
         manager._extensions.catalog.store.update_script(
             "loader_first.py",
@@ -6435,7 +6425,7 @@ def must_not_run(data: xr.DataArray) -> xr.DataArray:
         qtbot.wait_until(lambda: not loader_thread.is_alive(), timeout=5000)
         loader_thread.join()
         qtbot.wait_until(
-            lambda: manager._extensions.execution.active is None,
+            lambda: not manager._extensions.execution.uses_script("loader_first.py"),
             timeout=5000,
         )
         assert len(loader_failures) == 1
@@ -6444,20 +6434,28 @@ def must_not_run(data: xr.DataArray) -> xr.DataArray:
         assert manager.ntools == 1
 
 
-def test_dispatched_routine_can_be_removed_before_worker_start(
-    manager_context,
-    tmp_path: pathlib.Path,
-) -> None:
-    class _BlockingTask(QtCore.QRunnable):
-        def __init__(self) -> None:
-            super().__init__()
-            self.started = threading.Event()
-            self.release = threading.Event()
+@contextlib.contextmanager
+def _block_extension_pool(execution):
+    """Hold the only thread until the queued input or script has changed."""
+    started = threading.Event()
+    release = threading.Event()
 
+    class BlockingTask(QtCore.QRunnable):
         def run(self) -> None:
-            self.started.set()
-            self.release.wait()
+            started.set()
+            release.wait()
 
+    execution._pool.start(BlockingTask())
+    try:
+        assert started.wait(timeout=5.0)
+        yield
+    finally:
+        release.set()
+
+
+def test_queued_routine_keeps_the_input_before_buffer_reuse(
+    manager_context, tmp_path: pathlib.Path, qtbot
+) -> None:
     script_path = tmp_path / "queued.py"
     _script(script_path)
 
@@ -6473,42 +6471,29 @@ def test_dispatched_routine_can_be_removed_before_worker_start(
             ),
         )
         manager._extensions.catalog.refresh()
+        producer = xr.DataArray([1.0], dims="x")
         manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(
-                xr.DataArray([1.0], dims="x"), _in_manager=True
-            ),
+            erlab.interactive.imagetool.ImageTool(producer, _in_manager=True),
             show=False,
         )
-        blocking_task = _BlockingTask()
-        manager._extensions.execution._pool.start(blocking_task)
-        if not blocking_task.started.wait(timeout=2.0):
-            blocking_task.release.set()
-            pytest.fail("The blocking extension task did not start")
-        try:
-            job_id = manager._extensions.execution.queue_routine(
+        execution = manager._extensions.execution
+        with _block_extension_pool(execution):
+            execution.queue_routine(
                 script_name="queued.py",
                 source_hash=source_hash,
                 routine_id="scale",
                 parameters={"scale": 2.0},
                 target=0,
             )
+            assert execution.uses_script("queued.py")
+            producer.values[...] = 99.0
+            np.testing.assert_array_equal(
+                manager._node_for_target(0).data_for_role("displayed"), [1.0]
+            )
 
-            assert manager._extensions.execution.active is None
-            assert [job.job_id for job in manager._extensions.execution.queued] == [
-                job_id
-            ]
-            active = manager._extensions.execution._active
-            if active is None:
-                pytest.fail("The queued routine worker was not retained")
-            queued_worker = active[1]
-
-            manager._extensions.execution.remove_queued(job_id)
-
-            assert queued_worker.done.is_set()
-            assert manager._extensions.execution.queued == ()
-            assert manager.ntools == 1
-        finally:
-            blocking_task.release.set()
+        qtbot.wait_until(lambda: not execution.uses_script("queued.py"), timeout=5000)
+        assert manager.ntools == 2
+        np.testing.assert_array_equal(manager._get_imagetool_data(1), [2.0])
 
 
 def test_readonly_routine_view_does_not_lock_the_original() -> None:
@@ -6583,27 +6568,23 @@ def test_manager_executes_routine_in_serial_extension_queue(
     manager_context,
     qtbot: pytest.QtBot,
     tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("threading.stack_size", lambda: 8 * 1024 * 1024)
     script_path = tmp_path / "inspect_input.py"
     script_path.write_text(
-        """import threading
+        """import os
 import xarray as xr
-from qtpy import QtCore
 from erlab.extensions import routine
 
 @routine(name="Inspect Input")
 def inspect_input(data: xr.DataArray, offset: float = 0.0) -> xr.DataArray:
     return (data + offset).assign_attrs(
         input_writeable=data.values.flags.writeable,
-        execution_thread=threading.get_ident(),
-        execution_stack_size=QtCore.QThread.currentThread().stackSize(),
+        execution_process=os.getpid(),
     )
 """
     )
     data = xr.DataArray(np.arange(3.0), dims="x")
-    manager_thread = threading.get_ident()
+    manager_pid = os.getpid()
 
     with manager_context() as manager:
         catalog, source_hash = manager._extensions.catalog.store.register_script(
@@ -6634,8 +6615,7 @@ def inspect_input(data: xr.DataArray, offset: float = 0.0) -> xr.DataArray:
         result = manager._get_imagetool_data(1)
         xr.testing.assert_equal(result, data + 2.0)
         assert not result.attrs["input_writeable"]
-        assert result.attrs["execution_thread"] != manager_thread
-        assert result.attrs["execution_stack_size"] == 8 * 1024 * 1024
+        assert result.attrs["execution_process"] != manager_pid
         operation = manager._tool_graph.root_wrappers[1].provenance_spec.operations[-1]
         assert operation.op == "extension_routine"
         assert operation.source_hash == source_hash
@@ -6646,8 +6626,7 @@ def inspect_input(data: xr.DataArray, offset: float = 0.0) -> xr.DataArray:
         )
         xr.testing.assert_equal(replayed, data + 2.0)
         assert not replayed.attrs["input_writeable"]
-        assert replayed.attrs["execution_thread"] != manager_thread
-        assert replayed.attrs["execution_stack_size"] == 8 * 1024 * 1024
+        assert replayed.attrs["execution_process"] != manager_pid
 
         graph_replayed = replay_script_provenance(
             manager._tool_graph.root_wrappers[1].provenance_spec,
@@ -6656,8 +6635,12 @@ def inspect_input(data: xr.DataArray, offset: float = 0.0) -> xr.DataArray:
         )
         xr.testing.assert_equal(graph_replayed, data + 2.0)
         assert not graph_replayed.attrs["input_writeable"]
-        assert graph_replayed.attrs["execution_thread"] != manager_thread
-        assert graph_replayed.attrs["execution_stack_size"] == 8 * 1024 * 1024
+        assert graph_replayed.attrs["execution_process"] != manager_pid
+
+    import psutil
+
+    worker_pid = result.attrs["execution_process"]
+    qtbot.wait_until(lambda: not psutil.pid_exists(worker_pid), timeout=10_000)
 
 
 def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
@@ -6665,16 +6648,6 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
     qtbot: pytest.QtBot,
     tmp_path: pathlib.Path,
 ) -> None:
-    class BlockingTask(QtCore.QRunnable):
-        def __init__(self) -> None:
-            super().__init__()
-            self.started = threading.Event()
-            self.release = threading.Event()
-
-        def run(self) -> None:
-            self.started.set()
-            self.release.wait()
-
     script_path = tmp_path / "original" / "scale.py"
     script_path.parent.mkdir()
     _script(script_path)
@@ -6695,12 +6668,7 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
         manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
         )
-        blocking_task = BlockingTask()
-        manager._extensions.execution._pool.start(blocking_task)
-        if not blocking_task.started.wait(timeout=2.0):
-            blocking_task.release.set()
-            pytest.fail("The blocking extension task did not start")
-        try:
+        with _block_extension_pool(manager._extensions.execution):
             manager._extensions.execution.queue_routine(
                 script_name="scale.py",
                 source_hash=source_hash,
@@ -6708,10 +6676,7 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
                 parameters={"scale": 3.0},
                 target=0,
             )
-            queued = manager._extensions.execution.queued
-            assert len(queued) == 1
-            assert queued[0].snapshot.registered_path == script_path.resolve()
-
+            assert manager._extensions.execution.uses_script("scale.py")
             relocated_path = tmp_path / "relocated" / "scale.py"
             relocated_path.parent.mkdir()
             script_path.replace(relocated_path)
@@ -6723,8 +6688,6 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
                 ),
             )
             manager._extensions.catalog.refresh()
-        finally:
-            blocking_task.release.set()
 
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
         xr.testing.assert_identical(manager._get_imagetool_data(1), data * 3.0)
@@ -6766,9 +6729,12 @@ def test_started_routine_uses_pinned_bytes_during_catalog_reload(
         )
         reloaded = False
 
-        original_require_dataarray = extension_execution._require_dataarray
+        from erlab.extensions import _routine
 
-        def reload_after_invocation(value: typing.Any) -> xr.DataArray:
+        original_run = _routine.run_recorded_routine
+
+        def reload_after_invocation(*args, **kwargs) -> xr.DataArray:
+            value = original_run(*args, **kwargs)
             nonlocal reloaded
             if not reloaded:
                 reloaded = True
@@ -6779,16 +6745,13 @@ def test_started_routine_uses_pinned_bytes_during_catalog_reload(
                     expected_source_hash=hashlib.sha256(changed_source).hexdigest(),
                     expected_record_generation=current.record_generation,
                 )
-            return original_require_dataarray(value)
+            return value
 
-        monkeypatch.setattr(
-            extension_execution, "_require_dataarray", reload_after_invocation
-        )
+        monkeypatch.setattr(_routine, "run_recorded_routine", reload_after_invocation)
         worker = _ExtensionRoutineWorker(
             job,
             manager_session_id=execution._manager_session_id,
             catalog_store=store,
-            script_modules=execution._script_modules,
             source_is_healthy=lambda *_args: True,
         )
 
@@ -6828,7 +6791,6 @@ def test_finished_routine_is_not_inserted_while_manager_closes(
         )
         node = manager._node_for_target(target)
         job = extension_execution._ExtensionRoutineJob(
-            job_id="closing-job",
             snapshot=snapshot,
             routine=routine,
             parameters={},
@@ -7016,23 +6978,39 @@ def load_data(path: Path) -> xr.DataArray:
         assert call.registered_path == script_path.resolve()
 
 
+@contextlib.contextmanager
+def _hold_first_routine(monkeypatch):
+    """Pause after the routine passes the worker's enablement check."""
+    from erlab.extensions import _routine
+
+    started = threading.Event()
+    release = threading.Event()
+    run = _routine.run_recorded_routine
+    calls = []
+
+    def blocked(*args, **kwargs):
+        calls.append(kwargs["routine_id"])
+        started.set()
+        if not release.wait(timeout=10):
+            raise TimeoutError("The routine was not released")
+        return run(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_routine, "run_recorded_routine", blocked)
+        try:
+            yield started, release, calls
+        finally:
+            release.set()
+
+
 def test_active_and_queued_routines_reject_a_disabled_source(
     manager_context,
     qtbot: pytest.QtBot,
     tmp_path: pathlib.Path,
+    monkeypatch,
 ) -> None:
-    script_path = tmp_path / "slow.py"
-    script_path.write_text(
-        """import time
-import xarray as xr
-from erlab.extensions import routine
-
-@routine(name="Slow")
-def slow(data: xr.DataArray, amount: float, delay: float = 0.0) -> xr.DataArray:
-    time.sleep(delay)
-    return data + amount
-"""
-    )
+    script_path = tmp_path / "scale.py"
+    _script(script_path)
     data = xr.DataArray(np.arange(3.0), dims="x")
 
     with manager_context() as manager:
@@ -7041,48 +7019,38 @@ def slow(data: xr.DataArray, amount: float, delay: float = 0.0) -> xr.DataArray:
         )
         _validate_and_enable(
             manager._extensions.catalog.store,
-            "slow.py",
+            "scale.py",
             expected_record_generation=(
-                catalog.extensions["slow.py"].record_generation
+                catalog.extensions["scale.py"].record_generation
             ),
         )
         manager._extensions.catalog.refresh()
         manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
         )
-        manager._extensions.execution.queue_routine(
-            script_name="slow.py",
-            source_hash=source_hash,
-            routine_id="slow",
-            parameters={"amount": 1.0, "delay": 0.2},
-            target=0,
-        )
-        manager._extensions.execution.queue_routine(
-            script_name="slow.py",
-            source_hash=source_hash,
-            routine_id="slow",
-            parameters={"amount": 2.0, "delay": 0.0},
-            target=0,
-        )
-        qtbot.wait_until(
-            lambda: manager._extensions.execution.active is not None,
-            timeout=2000,
-        )
-        current = manager._extensions.catalog.store.read().extensions["slow.py"]
-        manager._extensions.catalog.store.update_script(
-            "slow.py",
-            expected_record_generation=current.record_generation,
-            enabled=False,
-        )
-        manager._extensions.catalog.refresh()
-
-        qtbot.wait_until(
-            lambda: (
-                manager._extensions.execution.active is None
-                and not manager._extensions.execution.queued
-            ),
-            timeout=5000,
-        )
+        execution = manager._extensions.execution
+        with _hold_first_routine(monkeypatch) as (started, release, calls):
+            for scale in (2.0, 3.0):
+                execution.queue_routine(
+                    script_name="scale.py",
+                    source_hash=source_hash,
+                    routine_id="scale",
+                    parameters={"scale": scale},
+                    target=0,
+                )
+            assert started.wait(timeout=5)
+            current = manager._extensions.catalog.store.read().extensions["scale.py"]
+            manager._extensions.catalog.store.update_script(
+                "scale.py",
+                expected_record_generation=current.record_generation,
+                enabled=False,
+            )
+            manager._extensions.catalog.refresh()
+            release.set()
+            qtbot.wait_until(
+                lambda: not execution.uses_script("scale.py"), timeout=5000
+            )
+            assert calls == ["scale"]
         assert manager.ntools == 1
 
 
@@ -7332,13 +7300,13 @@ def slow(
         )
         try:
             qtbot.wait_until(started_path.exists, timeout=5000)
-            assert manager._extensions.execution.active is not None
+            assert manager._extensions.execution.uses_script("slow.py")
             manager._tool_graph.root_wrappers[0]._advance_snapshot_token()
         finally:
             release_path.touch()
 
         qtbot.wait_until(
-            lambda: manager._extensions.execution.active is None,
+            lambda: not manager._extensions.execution.uses_script("slow.py"),
             timeout=10000,
         )
         assert manager.ntools == 1
@@ -7396,10 +7364,7 @@ def invalid_shape(data: xr.DataArray) -> xr.DataArray:
             target=0,
         )
         qtbot.wait_until(
-            lambda: (
-                manager._extensions.execution.active is None
-                and not manager._extensions.execution.queued
-            ),
+            lambda: not manager._extensions.execution.uses_script("invalid_shape.py"),
             timeout=5000,
         )
 
@@ -7878,8 +7843,8 @@ def test_unused_script_follows_current_embedding_policy_without_requirements(
         workspace_path = tmp_path / f"unused-{embed_policy}.itws"
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
 
-    attrs = workspace_arrays._read_workspace_root_attrs_h5py(workspace_path)
-    manifest = workspace_format._workspace_manifest_from_attrs(attrs)
+    _, manifest = workspace_arrays._read_workspace_metadata(workspace_path)
+    assert manifest is not None
     assert manifest["extension_requirements"] == []
     with workspace_store.WorkspaceStore(workspace_path) as workspace:
         assert f"extension-source-{source_hash}" not in workspace.manifest_object_ids(
@@ -8049,11 +8014,11 @@ def test_workspace_script_remap_updates_node_provenance_owners(
 
 
 @pytest.mark.parametrize("root_input", [False, True])
-@pytest.mark.parametrize("source_transform", [False, True])
+@pytest.mark.parametrize("history", ["inline", "source", "revision"])
 def test_workspace_script_remap_updates_nested_and_loader_provenance(
     manager_context,
     root_input,
-    source_transform,
+    history,
 ) -> None:
     source_hash = "a" * 64
     operation = ExtensionRoutineOperation(
@@ -8066,8 +8031,8 @@ def test_workspace_script_remap_updates_nested_and_loader_provenance(
     nested = full_data(operation)
     nested_input = ScriptInput(
         name="nested",
-        provenance_spec=full_data() if source_transform else nested,
-        source_spec=nested if source_transform else None,
+        provenance_spec=full_data() if history == "source" else nested,
+        source_spec=nested if history == "source" else None,
     )
     provenance = ToolProvenanceSpec(
         kind="script",
@@ -8092,6 +8057,17 @@ def test_workspace_script_remap_updates_nested_and_loader_provenance(
     )
 
     with manager_context() as manager:
+        store = manager._provenance_revisions
+        if history == "revision":
+            revision = store.add(spec=nested)
+            provenance = provenance.with_replay_inputs(
+                (
+                    ScriptInput(
+                        name="nested",
+                        revision_id=revision,
+                    ),
+                )
+            )
         index = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(xr.DataArray([1.0])),
             show=False,
@@ -8110,9 +8086,12 @@ def test_workspace_script_remap_updates_nested_and_loader_provenance(
         remapped_input = remapped.replay_inputs[0]
         remapped_nested = (
             remapped_input.parsed_source_spec()
-            if source_transform
-            else remapped_input.parsed_provenance_spec()
+            if history == "source"
+            else store.input_producer(remapped_input)
         )
+        if history == "revision":
+            assert remapped_input.provenance_spec is None
+            assert remapped_input.producer_revision_id != revision
         if remapped_nested is None:
             raise RuntimeError("The nested provenance was not retained")
         remapped_operation = typing.cast(
@@ -8240,10 +8219,11 @@ def test_workspace_script_remap_rolls_back_all_node_owners(
         def fail_second_node(
             node: _ManagedWindowNode,
             remap: Callable[[ToolProvenanceSpec], ToolProvenanceSpec],
+            **kwargs,
         ):
             if node is second:
                 raise RuntimeError("remap failed")
-            return original_remap(node, remap)
+            return original_remap(node, remap, **kwargs)
 
         monkeypatch.setattr(
             wrapper_type,
@@ -8536,56 +8516,14 @@ def test_loader_import_failure_is_classified_as_a_source_failure(
     assert isinstance(exc_info.value.__cause__, RuntimeError)
 
 
-def test_remove_queued_discards_pending_job(
-    manager_context,
-    tmp_path: pathlib.Path,
-) -> None:
-    script_path = tmp_path / "queued.py"
-    _script(script_path)
-
-    with manager_context() as manager:
-        execution = manager._extensions.execution
-        catalog, source_hash = execution._catalog.store.register_script(script_path)
-        _validate_and_enable(
-            execution._catalog.store,
-            "queued.py",
-            expected_record_generation=(
-                catalog.extensions["queued.py"].record_generation
-            ),
-        )
-        job = execution._routine_job(
-            script_name="queued.py",
-            source_hash=source_hash,
-            routine_id="scale",
-            parameters={},
-            input_data=xr.DataArray([1.0]),
-            input_uid="input",
-            input_snapshot="snapshot",
-        )
-        execution._pending.append(job)
-
-        execution.remove_queued(job.job_id)
-
-        assert execution.queued == ()
-
-
 def test_shutdown_resolves_active_queued_and_blocking_extension_work(
     manager_context,
     tmp_path: pathlib.Path,
     qtbot: pytest.QtBot,
+    monkeypatch,
 ) -> None:
-    script_path = tmp_path / "slow.py"
-    script_path.write_text(
-        """import time
-import xarray as xr
-from erlab.extensions import routine
-
-@routine(name="Slow")
-def slow(data: xr.DataArray, delay: float = 0.4) -> xr.DataArray:
-    time.sleep(delay)
-    return data + 1.0
-"""
-    )
+    script_path = tmp_path / "scale.py"
+    _script(script_path)
     loader_descriptor = erlab.extensions.LoaderDescriptor(
         id="load_data",
         name="Load data",
@@ -8600,9 +8538,9 @@ def slow(data: xr.DataArray, delay: float = 0.4) -> xr.DataArray:
         catalog, source_hash = execution._catalog.store.register_script(script_path)
         _validate_and_enable(
             execution._catalog.store,
-            "slow.py",
+            "scale.py",
             expected_record_generation=(
-                catalog.extensions["slow.py"].record_generation
+                catalog.extensions["scale.py"].record_generation
             ),
         )
         execution._catalog.refresh()
@@ -8612,47 +8550,46 @@ def slow(data: xr.DataArray, delay: float = 0.4) -> xr.DataArray:
             ),
             show=False,
         )
-        execution.queue_routine(
-            script_name="slow.py",
-            source_hash=source_hash,
-            routine_id="slow",
-            parameters={"delay": 0.4},
-            target=0,
-        )
-        execution.queue_routine(
-            script_name="slow.py",
-            source_hash=source_hash,
-            routine_id="slow",
-            parameters={"delay": 0.4},
-            target=0,
-        )
-        qtbot.wait_until(lambda: execution.active is not None, timeout=2000)
+        with _hold_first_routine(monkeypatch) as (started, release, calls):
+            for scale in (2.0, 3.0):
+                execution.queue_routine(
+                    script_name="scale.py",
+                    source_hash=source_hash,
+                    routine_id="scale",
+                    parameters={"scale": scale},
+                    target=0,
+                )
+            assert started.wait(timeout=5)
 
-        call = _loader_call(
-            script_path,
-            loader_descriptor,
-            lambda *_args, **_kwargs: xr.DataArray([1.0]),
-            source=script_path.read_bytes(),
-        )
+            call = _loader_call(
+                script_path,
+                loader_descriptor,
+                lambda *_args, **_kwargs: xr.DataArray([1.0]),
+                source=script_path.read_bytes(),
+            )
 
-        def run_loader() -> None:
-            try:
-                execution.run_loader(call, tmp_path / "data.dat", {})
-            except Exception as error:
-                loader_errors.append(error)
+            def run_loader() -> None:
+                try:
+                    execution.run_loader(call, tmp_path / "data.dat", {})
+                except Exception as error:
+                    loader_errors.append(error)
+                finally:
+                    # Shutdown must wake this waiter before it joins the active worker.
+                    release.set()
 
-        loader_thread = threading.Thread(target=run_loader)
-        loader_thread.start()
-        qtbot.wait_until(lambda: bool(execution._blocking_tasks), timeout=2000)
+            loader_thread = threading.Thread(target=run_loader)
+            loader_thread.start()
+            qtbot.wait_until(lambda: bool(execution._blocking_tasks), timeout=2000)
 
-        execution.shutdown()
-        loader_thread.join(timeout=2.0)
+            execution.shutdown()
+            loader_thread.join(timeout=2.0)
 
         assert not loader_thread.is_alive()
         assert len(loader_errors) == 1
         assert "canceled during manager shutdown" in str(loader_errors[0])
-        assert execution.active is None
-        assert execution.queued == ()
+        assert not execution.uses_script("scale.py")
+        assert calls == ["scale"]
+        assert manager.ntools == 1
         assert execution._blocking_tasks == set()
         assert execution._shutdown_complete
 
@@ -9316,58 +9253,47 @@ def test_provenance_edit_records_replay_source_after_replacement(
         controller = manager._provenance_edit_controller
         events: list[str] = []
 
-        def validate(*_args: typing.Any, **_kwargs: typing.Any) -> object:
-            execution.stage_replay_source(snapshot, "routine", "analyze")
-            return object()
-
-        monkeypatch.setattr(controller, "_validated_edit", validate)
-        monkeypatch.setattr(
-            controller,
-            "_apply_validated_edit",
-            lambda _edit: events.append("replace"),
+        scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+        index = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(scan), show=False
         )
+        child_uid = manager.add_imagetool_child(
+            erlab.interactive.imagetool.ImageTool(scan),
+            index,
+            source_spec=full_data(),
+            show=False,
+        )
+        node = manager._child_node(child_uid)
+        validate = controller._validated_edit
+
+        def stage_extension(*args, **kwargs):
+            execution.stage_replay_source(snapshot, "routine", "analyze")
+            return validate(*args, **kwargs)
+
+        monkeypatch.setattr(controller, "_validated_edit", stage_extension)
         monkeypatch.setattr(
             manager._workspace_state.extension_scripts,
             "remember_verified_source",
             lambda *_args: events.append("record"),
         )
-        monkeypatch.setattr(
-            execution,
-            "_check_replay_capture",
-            lambda _capture: events.append("check"),
-        )
-        monkeypatch.setattr(
-            controller,
-            "_provenance_code_entries",
-            lambda *_args, **_kwargs: (),
-        )
-        node = types.SimpleNamespace(
-            displayed_provenance_spec=None,
-            displayed_source_spec=None,
-            parent_uid=None,
-        )
 
-        controller._validate_and_replace(
-            typing.cast("typing.Any", node),
-            "display",
-            full_data(),
-        )
-        assert events == ["check", "replace", "record"]
+        def check(_capture):
+            events.append("check")
+            if revoked and len(events) == 2:
+                raise RuntimeError("approval revoked")
+
+        monkeypatch.setattr(execution, "_check_replay_capture", check)
+        revoked = False
+        controller._validate_and_replace(node, "source", full_data())
+        assert events == ["check", "check", "record"]
+        original = node.current_revision_id
 
         events.clear()
-
-        def fail_replacement(_edit: object) -> typing.Never:
-            events.append("replace")
-            raise RuntimeError("replacement failed")
-
-        monkeypatch.setattr(controller, "_apply_validated_edit", fail_replacement)
-        with pytest.raises(RuntimeError, match="replacement failed"):
-            controller._validate_and_replace(
-                typing.cast("typing.Any", node),
-                "display",
-                full_data(),
-            )
-        assert events == ["check", "replace"]
+        revoked = True
+        with pytest.raises(RuntimeError, match="approval revoked"):
+            controller._validate_and_replace(node, "source", full_data())
+        assert events == ["check", "check"]
+        assert node.current_revision_id == original
 
 
 def test_extension_models_validate_catalog_and_workspace_reference_identity(
@@ -10122,9 +10048,13 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
 
     loader_only_path = tmp_path / "loader_only.py"
     _loader_script(loader_only_path, name="Only Loader", extensions=(".txt",))
-    loaded = erlab.extensions.load_script(loader_only_path)
-    with pytest.raises(erlab.extensions.ExtensionExecutionError, match="missing from"):
-        extension_execution._require_routine(loaded, "missing")
+    with pytest.raises(erlab.extensions.ExtensionNotFoundError, match="missing"):
+        erlab.extensions.run_routine(
+            xr.DataArray([1]),
+            script=loader_only_path,
+            routine_id="missing",
+            execution_options={"keep_attrs": True},
+        )
 
     routine = erlab.extensions.RoutineDescriptor(
         id="scale",
@@ -10135,17 +10065,10 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
     )
     bad_snapshot = _pinned_script(
         tmp_path / "bad.py",
-        b"import os\nimport xarray as xr\n"
-        b"from erlab.extensions import routine\n"
-        b'if os.getenv("ERLAB_TEST_FAIL_EXTENSION_IMPORT"):\n'
-        b'    raise RuntimeError("import failed")\n'
-        b"@routine()\n"
-        b"def scale(data: xr.DataArray) -> xr.DataArray:\n"
-        b"    return data\n",
+        b'raise RuntimeError("import failed")',
         routines=(routine,),
     )
     job = extension_execution._ExtensionRoutineJob(
-        job_id="job",
         snapshot=bad_snapshot,
         routine=routine,
         parameters={},
@@ -10157,7 +10080,6 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
         job,
         manager_session_id="worker-manager",
         catalog_store=_ExtensionCatalogStore(tmp_path / "worker-catalog"),
-        script_modules={},
         source_is_healthy=lambda *_args: True,
     )
     monkeypatch.setattr(
@@ -10167,11 +10089,7 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
             "ready", bad_snapshot, routine
         ),
     )
-    monkeypatch.setenv("ERLAB_TEST_FAIL_EXTENSION_IMPORT", "1")
-    try:
-        worker.run()
-    finally:
-        extension_execution._remove_manager_modules("worker-manager")
+    worker.run()
     if worker.result is None:
         raise RuntimeError("The routine worker did not return a result")
     assert worker.done.is_set()
@@ -10196,12 +10114,10 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
             job,
             manager_session_id="manager-worker",
             catalog_store=execution._catalog.store,
-            script_modules={},
             source_is_healthy=lambda *_args: True,
         )
         active_worker.signals.finished.connect(execution._finished_slot)
-        active_worker.signals.started.connect(execution._started_slot)
-        execution._active = (job, active_worker)
+        execution._active = active_worker
         validation_errors: list[tuple[str, str, str | None]] = []
         dialogs: list[None] = []
         starts: list[None] = []
@@ -10247,10 +10163,10 @@ def test_execution_adapters_workers_and_result_lifecycle_guards(
         execution._accepting = True
         execution._pending.append(job)
         execution.shutdown()
-        assert execution.queued == ()
+        assert not execution.uses_script(job.script_name)
 
 
-def test_completed_routine_can_be_removed_before_completion_is_delivered(
+def test_completed_routine_remains_in_use_until_gui_delivery(
     manager_context,
     tmp_path: pathlib.Path,
     qtbot: pytest.QtBot,
@@ -10272,7 +10188,7 @@ def test_completed_routine_can_be_removed_before_completion_is_delivered(
         target = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
         )
-        job_id = execution.queue_routine(
+        execution.queue_routine(
             script_name="scale.py",
             source_hash=source_hash,
             routine_id="scale",
@@ -10280,12 +10196,108 @@ def test_completed_routine_can_be_removed_before_completion_is_delivered(
             target=target,
         )
         assert execution._pool.waitForDone(5000)
-        assert execution._active is not None
-
-        # Completion is still queued on the GUI thread. Removing the job must not
-        # access a runnable that the pool has already destroyed.
-        execution.remove_queued(job_id)
-
-        qtbot.wait_until(lambda: execution._active is None, timeout=5000)
+        assert execution.uses_script("scale.py")
+        assert manager.ntools == 1
+        qtbot.wait_until(lambda: not execution.uses_script("scale.py"), timeout=5000)
         assert manager.ntools == 2
         xr.testing.assert_identical(manager._get_imagetool_data(1), data * 3.0)
+
+
+def test_routine_submission_replay_and_copy_use_recorded_settings(
+    manager_context, qtbot, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script_path = tmp_path / "settings.py"
+    script_path.write_text(
+        """import xarray as xr
+from erlab.extensions import routine
+
+retain = xr.get_options()["keep_attrs"]
+
+def center(block):
+    image = xr.DataArray(block, dims=("x", "y"))
+    return (image - image.mean("x")).values
+
+@routine()
+def center_image(data: xr.DataArray) -> xr.DataArray:
+    chunks = data.chunk({"y": 2})
+    result = chunks.copy(data=chunks.data.map_blocks(center, dtype=chunks.dtype))
+    result.attrs = dict(data.attrs) if retain else {}
+    return result
+"""
+    )
+    data = xr.DataArray(
+        np.arange(12, dtype=np.float32).reshape(3, 4),
+        dims=("x", "y"),
+        attrs={"sample": "Cu"},
+        name="scan",
+    )
+    expected = data.copy(data=np.array([[-4] * 4, [0] * 4, [4] * 4], dtype="f4"))
+    # A small result normally computes when the ImageTool opens it.
+    options = erlab.interactive.options.model
+    options.io.dask.compute_threshold = 0
+    monkeypatch.setattr(
+        type(erlab.interactive.options), "model", property(lambda _: options)
+    )
+    with manager_context() as manager:
+        store = manager._extensions.catalog.store
+        catalog, digest = store.register_script(script_path)
+        _validate_and_enable(
+            store,
+            script_path.name,
+            expected_record_generation=catalog.extensions[
+                script_path.name
+            ].record_generation,
+        )
+        manager._extensions.catalog.refresh()
+        manager.add_imagetool(erlab.interactive.imagetool.ImageTool(data), show=False)
+        for index, keep in enumerate((True, False), start=1):
+            with xr.set_options(keep_attrs=keep, arithmetic_broadcast=True):
+                manager._extensions.execution.queue_routine(
+                    script_name=script_path.name,
+                    source_hash=digest,
+                    routine_id="center_image",
+                    parameters={},
+                    target=0,
+                )
+            with xr.set_options(keep_attrs=not keep, arithmetic_broadcast=False):
+                qtbot.wait_until(
+                    lambda index=index: manager.ntools == index + 1, timeout=20_000
+                )
+                result = manager._get_imagetool_data(index)
+                assert result.chunks is not None
+                expected.attrs = dict(data.attrs) if keep else {}
+                xr.testing.assert_identical(result.compute(), expected)
+                node = manager._node_for_target(index)
+                stored = node.provenance_spec.operations[-1]
+                operation = ExtensionRoutineOperation.model_validate_json(
+                    stored.model_dump_json()
+                )
+                assert operation.execution_options["keep_attrs"] is keep
+                xr.testing.assert_identical(operation.apply(data).compute(), expected)
+
+                manager.tree_view.selectionModel().select(
+                    manager.tree_view._model._row_index(index),
+                    QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect,
+                )
+                manager._update_info(uid=node.uid)
+                copied = []
+                monkeypatch.setattr(
+                    manager, "_prompt_replay_input_name", lambda _: "source_data"
+                )
+                monkeypatch.setattr(
+                    erlab.interactive.utils, "copy_to_clipboard", copied.append
+                )
+                manager._copy_full_derivation_code()
+                assert len(copied) == 1
+                namespace = {
+                    "source_data": data.copy(deep=True),
+                    "erlab": erlab,
+                    "xr": xr,
+                }
+                exec(copied[0], namespace)  # noqa: S102 - execute Copy Full Code
+                (output,) = [
+                    array
+                    for name, array in namespace.items()
+                    if isinstance(array, xr.DataArray) and name != "source_data"
+                ]
+                xr.testing.assert_identical(output.compute(), expected)

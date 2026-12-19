@@ -13,21 +13,16 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._operations import DenoiseOperation, TransposeOperation
+from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._operations import (
-    DenoiseOperation,
-    TransposeOperation,
-)
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
 
     import varname
 
-    from erlab.interactive.imagetool._provenance._model import (
-        ToolProvenanceOperation,
-        ToolProvenanceSpec,
-    )
+    from erlab._provenance._model import ToolProvenanceOperation, ToolProvenanceSpec
 else:
     import lazy_loader as _lazy
 
@@ -84,6 +79,7 @@ class _DenoiseTask(QtCore.QRunnable):
         self.data = data
         self.operation = operation
         self.parameters = parameters
+        self.inputs = tool.active_script_inputs
         self.update_input = update_input
         self.restore_history = restore_history
         self.signals = _DenoiseSignals()
@@ -93,6 +89,7 @@ class _DenoiseTask(QtCore.QRunnable):
         result: xr.DataArray | None = None
         error: Exception | None = None
         try:
+            self.settings = ExecutionSettings.capture()
             result = self.operation.apply(self.data)
             if result.chunks is not None:
                 result = result.compute()
@@ -165,12 +162,8 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
     IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
         Output.RESULT: erlab.interactive.utils.ToolImageOutputDefinition(
             data_method="_result_output_data",
-            provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                start_label="Start from current dntool input data",
-                operations_method="_result_provenance",
-                active_name="result",
-                seed_code_method="_provenance_seed_code",
-            ),
+            provenance=COPY_PROVENANCE,
+            result_key="denoised",
         )
     }
 
@@ -178,6 +171,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         data_name: str = "data"
         parameters: _Parameters = pydantic.Field(default_factory=_Parameters)
         applied: _Parameters | None = None
+        execution_options: dict[str, bool | str] = pydantic.Field(default_factory=dict)
 
     def __init__(self, data: xr.DataArray, *, data_name: str | None = None) -> None:
         super().__init__()
@@ -187,6 +181,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         self._data = self._validate_data(data)
         self._result: xr.DataArray | None = None
         self._applied: _Parameters | None = None
+        self._result_settings = ExecutionSettings()
         self._model_path: str | None = None
         self._busy = False
         self._failed = False
@@ -451,7 +446,10 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
     @property
     def tool_status(self) -> StateModel:
         return self.StateModel(
-            data_name=self.data_name, parameters=self.parameters, applied=self._applied
+            data_name=self.data_name,
+            parameters=self.parameters,
+            applied=self._applied,
+            execution_options=self._result_settings.as_dict(),
         )
 
     @tool_status.setter
@@ -489,14 +487,17 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         del blockers
         self._failed = False
         if self._restoring_from_dataset:
-            # The persistence hook will restore the completed result or schedule the
-            # legacy fallback once the saved data items are available.
+            # Restore the saved result or recompute it if the array is missing.
             self._applied = status.applied
+            self._result_settings = ExecutionSettings.from_options(
+                status.execution_options
+            )
             self._clear_result()
         elif reuse_result:
             self._update_status()
         else:
             self._applied = None
+            self._result_settings = ExecutionSettings()
             self._clear_result()
             if status.applied is not None:
                 try:
@@ -545,6 +546,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
 
     def _recompute_applied(self) -> None:
         if self._applied is not None:
+            self._result_settings = ExecutionSettings.capture()
             self._show_result(self._calculate(self._applied))
 
     def _invalidate_denoise(self, *, abort_refresh: bool = True) -> None:
@@ -608,6 +610,11 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
     ) -> None:
         if task is not self._denoise_task:
             return
+        # A binding can change while the worker runs, including when the
+        # Manager discards a pending source refresh.
+        if task.inputs != self.active_script_inputs:
+            self._invalidate_denoise()
+            return
         deferred_refresh = task.update_input and self._source_refresh_deferred
         self._invalidate_denoise(abort_refresh=False)
         if error is not None or result is None:
@@ -624,6 +631,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         if task.update_input:
             self._set_input_data(task.data)
         self._applied = task.parameters
+        self._result_settings = task.settings
         self._show_result(result, notify=not deferred_refresh)
         if task.update_input:
             self._reset_history_stack()
@@ -633,12 +641,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             self._write_state()
         if deferred_refresh:
             self.finalize_source_refresh()
-
-    def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
-        items = dict(super()._persistence_data_items())
-        if self._applied is not None and self._result is not None:
-            items["denoised"] = self._result
-        return items
 
     def _restore_persistence_data_items(
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
@@ -656,20 +658,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         if self._applied is None:
             self._clear_result(notify=False)
         elif "denoised" in data_items:
-            result = self._validate_data(data_items["denoised"])
-            if "provider" not in self._applied.model_fields_set:
-                # Older states omitted the provider, but completed results record it.
-                provider = result.attrs.get("denoising_provider")
-                if isinstance(provider, str) and provider in (
-                    "auto",
-                    "cpu",
-                    "cuda",
-                    "coreml",
-                ):
-                    self._applied = self._applied.model_copy(
-                        update={"provider": provider}
-                    )
-            self._show_result(result, notify=False)
+            self._show_result(self._validate_data(data_items["denoised"]), notify=False)
         else:
             self._run_or_defer_restore_work(self._recompute_applied, run_on_show=True)
 
@@ -681,12 +670,18 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         return self._result
 
     def _result_output_data(self) -> xr.DataArray | None:
-        self._flush_restore_work(self._recompute_applied)
         return None if self._applied is None else self._result
+
+    _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
+
+    def _accepted_result_settings(self) -> ExecutionSettings:
+        return self._result_settings
 
     @QtCore.Slot()
     def open_itool(self) -> None:
-        self._launch_output_imagetool(self.result, output_id=self.Output.RESULT)
+        if self._applied is None:
+            raise ValueError("Denoise the data first")
+        self._launch_output_imagetool(output_id=self.Output.RESULT)
 
     def _result_provenance(
         self, *, primary_input: str | None = None, data: xr.DataArray | None = None

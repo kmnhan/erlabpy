@@ -17,23 +17,24 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.manager._dialogs as manager_dialogs
 import erlab.interactive.imagetool.manager._window_layout as window_layout
-from erlab.interactive.fermiedge import GoldTool
-from erlab.interactive.imagetool._load_source import (
+from erlab._provenance._files import (
     _deserialize_loader_kwargs,
-    _load_code_from_file_details,
+    _load_file_source_object,
+    _load_source_details_from_file,
     _resolve_identified_path,
+    _resolve_load_func,
     _scan_number_load_call_args,
     _serialize_loader_kwargs,
     _spreadsheet_metadata_source_code,
     _spreadsheet_metadata_source_from_config,
 )
-from erlab.interactive.imagetool._provenance._execution import _load_file_source_object
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
     FileReplayCall,
     ScriptInput,
 )
+from erlab.interactive.fermiedge import GoldTool
 from erlab.interactive.imagetool.manager._dialogs import (
     _ChooseFromDataTreeDialog,
     _CoordinateAttrsPickerDialog,
@@ -809,16 +810,14 @@ def test_window_layout_dialog_uses_semantic_icon_controls(qtbot) -> None:
     )
 
 
-def test_load_code_from_file_details_uses_erlab_io_loader_syntax(
+def test_file_load_code_uses_erlab_io_loader_syntax(
     tmp_path: pathlib.Path,
     example_loader,
 ) -> None:
     file_path = tmp_path / "example.pxt"
     dataarray_selection = FileDataSelection(kind="dataarray")
-    code = _load_code_from_file_details(
-        file_path,
-        ("merlin", {"bad-key": 1, "single": True}, dataarray_selection),
-    )
+    loader = ("merlin", {"bad-key": 1, "single": True}, dataarray_selection)
+    code = _load_source_details_from_file(file_path, loader).load_code
 
     expected = (
         "erlab.io.set_loader('merlin')\n"
@@ -826,25 +825,21 @@ def test_load_code_from_file_details_uses_erlab_io_loader_syntax(
         '**{"bad-key": 1, "single": True})'
     )
     assert code == expected
-    assigned_code = _load_code_from_file_details(
-        file_path,
-        ("merlin", {"bad-key": 1, "single": True}, dataarray_selection),
-        assign="source_scan",
-    )
+    resolved = _resolve_load_func(loader)
+    assert resolved is not None
+    assigned_code = resolved.load_code(file_path, assign="source_scan")
     assert assigned_code == expected.replace("data = ", "source_scan = ")
     with pytest.raises(ValueError, match="assign"):
-        _load_code_from_file_details(
-            file_path, ("merlin", {}, dataarray_selection), assign="bad-name"
-        )
+        resolved.load_code(file_path, assign="bad-name")
 
-    extension_code = _load_code_from_file_details(
+    extension_code = _load_source_details_from_file(
         file_path,
         (
             "example",
             {"loader_extensions": {"additional_coords": {"gui_extra": 7.0}}},
             dataarray_selection,
         ),
-    )
+    ).load_code
     assert extension_code == (
         "erlab.io.set_loader('example')\n"
         f"data = erlab.io.load({str(file_path)!r}, "
@@ -852,19 +847,19 @@ def test_load_code_from_file_details_uses_erlab_io_loader_syntax(
     )
 
 
-def test_load_code_from_file_details_uses_stable_file_selectors(
+def test_file_load_code_uses_stable_file_selectors(
     tmp_path: pathlib.Path,
 ) -> None:
     file_path = tmp_path / "scan.h5"
 
-    dataset_code = _load_code_from_file_details(
+    dataset_code = _load_source_details_from_file(
         file_path,
         (
             xr.load_dataset,
             {"engine": "h5netcdf"},
             FileDataSelection(kind="dataset_variable", value="second"),
         ),
-    )
+    ).load_code
     assert dataset_code == (
         "import xarray\n\n"
         f'data = xarray.load_dataset({str(file_path)!r}, engine="h5netcdf")'
@@ -872,14 +867,14 @@ def test_load_code_from_file_details_uses_stable_file_selectors(
     )
     assert "_parse_input" not in dataset_code
 
-    datatree_code = _load_code_from_file_details(
+    datatree_code = _load_source_details_from_file(
         file_path,
         (
             xr.load_datatree,
             {"engine": "h5netcdf"},
             FileDataSelection(kind="datatree_variable", value=("/diag", "image")),
         ),
-    )
+    ).load_code
     assert datatree_code == (
         "import xarray\n\n"
         f'data = xarray.load_datatree({str(file_path)!r}, engine="h5netcdf")'
@@ -887,7 +882,7 @@ def test_load_code_from_file_details_uses_stable_file_selectors(
     )
     assert "_parse_input" not in datatree_code
 
-    keyed_datatree_code = _load_code_from_file_details(
+    keyed_datatree_code = _load_source_details_from_file(
         file_path,
         (
             xr.load_datatree,
@@ -897,12 +892,12 @@ def test_load_code_from_file_details_uses_stable_file_selectors(
                 value=("/diag", 1),
             ),
         ),
-    )
+    ).load_code
     assert keyed_datatree_code is not None
     assert "['/diag'].dataset[1]" in keyed_datatree_code
 
 
-def test_load_code_from_file_details_uses_public_merlin_bcs_import(
+def test_file_load_code_uses_public_merlin_bcs_import(
     tmp_path: pathlib.Path,
 ) -> None:
     from erlab.io.plugins.merlin import load_bcs
@@ -910,7 +905,9 @@ def test_load_code_from_file_details_uses_public_merlin_bcs_import(
     dataarray_selection = FileDataSelection(kind="dataarray")
     file_path = tmp_path / "scan.txt"
 
-    code = _load_code_from_file_details(file_path, (load_bcs, {}, dataarray_selection))
+    code = _load_source_details_from_file(
+        file_path, (load_bcs, {}, dataarray_selection)
+    ).load_code
 
     assert code == (
         "import erlab.io.plugins.merlin\n\n"
@@ -919,42 +916,44 @@ def test_load_code_from_file_details_uses_public_merlin_bcs_import(
     assert "_merlin_bcs" not in code
 
 
-def test_load_code_from_file_details_prefers_scan_number_for_erlab_loader(
+def test_file_load_code_prefers_scan_number_for_erlab_loader(
     example_loader,
     example_data_dir: pathlib.Path,
 ) -> None:
     file_path = example_data_dir / "data_002.h5"
     dataarray_selection = FileDataSelection(kind="dataarray")
-    code = _load_code_from_file_details(file_path, ("example", {}, dataarray_selection))
+    code = _load_source_details_from_file(
+        file_path, ("example", {}, dataarray_selection)
+    ).load_code
     assert code == (
         "erlab.io.set_loader('example')\n"
         f"data = erlab.io.load(2, data_dir={str(example_data_dir)!r})"
     )
 
-    multi_file_code = _load_code_from_file_details(
+    multi_file_code = _load_source_details_from_file(
         example_data_dir / "data_001_S001.h5", ("example", {}, dataarray_selection)
-    )
+    ).load_code
     assert multi_file_code == (
         "erlab.io.set_loader('example')\n"
         f"data = erlab.io.load(1, data_dir={str(example_data_dir)!r})"
     )
 
-    single_file_code = _load_code_from_file_details(
+    single_file_code = _load_source_details_from_file(
         file_path, ("example", {"single": True}, dataarray_selection)
-    )
+    ).load_code
     assert single_file_code == (
         "erlab.io.set_loader('example')\n"
         f"data = erlab.io.load({str(file_path)!r}, single=True)"
     )
 
-    extension_code = _load_code_from_file_details(
+    extension_code = _load_source_details_from_file(
         file_path,
         (
             "example",
             {"loader_extensions": {"additional_coords": {"gui_extra": 7.0}}},
             dataarray_selection,
         ),
-    )
+    ).load_code
     assert extension_code == (
         "erlab.io.set_loader('example')\n"
         f"data = erlab.io.load(2, data_dir={str(example_data_dir)!r}, "
@@ -962,9 +961,9 @@ def test_load_code_from_file_details_prefers_scan_number_for_erlab_loader(
     )
 
     del example_loader
-    bound_loader_code = _load_code_from_file_details(
+    bound_loader_code = _load_source_details_from_file(
         file_path, (erlab.io.loaders["example"].load, {}, dataarray_selection)
-    )
+    ).load_code
     assert bound_loader_code == code
 
 
@@ -1011,14 +1010,14 @@ def test_spreadsheet_metadata_loader_kwargs_roundtrip_and_code(
         {"metadata": source},
         {"metadata": source, "file_number": 42},
     ):
-        code = _load_code_from_file_details(
+        code = _load_source_details_from_file(
             file_path,
             (
                 "example",
                 kwargs,
                 FileDataSelection(kind="dataarray"),
             ),
-        )
+        ).load_code
         if code is None:
             raise RuntimeError("Spreadsheet metadata load code was not generated")
         exec(code, namespace)  # noqa: S102

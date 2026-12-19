@@ -35,7 +35,7 @@ import warnings
 import weakref
 import webbrowser
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import numpy.typing as npt
@@ -101,6 +101,12 @@ if typing.TYPE_CHECKING:
     import varname
     from pyqtgraph.GraphicsScene.mouseEvents import MouseDragEvent
 
+    from erlab._provenance._model import (
+        ScriptInput,
+        ToolProvenanceOperation,
+        ToolProvenanceSpec,
+    )
+    from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._code_trust._core import (
         CodeTrustEntry,
@@ -108,11 +114,6 @@ if typing.TYPE_CHECKING:
         CodeTrustManifest,
     )
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
-    from erlab.interactive.imagetool._provenance._model import (
-        ScriptInput,
-        ToolProvenanceOperation,
-        ToolProvenanceSpec,
-    )
 else:
     import lazy_loader as _lazy
 
@@ -1375,7 +1376,7 @@ class _ToolSourceUpdateDialog(MessageDialog):
         self,
         parent: QtWidgets.QWidget | None,
         *,
-        state: typing.Literal["fresh", "stale", "unavailable"],
+        state: typing.Literal["fresh", "stale", "unavailable", "missing_result"],
         auto_update: bool,
     ) -> None:
         if state == "stale":
@@ -1383,6 +1384,13 @@ class _ToolSourceUpdateDialog(MessageDialog):
             informative_text = (
                 "The ImageTool or tool that created this item has changed. Update "
                 "now to use the latest compatible data."
+            )
+            icon_pixmap = QtWidgets.QStyle.StandardPixmap.SP_MessageBoxInformation
+        elif state == "missing_result":
+            text = "The parent tool has no result to use."
+            informative_text = (
+                "Run the calculation in the parent tool before updating this "
+                "ImageTool. You can still use the displayed data."
             )
             icon_pixmap = QtWidgets.QStyle.StandardPixmap.SP_MessageBoxInformation
         elif state == "unavailable":
@@ -1853,11 +1861,70 @@ def save_fit_ui(
         )
 
 
+def _review_external_code(
+    parent: QtWidgets.QWidget,
+    manifest: CodeTrustManifest,
+    *,
+    document_name: str,
+    object_name: str,
+    window_title: str,
+) -> object | None:
+    """Review one external candidate without changing the open document."""
+    candidate_trust = approve_document_trust(
+        external_document_trust(manifest), manifest
+    )
+    _trust, capability = issue_execution_capability(candidate_trust, manifest.entries)
+    if not confirm_code_trust(
+        parent,
+        manifest,
+        document_name=document_name,
+        object_name=object_name,
+        window_title=window_title,
+    ):
+        return None
+    return capability
+
+
+def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset | None:
+    from erlab.interactive._fit_code_trust import lmfit_result_code_entry
+
+    # Read once so replacing the file during review cannot change what runs.
+    payload = path.read_bytes()
+    try:
+        saved = xr.open_dataset(io.BytesIO(payload), engine="h5netcdf")
+    except (OSError, ValueError):
+        # Convert older NetCDF files before inspecting any serialized result.
+        with xr.open_dataset(io.BytesIO(payload)) as legacy:
+            payload = _fit_dataset_to_blob(legacy).tobytes()
+        saved = xr.open_dataset(io.BytesIO(payload), engine="h5netcdf")
+    with saved:
+        if not any(str(name).endswith("modelfit_results") for name in saved.data_vars):
+            return saved.load()
+
+    entry = lmfit_result_code_entry(
+        payload, feature="erlab.provenance.lmfit-result", location="fit-result"
+    )
+    if entry is not None:
+        capability = _review_external_code(
+            parent,
+            create_manifest("erlab.fit-result-file", 1, (entry,)),
+            document_name="lmfit result file",
+            object_name="fit_result_file_code_trust_review_dialog",
+            window_title="Review lmfit Result File",
+        )
+        if not execution_capability_allows(capability, (entry,)):
+            return None
+    return _deserialize_fit_dataset_blob(np.frombuffer(payload, dtype=np.uint8))
+
+
 def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None:
     """Load a fit result from a file.
 
-    When called, a file dialog is opened to select the file to load. The fit result is
-    loaded from the selected file using :func:`xarray_lmfit.load_fit`.
+    Select a file saved with :func:`xarray_lmfit.save_fit`.
+
+    .. versionchanged:: 3.31.0
+       The dialog asks for approval before loading a fit that contains stored
+       Python code. Approve the file only if you trust its source.
 
     Parameters
     ----------
@@ -1867,8 +1934,8 @@ def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None
     Returns
     -------
     result : xr.Dataset or None
-        The loaded fit result. Returns None if no file was selected or if the file could
-        not be loaded.
+        The loaded fit result. Returns None if you cancel either dialog or if the
+        file cannot be loaded.
 
     """
     dialog = QtWidgets.QFileDialog(parent)
@@ -1880,14 +1947,8 @@ def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None
     if dialog.exec():
         file_name: str = dialog.selectedFiles()[0]
 
-        import xarray_lmfit
-
         try:
-            try:
-                return xarray_lmfit.load_fit(file_name, engine="h5netcdf")
-            except Exception:
-                return xarray_lmfit.load_fit(file_name)
-
+            return _load_fit_file(dialog, pathlib.Path(file_name))
         except Exception:
             erlab.interactive.utils.MessageDialog.critical(
                 None,
@@ -3495,10 +3556,21 @@ class ToolScriptProvenanceDefinition:
 
 @dataclass(frozen=True)
 class ToolImageOutputDefinition:
-    """Definition for a manager-tracked ImageTool output exposed by a ToolWindow."""
+    """Definition for a manager-tracked ImageTool output exposed by a ToolWindow.
+
+    Set `result_key` to the saved name of an accepted array. The data method
+    must return that array without recalculating it, or `None` before acceptance.
+    Set `additional_result` for other arrays from the same calculation. Leave
+    `result_key` unset for a view or a calculation performed on demand.
+
+    .. versionchanged:: 3.31.0
+       Added `result_key` and `additional_result` for accepted arrays.
+    """
 
     data_method: str
     provenance: ToolScriptProvenanceDefinition | None = None
+    result_key: str | None = None
+    additional_result: bool = False
 
 
 def _normalize_tool_output_id(output_id: str | enum.Enum) -> str:
@@ -3509,6 +3581,45 @@ def _normalize_tool_output_id(output_id: str | enum.Enum) -> str:
     if not output_id:
         raise ValueError("output_id must not be empty")
     return output_id
+
+
+@dataclass(frozen=True)
+class _StagedToolPreview:
+    """A computed preview that the graph can install or discard."""
+
+    data: xr.DataArray
+    operations: tuple[ToolProvenanceOperation, ...]
+    settings: ExecutionSettings
+    install: Callable[[contextlib.ExitStack], None]
+
+
+@dataclass(frozen=True)
+class _ToolPreview:
+    """An accepted calculation shared by the named outputs of one tool."""
+
+    data: xr.DataArray
+    settings: ExecutionSettings
+    spec: ToolProvenanceSpec | None
+    retain: bool = False
+    outputs: Mapping[str, _ToolPreview] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for output in self.outputs.values():
+            spec, other = self.spec, output.spec
+            if output.settings != self.settings or (spec is None) != (other is None):
+                raise ValueError(
+                    "Tool results must share settings and replay availability"
+                )
+            if (
+                spec is not None
+                and other is not None
+                and (
+                    other.script_inputs != spec.script_inputs
+                    or other.operations[:-1] != spec.operations[:-1]
+                    or other.steps[-1].input_bindings != spec.steps[-1].input_bindings
+                )
+            ):
+                raise ValueError("Tool results must share the accepted inputs")
 
 
 @dataclass(frozen=True)
@@ -3647,6 +3758,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     manager_collection: str = "tools"
     BACKGROUND_TASK_TIMEOUT_MS: typing.ClassVar[int] = 5000
     COPY_PROVENANCE: typing.ClassVar[ToolScriptProvenanceDefinition | None] = None
+    _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = False
     IMAGE_TOOL_OUTPUTS: typing.ClassVar[
         Mapping[str | enum.Enum, ToolImageOutputDefinition]
     ] = {}
@@ -3778,13 +3890,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             Callable[[QtWidgets.QWidget], None] | None
         ) = None
         self._managed_reveal_callback: Callable[[], bool] | None = None
-        self._output_imagetool_targets: dict[str, str | QtWidgets.QWidget] = {}
+        self._standalone_outputs: dict[str, QtWidgets.QWidget] = {}
         self._plot_state_registry = ToolPlotStateRegistry(
             self,
             state_changed=self.sigStateChanged.emit,
             info_changed=self.sigInfoChanged.emit,
         )
         self._save_tool_data_references = False
+        self._save_graph_results: frozenset[str] | None = None
         self._save_tool_data_reference_node_uids: frozenset[str] | None = None
         self._save_tool_data_reference_validator: (
             Callable[[Mapping[str, typing.Any], xr.DataArray], bool] | None
@@ -4220,6 +4333,28 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             definitions[normalized_id] = definition
         return definitions
 
+    @classmethod
+    def _result_definitions(
+        cls,
+    ) -> dict[str, tuple[str | None, ToolImageOutputDefinition]]:
+        """Index accepted arrays by saved name, with None for the main revision."""
+        results: dict[str, tuple[str | None, ToolImageOutputDefinition]] = {}
+        for output_id, definition in cls._image_output_definitions().items():
+            key = definition.result_key
+            if key is None and not definition.additional_result:
+                continue
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("An accepted result needs a non-empty result_key")
+            if key in results or key == _persistence_constants.SAVED_TOOL_DATA_NAME:
+                raise ValueError(f"Duplicate or reserved result key {key!r}")
+            results[key] = (
+                output_id if definition.additional_result else None,
+                definition,
+            )
+        if results and sum(name is None for name, _ in results.values()) != 1:
+            raise ValueError("A calculation must have exactly one primary result")
+        return results
+
     def _image_output_definition(
         self, output_id: str | enum.Enum
     ) -> tuple[str, ToolImageOutputDefinition]:
@@ -4232,69 +4367,30 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             )
         return normalized_id, definition
 
-    def _output_imagetool_target_map(self) -> dict[str, str | QtWidgets.QWidget]:
-        targets = getattr(self, "_output_imagetool_targets", None)
-        if targets is None:
-            targets = {}
-            self._output_imagetool_targets = targets
-        return targets
+    def _track_standalone_output(self, key: str, tool: QtWidgets.QWidget) -> None:
+        self._standalone_outputs[key] = tool
 
-    def _clear_output_imagetool_target(self, key: str) -> None:
-        self._output_imagetool_target_map().pop(key, None)
+        def forget() -> None:
+            if self._standalone_outputs.get(key) is tool:
+                del self._standalone_outputs[key]
 
-    def _clear_output_imagetool_target_if_matches(
-        self, key: str, expected: str | QtWidgets.QWidget
-    ) -> None:
-        current = self._output_imagetool_target_map().get(key)
-        if isinstance(expected, str):
-            if current == expected:
-                self._clear_output_imagetool_target(key)
-            return
-        if current is expected:
-            self._clear_output_imagetool_target(key)
-
-    def _register_output_imagetool_target(
-        self, key: str, target: str | QtWidgets.QWidget
-    ) -> None:
-        self._output_imagetool_target_map()[key] = target
-        if isinstance(target, QtWidgets.QWidget):
-            target.destroyed.connect(
-                lambda _=None, target_key=key, widget=target: (
-                    self._clear_output_imagetool_target_if_matches(target_key, widget)
-                )
-            )
+        tool.destroyed.connect(forget)
 
     def _output_imagetool_target(self, key: str) -> str | QtWidgets.QWidget | None:
-        target = self._output_imagetool_target_map().get(key)
-        if target is None:
-            return None
-
         manager, parent_uid = self._managed_output_imagetool_parent()
+        target = self._standalone_outputs.get(key)
+        if target is not None and not qt_is_valid(target):
+            del self._standalone_outputs[key]
+            target = None
         if manager is None or parent_uid is None:
-            if isinstance(target, str):
-                self._clear_output_imagetool_target(key)
-                return None
-            if not qt_is_valid(target):
-                self._clear_output_imagetool_target(key)
-                return None
             return target
-
-        if not isinstance(target, str):
-            if qt_is_valid(target):
-                target.close()
-                target.deleteLater()
-            self._clear_output_imagetool_target(key)
-            return None
-
-        try:
-            node = manager._node_for_target(target)
-        except KeyError:
-            self._clear_output_imagetool_target(key)
-            return None
-        if not node.is_imagetool or node.parent_uid != parent_uid:
-            self._clear_output_imagetool_target(key)
-            return None
-        return target
+        if target is not None:
+            del self._standalone_outputs[key]
+            target.close()
+            target.deleteLater()
+        # A restored editor may open long after its output. The Manager tree
+        # also records hidden children that do not yet have a widget.
+        return manager._tool_graph.output_target(parent_uid, key)
 
     def current_provenance_spec(
         self, *, flush_deferred_restore: bool = True
@@ -4331,9 +4427,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self,
         operations: ToolProvenanceOperation | Sequence[ToolProvenanceOperation] | None,
     ) -> tuple[ToolProvenanceOperation, ...]:
-        from erlab.interactive.imagetool._provenance._model import (
-            ToolProvenanceOperation,
-        )
+        from erlab._provenance._model import ToolProvenanceOperation
 
         if operations is None:
             return ()
@@ -4352,10 +4446,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         script_inputs: Sequence[ScriptInput] = (),
         primary_input: str | None = None,
     ) -> ToolProvenanceSpec | None:
-        from erlab.interactive.imagetool._provenance._model import script
-        from erlab.interactive.imagetool._provenance._operations import (
-            ScriptCodeOperation,
-        )
+        from erlab._provenance._model import script
+        from erlab._provenance._operations import ScriptCodeOperation
 
         operations: tuple[
             ToolProvenanceOperation,
@@ -4587,6 +4679,103 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         del data, source
         return self.current_provenance_spec()
 
+    def _accepted_result_settings(self) -> ExecutionSettings:
+        """Return the execution settings captured when the tool computed its results."""
+        from erlab._provenance._settings import ExecutionSettings
+
+        return ExecutionSettings()
+
+    def _output_needs_calculation(self, output_id: str) -> bool:
+        """Check for a missing accepted array without running deferred work."""
+        if self._pending_input_transaction is not None or self._deferred_restore_work:
+            return False
+        definition = self._image_output_definitions().get(output_id)
+        return (
+            definition is not None
+            and definition.result_key is not None
+            and not self._accepted_result_items()
+        )
+
+    def _accepted_result_items(self) -> dict[str, xr.DataArray]:
+        """Read a completed calculation without flushing deferred plots or fits."""
+        definitions = self._result_definitions()
+        items = {}
+        for key, (_, definition) in definitions.items():
+            data = getattr(self, definition.data_method)()
+            if data is not None:
+                if not isinstance(data, xr.DataArray):
+                    raise TypeError(f"Accepted result {key!r} must be a DataArray")
+                items[key] = data
+        if items and items.keys() != definitions.keys():
+            raise ValueError("The tool has an incomplete set of accepted results")
+        return items
+
+    def _graph_input_data(self) -> xr.DataArray | None:
+        """Return the original input when only the output runs the calculation."""
+        return None
+
+    def _stage_graph_preview(
+        self, inputs: Mapping[str, xr.DataArray]
+    ) -> _StagedToolPreview | None:
+        """Calculate a preview from planned inputs without changing the editor."""
+        return None
+
+    def _graph_preview(self) -> _ToolPreview | None:
+        """Return the accepted data, its settings and its recipe, if reproducible."""
+        source = self._graph_input_data()
+        if source is not None:
+            from erlab._provenance._model import _SourceViewOperation, script
+
+            view = _SourceViewOperation(source_kind="full_data")
+            return _ToolPreview(
+                source,
+                self._accepted_result_settings(),
+                script(
+                    view,
+                    start_label=view.derivation_label(),
+                    active_name="derived",
+                    script_inputs=self.script_inputs,
+                    primary_input=self.primary_input,
+                ),
+            )
+        items = self._accepted_result_items()
+        if not items:
+            return None
+        settings = self._accepted_result_settings()
+        outputs = {}
+        for key, (output_id, definition) in self._result_definitions().items():
+            data = items[key]
+            spec = self._resolve_script_provenance(
+                definition.provenance, data=data, flush_deferred_restore=False
+            )
+            preview = _ToolPreview(data, settings, spec, retain=True)
+            if output_id is None:
+                primary = preview
+            else:
+                outputs[output_id] = preview
+        return replace(primary, outputs=outputs)
+
+    def _graph_output_name(self, output_id: str) -> str | None:
+        """Return a specific variable name for a calculated output."""
+        return None
+
+    def _graph_output_operations(
+        self, output_id: str
+    ) -> tuple[ToolProvenanceOperation, ...] | None:
+        """Return steps that track editor settings, or None for a fixed view."""
+        return None
+
+    def _graph_output_inputs(self, output_id: str) -> Mapping[str, str]:
+        """Map additional operation inputs to the editor's named input arrays."""
+        return {}
+
+    def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
+        """Open the accepted array directly unless the tool selects a subset."""
+        from erlab._provenance._model import _SourceViewOperation
+
+        self._image_output_definition(output_id)
+        return _SourceViewOperation(source_kind="full_data")
+
     def _copy_provenance_code(
         self,
         spec: ToolProvenanceSpec | None,
@@ -4604,6 +4793,16 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 self.COPY_PROVENANCE,
             )
         )
+
+    _output_settings_changing = False
+
+    def _notify_output_settings_changed(self) -> None:
+        """Update live output recipes without publishing a new input or fit."""
+        self._output_settings_changing = True
+        try:
+            self._notify_data_changed()
+        finally:
+            self._output_settings_changing = False
 
     def _notify_data_changed(self) -> None:
         """Notify manager-facing listeners that displayed tool data has changed."""
@@ -4642,19 +4841,32 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _launch_output_imagetool(
         self,
-        data: xr.DataArray,
+        data: xr.DataArray | None = None,
         *,
         output_id: str | enum.Enum,
     ) -> erlab.interactive.imagetool.ImageTool | None:
         """Open or refresh a manager-tracked child ImageTool for a declared output."""
         self._flush_restore_work()
-        normalized_output_id, _ = self._image_output_definition(output_id)
+        normalized_output_id, definition = self._image_output_definition(output_id)
+        if definition.result_key is not None:
+            if data is not None:
+                raise ValueError(
+                    "Open an accepted result by output_id without passing data"
+                )
+            if not self._accepted_result_items():
+                return None
+        elif data is None and self._result_definitions():
+            # An on-demand output of the same editor has its own data method.
+            # Following the main revision here would show the wrong array.
+            data = self.output_imagetool_data(normalized_output_id)
+            if data is None:
+                return None
         return self._open_output_imagetool(
             data,
             output_id=normalized_output_id,
-            provenance_spec=self.output_imagetool_provenance(
-                normalized_output_id, data
-            ),
+            provenance_spec=None
+            if data is None
+            else self.output_imagetool_provenance(normalized_output_id, data),
             prompt_on_reuse=True,
         )
 
@@ -4681,13 +4893,24 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _open_output_imagetool(
         self,
-        data: xr.DataArray,
+        data: xr.DataArray | None,
         *,
         output_id: str | None,
         provenance_spec: (ToolProvenanceSpec | None),
         prompt_on_reuse: bool,
     ) -> erlab.interactive.imagetool.ImageTool | None:
         manager, parent_uid = self._managed_output_imagetool_parent()
+        if data is None:
+            if output_id is None:
+                raise ValueError("A detached ImageTool needs an array.")
+            if manager is not None and parent_uid is not None:
+                return self._open_graph_output(
+                    manager, parent_uid, output_id, prompt_on_reuse=prompt_on_reuse
+                )
+            data = self.output_imagetool_data(output_id)
+            if data is None:
+                return None
+            provenance_spec = self.output_imagetool_provenance(output_id, data)
         provenance_trust: _DocumentTrust | None = None
         if manager is None or parent_uid is None:
             manifest = self._current_code_trust_manifest()
@@ -4743,12 +4966,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 return None
             tool.set_provenance_spec(provenance_spec, _code_trust=provenance_trust)
             tool.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
-            self._register_output_imagetool_target(output_id, tool)
+            self._track_standalone_output(output_id, tool)
             activate_window(tool)
             return tool
 
         if isinstance(existing_target, str):
-            node = manager._child_node(existing_target)
             action = (
                 self._prompt_existing_output_imagetool()
                 if prompt_on_reuse
@@ -4757,6 +4979,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             if action == "cancel":
                 return None
             if action == "update":
+                node = manager._child_node(existing_target)
                 node.revision_id_for_role("source")
                 with node._suspend_snapshot_updates():
                     node.set_output_binding(
@@ -4777,8 +5000,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
             return None
         tool.set_provenance_spec(provenance_spec)
-
-        child_uid = manager.add_imagetool_child(
+        manager.add_imagetool_child(
             tool,
             parent_uid,
             show=True,
@@ -4788,12 +5010,43 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             source_state=output_source_state,
             output_id=output_id,
         )
-        self._register_output_imagetool_target(output_id, child_uid)
-        tool.destroyed.connect(
-            lambda _=None, target_output_id=output_id, uid=child_uid: (
-                self._clear_output_imagetool_target_if_matches(target_output_id, uid)
+        return tool
+
+    def _open_graph_output(
+        self,
+        manager: erlab.interactive.imagetool.manager.ImageToolManager,
+        parent_uid: str,
+        output_id: str,
+        *,
+        prompt_on_reuse: bool,
+    ) -> erlab.interactive.imagetool.ImageTool | None:
+        target = self._output_imagetool_target(output_id)
+        existing = None
+        if isinstance(target, str):
+            action = (
+                self._prompt_existing_output_imagetool()
+                if prompt_on_reuse
+                else "update"
             )
-        )
+            if action == "cancel":
+                return None
+            if action == "update":
+                existing = target
+        try:
+            uid = manager._operations.submit_tool_output(
+                parent_uid, output_id, existing
+            )
+        except Exception as exc:
+            MessageDialog.critical(
+                self,
+                "Cannot Open Result",
+                str(exc),
+                "Check the tool input and calculation settings, then try again.",
+            )
+            return None
+        tool = manager.get_imagetool(uid)
+        if existing is not None:
+            manager.show_childtool(uid)
         return tool
 
     @property
@@ -4880,7 +5133,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         state: typing.Literal["fresh", "stale", "unavailable"] = "fresh",
     ) -> None:
         """Set the fixed named input bindings for this tool."""
-        from erlab.interactive.imagetool._provenance._model import ScriptInput
+        from erlab._provenance._model import ScriptInput
 
         provided = tuple(script_inputs)
         if any(not isinstance(item, ScriptInput) for item in provided):
@@ -4913,11 +5166,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         elif primary_input is not None:
             raise ValueError("primary_input requires at least one script input")
 
+        # Restoring the accepted inputs can still discard a pending result.
+        changed = (
+            self._pending_input_transaction is not None
+            or normalized != self._script_inputs
+            or primary_input != self._primary_input
+        )
         self._discard_input_transaction()
         self._source_refresh_rerun_requested = False
-        changed = (
-            normalized != self._script_inputs or primary_input != self._primary_input
-        )
         with self._coalesce_provenance_changes():
             self._script_inputs = normalized
             self._primary_input = primary_input
@@ -5433,9 +5689,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _canonical_saved_script_inputs(
         script_inputs: Sequence[ScriptInput],
     ) -> tuple[ScriptInput, ...]:
-        from erlab.interactive.imagetool._provenance._model import (
-            _normalize_legacy_script_input,
-        )
+        from erlab._provenance._model import _normalize_legacy_script_input
 
         return tuple(_normalize_legacy_script_input(item) for item in script_inputs)
 
@@ -5516,8 +5770,25 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return
 
     def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
-        """Return named data artifacts that belong to this saved tool window."""
+        """Return inputs and editor data. Declared results are included separately."""
         return {_persistence_constants.SAVED_TOOL_DATA_NAME: self.tool_data}
+
+    @typing.final
+    def _all_persistence_data_items(self) -> Mapping[str, xr.DataArray]:
+        """Collect the same arrays for serialization, Save As and rollback."""
+        items = self._persistence_data_items()
+        results = self._accepted_result_items()
+        if (
+            self._save_graph_results is not None
+            and results.keys() != self._save_graph_results
+        ):
+            raise ValueError("The tool results do not match the workspace checkpoints")
+        if not results:
+            return items
+        reserved = set(items).union(self._persistence_input_item_keys().values())
+        if conflicts := results.keys() & reserved:
+            raise ValueError(f"Tool data conflicts with result key {min(conflicts)!r}")
+        return {**items, **results}
 
     def _persistence_reference_node_uids(self) -> frozenset[str]:
         """Return manager node UIDs that saved data references may point to."""
@@ -5611,8 +5882,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         reference_validator: (
             Callable[[Mapping[str, typing.Any], xr.DataArray], bool] | None
         ) = None,
+        graph_results: frozenset[str] | None = None,
     ) -> Iterator[None]:
         """Temporarily prefer manager references over embedded data payloads."""
+        previous_graph_results = self._save_graph_results
+        self._save_graph_results = graph_results
         previous_enabled = self._save_tool_data_references
         previous_uids = self._save_tool_data_reference_node_uids
         previous_validator = self._save_tool_data_reference_validator
@@ -5624,6 +5898,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         try:
             yield
         finally:
+            self._save_graph_results = previous_graph_results
             self._save_tool_data_references = previous_enabled
             self._save_tool_data_reference_node_uids = previous_uids
             self._save_tool_data_reference_validator = previous_validator
@@ -5686,7 +5961,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         authorization: object | None = None,
     ) -> xr.DataArray:
         """Apply the optional canonical transform stored on a data reference."""
-        from erlab.interactive.imagetool._provenance._model import (
+        from erlab._provenance._model import (
             parse_tool_provenance_spec,
             require_live_source_spec,
         )
@@ -5703,6 +5978,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _reference_saved_tool_data(
         self, variable_name: str, data: xr.DataArray
     ) -> dict[str, typing.Any] | None:
+        if self._save_graph_results and variable_name in self._save_graph_results:
+            # Resolve through this editor's graph entry. The workspace can
+            # rebase both window and revision IDs when it is imported.
+            return {"kind": "graph_result"}
         payload = self._tool_data_reference_payload(variable_name, data)
         if payload is None:
             return None
@@ -5714,10 +5993,15 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         validator = self._save_tool_data_reference_validator
         if validator is not None and not validator(payload, data):
             return None
+        if kind == "manager_node" and "input_name" in payload:
+            # Validation looks up approval by script input name. The saved
+            # reference uses the data item key for that lookup.
+            payload = payload.copy()
+            del payload["input_name"]
         return payload
 
     def _saved_tool_data_dataset(self) -> xr.Dataset:
-        data_items = self._persistence_data_items()
+        data_items = self._all_persistence_data_items()
         required_items = {_persistence_constants.SAVED_TOOL_DATA_NAME}
         required_items.update(self._persistence_input_item_keys().values())
         missing_items = required_items.difference(data_items)
@@ -5814,15 +6098,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         source_parent_data: xr.DataArray | None = None,
     ) -> tuple[tuple[ScriptInput, ...], str | None]:
         """Decode canonical inputs and the released unary metadata format."""
-        from erlab.interactive.imagetool._provenance._model import (
+        from erlab._provenance._model import (
             ScriptInput,
             parse_script_inputs,
             parse_tool_provenance_spec,
             require_live_source_spec,
         )
-        from erlab.interactive.imagetool._provenance._operations import (
-            ImageToolSelectionSourceBinding,
-        )
+        from erlab._provenance._operations import ImageToolSelectionSourceBinding
 
         def _legacy_value(name: str, decode: Callable[[typing.Any], typing.Any]):
             raw_value = attrs.get(name)
@@ -5988,12 +6270,27 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             Callable[[Iterable[CodeTrustEntry]], tuple[CodeTrustEntry, ...]] | None
         ) = None,
     ) -> xr.DataArray:
-        from erlab.interactive.imagetool._provenance._model import (
+        from erlab._provenance._model import (
             parse_tool_provenance_spec,
             require_live_source_spec,
         )
 
         kind = reference.get("kind")
+        if kind == "graph_result":
+            definitions = cls._result_definitions()
+            if variable_name not in definitions:
+                raise ValueError(f"Unknown saved tool result {variable_name!r}")
+            output_id, _ = definitions[variable_name]
+            result = (
+                None
+                if reference_resolver is None
+                else reference_resolver({"kind": kind, "output_id": output_id})
+            )
+            if result is None:
+                raise _MissingSavedToolDataReferenceError(
+                    f"Saved tool result {variable_name!r} has no workspace checkpoint"
+                )
+            return result
         if kind == "parent_source":
             if source_parent_data is None:
                 raise _MissingSavedToolDataReferenceError(
@@ -6683,7 +6980,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         cls,
         references: Mapping[str, Mapping[str, typing.Any]],
     ) -> Iterable[CodeTrustEntry]:
-        from erlab.interactive.imagetool._provenance._model import (
+        from erlab._provenance._model import (
             parse_tool_provenance_spec,
             require_live_source_spec,
         )
@@ -6861,21 +7158,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._CODE_TRUST_POLICY_VERSION,
             resolved_entries,
         )
-        candidate_trust = approve_document_trust(
-            external_document_trust(manifest), manifest
-        )
-        _trust, capability = issue_execution_capability(
-            candidate_trust, resolved_entries
-        )
-        if not confirm_code_trust(
+        return _review_external_code(
             self,
             manifest,
             document_name=document_name,
             object_name=object_name,
             window_title=window_title,
-        ):
-            return None
-        return capability
+        )
 
     def _issue_code_execution_capability(
         self,

@@ -18,21 +18,20 @@ import unicodedata
 import uuid
 import weakref
 
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     public_data,
-    rebase_script_input_node_uids,
     script,
     to_replay_provenance_spec,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     IselOperation,
     QSelAggregationOperation,
     QSelOperation,
 )
+from erlab.interactive import _persistence_constants
 
 # Matplotlib's Qt backend should see the qtpy-selected binding first.
 # isort: off
@@ -59,7 +58,6 @@ from erlab.interactive._figurecomposer._defaults import (
     figure_options_context,
 )
 from erlab.interactive._figurecomposer._exceptions import FigureComposerInputError
-from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
 from erlab.interactive._figurecomposer._model._axes import (
     _all_axes,
     _axes_expression_value,
@@ -88,7 +86,6 @@ from erlab.interactive._figurecomposer._model._sources import (
     _default_plot_operation,
     _default_setup_for_data,
     _selected_data,
-    _source_display_label,
     _source_has_selection,
     _source_name,
     _source_selection,
@@ -156,10 +153,8 @@ from erlab.interactive._figurecomposer._source_storage import (
 )
 from erlab.interactive._figurecomposer._sources import (
     ArraySourcePayload,
-    EncodedSourcePayload,
     OpaqueSourcePayload,
     _is_array_source_payload,
-    decode_source_payload,
     duplicate_source_payload,
     source_payload_kind,
     source_spec_for_kind,
@@ -218,6 +213,7 @@ if typing.TYPE_CHECKING:
 
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 
+    from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
     from erlab.interactive._options import OptionDialog
     from erlab.interactive._options.schema import AppOptions
 
@@ -356,16 +352,17 @@ def _step_clipboard_payload(
             FigureOperationState.model_validate(item) for item in raw_operations
         )
         sources = tuple(FigureSourceState.model_validate(item) for item in raw_sources)
-        live_payloads = getattr(mime, "figure_composer_source_payloads", None)
-        if live_payloads is not None:
+        if payload["version"] == 1:
+            source_payloads = _v1_clipboard_source_payloads(mime)
+        elif (
+            live_payloads := getattr(mime, "figure_composer_source_payloads", None)
+        ) is not None:
             if not isinstance(live_payloads, dict):
                 return None
             source_payloads = {
                 name: duplicate_source_payload(value)
                 for name, value in live_payloads.items()
             }
-        elif payload.get("version") == 1:
-            source_payloads = _legacy_clipboard_source_payloads(mime, payload)
         else:
             source_payloads = decode_source_bundle(
                 payload["source_manifest"], {}, skip_missing_arrays=True
@@ -390,27 +387,15 @@ def _removed_axes_status_text(count: int, layout: str) -> str:
     return f"{_target_axes_count_text(count)} {verb} removed by the {layout}."
 
 
-def _legacy_clipboard_source_payloads(
-    mime: QtCore.QMimeData, payload: Mapping[str, typing.Any]
-) -> dict[str, object]:
+def _v1_clipboard_source_payloads(mime: QtCore.QMimeData) -> dict[str, object]:
+    # ERLabPy 3.27 copied only arrays and their selection bases.
     arrays = getattr(mime, "figure_composer_source_data", {})
     bases = getattr(mime, "figure_composer_selection_base_data", {})
-    snapshots = getattr(mime, "figure_composer_fit_source_data", None)
     if not isinstance(arrays, dict) or not isinstance(bases, dict):
-        raise TypeError("Invalid legacy array source clipboard payload.")
-    restored: dict[str, object] = {
+        raise TypeError("Invalid array source clipboard payload.")
+    return {
         name: ArraySourcePayload(data, bases.get(name)) for name, data in arrays.items()
     }
-    if snapshots is not None:
-        if not isinstance(snapshots, dict) or not all(
-            isinstance(value, FigureFitSourceSnapshot) for value in snapshots.values()
-        ):
-            raise ValueError("Invalid legacy fit source clipboard payload.")
-        restored.update(snapshots)
-    else:
-        for name, value in payload.get("fit_sources", {}).items():
-            restored[name] = decode_source_payload("fit", EncodedSourcePayload(value))
-    return restored
 
 
 class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
@@ -428,17 +413,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
     def _code_trust_entries_from_status(cls, status: FigureRecipeState):
         return figure_code_trust_entries(status, location_prefix="figure")
 
-    @classmethod
-    def _fit_sources_from_saved_dataset(
-        cls, ds: xr.Dataset
-    ) -> dict[str, FigureFitSourceSnapshot]:
-        return {
-            name: FigureFitSourceSnapshot.from_payload(payload)
-            for name, payload in json.loads(
-                ds.attrs.get("figure_composer_fit_sources", "{}")
-            ).items()
-        }
-
     def _code_trust_payload_entries(self):
         from erlab.interactive._figurecomposer._trust import figure_source_entries
 
@@ -450,34 +424,33 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
     def _code_trust_payload_entries_from_saved_dataset(cls, ds: xr.Dataset):
         from erlab.interactive._figurecomposer._trust import figure_source_entries
 
-        if _SOURCE_MANIFEST_ATTR in ds.attrs:
-            manifest = json.loads(ds.attrs[_SOURCE_MANIFEST_ATTR])
-            references = cls._saved_tool_data_references(ds)
-            native_slots: set[str] = set()
-            for entry in manifest.get("sources", {}).values():
-                try:
-                    spec = source_spec_for_kind(entry["kind"])
-                except KeyError:
-                    continue
-                if spec.trust_entries is not None:
-                    native_slots.update(entry.get("arrays", {}).values())
-            if native_slots.intersection(references):
-                raise ValueError("Executable source data must be stored in the figure.")
-            arrays = cls._tool_data_items_from_dataset(
-                ds,
-                source_parent_data=None,
-                reference_resolver=None,
-                variable_names=native_slots,
-            )
-            if native_slots.difference(arrays):
-                raise ValueError("Executable source data is missing from the figure.")
-            payloads = decode_source_bundle(
-                manifest,
-                arrays,
-                skip_missing_arrays=True,
-            )
-        else:
-            payloads = cls._fit_sources_from_saved_dataset(ds)
+        if _SOURCE_MANIFEST_ATTR not in ds.attrs:
+            return ()
+        manifest = json.loads(ds.attrs[_SOURCE_MANIFEST_ATTR])
+        references = cls._saved_tool_data_references(ds)
+        native_slots: set[str] = set()
+        for entry in manifest.get("sources", {}).values():
+            try:
+                spec = source_spec_for_kind(entry["kind"])
+            except KeyError:
+                continue
+            if spec.trust_entries is not None:
+                native_slots.update(entry.get("arrays", {}).values())
+        if native_slots.intersection(references):
+            raise ValueError("Executable source data must be stored in the figure.")
+        arrays = cls._tool_data_items_from_dataset(
+            ds,
+            source_parent_data=None,
+            reference_resolver=None,
+            variable_names=native_slots,
+        )
+        if native_slots.difference(arrays):
+            raise ValueError("Executable source data is missing from the figure.")
+        payloads = decode_source_bundle(
+            manifest,
+            arrays,
+            skip_missing_arrays=True,
+        )
         return figure_source_entries(payloads, location_prefix="figure")
 
     def _code_trust_changed(self) -> None:
@@ -1879,9 +1852,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         """Synchronize the complete source panel from document state."""
         selected_names = set(self.source_panel.selected_names())
         current_name = self.source_panel.current_name()
-        source_by_name = {
-            source.name: source for source in self._document.recipe.sources
-        }
         used_sources = self._document.sources_used_by_recipe()
         rows: list[FigureSourceRow] = []
         shown: set[str] = set()
@@ -1891,7 +1861,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             rows.append(
                 FigureSourceRow(
                     name=name,
-                    display=_source_display_label(source, name),
                     tooltip=self._source_tooltip(name),
                     data=self._document.source_data.get(name),
                     missing=not self._source_payload_available(name),
@@ -1906,10 +1875,9 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             rows.append(
                 FigureSourceRow(
                     name=name,
-                    display=_source_display_label(source_by_name.get(name), name),
                     tooltip=self._source_tooltip(name),
                     data=self._document.source_data.get(name),
-                    missing=name not in source_by_name,
+                    missing=True,
                     kind=source_payload_kind(payload),
                     payload_label=self._source_type_label(source_payload_kind(payload)),
                     used=name in used_sources,
@@ -3233,9 +3201,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             if operation.operation_id in selected_ids
         )
 
-    def _operation_duplicate_possible(self) -> bool:
-        return bool(self._selected_operation_indices())
-
     def _operation_move_possible(self, offset: int) -> bool:
         indices = self._selected_operation_indices()
         return self._document.can_move_operations(
@@ -3971,10 +3936,10 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
 
         self._update_operations_by_ids(operation_ids, update_operation)
 
-    def _source_display_name(self, name: str) -> str:
-        sources = self._document.source_by_name()
-        source = sources.get(name)
-        return _source_display_label(source, name)
+    @staticmethod
+    def _source_display_name(name: str) -> str:
+        """Use the recipe alias in source controls and plot labels."""
+        return name
 
     def _source_display_names(self, names: Sequence[str]) -> tuple[str, ...]:
         return tuple(self._source_display_name(name) for name in names)
@@ -4005,13 +3970,8 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         return tuple(lines)
 
     def _source_tooltip(self, name: str) -> str:
-        source = self._document.source_by_name().get(name)
         data = self._document.source_data.get(name)
-        metadata = (
-            source_metadata_tooltip(source, name, data)
-            if data is not None
-            else _source_display_label(source, name)
-        )
+        metadata = source_metadata_tooltip(name, data) if data is not None else name
         lines = [metadata, *self._source_detail_context_lines(name)]
         if self._source_refresh_available(name):
             lines.append("Can refresh from the linked tool")
@@ -4361,14 +4321,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         self.sigInfoChanged.emit()
         self._write_state()
 
-    @QtCore.Slot()
-    def _move_current_operation_up(self) -> None:
-        self._move_current_operation(-1)
-
-    @QtCore.Slot()
-    def _move_current_operation_down(self) -> None:
-        self._move_current_operation(1)
-
     def add_operation(self, operation: FigureOperationState) -> None:
         """Append an operation to the recipe."""
         index = self._document.append_operation(operation)
@@ -4496,14 +4448,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             else None
         )
         return result
-
-    def add_fit_sources(
-        self,
-        sources: Sequence[FigureSourceState],
-        fit_source_data: Mapping[str, FigureFitSourceSnapshot],
-    ) -> FigureSourceAddResult:
-        """Add captured fit results through the registered source lifecycle."""
-        return self.add_source_payloads(sources, fit_source_data)
 
     def add_sources(
         self,
@@ -4898,33 +4842,10 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
     def rebase_source_node_uids(self, uid_map: Mapping[str, str]) -> None:
         if not uid_map:
             return
-        changed = False
-        sources: list[FigureSourceState] = []
-        for source in self._document.recipe.sources:
-            updates: dict[str, typing.Any] = {}
-            if source.node_uid is not None and source.node_uid in uid_map:
-                updates["node_uid"] = uid_map[source.node_uid]
-            if source.provenance_spec is not None:
-                try:
-                    rebased = rebase_script_input_node_uids(
-                        source.provenance_spec, uid_map
-                    )
-                except (TypeError, ValueError):
-                    pass
-                else:
-                    provenance_spec = rebased.model_dump(mode="json")
-                    if provenance_spec != source.provenance_spec:
-                        updates["provenance_spec"] = provenance_spec
-            if updates:
-                changed = True
-                sources.append(source.model_copy(update=updates))
-            else:
-                sources.append(source)
-        if not changed:
+        recipe = self._document.recipe._rebase_sources(uid_map)
+        if recipe is self._document.recipe:
             return
-        self._document.replace_recipe(
-            self._document.recipe.model_copy(update={"sources": tuple(sources)})
-        )
+        self._document.replace_recipe(recipe)
         self.sigInfoChanged.emit()
 
     def _ensure_primary_source_data(self) -> None:
@@ -4969,7 +4890,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             return None
         payload: dict[str, typing.Any] = {
             "kind": "manager_node",
-            "source": source.name,
             "node_uid": source.node_uid,
         }
         if source.node_snapshot_token is not None:
@@ -5070,11 +4990,7 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         return frozenset(decoded)
 
     def _persistence_reference_node_uids(self) -> frozenset[str]:
-        return frozenset(
-            source.node_uid
-            for source in self._document.recipe.sources
-            if source.node_uid is not None
-        )
+        return self._document.recipe._source_node_uids()
 
     def _saved_tool_status(self) -> FigureRecipeState:
         self._flush_pending_figure_resize_history_write()
@@ -5403,14 +5319,6 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         )
 
     def _restore_persistence_payload(self, ds: xr.Dataset) -> None:
-        if _SOURCE_MANIFEST_ATTR in ds.attrs:
-            restored = decode_source_bundle(
-                json.loads(ds.attrs[_SOURCE_MANIFEST_ATTR]),
-                {},
-                skip_missing_arrays=True,
-            )
-        else:
-            restored = self._fit_sources_from_saved_dataset(ds)
         payloads = dict(self._document.source_payloads)
         for name, payload in tuple(payloads.items()):
             if _is_array_source_payload(payload) and (
@@ -5424,7 +5332,14 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
                 )
             ):
                 payloads.pop(name)
-        payloads.update(restored)
+        if _SOURCE_MANIFEST_ATTR in ds.attrs:
+            payloads.update(
+                decode_source_bundle(
+                    json.loads(ds.attrs[_SOURCE_MANIFEST_ATTR]),
+                    {},
+                    skip_missing_arrays=True,
+                )
+            )
         self._document.replace_payloads(payloads)
         self._refresh_source_list()
         self._restore_persisted_preview_cache(ds)
@@ -5893,28 +5808,3 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
             active_name="fig",
             script_inputs=script_inputs,
         )
-
-    def set_missing_sources(self, names: set[str]) -> None:
-        if not self._document.discard_source_data(names):
-            return
-        self._refresh_source_list()
-        self._update_source_section()
-        self._maybe_redraw_plot()
-        self.sigInfoChanged.emit()
-
-    def refresh_from_sources(self, source_data: Mapping[str, xr.DataArray]) -> None:
-        result = self._document.refresh_sources(source_data)
-        if result.skipped:
-            self._set_source_panel_status(
-                "Could not refresh source data for: "
-                + ", ".join(f"{name} ({detail})" for name, detail in result.skipped)
-            )
-        elif result:
-            self._set_source_panel_status(None)
-        if not result:
-            self._refresh_source_controls()
-            return
-        self._refresh_source_list()
-        self._update_source_section()
-        self._maybe_redraw_plot()
-        self.sigInfoChanged.emit()

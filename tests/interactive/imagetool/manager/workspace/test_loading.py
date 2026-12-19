@@ -2,6 +2,7 @@ import datetime
 import hashlib
 import json
 import logging
+import os
 import pathlib
 import shutil
 import subprocess
@@ -31,26 +32,39 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.plot_items as imagetool_plot_items
 import erlab.interactive.imagetool.viewer as imagetool_viewer
+from erlab._provenance import FileLoad, Follow, ProvenanceGraph
+from erlab._provenance._document import GraphDocument
+from erlab._provenance._files import _serialize_loader_kwargs
+from erlab._provenance._model import (
+    FileDataSelection,
+    FileLoadSource,
+    FileReplayCall,
+    ScriptInput,
+    ToolProvenanceSpec,
+    compose_full_provenance,
+    file_load,
+    full_data,
+    public_data,
+    script,
+    stamp_operation_group,
+)
+from erlab._provenance._operations import (
+    CoarsenOperation,
+    ExtensionRoutineOperation,
+    GaussianFilterOperation,
+    ImageToolSelectionSourceBinding,
+    IselOperation,
+    QSelAggregationOperation,
+    RenameOperation,
+    ScriptCodeOperation,
+    SortByOperation,
+    ThinOperation,
+    TransposeOperation,
+)
 from erlab.interactive import _persistence_constants
 from erlab.interactive.angle_calculator._state import AngleCalculatorState
 from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._load_source import _serialize_loader_kwargs
-from erlab.interactive.imagetool._provenance._model import (
-    FileDataSelection,
-    ScriptInput,
-    ToolProvenanceSpec,
-    compose_full_provenance,
-    full_data,
-    script,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    ExtensionRoutineOperation,
-    GaussianFilterOperation,
-    ImageToolSelectionSourceBinding,
-    RenameOperation,
-    ScriptCodeOperation,
-)
 from erlab.interactive.imagetool.manager import ImageToolManager
 from erlab.interactive.imagetool.manager._dialogs import (
     _ChooseFromDataTreeDialog,
@@ -59,7 +73,13 @@ from erlab.interactive.imagetool.manager._dialogs import (
 from erlab.interactive.imagetool.manager._extensions._models import (
     _WorkspaceScriptRequirement,
 )
-from tests.interactive.imagetool.manager.helpers import adopt_workspace_path
+from erlab.interactive.imagetool.manager._workspace._trust import (
+    current_workspace_code_trust_manifest,
+)
+from tests.interactive.imagetool.manager.helpers import (
+    adopt_workspace_path,
+    open_netcdf_scans,
+)
 from tests.interactive.imagetool.manager.workspace._support import (
     _AddedTimeChildTool,
     _current_workspace_manifest,
@@ -68,11 +88,13 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _edit_current_workspace_payload_attrs,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
+    _save_legacy_generation,
     _workspace_test_file_spec,
     _WorkspaceSweepChildTool,
     _WorkspaceSweepFigureTool,
     _WorkspaceSweepToolState,
     add_source_childtool,
+    assert_numpy_backed,
 )
 
 
@@ -162,6 +184,7 @@ def test_workspace_script_inspection_keeps_exact_verified_sources(
         },
     ]
     manifest = workspace_format._workspace_manifest_payload(
+        document=GraphDocument.capture(ProvenanceGraph()),
         root_order=[],
         nodes=[],
         erlab_version="test",
@@ -258,6 +281,7 @@ def test_workspace_script_inspection_rejects_ambiguous_filenames(
         "object_id": f"extension-source-{source_hash}",
     }
     manifest = workspace_format._workspace_manifest_payload(
+        document=GraphDocument.capture(ProvenanceGraph()),
         root_order=[],
         nodes=[],
         erlab_version="test",
@@ -371,7 +395,10 @@ def test_workspace_uid_reservation_includes_failed_requirement_nodes() -> None:
     loader._manager = types.SimpleNamespace(
         _tool_graph=types.SimpleNamespace(
             nodes={"loaded": object(), "failed": object()}
-        )
+        ),
+        _lineage_controller=types.SimpleNamespace(
+            _provenance_source_uids=lambda nodes: set()
+        ),
     )
     manifest = {
         "nodes": [
@@ -416,7 +443,10 @@ def test_workspace_reserved_uid_metadata_keeps_saved_target_mapping() -> None:
 def test_workspace_uid_reservation_validates_manifest_and_requirement_uids() -> None:
     loader = object.__new__(workspace_loading._WorkspaceLoader)
     loader._manager = types.SimpleNamespace(
-        _tool_graph=types.SimpleNamespace(nodes={"used": object()})
+        _tool_graph=types.SimpleNamespace(nodes={"used": object()}),
+        _lineage_controller=types.SimpleNamespace(
+            _provenance_source_uids=lambda nodes: set()
+        ),
     )
     requirement = _WorkspaceScriptRequirement(
         script_name="analysis.py",
@@ -2476,8 +2506,9 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
         expected_snapshot = _workspace_sweep_runtime_snapshot(manager)
         expected_data_items = _workspace_sweep_data_items(manager)
 
-        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(fname)
-        manifest = workspace_format._workspace_manifest_from_attrs(root_attrs)
+        root_attrs, generation = workspace_arrays._read_workspace_header(fname)
+        assert generation is not None
+        manifest = generation.manifest
         assert root_attrs["imagetool_workspace_schema_version"] == (
             workspace_format._current_workspace_schema_version()
         )
@@ -2528,7 +2559,6 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             "manager_node_snapshot_token",
             "manager_node_source_snapshot_token",
             "manager_node_added_at",
-            "manager_node_provenance_spec",
             "manager_node_source_input_ndim",
             "manager_node_watched_varname",
             "manager_node_watched_uid",
@@ -2540,6 +2570,7 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             "manager_node_source_state",
             "manager_node_source_auto_update",
         } <= set(root_payload)
+        assert "manager_node_provenance_spec" not in root_payload
         assert root_payload["manager_node_watched_connected"] is False
         assert root_payload["manager_node_source_input_ndim"] == root_data.ndim
         assert root_payload["itool_state"]["filter_operation"] == (
@@ -3080,6 +3111,307 @@ def test_manager_workspace_load_selection_skips_unchecked_figures(
         assert figure_uid not in manager._tool_graph.nodes
 
 
+@pytest.mark.parametrize("transformed", [False, True])
+def test_workspace_migrates_legacy_file_and_slice(
+    tmp_path, manager_context, transformed
+):
+    path = tmp_path / "scan.h5"
+    scan = xr.DataArray(
+        np.arange(24, dtype=np.float32).reshape(2, 3, 4),
+        dims=("z", "x", "y"),
+        coords={"z": [10.0, 11.0], "x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    scan.to_netcdf(path, engine="h5netcdf")
+    older = tmp_path / "older.itws"
+    saved = tmp_path / "migrated.itws"
+    steps = (
+        (TransposeOperation(dims=("z", "y", "x")), RenameOperation(name="view"))
+        if transformed
+        else ()
+    )
+    selection = IselOperation(kwargs={"z": 1})
+
+    def view(data):
+        return data.transpose("z", "y", "x").rename("view") if transformed else data
+
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        origin = _workspace_test_file_spec(path)
+        spec = origin.append_operations(*steps) if transformed else origin
+        manager.add_imagetool(
+            itool(view(scan), manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        source = manager._node_for_target(0)
+        if transformed:
+            # Store the old file input and the result in its saved axis order.
+            store = manager._provenance_revisions
+            raw = store.add(scan, origin, source_owner_uid=source.uid)
+            source.current_revision_id = store.add(
+                view(scan), spec, primary_revision_id=raw, source_owner_uid=source.uid
+            )
+        xr.testing.assert_identical(source.current_source_data(), view(scan))
+        child_uid = manager.add_imagetool_child(
+            itool(view(scan).isel(z=1), manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=public_data(selection),
+            source_auto_update=False,
+        )
+        source.hide()
+        manager._child_node(child_uid).hide()
+        # The released child repeated the generated load as Python. After
+        # migration only the structured file call is needed.
+        assert current_workspace_code_trust_manifest(manager).entries
+        manifest = _save_legacy_generation(manager, older)
+        if transformed:
+            assert any(
+                record["primary_revision_id"]
+                for record in manifest["provenance_revisions"]
+            )
+
+        # The file has already changed by the time the workspace opens.
+        changed = scan.copy(data=scan.values + 42)
+        changed.to_netcdf(path, engine="h5netcdf")
+        for workspace in (older, saved):
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            source = manager._node_for_target(0)
+            child = manager._child_node(child_uid)
+            assert child.imagetool is None
+            assert not current_workspace_code_trust_manifest(manager).entries
+            graph = manager._operations.graph
+            assert graph.has_recipe(source.uid)
+            assert graph.followed_entries(child_uid) == {source.uid}
+            assert not child.has_source_binding
+            assert not graph.entry(child_uid).auto
+            lineage = graph.recorded_lineage(graph.current_revision(child_uid))
+            assert isinstance(lineage[0].producer, FileLoad)
+            assert lineage[0].producer.call.selection.kind == "dataarray"
+            assert lineage[0].backing is None
+            assert [record.producer.operation for record in lineage[1:]] == [
+                *steps,
+                selection,
+            ]
+            xr.testing.assert_identical(graph.data(lineage[0].revision_id), scan)
+            xr.testing.assert_identical(
+                graph.data(lineage[-1].revision_id), view(scan).isel(z=1)
+            )
+            if workspace == older:
+                controller.saving._save_workspace_document(saved)
+                migrated = _current_workspace_manifest(saved)
+                assert "operation_graph" in migrated
+                # Only the graph names the operands, including the original
+                # file before Transpose and Rename.
+                for record in migrated["provenance_revisions"]:
+                    assert "primary_revision_id" not in record
+                    assert "provenance_spec" not in record
+
+        # The old file must also import alongside its migrated copy.
+        assert controller.loading._load_workspace_file(
+            older, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        copy = manager._node_for_target(1)
+        assert graph.has_recipe(copy.uid)
+        assert graph.followed_entries(copy._childtool_indices[0]) == {copy.uid}
+        graph.refresh(child_uid)
+        xr.testing.assert_identical(child.current_source_data(), view(scan).isel(z=1))
+        graph.reload(child_uid)
+        xr.testing.assert_identical(source.current_source_data(), view(changed))
+        xr.testing.assert_identical(
+            child.current_source_data(), view(changed).isel(z=1)
+        )
+        xr.testing.assert_identical(copy.current_source_data(), view(scan))
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_workspace_migrates_only_named_legacy_dataset_variable(
+    tmp_path, manager_context, named
+):
+    path = tmp_path / "multi.h5"
+    selected = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    # The saved position is ambiguous because the Dataset order can change.
+    changed = (selected + 2).rename("scan")
+    xr.Dataset({"other": selected + 100, "scan": changed}).to_netcdf(
+        path, engine="h5netcdf"
+    )
+    selection = (
+        FileDataSelection(kind="dataset_variable", value="scan")
+        if named
+        else FileDataSelection(kind="parsed_index", value=0)
+    )
+    spec = file_load(
+        start_label="Load source",
+        # The old code text alone cannot establish a structured selection.
+        seed_code=f"derived = xr.load_dataset({str(path)!r})['scan']",
+        file_load_source=FileLoadSource(
+            path=str(path),
+            loader_label="xarray.load_dataset",
+            loader_text="xarray.load_dataset",
+            kwargs_text="",
+            replay_call=FileReplayCall(
+                kind="callable",
+                target="xarray.load_dataset",
+                selection=selection,
+            ),
+        ),
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(selected, manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        controller = manager._workspace_controller
+        older = tmp_path / "older.itws"
+        _save_legacy_generation(manager, older)
+        assert controller.loading._load_workspace_file(
+            older, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source = manager._node_for_target(0)
+        graph = manager._operations.graph
+        assert graph.has_recipe(source.uid) == named
+        xr.testing.assert_identical(
+            manager.get_imagetool(0).slicer_area.displayed_data, selected
+        )
+        if named:
+            graph.reload(source.uid)
+            xr.testing.assert_identical(source.current_source_data(), changed)
+        else:
+            assert source.provenance_spec == spec
+
+
+def test_workspace_legacy_transform_without_input_keeps_saved_data(
+    tmp_path, manager_context
+):
+    path = tmp_path / "scan.h5"
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"), name="scan"
+    )
+    # The raw scan was never checkpointed. The current file cannot prove its values.
+    (scan + 10).to_netcdf(path, engine="h5netcdf")
+    spec = _workspace_test_file_spec(path).append_operations(
+        IselOperation(kwargs={"z": 1})
+    )
+    selected = scan.isel(z=1)
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(selected, manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        controller = manager._workspace_controller
+        older = tmp_path / "older.itws"
+        manifest = _save_legacy_generation(manager, older)
+        assert not manifest["provenance_revisions"]
+        assert controller.loading._load_workspace_file(
+            older, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        source = manager._node_for_target(0)
+        assert not manager._operations.graph.has_recipe(source.uid)
+        assert source.provenance_spec == spec
+        xr.testing.assert_identical(source.current_source_data(), selected)
+
+
+def test_workspace_migrates_only_fresh_explicit_parent_links(tmp_path, manager_context):
+    path = tmp_path / "scan.h5"
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"), name="scan"
+    )
+    scan.to_netcdf(path, engine="h5netcdf")
+    origin = _workspace_test_file_spec(path)
+    selection = public_data(IselOperation(kwargs={"z": 1}))
+    selected = scan.isel(z=1)
+    previous = selected.copy(data=selected.values + 100)
+    older = tmp_path / "older.itws"
+    saved = tmp_path / "migrated.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(scan, manager=False, execute=False),
+            show=False,
+            provenance_spec=origin,
+        )
+
+        def add_child(data, **kwargs):
+            return manager.add_imagetool_child(
+                itool(data, manager=False, execute=False), 0, show=False, **kwargs
+            )
+
+        # This child shares the file and tree location only.
+        placed = add_child(scan, provenance_spec=origin)
+        fresh = add_child(selected, source_spec=selection)
+        stale = add_child(previous, source_spec=selection, source_state="stale")
+        controller = manager._workspace_controller
+        manifest = _save_legacy_generation(manager, older)
+        assert not manifest["provenance_revisions"]
+
+        for workspace in (older, saved):
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            parent = manager._node_for_target(0)
+            graph = manager._operations.graph
+            assert manager._child_node(placed).parent_uid == parent.uid
+            assert not graph.followed_entries(placed)
+            assert graph.followed_entries(fresh) == {parent.uid}
+            child = manager._child_node(stale)
+            assert child.source_state == "stale"
+            assert child.source_spec == selection
+            assert not graph.has_recipe(stale)
+            xr.testing.assert_identical(child.current_source_data(), previous)
+            if workspace == older:
+                controller.saving._save_workspace_document(saved)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_workspace_keeps_unknown_operation_as_descriptive_history(
+    tmp_path, manager_context, nested
+):
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    older = tmp_path / "unknown.itws"
+    saved = tmp_path / "migrated.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        manager._node_for_target(0).hide()
+        controller = manager._workspace_controller
+        _save_legacy_generation(manager, older)
+        payload = script(
+            RenameOperation(name="scan"), start_label="Calibrated scan"
+        ).model_dump(mode="json")
+        payload["steps"][0]["operation"] = {"op": "retired_calibration"}
+        if nested:
+            history = payload
+            payload = script(
+                start_label="Saved selection",
+                root_input=ScriptInput(name="scan", follow_source=False),
+            ).model_dump(mode="json")
+            payload["root_input"]["provenance_spec"] = history
+        with _edit_current_workspace_payload_attrs(older) as attrs:
+            attrs[_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR] = json.dumps(
+                payload
+            )
+        for workspace in (older, saved):
+            assert controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            node = manager._node_for_target(0)
+            assert not manager._operations.graph.has_recipe(node.uid)
+            spec = node.provenance_spec
+            if nested:
+                spec = spec.root_input.parsed_provenance_spec()
+            assert "Calibrated scan" in spec.start_label
+            assert "retired_calibration" in spec.start_label
+            assert not spec.steps
+            assert spec.display_code() is None
+            xr.testing.assert_identical(node.current_source_data(), data)
+            if workspace == older:
+                controller.saving._save_workspace_document(saved)
+
+
 def test_manager_workspace_load_migrates_legacy_manual_title_to_data_name(
     qtbot,
     tmp_path: pathlib.Path,
@@ -3168,7 +3500,7 @@ def test_manager_load_workspace_tool_dataset_materializes_reference(
 
         assert data.chunks is not None
         assert loaded_child.tool_data.chunks is None
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded_child.tool_data)
+        assert_numpy_backed(loaded_child.tool_data)
         xr.testing.assert_identical(
             loaded_child.tool_data, data.rename("child").compute()
         )
@@ -3498,6 +3830,35 @@ def test_manager_from_h5py_workspace_falls_back_after_fast_read_error(
             fname, manifest, replace=True, mark_dirty=False
         )
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+
+
+@pytest.mark.parametrize("associate", [True, False])
+def test_unreadable_generation_does_not_open_a_legacy_tree(
+    tmp_path, manager_context, monkeypatch, associate
+):
+    path = tmp_path / "missing-body.itws"
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        store.publish({"nodes": []})
+    with h5py.File(path, "r+") as file:
+        generations = file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+        del next(iter(generations.values()))["body"]
+    damaged = path.read_bytes()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A damaged generation must not trigger a legacy tree scan")
+
+    monkeypatch.setattr(workspace_arrays, "open_workspace_datatree", unexpected)
+    with manager_context() as manager:
+        with pytest.raises(ValueError, match="no valid committed generation"):
+            manager._workspace_controller.loading._load_workspace_file(
+                path,
+                replace=associate,
+                associate=associate,
+                mark_dirty=not associate,
+                select=False,
+            )
+        assert manager.workspace_path is None
+    assert path.read_bytes() == damaged
 
 
 def test_manager_load_workspace_file_reports_generation_loader_error(
@@ -3937,6 +4298,7 @@ def test_manager_active_window_and_focus_restore_guards(
 
 def test_open_multiple_files_loads_workspace_and_reads_metadata(
     qtbot,
+    monkeypatch,
     tmp_path,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -3953,6 +4315,13 @@ def test_open_multiple_files_loads_workspace_and_reads_metadata(
 
         manager.remove_all_tools()
         qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
+        monkeypatch.setattr(
+            workspace_arrays,
+            "open_workspace_datatree",
+            lambda *args, **kwargs: pytest.fail(
+                "Opening a dropped workspace must not scan every group"
+            ),
+        )
         manager._data_ingress.open_multiple_files([fname], try_workspace=True)
 
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
@@ -3974,8 +4343,8 @@ def test_manager_workspace_import_appends_without_reassociation(
         def __init__(self, *args, **kwargs) -> None:
             choose_dialog_calls["count"] += 1
             super().__init__(*args, **kwargs)
-            first_item = self.item_for_path("0")
-            assert first_item is not None
+            first_item = self._tree_widget.topLevelItem(0)
+            assert first_item.data(0, QtCore.Qt.ItemDataRole.UserRole) == "0"
             first_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
 
         def exec(self) -> QtWidgets.QDialog.DialogCode:
@@ -4081,10 +4450,10 @@ def test_manager_workspace_selected_import_uses_manifest_fast_path(
             def __init__(self, *args, **kwargs) -> None:
                 super().__init__(*args, **kwargs)
                 self._uncheck_children()
-                for path in root_paths[1:] + figure_paths:
-                    item = self.item_for_path(path)
-                    assert item is not None
-                    item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+                for index in range(self._tree_widget.topLevelItemCount()):
+                    item = self._tree_widget.topLevelItem(index)
+                    if item.data(0, QtCore.Qt.ItemDataRole.UserRole) != root_paths[0]:
+                        item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
 
             def exec(self) -> QtWidgets.QDialog.DialogCode:
                 return QtWidgets.QDialog.DialogCode.Accepted
@@ -4281,7 +4650,7 @@ def test_manager_workspace_load_uses_h5py_fast_path(
             loader = manager._workspace_controller.loading
             assert loader.pending._materialize_pending_workspace_payload(node)
         loaded = manager.get_imagetool(0).slicer_area
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         assert not loaded.data_chunked
         assert not loaded.data_file_backed
         np.testing.assert_array_equal(loaded._data.values, data.values)
@@ -4299,7 +4668,7 @@ def test_manager_workspace_load_uses_h5py_fast_path(
         monkeypatch.setattr(store, "current_generation", _unexpected_metadata_read)
         monkeypatch.setattr(
             workspace_arrays,
-            "_read_workspace_root_attrs_h5py",
+            "_read_workspace_header",
             _unexpected_metadata_read,
         )
         monkeypatch.setattr(
@@ -4349,6 +4718,8 @@ def test_manager_h5py_workspace_load_decodes_manifest_attrs_once(
         expected_attrs = _current_workspace_payload_attrs(fname, "1")
         if attrs_mode == "missing":
             del entry["payload_attrs"]
+            # The immutable data object has no copy of the display table.
+            expected_attrs.pop("itool_window_state")
         elif attrs_mode == "empty":
             entry["payload_attrs"] = []
             expected_attrs = {}
@@ -4430,9 +4801,7 @@ def test_manager_h5py_workspace_load_defers_hidden_imagetool_refresh_and_profile
 
         fname = tmp_path / "profiled-h5py-load.itws"
         manager._workspace_controller.saving._save_workspace_document(fname)
-        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(fname)
-        _, manifest = workspace_format._workspace_file_metadata_from_attrs(root_attrs)
-        assert manifest is not None
+        manifest = _current_workspace_manifest(fname)
 
         manager.remove_all_tools()
         qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
@@ -4693,7 +5062,7 @@ def test_manager_workspace_load_preserves_transposed_inverted_axis_limits(
         assert loaded.manual_limits == expected_limits
         _assert_manual_limits_view_ranges(loaded, expected_limits)
         assert loaded.axis_inversions == {"x": True}
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         np.testing.assert_array_equal(
             loaded._data.transpose(*data.dims).values, data.values
         )
@@ -4736,7 +5105,7 @@ def test_manager_workspace_load_h5py_fast_path_falls_back_per_payload(
             fname, replace=True, associate=True, mark_dirty=False, select=False
         )
         loaded = manager.get_imagetool(0).slicer_area
-        assert workspace_arrays.dataarray_is_numpy_backed(loaded._data)
+        assert_numpy_backed(loaded._data)
         assert not loaded.data_chunked
         assert not loaded.data_file_backed
         assert loaded._data.coords["label"].item() == "sample"
@@ -4882,6 +5251,472 @@ def test_workspace_import_deduplicates_owned_revision_sources(
         original.unlink()
         xr.testing.assert_identical(
             manager._provenance_revisions.resolve_data(revision_id).compute(), expected
+        )
+
+
+def test_import_cannot_borrow_a_missing_checkpoint(manager_context, tmp_path):
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"))
+    path = tmp_path / "original.itws"
+    incoming = tmp_path / "copy.itws"
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        node = manager._node_for_target(index)
+        operations = manager._operations
+        operations.submit(
+            ThinOperation(mode="per_dim", factors={"x": 2}),
+            {"data": Follow(node.uid)},
+            placement="replace",
+            destination=node.uid,
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        shutil.copy2(path, incoming)
+        current = operations.graph.current_revision(node.uid)
+        original, _ = operations.graph.recorded_lineage(current)
+        manifest = _current_workspace_manifest(incoming)
+        row = next(
+            item
+            for item in manifest["provenance_revisions"]
+            if item["revision_id"] == original.revision_id
+        )
+        assert row.pop("checkpoint_object_id")
+        with pytest.raises(ValueError, match="missing graph checkpoints"):
+            controller.loading._from_h5py_workspace_file(
+                incoming, manifest, replace=False, mark_dirty=True
+            )
+        assert manager.ntools == 1
+        assert operations.graph.current_revision(node.uid) == current
+        xr.testing.assert_identical(operations.graph.data(original.revision_id), scan)
+
+
+def test_imported_replacement_history_follows_the_imported_scan(
+    manager_context, tmp_path
+) -> None:
+    scan = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5),
+        coords={"x": np.arange(3), "y": np.arange(4), "z": np.arange(5)},
+        name="scan",
+    )
+    path = tmp_path / "history.itws"
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        source = sender._node_for_target(index).uid
+        result = sender._operations.submit(
+            ThinOperation(mode="per_dim", factors={"z": 2}),
+            {"data": Follow(source)},
+            placement="detach",
+            make_window=window,
+            output_name="thinned",
+        )
+        sender._operations.submit(
+            QSelAggregationOperation(dims=("x",), func="mean"),
+            {"data": Follow(result)},
+            placement="replace",
+            destination=result,
+            make_window=window,
+            output_name="aggregated",
+        )
+        sender.get_imagetool(result).hide()
+        sender._workspace_controller.saving._save_workspace_document(path)
+
+    with manager_context() as manager:
+        manifest = _current_workspace_manifest(path)
+        for node in manifest["nodes"]:
+            manager.add_imagetool(window(scan + 100), uid=node["uid"], show=False)
+            assert "current_revision_id" not in node
+        assert manager._workspace_controller.loading._from_h5py_workspace_file(
+            path, manifest, replace=False, mark_dirty=True
+        )
+        imported = manager._node_for_target(2)
+        aggregate = manager._node_for_target(3)
+        assert aggregate.imagetool is None
+        history = aggregate.provenance_spec
+        manager.get_imagetool(3)
+        assert aggregate.displayed_provenance_spec == history
+        graph = manager._operations.graph
+        applied = graph.revision(graph.current_revision(aggregate.uid)).producer
+        ((_, thin_id),) = applied.inputs
+        thin = graph.revision(thin_id).producer
+        assert thin.origin("data").entry_id == imported.uid
+
+        manager.get_imagetool(2).slicer_area.replace_source_data(scan + 10)
+        manager._operations.graph.refresh(aggregate.uid)
+        xr.testing.assert_identical(
+            aggregate.current_source_data(), (scan + 10).thin(z=2).qsel.mean("x")
+        )
+
+
+@pytest.fixture
+def exported_scan(qtbot, manager_context, tmp_path):
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    workspace = tmp_path / "hidden.itws"
+    exported = tmp_path / "thinned.h5"
+    with manager_context() as sender:
+        open_netcdf_scans(qtbot, sender, [path])
+        source = sender._node_for_target(0).uid
+        result = sender._operations.submit(
+            ThinOperation(mode="per_dim", factors={"x": 2}),
+            {"data": Follow(source, "source")},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        sender.get_imagetool(result).hide()
+        sender.remove_imagetool(0)
+        sender._workspace_controller.saving._save_workspace_document(workspace)
+
+    with manager_context() as receiver:
+        assert receiver._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert receiver._node_for_target(result).imagetool is None
+        receiver.get_imagetool(result).to_file(exported)
+
+    workspace.unlink()
+    tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(tool)
+    return tool, path, scan
+
+
+def test_standalone_history_loads_scan_after_source_window_closes(
+    exported_scan, qtbot, monkeypatch
+) -> None:
+    from erlab.interactive.imagetool._provenance._execution import (
+        replay_script_provenance,
+    )
+
+    tool, path, scan = exported_scan
+    expected = scan.isel(x=slice(None, None, 2))
+    xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
+    code = tool.provenance_spec.display_code()
+    assert code is not None
+    namespace = {}
+    exec(code, namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["thinned"], expected)
+    (scan + 10).to_netcdf(path, engine="h5netcdf")
+    assert tool.provenance_spec.display_code() is None
+    with pytest.raises(OSError, match="has changed"):
+        replay_script_provenance(tool.provenance_spec, {})
+
+    # Explicit Reload accepts the replacement. Old code and old exports
+    # still refer to the identified file version.
+    area = tool.slicer_area
+    assert area.reloadable
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *_args, **_kwargs: pytest.fail("Cannot reload the new scan"),
+    )
+    assert area._reload()
+    xr.testing.assert_identical(area.displayed_data, expected + 10)
+    restored = erlab.interactive.imagetool.ImageTool.from_dataset(tool.to_dataset())
+    qtbot.addWidget(restored)
+    namespace = {}
+    exec(restored.provenance_spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["thinned"], expected + 10)
+    with pytest.raises(OSError, match="has changed"):
+        exec(code, {})  # noqa: S102
+
+
+def test_attaching_a_script_keeps_the_recorded_input_and_code_approval(exported_scan):
+    from erlab.interactive.imagetool._provenance._execution import (
+        can_reload_with_trusted_code,
+        can_reload_without_trust,
+    )
+
+    tool, path, scan = exported_scan
+    spec = tool.provenance_spec.append_operations(
+        ScriptCodeOperation(label="Offset", code="thinned = thinned + 1")
+    )
+    assert not can_reload_without_trust(spec)
+    assert can_reload_with_trusted_code(spec)
+    namespace = {}
+    exec(spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(
+        namespace["thinned"], scan.isel(x=slice(None, None, 2)) + 1
+    )
+    (scan + 5).to_netcdf(path, engine="h5netcdf")
+    assert spec.display_code() is None
+
+
+def test_manager_continues_a_standalone_scan_after_reopen(
+    exported_scan, manager_context, qtbot, tmp_path
+):
+    tool, path, scan = exported_scan
+    workspace = tmp_path / "continued.itws"
+    with manager_context() as manager:
+        source = manager.add_imagetool(tool, show=False)
+        target = manager._operations.submit(
+            TransposeOperation(dims=("y", "x")),
+            {"data": Follow(manager._node_for_target(source).uid, "source")},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="transposed",
+        )
+        manager.remove_imagetool(source)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        exported = manager.get_imagetool(target).to_dataset()
+
+    restored = erlab.interactive.imagetool.ImageTool.from_dataset(exported)
+    qtbot.addWidget(restored)
+    history = restored.provenance_spec
+    namespace = {}
+    exec(history.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["transposed"], scan[::2].T)
+    (scan + 1).to_netcdf(path, engine="h5netcdf")
+    assert history.display_code() is None
+
+
+def test_imported_scan_reads_only_the_identified_file_until_reload(
+    exported_scan, manager_context, monkeypatch
+):
+    tool, path, scan = exported_scan
+    with manager_context() as manager:
+        graph = manager._operations.graph
+        read = graph._read_file
+        opened = []
+
+        def observe(source, call):
+            opened.append(source.path)
+            return read(source, call)
+
+        monkeypatch.setattr(graph, "_read_file", observe)
+        source = manager.add_imagetool(tool, show=False)
+        uid = manager._node_for_target(source).uid
+        raw, result = graph.recorded_lineage(graph.current_revision(uid))
+        assert not opened
+        assert graph.checkpoint_ids == {result.revision_id}
+        xr.testing.assert_identical(graph.data(raw.revision_id), scan)
+        (scan + 1).to_netcdf(path, engine="h5netcdf")
+        with pytest.raises(OSError, match="has changed"):
+            graph.data(raw.revision_id)
+        assert len(opened) == 1
+        xr.testing.assert_identical(tool.slicer_area.displayed_data, scan[::2])
+        assert manager._operations.update(uid, reload=True)
+        assert len(opened) == 2
+        xr.testing.assert_identical(tool.slicer_area.displayed_data, (scan + 1)[::2])
+
+
+def test_rejected_reload_keeps_the_exported_scan_and_history(
+    exported_scan, monkeypatch
+) -> None:
+    tool, path, scan = exported_scan
+    area = tool.slicer_area
+    previous = tool.provenance_spec
+    expected = scan.isel(x=slice(None, None, 2))
+    (scan + 10).to_netcdf(path, engine="h5netcdf")
+    attempted = []
+
+    def reject(data, kwargs):
+        attempted.append(data)
+        raise ValueError("Cannot install the new scan")
+
+    monkeypatch.setattr(area, "_replace_reload_data", reject)
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog, "critical", lambda *_: None
+    )
+    assert not area._reload()
+    (loaded,) = attempted
+    xr.testing.assert_identical(loaded, expected + 10)
+    xr.testing.assert_identical(area.displayed_data, expected)
+    assert tool.provenance_spec is previous
+
+
+def test_hidden_result_exports_source_history_after_inputs_close(
+    qtbot, manager_context, tmp_path
+) -> None:
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+    )
+    sort = SortByOperation(variables=("x",), ascending=False)
+    coarsen = CoarsenOperation(
+        dim={"y": 2}, boundary="exact", side="left", coord_func="mean", reducer="mean"
+    )
+    smoothing = GaussianFilterOperation(sigma={"x": 0.8})
+    path = tmp_path / "hidden.itws"
+    exported = tmp_path / "exported.h5"
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as manager:
+        index = manager.add_imagetool(window(scan), show=False)
+        source = manager._node_for_target(index).uid
+        for operation, name in ((sort, "sorted_data"), (coarsen, "coarse_scan")):
+            source = manager._operations.submit(
+                operation,
+                {"data": Follow(source, "source")},
+                placement="detach",
+                make_window=window,
+                output_name=name,
+            )
+        result = manager.get_imagetool(source)
+        with xr.set_options(keep_attrs=True):
+            result.slicer_area.apply_filter_operation(smoothing)
+        result.hide()
+        manager.remove_imagetool(0)
+        manager.remove_imagetool(1)
+        original = result.to_dataset()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+
+        (entry,) = _current_workspace_manifest(path)["nodes"]
+        key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+        assert key not in _current_workspace_payload_attrs(path, entry["path"])
+        with h5py.File(path, "r") as saved:
+            assert key not in saved[entry["payload_path"]].attrs
+
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        hidden = manager._node_for_target(source)
+        assert hidden.provenance_spec.operations == (coarsen,)
+        assert hidden.imagetool is None
+        restored = manager.get_imagetool(source)
+        restored.to_file(exported)
+        duplicate = restored.duplicate(_in_manager=False)
+        qtbot.addWidget(duplicate)
+
+    # Neither the Manager nor the two input windows can supply history here.
+    before = erlab.interactive.imagetool.ImageTool.from_dataset(original)
+    qtbot.addWidget(before)
+    after = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(after)
+    expected = smoothing.apply(scan.sortby("x", ascending=False).coarsen(y=2).mean())
+    for tool in (before, after, duplicate):
+        spec = tool.provenance_spec
+        assert spec.operations == (coarsen,)
+        (item,) = spec.replay_inputs
+        assert item.provenance_spec is None
+        assert item.revision_id is not None
+        assert spec._recording.revision(item.revision_id).producer.operation == sort
+        with xr.set_options(keep_attrs=False):
+            displayed = tool.slicer_area.displayed_provenance_spec()
+            assert displayed.steps[-1].execution.as_dict()["keep_attrs"] is True
+            namespace = {"data": scan}
+            exec(displayed.display_code(), namespace)  # noqa: S102
+        xr.testing.assert_identical(namespace[displayed.active_name], expected)
+        xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
+
+
+@pytest.mark.parametrize("transfer", ["duplicate", "import"])
+@pytest.mark.parametrize("role", ["source", "displayed"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_transferred_transform_history_keeps_the_recorded_input(
+    manager_context, tmp_path, transfer, role, grouped
+) -> None:
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+    )
+    path = tmp_path / "transforms.itws"
+    smoothing = GaussianFilterOperation(sigma={"x": 0.8})
+    sort = SortByOperation(variables=("x",), ascending=False)
+    coarsen = CoarsenOperation(
+        dim={"y": 2}, boundary="exact", side="left", coord_func="mean", reducer="mean"
+    )
+    if grouped:
+        sort, coarsen = stamp_operation_group((sort, coarsen), kind="sorted_coarsen")
+
+    def expected(data):
+        if role == "displayed":
+            data = smoothing.apply(data)
+        return data.sortby("x", ascending=False).coarsen(y=2).mean()
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        source.slicer_area.apply_filter_operation(smoothing)
+        label = source.display_text
+        snapshot = source.snapshot_token_for_role(role)
+        result = manager._operations.submit(
+            sort,
+            {"data": Follow(source.uid, role)},
+            then=(coarsen,),
+            placement="nest",
+            destination=source.uid,
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="coarse_scan",
+        )
+        manager.get_imagetool(result).hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        if transfer == "duplicate":
+            manager.duplicate_imagetool(0)
+        else:
+            assert controller.loading._load_workspace_file(
+                path, replace=False, associate=False, mark_dirty=True, select=False
+            )
+
+        graph = manager._operations.graph
+        copied = manager._node_for_target(1)
+        (child_id,) = copied._childtool_indices
+        child = manager._child_node(child_id)
+        assert graph.followed_entries(child_id) == {copied.uid}
+        assert graph.source_revision(copied.uid) != graph.current_revision(copied.uid)
+        rows = [row for row in child.derivation_display_rows if row.application_id]
+        assert len(rows) == 2
+        editor = manager._provenance_edit_controller
+        first, last = [editor._display_spec_for_row(child, row) for row in rows]
+        if grouped:
+            assert first == last
+            assert first.operations == (sort, coarsen)
+        else:
+            assert first.operations == (sort,)
+            assert first.active_name == "sorted_data"
+            assert last.operations == (coarsen,)
+            assert last.replay_inputs[0].revision_id == rows[0].application_id
+        assert last.active_name == "coarse_scan"
+        operand = first.replay_inputs[0]
+        assert operand.revision_id == (
+            graph.source_revision(copied.uid)
+            if role == "source"
+            else graph.current_revision(copied.uid)
+        )
+        assert operand.data_role == role
+        assert operand.node_uid == copied.uid
+        # The copied window has a new ID. The label and snapshot belong
+        # to the calculation before the copy.
+        assert operand.label == label
+        assert operand.node_snapshot_token == snapshot
+        assert snapshot == copied.snapshot_token_for_role(role)
+
+        original = graph.source_revision(result)
+        updated = scan + 100
+        area = manager.get_imagetool(1).slicer_area
+        area.replace_source_data(updated)
+        area.apply_filter_operation(smoothing)
+        graph.refresh(child_id)
+        assert manager._operations.output_name(child_id) == "coarse_scan"
+        xr.testing.assert_identical(child.current_source_data(), expected(updated))
+        assert graph.source_revision(result) == original
+        xr.testing.assert_identical(
+            manager._child_node(result).current_source_data(), expected(scan)
         )
 
 
@@ -5215,6 +6050,149 @@ def test_workspace_failed_load_restores_revision_ownership(
         )
 
 
+@pytest.mark.parametrize("broken", [False, True])
+def test_workspace_replacement_owns_interpolation_history_and_pending_auto(
+    qtbot, tmp_path, manager_context, monkeypatch, broken
+):
+    import gc
+
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.dialogs import InterpolationDialog
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    raw = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        coords={"x": [0.0, 1.0, 2.0], "y": [0.0, 1.0, 2.0, 3.0]},
+        dims=("x", "y"),
+        name="spectrum",
+    )
+    expected = raw.isel(x=[0, 2], y=[1, 3])
+    path = tmp_path / "incoming.itws"
+    with manager_context() as manager:
+
+        def add(array):
+            return manager._node_for_target(
+                manager.add_imagetool(
+                    itool(array, manager=False, execute=False), show=False
+                )
+            )
+
+        source = add(raw)
+        grid = add(xr.zeros_like(expected).rename("grid"))
+        dialog = InterpolationDialog(source.slicer_area)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(grid.uid)
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        child_uid = source._childtool_indices[-1]
+        session = manager._operations
+        graph = session.graph
+        child_source = graph.source_revision(child_uid)
+        if broken:
+            manager._node_for_target(child_uid).slicer_area.apply_filter_operation(
+                NormalizeOperation(dims=("x",), mode="min")
+            )
+        child_revision = graph.current_revision(child_uid)
+        original = graph.current_revision(source.uid)
+        loader = manager._workspace_controller.loading
+        if broken:
+            with h5py.File(path, "w") as document:
+                document.attrs["imagetool_workspace_schema_version"] = 4
+                document.create_group("0")
+        else:
+            manager._workspace_controller.saving._save_workspace_document(path)
+
+        ToolsNamespace(manager)[source.index][:] = 40.0
+        qtbot.wait_until(lambda: graph.is_stale(child_uid))
+        graph_ids = graph.revision_ids
+        current_inputs = graph.next_inputs(child_uid)
+        # Queue a genuine Auto refresh on the last turn of the old document.
+        # Replace drains GUI events while the incoming windows are installed.
+        backup = loader._workspace_replace_backup_for_load
+
+        def queue_auto_after_backup(path):
+            result = backup(path)
+            manager._node_for_target(child_uid)._set_source_auto_update(True)
+            return result
+
+        remove_all = manager.remove_all_tools
+
+        def close_windows():
+            remove_all()
+            QtWidgets.QApplication.processEvents()
+            assert graph.current_revision(child_uid) == child_revision
+
+        def replace_workspace():
+            with monkeypatch.context() as boundary:
+                boundary.setattr(
+                    loader,
+                    "_workspace_replace_backup_for_load",
+                    queue_auto_after_backup,
+                )
+                boundary.setattr(manager, "remove_all_tools", close_windows)
+                return loader._load_workspace_file(
+                    path, replace=True, associate=True, mark_dirty=False, select=False
+                )
+
+        if broken:
+            with pytest.raises(ValueError, match="No workspace windows"):
+                replace_workspace()
+            assert manager._operations is session
+            assert graph.revision_ids == graph_ids
+            assert graph.next_inputs(child_uid) == current_inputs
+            restored_source = manager._node_for_target(source.uid)
+            assert restored_source.revision_id_for_role(
+                "displayed", graph_owned=True
+            ) == graph.current_revision(source.uid)
+            child = manager._node_for_target(child_uid)
+            assert child.source_auto_update
+            manager._set_metadata_node(child)
+            assert not manager.next_inputs_box.isHidden()
+            assert child.current_revision_id == child_source
+            assert (
+                child.revision_id_for_role("displayed", graph_owned=True)
+                == child_revision
+            )
+            xr.testing.assert_identical(
+                ToolsNamespace(manager).checkpoint(original), raw
+            )
+            xr.testing.assert_identical(graph.data(child_source), expected)
+            np.testing.assert_array_equal(
+                graph.data(child_revision), expected - expected.min("x")
+            )
+            qtbot.wait_until(
+                lambda: graph.current_revision(child_uid) != child_revision
+            )
+            np.testing.assert_array_equal(
+                child.slicer_area.displayed_data, xr.zeros_like(expected)
+            )
+            child.slicer_area.apply_filter_operation(None)
+            xr.testing.assert_identical(
+                child.slicer_area.displayed_data, xr.full_like(expected, 40)
+            )
+            # Releasing the last follower keeps each restored source's checkpoint.
+            grid_revision = graph.current_revision(grid.uid)
+            manager._remove_uid_target(child_uid)
+            assert grid.uid not in graph
+            xr.testing.assert_identical(
+                manager._provenance_revisions.resolve_data(grid_revision),
+                xr.zeros_like(expected).rename("grid"),
+            )
+        else:
+            assert replace_workspace()
+            assert manager._operations is not session
+            assert manager._provenance_revisions is not session.revisions
+            assert not graph.entry_ids
+            assert not session.revisions.revision_ids
+            child = manager._node_for_target(child_uid)
+            assert child.current_revision_id == child_revision
+            xr.testing.assert_identical(child.data_for_role("source"), expected)
+            old_graph = weakref.ref(graph)
+            del session, graph
+            gc.collect()
+            assert old_graph() is None
+
+
 def test_manager_workspace_replace_load_failure_restores_previous_workspace(
     qtbot,
     tmp_path,
@@ -5312,6 +6290,225 @@ def test_manager_workspace_replace_load_failure_uses_clean_file_backup(
         assert manager.ntools == 1
         xarray.testing.assert_equal(manager.get_imagetool(0).slicer_area._data, data)
         assert not manager.is_workspace_modified
+
+
+@pytest.mark.parametrize(
+    "source_state", ["available", "missing_before", "moved_during", "modified_during"]
+)
+def test_workspace_replace_backs_up_shared_pending_images(
+    monkeypatch, tmp_path, manager_context, source_state
+) -> None:
+    source = tmp_path / "imported.itws"
+    incoming = tmp_path / "broken.itws"
+    data = xr.DataArray(
+        np.arange(25.0).reshape(5, 5),
+        coords={"x": np.arange(5), "y": np.arange(5)},
+        name="saved",
+    )
+    with manager_context() as manager:
+        tool = itool(data, manager=False, execute=False)
+        manager.add_imagetool(tool, show=False)
+        tool.hide()
+        saver = manager._workspace_controller.saving
+        monkeypatch.setattr(saver, "_workspace_compression_mode", lambda: "none")
+        saver._save_workspace_document(source)
+        manager.remove_all_tools()
+        original_group = _current_workspace_payload_path(source)
+        with h5py.File(source, "r+") as doc:
+            alternate = doc.create_group("alias")
+            for name, dataset in doc[original_group].items():
+                alternate[name] = dataset
+            alternate.attrs.update(doc[original_group].attrs)
+            alternate.attrs["row_setting"] = "stored in alternate group"
+        loader = manager._workspace_controller.loading
+        for _ in range(2):
+            assert loader._load_workspace_file(
+                source, replace=False, associate=False, mark_dirty=True, select=False
+            )
+        nodes = tuple(manager._tool_graph.root_wrappers.values())
+        assert len(nodes) == 2
+        payload = nodes[0].pending_workspace_memory_payload
+        assert payload is not None
+        assert nodes[1].pending_workspace_memory_payload == payload
+        expected = {}
+        for idx, node in enumerate(nodes):
+            node.name = f"image-{idx}"
+            node.note = f"note-{idx}"
+            expected[node.uid] = (
+                node.index,
+                node.name,
+                node.note,
+                node.snapshot_token,
+                node.current_revision_id,
+            )
+        # A pending row can inherit its window settings from the stored object.
+        nodes[1].set_pending_workspace_memory_payload(source, "alias")
+        payloads = {node.uid: node.pending_workspace_memory_payload for node in nodes}
+        with h5py.File(incoming, "w") as doc:
+            doc.attrs["imagetool_workspace_schema_version"] = 4
+            doc.create_group("0")
+        capturing = False
+        signal_reads = []
+        getitem = h5py.Dataset.__getitem__
+
+        def record_read(dataset, key, *args, **kwargs):
+            if (
+                capturing
+                and dataset.name.rsplit("/", 1)[-1]
+                == _persistence_constants.ITOOL_DATA_NAME
+            ):
+                signal_reads.append(dataset.name)
+            return getitem(dataset, key, *args, **kwargs)
+
+        monkeypatch.setattr(h5py.Dataset, "__getitem__", record_read)
+
+        def reject_materialization(*args, **kwargs):
+            pytest.fail(
+                "Replace constructed a pending window while capturing its backup"
+            )
+
+        monkeypatch.setattr(
+            loader.pending,
+            "_materialize_pending_workspace_payload",
+            reject_materialization,
+        )
+        moved = tmp_path / "moved.itws"
+        if source_state == "missing_before":
+            source.rename(moved)
+            with pytest.raises(FileNotFoundError):
+                loader._load_workspace_file(
+                    incoming,
+                    replace=True,
+                    associate=True,
+                    mark_dirty=False,
+                    select=False,
+                )
+            assert tuple(manager._tool_graph.root_wrappers.values()) == nodes
+            lock = workspace_storage._acquire_workspace_document_lock(incoming)
+            lock.unlock()
+            return
+        recover = loader._recoverable_pending_images
+        if source_state == "available":
+            # Exercise the Windows content comparison on all test hosts.
+            monkeypatch.setattr(
+                loader,
+                "_recoverable_pending_images",
+                lambda backup, tree, **kwargs: recover(
+                    backup, tree, compare_contents=True
+                ),
+            )
+        capture = loader._workspace_replace_backup_for_load
+
+        def change_after_capture(*args):
+            nonlocal capturing
+            capturing = True
+            try:
+                backup = capture(*args)
+            finally:
+                capturing = False
+            if source_state == "moved_during":
+                source.rename(moved)
+            elif source_state == "modified_during":
+                info = source.stat()
+                with h5py.File(source) as doc:
+                    signal = doc[original_group][_persistence_constants.ITOOL_DATA_NAME]
+                    assert signal.id.get_create_plist().get_nfilters() == 0
+                    offset = (
+                        signal.id.get_offset()
+                        if signal.chunks is None
+                        else signal.id.get_chunk_info_by_coord((0, 0)).byte_offset
+                    )
+                    value = np.array(-999, dtype=signal.dtype).tobytes()
+                with source.open("r+b") as stream:
+                    stream.seek(offset)
+                    stream.write(value)
+                with h5py.File(source) as doc:
+                    assert (
+                        doc[original_group][_persistence_constants.ITOOL_DATA_NAME][
+                            0, 0
+                        ]
+                        == -999
+                    )
+                os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+                changed = source.stat()
+                assert (changed.st_ino, changed.st_size, changed.st_mtime_ns) == (
+                    info.st_ino,
+                    info.st_size,
+                    info.st_mtime_ns,
+                )
+            return backup
+
+        monkeypatch.setattr(
+            loader, "_workspace_replace_backup_for_load", change_after_capture
+        )
+        with pytest.raises(ValueError, match="No workspace windows"):
+            loader._load_workspace_file(
+                incoming, replace=True, associate=True, mark_dirty=False, select=False
+            )
+        assert len(signal_reads) == 1
+        assert set(manager._tool_graph.nodes) == set(expected)
+        monkeypatch.undo()
+        for uid, (index, name, note, token, revision) in expected.items():
+            restored = manager._node_for_target(index)
+            assert (
+                restored.uid,
+                restored.name,
+                restored.note,
+                restored.snapshot_token,
+                restored.current_revision_id,
+            ) == (uid, name, note, token, revision)
+            if source_state == "available":
+                assert restored.imagetool is None
+                assert restored.pending_workspace_memory_payload == payloads[uid]
+                if payloads[uid] == (source, "alias"):
+                    assert (
+                        restored.pending_workspace_payload_attrs["row_setting"]
+                        == "stored in alternate group"
+                    )
+            else:
+                assert restored.imagetool is not None
+            xr.testing.assert_identical(
+                manager.get_imagetool(index).slicer_area._data, data.rename(name)
+            )
+        if source_state != "available":
+            left, right = (
+                manager.get_imagetool(node.index).slicer_area._data for node in nodes
+            )
+            assert not np.shares_memory(left.values, right.values)
+        assert manager.is_workspace_modified
+    # The external document and the failed target must both release their locks.
+    for path in (source, incoming):
+        lock = workspace_storage._acquire_workspace_document_lock(path)
+        lock.unlock()
+
+
+def test_workspace_replace_skips_pending_images_below_unsavable_tool(
+    monkeypatch, tmp_path, manager_context
+) -> None:
+    data = xr.DataArray(np.arange(9.0).reshape(3, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        root = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        tool = _AddedTimeChildTool(data)
+        parent = add_source_childtool(manager, tool, root, show=False)
+        loader = manager._workspace_controller.loading
+        child = loader.pending._register_pending_workspace_imagetool(
+            xr.Dataset(),
+            parent_target=parent,
+            node_path=None,
+            kwargs={},
+            pending_workspace_memory_payload=(tmp_path / "unavailable.itws", "image"),
+            loaded_targets_by_uid=None,
+        )
+        monkeypatch.setattr(tool, "can_save_and_load", lambda: False)
+        backup = loader._workspace_replace_backup_for_load(None)
+        try:
+            assert backup.tree is not None
+            assert set(backup.tree[str(root)].children) == {"imagetool"}
+            assert manager._node_for_target(child).imagetool is None
+        finally:
+            backup.close()
 
 
 def test_manager_workspace_replace_load_failure_keeps_dirty_memory_backup(
@@ -5633,9 +6830,7 @@ def test_manager_workspace_roundtrip_angle_calculator(qtbot, manager_context, tm
         expected = angle_calculator.workspace_state_payload()
         path = tmp_path / "angle_calculator.itws"
         manager._workspace_controller.saving._save_workspace_document(path)
-        manifest = workspace_format._workspace_manifest_from_attrs(
-            workspace_arrays._read_workspace_root_attrs_h5py(path)
-        )
+        manifest = _current_workspace_manifest(path)
         saved = manifest["standalone_apps"]["apps"]["angle_calculator"]
         # The window manager can adjust the frame position while saving.
         assert {
@@ -5887,12 +7082,14 @@ def test_workspace_import_keeps_closed_sources_detached(
         manager.remove_imagetool(source_index)
         manager._workspace_controller.saving._save_workspace_document(path)
 
+    unrelated = tmp_path / "unrelated.itws"
     with manager_context() as manager:
         unrelated_index = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data + 100, _in_manager=True),
             show=False,
             uid=source_uid,
         )
+        manager._workspace_controller.saving._save_workspace_document(unrelated)
         assert manager._workspace_controller.loading._load_workspace_file(
             path, replace=False, associate=False, mark_dirty=True, select=False
         )
@@ -5911,3 +7108,16 @@ def test_workspace_import_keeps_closed_sources_detached(
         xr.testing.assert_identical(
             manager._node_for_target(unrelated_index).current_source_data(), data + 100
         )
+
+    # Reversing the import order must leave the original source closed, too.
+    with manager_context() as manager:
+        load = manager._workspace_controller.loading._load_workspace_file
+        assert load(path, replace=True, associate=False, mark_dirty=False, select=False)
+        derived = manager._node_for_target(1)
+        assert derived.provenance_spec.script_inputs[0].node_uid == source_uid
+        assert load(
+            unrelated, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        assert source_uid not in manager._tool_graph.nodes
+        assert manager._lineage_controller._reload_script_derived_target(1)
+        xr.testing.assert_identical(derived.current_source_data(), data + 1)

@@ -19,6 +19,21 @@ import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._trust as workspace_trust
 import erlab.interactive.utils as interactive_utils
+from erlab._provenance._model import (
+    FileDataSelection,
+    ReplayStep,
+    ScriptInput,
+    full_data,
+    script,
+    selection,
+)
+from erlab._provenance._operations import (
+    IselOperation,
+    ModelFitOperation,
+    QSelAggregationOperation,
+    ScriptCodeOperation,
+    _ModelFitParameterSpec,
+)
 from erlab.interactive import _persistence_constants, _saved_tools
 from erlab.interactive._code_trust import (
     create_entry,
@@ -48,21 +63,6 @@ from erlab.interactive._figurecomposer._model._state import (
     FigureRecipeState,
 )
 from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._model import (
-    FileDataSelection,
-    ReplayStep,
-    ScriptInput,
-    full_data,
-    script,
-    selection,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    AverageOperation,
-    IselOperation,
-    ModelFitOperation,
-    ScriptCodeOperation,
-    _ModelFitParameterSpec,
-)
 from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
@@ -76,15 +76,21 @@ from tests.interactive.imagetool.manager.helpers import (
     click_tree_view_pos,
     dependency_status_badge,
     make_fit2d_child,
+    open_netcdf_scans,
     select_tools,
-)
-from tests.interactive.imagetool.manager.provenance._common import (
-    _manager_replay_file_spec,
+    show_legacy_script_result,
 )
 from tests.interactive.imagetool.manager.workspace._support import (
+    _current_workspace_manifest,
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
+    _edit_current_workspace_payload_attrs,
+    _legacy_tree_manifest,
+    _released_workspace,
+    _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
+    _save_legacy_generation,
+    _wait_for_workspace_cleanup,
     add_source_childtool,
 )
 
@@ -252,6 +258,18 @@ def _script_source(code: str = "derived = data + 1"):
     return full_data(ScriptCodeOperation(label="Stored code", code=code))
 
 
+@pytest.fixture
+def inspected_programs(monkeypatch):
+    locations = []
+
+    def inspect(spec, *, location_prefix):
+        locations.append(location_prefix)
+        return provenance_code_trust_entries(spec, location_prefix=location_prefix)
+
+    monkeypatch.setattr(workspace_trust, "provenance_code_trust_entries", inspect)
+    return locations
+
+
 def test_workspace_code_trust_manifest_uses_metadata_and_not_workspace_id() -> None:
     first = workspace_code_trust_manifest(
         _workspace_manifest("ax.plot([1])", workspace_id="first")
@@ -267,11 +285,682 @@ def test_workspace_code_trust_manifest_uses_metadata_and_not_workspace_id() -> N
     assert first.canonical_bytes() != changed_code.canonical_bytes()
 
 
+def test_native_recipe_restores_without_granting_fit_expression_approval():
+    from erlab._provenance import Follow, ProvenanceGraph, Recipe
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import RenameOperation
+
+    source = xr.DataArray([1.0, 3.0, 5.0], dims="x", coords={"x": [0, 1, 2]})
+    queued = []
+    graph = ProvenanceGraph(schedule_auto=queued.append)
+    graph.add_source("scan", source)
+    key = graph.derive(
+        "result", Recipe.bind(RenameOperation(name="result"), Follow("scan")), auto=True
+    )
+    graph.set_recipe("result", Recipe.bind(_model_fit_operation(), Follow("scan")))
+    saved = GraphDocument.capture(graph).model_dump(mode="json")
+    manifest = workspace_code_trust_manifest(
+        {
+            "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+            "operation_graph": saved,
+        }
+    )
+    assert any(
+        entry.feature == "erlab.provenance.model-fit-parameter-expression"
+        for entry in manifest.entries
+    )
+
+    restored_queue = []
+    restored = ProvenanceGraph(schedule_auto=restored_queue.append)
+    GraphDocument.model_validate(saved).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    assert not restored_queue
+    assert restored.is_stale("result")
+    assert restored.entry("result").auto
+    with pytest.raises(PermissionError):
+        restored.refresh("result")
+    assert restored.current_revision("result") == key
+    xr.testing.assert_identical(restored.data(key), source.rename("result"))
+
+
+def test_saved_native_fit_inspection_tracks_the_recipe(monkeypatch):
+    from erlab._provenance import Follow, ProvenanceGraph, Recipe
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import RenameOperation
+
+    graph = ProvenanceGraph()
+    graph.add_source("scan", xr.DataArray([1.0, 2.0], dims="x"))
+    for name in ("a", "b"):
+        graph.derive(name, Recipe.bind(RenameOperation(name=name), Follow("scan")))
+        graph.set_recipe(name, Recipe.bind(_model_fit_operation(), Follow("scan")))
+    inspections = {}
+
+    def inspect():
+        return workspace_code_trust_manifest(
+            {
+                "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+                "operation_graph": GraphDocument.capture(graph).model_dump(mode="json"),
+            },
+            inspections=inspections,
+        )
+
+    models = []
+    load_model = ModelFitOperation._model
+
+    def model(self):
+        models.append(self)
+        return load_model(self)
+
+    monkeypatch.setattr(ModelFitOperation, "_model", model)
+    first = inspect()
+    assert len(first.entries) == len(models) == 2
+    models.clear()
+    assert inspect() == first
+    assert not models
+
+    changed = _model_fit_operation()
+    changed.parameters["c1"] = _ModelFitParameterSpec(expr="3 * c0")
+    graph.set_recipe("b", Recipe.bind(changed, Follow("scan")))
+    updated = inspect()
+    assert {entry.code for entry in updated.entries} == {"2 * c0", "3 * c0"}
+    assert len(models) == 1
+
+
+def _add_script_windows(manager, monkeypatch, path):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    reset_saved_code_trust(domain="erlab.workspace")
+    monkeypatch.setattr(workspace_trust, "workspace_path_is_trusted", lambda _: False)
+    monkeypatch.setattr(
+        manager._workspace_controller, "_workspace_save_dialog", lambda **_: str(path)
+    )
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    for i in (1, 2):
+        manager.add_imagetool(
+            ImageTool(data + i, _in_manager=True),
+            provenance_spec=_script_source(f"derived = data + {i}"),
+            replay_source_data=data,
+            show=True,
+        )
+    tools = ToolsNamespace(manager)
+    tools.itool(tools[0] * 2)
+
+
+def _check_untrusted_reopen(manager_context, path, saved):
+    assert not document_trust_is_trusted(load_document_trust(saved))
+    with manager_context() as restored:
+        assert _load_workspace(restored, path)
+        assert current_workspace_code_trust_manifest(restored) == saved
+        trust = restored._workspace_state.code_trust
+        assert not document_trust_is_trusted(trust)
+        assert not trust.local_document_identities
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_display_save_does_not_grant_approval(
+    qtbot, tmp_path, manager_context, monkeypatch, partial
+):
+    path = tmp_path / "untrusted.itws"
+    with manager_context() as manager:
+        _add_script_windows(manager, monkeypatch, path)
+        controller = manager._workspace_controller
+        controller._set_workspace_code_trust(
+            untrusted_document_trust(current_workspace_code_trust_manifest(manager))
+        )
+        first = manager._node_for_target(0)
+        if partial:
+            entries = provenance_code_trust_entries(
+                first.provenance_spec, location_prefix="0/provenance"
+            )
+            with controller.local_code_edit(entries, edited_entries=entries):
+                pass
+        assert _request_workspace_save_as_and_wait(qtbot, manager)
+        state = manager._workspace_state
+        before = state.code_trust
+        assert not document_trust_is_trusted(before)
+        assert bool(before.local_document_identities) is partial
+        earlier = workspace_code_trust_manifest(state.saved_manifest)
+        assert earlier.entries
+
+        first.hide()
+        qtbot.wait_until(lambda: manager.is_workspace_modified)
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        assert state.code_trust is before
+        assert workspace_code_trust_manifest(state.saved_manifest) == earlier
+
+    _check_untrusted_reopen(manager_context, path, earlier)
+
+
+@pytest.mark.parametrize("change", ["order", "recipe", "during-full", "during-display"])
+def test_display_save_checks_actual_code_owners(
+    qtbot, tmp_path, manager_context, monkeypatch, change
+):
+    from erlab._provenance import Follow, Recipe
+
+    path = tmp_path / "code.itws"
+    with manager_context() as manager:
+        _add_script_windows(manager, monkeypatch, path)
+        controller = manager._workspace_controller
+        assert _request_workspace_save_as_and_wait(qtbot, manager)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        state = manager._workspace_state
+        assert _trust_uses_saved_signature(state.code_trust)
+        earlier = workspace_code_trust_manifest(state.saved_manifest)
+        assert earlier.entries
+        first = manager._node_for_target(0)
+        if change != "during-full":
+            first.hide()
+            qtbot.wait_until(lambda: manager.is_workspace_modified)
+        in_flight = change in {"during-full", "during-display"}
+        if in_flight:
+            results = []
+            assert controller.save(on_finished=results.append)
+            assert controller._background_save_worker is not None
+        if change == "order":
+            manager._tool_graph.move_root_rows([(1, 0)])
+        else:
+            target = manager._node_for_target(2)
+            manager._operations.graph.set_recipe(
+                target.uid, Recipe.bind(_model_fit_operation(), Follow(first.uid))
+            )
+        if in_flight:
+            qtbot.wait_until(lambda: results == [True])
+            assert workspace_code_trust_manifest(state.saved_manifest) == earlier
+            assert manager.is_workspace_modified
+            if change == "during-full":
+                first.hide()
+            else:
+                first.show()
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        saved = workspace_code_trust_manifest(state.saved_manifest)
+        assert saved != earlier
+        assert not document_trust_is_trusted(state.code_trust)
+
+    _check_untrusted_reopen(manager_context, path, saved)
+
+
+def test_signed_visibility_save_reuses_unchanged_scripts(
+    qtbot, tmp_path, manager_context, inspected_programs, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.provenance._common import (
+        _manager_replay_file_spec,
+    )
+
+    path = tmp_path / "signed.itws"
+    # Keep cursor values in the writer's float format on the first show.
+    data = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        coords={"x": np.arange(2.0), "y": np.arange(3.0)},
+    )
+    with manager_context() as manager:
+        file = _manager_replay_file_spec(tmp_path / "scan.nc")
+        previous = manager._provenance_revisions.add(data, file)
+        spec = script(
+            ScriptCodeOperation(label="Offset", code="result = scan + 1"),
+            start_label="Offset scan",
+            active_name="result",
+            script_inputs=(
+                ScriptInput(name="scan", revision_id=previous, provenance_spec=file),
+            ),
+        )
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=spec,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2)
+        manager.remove_imagetool(0)
+        manager.add_imagetool(
+            ImageTool(data + 2, _in_manager=True),
+            provenance_spec=_script_source("derived = data + 2"),
+            replay_source_data=data,
+            show=False,
+        )
+        manager._workspace_controller.saving._save_workspace_document(path)
+
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        trust = manager._workspace_state.code_trust
+        assert _trust_uses_saved_signature(trust)
+        assert any(e.location.startswith("revisions/") for e in trust.manifest.entries)
+        node = manager._node_for_target(manager._tool_graph.displayed_indices[-1])
+        inspected_programs.clear()
+        inspections = []
+        inspect = workspace_trust.workspace_code_trust_manifest
+
+        def count_inspection(*args, **kwargs):
+            inspections.append(True)
+            return inspect(*args, **kwargs)
+
+        monkeypatch.setattr(
+            workspace_trust, "workspace_code_trust_manifest", count_inspection
+        )
+        for change in (node.show, node.hide, node.show, node.hide):
+            change()
+            qtbot.wait_until(lambda: manager.is_workspace_modified)
+            assert _request_workspace_save_and_wait(qtbot, manager)
+            assert manager._workspace_state.code_trust == trust
+        assert not inspected_programs
+        assert not inspections
+        saved = controller._workspace_store.current_generation().manifest
+        assert workspace_code_trust_manifest(saved) == trust.manifest
+
+
+@pytest.mark.parametrize(
+    ("change", "rechecked"),
+    [
+        ("edit", ["revisions/first/provenance"]),
+        ("move", ["revisions/third/provenance"]),
+        ("reorder", []),
+        ("remove", []),
+    ],
+)
+def test_signed_save_checks_current_code_owners_and_order(
+    manager_context, inspected_programs, change, rechecked
+):
+    def revision(name, code):
+        return {
+            "revision_id": name,
+            "provenance_spec": _script_source(code).model_dump(mode="json"),
+        }
+
+    first = revision("first", "derived = data + 1")
+    second = revision("second", "derived = data + 2")
+    snapshot = {"nodes": [], "provenance_revisions": [first, second]}
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        controller._record_saved_workspace_code_trust(snapshot, trusted_lineage=True)
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+        if change == "edit":
+            first["provenance_spec"]["operations"][0]["code"] = "derived = data + 3"
+        elif change == "move":
+            first["revision_id"] = "third"
+        elif change == "reorder":
+            snapshot["provenance_revisions"].reverse()
+        else:
+            snapshot["provenance_revisions"].pop()
+        inspected_programs.clear()
+        controller._record_saved_workspace_code_trust(snapshot, trusted_lineage=True)
+        trust = manager._workspace_state.code_trust
+        assert not document_trust_is_trusted(trust)
+        assert inspected_programs == rechecked
+        assert trust.manifest == workspace_code_trust_manifest(snapshot)
+
+
+def test_saved_inspections_preserve_parameter_order_and_private_contexts():
+    fit = _model_fit_operation()
+    fit.parameters["c0"] = _ModelFitParameterSpec(expr="1 + 1")
+    program = full_data(fit).model_dump(mode="json")
+    saved = {
+        "provenance_revisions": [{"revision_id": "fit", "provenance_spec": program}]
+    }
+    inspections = {}
+    clean = workspace_code_trust_manifest(saved)
+    assert len(clean.entries) == 2
+    # Neither the first review nor a later one can modify the stored context.
+    for _ in range(2):
+        review = workspace_code_trust_manifest(saved, inspections=inspections)
+        assert review == clean
+        review.entries[0].context["parameter"] = "modified"
+    assert workspace_code_trust_manifest(saved, inspections=inspections) == clean
+
+    parameters = program["operations"][0]["parameters"]
+    parameters["c0"] = parameters.pop("c0")
+    updated = workspace_code_trust_manifest(saved, inspections=inspections)
+    assert updated.entries == clean.entries[::-1]
+    assert updated == workspace_code_trust_manifest(saved)
+
+
+def test_workspace_review_follows_saved_node_order(tmp_path, manager_context):
+    path = tmp_path / "reordered.itws"
+    data = xr.DataArray(np.arange(3.0), dims="x")
+    with manager_context() as manager:
+        for offset in (1, 2):
+            manager.add_imagetool(
+                ImageTool(data + offset, _in_manager=True),
+                provenance_spec=_script_source(f"derived = data + {offset}"),
+                replay_source_data=data,
+                show=False,
+            )
+        manager._tool_graph.move_root_rows([(1, 0)])
+        live = current_workspace_code_trust_manifest(manager)
+        assert live.entries[0].location.startswith("1/provenance/")
+        manager._workspace_controller.saving._save_workspace_document(path)
+        assert workspace_code_trust_manifest(_current_workspace_manifest(path)) == live
+
+
+@pytest.mark.parametrize("script_first", [False, True])
+def test_mixed_workspace_approval_follows_saved_script_locations(
+    tmp_path, manager_context, monkeypatch, script_first
+) -> None:
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    monkeypatch.setattr(workspace_trust, "workspace_path_is_trusted", lambda _: False)
+    script_path = tmp_path / "script.itws"
+    released = _released_workspace(tmp_path, "v3.30.1-duplicate")
+    combined = tmp_path / "combined.itws"
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=_script_source(),
+            replay_source_data=data,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2)
+        manager.remove_imagetool(0)
+        manager._workspace_controller.saving._save_workspace_document(script_path)
+        signed = current_workspace_code_trust_manifest(manager)
+        assert signed.entries
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+
+    first, second = (script_path, released) if script_first else (released, script_path)
+    with manager_context() as manager:
+        assert _load_workspace(manager, first)
+        assert _load_workspace(manager, second, replace=False)
+        live = current_workspace_code_trust_manifest(manager)
+        # Importing the script moves its closed input to a new revision. Importing
+        # the data-only file leaves the script at its original signed location.
+        assert [e.execution_identity() for e in live.entries] == [
+            e.execution_identity() for e in signed.entries
+        ]
+        assert (live == signed) is script_first
+        controller = manager._workspace_controller
+        capability = controller.issue_code_execution_capability(live.entries)
+        assert (capability is not None) is script_first
+        controller.saving._save_workspace_document(combined)
+
+    with manager_context() as manager:
+        assert _load_workspace(manager, combined)
+        assert current_workspace_code_trust_manifest(manager) == live
+        assert (
+            _trust_uses_saved_signature(manager._workspace_state.code_trust)
+            is script_first
+        )
+        capability = manager._workspace_controller.issue_code_execution_capability(
+            live.entries
+        )
+        assert (capability is not None) is script_first
+
+
+def test_replay_review_follows_a_closed_script_through_native_steps(manager_context):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    data = xr.DataArray(np.arange(5.0), dims="x")
+    first = "derived = data + 1"
+    last = "out = values + 3"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=_script_source(first),
+            replay_source_data=data,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        graph = manager._operations.graph
+        source = graph.current_revision(manager._node_for_target(0).uid)
+        node = manager._node_for_target(1)
+        item = manager._lineage_controller._script_input_for_node(node, name="values")
+        manager.remove_imagetool(0)
+        spec = script(
+            ScriptCodeOperation(label="Offset", code=last),
+            start_label="Use input",
+            active_name="out",
+            primary_input="values",
+            script_inputs=(item,),
+        )
+        store = manager._provenance_revisions
+        runtime = provenance_code_trust_entries(
+            spec,
+            location_prefix="runtime",
+            input_store=store,
+            external_input_names=set(),
+        )
+        assert {entry.code for entry in runtime} == {first, last}
+        located = workspace_trust.locate_replay_code_entries(
+            store, spec, runtime, location_prefix="target/provenance"
+        )
+        (owner,) = [entry for entry in located if entry.code == first]
+        assert owner.location.startswith(f"revisions/{source}/provenance/")
+        assert owner in current_workspace_code_trust_manifest(manager).entries
+        assert {entry.execution_identity() for entry in located} == {
+            entry.execution_identity() for entry in runtime
+        }
+
+        # A live input supplies the values directly. It runs no source code.
+        live = workspace_trust.locate_replay_code_entries(
+            store,
+            spec,
+            runtime,
+            location_prefix="target/provenance",
+            skip_producer=lambda edge: edge.name == "values",
+        )
+        assert [entry.code for entry in live] == [last]
+
+
+def test_replay_review_uses_the_recorded_fit_only():
+    from erlab._provenance import ProvenanceGraph
+    from erlab._provenance._document import GraphDocument
+    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+
+    graph = ProvenanceGraph()
+    store = _ProvenanceRevisionStore()
+    store.bind_graph(graph)
+    data = xr.DataArray(np.arange(5.0), dims="x")
+    for name in ("first", "other"):
+        graph.add_source(name, data)
+        graph.adopt_application(
+            name,
+            f"{name}-fit",
+            xr.DataArray(1.0),
+            _model_fit_operation(),
+            input_role="source",
+        )
+    spec = script(
+        ScriptCodeOperation(label="Offset", code="out = values + 3"),
+        start_label="Use fit",
+        active_name="out",
+        primary_input="values",
+        script_inputs=(ScriptInput(name="values", revision_id="first-fit"),),
+    )
+    runtime = provenance_code_trust_entries(
+        spec, location_prefix="runtime", input_store=store, external_input_names=set()
+    )
+    assert len(runtime) == 2
+    located = workspace_trust.locate_replay_code_entries(
+        store, spec, runtime, location_prefix="target/provenance"
+    )
+    document = GraphDocument.capture(graph)
+    calculation = document.revisions["first-fit"].calculation
+    (owner,) = [e for e in located if e.location.startswith("operation-graph/")]
+    assert owner.location.startswith(f"operation-graph/calculations/{calculation}/")
+    assert (
+        owner
+        in workspace_code_trust_manifest(
+            {
+                "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+                "operation_graph": document.model_dump(mode="json"),
+            }
+        ).entries
+    )
+
+
+def test_workspace_review_keeps_script_signed_on_source_revision(
+    tmp_path, manager_context
+):
+    from erlab._provenance._operations import GaussianFilterOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "filtered-script.itws"
+    data = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    code = "derived = data + 1"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=_script_source(code),
+            replay_source_data=data,
+            show=False,
+        )
+        node = manager._node_for_target(0)
+        node.slicer_area.apply_filter_operation(
+            GaussianFilterOperation(sigma={"x": 0.5})
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2)
+        graph = manager._operations.graph
+        display_id = graph.current_revision(node.uid)
+        assert graph.has_display_filter(display_id)
+        # The filter reads the signed source. It cannot add a second
+        # copy of its code under the displayed revision.
+        source_id = graph.source_revision(node.uid)
+        live = current_workspace_code_trust_manifest(manager)
+        locations = [entry.location for entry in live.entries if entry.code == code]
+        assert any(
+            loc.startswith(f"revisions/{source_id}/provenance/") for loc in locations
+        )
+        assert not any(loc.startswith(f"revisions/{display_id}/") for loc in locations)
+        manager._workspace_controller.saving._save_workspace_document(path)
+        saved = _current_workspace_manifest(path)
+        assert workspace_code_trust_manifest(saved) == live
+
+    with manager_context() as manager:
+        assert _load_workspace(manager, path)
+        assert current_workspace_code_trust_manifest(manager) == live
+
+    # A change to the original producer still invalidates the review.
+    source = next(
+        record
+        for record in saved["provenance_revisions"]
+        if record["revision_id"] == source_id
+    )
+    operation = source["provenance_spec"]["steps"][-1]["operation"]
+    assert operation["code"] == code
+    operation["code"] = "derived = data + 2"
+    assert workspace_code_trust_manifest(saved) != live
+
+
+@pytest.mark.parametrize("omit_node_history", [False, True])
+def test_workspace_review_keeps_closed_script_and_pending_fit(
+    tmp_path, manager_context, monkeypatch, omit_node_history
+):
+    from erlab._provenance import Follow, Recipe
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    monkeypatch.setattr(workspace_trust, "workspace_path_is_trusted", lambda _: False)
+    path = tmp_path / "closed-script.itws"
+    data = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    code = "derived = data + 13"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 13, _in_manager=True),
+            provenance_spec=_script_source(code),
+            replay_source_data=data,
+            show=False,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + 1)
+        graph = manager._operations.graph
+        source = manager._node_for_target(0)
+        result = manager._node_for_target(1)
+        script_id = graph.current_revision(source.uid)
+        result_id = graph.current_revision(result.uid)
+        graph.set_recipe(
+            result.uid, Recipe.bind(_model_fit_operation(), Follow(source.uid))
+        )
+        manager.remove_imagetool(0)
+        manager.get_imagetool(1).hide()
+        live = current_workspace_code_trust_manifest(manager)
+        assert any(
+            entry.location.startswith(f"revisions/{script_id}/provenance/")
+            and entry.code == code
+            for entry in live.entries
+        )
+        assert any(
+            entry.location.startswith("operation-graph/")
+            and entry.feature == "erlab.provenance.model-fit-parameter-expression"
+            for entry in live.entries
+        )
+        manager._workspace_controller.saving._save_workspace_document(path)
+
+    saved = _current_workspace_manifest(path)
+    revisions = {
+        record["revision_id"]: record for record in saved["provenance_revisions"]
+    }
+    # The recorded addition has no executable content. Its closed source
+    # still owns the signed script, even with a different fit pending.
+    assert "provenance_spec" not in revisions[result_id]
+    assert revisions[script_id]["provenance_spec"] is not None
+    assert workspace_code_trust_manifest(saved) == live
+    if omit_node_history:
+        # Review also works when only the graph refers to the closed source.
+        with _edit_current_workspace_payload_attrs(path, "1") as attrs:
+            attrs.pop(_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR, None)
+            attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+        assert workspace_code_trust_manifest(_current_workspace_manifest(path)) == live
+
+    def unexpected_read(*_args):
+        pytest.fail("Code review read a workspace checkpoint")
+
+    monkeypatch.setattr(
+        "erlab.interactive.imagetool.manager._workspace._revisions._read_revision_checkpoint",
+        unexpected_read,
+    )
+    with manager_context() as manager:
+        assert _load_workspace(manager, path)
+        assert current_workspace_code_trust_manifest(manager) == live
+        assert manager._node_for_target(1).imagetool is None
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+
+        # Import remaps the closed revision. Its new location needs approval.
+        controller = manager._workspace_controller
+        controller._set_workspace_code_trust(untrusted_document_trust(live))
+        assert _load_workspace(manager, path, replace=False)
+        combined = current_workspace_code_trust_manifest(manager)
+        scripts = tuple(entry for entry in combined.entries if entry.code == code)
+        assert len({entry.location for entry in scripts}) == 2
+        assert all(
+            controller.issue_code_execution_capability((entry,)) is None
+            for entry in scripts
+        )
+        reviewed = []
+
+        def confirm(_parent, manifest, **_kwargs):
+            reviewed.append(manifest)
+            return True
+
+        monkeypatch.setattr(
+            "erlab.interactive.imagetool.manager._workspace._controller.confirm_code_trust",
+            confirm,
+        )
+        controller.review_and_approve_workspace_code_trust()
+        assert reviewed == [combined]
+        assert current_workspace_code_trust_manifest(manager) == combined
+        assert controller.issue_code_execution_capability(scripts) is not None
+        assert all(
+            node.imagetool is None for node in manager._tool_graph.nodes.values()
+        )
+
+
 def test_workspace_trust_adapter_rejects_invalid_metadata() -> None:
     assert not workspace_trust.workspace_path_is_trusted("workspace.txt")
     assert workspace_trust._decoded_json_mapping("{") is None
     assert workspace_trust._decoded_json_mapping("[]") is None
 
+    with pytest.raises(ValueError, match="revision has no ID"):
+        workspace_code_trust_manifest({"provenance_revisions": [{}]})
     with pytest.raises(TypeError, match="attribute entry is invalid"):
         workspace_trust._entry_attrs({"payload_attrs": [["only-one-item"]]})
     with pytest.raises(TypeError, match="identifier must be a string"):
@@ -633,11 +1322,9 @@ def _released_fit_provenance_data(saved_kind):
 
     import xarray_lmfit
 
+    from erlab._provenance._operations import CorrectWithEdgeOperation
     from erlab.analysis import gold
     from erlab.analysis.fit.models import PolynomialModel
-    from erlab.interactive.imagetool._provenance._operations import (
-        CorrectWithEdgeOperation,
-    )
 
     alpha = np.linspace(-1.0, 1.0, 9)
     energy = np.linspace(-0.5, 0.5, 21)
@@ -698,7 +1385,7 @@ def _restore_released_fit_provenance(workspace, current_blob, released_blob):
 
 
 def _save_released_fit_provenance_workspace(manager_context, workspace, saved_kind):
-    from erlab.interactive.imagetool._provenance._code import _FIT_DATASET_MARKER
+    from erlab._provenance._code import _FIT_DATASET_MARKER
 
     operation, released_blob, data, expected = _released_fit_provenance_data(saved_kind)
     with manager_context() as manager:
@@ -900,14 +1587,12 @@ def test_fit_provenance_approval_preserves_saved_revision_history(
         with WorkspaceStore(after_approval) as store:
             normalized_manifest = store.current_generation().manifest
         assert not workspace_code_trust_manifest(normalized_manifest).entries
-        assert original_revision_id not in {
-            entry["revision_id"]
+        normalized_records = {
+            entry["revision_id"]: entry
             for entry in normalized_manifest["provenance_revisions"]
         }
-        assert normalized_revision_id in {
-            entry["revision_id"]
-            for entry in normalized_manifest["provenance_revisions"]
-        }
+        assert original_revision_id not in normalized_records
+        assert normalized_revision_id in normalized_records
         with WorkspaceStore(before_approval) as store:
             assert store.current_generation().manifest == original_manifest
 
@@ -922,11 +1607,23 @@ def test_fit_provenance_approval_preserves_saved_revision_history(
         assert not document_trust_is_trusted(manager._workspace_state.code_trust)
         entries = current_workspace_code_trust_manifest(manager).entries
         assert any("serialized-callable" in entry.code for entry in entries)
-        for manifest in (original_manifest, normalized_manifest):
-            for entry in manifest["provenance_revisions"]:
-                retained = manager._provenance_revisions.get(entry["revision_id"])
-                assert retained is not None
-                assert revision_manifest_entry(retained) == entry
+        # The signed input keeps its exact owner and payload. An approved
+        # fit can become a graph operation, with a different display label.
+        revisions = manager._provenance_revisions
+        for entry in original_manifest["provenance_revisions"]:
+            retained = revisions.get(entry["revision_id"])
+            assert retained is not None
+            assert revision_manifest_entry(retained) == entry
+        approved = revisions.get(normalized_revision_id)
+        saved = normalized_records[normalized_revision_id]
+        assert approved.checkpoint_object_id == saved["checkpoint_object_id"]
+        assert (
+            approved.provenance_spec.operations[-1].model_dump(mode="json")
+            == saved["provenance_spec"]["steps"][-1]["operation"]
+        )
+        assert not provenance_operation_code_trust_entries(
+            approved.provenance_spec.operations[-1], location_prefix="operation"
+        )
         for target in (0, 1):
             manager.get_imagetool(target)
             node = manager._node_for_target(target)
@@ -951,6 +1648,42 @@ def test_fit_provenance_approval_preserves_saved_revision_history(
             xr.testing.assert_identical(
                 manager._provenance_revisions.resolve_data(revision_id), original_data
             )
+
+
+def test_legacy_selection_does_not_relocate_stored_python(tmp_path, manager_context):
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    original = tmp_path / "script.itws"
+    saved = tmp_path / "saved.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data * 2, _in_manager=True),
+            provenance_spec=script(
+                start_label="Double",
+                seed_code="derived = data * 2",
+                active_name="derived",
+            ),
+            show=False,
+        )
+        cut = {"x": slice(1, None)}
+        child = manager.add_imagetool_child(
+            ImageTool((data * 2).isel(cut), _in_manager=True),
+            0,
+            source_spec=selection(IselOperation(kwargs=cut)),
+            show=False,
+        )
+        controller = manager._workspace_controller
+        manifest = current_workspace_code_trust_manifest(manager)
+        assert manifest.has_executable_code
+        controller.saving._save_workspace_document(original)
+        for path in (original, saved):
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            restored = current_workspace_code_trust_manifest(manager)
+            assert restored.canonical_bytes() == manifest.canonical_bytes()
+            assert not manager._operations.graph.has_recipe(child)
+            if path == original:
+                controller.saving._save_workspace_document(saved)
 
 
 @pytest.mark.parametrize("retain_snapshot", [False, True])
@@ -1005,9 +1738,7 @@ def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
             replay_source_data=None,
         )
         later_revision_id = node.current_revision_id
-        manager._workspace_controller.saving._save_workspace_document(
-            original_workspace
-        )
+        _save_legacy_generation(manager, original_workspace)
 
     reset_saved_code_trust(domain="erlab.workspace")
     with manager_context() as manager:
@@ -1048,6 +1779,9 @@ def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
             )
             assert editor.can_revert_row(row)[0]
             editor.revert_row(row)
+            graph = manager._operations.graph
+            assert graph.source_revision(node.uid) == original_revision_id
+            assert graph.current_revision(node.uid) == original_revision_id
             assert node.current_revision_id == original_revision_id
             xr.testing.assert_identical(node.current_source_data(), data)
             assert not document_trust_is_trusted(manager._workspace_state.code_trust)
@@ -1196,7 +1930,7 @@ def test_fit_provenance_approval_releases_old_workspace_after_save_as(
 def test_associated_signed_tool_fit_provenance_survives_same_file_save(
     qtbot, tmp_path, monkeypatch, manager_context, materialize
 ) -> None:
-    from erlab.interactive.imagetool._provenance._code import _FIT_DATASET_MARKER
+    from erlab._provenance._code import _FIT_DATASET_MARKER
 
     operation, released_blob, data, expected = _released_fit_provenance_data("builtin")
     workspace = tmp_path / "associated-fit-input.itws"
@@ -1261,7 +1995,7 @@ def test_associated_signed_tool_fit_provenance_survives_same_file_save(
 def test_provenance_normalization_rolls_back_all_owners_and_revisions(
     monkeypatch, manager_context, failure
 ) -> None:
-    from erlab.interactive.imagetool._provenance._code import _FIT_DATASET_MARKER
+    from erlab._provenance._code import _FIT_DATASET_MARKER
 
     operation, released_blob, data, expected = _released_fit_provenance_data("builtin")
     released_operation = operation.model_copy(
@@ -1381,11 +2115,7 @@ def test_trusting_legacy_pending_fit_payload_completes_manifest_before_save(
         child.attrs[_persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR] = (
             json.dumps(full_data().model_dump(mode="json"))
         )
-        manifest = manager._workspace_controller.saving._workspace_manifest()
-        manifest["schema_version"] = 4
-        manifest.pop("provenance_revisions", None)
-        for entry in manifest["nodes"]:
-            entry.pop("current_revision_id", None)
+        manifest = _legacy_tree_manifest(manager)
 
         def _remove_new_revision_refs(payload) -> None:
             if isinstance(payload, dict):
@@ -1465,7 +2195,7 @@ def test_trusting_legacy_pending_fit_payload_completes_manifest_before_save(
 @pytest.mark.parametrize("reloads", [0, 1, 2])
 @pytest.mark.parametrize("hook", ["none", "live", "dataset", "saved", "invalid_saved"])
 def test_pending_payload_inspection_preserves_hooks_across_utils_reload(
-    monkeypatch, reloads: int, hook: str
+    monkeypatch, reloadable_interactive_utils, reloads: int, hook: str
 ) -> None:
     entry = create_payload_entry(
         "test.reload-payload", "payload", "payload_code()", b"saved payload"
@@ -1474,41 +2204,31 @@ def test_pending_payload_inspection_preserves_hooks_across_utils_reload(
     opened = []
     closed = []
 
-    def make_tool_class(base: type) -> type:
-        class ReloadProbe(base):
-            def __init__(self, *args, **kwargs):
-                pytest.fail("pending payload inspection must not construct the tool")
+    class ReloadProbe(reloadable_interactive_utils.ToolWindow):
+        def __init__(self, *args, **kwargs):
+            pytest.fail("pending payload inspection must not construct the tool")
 
-        def live_payload(self):
-            pytest.fail("pending payload inspection must not use a live tool hook")
+        if hook in {"live", "saved", "invalid_saved"}:
 
-        def dataset_payload(self, ds):
-            pytest.fail("pending payload inspection must use the saved inspector")
+            def _code_trust_payload_entries(self):
+                pytest.fail("pending payload inspection must not use a live tool hook")
 
-        def saved_payload(cls, ds):
-            inspected.append((cls, ds))
-            return None if hook == "invalid_saved" else (entry,)
+        if hook == "dataset":
 
-        if hook == "live":
-            ReloadProbe._code_trust_payload_entries = live_payload
-        elif hook == "dataset":
-            ReloadProbe._code_trust_payload_entries_from_dataset = dataset_payload
-        elif hook in {"saved", "invalid_saved"}:
-            ReloadProbe._code_trust_payload_entries = live_payload
-            ReloadProbe._code_trust_payload_entries_from_saved_dataset = classmethod(
-                saved_payload
-            )
-        return ReloadProbe
+            def _code_trust_payload_entries_from_dataset(self, ds):
+                pytest.fail("pending payload inspection must use the saved inspector")
 
-    before_reload = make_tool_class(interactive_utils.ToolWindow)
+        if hook in {"saved", "invalid_saved"}:
+
+            @classmethod
+            def _code_trust_payload_entries_from_saved_dataset(cls, ds):
+                inspected.append((cls, ds))
+                return None if hook == "invalid_saved" else (entry,)
+
     for _ in range(reloads):
-        importlib.reload(interactive_utils)
-    after_reload = make_tool_class(interactive_utils.ToolWindow)
+        importlib.reload(reloadable_interactive_utils)
 
-    class InheritedBeforeReload(before_reload):
-        pass
-
-    class InheritedAfterReload(after_reload):
+    class InheritedProbe(ReloadProbe):
         pass
 
     def open_payload(path, group, *, chunks):
@@ -1521,12 +2241,7 @@ def test_pending_payload_inspection_preserves_hooks_across_utils_reload(
     monkeypatch.setattr(
         workspace_trust.workspace_arrays, "open_workspace_dataset", open_payload
     )
-    for tool_cls in (
-        before_reload,
-        after_reload,
-        InheritedBeforeReload,
-        InheritedAfterReload,
-    ):
+    for tool_cls in (ReloadProbe, InheritedProbe):
         inspected.clear()
         opened.clear()
         closed.clear()
@@ -1874,17 +2589,21 @@ def test_signed_workspace_materializes_unchanged_fit_payload(
         assert node.tool_window._document_trust == signed
 
 
+@pytest.mark.parametrize("hidden", [False, True], ids=["open", "pending"])
 def test_signed_workspace_materializes_child_parent_source_code(
-    qtbot, tmp_path, manager_context
+    qtbot, tmp_path, manager_context, hidden
 ) -> None:
     reset_saved_code_trust(domain="erlab.workspace")
     workspace_path = tmp_path / "signed-child-parent-source.itws"
+    # The saved model constrains the slope to twice the intercept.
+    child_data = xr.DataArray([2.0, 3.0], dims="y", name="child")
+    x = np.arange(5.0)
     parent_data = xr.DataArray(
-        np.arange(10.0).reshape(2, 5),
+        child_data.values[:, None] * (1 + 2 * x),
         dims=("y", "x"),
+        coords={"x": x},
         name="parent",
     )
-    child_data = xr.DataArray(np.arange(2.0), dims="y", name="child")
     source_spec = _model_fit_source_spec()
 
     with manager_context() as manager:
@@ -1894,45 +2613,68 @@ def test_signed_workspace_materializes_child_parent_source_code(
         child.set_script_inputs(
             (
                 ScriptInput(
-                    name="data",
+                    name="counts",
                     data_role="displayed",
                     source_spec=source_spec.model_dump(mode="json"),
                 ),
             ),
-            primary_input="data",
+            primary_input="counts",
         )
         parent_uid = manager._node_for_target(0).uid
         child_uid = manager.add_childtool(
-            child,
-            script_inputs={"data": 0},
-            show=True,
+            child, script_inputs={"counts": 0}, show=not hidden
         )
 
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
         references = json.loads(
             _current_workspace_payload_attrs(
                 workspace_path, f"0/childtools/{child_uid}"
-            )["tool_data_references"]
+            )[_persistence_constants.TOOL_DATA_REFERENCES_ATTR]
         )
-        reference = references[_persistence_constants.SAVED_TOOL_DATA_NAME]
+        key = _persistence_constants.SAVED_TOOL_DATA_NAME
+        reference = references[key]
         assert reference["kind"] == "manager_node"
-        assert reference["input_name"] == "data"
+        assert "input_name" not in reference
         assert reference["node_uid"] == parent_uid
         assert reference["data_role"] == "displayed"
         assert reference["source_spec"] == source_spec.model_dump(mode="json")
         assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+
+    original = workspace_code_trust_manifest(
+        _current_workspace_manifest(workspace_path)
+    )
+    locations = [entry.location for entry in original.entries]
+    assert any("/tool-inputs/0:counts/source/" in path for path in locations)
+    assert any(f"/tool-data-references/{key}/source/" in path for path in locations)
+
+    if hidden:
+        copied = tmp_path / "pending-copy.itws"
+        with manager_context() as manager:
+            assert _load_workspace(manager, workspace_path)
+            node = manager._child_node(child_uid)
+            assert node.pending_workspace_tool_payload is not None
+            manager._workspace_controller.saving._save_workspace_document(copied)
+            assert node.pending_workspace_tool_payload is not None
+        saved = workspace_code_trust_manifest(_current_workspace_manifest(copied))
+        assert saved.canonical_bytes() == original.canonical_bytes()
+        workspace_path.unlink()
+        workspace_path = copied
 
     with manager_context() as manager:
         assert _load_workspace(manager, workspace_path)
         signed = manager._workspace_state.code_trust
         assert _trust_uses_saved_signature(signed)
         node = manager._child_node(child_uid)
+        if hidden:
+            assert node.materialize_pending_workspace_payload()
 
         assert manager._workspace_state.code_trust == signed
         assert node.tool_window is not None
         assert node.tool_window._document_trust == signed
+        assert node.tool_window.primary_input == "counts"
+        assert node.tool_window.script_inputs[0].name == "counts"
         assert node.tool_window.script_inputs[0].parsed_source_spec() == source_spec
-        assert node.tool_window.tool_data.dims == ("y",)
+        xr.testing.assert_allclose(node.tool_window.tool_data, child_data)
 
 
 def test_workspace_code_trust_manifest_limits_selected_import_paths() -> None:
@@ -2322,11 +3064,6 @@ def test_uninspectable_saved_workspace_fails_closed_for_current_document(
 ) -> None:
     save_calls: list[None] = []
     monkeypatch.setattr(
-        workspace_trust,
-        "workspace_code_trust_manifest",
-        lambda _manifest: (_ for _ in ()).throw(TypeError("unavailable tool")),
-    )
-    monkeypatch.setattr(
         "erlab.interactive.imagetool.manager._workspace._controller.save_document_trust",
         lambda *_args, **_kwargs: save_calls.append(None),
     )
@@ -2334,7 +3071,7 @@ def test_uninspectable_saved_workspace_fails_closed_for_current_document(
     with manager_context() as manager:
         initial_trust = manager._workspace_state.code_trust
         manager._workspace_controller._record_saved_workspace_code_trust(
-            {},
+            _workspace_manifest("print(1)", tool_identifier="missing.Tool"),
             trusted_lineage=True,
             current_document=current_document,
         )
@@ -2394,22 +3131,60 @@ def test_workspace_code_trust_manifest_includes_live_python_provenance(
     assert manifest.entries[0].feature == "erlab.provenance.script-code"
 
 
-def test_workspace_manifest_deduplicates_saved_imagetool_provenance(
-    monkeypatch: pytest.MonkeyPatch,
+def test_signed_imagetool_history_checks_conflicting_legacy_copy(
+    tmp_path, manager_context, monkeypatch
 ) -> None:
-    provenance = _script_source()
-    serialized = provenance.model_dump_json()
-    calls: list[None] = []
+    monkeypatch.setattr(workspace_trust, "workspace_path_is_trusted", lambda _: False)
+    workspace = tmp_path / "history.itws"
+    data = xr.DataArray(np.arange(3.0), dims="x", name="data")
+    code = "derived = data + 1"
+    with manager_context() as manager:
+        manager.add_imagetool(
+            ImageTool(data + 1, _in_manager=True),
+            provenance_spec=_script_source(code),
+            replay_source_data=data,
+            show=False,
+        )
+        original = current_workspace_code_trust_manifest(manager)
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+        older = tmp_path / "older.itws"
+        _save_legacy_generation(manager, older)
 
-    def counted_entries(spec, *, location_prefix):
-        calls.append(None)
-        return provenance_code_trust_entries(spec, location_prefix=location_prefix)
+    manager_key = _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+    itool_key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    assert manager_key not in _current_workspace_payload_attrs(workspace)
+    saved = workspace_code_trust_manifest(_current_workspace_manifest(workspace))
+    assert saved.entries == original.entries
+    with manager_context() as manager:
+        assert _load_workspace(manager, workspace)
+        assert manager._node_for_target(0).imagetool is None
+        assert current_workspace_code_trust_manifest(manager).entries == saved.entries
+        manager.get_imagetool(0)
+        assert current_workspace_code_trust_manifest(manager).entries == saved.entries
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
 
-    monkeypatch.setattr(
-        workspace_trust,
-        "provenance_code_trust_entries",
-        counted_entries,
-    )
+    # An older file can contain two different scripts at the same location.
+    # The Manager copy wins on load, but both must pass the approval check.
+    other = "derived = data + 99"
+    with _edit_current_workspace_payload_attrs(older) as attrs:
+        attrs[manager_key] = attrs[itool_key]
+        attrs[itool_key] = attrs[itool_key].replace(code, other)
+    changed = workspace_code_trust_manifest(_current_workspace_manifest(older))
+    assert {entry.code for entry in changed.entries} == {code, other}
+    with manager_context() as manager:
+        assert _load_workspace(manager, older, replace=False)
+        assert not document_trust_is_trusted(manager._workspace_state.code_trust)
+        manager.get_imagetool(0)
+        assert current_workspace_code_trust_manifest(manager).entries == saved.entries
+        controller = manager._workspace_controller
+        assert controller.issue_code_execution_capability(saved.entries) is None
+
+
+def test_workspace_manifest_deduplicates_saved_imagetool_provenance(
+    inspected_programs,
+) -> None:
+    serialized = _script_source().model_dump_json()
     manifest = workspace_code_trust_manifest(
         _workspace_manifest_from_attrs(
             {
@@ -2420,7 +3195,7 @@ def test_workspace_manifest_deduplicates_saved_imagetool_provenance(
     )
 
     assert len(manifest.entries) == 1
-    assert calls == [None]
+    assert inspected_programs == ["0/provenance"]
 
 
 @pytest.mark.parametrize("extra_statement", [False, True])
@@ -2524,7 +3299,7 @@ def test_current_workspace_manifest_includes_distinct_pending_itool_provenance(
     data = xr.DataArray(np.arange(3.0), dims="x", name="data")
     tool = ImageTool(data)
     qtbot.addWidget(tool)
-    safe = full_data(AverageOperation(dims=("x",)))
+    safe = full_data(QSelAggregationOperation(dims=("x",)))
     executable = _script_source()
     attrs = {
         "manager_node_provenance_spec": safe.model_dump_json(),
@@ -2616,7 +3391,7 @@ def test_provenance_manifest_ignores_safe_pipeline_and_review_state() -> None:
             active_name="derived",
             steps=(
                 ReplayStep(
-                    operation=AverageOperation(dims=(average_dim,)),
+                    operation=QSelAggregationOperation(dims=(average_dim,)),
                     input_policy="current",
                 ),
             ),
@@ -2908,7 +3683,11 @@ def test_unsigned_structured_concat_preserves_input_code_trust(
         target.revision_id_for_role("source")
         provenance = target.provenance_spec
         assert provenance is not None
-        entries = provenance_code_trust_entries(provenance, location_prefix="runtime")
+        entries = provenance_code_trust_entries(
+            provenance,
+            location_prefix="runtime",
+            input_store=manager._provenance_revisions,
+        )
         assert bool(entries) is upstream_code
         assert all(entry.code == source_code for entry in entries)
         assert [operation.op for operation in provenance.operations] == ["concat"]
@@ -2932,7 +3711,9 @@ def test_unsigned_structured_concat_preserves_input_code_trust(
         )
         if upstream_code:
             entries = provenance_code_trust_entries(
-                target.provenance_spec, location_prefix="runtime"
+                target.provenance_spec,
+                location_prefix="runtime",
+                input_store=manager._provenance_revisions,
             )
             assert entries
             assert target.slicer_area._stored_code_authorizer(entries) is None
@@ -2940,7 +3721,7 @@ def test_unsigned_structured_concat_preserves_input_code_trust(
             assert manager.code_trust_banner.isHidden()
             updated = (data + 10).assign_coords(beta=0)
             manager.get_imagetool(0).slicer_area.replace_source_data(updated)
-            assert manager._lineage_controller._reload_script_derived_target(2)
+            assert target.reload_source_data()
             expected = xr.concat(
                 [updated, (data + 1).assign_coords(beta=1)],
                 dim="beta",
@@ -2981,7 +3762,8 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
             + ", ".join(f"{key}={value!r}" for key, value in kwargs.items())
             + ")"
         )
-        target = manager._lineage_controller._show_multi_input_script_result(
+        target = show_legacy_script_result(
+            manager,
             xr.concat([first, second], **kwargs),
             (0, 1),
             operation_label="Concatenate selected ImageTools",
@@ -2989,11 +3771,10 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
             data_role="source",
         )
         assert target == 2
-        controller = manager._workspace_controller
-        controller.saving._save_workspace_document(workspace)
+        _save_legacy_generation(manager, workspace)
         saved = json.loads(
             _current_workspace_payload_attrs(workspace, "2")[
-                _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+                _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
             ]
         )
         assert saved["steps"][0]["operation"]["op"] == "script_code"
@@ -3018,12 +3799,15 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         expected = xr.concat([updated, second], **kwargs)
         xr.testing.assert_identical(node.current_source_data(), expected)
         manager._workspace_controller.saving._save_workspace_document(workspace)
-        saved = json.loads(
-            _current_workspace_payload_attrs(workspace, "2")[
-                _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
-            ]
+        saved = _current_workspace_manifest(workspace)
+        assert _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR not in (
+            _current_workspace_payload_attrs(workspace, "2")
         )
-        assert saved["steps"][0]["operation"]["op"] == "concat"
+        graph = saved["operation_graph"]
+        source = graph["entries"][node.uid]["source"]
+        calculation = graph["revisions"][source]["calculation"]
+        assert graph["calculations"][calculation]["operation"]["op"] == "concat"
+        assert not workspace_code_trust_manifest(saved).has_executable_code
 
     with manager_context() as manager:
         assert _load_workspace(manager, workspace)
@@ -3044,8 +3828,9 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         "typed-child-capture",
         "concat-cached",
         "concat-new",
-        "console-code",
-        "console-named-code",
+        "concat-replace",
+        "console-arithmetic",
+        "console-chain",
         "console-copy",
         "console-replace",
         "console-set-item",
@@ -3063,6 +3848,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
         coords={"y": np.arange(3), "x": np.arange(4)},
     )
     workspace = tmp_path / "concat.itws"
+    source_code = "derived = derived + 1"
     with manager_context() as manager:
         for offset in (0, 1):
             manager.add_imagetool(
@@ -3071,7 +3857,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
                     _in_manager=True,
                 ),
                 provenance_spec=full_data(
-                    ScriptCodeOperation(label="Offset", code="derived = derived + 1")
+                    ScriptCodeOperation(label="Offset", code=source_code)
                 ),
                 replay_source_data=(data + offset - 1).assign_coords(
                     beta=offset, gamma=offset
@@ -3120,25 +3906,32 @@ def test_saved_concat_keeps_trust_after_owned_change(
                 ]
             manager.tree_view.clearSelection()
             select_tools(manager, sources)
-            target = manager.ntools
-            accept_dialog(
-                manager.concat_action.trigger,
-                pre_call=lambda dialog: dialog._dim_line.setText("gamma"),
-            )
+            target = 1 if capture == "concat-replace" else manager.ntools
+
+            def configure(dialog):
+                dialog._dim_line.setText("gamma")
+                if capture == "concat-replace":
+                    dialog._result_combo.setCurrentIndex(
+                        dialog._result_combo.findData(dialog._RESULT_REPLACE)
+                    )
+                    dialog._replace_target_combo.setCurrentIndex(
+                        dialog._replace_target_combo.findData(target)
+                    )
+
+            accept_dialog(manager.concat_action.trigger, pre_call=configure)
             expected = manager._node_for_target(target).current_source_data()
         elif capture.startswith("console-"):
             from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
             tools = ToolsNamespace(manager)
             target = manager.ntools
-            if capture == "console-code":
+            if capture == "console-arithmetic":
                 expression = tools[2] + 1
                 assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
                 tools.itool(expression)
                 expected = expected + 1
-            elif capture == "console-named-code":
+            elif capture == "console-chain":
                 intermediate = tools[2] + 1
-                intermediate._set_console_name("intermediate")
                 expression = intermediate + 1
                 assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
                 tools.itool(expression)
@@ -3180,28 +3973,41 @@ def test_saved_concat_keeps_trust_after_owned_change(
         node = manager._node_for_target(target)
         xr.testing.assert_identical(node.current_source_data(), expected)
         runtime = provenance_code_trust_entries(
-            node.provenance_spec, location_prefix="runtime"
+            node.provenance_spec,
+            location_prefix="runtime",
+            input_store=manager._provenance_revisions,
         )
         assert bool(runtime) is (capture != "concat-new")
+        assert all(entry.code == source_code for entry in runtime)
         assert node.slicer_area._stored_code_authorizer(runtime) is not None
         if revision_id is not None:
-            record = manager._provenance_revisions.get(revision_id)
-            assert record is not None
-            entries = provenance_code_trust_entries(
-                record.provenance_spec,
-                location_prefix=f"revisions/{revision_id}/provenance",
+            assert node.revision_id_for_role("source") == revision_id
+            controller = manager._workspace_controller
+            entries = controller._locate_imagetool_code_trust_entries(
+                runtime, node_getter=lambda: node
             )
             assert entries
-            assert (
-                manager._workspace_controller.issue_code_execution_capability(entries)
-                is not None
-            )
+            signed = current_workspace_code_trust_manifest(manager)
+            assert all(entry in signed.entries for entry in entries)
+            if capture == "source":
+                # The two original scripts own the approval. Concatenating
+                # their values cannot introduce a third copy of either script.
+                applied = manager._operations.graph.revision(revision_id).producer
+                assert {entry.location.split("/")[1] for entry in entries} == {
+                    key for _, key in applied.inputs
+                }
+            assert controller.issue_code_execution_capability(entries) is not None
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
 def test_saved_missing_concat_reload_keeps_trust(
-    qtbot, accept_dialog, tmp_path, manager_context, nested
+    qtbot, accept_dialog, tmp_path, manager_context, nested, legacy
 ) -> None:
+    from tests.interactive.imagetool.manager.provenance._common import (
+        _manager_replay_file_spec,
+    )
+
     data = xr.DataArray(
         np.arange(12.0).reshape(3, 4),
         dims=("y", "x"),
@@ -3213,17 +4019,24 @@ def test_saved_missing_concat_reload_keeps_trust(
     with manager_context() as manager:
         for path, value in zip(paths, inputs, strict=True):
             value.to_netcdf(path, engine="h5netcdf")
-            manager.add_imagetool(
-                ImageTool(value, _in_manager=True),
-                provenance_spec=_manager_replay_file_spec(path),
-                show=False,
-            )
+            if legacy:
+                manager.add_imagetool(
+                    ImageTool(value, _in_manager=True),
+                    provenance_spec=_manager_replay_file_spec(path),
+                    show=False,
+                )
+                continue
+            open_netcdf_scans(qtbot, manager, [path])
         select_tools(manager, [0, 1])
         accept_dialog(
             manager.concat_action.trigger,
             pre_call=lambda dialog: dialog._dim_line.setText("beta"),
         )
         target = 2
+        graph = manager._operations.graph
+        for index in (0, 1):
+            source = graph.source_revision(manager._node_for_target(index).uid)
+            assert (graph.revision(source).backing is None) is legacy
         if nested:
             from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
@@ -3234,9 +4047,7 @@ def test_saved_missing_concat_reload_keeps_trust(
         for source in range(target):
             manager.remove_imagetool(source)
         manager._workspace_controller.saving._save_workspace_document(workspace)
-        assert (
-            _trust_uses_saved_signature(manager._workspace_state.code_trust) is nested
-        )
+        assert not current_workspace_code_trust_manifest(manager).has_executable_code
 
     for path, value in zip(paths, inputs, strict=True):
         (value + 10).to_netcdf(path, engine="h5netcdf", mode="w")
@@ -3246,7 +4057,8 @@ def test_saved_missing_concat_reload_keeps_trust(
     with manager_context() as manager:
         assert _load_workspace(manager, workspace)
         assert (
-            _trust_uses_saved_signature(manager._workspace_state.code_trust) is nested
+            manager._workspace_state.code_trust.reason
+            == CodeTrustReason.NO_EXECUTABLE_CODE
         )
         node = manager._node_for_target(target)
         manager.get_imagetool(target)
@@ -3263,14 +4075,13 @@ def test_saved_missing_concat_reload_keeps_trust(
         assert manager.code_trust_banner.isHidden()
         xr.testing.assert_identical(node.current_source_data(), expected)
         manager._workspace_controller.saving._save_workspace_document(workspace)
-        assert (
-            _trust_uses_saved_signature(manager._workspace_state.code_trust) is nested
-        )
+        assert not current_workspace_code_trust_manifest(manager).has_executable_code
 
     with manager_context() as manager:
         assert _load_workspace(manager, workspace)
         assert (
-            _trust_uses_saved_signature(manager._workspace_state.code_trust) is nested
+            manager._workspace_state.code_trust.reason
+            == CodeTrustReason.NO_EXECUTABLE_CODE
         )
         xr.testing.assert_identical(
             manager._node_for_target(target).current_source_data(), expected
@@ -3328,7 +4139,18 @@ def test_owned_capture_keeps_partial_approval_at_its_source(
                 )
                 target = manager.add_imagetool_child(imported, source, show=False)
             node = manager._node_for_target(target)
-            revision_id = node.revision_id_for_role("source")
+            owner = manager._node_for_target(source)
+            if copy_kind == "console":
+                # The console copy has no Python code. The referenced source
+                # revision still owns the script and its execution permission.
+                graph = manager._operations.graph
+                assert graph.followed_entries(node.uid) == {owner.uid}
+                assert not provenance_code_trust_entries(
+                    node.provenance_spec, location_prefix="runtime"
+                )
+                revision_id = graph.current_revision(owner.uid)
+            else:
+                revision_id = node.revision_id_for_role("source")
             record = manager._provenance_revisions.get(revision_id)
             assert record is not None
             captured = provenance_code_trust_entries(
@@ -3340,12 +4162,14 @@ def test_owned_capture_keeps_partial_approval_at_its_source(
                 controller.issue_code_execution_capability(captured) is not None
             ) is (source == 0 and copy_kind != "external-child")
             runtime = provenance_code_trust_entries(
-                node.provenance_spec, location_prefix="runtime"
+                node.provenance_spec,
+                location_prefix="runtime",
+                input_store=manager._provenance_revisions,
             )
+            assert runtime
             assert (node.slicer_area._stored_code_authorizer(runtime) is not None) is (
                 source == 0 and copy_kind != "external-child"
             )
-            owner = manager._node_for_target(source)
             original = provenance_code_trust_entries(
                 owner.provenance_spec, location_prefix="runtime"
             )

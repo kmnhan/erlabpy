@@ -128,7 +128,9 @@ def test_third_source_type_add_refresh_and_paste(curve_type):
     result = document.add_source_payloads((renamed_input,), {"new_name": replacement})
     assert result.updated == (("new_name", "curve"),)
     assert document.source_payloads["curve"] is replacement
-    assert document.update_source_payloads({"curve": curve_type}).updated == ("curve",)
+    result = document.add_source_payloads((source,), {"curve": curve_type})
+    assert result.updated == (("curve", "curve"),)
+    assert document.source_payloads["curve"] is curve_type
     operation = FigureOperationState.custom(label="curve", code="pass").model_copy(
         update={"sources": ("curve",)}
     )
@@ -177,36 +179,28 @@ def test_fit_decoding_remains_opaque(monkeypatch):
     assert decoded.blob == snapshot.blob
 
 
-def test_legacy_fit_source_storage_remains_readable(qtbot):
+def test_array_figure_without_source_manifest(qtbot):
     import json
 
-    import lmfit
+    from erlab.interactive import _persistence_constants
 
-    from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
-    from erlab.interactive.utils import ToolWindow
-
-    data = xr.DataArray(np.arange(7.0), dims="x", coords={"x": np.arange(7.0)})
-    snapshot = FigureFitSourceSnapshot.from_dataset(
-        data.xlm.modelfit("x", lmfit.models.LinearModel())
+    # ERLabPy 3.27 saved array sources directly in the dataset.
+    data = xr.DataArray(np.arange(7.0), dims="x", name="signal")
+    saved = data.to_dataset(name=_persistence_constants.SAVED_TOOL_DATA_NAME)
+    saved.attrs.update(
+        tool_cls_qualname=FigureComposerTool._qual_name(),
+        tool_title="Figure",
+        tool_data_name="signal",
+        tool_state=json.dumps(
+            {"sources": [{"name": "signal"}], "primary_source": "signal"}
+        ),
     )
-    tool = FigureComposerTool.from_source_payloads(
-        {"fit": snapshot},
-        sources=(FigureSourceState(name="fit", kind="fit"),),
-        operations=(),
+    assert (
+        FigureComposerTool._code_trust_payload_entries_from_saved_dataset(saved) == ()
     )
-    qtbot.addWidget(tool)
-    saved = tool.to_dataset()
-    saved.attrs.pop("figure_composer_source_manifest")
-    saved.attrs["figure_composer_fit_sources"] = json.dumps(
-        {"fit": snapshot.to_payload()}
-    )
-    restored = ToolWindow.from_dataset(saved)
+    restored = FigureComposerTool.from_dataset(saved)
     qtbot.addWidget(restored)
-    assert isinstance(restored, FigureComposerTool)
-    captured = restored._document.source_payload("fit", FigureFitSourceSnapshot)
-    assert captured is not None
-    assert captured.blob == snapshot.blob
-    assert restored.source_data() == {}
+    xr.testing.assert_identical(restored.source_data()["signal"], data)
 
 
 def test_array_codec_keeps_native_data_and_selection_base():
@@ -263,7 +257,6 @@ def test_third_source_type_tool_roundtrip(curve_type, qtbot, tmp_path, primary_s
     qtbot.addWidget(tool)
     saved = tool.to_dataset()
     assert "figure_composer_source_manifest" in saved.attrs
-    assert "figure_composer_fit_sources" not in saved.attrs
     restored = _restored_figure_composer_from_netcdf(tool, qtbot, tmp_path)
     assert set(restored.source_payloads()) == {"curve", "array"}
     captured = restored._document.source_payload("curve", type(curve_type))
@@ -295,17 +288,10 @@ def test_third_source_type_payload_refresh_undo_redo(curve_type, qtbot):
     assert tool.source_payload("curve", type(curve_type)).unit == "meV"
 
 
-def test_legacy_provider_state_migrates_without_fit_specific_fields():
-    fit = FigureSourceState.model_validate(
-        {
-            "name": "fit",
-            "kind": "fit",
-            "fit_selection": {"index": 2},
-        }
-    )
+def test_source_provider_defaults():
+    fit = FigureSourceState(name="fit", kind="fit", provider_selection={"index": 2})
     assert fit.provider_id == "fit"
     assert fit.provider_selection == {"index": 2}
-    assert "fit_selection" not in fit.model_dump()
     array = FigureSourceState(name="array", node_uid="node", data_role="source")
     assert array.provider_id == "array"
     assert array.provider_selection == {"data_role": "source"}
@@ -513,40 +499,28 @@ def test_unavailable_source_types_remain_inspectable(qtbot, tmp_path):
     assert restored.source_payload("retained", OpaqueSourcePayload) == unknown
 
 
-@pytest.mark.parametrize("fit_storage", ["live", "serialized"])
-def test_legacy_clipboard_keeps_mixed_source_snapshots(qtbot, monkeypatch, fit_storage):
+def test_v1_clipboard_keeps_array_selection_base(qtbot, monkeypatch):
     import json
     import types
 
-    from lmfit.models import LinearModel
-
-    from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
     from erlab.interactive._figurecomposer._tool import _STEPS_CLIPBOARD_MIME
 
     base = xr.DataArray(np.arange(7.0), dims="x", coords={"x": np.arange(7.0)})
     selected = base.isel(x=slice(1, 4))
-    fit = FigureFitSourceSnapshot.from_dataset(base.xlm.modelfit("x", LinearModel()))
-    sources = (
-        FigureSourceState(name="signal", isel={"x": slice(1, 4)}),
-        FigureSourceState(name="fit", kind="fit"),
-    )
-    operations = (
-        FigureOperationState.line(label="Signal", source="signal"),
-        FigureOperationState.fit_plot(source="fit"),
-    )
     payload = {
         "type": "erlab.figure_composer.steps",
         "version": 1,
-        "sources": [source.model_dump(mode="json") for source in sources],
-        "operations": [operation.model_dump(mode="json") for operation in operations],
+        "sources": [
+            {
+                "name": "signal",
+                "isel": {"x": {"__erlab_figure_composer_slice__": [1, 4, None]}},
+            }
+        ],
+        "operations": [{"kind": "line", "label": "Signal", "line_source": "signal"}],
     }
     mime = QtCore.QMimeData()
     mime.figure_composer_source_data = {"signal": selected}
     mime.figure_composer_selection_base_data = {"signal": base}
-    if fit_storage == "live":
-        mime.figure_composer_fit_source_data = {"fit": fit}
-    else:
-        payload["fit_sources"] = {"fit": fit.to_payload()}
     mime.setData(_STEPS_CLIPBOARD_MIME, json.dumps(payload).encode())
     destination = FigureComposerTool.empty()
     qtbot.addWidget(destination)
@@ -558,11 +532,8 @@ def test_legacy_clipboard_keeps_mixed_source_snapshots(qtbot, monkeypatch, fit_s
     assert captured is not None
     xr.testing.assert_identical(captured.data, selected)
     xr.testing.assert_identical(captured.selection_base, base)
-    captured_fit = destination.source_payload("fit", FigureFitSourceSnapshot)
-    assert captured_fit is not None
-    assert captured_fit.blob == fit.blob
+    assert destination.tool_status.sources[0].isel == {"x": slice(1, 4)}
     assert destination.tool_status.operations[0].line_source == "signal"
-    assert destination.tool_status.operations[1].sources == ("fit",)
 
 
 def test_third_source_type_native_clipboard(curve_type, qtbot):
@@ -791,6 +762,82 @@ def test_fit_parameter_provider_captures_numeric_data_and_follows_range(
         assert np.isnan(
             mixed.native_dataset.modelfit_stderr.sel(scan=30.0, param="other_slope")
         )
+
+
+def test_fit2d_parameter_source_replays_only_complete_accepted_fits(qtbot):
+    import erlab
+    from erlab._provenance._model import parse_tool_provenance_spec
+    from erlab._provenance._operations import ModelFitOperation
+    from erlab.analysis.fit.models import PolynomialModel
+    from erlab.interactive._figurecomposer._rendering import _render_into_figure
+
+    x = np.linspace(-1.0, 1.0, 21)
+    y = 3.0 + 2.0 * x + 0.01 * x**2
+    # The scan already uses the usual name of the coefficient dimension.
+    data = xr.DataArray(np.stack([y, 2 * y]), dims=("param", "x"), coords={"x": x})
+    tool = erlab.interactive.ftool(
+        data, model=PolynomialModel(degree=1), data_name="spectra", execute=False
+    )
+    qtbot.addWidget(tool)
+
+    def fit_row(index):
+        tool._set_current_index(index)
+        assert tool._run_fit()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+
+    fit_row(0)
+    partial = tool.figure_parameter_source_snapshot()
+    assert partial.provenance_spec is None
+    assert np.isnan(partial.native_dataset.modelfit_coefficients.isel(param=1)).all()
+
+    fit_row(1)
+    original = tool.figure_parameter_source_snapshot()
+    tool.normalize_check.setChecked(True)
+    snapshot = tool.figure_parameter_source_snapshot()
+    assert snapshot.provenance_spec == original.provenance_spec
+    xr.testing.assert_identical(snapshot.native_dataset, original.native_dataset)
+    assert snapshot.dimension == "param"
+    assert snapshot.parameter_names == ("c0", "c1")
+    values = snapshot.native_dataset.modelfit_coefficients
+    assert values.dims == ("param", "param_")
+    np.testing.assert_allclose(values.sel(param_="c1"), [2.0, 4.0])
+
+    spec = parse_tool_provenance_spec(snapshot.provenance_spec)
+    assert spec is not None
+    fit = spec.operations[-1]
+    assert isinstance(fit, ModelFitOperation)
+    assert fit.parameter is None
+    assert not fit.normalize
+    namespace = {"spectra": data}
+    exec(spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_allclose(
+        erlab.analysis.fit.parameter_dataset(namespace[spec.active_name]),
+        snapshot.native_dataset,
+    )
+
+    composer = FigureComposerTool.from_source_payloads(
+        {"parameters": snapshot},
+        sources=(FigureSourceState(name="parameters", kind="fit_parameters"),),
+        operations=(
+            FigureOperationState.fit_parameters(source="parameters", parameter="c1"),
+        ),
+    )
+    qtbot.addWidget(composer)
+    _render_into_figure(composer, composer.figure, sync_visible=False)
+    plot_namespace = {"parameters": snapshot.native_dataset}
+    exec(composer.generated_code(), plot_namespace)  # noqa: S102
+    for figure in (composer.figure, plot_namespace["fig"]):
+        line = figure.axes[0].lines[0]
+        np.testing.assert_array_equal(line.get_xdata(), [0, 1])
+        np.testing.assert_allclose(line.get_ydata(), [2.0, 4.0])
+
+    # Only the second row was refitted with normalization.
+    fit_row(1)
+    mixed = tool.figure_parameter_source_snapshot()
+    assert mixed.provenance_spec is None
+    updated = mixed.native_dataset.modelfit_coefficients
+    xr.testing.assert_identical(updated.isel(param=0), values.isel(param=0))
+    assert not np.allclose(updated.isel(param=1), values.isel(param=1))
 
 
 def test_fit_parameter_source_omits_replay_for_stale_fit_configuration(qtbot):

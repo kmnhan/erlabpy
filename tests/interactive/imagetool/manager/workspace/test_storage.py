@@ -191,7 +191,19 @@ def test_workspace_shares_variables_without_sharing_owner_metadata(
 
 
 @pytest.mark.parametrize(
-    "difference", ["values", "coords", "attrs", "zero", "nan", "shape", "dtype", "dims"]
+    "difference",
+    [
+        "values",
+        "coords",
+        "attrs",
+        "zero",
+        "nan",
+        "shape",
+        "dtype",
+        "dims",
+        "offset",
+        "strides",
+    ],
 )
 def test_workspace_sharing_verifies_data_and_metadata_after_hash_match(
     tmp_path, monkeypatch, difference
@@ -208,7 +220,14 @@ def test_workspace_sharing_verifies_data_and_metadata_after_hash_match(
     elif difference == "coords":
         second.coords["x"] = [0, 2]
     elif difference == "attrs":
+        second = first.copy(deep=False)
         second["x"].attrs["units"] = "mm"
+    elif difference == "offset":
+        values = np.arange(5.0)
+        first[name].data = values[:4].reshape(2, 2)
+        second[name].data = values[1:].reshape(2, 2)
+    elif difference == "strides":
+        second[name].data = first[name].data.T
     elif difference == "zero":
         second[name].values[0, 0] = -0.0
     elif difference == "nan":
@@ -222,7 +241,7 @@ def test_workspace_sharing_verifies_data_and_metadata_after_hash_match(
     monkeypatch.setattr(
         workspace_arrays._WorkspaceDatasetSharing,
         "_key",
-        staticmethod(lambda _ds: b"x"),
+        staticmethod(lambda _ds: 0),
     )
     with workspace_store.WorkspaceStore(
         tmp_path / "different.itws", create=True
@@ -272,6 +291,15 @@ def test_workspace_sharing_compares_values_in_bounded_blocks(monkeypatch):
     assert max(block_sizes) <= 1 << 20
     assert len(block_sizes) > len(first.variables)
 
+    # A saved window can view the same memory as its revision. Metadata
+    # still matters, but there is no need to compare the scan to itself.
+    block_sizes.clear()
+    scan = first.drop_vars(["x", "y"])
+    view = scan.copy(deep=False)
+    view[_persistence_constants.ITOOL_DATA_NAME].data = values.view()
+    assert workspace_arrays._WorkspaceDatasetSharing._equal(scan, view)
+    assert not block_sizes
+
 
 def test_workspace_sharing_does_not_materialize_lazy_arrays(monkeypatch):
     import dask.array as da
@@ -292,12 +320,11 @@ def test_workspace_sharing_does_not_materialize_lazy_arrays(monkeypatch):
     monkeypatch.setattr(
         workspace_arrays, "_workspace_dataset_can_write_h5py", no_payload_inspection
     )
-    assert (
-        workspace_arrays._WorkspaceDatasetSharing._key(
-            data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
-        )
-        is None
-    )
+    stored = data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
+    sharing = workspace_arrays._WorkspaceDatasetSharing
+    assert sharing._key(stored) is None
+    assert sharing._equal(stored, stored.copy(deep=False))
+    assert not sharing._equal(stored, stored + 1)
 
 
 def test_workspace_copy_sharing_does_not_reuse_replaced_source_file(tmp_path):
@@ -565,14 +592,6 @@ def test_workspace_storage_rejects_changed_publication_and_nonworkspace_recovery
     workspace_storage._recover_workspace_transactions(path)
 
 
-def test_open_workspace_h5_file_for_update_uses_legacy_path(tmp_path) -> None:
-    path = tmp_path / "legacy.h5"
-    with workspace_storage._open_workspace_h5_file_for_update(path) as h5_file:
-        h5_file.attrs["updated"] = True
-    with h5py.File(path, "r") as h5_file:
-        assert h5_file.attrs["updated"]
-
-
 def test_workspace_recovery_discards_prepared_legacy_transaction(tmp_path) -> None:
     fname = tmp_path / "prepared.itws"
     _write_transaction_test_workspace(fname)
@@ -656,10 +675,10 @@ def test_workspace_recovery_restores_legacy_attribute_backups(tmp_path) -> None:
         txn_group, _pending_root, _backup_root = _create_legacy_transaction(
             h5_file, "attrs", status="committing"
         )
-        workspace_storage._write_workspace_attr_backup(txn_group, 0, "/", h5_file.attrs)
-        workspace_storage._write_workspace_attr_backup(
-            txn_group, 1, "0/imagetool", h5_file["0/imagetool"].attrs
-        )
+        for index, target in enumerate(("/", "0/imagetool")):
+            backup = txn_group.create_group(f"attr_backups/{index}")
+            backup.attrs["target_path"] = target
+            backup.create_group("attrs").attrs.update(h5_file[target].attrs)
         workspace_arrays._replace_h5_attrs(
             h5_file.attrs, _transaction_test_root_attrs(delta_save_count=1)
         )
@@ -1389,12 +1408,13 @@ def test_workspace_unchanged_generation_reuses_legacy_manifest_storage(
     tmp_path, monkeypatch
 ) -> None:
     path = tmp_path / "legacy-manifest.itws"
-    manifest = _save_as_seed_manifest("kept")
+    manifest = dict(_save_as_seed_manifest("kept"), schema_version=7)
     text = workspace_store.WorkspaceStore._manifest_text(manifest)
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
             h5_file.require_group(store.object_path("kept"))
             group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+            h5_file.attrs["imagetool_workspace_schema_version"] = 7
             committed = group.create_group("00000000000000000001")
             dataset = committed.create_dataset(
                 "manifest", data=text, dtype=h5py.string_dtype("utf-8")
@@ -1409,7 +1429,9 @@ def test_workspace_unchanged_generation_reuses_legacy_manifest_storage(
 
         monkeypatch.setattr(store, "write_session", unexpected_write)
         saved = workspace_storage._write_workspace_generation(
-            store, _save_as_seed_plan(path), compression_mode="none"
+            store,
+            replace(_save_as_seed_plan(path), manifest=manifest),
+            compression_mode="none",
         )
         assert saved.sequence == 1
         assert saved.manifest == manifest
@@ -1426,6 +1448,7 @@ def test_workspace_unchanged_generation_reuses_legacy_manifest_storage(
         "checksum",
         "missing_checksum",
         "manifest_text",
+        "body",
         "manifest_type",
         "dangling_generation",
         "missing_preserved_group",
@@ -1466,6 +1489,8 @@ def test_workspace_unchanged_generation_does_not_skip_required_writes(
                 del h5_file[newest]["manifest"].attrs["sha256"]
             elif change == "manifest_text":
                 h5_file[newest]["manifest"][()] = b"{}"
+            elif change == "body":
+                h5_file[newest]["body"][()] = b"{}"
             elif change == "manifest_type":
                 checksum = h5_file[newest]["manifest"].attrs["sha256"]
                 del h5_file[newest]["manifest"]
@@ -2119,10 +2144,10 @@ def test_workspace_save_as_seed_rejects_changes_during_source_inspection(
     source = save_as_seed_source
     target = tmp_path / "prepared.itws"
     previous_stat = source.stat()
-    read_attrs = workspace_arrays._read_workspace_root_attrs_h5py
+    read_generation = workspace_store.WorkspaceStore.read_generation
 
-    def _read_then_change_source(path):
-        attrs = read_attrs(path)
+    def _read_then_change_source(h5_file):
+        generation = read_generation(h5_file)
         if source_change == "mtime":
             os.utime(
                 source,
@@ -2138,10 +2163,12 @@ def test_workspace_save_as_seed_rejects_changes_during_source_inspection(
                 replacement.replace(source)
             except PermissionError:
                 pytest.skip("The filesystem does not allow replacing the open source")
-        return attrs
+        return generation
 
     monkeypatch.setattr(
-        workspace_arrays, "_read_workspace_root_attrs_h5py", _read_then_change_source
+        workspace_store.WorkspaceStore,
+        "read_generation",
+        staticmethod(_read_then_change_source),
     )
     monkeypatch.setattr(
         workspace_storage.workspace_file_copy,

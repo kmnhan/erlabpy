@@ -18,11 +18,9 @@ from pyqtgraph.GraphicsScene import mouseEvents
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool._colorlevels import (
-    finite_percentile_limits,
-    resolve_image_levels,
-)
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Follow
+from erlab._provenance._model import (
+    ReplayStep,
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
@@ -31,11 +29,15 @@ from erlab.interactive.imagetool._provenance._model import (
     public_data,
     selection,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     IselOperation,
     SelectCoordOperation,
     SqueezeOperation,
     TransposeOperation,
+)
+from erlab.interactive.imagetool._colorlevels import (
+    finite_percentile_limits,
+    resolve_image_levels,
 )
 from erlab.interactive.imagetool.viewer_linking import record_history, suppress_history
 from erlab.interactive.imagetool.viewer_state import (
@@ -1208,7 +1210,7 @@ class ItoolPlotItem(pg.PlotItem):
 
     def _get_axis_dims(self, uniform: bool) -> tuple[str | None, str | None]:
         source_dims = (
-            self.slicer_area.data.dims if uniform else self.array_slicer.physical_dims
+            self.array_slicer.dims if uniform else self.array_slicer.physical_dims
         )
         dim_list = [str(source_dims[axis]) for axis in self.display_axis]
 
@@ -1250,7 +1252,7 @@ class ItoolPlotItem(pg.PlotItem):
         """Whether the current view limits are smaller than the full data range."""
         manual_limits = dict(self.slicer_area.manual_limits)
         for ax_idx in self.display_axis:
-            dim_name = str(self.slicer_area.data.dims[ax_idx])
+            dim_name = str(self.array_slicer.dims[ax_idx])
             if dim_name in manual_limits:
                 mn, mx = sorted(self.slicer_area.array_slicer.lims_uniform[ax_idx])
                 manual_mn, manual_mx = sorted(manual_limits[dim_name])
@@ -1266,7 +1268,7 @@ class ItoolPlotItem(pg.PlotItem):
         limits = self.slicer_area.make_slice_dict()
         indexers: dict[Hashable, slice] = {}
         for axis in self.display_axis:
-            display_dim = self.slicer_area.data.dims[axis]
+            display_dim = self.array_slicer.dims[axis]
             if display_dim in limits:
                 indexers[display_dim] = limits[display_dim]
         return self.array_slicer.crop_selection(indexers)
@@ -1296,8 +1298,10 @@ class ItoolPlotItem(pg.PlotItem):
             data, self.slicer_area._data
         )
 
-        return erlab.utils.array.sort_coord_order(
-            data, self.slicer_area._data.coords.keys()
+        return self.slicer_area._public_data(
+            erlab.utils.array.sort_coord_order(
+                data, self.slicer_area._data.coords.keys()
+            )
         )
 
     def _selection_operations(self, cursor: int) -> tuple[ToolProvenanceOperation, ...]:
@@ -1573,61 +1577,83 @@ class ItoolPlotItem(pg.PlotItem):
 
     def _open_data_in_new_window(
         self,
-        data: xr.DataArray,
         source_spec: ToolProvenanceSpec,
         *,
+        output_name: str,
         use_parent_colormap: bool,
     ) -> None:
-        itool_kw: dict[str, typing.Any] = {"data": data, "execute": False}
-
+        area = self.slicer_area
+        options: dict[str, typing.Any] = {"execute": False}
         if use_parent_colormap:
-            itool_kw.update(
-                _child_colormap_kwargs(self.slicer_area.colormap_properties)
-            )
-            itool_kw["file_path"] = self.slicer_area._file_path
+            options.update(_child_colormap_kwargs(area.colormap_properties))
+            options["file_path"] = area._file_path
 
-        if self.slicer_area._in_manager:
-            manager = self.slicer_area._manager_instance
-            target = (
-                None
-                if manager is None
-                else manager.target_from_slicer_area(self.slicer_area)
-            )
-            if manager is not None and target is not None:
-                tool = typing.cast(
-                    "ImageTool | None",
-                    erlab.interactive.itool(manager=False, **itool_kw),
+        manager = area._manager_instance if area._in_manager else None
+        target = None if manager is None else manager.target_from_slicer_area(area)
+        if manager is not None and target is not None:
+            uid = manager._node_for_target(target).uid
+
+            def make_window(data: xr.DataArray) -> ImageTool:
+                tool = erlab.interactive.itool(
+                    data,
+                    manager=False,
+                    _in_manager=True,
+                    _defer_initial_update=False,
+                    auto_compute=False,
+                    **options,
                 )
-                if tool is not None:  # pragma: no branch
-                    manager.add_imagetool_child(
-                        tool,
-                        target,
-                        source_spec=source_spec,
-                    )
-                return
+                if tool is None:
+                    raise RuntimeError("Could not open the selected data.")
+                return typing.cast("ImageTool", tool)
 
-        tool_window = erlab.interactive.itool(**itool_kw)
+            # A whole image or 1D profile can have no indexers. The source view
+            # still records which displayed revision the new window follows.
+            first, *following = ReplayStep.from_source_spec(source_spec)
+            try:
+                manager._operations.submit(
+                    first.operation,
+                    {"data": Follow(uid, "displayed")},
+                    then=tuple(step.operation for step in following),
+                    placement="nest",
+                    destination=uid,
+                    make_window=make_window,
+                    output_name=output_name,
+                )
+            except Exception as exc:
+                erlab.interactive.utils.MessageDialog.critical(
+                    area, "Cannot Open ImageTool", str(exc)
+                )
+            return
+
+        parent_data = area._tool_source_parent_data()
+        try:
+            selected = source_spec.apply(parent_data)
+        except (ValueError, KeyError, IndexError) as exc:
+            erlab.interactive.utils.MessageDialog.critical(
+                area, "Cannot Open ImageTool", str(exc)
+            )
+            return
+        tool_window = erlab.interactive.itool(selected, **options)
         if isinstance(tool_window, erlab.interactive.imagetool.ImageTool):
             tool_window.set_provenance_spec(
                 compose_display_provenance(
-                    self.slicer_area.displayed_provenance_spec(),
+                    area.displayed_provenance_spec(),
                     source_spec,
-                    parent_data=self.slicer_area._tool_source_parent_data(),
+                    parent_data=parent_data,
                 ),
                 _code_trust=typing.cast(
-                    "erlab.interactive.imagetool.ImageTool", self.slicer_area.window()
+                    "erlab.interactive.imagetool.ImageTool", area.window()
                 )._provenance_code_trust_for_copy(),
             )
         if isinstance(tool_window, QtWidgets.QWidget):  # pragma: no branch
-            self.slicer_area.add_tool_window(tool_window)
+            area.add_tool_window(tool_window)
 
     @QtCore.Slot()
     def open_in_new_window(self) -> None:
         """Open the current data in a new window."""
-        data = self.current_data
         self._open_data_in_new_window(
-            data,
             self.make_tool_source_spec(),
+            output_name="selected",
             use_parent_colormap=True,
         )
 
@@ -1635,17 +1661,28 @@ class ItoolPlotItem(pg.PlotItem):
     def open_associated_coord(
         self, coord_name: Hashable, *, displayed_profile: bool
     ) -> None:
-        operation = SelectCoordOperation(coord_name=coord_name)
+        coords = self.slicer_area.displayed_data.coords
+        if coord_name not in coords:
+            QtWidgets.QMessageBox.warning(
+                self.slicer_area,
+                "Missing Coordinate",
+                f"Coordinate {coord_name!r} is no longer available. "
+                "Restore it or select another coordinate.",
+            )
+            return
+        dims = (
+            tuple(self.array_slicer.physical_dims[axis] for axis in self.display_axis)
+            if displayed_profile
+            else coords[coord_name].dims
+        )
+        operation = SelectCoordOperation(coord_name=coord_name, associated_dims=dims)
         source_spec = (
             self.make_tool_source_spec().append_operations(operation)
             if displayed_profile
             else public_data(operation)
         )
-        data = source_spec.apply(self.slicer_area._tool_source_parent_data())
         self._open_data_in_new_window(
-            data,
-            source_spec,
-            use_parent_colormap=False,
+            source_spec, output_name="coordinate", use_parent_colormap=False
         )
 
     @QtCore.Slot()
@@ -1684,14 +1721,17 @@ class ItoolPlotItem(pg.PlotItem):
     @QtCore.Slot()
     def open_in_dtool(self) -> None:
         if self.is_image:  # pragma: no branch
+            # Use the same selection as Refresh. A rendered image can have
+            # index coordinates that are absent from the measured data.
+            source = self.make_tool_source_spec()
+            selected = source.apply(self.slicer_area._tool_source_parent_data())
+            transpose = TransposeOperation(dims=selected.dims[::-1])
             tool = erlab.interactive.dtool(
-                self.current_data.T,
+                transpose.apply(selected),
                 data_name=self.get_selection_code(),
                 execute=False,
             )
-            self._bind_tool_source_input(
-                tool, self.make_tool_source_spec(transpose=True)
-            )
+            self._bind_tool_source_input(tool, source.append_operations(transpose))
             self.slicer_area.add_tool_window(tool)
 
     @QtCore.Slot()
@@ -2329,7 +2369,7 @@ class ItoolPlotItem(pg.PlotItem):
     def _get_label_unit(self, index: int | None = None):
         if index is None:
             return "", ""
-        dim = self.slicer_area.data.dims[self.display_axis[index]]
+        dim = self.array_slicer.dims[self.display_axis[index]]
         if dim == "eV":
             return dim, "eV"
         return dim, ""

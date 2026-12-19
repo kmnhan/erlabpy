@@ -1,4 +1,5 @@
 import ast
+import contextlib
 import enum
 import json
 import pathlib
@@ -11,6 +12,7 @@ import pydantic
 import pytest
 import xarray
 import xarray as xr
+from pandas.errors import InvalidIndexError
 from qtpy import QtCore, QtWidgets
 
 import erlab
@@ -18,34 +20,59 @@ import erlab.interactive.imagetool.manager._dependency as manager_dependency
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
+from erlab._provenance import (
+    Application,
+    EarlierStep,
+    FileLoad,
+    Follow,
+    Pin,
+    ProvenanceGraph,
+)
+from erlab._provenance._model import (
+    DerivationEntry,
+    FileDataSelection,
+    FileLoadSource,
+    ScriptInput,
+    ScriptInputDataRole,
+    ToolProvenanceSpec,
+    _ProvenanceDisplayRow,
+    full_data,
+    parse_tool_provenance_spec,
+    script,
+    script_input_dependency_refs,
+    script_inputs_dependency_refs,
+    selection,
+    stamp_operation_group,
+)
+from erlab._provenance._operations import (
+    AssignAttrsOperation,
+    BoxcarFilterOperation,
+    GaussianFilterOperation,
+    InterpolationFromInputOperation,
+    InterpolationOperation,
+    IselOperation,
+    QSelAggregationOperation,
+    QSelOperation,
+    ScriptCodeOperation,
+    TransposeOperation,
+    UniformInterpolationOperation,
+)
 from erlab.interactive import _persistence_constants
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
-from erlab.interactive.imagetool._provenance._model import (
-    DerivationEntry,
-    FileDataSelection,
-    ScriptInput,
-    ToolProvenanceSpec,
-    _ProvenanceDisplayRow,
-    full_data,
-    script,
-    script_input_dependency_refs,
-    script_inputs_dependency_refs,
-    selection,
+from erlab.interactive.imagetool.dialogs import (
+    InterpolationDialog,
+    ROIMaskDialog,
+    ROIPathDialog,
+    SelectionDialog,
+    _UniformInterpolationDialog,
 )
-from erlab.interactive.imagetool._provenance._operations import (
-    AssignAttrsOperation,
-    GaussianFilterOperation,
-    IselOperation,
-    QSelOperation,
-    ScriptCodeOperation,
-)
-from erlab.interactive.imagetool.dialogs import SelectionDialog
 from erlab.interactive.imagetool.manager import fetch, replace_data
 from erlab.interactive.imagetool.manager._dialogs import _RenameDialog
+from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 from erlab.interactive.imagetool.manager._modelview import (
     _NODE_UID_ROLE,
     _ImageToolWrapperItemDelegate,
@@ -57,22 +84,32 @@ from tests.interactive.imagetool.manager.helpers import (
     click_child_status_badge,
     configure_goldtool_child,
     copy_full_code_for_uid,
+    legacy_script_provenance,
     make_fit2d_child,
     menu_map_by_object_name,
     metadata_derivation_texts,
     metadata_detail_map,
+    metadata_items,
+    open_netcdf_scans,
     select_child_tool,
     select_metadata_rows,
     select_tools,
     set_transform_launch_mode,
+    show_legacy_script_result,
     trigger_menu_action,
+    wait_for_idle_work,
 )
-
-from ._common import (
+from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_execution,
+    _legacy_two_input_spec,
+    _reopen_history,
     _seed_fit2d_param_results,
     _set_selection_point,
     _set_selection_range,
+)
+from tests.interactive.imagetool.manager.workspace._support import (
+    _assert_tool_results_stored_once,
+    _save_legacy_generation,
 )
 
 
@@ -130,18 +167,6 @@ class _ReloadCountingManagedSumTool(_ManagedSumTool):
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self.update_calls += 1
         super().update_inputs(inputs)
-
-
-def test_multi_input_script_provenance_rejects_mismatched_input_names() -> None:
-    controller = manager_lineage._LineageController(types.SimpleNamespace())
-
-    with pytest.raises(ValueError, match="Input names must match"):
-        controller._multi_input_script_provenance(
-            (0, 1),
-            operation_label="Combine inputs",
-            operation_code="result = first + second",
-            input_names=("first",),
-        )
 
 
 @pytest.mark.parametrize("checkpoint_role", ["raw", "resolved"])
@@ -252,6 +277,73 @@ def test_duplicated_subtree_history_keeps_duplicated_source(
         xr.testing.assert_identical(target.current_source_data(), data + 11)
 
 
+@pytest.mark.parametrize("transfer", ["duplicate", "import"])
+def test_transfer_rebases_a_shared_revision_once(manager_context, tmp_path, transfer):
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        window = erlab.interactive.imagetool.ImageTool
+        original = manager._node_for_target(
+            manager.add_imagetool(window(data, _in_manager=True), show=False)
+        )
+        store = manager._provenance_revisions
+        producer = script(
+            ScriptCodeOperation(label="Double", code="result = raw * 2"),
+            start_label="Double the input",
+            active_name="result",
+            script_inputs=(
+                manager._lineage_controller._script_input_for_node(
+                    original, name="raw"
+                ),
+            ),
+        )
+        revision = store.add(2 * data, producer, source_owner_uid=original.uid)
+        spec = script(
+            ScriptCodeOperation(label="Sum", code="result = left + right"),
+            start_label="Sum",
+            active_name="result",
+            script_inputs=tuple(
+                ScriptInput(name=name, revision_id=revision)
+                for name in ("left", "right")
+            ),
+        )
+        manager.add_imagetool_child(
+            window(4 * data, _in_manager=True),
+            original.uid,
+            show=False,
+            provenance_spec=spec,
+        )
+        if transfer == "duplicate":
+            duplicate = manager._node_for_target(
+                manager.duplicate_imagetool(original.index)
+            )
+        else:
+            controller = manager._workspace_controller
+            path = tmp_path / "shared.itws"
+            controller.saving._save_workspace_document(path)
+            assert controller.loading._load_workspace_file(
+                path, replace=False, associate=False, mark_dirty=True, select=False
+            )
+            duplicate = manager._node_for_target(1)
+        result = manager._child_node(duplicate._childtool_indices[0])
+        left, right = result.provenance_spec.replay_inputs
+        assert left.producer_revision_id == right.producer_revision_id
+        assert left.producer_revision_id not in (revision, None)
+        assert store.get(left.revision_id).source_owner_uid == duplicate.uid
+        assert store.input_producer(left).replay_inputs[0].node_uid == duplicate.uid
+        assert (
+            store.get(revision).provenance_spec.replay_inputs[0].node_uid
+            == original.uid
+        )
+        original.slicer_area.replace_source_data(data + 100)
+        manager.get_imagetool(duplicate.index).slicer_area.replace_source_data(
+            data + 10
+        )
+        reloaded = manager._lineage_controller._rebuild_script_provenance(
+            result.provenance_spec
+        )
+        xr.testing.assert_identical(reloaded.data, 4 * (data + 10))
+
+
 def test_input_plan_rejects_missing_captured_input() -> None:
     manager = types.SimpleNamespace(
         _provenance_revisions=_ProvenanceRevisionStore(),
@@ -284,6 +376,8 @@ def test_open_script_input_plan_rejects_invalid_replay() -> None:
         provenance_spec=spec,
     )
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None
         ),
@@ -302,10 +396,13 @@ def test_open_script_input_plan_rejects_invalid_replay() -> None:
 def test_detached_replacement_accepts_multiple_captured_inputs() -> None:
     store = _ProvenanceRevisionStore()
     graph = types.SimpleNamespace(nodes={})
+    native = ProvenanceGraph()
     manager = types.SimpleNamespace(
         _provenance_revisions=store,
         _tool_graph=graph,
-        _dependency_tracker=manager_dependency._ManagerDependencyTracker(graph),
+        _dependency_tracker=manager_dependency._ManagerDependencyTracker(
+            graph, operation_graph=lambda: native
+        ),
     )
     controller = manager_lineage._LineageController(manager)
     inputs = tuple(
@@ -341,6 +438,7 @@ def test_pending_reload_reports_unreplayable_script() -> None:
         has_replay_source=False,
     )
     manager = types.SimpleNamespace(
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None,
             capability_status=lambda *_args, **_kwargs: None,
@@ -361,13 +459,15 @@ class _ManagedUnaryTool(erlab.interactive.utils.ToolWindow[_ManagedInputTestStat
     StateModel = _ManagedInputTestState
     tool_name = "managed-unary-test"
 
-    def __init__(self, data: xr.DataArray) -> None:
+    def __init__(
+        self, data: xr.DataArray, *, data_role: ScriptInputDataRole = "source"
+    ) -> None:
         super().__init__()
         self._data = data
         self._status = _ManagedInputTestState()
         self.update_calls = 0
         self.set_script_inputs(
-            (ScriptInput(name="data", data_role="source"),),
+            (ScriptInput(name="data", data_role=data_role),),
             primary_input="data",
         )
 
@@ -397,7 +497,7 @@ def test_automatic_named_input_refresh_uses_published_checkpoint(
         MetadataField,
     )
     from erlab.interactive.imagetool.manager._provenance_edit._controller import (
-        _ValidatedProvenanceEdit,
+        _ProvenanceCandidate,
     )
 
     original = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("x", "y", "z"))
@@ -430,21 +530,18 @@ def test_automatic_named_input_refresh_uses_published_checkpoint(
             assert manager._metadata_editor.apply_edits(edits)
             expected = original.assign_attrs(sample="test")
         else:
-            manager._provenance_edit_controller._apply_validated_edit(
-                _ValidatedProvenanceEdit(
-                    node=parent,
-                    scope="display",
-                    data=store.resolve_data(original_revision),
-                    spec=full_data(),
-                    filter_operation=None,
-                    recorded_revision=store.bind(original_revision, None),
-                )
+            candidate = _ProvenanceCandidate(
+                node=parent,
+                scope="display",
+                spec=full_data(),
+                recorded_revision=store.bind(original_revision, None),
+            )
+            manager._provenance_edit_controller._apply_candidates(
+                (candidate,), where="Restore"
             )
             expected = original
         qtbot.wait_until(lambda: tool.update_calls > 0, timeout=5000)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys, timeout=5000
-        )
+        wait_for_idle_work(qtbot, manager)
         assert tool.script_inputs[0].revision_id == parent.current_revision_id
         xr.testing.assert_identical(tool.tool_data, expected)
         current_parent_revisions = {
@@ -536,6 +633,14 @@ def _add_deferred_intermediate_managed_chain(
         auto_update=False,
     )
     return upstream, intermediate, target, target_uid
+
+
+def _assert_queued_refresh_chain(manager, source_uid, intermediate, target_uid):
+    intermediate_uid = manager._node_uid_from_window(intermediate)
+    assert intermediate_uid is not None
+    tracker = manager._dependency_tracker
+    assert tracker.source_refresh_queued(source_uid, intermediate_uid)
+    assert tracker.source_refresh_queued(intermediate_uid, target_uid)
 
 
 def test_elided_value_label_keeps_full_text_during_resize(qtbot) -> None:
@@ -1352,10 +1457,7 @@ def test_manager_toolwindow_named_inputs_refresh_atomically(
         auto_updated_data = (data + 10).rename("data")
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, auto_updated_data)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         assert tool.update_calls == 2
         xr.testing.assert_identical(tool.tool_data, auto_updated_data + updated_weights)
         assert tool.source_state == "fresh"
@@ -1402,10 +1504,7 @@ def test_manager_toolwindow_named_inputs_refresh_atomically(
             updated_data + updated_weights,
         )
         assert downstream.source_state == "fresh"
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         assert downstream.update_calls == 1
 
         tree_parent = _ManagedUnaryTool(updated_data)
@@ -1425,18 +1524,12 @@ def test_manager_toolwindow_named_inputs_refresh_atomically(
             primary_input="data",
             auto_update=True,
         )
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
 
         nested_data = (updated_data + 5).rename("data")
         tree_parent._data = nested_data
         tree_parent.sigDataChanged.emit()
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         assert nested_tool.update_calls == 1
         xr.testing.assert_identical(
             nested_tool.tool_data,
@@ -1576,8 +1669,7 @@ def test_deferred_managed_reload_resumes_selected_descendant(
 
         updated_data = (data + 100.0).rename("data")
         updated_data.to_netcdf(paths[0], engine="h5netcdf")
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, updated_data)
+        assert manager._node_for_target(0).reload_source_data()
         qtbot.wait_until(lambda: parent.source_state == "stale", timeout=5000)
         qtbot.wait_until(lambda: descendant.source_state == "stale", timeout=5000)
 
@@ -1589,7 +1681,9 @@ def test_deferred_managed_reload_resumes_selected_descendant(
             manager.reload_selected()
 
         assert parent.pending_inputs is not None
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        assert manager._dependency_tracker.source_refresh_queued(
+            parent_uid, descendant_uid
+        )
 
         parent.finish_deferred_update()
 
@@ -1597,7 +1691,7 @@ def test_deferred_managed_reload_resumes_selected_descendant(
         qtbot.wait_until(lambda: descendant.source_state == "fresh", timeout=5000)
         xr.testing.assert_equal(parent.tool_data, updated_data + weights)
         xr.testing.assert_equal(descendant.tool_data, updated_data + weights)
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
@@ -1605,7 +1699,6 @@ def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
 ) -> None:
     pending = {("unrelated", "dependent")}
     tracker = types.SimpleNamespace(
-        has_pending_source_refreshes=lambda: bool(pending),
         source_refresh_queued=lambda blocker, target: (blocker, target) in pending,
     )
     source = types.SimpleNamespace(
@@ -1658,7 +1751,9 @@ def test_input_resolution_plan_classifies_each_live_fallback_once(
         active_name="result",
         script_inputs=(live_input,),
     )
-    controller = manager_lineage._LineageController(types.SimpleNamespace())
+    controller = manager_lineage._LineageController(
+        types.SimpleNamespace(_provenance_revisions=_ProvenanceRevisionStore())
+    )
     calls: dict[str, int] = {}
 
     def resolve_live(script_input: ScriptInput, **_kwargs):
@@ -1684,6 +1779,8 @@ def test_pending_script_reload_rejects_missing_recorded_input() -> None:
         script_inputs=(ScriptInput(name="missing"),),
     )
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None,
         ),
@@ -1725,6 +1822,7 @@ def test_pending_script_reload_accepts_captured_revision() -> None:
         provenance_spec=spec,
     )
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
         _provenance_revisions=store,
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None,
@@ -1765,6 +1863,8 @@ def test_owner_replay_source_does_not_resolve_nested_fallback_input() -> None:
         has_replay_source=True,
     )
     manager = types.SimpleNamespace(
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _extensions=types.SimpleNamespace(
             unavailable_reason_for_node=lambda _uid: None,
             capability_status=lambda *_args, **_kwargs: None,
@@ -1836,7 +1936,7 @@ def test_deferred_live_managed_input_resumes_downstream_once(
             descendant_uid
         )
         assert source.pending_inputs is not None
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, source_uid, downstream, descendant_uid)
         assert source.update_calls == 1
         assert downstream.update_calls == 0
 
@@ -1851,16 +1951,13 @@ def test_deferred_live_managed_input_resumes_downstream_once(
         qtbot.wait_until(lambda: source.source_state == "fresh", timeout=5000)
         qtbot.wait_until(lambda: downstream.source_state == "fresh", timeout=5000)
         qtbot.wait_until(lambda: descendant.source_state == "fresh", timeout=5000)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         xr.testing.assert_identical(source.tool_data, expected)
         xr.testing.assert_identical(downstream.tool_data, expected)
         xr.testing.assert_identical(descendant.tool_data, expected)
         assert downstream.update_calls == 1
         assert descendant.update_calls == 1
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 @pytest.mark.parametrize("queued_update", ["deferred", "rejected"])
@@ -1964,10 +2061,7 @@ def test_deferred_managed_self_rerun_publication_order(
         assert source.update_calls == 1
         qtbot.wait_until(lambda: source.update_calls == 2, timeout=5000)
         if queued_update == "rejected":
-            qtbot.wait_until(
-                lambda: not manager._interaction_gate.pending_keys,
-                timeout=5000,
-            )
+            wait_for_idle_work(qtbot, manager)
             expected = first + weights
             assert source._source_refresh_deferred is False
             assert source.source_state == "stale"
@@ -1979,7 +2073,7 @@ def test_deferred_managed_self_rerun_publication_order(
             xr.testing.assert_identical(source.tool_data, expected)
             xr.testing.assert_identical(named.tool_data, data + weights)
             xr.testing.assert_identical(fetch(tree_uid), data + weights)
-            assert not manager._dependency_tracker.has_pending_source_refreshes()
+            assert not manager._dependency_tracker._pending_source_refresh_targets
             return
 
         assert source._source_refresh_deferred is True
@@ -1994,10 +2088,7 @@ def test_deferred_managed_self_rerun_publication_order(
 
         qtbot.wait_until(lambda: named.update_calls == 1, timeout=5000)
         qtbot.wait_until(lambda: len(tree_updates) == 1, timeout=5000)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         expected = latest + weights
         xr.testing.assert_identical(source.tool_data, expected)
         xr.testing.assert_identical(named.tool_data, expected)
@@ -2007,7 +2098,7 @@ def test_deferred_managed_self_rerun_publication_order(
         assert len(tree_updates) == 1
         assert source_node.snapshot_token != initial_snapshot
         assert dirty_uids.count(source_uid) == 1
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 @pytest.mark.parametrize("manual_reload", [False, True])
@@ -2061,14 +2152,11 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
         source.finish_deferred_update()
 
         if not manual_reload:
-            qtbot.wait_until(
-                lambda: not manager._interaction_gate.pending_keys,
-                timeout=5000,
-            )
+            wait_for_idle_work(qtbot, manager)
             assert source.update_calls == 1
             assert source.source_state == "stale"
             assert target.source_state == "stale"
-            assert not manager._dependency_tracker.has_pending_source_refreshes()
+            assert not manager._dependency_tracker._pending_source_refresh_targets
             return
 
         expected = latest + weights
@@ -2079,7 +2167,7 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
         xr.testing.assert_identical(source.tool_data, expected)
         xr.testing.assert_identical(target.tool_data, expected)
         assert source.update_calls == 2
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_deferred_reload_resumes_managed_target_after_intermediate_update(
@@ -2107,22 +2195,21 @@ def test_deferred_reload_resumes_managed_target_after_intermediate_update(
 
         assert not manager._lineage_controller._refresh_source_chain_to_uid(target_uid)
         assert upstream.pending_inputs is not None
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        upstream_uid = manager._node_uid_from_window(upstream)
+        assert upstream_uid is not None
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         upstream.finish_deferred_update()
 
         qtbot.wait_until(lambda: target.source_state == "fresh", timeout=5000)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         expected = updated_data + weights
         xr.testing.assert_identical(upstream.tool_data, expected)
         xr.testing.assert_identical(intermediate.tool_data, expected)
         xr.testing.assert_identical(target.tool_data, expected)
         assert intermediate.update_calls == 1
         assert target.update_calls == 1
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_deferred_abort_runs_newest_input_before_descendant_continuations(
@@ -2156,17 +2243,14 @@ def test_deferred_abort_runs_newest_input_before_descendant_continuations(
         qtbot.wait_until(lambda: upstream.update_calls == 1, timeout=5000)
         assert upstream._source_refresh_deferred is True
         assert not manager._lineage_controller._refresh_source_chain_to_uid(target_uid)
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         latest = (data + 200.0).rename("data")
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, latest)
         qtbot.wait_until(
-            lambda: (
-                upstream_uid
-                in manager._dependency_tracker._pending_source_refresh_targets.get(
-                    upstream_uid, set()
-                )
+            lambda: manager._dependency_tracker.source_refresh_queued(
+                upstream_uid, upstream_uid
             ),
             timeout=5000,
         )
@@ -2178,7 +2262,7 @@ def test_deferred_abort_runs_newest_input_before_descendant_continuations(
         assert upstream_node.snapshot_token == initial_snapshot
         assert intermediate.update_calls == 0
         assert target.update_calls == 0
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         upstream.finish_deferred_update()
 
@@ -2189,7 +2273,7 @@ def test_deferred_abort_runs_newest_input_before_descendant_continuations(
         xr.testing.assert_identical(target.tool_data, expected)
         assert intermediate.update_calls == 1
         assert target.update_calls == 1
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 @pytest.mark.parametrize("accept_close", [False, True])
@@ -2236,7 +2320,7 @@ def test_managed_close_cancels_only_its_own_deferred_refresh_chain(
         )
         pending = {tool: tool._input_state() for tool in targets}
         assert closing.close() is accept_close
-        qtbot.wait_until(lambda: not manager._interaction_gate.pending_keys)
+        wait_for_idle_work(qtbot, manager)
 
         assert closing.update_calls == independent.update_calls == 1
         assert independent._input_state() == pending[independent]
@@ -2282,7 +2366,7 @@ def test_deferred_abort_discards_descendant_continuations_without_rerun(
         qtbot.wait_until(lambda: target.source_state == "stale", timeout=5000)
         assert not manager._lineage_controller._refresh_source_chain_to_uid(target_uid)
         assert upstream._source_refresh_deferred is True
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         upstream.abort_source_refresh()
 
@@ -2292,7 +2376,7 @@ def test_deferred_abort_discards_descendant_continuations_without_rerun(
         assert target.source_state == "stale"
         assert intermediate.update_calls == 0
         assert target.update_calls == 0
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_deferred_reload_clears_managed_target_after_intermediate_failure(
@@ -2319,7 +2403,9 @@ def test_deferred_reload_clears_managed_target_after_intermediate_failure(
         qtbot.wait_until(lambda: target.source_state == "stale", timeout=5000)
 
         assert not manager._lineage_controller._refresh_source_chain_to_uid(target_uid)
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        upstream_uid = manager._node_uid_from_window(upstream)
+        assert upstream_uid is not None
+        _assert_queued_refresh_chain(manager, upstream_uid, intermediate, target_uid)
 
         def fail_update(_inputs: Mapping[str, xr.DataArray]) -> None:
             raise RuntimeError("intermediate update failed")
@@ -2332,7 +2418,7 @@ def test_deferred_reload_clears_managed_target_after_intermediate_failure(
         )
         assert target.source_state == "unavailable"
         assert target.update_calls == 0
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_deferred_managed_input_failure_clears_descendant_continuation(
@@ -2391,7 +2477,7 @@ def test_deferred_managed_input_failure_clears_descendant_continuation(
         assert not manager._lineage_controller._refresh_source_chain_to_uid(
             descendant_uid
         )
-        assert manager._dependency_tracker.has_pending_source_refreshes()
+        _assert_queued_refresh_chain(manager, source_uid, target, descendant_uid)
 
         def fail_update(_inputs: Mapping[str, xr.DataArray]) -> None:
             raise RuntimeError("target update failed")
@@ -2401,7 +2487,7 @@ def test_deferred_managed_input_failure_clears_descendant_continuation(
 
         qtbot.wait_until(lambda: target.source_state == "unavailable", timeout=5000)
         assert descendant.source_state == "unavailable"
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_failed_live_input_reload_does_not_detach_to_recorded_fallback(
@@ -3208,7 +3294,8 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
         manager.show()
         itool([source, shift], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-        derived_index = manager._lineage_controller._show_multi_input_script_result(
+        derived_index = show_legacy_script_result(
+            manager,
             derived,
             (0,),
             operation_label="Increment data",
@@ -3221,7 +3308,8 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
         source_node = manager._node_for_target(0)
         shift_node = manager._node_for_target(1)
         derived_node = manager._node_for_target(derived_index)
-        replacement_spec = manager._multi_input_script_provenance(
+        replacement_spec = legacy_script_provenance(
+            manager,
             (derived_index, 1),
             operation_label="Add inputs",
             operation_code="result = data + shift",
@@ -3346,7 +3434,8 @@ def test_detached_replacement_rejects_indirect_input_cycle(
         manager.show()
         itool(data, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-        dependent_index = manager._lineage_controller._show_multi_input_script_result(
+        dependent_index = show_legacy_script_result(
+            manager,
             data + 1.0,
             (0,),
             operation_label="Increment data",
@@ -3361,7 +3450,8 @@ def test_detached_replacement_rejects_indirect_input_cycle(
         assert manager._dependency_tracker.transitively_depends_on(
             dependent_node.uid, node.uid
         )
-        replacement_spec = manager._multi_input_script_provenance(
+        replacement_spec = legacy_script_provenance(
+            manager,
             (0, dependent_index),
             operation_label="Add inputs",
             operation_code="result = data + other",
@@ -3426,7 +3516,8 @@ def test_failed_detached_replacement_preserves_source_binding(
             node.uid
         )
 
-        def fail_replacement(_data: xr.DataArray) -> None:
+        def fail_replacement(_data: xr.DataArray, *, auto_compute: bool) -> None:
+            assert auto_compute
             raise RuntimeError("replacement failed")
 
         monkeypatch.setattr(
@@ -3470,7 +3561,8 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
         itool([data, other], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
         assert (
-            manager._lineage_controller._show_multi_input_script_result(
+            show_legacy_script_result(
+                manager,
                 data + other,
                 (0, 1),
                 operation_label="Add inputs",
@@ -3517,6 +3609,32 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
         assert manager.dependency_status_for_uid(child_uid) == "current"
 
 
+def test_chunk_preserves_legacy_script_inputs(manager_context):
+    original = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"))
+    other = xr.ones_like(original)
+    with manager_context() as manager:
+        for data in (original, other):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        target = show_legacy_script_result(
+            manager,
+            original + other,
+            (0, 1),
+            operation_label="Add inputs",
+            operation_code="derived = data_0 + data_1",
+        )
+        node = manager._node_for_target(target)
+        inputs = node.provenance_spec.replay_inputs
+        node.slicer_area._set_chunks({"x": 2})
+        assert node.provenance_spec.replay_inputs == inputs
+        assert node.provenance_spec.operations[-1].op == "chunk"
+        manager.get_imagetool(0).slicer_area.replace_source_data(original * 2)
+        assert node.reload_source_data()
+        expected = (original * 2 + other).chunk({"x": 2})
+        actual = node.slicer_area.displayed_data
+        assert actual.chunks == expected.chunks
+        xr.testing.assert_identical(actual, expected)
+
+
 def test_managed_input_reload_refreshes_script_source_once(
     qtbot,
     manager_context: Callable[
@@ -3530,7 +3648,8 @@ def test_managed_input_reload_refreshes_script_source_once(
         manager.show()
         itool([data, other], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-        source_index = manager._lineage_controller._show_multi_input_script_result(
+        source_index = show_legacy_script_result(
+            manager,
             data + other,
             (0, 1),
             operation_label="Add inputs",
@@ -3561,10 +3680,7 @@ def test_managed_input_reload_refreshes_script_source_once(
         )
 
         assert manager._child_node(consumer_uid).reload_source_data()
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
         xr.testing.assert_equal(consumer.tool_data, updated + other)
         assert consumer.update_calls == 1
 
@@ -3670,7 +3786,7 @@ def test_managed_reload_resumes_after_deferred_script_result_input(
         assert consumer.update_calls == 1
         assert derived_node.provenance_spec is not None
         assert derived_node.provenance_spec.replay_inputs[0].node_uid == source_uid
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_managed_multi_input_reload_refreshes_all_file_sources_once(
@@ -3784,6 +3900,237 @@ def test_managed_input_reload_uses_detached_child_file_source(
         assert consumer.update_calls == 1
 
 
+@pytest.mark.parametrize("choice", ["new", "replace", "cancel"])
+def test_reload_destination_controls_live_file_publication(
+    qtbot, monkeypatch, tmp_path, manager_context, choice
+):
+    initial = xr.DataArray(
+        np.zeros((2, 4)),
+        dims=("x", "y"),
+        coords={"x": [0.5, 1.5], "y": np.arange(4.0)},
+        name="grid",
+    )
+    updated = initial.reindex(x=[0.25, 0.75, 1.25], fill_value=0.0)
+    path = tmp_path / "grid.h5"
+    initial.to_netcdf(path, engine="h5netcdf")
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=initial.dims,
+        coords={"x": [0.0, 1.0, 2.0], "y": initial.y},
+        name="scan",
+    )
+
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        grid = manager._node_for_target(0)
+        source = manager._node_for_target(
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        )
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(grid.uid)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        original = manager._node_for_target(2)
+        graph = manager._operations.graph
+        graph.set_auto(original.uid, enabled=True)
+        saved_grid = graph.source_revision(grid.uid)
+        saved_result = graph.source_revision(original.uid)
+
+        replacement = tmp_path / "replacement.h5"
+        updated.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        prompts = []
+
+        def pick_destination(details):
+            prompts.append(details)
+            return choice
+
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            pick_destination,
+        )
+        select_tools(manager, [original.index])
+        manager.reload_selected()
+        qtbot.wait(30)
+        assert len(prompts) == 1
+        assert manager.ntools == (4 if choice == "new" else 3)
+        if choice == "replace":
+            assert graph.source_revision(grid.uid) != saved_grid
+            assert graph.source_revision(original.uid) != saved_result
+            xr.testing.assert_identical(
+                original.current_source_data(), scan.interp_like(updated)
+            )
+            return
+
+        assert graph.source_revision(grid.uid) == saved_grid
+        assert graph.source_revision(original.uid) == saved_result
+        assert graph.entry(original.uid).auto
+        xr.testing.assert_identical(
+            original.current_source_data(), scan.interp_like(initial)
+        )
+        if choice == "cancel":
+            return
+
+        fork = manager._node_for_target(3)
+        uid = fork.uid
+        assert graph.followed_entries(uid) == {source.uid}
+        assert graph.followed_entries(original.uid) == {source.uid, grid.uid}
+        xr.testing.assert_identical(
+            fork.current_source_data(), scan.interp_like(updated)
+        )
+
+        workspace = tmp_path / "fork.itws"
+        manager._workspace_controller.saving._save_workspace_document(workspace)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        fork = manager._node_for_target(uid)
+        assert graph.followed_entries(uid) == {source.uid}
+        xr.testing.assert_identical(
+            fork.current_source_data(), scan.interp_like(updated)
+        )
+        select_tools(manager, [fork.index])
+        manager._update_info()
+        with monkeypatch.context() as patch:
+            copied = []
+            patch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+            patch.setattr(manager._details_panel, "_checkpoint_name", lambda *_: "scan")
+            manager._metadata_copy_full_action.trigger()
+        (code,) = copied
+        xr.testing.assert_identical(
+            _exec_generated_code(code, {"scan": scan})["interpolated"],
+            scan.interp_like(updated),
+        )
+
+        third_grid = updated.assign_coords(x=[0.4, 0.9, 1.4])
+        third = tmp_path / "third.h5"
+        third_grid.to_netcdf(third, engine="h5netcdf")
+        third.replace(path)
+        changed_scan = (scan + 100).rename(scan.name)
+        manager._node_for_target(source.uid).slicer_area.replace_source_data(
+            changed_scan
+        )
+        select_tools(manager, [fork.index])
+        manager._update_info()
+        manager.refresh_revision_button.click()
+        xr.testing.assert_identical(
+            fork.current_source_data(), changed_scan.interp_like(updated)
+        )
+
+
+@pytest.mark.parametrize(
+    ("choice", "selection"),
+    [
+        ("new", "direct"),
+        ("new", "source-first"),
+        ("new", "dependent-first"),
+        ("replace", "dependent-first"),
+        ("cancel", "source-first"),
+    ],
+)
+def test_grouped_reload_respects_the_source_destination(
+    qtbot, monkeypatch, tmp_path, manager_context, choice, selection
+):
+    scan = xr.DataArray(
+        np.ones((3, 4)),
+        dims=("x", "y"),
+        coords={"x": [0.0, 1.0, 2.0], "y": np.arange(4.0)},
+        name="scan",
+    )
+    updated = scan.interp(x=[0.25, 0.75, 1.25, 1.75, 2.25])
+    updated = xr.full_like(updated, 10.0)
+    grid = xr.zeros_like(scan.interp(x=[0.5, 1.5])).rename("grid")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        source = manager._node_for_target(0)
+        source.slicer_area.transpose_act.trigger()
+
+        grid_index = manager.add_imagetool(
+            itool(grid, manager=False, execute=False), show=False
+        )
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(
+            manager._node_for_target(grid_index).uid
+        )
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        result = manager._node_for_target(2)
+
+        graph = manager._operations.graph
+        source_before = graph.current_revision(source.uid)
+        result_before = graph.current_revision(result.uid)
+        assert graph.followed_entries(result.uid) == {
+            source.uid,
+            manager._node_for_target(grid_index).uid,
+        }
+        if selection == "dependent-first":
+            root = QtCore.QModelIndex()
+            assert manager.tree_view._model._apply_moves(None, [(2, 0)], root, root)
+
+        replacement = tmp_path / "replacement.h5"
+        updated.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        prompts = []
+
+        def choose_destination(details):
+            prompts.append(details)
+            return choice
+
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            choose_destination,
+        )
+        if selection == "direct":
+            assert source.slicer_area._reload()
+        else:
+            select_tools(manager, [source.index, result.index])
+            assert manager.tree_view.selected_imagetool_indices == (
+                [result.index, source.index]
+                if selection == "dependent-first"
+                else [source.index, result.index]
+            )
+            manager.reload_selected()
+
+        assert len(prompts) == 1
+        assert manager.ntools == (4 if choice == "new" else 3)
+        if choice == "replace":
+            assert graph.current_revision(source.uid) != source_before
+            assert graph.current_revision(result.uid) != result_before
+            xr.testing.assert_identical(
+                result.current_source_data(), updated.T.interp_like(grid)
+            )
+        else:
+            assert graph.current_revision(source.uid) == source_before
+            assert graph.current_revision(result.uid) == result_before
+            assert source.uid in graph.followed_entries(result.uid)
+            xr.testing.assert_identical(
+                result.current_source_data(), scan.T.interp_like(grid)
+            )
+            if choice == "new":
+                fork = manager._node_for_target(3)
+                xr.testing.assert_identical(fork.current_source_data(), updated.T)
+                assert fork.uid not in graph.followed_entries(result.uid)
+
+
 def test_selected_script_results_dedupe_nested_file_reload(
     qtbot,
     monkeypatch,
@@ -3854,19 +4201,8 @@ def test_selected_script_results_dedupe_nested_file_reload(
             )
 
         root = manager._tool_graph.root_wrappers[0]
-        reload_source = root.slicer_area._reload
-        reload_calls = 0
-
-        def count_reload() -> bool:
-            nonlocal reload_calls
-            reload_calls += 1
-            return reload_source()
-
-        monkeypatch.setattr(root.slicer_area, "_reload", count_reload)
-        updated = source + 100.0
-        updated.to_netcdf(source_path, engine="h5netcdf")
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, updated)
+        (source + 50.0).to_netcdf(source_path, engine="h5netcdf")
+        assert root.reload_source_data()
         qtbot.wait_until(
             lambda: all(
                 manager._child_node(uid).source_state == "stale" for uid in child_uids
@@ -3874,11 +4210,22 @@ def test_selected_script_results_dedupe_nested_file_reload(
             timeout=5000,
         )
 
+        graph = manager._operations.graph
+        read_file = graph._read_file
+        reads = []
+
+        def read(origin, call):
+            reads.append(pathlib.Path(origin.path))
+            return read_file(origin, call)
+
+        monkeypatch.setattr(graph, "_read_file", read)
+        updated = source + 100.0
+        updated.to_netcdf(source_path, engine="h5netcdf")
         manager.tree_view.selectionModel().clearSelection()
         select_tools(manager, derived_targets)
         manager.reload_selected()
 
-        assert reload_calls == 1
+        assert reads == [source_path]
         for target, indexer in zip(derived_targets, slices, strict=True):
             xr.testing.assert_identical(fetch(target), updated.isel(x=indexer))
 
@@ -4027,7 +4374,8 @@ def test_selected_upstream_reload_updates_managed_descendant_once(
         manager.show()
         itool([data, other], manager=True)
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-        source_index = manager._lineage_controller._show_multi_input_script_result(
+        source_index = show_legacy_script_result(
+            manager,
             data + other,
             (0, 1),
             operation_label="Add inputs",
@@ -4231,6 +4579,61 @@ def test_manager_goldtool_output_itool_stales_when_fit_results_change(
 
         qtbot.wait_until(lambda: output_node.source_state == "stale", timeout=5000)
         xr.testing.assert_identical(fetch(output_uid), before)
+        graph = manager._operations.graph
+        graph.refresh(output_uid)
+        xr.testing.assert_identical(fetch(output_uid), child.corrected)
+
+
+def test_manager_goldtool_spline_keeps_separate_target_after_reopen(
+    qtbot, gold, manager_context, tmp_path, monkeypatch
+) -> None:
+    target = (gold.isel(alpha=slice(None, None, 2)) * 2).T
+    with manager_context() as manager:
+        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
+        itool([gold, target], link=False, manager=True)
+        qtbot.wait_until(lambda: manager.ntools == 2)
+        tool = GoldTool(gold, data_corr=target)
+        tool.set_script_inputs(
+            (ScriptInput(name="data"), ScriptInput(name="data_corr")),
+            primary_input="data",
+        )
+        editor = manager.add_childtool(
+            tool, script_inputs={"data": 0, "data_corr": 1}, show=False
+        )
+        configure_goldtool_child(tool, fitted=True, spline=True)
+        tool.open_edge_itool()
+        tool.open_itool()
+        edge, corrected = manager._child_node(editor)._childtool_indices
+        previous = tool.corrected
+        graph = manager._operations.graph
+        reference = graph.revision(graph.source_revision(edge)).producer.inputs
+        correction = graph.revision(graph.source_revision(corrected)).producer.inputs
+        assert reference[0] == correction[0]
+        assert reference[1] != correction[1]
+        xr.testing.assert_identical(fetch(corrected), previous)
+        tool.post_fit(tool.edge_center + 0.01, tool.edge_stderr)
+        new_edge, new_corrected = tool.edge, tool.corrected
+        path = tmp_path / "gold.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        monkeypatch.setattr(
+            erlab.analysis.gold,
+            "edge",
+            lambda *a, **kw: pytest.fail("unexpected EDC fit"),
+        )
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert manager._child_node(editor).materialize_pending_workspace_payload()
+        assert graph.is_stale(edge)
+        assert graph.is_stale(corrected)
+        graph.refresh(edge)
+        assert graph.is_stale(corrected)
+        xr.testing.assert_identical(fetch(edge), new_edge)
+        xr.testing.assert_identical(fetch(corrected), previous)
+        graph.refresh(corrected)
+        xr.testing.assert_identical(fetch(corrected), new_corrected)
 
 
 def test_manager_ximageitem_open_itool_creates_independent_top_level_window(
@@ -4410,10 +4813,7 @@ def test_manager_metadata_uses_streamlined_child_derivation(
         assert len(displayed_spec.script_inputs) == 1
         assert displayed_spec.script_inputs[0].node_uid == parent_node.uid
 
-        start_item = manager.metadata_derivation_list.conceptual_item(0)
-        input_item = manager.metadata_derivation_list.conceptual_item(1)
-        assert start_item is not None
-        assert input_item is not None
+        start_item, input_item = metadata_items(manager.metadata_derivation_list)[:2]
         start_row = start_item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE)
         input_row = input_item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE)
         assert isinstance(start_row, _ProvenanceDisplayRow)
@@ -4430,11 +4830,16 @@ def test_manager_metadata_uses_streamlined_child_derivation(
             "current_source_data",
             original_current_source_data,
         )
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["scan"] = manager._operations.graph.data(key)
+            return "scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
         copied = copy_full_code_for_uid(monkeypatch, manager, child_uid)
-        namespace = _exec_generated_code(
-            copied,
-            {"source_data": parent_tool.slicer_area.data.copy(deep=True)},
-        )
+        xr.testing.assert_identical(inputs["scan"], parent_tool.slicer_area.data)
+        namespace = _exec_generated_code(copied, inputs)
         result = namespace["result"]
         assert isinstance(result, xr.DataArray)
         xr.testing.assert_identical(result, manager.get_childtool(child_uid).result)
@@ -4492,26 +4897,25 @@ def test_manager_nested_imagetool_refresh_updates_descendant_dependency(
         grandchild_node = manager._child_node(grandchild_uid)
         assert grandchild_node.provenance_spec is not None
         assert "slice(0, 2)" in typing.cast(
-            "str", grandchild_node.provenance_spec.derivation_code()
+            "str", grandchild_node.provenance_spec.display_code()
         )
 
-        root_node.set_detached_provenance(
+        root_node.replace_with_detached_data(
+            base.isel(x=slice(1, 3)),
             updated_root_spec,
-            replay_source_data=None,
+            replay_source_data=base,
         )
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, base.isel(x=slice(1, 3)))
 
         qtbot.wait_until(
             lambda: (
                 grandchild_node.provenance_spec is not None
-                and grandchild_node.provenance_spec.derivation_code() is not None
+                and grandchild_node.provenance_spec.display_code() is not None
                 and "slice(1, 3)"
-                in typing.cast("str", grandchild_node.provenance_spec.derivation_code())
+                in typing.cast("str", grandchild_node.provenance_spec.display_code())
             ),
             timeout=5000,
         )
-        code = typing.cast("str", grandchild_node.provenance_spec.derivation_code())
+        code = typing.cast("str", grandchild_node.provenance_spec.display_code())
         assert ".isel(x=slice(1, 3))" in code
         assert ".isel(x=slice(0, 2))" not in code
         namespace = {"data": base}
@@ -4561,10 +4965,6 @@ def test_manager_nested_imagetool_auto_update_can_be_disabled_from_auto_badge(
         child_node = manager._child_node(child_uid)
 
         updated = base.isel(x=slice(2, 4))
-        manager._tool_graph.root_wrappers[0].set_detached_provenance(
-            selection(IselOperation(kwargs={"x": slice(2, 4)})),
-            replay_source_data=None,
-        )
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
@@ -4631,10 +5031,6 @@ def test_manager_nested_imagetool_auto_update_can_be_disabled_from_auto_badge(
         assert not manager.source_update_action.isVisible()
 
         updated2 = base.isel(x=slice(4, 6))
-        manager._tool_graph.root_wrappers[0].set_detached_provenance(
-            selection(IselOperation(kwargs={"x": slice(4, 6)})),
-            replay_source_data=None,
-        )
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated2)
 
@@ -4690,14 +5086,9 @@ def test_manager_nested_stale_imagetool_marks_grandchildren_stale(
             source_auto_update=True,
         )
 
-        root_node = manager._tool_graph.root_wrappers[0]
         child_node = manager._child_node(child_uid)
         grandchild_node = manager._child_node(grandchild_uid)
 
-        root_node.set_detached_provenance(
-            selection(IselOperation(kwargs={"x": slice(1, 3)})),
-            replay_source_data=None,
-        )
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, base.isel(x=slice(1, 3)))
 
@@ -4758,10 +5149,6 @@ def test_manager_manual_nested_refresh_updates_stale_ancestors(
         grandchild_node = manager._child_node(grandchild_uid)
         updated_root = base.isel(x=slice(2, 4))
 
-        manager._tool_graph.root_wrappers[0].set_detached_provenance(
-            selection(IselOperation(kwargs={"x": slice(2, 4)})),
-            replay_source_data=None,
-        )
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated_root)
 
@@ -4891,7 +5278,7 @@ def test_manager_manual_nested_refresh_resumes_after_deferred_parent(
         qtbot.wait_until(lambda: leaf_node.source_state == "fresh", timeout=5000)
         xr.testing.assert_identical(parent_tool.tool_data, updated_root)
         xr.testing.assert_identical(fetch(leaf_uid), updated_root.isel(y=slice(0, 2)))
-        assert not manager._dependency_tracker.has_pending_source_refreshes()
+        assert not manager._dependency_tracker._pending_source_refresh_targets
 
 
 def test_manager_meshtool_output_itools_use_distinct_output_ids(
@@ -4924,8 +5311,15 @@ def test_manager_meshtool_output_itools_use_distinct_output_ids(
             lambda: (_ for _ in ()).throw(AssertionError("prompt should not open")),
         )
 
-        child._corrected = child.tool_data.copy(deep=True) + 1
-        child._mesh = child.tool_data.copy(deep=True) - 1
+        child.order_spin.setValue(1)
+        child.n_pad_spin.setValue(0)
+        child.roi_hw_spin.setValue(1)
+        child.feather_spin.setValue(0.0)
+        child.p0_spin0.setValue(1)
+        child.p0_spin1.setValue(3)
+        child.p1_spin0.setValue(1)
+        child.p1_spin1.setValue(1)
+        child.update()
 
         child._corr_itool()
         child_node = manager._child_node(child_uid)
@@ -4949,8 +5343,137 @@ def test_manager_meshtool_output_itools_use_distinct_output_ids(
         xr.testing.assert_identical(fetch(corr_uid), child._corrected)
         xr.testing.assert_identical(fetch(mesh_uid), child._mesh)
 
+        # A replacement keeps the tree position and releases the named output.
+        from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
-def test_manager_selection_dialog_opens_child_with_source_spec(
+        tools = ToolsNamespace(manager)
+        corrected = tools[0].children[0].children[0]
+        corrected.replace(tools[0] + 100.0)
+        assert corr_node.parent_uid == child_uid
+        assert corr_node.output_id is None
+        assert manager._operations.graph.followed_entries(corr_uid) == {tools[0].uid}
+        child._corr_itool()
+        assert len(child_node._childtool_indices) == 3
+        xr.testing.assert_identical(corrected.data, test_data + 100.0)
+
+
+def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    import functools
+
+    from erlab._provenance._operations import RemoveMeshOperation
+
+    x = np.arange(32)
+    base = np.exp(-((x[:, None] - 16) ** 2 + (x - 16) ** 2) / 200)
+    cut = base * (1 + 0.1 * np.cos(2 * np.pi * x / 8))
+    data = xr.DataArray(
+        np.stack([cut, 1.05 * cut]),
+        coords={"rep": [0, 1], "alpha": x, "eV": x},
+        name="scan",
+    )
+    path = tmp_path / "mesh.h5"
+    data.to_netcdf(path, engine="h5netcdf")
+    remove = erlab.analysis.mesh.remove_mesh
+    calls = []
+
+    @functools.wraps(remove)
+    def counted(*args, **kwargs):
+        calls.append(kwargs.get("method"))
+        return remove(*args, **kwargs)
+
+    monkeypatch.setattr(erlab.analysis.mesh, "remove_mesh", counted)
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        parent = manager.get_imagetool(0)
+        parent.slicer_area.open_in_meshtool()
+        root = manager._tool_graph.root_wrappers[0]
+        [editor] = root._childtool_indices
+        tool = manager.get_childtool(editor)
+        expected_input = tool.tool_data.copy(deep=True)
+        tool.order_spin.setValue(1)
+        tool.n_pad_spin.setValue(0)
+        tool.roi_hw_spin.setValue(8)
+        tool.p0_spin0.setValue(16)
+        tool.p0_spin1.setValue(20)
+        tool.p1_spin0.setValue(16)
+        tool.p1_spin1.setValue(12)
+        tool.method_combo.setCurrentText("constant")
+        tool.update()
+        original = (tool._corrected, tool._mesh)
+        tool.method_combo.setCurrentText("gaussian")
+        # Open the secondary output first. An edit to the controls has no effect.
+        tool._mesh_itool()
+        tool._corr_itool()
+        mesh, corrected = manager._child_node(editor)._childtool_indices
+        graph = manager._operations.graph
+        assert calls == ["constant"]
+
+        def check(uid, name, expected, method):
+            xr.testing.assert_identical(fetch(uid), expected)
+            view = graph.revision(graph.current_revision(uid)).producer
+            result = graph.revision(view.inputs[0][1])
+            assert result.checkpointed
+            store = manager._provenance_revisions
+            assert store.get(result.revision_id).provenance_spec is None
+            operation = result.producer.operation
+            assert isinstance(operation, RemoveMeshOperation)
+            assert (operation.output, operation.method) == (name, method)
+            before = len(calls)
+            code = copy_full_code_for_uid(monkeypatch, manager, uid)
+            assert len(calls) == before
+            namespace = {}
+            exec(code, namespace)  # noqa: S102
+            assert calls[before:] == [method]
+            xr.testing.assert_identical(namespace[name], expected)
+            return result.producer.inputs
+
+        assert check(corrected, "corrected", original[0], "constant") == check(
+            mesh, "mesh", original[1], "constant"
+        )
+        tool.update()
+        updated = (tool._corrected, tool._mesh)
+        assert all(not a.identical(b) for a, b in zip(original, updated, strict=True))
+        assert graph.is_stale(corrected)
+        assert graph.is_stale(mesh)
+        assert calls == ["constant"] * 3 + ["gaussian"]
+        tool.k_spin.setValue(0.8)
+        workspace = tmp_path / "paired.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        _assert_tool_results_stored_once(
+            workspace, editor, previous=original, corrected=updated[0], mesh=updated[1]
+        )
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert manager._child_node(editor).materialize_pending_workspace_payload()
+        restored = manager.get_childtool(editor)
+        xr.testing.assert_identical(restored._corrected, updated[0])
+        xr.testing.assert_identical(restored._mesh, updated[1])
+        standalone = tmp_path / "mesh-tool.h5"
+        restored.to_file(standalone)
+        assert len(calls) == 4
+        check(mesh, "mesh", original[1], "constant")
+        graph.refresh(mesh)
+        assert not graph.is_stale(mesh)
+        assert graph.is_stale(corrected)
+        check(mesh, "mesh", updated[1], "gaussian")
+        check(corrected, "corrected", original[0], "constant")
+        graph.refresh(corrected)
+        check(corrected, "corrected", updated[0], "gaussian")
+        assert len(calls) == 8
+
+    exported = erlab.interactive.utils.ToolWindow.from_file(standalone)
+    qtbot.addWidget(exported)
+    xr.testing.assert_identical(exported.tool_data, expected_input)
+    xr.testing.assert_identical(exported._corrected, updated[0])
+    xr.testing.assert_identical(exported._mesh, updated[1])
+    assert len(calls) == 8
+
+
+def test_manager_selection_dialog_opens_child_at_cursor(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -4978,6 +5501,7 @@ def test_manager_selection_dialog_opens_child_with_source_spec(
         parent_tool = manager.get_imagetool(0)
         parent_tool.slicer_area.set_index(3, 2)
         dialog = SelectionDialog(parent_tool.slicer_area)
+        qtbot.addWidget(dialog)
         assert (
             dialog.launch_mode_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
             == "replace"
@@ -4989,19 +5513,276 @@ def test_manager_selection_dialog_opens_child_with_source_spec(
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
         child_uid = parent._childtool_indices[0]
-        child_node = manager._child_node(child_uid)
-        child_tool = child_node.imagetool
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        result = graph.revision(graph.current_revision(child_uid))
+        assert result.producer.inputs == (("data", graph.current_revision(parent.uid)),)
+        assert result.producer.operation == QSelOperation(kwargs={"hv": 40.0})
         expected = data.qsel(hv=40.0)
+        xr.testing.assert_identical(
+            manager._child_node(child_uid).slicer_area.displayed_data, expected
+        )
 
-        assert child_tool is not None
-        assert child_node.source_spec is not None
-        assert [op.op for op in child_node.source_spec.operations] == ["qsel"]
-        xarray.testing.assert_identical(
-            child_node.source_spec.apply(parent_tool.slicer_area.data), expected
+
+def test_manager_mixed_selection_reopen_preserves_result_if_last_step_fails(
+    qtbot, manager_context, tmp_path, monkeypatch
+) -> None:
+    data = xr.DataArray(
+        np.arange(4 * 5 * 6, dtype=float).reshape(4, 5, 6),
+        dims=("angle", "eV", "hv"),
+        coords={
+            "angle": [0.0, 0.1, 0.4, 1.2],
+            "eV": np.arange(5.0),
+            "hv": np.arange(20.0, 26.0),
+        },
+        name="scan",
+    )
+
+    with manager_context() as manager:
+        tool = itool(data, manager=False, execute=False)
+        manager.add_imagetool(tool, show=False)
+        parent = manager._node_for_target(0)
+        dialog = SelectionDialog(parent.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.restore_transform_operation(IselOperation(kwargs={"angle": slice(1, 4)}))
+        _set_selection_range(dialog, dim="eV", method="sel", start=1.0, stop=3.0)
+        _set_selection_point(dialog, dim="hv", method="qsel", value=22.0)
+        dialog.rows[2].width_check.setChecked(True)
+        dialog.rows[2].width_spin.setValue(2.0)
+        set_transform_launch_mode(dialog, "nest")
+        dialog.accept()
+        (uid,) = parent._childtool_indices
+
+        updated = (data + 100.0).assign_coords(hv=data.hv + 1.0)
+        parent.slicer_area.replace_source_data(updated.rename(hv="other"))
+        path = tmp_path / "selection.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
         )
-        xarray.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None), expected.rename(None)
+        child = manager._child_node(uid)
+        graph = manager._operations.graph
+        before = graph.current_revision(uid), graph.revision_ids
+        with pytest.raises(ValueError, match="hv"):
+            graph.refresh(uid)
+        assert graph.is_stale(uid)
+        assert (graph.current_revision(uid), graph.revision_ids) == before
+
+        copied = []
+        inputs = {}
+
+        def name_checkpoint(key, _reserved):
+            inputs["scan"] = graph.data(key)
+            return "scan"
+
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
+
+        def check_result(scan):
+            expected = (
+                scan.isel(angle=slice(1, 4))
+                .sel(eV=slice(1.0, 3.0))
+                .qsel(hv=22.0, hv_width=2.0)
+            )
+            xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+            _, *steps = graph.recorded_lineage(graph.current_revision(uid))
+            assert [step.producer.operation.op for step in steps] == [
+                "isel",
+                "sel",
+                "qsel",
+            ]
+            manager._set_metadata_node(child)
+            inputs.clear()
+            manager._metadata_copy_full_action.trigger()
+            xr.testing.assert_identical(inputs["scan"], scan)
+            result = _exec_generated_code(copied.pop(), inputs)
+            xr.testing.assert_identical(result["selected"], expected)
+
+        check_result(data)
+        manager._node_for_target(0).slicer_area.replace_source_data(updated)
+        graph.refresh(uid)
+        assert not graph.is_stale(uid)
+        check_result(updated)
+
+
+@pytest.mark.parametrize("grid", ["custom", "uniform"])
+def test_interpolation_reopens_stale_and_recovers_on_a_changed_grid(
+    qtbot, manager_context, tmp_path, monkeypatch, grid
+) -> None:
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(5, 4),
+        dims=("eV", "angle"),
+        coords={"eV": [0.0, 0.25, 1.0, 2.0, 3.0], "angle": np.arange(4.0)},
+        name="scan",
+    )
+    custom = [0.5, 1.0, 2.5]
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        if grid == "custom":
+            dialog = InterpolationDialog(parent.slicer_area)
+            operation = InterpolationOperation(coords={"eV": custom})
+        else:
+            dialog = _UniformInterpolationDialog(parent.slicer_area)
+            operation = UniformInterpolationOperation(sizes={"eV": 4})
+        qtbot.addWidget(dialog)
+        dialog.restore_transform_operation(operation)
+        set_transform_launch_mode(dialog, "nest")
+        dialog.accept()
+        (uid,) = parent._childtool_indices
+        original = manager._operations.graph.current_revision(uid)
+
+        parent.slicer_area.replace_source_data(
+            scan.assign_coords(eV=[0.0, 0.25, 1.0, 1.0, 3.0])
         )
+        path = tmp_path / "interpolation.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert graph.is_stale(uid)
+        revisions = graph.revision_ids
+        with pytest.raises(InvalidIndexError):
+            graph.refresh(uid)
+        assert graph.is_stale(uid)
+        assert graph.current_revision(uid) == original
+        assert graph.revision_ids == revisions
+
+        def check_result(source, bounds):
+            target = custom if grid == "custom" else np.linspace(*bounds, 4)
+            expected = source.interp(eV=target)
+            child = manager._child_node(uid)
+            xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+            producer = graph.revision(graph.current_revision(uid)).producer
+            assert producer.operation == operation
+            ((slot, key),) = producer.inputs
+            assert slot == "data"
+            xr.testing.assert_identical(graph.data(key), source)
+            namespace = {}
+
+            def checkpoint(revision, _reserved):
+                namespace["scan"] = graph.data(revision)
+                return "scan"
+
+            monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+            code = copy_full_code_for_uid(monkeypatch, manager, uid)
+            xr.testing.assert_identical(namespace["scan"], source)
+            result = _exec_generated_code(code, namespace)
+            xr.testing.assert_identical(result["interpolated"], expected)
+
+        check_result(scan, (0.0, 3.0))
+        # The bounds are the first and last samples, even on an unordered grid.
+        updated = (scan + 10.0).assign_coords(eV=[2.5, 4.0, 2.0, -1.0, 0.25])
+        manager._node_for_target(0).slicer_area.replace_source_data(updated)
+        graph.refresh(uid)
+        assert not graph.is_stale(uid)
+        check_result(updated, (2.5, 0.25))
+
+
+@pytest.mark.filterwarnings(
+    "ignore:Dimension.*not uniform, falling back to scipy:RuntimeWarning"
+)
+@pytest.mark.parametrize("missing", ["dimension", "coordinate"])
+def test_roi_results_reopen_and_refresh_with_recorded_physical_vertices(
+    qtbot, manager_context, tmp_path, monkeypatch, missing
+) -> None:
+    scan = xr.DataArray(
+        np.arange(108.0).reshape(6, 6, 3),
+        dims=("angle", "eV", "hv"),
+        coords={
+            "angle": [0.0, 0.5, 1.0, 2.0, 3.0, 4.0],
+            "eV": np.arange(6.0),
+            "hv": [20.0, 21.0, 22.0],
+        },
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        plot = parent.slicer_area.main_image
+        plot.add_roi()
+        (roi,) = plot._roi_list
+        # Display indices 1.5 and 4 map to angles 0.75 and 3 on this grid.
+        roi.setPoints([(0.5, 0.5), (3.0, 0.5), (3.0, 4.5)], closed=True)
+        roi.setPos(1.0, 0.0)
+        path = ROIPathDialog(roi)
+        path._step_spin.setValue(0.25)
+        path._dim_name_line.setText("distance")
+        mask = ROIMaskDialog(roi)
+        mask._drop_check.setChecked(True)
+        for dialog in (path, mask):
+            qtbot.addWidget(dialog)
+            set_transform_launch_mode(dialog, "nest")
+            dialog.accept()
+        path_uid, mask_uid = parent._childtool_indices
+        plot.remove_roi(roi)
+        parent.slicer_area.replace_source_data(
+            scan.rename(angle="other")
+            if missing == "dimension"
+            else scan.drop_vars("angle")
+        )
+        workspace = tmp_path / "roi.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        for uid in (path_uid, mask_uid):
+            assert graph.is_stale(uid)
+            before = graph.current_revision(uid), graph.revision_ids
+            with pytest.raises(ValueError, match="angle"):
+                graph.refresh(uid)
+            assert graph.is_stale(uid)
+            assert (graph.current_revision(uid), graph.revision_ids) == before
+
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["scan"] = graph.data(key)
+            return "scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+
+        def check_results(source):
+            vertices = np.array([[0.75, 0.5], [3.0, 0.5], [3.0, 4.5]])
+            profile = erlab.analysis.interpolate.slice_along_path(
+                source,
+                vertices={"angle": [0.75, 3.0, 3.0, 0.75], "eV": [0.5, 0.5, 4.5, 0.5]},
+                step_size=0.25,
+                dim_name="distance",
+            )
+            masked = erlab.analysis.mask.mask_with_polygon(
+                source, vertices, dims=("angle", "eV"), drop=True
+            )
+            for uid, name, expected in (
+                (path_uid, "path_slice", profile),
+                (mask_uid, "masked", masked),
+            ):
+                child = manager._child_node(uid)
+                xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+                inputs.clear()
+                code = copy_full_code_for_uid(monkeypatch, manager, uid)
+                xr.testing.assert_identical(inputs["scan"], source)
+                result = _exec_generated_code(code, inputs)
+                xr.testing.assert_identical(result[name], expected)
+
+        check_results(scan)
+        updated = (
+            (scan + 100.0)
+            .assign_coords(angle=[0.0, 1.0, 1.5, 2.5, 3.5, 4.0], eV=scan.eV + 0.25)
+            .transpose("hv", "eV", "angle")
+        )
+        manager._node_for_target(0).slicer_area.replace_source_data(updated)
+        graph.refresh(path_uid)
+        assert not graph.is_stale(path_uid)
+        assert graph.is_stale(mask_uid)
+        graph.refresh(mask_uid)
+        assert not graph.is_stale(mask_uid)
+        check_results(updated)
 
 
 def test_manager_batch_selection_replace_qsel_remains_editable(
@@ -5065,7 +5846,8 @@ def test_manager_batch_selection_replace_qsel_remains_editable(
         manager.tree_view.clearSelection()
         select_tools(manager, [0])
         manager._update_info()
-        select_metadata_rows(manager, [1])
+        # The graph also shows the saved input above the two selection steps.
+        select_metadata_rows(manager, [-2])
         selected_row = manager._selected_derivation_row()
         assert selected_row is not None
         assert manager._provenance_edit_controller.can_edit_row(selected_row) == (
@@ -5085,7 +5867,7 @@ def test_manager_batch_selection_replace_qsel_remains_editable(
         )
 
         manager._update_info()
-        select_metadata_rows(manager, [2])
+        select_metadata_rows(manager, [-1])
         selected_row = manager._selected_derivation_row()
         assert selected_row is not None
         assert manager._provenance_edit_controller.can_edit_row(selected_row) == (
@@ -5344,59 +6126,26 @@ def test_manager_fit2d_output_itools_use_distinct_output_ids(
         assert includes_parent_offset(second_values_code)
         assert includes_parent_offset(stderr_code)
 
-        for code, active_name in (
-            (values_code, "parameter_values"),
-            (second_values_code, "parameter_values"),
-            (stderr_code, "parameter_stderr"),
+        # The saved parent expression adds one to each sample before fitting.
+        fitted = (fit_input + 1).xlm.modelfit(
+            "t", model=model, params=model.make_params()
+        )
+        for code, name, suffix, values in (
+            (values_code, first_param_name, "values", fitted.modelfit_coefficients),
+            (
+                second_values_code,
+                second_param_name,
+                "values",
+                fitted.modelfit_coefficients,
+            ),
+            (stderr_code, first_param_name, "stderr", fitted.modelfit_stderr),
         ):
             namespace = _exec_generated_code(
-                code,
-                {"decay_data": fit_input.copy(deep=True)},
+                code, {"decay_data": fit_input.copy(deep=True)}
             )
-            generated = namespace[active_name]
-            assert isinstance(generated, xr.DataArray)
-            assert generated.dims == ("y",)
-
-        def selected_fit_output(code: str) -> tuple[str, str]:
-            for call in (
-                node for node in ast.walk(ast.parse(code)) if isinstance(node, ast.Call)
-            ):
-                if (
-                    not isinstance(call.func, ast.Attribute)
-                    or call.func.attr != "sel"
-                    or not isinstance(call.func.value, ast.Attribute)
-                    or call.func.value.attr
-                    not in {"modelfit_coefficients", "modelfit_stderr"}
-                ):
-                    continue
-                param_keyword = next(
-                    (
-                        keyword
-                        for keyword in call.keywords
-                        if keyword.arg == "param"
-                        and isinstance(keyword.value, ast.Constant)
-                        and isinstance(keyword.value.value, str)
-                    ),
-                    None,
-                )
-                if param_keyword is not None:
-                    return call.func.value.attr, typing.cast(
-                        "str", param_keyword.value.value
-                    )
-            raise AssertionError("generated fit code does not select a parameter")
-
-        assert selected_fit_output(values_code) == (
-            "modelfit_coefficients",
-            first_param_name,
-        )
-        assert selected_fit_output(second_values_code) == (
-            "modelfit_coefficients",
-            second_param_name,
-        )
-        assert selected_fit_output(stderr_code) == (
-            "modelfit_stderr",
-            first_param_name,
-        )
+            generated = namespace[f"parameter_{suffix}"]
+            assert generated.name == f"{name}_{suffix}"
+            xr.testing.assert_allclose(generated, values.sel(param=name, drop=True))
 
 
 def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
@@ -5487,6 +6236,51 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
         assert manager.ntools == 1
 
 
+def test_manager_fit2d_auto_follows_partial_results(qtbot, manager_context) -> None:
+    x = np.linspace(-1.0, 1.0, 21)
+    scan = xr.DataArray(
+        [1.0 + x + 0.01 * x**2, 2.0 - x + 0.01 * x**2, x**2 + x],
+        dims=("y", "x"),
+        coords={"x": x, "y": [1, 2, 3]},
+    )
+    scan.y.attrs["units"] = "deg"
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        fit = erlab.interactive.ftool(
+            scan,
+            model=erlab.analysis.fit.models.PolynomialModel(degree=1),
+            execute=False,
+        )
+        fit.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        uid = manager.add_childtool(fit, script_inputs={"data": 0}, show=False)
+        graph = manager._operations.graph
+
+        def fit_row(index):
+            fit._set_current_index(index)
+            assert fit._run_fit()
+            qtbot.wait_until(lambda: fit._fit_thread is None, timeout=10000)
+            manager._flush_idle_work(force=True)
+
+        fit_row(0)
+        fit.param_plot_combo.setCurrentText("c1")
+        fit.param_plot._show_parameter_values()
+        (output,) = manager._child_node(uid)._childtool_indices
+        assert graph.has_recipe(output)
+        assert not graph.has_recorded_derivation(uid)
+        assert graph.revision(graph.current_revision(uid)).checkpointed
+        initial = fetch(output)
+        np.testing.assert_allclose(initial, [1.0, np.nan, np.nan])
+        assert initial.y.attrs["units"] == "deg"
+        graph.set_auto(output, enabled=True)
+        fit_row(1)
+        qtbot.wait_until(lambda: not graph.is_stale(output))
+        np.testing.assert_allclose(fetch(output), [1.0, -1.0, np.nan])
+        fit_row(2)
+        qtbot.wait_until(lambda: not graph.is_stale(output))
+        assert graph.has_recorded_derivation(uid)
+        xr.testing.assert_identical(fetch(output), fit._param_plot_dataarray("c1"))
+
+
 def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
     qtbot,
     monkeypatch,
@@ -5507,67 +6301,127 @@ def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
     workspace_path = tmp_path / "fit.itws"
     fit_input.to_netcdf(source_path, engine="h5netcdf")
 
+    @contextlib.contextmanager
+    def without_refitting():
+        def unexpected_fit(*args, **kwargs):
+            pytest.fail("Publishing a Fit2D result must not repeat the fit")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(fit_input.xlm.modelfit), "__call__", unexpected_fit)
+            yield
+
     with manager_context() as manager:
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-        itool(
-            fit_input,
-            manager=True,
-            file_path=source_path,
-            load_func=(
-                xr.load_dataarray,
-                {"engine": "h5netcdf"},
-                FileDataSelection(kind="dataarray"),
-            ),
-        )
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        open_netcdf_scans(qtbot, manager, [source_path])
 
         model = erlab.analysis.fit.models.PolynomialModel(degree=1)
         child_uid, child = make_fit2d_child(manager, 0, model)
         child.timeout_spin.setValue(30.0)
         child.nfev_spin.setValue(0)
-        child.y_index_spin.setValue(child.y_min_spin.value())
-        child._run_fit_2d("up")
-        qtbot.wait_until(
-            lambda: (
-                child._fit_thread is None
-                and child._fit_2d_total == 0
-                and not child._fit_2d_indices
-            ),
-            timeout=10000,
+
+        def fit_rows():
+            child.y_index_spin.setValue(child.y_min_spin.value())
+            child._run_fit_2d("up")
+            qtbot.wait_until(lambda: not child._fit_2d_sequence_active(), timeout=10000)
+            manager._flush_idle_work(force=True)
+            return child._param_plot_dataarrays("c1")
+
+        original = fit_rows()
+        child.param_plot_combo.setCurrentText("c1")
+        with without_refitting():
+            child.param_plot._show_parameter_values()
+            child.param_plot._show_parameter_stderr()
+            child_node = manager._child_node(child_uid)
+            qtbot.wait_until(lambda: len(child_node._childtool_indices) == 2)
+            output_uids = tuple(child_node._childtool_indices)
+            child.param_plot_combo.setCurrentText("c0")
+            manager._flush_idle_work(force=True)
+            for uid, expected in zip(output_uids, original, strict=True):
+                assert manager._operations.graph.has_recorded_derivation(uid)
+                assert not manager._operations.graph.is_stale(uid)
+                xr.testing.assert_identical(fetch(uid), expected)
+
+        child.set_model(erlab.analysis.fit.models.PolynomialModel(degree=2))
+        updated = fit_rows()
+        for before, after in zip(original, updated, strict=True):
+            assert np.isfinite(before).all()
+            assert np.isfinite(after).all()
+            assert not np.allclose(before, after)
+        with without_refitting():
+            snapshot = child.figure_parameter_source_snapshot()
+            controller = manager._workspace_controller
+            controller.saving._save_workspace_document(workspace_path)
+            assert controller.loading._load_workspace_file(
+                workspace_path,
+                replace=True,
+                associate=True,
+                mark_dirty=False,
+                select=False,
+            )
+
+        clipboard = []
+        monkeypatch.setattr(
+            erlab.interactive.utils, "copy_to_clipboard", clipboard.append
+        )
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("The Fit2D input must come from the saved file"),
         )
 
-        parameter_name = next(iter(child._params))
-        parameter_index = child.param_plot_combo.findText(parameter_name)
-        assert parameter_index >= 0
-        child.param_plot_combo.setCurrentIndex(parameter_index)
-        expected = child._param_plot_dataarray(parameter_name, stderr=False)
-        child.param_plot._show_parameter_values()
+        def check_output(uid, key, expected):
+            with without_refitting():
+                xr.testing.assert_identical(fetch(uid), expected)
+                manager._set_metadata_node(manager._child_node(uid))
+                manager._metadata_copy_full_action.trigger()
+            copied = clipboard.pop()
+            assert any(
+                isinstance(node, ast.Constant) and node.value == str(source_path)
+                for node in ast.walk(ast.parse(copied))
+            )
+            namespace = _exec_generated_code(copied, {})
+            xr.testing.assert_identical(namespace[key], expected)
 
-        child_node = manager._child_node(child_uid)
-        qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
-        output_uid = child_node._childtool_indices[0]
+        graph = manager._operations.graph
+        for uid, key, before, after in zip(
+            output_uids,
+            ("parameter_values", "parameter_stderr"),
+            original,
+            updated,
+            strict=True,
+        ):
+            check_output(uid, key, before)
+            assert graph.has_recorded_derivation(uid)
+            assert graph.is_stale(uid)
+            with without_refitting():
+                selection = graph.revision(graph.current_revision(uid)).producer
+                old_table = graph.data(selection.inputs[0][1])
+                xr.testing.assert_identical(
+                    selection.operation.apply(old_table), before
+                )
+                graph.refresh(uid)
+            assert not graph.is_stale(uid)
+            check_output(uid, key, after)
 
-        manager._workspace_controller.saving._save_workspace_document(workspace_path)
-        assert manager._workspace_controller.loading._load_workspace_file(
-            workspace_path,
-            replace=True,
-            associate=True,
-            mark_dirty=False,
-            select=False,
-        )
-        assert output_uid in manager._tool_graph.nodes
+        # A promoted output can keep following the last accepted table
+        # after the fit editor closes.
+        promoted = manager.promote_child_imagetool(output_uids[0])
+        manager._remove_childtool(child_uid)
+        with without_refitting():
+            graph.refresh(output_uids[0])
+            xr.testing.assert_identical(fetch(promoted), updated[0])
 
-        copied = copy_full_code_for_uid(monkeypatch, manager, output_uid)
-        assert any(
-            isinstance(node, ast.Constant) and node.value == str(source_path)
-            for node in ast.walk(ast.parse(copied))
-        )
-        namespace = _exec_generated_code(copied, {})
-        generated = namespace["parameter_values"]
-        assert isinstance(generated, xr.DataArray)
-        xr.testing.assert_identical(generated, expected)
+    # The figure source must also carry the file input outside the Manager.
+    spec = parse_tool_provenance_spec(snapshot.provenance_spec)
+    assert spec is not None
+    namespace = {}
+    exec(spec.display_code(), namespace)  # noqa: S102
+    xr.testing.assert_allclose(
+        erlab.analysis.fit.parameter_dataset(namespace[spec.active_name]),
+        snapshot.native_dataset,
+    )
 
 
 def test_manager_output_refresh_updates_stale_parent_source(
@@ -5757,17 +6611,9 @@ def test_manager_open_in_new_window_nests_image_tool_children(
         file_path = file_dir / "scan_with_a_long_name.h5"
         test_data.to_netcdf(file_path, engine="h5netcdf")
 
-        itool(
-            test_data,
-            manager=True,
-            file_path=file_path,
-            load_func=(
-                xr.load_dataarray,
-                {"engine": "h5netcdf"},
-                FileDataSelection(kind="dataarray"),
-            ),
-        )
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        # Copy Full Code needs the version read by the Manager, including
+        # when a second tool consumes this plot.
+        open_netcdf_scans(qtbot, manager, [file_path])
 
         parent = manager._tool_graph.root_wrappers[0]
         manager.tree_view.clearSelection()
@@ -5849,7 +6695,8 @@ def test_manager_open_in_new_window_nests_image_tool_children(
 
         assert child_node.is_imagetool
         assert child_node.parent_uid == parent.uid
-        assert child_node.source_spec is not None
+        assert not child_node.has_source_binding
+        assert manager._operations.graph.followed_entries(child_uid) == {parent.uid}
         xr.testing.assert_identical(fetch(child_uid), child_tool.slicer_area._data)
 
         manager.tree_view.clearSelection()
@@ -5881,10 +6728,11 @@ def test_manager_open_in_new_window_nests_image_tool_children(
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
         monkeypatch.setattr(
-            manager,
-            "_prompt_replay_input_name",
-            lambda _node: pytest.fail("file-backed replay should not prompt"),
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("file-backed replay should not prompt"),
         )
+        copied.clear()
         trigger_menu_action(menu, manager._metadata_copy_full_action)
         assert copied
         namespace = _exec_generated_code(copied[-1], {})
@@ -6143,14 +6991,14 @@ def test_manager_promote_selected_cancel_keeps_nested_imagetool(
         manager.promote_action.trigger()
 
         assert captured["text"] == "Promote selected ImageTool to a top-level window?"
-        assert "live update linkage" in captured["info"].lower()
-        assert "detached history" in captured["info"].lower()
+        assert "keep its inputs" in captured["info"]
+        assert manager._operations.graph.followed_entries(child_uid) == {parent.uid}
         assert manager.ntools == 1
         assert parent._childtool_indices == [child_uid]
         assert manager._child_node(child_uid).parent_uid == parent.uid
 
 
-def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance(
+def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
     qtbot,
     monkeypatch,
     accept_dialog,
@@ -6190,7 +7038,7 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance
             dialog.dim_checks["x"].setChecked(True)
             set_transform_launch_mode(dialog, "nest")
 
-        accept_dialog(parent_tool.mnb._average, pre_call=_nest_average)
+        accept_dialog(parent_tool.mnb._aggregate, pre_call=_nest_average)
 
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
@@ -6206,6 +7054,10 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance
             == "averaged child"
         )
         child_before = fetch(child_uid).copy(deep=True)
+        graph = manager._operations.graph
+        original = graph.entry(child_uid)
+        assert child_node.parent_uid == parent.uid
+        assert graph.followed_entries(child_uid) == {parent.uid}
 
         child_tool.slicer_area.images[0].open_in_dtool()
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
@@ -6218,25 +7070,33 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance
             lambda _: QtWidgets.QMessageBox.StandardButton.Yes,
         )
 
-        manager.promote_action.trigger()
+        # A shortcut modifier must not toggle the promoted row off.
+        tree = manager.tree_view
+        qtbot.keyPress(
+            tree, QtCore.Qt.Key.Key_Control, QtCore.Qt.KeyboardModifier.ControlModifier
+        )
+        try:
+            manager.promote_action.trigger()
+        finally:
+            qtbot.keyRelease(tree, QtCore.Qt.Key.Key_Control)
 
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-
+        assert manager.ntools == 2
         promoted_index = 1
         promoted = manager._tool_graph.root_wrappers[promoted_index]
         assert promoted.uid == child_uid
         assert child_uid not in parent._childtool_indices
         assert promoted.parent_uid is None
+        entry = graph.entry(child_uid)
+        assert entry.revision_id == original.revision_id
+        assert entry.recipe == original.recipe
+        assert not entry.auto
         assert promoted.source_spec is None
         assert promoted.provenance_spec is not None
         assert promoted._childtool_indices == [nested_uid]
         assert manager._child_node(nested_uid).parent_uid == child_uid
-        qtbot.wait_until(
-            lambda: manager.tree_view.selected_imagetool_indices == [promoted_index],
-            timeout=5000,
-        )
-        assert manager.tree_view.selected_imagetool_indices == [promoted_index]
-        assert manager.tree_view.selected_childtool_uids == []
+        assert tree.currentIndex() == tree._model._row_index(promoted_index)
+        assert tree.selected_imagetool_indices == [promoted_index]
+        assert tree.selected_childtool_uids == []
         assert manager._root_wrapper_for_uid(nested_uid).index == promoted_index
         assert (
             manager.get_imagetool(promoted_index).windowTitle()
@@ -6257,8 +7117,13 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_detaches_provenance
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        assert promoted.source_state == "fresh"
+        qtbot.wait_until(lambda: promoted.source_state == "stale")
         xr.testing.assert_identical(fetch(child_uid), child_before)
+        assert manager._operations.update(child_uid)
+        assert promoted.source_state == "fresh"
+        xr.testing.assert_identical(
+            fetch(child_uid), updated.qsel.mean("x").rename("averaged child")
+        )
 
 
 def test_manager_promote_live_child_retains_replay_source(
@@ -6336,39 +7201,35 @@ def test_manager_replace_current_sets_provenance_on_provenance_free_root(
             dialog.dim_checks["x"].setChecked(True)
             set_transform_launch_mode(dialog, "replace")
 
-        accept_dialog(root_tool.mnb._average, pre_call=_replace_average)
+        accept_dialog(root_tool.mnb._aggregate, pre_call=_replace_average)
 
         assert root.source_spec is None
         assert root.provenance_spec is not None
-        derivation_code = root.provenance_spec.derivation_code()
-        assert derivation_code.count("derived =") == 1
+        derivation_code = root.provenance_spec.display_code()
+        assert derivation_code.count("aggregated =") == 1
         namespace = _exec_generated_code(
             derivation_code,
             {"data": data.copy(deep=True)},
         )
-        derived = namespace["derived"]
-        assert isinstance(derived, xr.DataArray)
-        xr.testing.assert_identical(
-            derived.rename(None), data.qsel.mean("x").rename(None)
-        )
-        xr.testing.assert_identical(
-            root_tool.slicer_area._data.rename(None),
-            data.qsel.mean("x").rename(None),
-        )
+        expected = data.qsel.mean("x")
+        xr.testing.assert_identical(namespace["aggregated"], expected)
+        xr.testing.assert_identical(fetch(0), expected)
 
         manager.tree_view.clearSelection()
         select_tools(manager, [0])
         manager._update_info()
         derivation = metadata_derivation_texts(manager)
-        assert derivation == [
+        assert derivation[-2:] == [
             "Use data from Saved",
             'Aggregate(dims=("x",), func="mean")',
         ]
 
 
+@pytest.mark.parametrize("auto", [False, True])
 def test_manager_aggregate_child_refreshes_from_parent(
     qtbot,
     accept_dialog,
+    auto: bool,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -6401,23 +7262,31 @@ def test_manager_aggregate_child_refreshes_from_parent(
         child_uid = parent._childtool_indices[0]
         child_node = manager._child_node(child_uid)
 
-        assert child_node.source_spec is not None
-        assert [op.op for op in child_node.source_spec.operations] == [
-            "qsel_aggregate",
-        ]
-        xr.testing.assert_identical(
-            fetch(child_uid).rename(None), data.qsel.sum("x").rename(None)
+        graph = manager._operations.graph
+        child_node._set_source_auto_update(auto)
+        entry = graph.entry(child_uid)
+        assert entry.auto == auto
+        assert child_node.parent_uid == parent.uid
+        assert entry.recipe.inputs == (("data", Follow(parent.uid, "displayed")),)
+        assert entry.recipe.operation == QSelAggregationOperation(
+            dims=("x",), func="sum"
         )
+        expected = data.qsel.sum("x")
+        xr.testing.assert_identical(fetch(child_uid), expected)
 
         updated = data + 10
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
-        xr.testing.assert_identical(
-            fetch(child_uid).rename(None), updated.qsel.sum("x").rename(None)
-        )
+        if not auto:
+            qtbot.wait_until(lambda: child_node.source_state == "stale")
+            assert graph.current_revision(child_uid) == entry.revision_id
+            xr.testing.assert_identical(fetch(child_uid), expected)
+            assert manager._operations.update(child_uid)
+        qtbot.wait_until(lambda: graph.current_revision(child_uid) != entry.revision_id)
+        assert child_node.source_state == "fresh"
+        assert not graph.is_stale(child_uid)
+        xr.testing.assert_identical(fetch(child_uid), updated.qsel.sum("x"))
 
 
 def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
@@ -6459,14 +7328,16 @@ def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
             dialog.dim_checks["x"].setChecked(True)
             set_transform_launch_mode(dialog, "replace")
 
-        accept_dialog(child_tool.mnb._average, pre_call=_replace_average)
+        accept_dialog(child_tool.mnb._aggregate, pre_call=_replace_average)
 
         filtered = operation.apply(data)
         expected = filtered.qsel.mean("x")
         xr.testing.assert_identical(fetch(child_uid), expected)
-        assert child_node.source_spec is not None
-        assert child_node.source_spec.is_live_source
-        assert [op.op for op in child_node.source_spec.operations] == [
+        assert child_node.source_spec is None
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {manager._node_for_target(0).uid}
+        _, *steps = graph.recorded_lineage(graph.current_revision(child_uid))
+        assert [step.producer.operation.op for step in steps] == [
             "gaussian_filter",
             "qsel_aggregate",
         ]
@@ -6475,21 +7346,13 @@ def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        updated_filtered = operation.apply(updated)
-        updated_expected = updated_filtered.qsel.mean("x")
-        qtbot.wait_until(
-            lambda: (
-                child_node.source_state == "fresh"
-                and fetch(child_uid).identical(updated_expected)
-            ),
-            timeout=5000,
-        )
+        qtbot.wait_until(lambda: child_node.source_state == "fresh")
         xr.testing.assert_identical(
-            fetch(child_uid),
-            updated_expected,
+            fetch(child_uid), operation.apply(updated).qsel.mean("x")
         )
 
 
+@pytest.mark.parametrize("verified", [False, True])
 @pytest.mark.parametrize("nonuniform", [False, True])
 def test_manager_file_backed_replace_current_keeps_file_provenance(
     qtbot,
@@ -6498,6 +7361,7 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
     tmp_path: pathlib.Path,
     test_data,
     nonuniform: bool,
+    verified: bool,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -6511,22 +7375,27 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-        itool(
-            test_data,
-            manager=True,
-            file_path=file_path,
-            load_func=(
-                xr.load_dataarray,
-                {"engine": "h5netcdf"},
-                FileDataSelection(kind="dataarray"),
-            ),
-        )
+        if verified:
+            open_netcdf_scans(qtbot, manager, [file_path])
+        else:
+            # A caller can attach a path to an array that differs from the file.
+            test_data = test_data + 10
+            itool(
+                test_data,
+                manager=True,
+                file_path=file_path,
+                load_func=(
+                    xr.load_dataarray,
+                    {"engine": "h5netcdf"},
+                    FileDataSelection(kind="dataarray"),
+                ),
+            )
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         root = manager._tool_graph.root_wrappers[0]
         root_tool = manager.get_imagetool(0)
         assert root.provenance_spec is not None
-        assert root.provenance_spec.display_entries()[0].label == (
+        assert root.provenance_spec.display_rows()[0].entry.label == (
             "Load data from file 'scan.h5'"
         )
 
@@ -6534,22 +7403,26 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
             dialog.dim_checks["alpha"].setChecked(True)
             set_transform_launch_mode(dialog, "replace")
 
-        accept_dialog(root_tool.mnb._average, pre_call=_replace_average)
+        accept_dialog(root_tool.mnb._aggregate, pre_call=_replace_average)
 
-        assert root.provenance_spec is not None
-        assert root.provenance_spec.kind == "file"
-        assert [op.op for op in root.provenance_spec.operations] == ["qsel_aggregate"]
-        assert [step.input_policy for step in root.provenance_spec.steps] == [
-            "restored"
-        ]
-        entries = root.provenance_spec.display_entries()
-        assert entries[0].label == "Load data from file 'scan.h5'"
-        assert any("Aggregate" in entry.label for entry in entries)
+        graph = manager._operations.graph
+        source, result = graph.recorded_lineage(graph.current_revision(root.uid))
+        assert isinstance(source.producer, FileLoad)
+        assert (source.backing is not None) == verified
+        assert pathlib.Path(source.producer.source.path) == file_path
+        assert source.producer.call.selection == FileDataSelection(kind="dataarray")
+        assert result.producer.inputs == (("data", source.revision_id),)
+        assert result.producer.operation == QSelAggregationOperation(
+            dims=("alpha",), func="mean"
+        )
 
         manager.tree_view.clearSelection()
         select_tools(manager, [0])
         manager._update_info()
-        assert metadata_derivation_texts(manager)[0] == "Load data from file 'scan.h5'"
+        assert metadata_derivation_texts(manager)[-2:] == [
+            "Load data from file 'scan.h5'",
+            'Aggregate(dims=("alpha",), func="mean")',
+        ]
 
         copied: list[str] = []
         monkeypatch.setattr(
@@ -6557,27 +7430,1809 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
             "copy_to_clipboard",
             lambda text: copied.append(text) or text,
         )
-        monkeypatch.setattr(
-            manager,
-            "_prompt_replay_input_name",
-            lambda _node: pytest.fail("file-backed replay should not prompt"),
-        )
+        inputs = {}
+
+        def name_checkpoint(key, _reserved):
+            assert not verified
+            assert key == source.revision_id
+            inputs["scan"] = graph.data(key)
+            return "scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
         trigger_menu_action(menu, manager._metadata_copy_full_action)
-        assert copied
-        assert "scan.h5" in copied[-1]
+        (code,) = copied
+        assert ("scan.h5" in code) == verified
 
-        namespace = _exec_generated_code(copied[-1], {})
-        derived = namespace["derived"]
-        assert isinstance(derived, xr.DataArray)
+        expected = test_data.astype(np.float64).qsel.mean("alpha")
+        xr.testing.assert_identical(fetch(0), expected)
         xr.testing.assert_identical(
-            derived.rename(None),
-            xr.load_dataarray(file_path, engine="h5netcdf")
-            .astype(np.float64)
-            .qsel.mean("alpha")
-            .rename(None),
+            _exec_generated_code(code, inputs)["aggregated"], expected
         )
+
+
+@pytest.mark.parametrize("action", ["chunk", "compute"])
+def test_file_layout_survives_workspace_and_reload(
+    qtbot, monkeypatch, tmp_path, manager_context, request, action
+):
+    import dask
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        dims=("x", "y"),
+        coords={"x": np.arange(4), "y": np.arange(6)},
+        name="scan",
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager, dask.config.set({"array.chunk-size": "1 MiB"}):
+        option = "io/dask/compute_threshold"
+        previous = erlab.interactive.options[option]
+        request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+        erlab.interactive.options[option] = 0
+        handler = _MultiFileHandler(
+            manager, [path], xr.open_dataarray, {"engine": "h5netcdf", "chunks": {}}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        node = manager._node_for_target(0)
+        uid = node.uid
+        area = node.slicer_area
+        assert area.data_chunked
+        if action == "chunk":
+            # The same saved target size must apply to the automatic axis on Reload.
+            sizes = {"x": 2, "y": "auto"}
+            with dask.config.set({"array.chunk-size": "32 B"}):
+                chunks = scan.chunk(sizes).chunks
+                area._set_chunks(sizes)
+            assert chunks != scan.chunk(sizes).chunks
+        else:
+            area.compute_act.trigger()
+            chunks = None
+
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("The captured file version supplies the input"),
+        )
+
+        def check(expected):
+            source = manager._node_for_target(uid)
+            graph = manager._operations.graph
+            origin, result = graph.recorded_lineage(graph.current_revision(uid))
+            assert isinstance(origin.producer, FileLoad)
+            assert origin.backing is not None
+            assert result.producer.operation.op == action
+            manager._set_metadata_node(source)
+            manager._metadata_copy_full_action.trigger()
+            code = copied.pop()
+            replayed = _exec_generated_code(code, {})["derived"]
+            for data in (source.data_for_role("source"), replayed):
+                assert data.chunks == chunks
+                xr.testing.assert_identical(data.compute(), expected)
+
+            return code
+
+        check(scan)
+        workspace = tmp_path / "layout.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        previous_code = check(scan)
+        replacement = tmp_path / "replacement.h5"
+        updated = scan + 10
+        updated.to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        with pytest.raises(OSError, match=r"scan\.h5.*changed"):
+            _exec_generated_code(previous_code, {})
+        assert manager._node_for_target(uid).reload_source_data()
+        check(updated)
+
+
+def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatch):
+    path = tmp_path / "scan.h5"
+    revisions = _ProvenanceRevisionStore()
+    revision = revisions.add(
+        spec=script(
+            start_label="Open scan",
+            file_load_source=FileLoadSource(
+                path=str(path), loader_label="test", loader_text="", kwargs_text=""
+            ),
+        )
+    )
+
+    def link(name, revision, **kwargs):
+        return ScriptInput(name=name, revision_id=revision, **kwargs)
+
+    shared_count = 6
+    for _ in range(shared_count):
+        revision = revisions.add(
+            spec=script(
+                start_label="Combine inputs",
+                script_inputs=(link("left", revision), link("right", revision)),
+            )
+        )
+    # The matching live edge comes after a pinned edge to the same producer.
+    node = types.SimpleNamespace(
+        is_imagetool=False,
+        provenance_revision=0,
+        tool_script_inputs=(
+            link("pinned", revision, follow_source=False),
+            link("data", revision, node_uid="closed"),
+        ),
+    )
+    graph = types.SimpleNamespace(nodes={"result": node})
+    native = ProvenanceGraph()
+    tracker = manager_dependency._ManagerDependencyTracker(
+        graph, revisions.input_producer, operation_graph=lambda: native
+    )
+    lineage = manager_lineage._LineageController(
+        types.SimpleNamespace(
+            _tool_graph=graph,
+            _dependency_tracker=tracker,
+            _provenance_revisions=revisions,
+        )
+    )
+    reads = []
+    original = revisions.input_producer
+
+    def record_read(item):
+        reads.append(item.producer_revision_id)
+        return original(item)
+
+    monkeypatch.setattr(revisions, "input_producer", record_read)
+    assert not lineage._missing_dependencies_have_recorded_file("result")
+    # One scan finds the missing binding and one checks its recorded file.
+    assert len(reads) <= 2 * (shared_count + 1)
+    path.touch()
+    assert lineage._missing_dependencies_have_recorded_file("result")
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["refresh", "reload"])
+def test_imported_hidden_legacy_input_updates_only_its_own_branch(
+    manager_context, tmp_path, reload
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(16.0).reshape(4, 4), dims=("x", "y"))
+    cut = scan.isel(x=slice(1, 3))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        shared = manager._lineage_controller._script_input_for_node(
+            source, name="data", data_role="source"
+        )
+        for dim in scan.dims:
+            indexer = {dim: slice(1, 3)}
+            spec = script(
+                IselOperation(kwargs=indexer),
+                start_label=f"Select two {dim} values",
+                active_name="cropped",
+                primary_input="data",
+                script_inputs=(shared,),
+            )
+            index = manager.add_imagetool(
+                itool(scan.isel(indexer), manager=False, execute=False),
+                show=False,
+                provenance_spec=spec,
+            )
+            # The first selection already has a saved checkpoint. The second
+            # has its name only on the hidden window.
+            if dim == "x":
+                manager._node_for_target(index).revision_id_for_role("source")
+        controller = manager._workspace_controller
+        older = tmp_path / "older.itws"
+        _save_legacy_generation(manager, older)
+        assert controller.loading._load_workspace_file(
+            older, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        graph = manager._operations.graph
+        imported, selected, sibling = (manager._node_for_target(i) for i in (3, 4, 5))
+        for child in (selected, sibling):
+            assert graph.has_recipe(child.uid)
+            assert manager._operations.output_name(child.uid) == "cropped"
+            assert graph.followed_entries(child.uid) == {imported.uid}
+            producer = graph.revision(graph.current_revision(child.uid)).producer
+            assert isinstance(producer, Application)
+            assert producer.data_role == "source"
+            assert producer.inputs == (("data", graph.source_revision(imported.uid)),)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[selected.index] + 1, manager=True, execute=False)
+        tools[imported.index].replace(scan + 10)
+        combined = tmp_path / "combined.itws"
+        selected.hide()
+        sibling.hide()
+        controller.saving._save_workspace_document(combined)
+        assert controller.loading._load_workspace_file(
+            combined, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        imported, older_result, sibling, output = (
+            manager._node_for_target(i) for i in (3, 4, 5, 6)
+        )
+        assert older_result.imagetool is None
+        assert manager._operations.output_name(older_result.uid) == "cropped"
+        assert (
+            graph.revision(graph.source_revision(older_result.uid)).producer.data_role
+            == "source"
+        )
+        assert graph.live_sources(older_result.uid) == (imported.uid,)
+        assert graph.followed_entries(output.uid) == {older_result.uid}
+        assert graph.is_stale(output.uid)
+        assert manager._operations.update(output.uid, reload=reload)
+        assert not graph.is_stale(output.uid)
+        assert graph.is_stale(sibling.uid)
+        assert sibling.imagetool is None
+        xr.testing.assert_equal(output.slicer_area.displayed_data, cut + 11)
+        xr.testing.assert_equal(
+            manager.get_imagetool(1).slicer_area.displayed_data, cut
+        )
+
+
+def _replay_node_history(node, inputs):
+    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+
+    graph, output_name = node._derivation_replay_graph()
+    return _exec_generated_code(
+        emit_replay_code(graph, output_name=output_name), inputs
+    )
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_imported_filtered_input_keeps_live_and_detached_selections(
+    manager_context, tmp_path, resolved
+):
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(5, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(5.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    rows = IselOperation(kwargs={"x": slice(1, 4)})
+    columns = IselOperation(kwargs={"y": slice(0, 2)})
+    raw = scan.isel(x=slice(1, 4), y=slice(0, 2))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        source.slicer_area.apply_filter_operation(BoxcarFilterOperation(size={"y": 3}))
+        saved = source.slicer_area.displayed_data.isel(x=slice(1, 4), y=slice(0, 2))
+        assert not saved.equals(raw)
+        for detached in (None, source.uid):
+            item = manager._lineage_controller._script_input_for_node(
+                source,
+                name="data",
+                source_spec=selection(rows),
+                detached_input_uid=detached,
+            )
+            if resolved and detached is not None:
+                selected = source.slicer_area.displayed_data.isel(x=slice(1, 4))
+                selected_id = manager._provenance_revisions.add(selected)
+                item = item.model_copy(update={"resolved_revision_id": selected_id})
+            spec = script(
+                columns,
+                start_label="Select two columns",
+                active_name="selected",
+                primary_input="data",
+                script_inputs=(item,),
+            )
+            manager.add_imagetool(
+                itool(saved, manager=False, execute=False),
+                show=False,
+                provenance_spec=spec,
+            )
+        if resolved:
+            # Splitting a signed producer from a later transform would give
+            # the reviewed code a new owner.
+            manager.add_imagetool(
+                itool(saved.T, manager=False, execute=False),
+                show=False,
+                provenance_spec=spec.append_operations(TransposeOperation()),
+            )
+        trusted = current_workspace_code_trust_manifest(manager).canonical_bytes()
+        controller = manager._workspace_controller
+        path = tmp_path / "filtered.itws"
+        _save_legacy_generation(manager, path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert (
+            current_workspace_code_trust_manifest(manager).canonical_bytes() == trusted
+        )
+        source, live, pinned = (manager._node_for_target(i) for i in range(3))
+        graph = manager._operations.graph
+        assert not graph.has_recipe(live.uid)
+        (binding,) = live.provenance_spec.replay_inputs
+        assert binding.follow_source
+        assert binding.node_uid == source.uid
+        assert binding.data_role == "displayed"
+        # The stored filter includes reviewed code. It stays at the
+        # original input location, including when the result was pinned.
+        assert not graph.has_recipe(pinned.uid)
+        if resolved:
+            transposed = manager._node_for_target(3)
+            assert not graph.has_recipe(transposed.uid)
+            replay = _replay_node_history(transposed, {"data": scan})
+            xr.testing.assert_identical(replay["selected"], saved.T)
+        for result in (live, pinned):
+            window = manager.get_imagetool(result.index)
+            xr.testing.assert_identical(window.slicer_area.displayed_data, saved)
+
+        manager.get_imagetool(0).slicer_area.apply_filter_operation(
+            None, emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        assert manager.dependency_status_for_uid(live.uid) == "changed"
+        assert live.reload_source_data()
+        xr.testing.assert_identical(live.slicer_area.displayed_data, raw)
+        before = current_workspace_code_trust_manifest(manager).entries
+        assert pinned.reload_source_data()
+        xr.testing.assert_identical(pinned.slicer_area.displayed_data, saved)
+        if resolved:
+            (recorded,) = manager._operations.history_spec(pinned).replay_inputs
+            assert recorded.parsed_source_spec() == selection(rows)
+            assert recorded.resolved_revision_id == selected_id
+            # A manual legacy reload can retain extra checkpoints. All
+            # previously signed input locations must still be accounted for.
+            after = current_workspace_code_trust_manifest(manager).entries
+            assert all(entry in after for entry in before)
+            assert all(entry.code in {old.code for old in before} for entry in after)
+            replay = _replay_node_history(pinned, {"data": scan})
+            xr.testing.assert_identical(replay["selected"], saved)
+
+
+def _named_interpolation(manager, scan, grid, *, source_spec=None):
+    for data in (scan, grid):
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+    spec = _legacy_two_input_spec(
+        manager,
+        (0, 1),
+        InterpolationFromInputOperation(),
+        active_name="aligned",
+        input_names=("counts", "coordinates"),
+        data_role="source",
+    )
+    if source_spec is None:
+        return spec
+    target = manager._node_for_target(1)
+    item = manager._lineage_controller._script_input_for_node(
+        target,
+        name="coordinates",
+        data_role="source",
+        source_spec=source_spec,
+        detached_input_uid=target.uid,
+    )
+    return spec.with_replay_inputs((spec.replay_inputs[0], item))
+
+
+@pytest.mark.parametrize("fixed", [False, True], ids=["live", "selection"])
+def test_imported_named_history_keeps_operand_names_and_roles(
+    manager_context, tmp_path, fixed
+):
+    scan = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    grid = scan.isel(x=[0, 2, 4])
+    with manager_context() as manager:
+        selected = selection(IselOperation(kwargs={"x": slice(1, None)}))
+        spec = _named_interpolation(
+            manager, scan, grid, source_spec=selected if fixed else None
+        )
+        if fixed:
+            # A saved selection can have a checkpoint but no graph of its own.
+            item = spec.replay_inputs[1]
+            grid = grid.isel(x=slice(1, None))
+            selected_id = manager._provenance_revisions.add(grid)
+            item = item.model_copy(update={"resolved_revision_id": selected_id})
+            spec = spec.with_replay_inputs((spec.replay_inputs[0], item))
+        manager.add_imagetool(
+            itool(scan.interp_like(grid), manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        for name in ("original", "converted"):
+            _reopen_history(
+                manager, 2, tmp_path / f"{name}.itws", schema7=name == "original"
+            )
+            source, target, result = (manager._node_for_target(i) for i in range(3))
+            graph = manager._operations.graph
+            window = result.imagetool
+            history = manager._operations.history_spec(result)
+            assert history.active_name == "aligned"
+            assert history.replay_primary_input == "counts"
+            assert history.steps[0].input_bindings == {"target": "coordinates"}
+            assert [
+                (item.node_uid, item.data_role) for item in history.replay_inputs
+            ] == [(source.uid, "source"), (None if fixed else target.uid, "source")]
+            for recorded, original in zip(
+                history.replay_inputs, spec.replay_inputs, strict=True
+            ):
+                assert recorded.label == original.label
+                assert recorded.node_snapshot_token == original.node_snapshot_token
+            if fixed:
+                coordinates = history.replay_inputs[1]
+                assert coordinates.parsed_source_spec() is None
+                assert coordinates.revision_id == selected_id
+                assert coordinates.resolved_revision_id == selected_id
+                assert (
+                    graph.revision(selected_id).producer.operation
+                    == selected.operations[0]
+                )
+                assert dict(graph.entry(result.uid).recipe.inputs)["target"] == Pin(
+                    selected_id
+                )
+                xr.testing.assert_identical(graph.data(selected_id), grid)
+            assert result.imagetool is window
+        if not fixed:
+            grid = grid.assign_coords(x=[0.25, 1.5, 3.75])
+            manager.get_imagetool(target.index).slicer_area.replace_source_data(grid)
+            manager._flush_idle_work(force=True)
+            assert (
+                target.source_snapshot_token
+                != spec.replay_inputs[1].node_snapshot_token
+            )
+        refreshed = graph.refresh(result.uid)
+        xr.testing.assert_identical(graph.data(refreshed), scan.interp_like(grid))
+        updated = manager._operations.history_spec(result)
+        assert updated.replay_primary_input == "counts"
+        assert updated.steps[0].input_bindings == {"target": "coordinates"}
+        if fixed:
+            assert updated.replay_inputs[1] == coordinates
+            replay = _replay_node_history(
+                result,
+                {"counts": scan, "coordinates": scan.isel(x=[0, 2, 4])},
+            )
+            xr.testing.assert_identical(replay["aligned"], scan.interp_like(grid))
+        else:
+            assert (
+                updated.replay_inputs[1].node_snapshot_token
+                == target.source_snapshot_token
+            )
+
+
+def _add_interpolation_with_selected_grid(manager, scan, grid, *later_steps):
+    spec = _named_interpolation(
+        manager,
+        scan,
+        grid,
+        source_spec=selection(IselOperation(kwargs={"x": slice(1, None)})),
+    )
+    if later_steps:
+        spec = spec.append_operations(*later_steps)
+    # The released writer also records a producer for the selected checkpoint.
+    rebuilt = manager._lineage_controller._rebuild_script_provenance(spec)
+    rebuilt.commit_revisions(manager._provenance_revisions)
+    manager.add_imagetool(
+        itool(rebuilt.data, manager=False, execute=False),
+        show=False,
+        provenance_spec=rebuilt.provenance_spec,
+    )
+
+
+def test_fixed_selection_survives_refresh_edit_and_standalone_export(
+    manager_context, tmp_path, qtbot
+):
+    scan = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    grid = scan.isel(x=[0, 2, 4])
+    original = tmp_path / "original.itws"
+    saved = tmp_path / "edited.itws"
+    exported = tmp_path / "aligned.h5"
+    with manager_context() as manager:
+        _add_interpolation_with_selected_grid(manager, scan, grid)
+        result = _reopen_history(manager, 2, original, schema7=True)
+        graph = manager._operations.graph
+        fixed = manager._operations.history_spec(result).replay_inputs[1]
+        assert fixed.revision_id == fixed.resolved_revision_id
+        assert fixed.source_spec is None
+        selected = graph.revision(fixed.revision_id).producer
+        assert selected.operation == IselOperation(kwargs={"x": slice(1, None)})
+        raw = selected.inputs[0][1]
+        xr.testing.assert_identical(graph.data(raw), grid)
+        xr.testing.assert_identical(
+            graph.data(fixed.revision_id), grid.isel(x=slice(1, None))
+        )
+        refreshed = graph.refresh(result.uid)
+        assert manager._operations.history_spec(result).replay_inputs[1] == fixed
+        operation = InterpolationFromInputOperation(method="nearest")
+        edited = graph.edit_application(result.uid, refreshed, operation)
+        xr.testing.assert_identical(
+            graph.data(edited), scan.interp_like(grid.isel(x=slice(1, None)))
+        )
+        result = _reopen_history(manager, 2, saved)
+        assert manager._operations.history_spec(result).replay_inputs[1] == fixed
+        manager.get_imagetool(2).to_file(exported)
+
+        # Rebinding the same argument to the live grid must use the entire grid.
+        graph = manager._operations.graph
+        target = manager._node_for_target(1)
+        manager._operations.observe(target)
+        rebound = graph.edit_application(
+            result.uid,
+            graph.current_revision(result.uid),
+            operation,
+            changed_inputs={"target": Follow(target.uid)},
+        )
+        current = manager._operations.history_spec(result).replay_inputs[1]
+        assert current.node_uid == target.uid
+        assert current.source_spec is None
+        xr.testing.assert_identical(graph.data(rebound), scan.interp_like(grid))
+
+    original.unlink()
+    saved.unlink()
+    tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(tool)
+    code = tool.provenance_spec.display_code()
+    counts = scan * 10
+    coordinates = grid.assign_coords(x=[0.25, 1.25, 3.75])
+    expected = counts.interp_like(coordinates.isel(x=slice(1, None)), method="nearest")
+    inputs = {"counts": counts, "coordinates": coordinates}
+    for namespace in (inputs, {**inputs, "data": scan}):
+        replay = _exec_generated_code(code, namespace)
+        xr.testing.assert_identical(replay["aligned"], expected)
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["crop", "group"])
+def test_imported_interpolation_keeps_named_selection_before_later_steps(
+    manager_context, tmp_path, grouped
+):
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(5, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(5.0), "y": np.arange(4.0)},
+    )
+    grid = scan.isel(x=[0, 2, 4])
+    crop = IselOperation(kwargs={"y": slice(0, 2)})
+    suffix = (
+        stamp_operation_group((crop, TransposeOperation()), kind="selection")
+        if grouped
+        else (crop,)
+    )
+    with manager_context() as manager:
+        _add_interpolation_with_selected_grid(manager, scan, grid, *suffix)
+        result = _reopen_history(manager, 2, tmp_path / "original.itws", schema7=True)
+        counts = scan + 10
+        expected = counts.interp_like(grid.isel(x=slice(1, None))).isel(y=slice(0, 2))
+        if grouped:
+            expected = expected.T
+        # Repeated Refresh can use the same earlier interpolation recipe.
+        # A saved graph must also retain its input names after reopening.
+        for stage in ("import", "refresh", "reopen"):
+            if stage == "reopen":
+                result = _reopen_history(manager, 2, tmp_path / "converted.itws")
+            manager._operations.graph.refresh(result.uid)
+            replay = _replay_node_history(
+                result, {"counts": counts, "coordinates": grid}
+            )
+            xr.testing.assert_identical(replay["aligned"], expected)
+
+
+def test_interpolation_edit_keeps_recorded_grid_snapshot_until_refresh(
+    manager_context, tmp_path
+):
+    scan = xr.DataArray(
+        np.arange(5.0), dims="x", coords={"x": np.arange(5.0)}, name="scan"
+    )
+    grid = scan.isel(x=[1, 3]).assign_coords(x=[0.25, 2.25]).rename("grid")
+    changed = grid.assign_coords(x=[1.25, 3.25]).rename("new_grid")
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source, target = (manager._node_for_target(i) for i in range(2))
+        uid = manager._operations.submit(
+            InterpolationFromInputOperation(),
+            {"data": Follow(source.uid), "target": Follow(target.uid)},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="aligned",
+        )
+        recorded = (target.display_text, target.snapshot_token)
+        target.slicer_area.replace_source_data(changed)
+        manager._flush_idle_work(force=True)
+        assert target.snapshot_token != recorded[1]
+        result = _reopen_history(manager, uid, tmp_path / "stale.itws")
+        target = manager._node_for_target(1)
+        graph = manager._operations.graph
+        assert graph.is_stale(uid)
+        previous = graph.current_revision(uid)
+        target_input = manager._operations.history_spec(result).replay_inputs[1]
+        assert (target_input.label, target_input.node_snapshot_token) == recorded
+        assert result.imagetool is None
+        edited = graph.edit_application(
+            uid, previous, InterpolationFromInputOperation(method="nearest")
+        )
+        history = manager._provenance_revisions.recorded_spec(edited)
+        coordinates = history.replay_inputs[1]
+        assert coordinates == target_input
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(
+            result.current_source_data(), scan.interp_like(grid, method="nearest")
+        )
+        refreshed = graph.refresh(uid)
+        current = manager._provenance_revisions.recorded_spec(refreshed).replay_inputs[
+            1
+        ]
+        assert current.revision_id != coordinates.revision_id
+        assert current.label == target.display_text
+        assert current.node_snapshot_token == target.snapshot_token
+        xr.testing.assert_identical(
+            result.current_source_data(), scan.interp_like(changed, method="nearest")
+        )
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["selection", "group"])
+def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
+    manager_context, tmp_path, monkeypatch, grouped
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(6, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(6.0), "y": np.arange(4.0)},
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    grid = scan.isel(x=[1, 3, 4], y=[0, 2]).rename("grid")
+    changed = grid.assign_coords(x=[0.5, 1.5, 3.5])
+    crop = IselOperation(kwargs={"x": slice(0, 2)})
+    suffix = (
+        stamp_operation_group((crop, TransposeOperation()), kind="selection")
+        if grouped
+        else (crop,)
+    )
+
+    def selected_scan(target):
+        selected = scan.interp_like(target).isel(x=slice(0, 2))
+        return selected.T if grouped else selected
+
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        spec = _legacy_two_input_spec(
+            manager,
+            (0, 1),
+            InterpolationFromInputOperation(),
+            active_name="interpolated",
+            detached_input_uid=source.uid,
+            input_names=("counts", "coordinates"),
+        )
+        # Replace Current pins the original scan. Only the grid follows a window.
+        old = selected_scan(grid)
+        source.replace_with_detached_data(
+            old,
+            spec.append_operations(*suffix),
+            replay_source_data=scan,
+        )
+        manager.get_imagetool(1).slicer_area.replace_source_data(changed)
+        manager._flush_idle_work(force=True)
+        assert manager.dependency_status_for_uid(source.uid) == "changed"
+        controller = manager._workspace_controller
+        older = tmp_path / "interpolation.itws"
+        _save_legacy_generation(manager, older)
+        for replace in (True, False):
+            assert controller.loading._load_workspace_file(
+                older,
+                replace=replace,
+                associate=replace,
+                mark_dirty=not replace,
+                select=False,
+            )
+        graph = manager._operations.graph
+        for index in (0, 2):
+            result = manager._node_for_target(index)
+            target = manager._node_for_target(index + 1)
+            assert graph.has_recipe(result.uid)
+            assert graph.is_stale(result.uid)
+            assert graph.followed_entries(result.uid) == {target.uid}
+            bindings = [binding for _, binding, _ in graph.input_bindings(result.uid)]
+            assert len(bindings) == len(suffix) + 2
+            assert all(isinstance(item, EarlierStep) for item in bindings[:-2])
+            assert isinstance(bindings[-2], Pin)
+            assert bindings[-1] == Follow(target.uid)
+
+        combined = tmp_path / "combined.itws"
+        controller.saving._save_workspace_document(combined)
+        assert controller.loading._load_workspace_file(
+            combined, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        first, second = (manager._node_for_target(i) for i in (0, 2))
+        assert graph.is_stale(first.uid)
+        assert graph.is_stale(second.uid)
+        assert graph.current_revision(first.uid) != graph.current_revision(second.uid)
+        result_window = manager.get_imagetool(second.index)
+        tools = ToolsNamespace(manager)
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+
+        def check_result(target):
+            expected = selected_scan(target)
+            xr.testing.assert_identical(
+                result_window.slicer_area.displayed_data, expected
+            )
+            # The imported selection must keep the two-input step that precedes it.
+            rows = [row for row in second.derivation_display_rows if row.application_id]
+            assert len(rows) == len(suffix) + 1
+            assert isinstance(
+                graph.revision(rows[0].application_id).producer.operation,
+                InterpolationFromInputOperation,
+            )
+            inputs = {}
+
+            def checkpoint(key, _reserved):
+                name = f"input_{len(inputs)}"
+                inputs[name] = tools.checkpoint(key)
+                return name
+
+            monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+            manager._set_metadata_node(second)
+            manager._metadata_copy_full_action.trigger()
+            assert len(inputs) == 2
+            replay = _exec_generated_code(copied.pop(), inputs)
+            xr.testing.assert_identical(replay["interpolated"], expected)
+
+        check_result(grid)
+        assert manager._operations.update(second.uid)
+        assert not graph.is_stale(second.uid)
+        check_result(changed)
+        assert graph.is_stale(first.uid)
+        xr.testing.assert_identical(
+            manager.get_imagetool(0).slicer_area.displayed_data, old
+        )
+
+
+@pytest.mark.parametrize("command", ["refresh", "reload"])
+def test_graph_update_through_a_legacy_script(
+    manager_context, qtbot, command, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        script_index = show_legacy_script_result(
+            manager,
+            data * 2,
+            (0,),
+            operation_label="Double",
+            operation_code="derived = data_0 * 2",
+        )
+        controller = manager._workspace_controller
+        older = tmp_path / "recorded_code.itws"
+        _save_legacy_generation(manager, older)
+        assert controller.loading._load_workspace_file(
+            older, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[script_index] + 3, manager=True, execute=False)
+        graph = manager._operations.graph
+        legacy = manager._node_for_target(script_index)
+        output = manager._node_for_target(2)
+        assert not graph.has_recipe(legacy.uid)
+        assert graph.followed_entries(output.uid) == {legacy.uid}
+
+        tools[0].replace(data + 10)
+        qtbot.wait_until(
+            lambda: manager.dependency_status_for_uid(legacy.uid) == "changed"
+        )
+        assert graph.is_stale(legacy.uid)
+        assert graph.is_stale(output.uid)
+        assert graph.auto_blockers(output.uid) == {legacy.uid}
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                controller, "issue_code_execution_capability", lambda *_a, **_kw: None
+            )
+            assert not manager._operations.update(
+                output.uid, reload=command == "reload"
+            )
+        assert graph.is_stale(legacy.uid)
+        assert graph.is_stale(output.uid)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, data * 2 + 3)
+        assert manager._operations.update(output.uid, reload=command == "reload")
+        assert not graph.is_stale(output.uid)
+        assert not graph.is_stale(legacy.uid)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 10) * 2 + 3)
+
+
+def _mixed_update_state(manager, nodes):
+    graph = manager._operations.graph
+    return tuple(
+        (
+            graph.current_revision(node.uid),
+            node.snapshot_token,
+            node.source_state,
+            manager.dependency_status_for_uid(node.uid),
+        )
+        for node in nodes
+    )
+
+
+def test_reload_rejects_mixed_versions_of_one_dataset(
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    replacement = tmp_path / "replacement.h5"
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+    )
+    original = xr.Dataset({"a": scan + 1, "b": scan + 2})
+    updated = original * 10
+    original.to_netcdf(path, engine="h5netcdf")
+    updated.to_netcdf(replacement, engine="h5netcdf")
+
+    with manager_context() as manager:
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished, timeout=10000):
+            accept_dialog(handler.start)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + tools[1], manager=True, execute=False)
+        total = manager._node_for_target(2)
+        # Closed inputs have no viewer to recheck their versions on publication.
+        manager.remove_imagetool(0)
+        manager.remove_imagetool(1)
+        select_tools(manager, [total.index])
+        graph = manager._operations.graph
+        before = _mixed_update_state(manager, [total])
+        revisions = graph.revision_ids
+        read_file = graph._read_file
+        reads = []
+
+        def read(source, call):
+            # The first variable has already passed its own file checks.
+            if len(reads) == 1:
+                replacement.replace(path)
+            reads.append(call.selection.value)
+            return read_file(source, call)
+
+        monkeypatch.setattr(graph, "_read_file", read)
+        accept_dialog(manager.reload_selected)
+        assert sorted(reads) == ["a", "b"]
+        assert graph.revision_ids == revisions
+        assert _mixed_update_state(manager, [total]) == before
+        xr.testing.assert_equal(total.current_source_data(), original.a + original.b)
+
+        manager.reload_selected()
+        assert sorted(reads[2:]) == ["a", "b"]
+        xr.testing.assert_equal(total.current_source_data(), updated.a + updated.b)
+
+
+def _open_mixed_sum(manager, qtbot, monkeypatch, path):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    scan.to_netcdf(path, engine="h5netcdf")
+    handler = _MultiFileHandler(
+        manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+    )
+    with qtbot.waitSignal(handler.sigFinished):
+        handler.start()
+    script_index = show_legacy_script_result(
+        manager,
+        scan * 2,
+        (0,),
+        operation_label="Double",
+        operation_code="derived = data_0 * 2",
+    )
+    tools = ToolsNamespace(manager)
+    tools.itool(tools[script_index] + tools[0], manager=True, execute=False)
+    changed = (scan + 10).assign_coords(x=scan.x + 0.5)
+    replacement = path.with_name("changed.h5")
+    changed.to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
+
+    graph = manager._operations.graph
+    read_file = graph._read_file
+    reads = []
+
+    def read(source, call):
+        reads.append(source.path)
+        return read_file(source, call)
+
+    monkeypatch.setattr(graph, "_read_file", read)
+    return tools, scan, changed, reads
+
+
+@pytest.mark.parametrize("choice", ["cancel", "new"])
+def test_graph_reload_shares_file_with_legacy_script(
+    manager_context, qtbot, tmp_path, monkeypatch, choice
+):
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools, scan, changed, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        graph = manager._operations.graph
+        nodes = [manager._node_for_target(i) for i in range(3)]
+        source, legacy, output = nodes
+        assert manager._operations.update(output.uid)
+        assert not reads
+        xr.testing.assert_equal(output.slicer_area.displayed_data, scan * 3)
+        before = _mixed_update_state(manager, nodes)
+        saved_revisions = graph.revision_ids, manager._provenance_revisions.revision_ids
+        prompts = []
+        decision = choice
+
+        def choose(details):
+            # If the Manager prompts separately for a prerequisite, allow
+            # that step so we reach the decision about the final result.
+            names = {name for name, _ in details}
+            prompts.append((names, _mixed_update_state(manager, nodes)))
+            return decision if output.display_text in names else "replace"
+
+        monkeypatch.setattr(
+            manager._lineage_controller, "_prompt_incompatible_reload_commit", choose
+        )
+        published = set()
+        assert manager._operations.update(
+            output.uid, reload=True, reloaded_uids=published
+        ) == (choice == "new")
+        assert reads == [str(path)]
+        assert _mixed_update_state(manager, nodes) == before
+        assert prompts == [({node.display_text for node in nodes}, before)]
+        assert not published.intersection(node.uid for node in nodes)
+        for factor, node in enumerate(nodes, 1):
+            xr.testing.assert_equal(node.slicer_area.displayed_data, scan * factor)
+        if choice == "cancel":
+            assert manager.ntools == 3
+            assert (
+                graph.revision_ids,
+                manager._provenance_revisions.revision_ids,
+            ) == saved_revisions
+        else:
+            assert manager.ntools == 4
+            fork = manager._node_for_target(3)
+            assert not graph.followed_entries(fork.uid)
+            xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 3)
+            # The original windows still contain the old values. The fork
+            # must use its own file revision and saved script result.
+            assert manager._operations.update(fork.uid)
+            xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 3)
+            assert _mixed_update_state(manager, nodes) == before
+            assert reads == [str(path)]
+
+        decision = "replace"
+        assert manager._operations.update(
+            output.uid, reload=True, reloaded_uids=published
+        )
+        assert reads == [str(path), str(path)]
+        assert published.issuperset(node.uid for node in nodes)
+        xr.testing.assert_equal(source.slicer_area.displayed_data, changed)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, changed * 3)
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, changed * 2)
+        assert not any(graph.is_stale(node.uid) for node in nodes)
+
+        def check_inputs():
+            QtWidgets.QApplication.processEvents()
+            wait_for_idle_work(qtbot, manager)
+            assert manager.dependency_status_for_uid(legacy.uid) == "current"
+            assert manager.dependency_status_for_uid(output.uid) == "current"
+            (item,) = legacy.provenance_spec.replay_inputs
+            assert item.revision_id == graph.current_revision(source.uid)
+            assert item.node_snapshot_token == source.snapshot_token_for_role(
+                item.data_role
+            )
+
+        check_inputs()
+        if choice == "cancel":
+            return
+
+        workspace = tmp_path / "mixed.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        source, legacy, output, fork = (manager._node_for_target(i) for i in range(4))
+        check_inputs()
+        # Changing the original scan updates only its live consumers.
+        latest = changed + 100
+        tools[0].replace(latest)
+        qtbot.wait_until(lambda: graph.is_stale(output.uid))
+        assert not graph.is_stale(fork.uid)
+        assert manager._operations.update(output.uid)
+        check_inputs()
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, latest * 2)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, latest * 3)
+        assert manager._operations.update(fork.uid)
+        assert not graph.followed_entries(fork.uid)
+        xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 3)
+
+        copied = []
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["doubled"] = tools.checkpoint(key)
+            return "doubled"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._set_metadata_node(fork)
+        manager._metadata_copy_full_action.trigger()
+        xr.testing.assert_equal(inputs["doubled"], changed * 2)
+        replay = _exec_generated_code(copied.pop(), inputs)
+        xr.testing.assert_equal(
+            replay[manager._operations.output_name(fork.uid)], changed * 3
+        )
+
+
+@pytest.mark.parametrize("select_script", [True, False])
+def test_grouped_reload_stages_shared_script_with_both_results(
+    manager_context, qtbot, tmp_path, monkeypatch, select_script
+):
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools, scan, changed, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        tools.itool(tools[1] * 2, manager=True, execute=False)
+        nodes = [manager._node_for_target(i) for i in range(4)]
+        source, doubled, total, quadrupled = nodes
+        graph = manager._operations.graph
+        assert graph.followed_entries(total.uid) == {doubled.uid, source.uid}
+        assert graph.followed_entries(quadrupled.uid) == {doubled.uid}
+        before = _mixed_update_state(manager, nodes)
+        store = manager._provenance_revisions
+        revisions = graph.revision_ids, store.revision_ids
+        names = {node.display_text for node in nodes}
+        prompts = []
+
+        def choose(details):
+            affected = {name for name, _ in details}
+            prompts.append((affected, _mixed_update_state(manager, nodes)))
+            return choice if quadrupled.display_text in affected else "replace"
+
+        monkeypatch.setattr(
+            manager._lineage_controller, "_prompt_incompatible_reload_commit", choose
+        )
+        # Leave the file unselected. Open as New must fork the selected
+        # script or, if only its two results are selected, both results.
+        selected = [total.index, quadrupled.index]
+        if select_script:
+            selected.insert(0, doubled.index)
+        for choice in ("cancel", "new", "replace"):
+            manager.tree_view.clearSelection()
+            select_tools(manager, selected)
+            manager.reload_selected()
+            QtWidgets.QApplication.processEvents()
+            assert reads == [str(path)]
+            assert prompts == [(names, before)]
+            reads.clear()
+            prompts.clear()
+            if choice != "replace":
+                assert _mixed_update_state(manager, nodes) == before
+            for factor, node in enumerate(nodes, 1):
+                expected = changed if choice == "replace" else scan
+                xr.testing.assert_equal(
+                    node.slicer_area.displayed_data, expected * factor
+                )
+            if choice == "cancel":
+                assert manager.ntools == 4
+                assert (graph.revision_ids, store.revision_ids) == revisions
+                continue
+            if not select_script:
+                assert manager.ntools == 6
+                for index, factor in [(4, 3), (5, 4)]:
+                    fork = manager._node_for_target(index)
+                    assert not graph.followed_entries(fork.uid)
+                    xr.testing.assert_equal(
+                        fork.slicer_area.displayed_data, changed * factor
+                    )
+                continue
+            assert manager.ntools == 5
+            fork = manager._node_for_target(4)
+            xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 2)
+            (recorded,) = fork.provenance_spec.replay_inputs
+            assert not recorded.follow_source
+            assert recorded.revision_id != graph.current_revision(source.uid)
+            xr.testing.assert_equal(store.resolve_data(recorded.revision_id), changed)
+
+        assert not any(graph.is_stale(node.uid) for node in nodes)
+        assert all(
+            manager.dependency_status_for_uid(node.uid) == "current"
+            for node in nodes[1:]
+        )
+
+
+@pytest.mark.parametrize("failure", ["install", "provenance"])
+def test_graph_refresh_through_legacy_script_with_stale_input(
+    manager_context, qtbot, monkeypatch, failure
+):
+    from erlab.interactive._code_trust._application import save_document_trust
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        script_index = show_legacy_script_result(
+            manager,
+            data * 4,
+            (1,),
+            operation_label="Double",
+            operation_code="derived = data_1 * 2",
+        )
+        tools.itool(tools[script_index] + 3, manager=True, execute=False)
+        graph = manager._operations.graph
+        nodes = [manager._node_for_target(i) for i in range(4)]
+        source, intermediate, legacy, output = nodes
+        tools[0].replace(data + 10)
+        qtbot.wait_until(lambda: graph.is_stale(output.uid))
+        assert graph.is_stale(intermediate.uid)
+        assert graph.is_stale(legacy.uid)
+
+        controller = manager._workspace_controller
+        if failure == "provenance":
+            # A signed workspace checks the edited manifest on context exit.
+            signed, stored = save_document_trust(
+                manager._workspace_state.code_trust,
+                current_workspace_code_trust_manifest(manager),
+            )
+            assert stored
+            controller._set_workspace_code_trust(signed)
+        trust = manager._workspace_state.code_trust
+        before = _mixed_update_state(manager, nodes)
+        store = manager._provenance_revisions
+        revisions = graph.revision_ids, store.revision_ids
+        old_inputs = legacy.provenance_spec.replay_inputs
+        adopt = store.adopt_result
+
+        def fail_after_install(*_args, **_kwargs):
+            xr.testing.assert_equal(legacy.slicer_area.displayed_data, (data + 10) * 4)
+            xr.testing.assert_equal(
+                output.slicer_area.displayed_data, (data + 10) * 4 + 3
+            )
+            raise OSError("Failed to install the last result")
+
+        def fail_last_row(revision_id, array, spec, owner, **kwargs):
+            adopt(revision_id, array, spec, owner, **kwargs)
+            if owner == output.uid:
+                fail_after_install()
+
+        with monkeypatch.context() as patch:
+            if failure == "provenance":
+                patch.setattr(
+                    controller, "_commit_provenance_change", fail_after_install
+                )
+            else:
+                patch.setattr(store, "adopt_result", fail_last_row)
+            with pytest.raises(OSError, match="last result"):
+                graph.refresh(output.uid)
+
+        QtWidgets.QApplication.processEvents()
+        assert manager._workspace_state.code_trust == trust
+        assert _mixed_update_state(manager, nodes) == before
+        assert (graph.revision_ids, store.revision_ids) == revisions
+        assert legacy.provenance_spec.replay_inputs == old_inputs
+        xr.testing.assert_equal(store.resolve_data(old_inputs[0].revision_id), data * 2)
+        xr.testing.assert_equal(
+            tools.checkpoint(graph.current_revision(legacy.uid)), data * 4
+        )
+        xr.testing.assert_equal(source.slicer_area.displayed_data, data + 10)
+        xr.testing.assert_equal(intermediate.slicer_area.displayed_data, data * 2)
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, data * 4)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, data * 4 + 3)
+
+        assert manager._operations.update(output.uid, reload=False)
+        xr.testing.assert_equal(
+            intermediate.slicer_area.displayed_data, (data + 10) * 2
+        )
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, (data + 10) * 4)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 10) * 4 + 3)
+        assert not graph.is_stale(output.uid)
+        assert not graph.is_stale(legacy.uid)
+        assert not graph.is_stale(intermediate.uid)
+
+
+@pytest.mark.parametrize("command", ["refresh", "reload"])
+def test_failed_update_through_legacy_script_retains_stale_inputs(
+    manager_context, qtbot, monkeypatch, command
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(60.0).reshape(3, 4, 5), dims=("x", "y", "z"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        script_index = show_legacy_script_result(
+            manager,
+            scan * 4,
+            (1,),
+            operation_label="Double",
+            operation_code="derived = data_1 * 2",
+        )
+        tools.itool(tools[script_index].isel(x=2), manager=True, execute=False)
+        nodes = [manager._node_for_target(i) for i in range(4)]
+        source, intermediate, legacy, output = nodes
+        graph = manager._operations.graph
+        # The first two calculations still work. Only the final cut is invalid.
+        short = (scan + 10).isel(x=slice(2))
+        tools[0].replace(short)
+        qtbot.wait_until(lambda: graph.is_stale(output.uid))
+        assert all(graph.is_stale(node.uid) for node in nodes[1:])
+        before = _mixed_update_state(manager, nodes)
+        saved_revisions = graph.revision_ids, manager._provenance_revisions.revision_ids
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda _: "replace",
+        )
+        with pytest.raises(IndexError):
+            getattr(graph, command)(output.uid)
+        assert _mixed_update_state(manager, nodes) == before
+        assert (
+            graph.revision_ids,
+            manager._provenance_revisions.revision_ids,
+        ) == saved_revisions
+        xr.testing.assert_equal(source.slicer_area.displayed_data, short)
+        xr.testing.assert_equal(intermediate.slicer_area.displayed_data, scan * 2)
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, scan * 4)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, (scan * 4).isel(x=2))
+
+        changed = scan + 20
+        tools[0].replace(changed)
+        assert manager._operations.update(output.uid, reload=command == "reload")
+        xr.testing.assert_equal(intermediate.slicer_area.displayed_data, changed * 2)
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, changed * 4)
+        xr.testing.assert_equal(
+            output.slicer_area.displayed_data, (changed * 4).isel(x=2)
+        )
+        assert not any(graph.is_stale(node.uid) for node in nodes)
+
+
+def test_input_details_and_dependents_follow_a_pending_rebind(
+    manager_context, tmp_path
+):
+    from erlab._provenance import Recipe
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        for scan in (data, data + 10, data + 20):
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] - tools[1], manager=True, execute=False)
+        graph = manager._operations.graph
+        source, previous, alternate, output = (
+            manager._node_for_target(i) for i in range(4)
+        )
+        tracker = manager._dependency_tracker
+        assert output.uid in tracker.dependent_uids(previous.uid)
+        manager._operations.observe(alternate)
+        application = graph.revision(graph.current_revision(output.uid)).producer
+        graph.set_recipe(
+            output.uid,
+            Recipe.bind(
+                application.operation, Follow(source.uid), other=Follow(alternate.uid)
+            ),
+        )
+
+        def check(first_index):
+            source, previous, alternate, output = (
+                manager._node_for_target(first_index + i) for i in range(4)
+            )
+            graph = manager._operations.graph
+            uid = output.uid
+            assert tracker.status_for_uid(uid) == "changed"
+            assert uid not in tracker.dependent_uids(previous.uid)
+            assert uid in tracker.dependent_uids(alternate.uid)
+            assert tracker.transitively_depends_on(uid, alternate.uid)
+            assert not tracker.transitively_depends_on(uid, previous.uid)
+            assert tracker.source_uids(uid) == (source.uid, alternate.uid)
+            history = manager._operations.history_spec(output)
+            primary, other = history.replay_inputs
+            assert (primary.node_uid, other.node_uid) == (source.uid, previous.uid)
+            assert other.revision_id == graph.current_revision(previous.uid)
+            manager._set_metadata_node(output)
+            assert (
+                f"ImageTool {alternate.index}"
+                in manager.dependency_input_summary_for_uid(uid)
+            )
+            assert (
+                graph.current_revision(alternate.uid)[:8]
+                in manager.next_inputs_text.text()
+            )
+            rows = manager._details_panel._current_derivation_display_rows(output)
+            assert (
+                graph.current_revision(previous.uid)[:8]
+                in rows[0].children[1].entry.label
+            )
+            xr.testing.assert_equal(
+                output.data_for_role("displayed"), data - (data + 10)
+            )
+            return output
+
+        check(0)
+        path = tmp_path / "pending.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        imported = check(4)
+        assert manager._operations.update(imported.uid)
+        xr.testing.assert_equal(imported.data_for_role("displayed"), data - (data + 20))
+        check(0)
+
+
+def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_details(
+    manager_context, monkeypatch
+):
+    from erlab._provenance import Recipe
+    from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+
+    scan = xr.DataArray(np.arange(16.0).reshape(4, 4), dims=("x", "y"))
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as manager:
+        for data in (scan, scan + 10):
+            manager.add_imagetool(window(data), show=False)
+        parent, alternate = (manager._node_for_target(i) for i in (0, 1))
+        child = manager.add_imagetool_child(
+            window(scan), parent.index, show=False, source_spec=full_data()
+        )
+        legacy = manager.add_imagetool_child(
+            window(scan), child, show=False, source_spec=full_data()
+        )
+        rows = IselOperation(kwargs={"x": slice(1, 3)})
+        result = manager._operations.submit(
+            rows,
+            {"data": Follow(child)},
+            then=(IselOperation(kwargs={"y": slice(0, 2)}),),
+            placement="detach",
+            make_window=window,
+            output_name="cut",
+        )
+        graph = manager._operations.graph
+        tracker = manager._dependency_tracker
+        assert isinstance(graph.entry(result).recipe.inputs[0][1], EarlierStep)
+        inputs = (ScriptInput(name="data", node_uid=result),)
+        assert tracker.would_create_script_input_cycle(parent.uid, inputs)
+
+        # The pending recipe takes over before the displayed child is replaced.
+        manager._operations.observe(alternate)
+        graph.set_recipe(child, Recipe.bind(rows, Follow(alternate.uid)))
+        assert manager._child_node(child).has_source_binding
+        assert manager._child_node(legacy).source_state == "stale"
+        manager._lineage_controller._propagate_source_state_from_uid(
+            parent.uid, "unavailable"
+        )
+        assert manager._child_node(legacy).source_state == "stale"
+        manager._flush_idle_work(force=True)
+
+        def unexpected_details(*args, **kwargs):
+            pytest.fail("Dependency lookups requested the per-slot input details")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(graph, "input_bindings", unexpected_details)
+            patch.setattr(parent, "current_source_data", unexpected_details)
+            manager._lineage_controller._propagate_source_change_from_uid(parent.uid)
+            tracker.note_uid(result)
+            assert tracker.dependent_uids(child) == [result]
+            assert tracker.source_uids(result) == (child,)
+            assert tracker.refs_for_uid(result) == ()
+            manager._tool_graph.notify_node_change(
+                result, _ManagedNodeChange.DEPENDENCY_INDEX
+            )
+            manager._flush_managed_node_change(result)
+            assert tracker.dependent_uids(alternate.uid) == [child]
+            assert tracker.would_create_script_input_cycle(alternate.uid, inputs)
+            assert not tracker.would_create_script_input_cycle(parent.uid, inputs)
+
+        manager._operations.observe(parent)
+        graph.set_recipe(child, Recipe.bind(rows, Follow(parent.uid)))
+        late_child = manager.add_imagetool_child(
+            window(scan), child, show=False, source_spec=full_data()
+        )
+        assert manager._child_node(late_child).source_state == "fresh"
+        manager._lineage_controller._propagate_source_change_from_uid(parent.uid)
+        assert manager._child_node(late_child).source_state == "stale"
+
+
+def test_closed_grid_reload_checks_child_before_publishing_selection(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    grid = scan.isel(x=[0, 2]).rename("grid")
+    path = tmp_path / "grid.h5"
+    grid.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        handler = _MultiFileHandler(
+            manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+        )
+        with qtbot.waitSignal(handler.sigFinished):
+            handler.start()
+        source, target = (manager._node_for_target(i) for i in (0, 1))
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(target.uid)
+        dialog.accept()
+        (uid,) = source._childtool_indices
+        graph = manager._operations.graph
+        saved_grid = graph.current_revision(target.uid)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        other = manager._node_for_target(2)
+        previous = graph.current_revision(other.uid)
+        manager.remove_imagetool(1)
+        path.unlink()
+        changed = (scan + 10).rename("scan")
+        source.slicer_area.replace_source_data(changed)
+        node = manager._child_node(uid)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [other.index])
+        select_child_tool(manager, uid)
+        manager._update_actions()
+        manager._set_metadata_node(node)
+        lineage = manager._lineage_controller
+        problem = lineage._dependency_reload_problem(node)
+        assert problem is not None
+        assert path.name in problem
+        assert node.slicer_area._reload_unavailable_reason() == problem
+        assert not node.reloadable
+        assert manager.reload_action.toolTip() == problem
+        assert problem in manager.dependency_status_tooltip_for_uid(uid)
+        assert saved_grid[:8] in manager.next_inputs_text.text()
+        assert manager.dependency_status_for_uid(uid) == "missing"
+        assert manager._dependency_tracker.status_for_uid(uid) == "missing"
+        problems = []
+        monkeypatch.setattr(
+            erlab.interactive.utils,
+            "_show_reload_unavailable_dialog",
+            lambda _, reason: problems.append(reason),
+        )
+        before = graph.current_revision(uid)
+        manager.reload_action.trigger()
+        assert problems == [problem]
+        assert graph.current_revision(uid) == before
+        assert graph.current_revision(other.uid) == previous
+        item = lineage._script_input_for_node(node, name="cut")
+        assert (
+            lineage._input_resolution_plan(
+                (item,), force_live_reload=True
+            ).unavailable_reason
+            == problem
+        )
+        assert lineage._input_resolution_plan((item,)).actions == (("refresh", uid),)
+        manager.refresh_revision_button.click()
+        xr.testing.assert_identical(
+            node.slicer_area.displayed_data, changed.interp_like(grid)
+        )
+        assert lineage._live_script_input_node(item) is node
+        new_grid = grid.assign_coords(x=[0.5, 1.5])
+        new_grid.to_netcdf(path, engine="h5netcdf")
+        assert node.reloadable
+        assert lineage._dependency_reload_problem(node) is None
+        monkeypatch.setattr(
+            lineage, "_prompt_incompatible_reload_commit", lambda _: "replace"
+        )
+        assert manager._operations.update(uid, reload=True)
+        xr.testing.assert_identical(
+            node.slicer_area.displayed_data, changed.interp_like(new_grid)
+        )
+        assert manager.dependency_status_for_uid(uid) == "current"
+
+
+def test_console_mixed_revisions_refresh_after_workspace_restore(
+    manager_context, test_data, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = test_data.astype(np.float64)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        earlier = tools[0] * 2
+        tools[0].replace(scan + 10)
+        tools.itool(tools[0] - earlier, manager=True, execute=False)
+
+        graph = manager._operations.graph
+        source, result = (manager._node_for_target(i).uid for i in (0, 1))
+        assert graph.has_recorded_derivation(result)
+        subtraction = graph.revision(graph.current_revision(result)).producer
+        assert isinstance(subtraction, Application)
+        assert subtraction.operation.symbol == "-"
+        current = graph.current_revision(source)
+        assert subtraction.inputs[0] == ("data", current)
+        slot, key = subtraction.inputs[1]
+        assert slot == "other"
+        product = graph.revision(key).producer
+        assert isinstance(product, Application)
+        assert product.operation.symbol == "*"
+        old = product.inputs[0][1]
+        assert old != current
+        xr.testing.assert_identical(tools.checkpoint(old), scan)
+        assert not graph.is_stale(result)
+
+        tools[0].replace(scan + 20)
+        workspace = tmp_path / "console.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert graph.is_stale(result)
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+
+        def check(expected):
+            node = manager._node_for_target(result)
+            xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+            inputs = {}
+
+            def checkpoint(key, _reserved):
+                name = f"scan_{len(inputs)}"
+                inputs[name] = tools.checkpoint(key)
+                return name
+
+            monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+            manager._set_metadata_node(node)
+            manager._metadata_copy_full_action.trigger()
+            assert len(inputs) == 2
+            replay = _exec_generated_code(copied.pop(), inputs)
+            xr.testing.assert_identical(
+                replay[manager._operations.output_name(result)], expected
+            )
+
+        check((scan + 10) - scan * 2)
+        assert manager._operations.update(result)
+        assert not graph.is_stale(result)
+        check((scan + 20) - scan * 2)
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_console_delayed_qshow_replaces_window(manager_context, test_data, closed):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = test_data.astype(np.float64)
+    with manager_context() as manager:
+        for data in (scan + 5, scan):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        window = manager.get_imagetool(0)
+        target, source = (manager._node_for_target(i).uid for i in (0, 1))
+        calculation = tools[1] + 1
+        tools[1].replace(scan + 10)
+        if closed:
+            manager.remove_imagetool(1)
+        calculation.qshow(manager=True, replace=0, execute=False)
+        assert manager.ntools == (1 if closed else 2)
+        assert manager.get_imagetool(0) is window
+        xr.testing.assert_identical(window.slicer_area.displayed_data, scan + 1)
+        graph = manager._operations.graph
+        assert graph.has_recorded_derivation(target)
+        assert graph.followed_entries(target) == (set() if closed else {source})
+        assert graph.is_stale(target) is not closed
+        if not closed:
+            assert manager.dependency_status_for_uid(target) == "changed"
+            assert manager._operations.update(target)
+            assert manager.dependency_status_for_uid(target) == "current"
+            xr.testing.assert_identical(window.slicer_area.displayed_data, scan + 11)
+
+
+def test_console_concat_keeps_repeated_inputs(manager_context, test_data):
+    from erlab.interactive.imagetool.manager._console import (
+        ToolsNamespace,
+        _resolve_console_namespace,
+    )
+
+    scan = test_data.astype(np.float64)
+    with manager_context() as manager:
+        for data in (scan, scan + 5):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        console_xr = _resolve_console_namespace({"xr": xr})["xr"]
+        stack = console_xr.concat([tools[0], tools[1], tools[0]], dim="scan")
+        tools.itool(stack, manager=True, execute=False)
+        graph = manager._operations.graph
+        first, second, result = (manager._node_for_target(i).uid for i in (0, 1, 2))
+        assert graph.has_recorded_derivation(result)
+        application = graph.revision(graph.current_revision(result)).producer
+        assert isinstance(application, Application)
+        a, b = graph.current_revision(first), graph.current_revision(second)
+        assert application.inputs == (("data", a), ("other_0", b), ("other_1", a))
+        history = manager._provenance_revisions.recorded_spec(
+            graph.current_revision(result)
+        )
+        assert (
+            tuple((item.name, item.revision_id) for item in history.replay_inputs)
+            == application.inputs
+        )
+        assert history.steps[0].input_bindings == {
+            "other_0": "other_0",
+            "other_1": "other_1",
+        }
+        xr.testing.assert_identical(
+            manager.get_imagetool(2).slicer_area.data,
+            xr.concat([scan, scan + 5, scan], dim=xr.IndexVariable("scan", [0, 1, 2])),
+        )
+
+
+def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
+    manager_context,
+) -> None:
+    from erlab._provenance._operations import InterpolationFromInputOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("x", "y"),
+        coords={"x": [0, 1], "y": [0, 1, 2]},
+    )
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as manager:
+        source, grid = [
+            manager._node_for_target(manager.add_imagetool(window(data), show=False))
+            for data in (scan, scan.assign_coords(y=[0.0, 0.5, 2.0]))
+        ]
+
+        def interpolate(primary):
+            return manager._node_for_target(
+                manager._operations.submit(
+                    InterpolationFromInputOperation(),
+                    {
+                        "data": Follow(primary.uid, "displayed"),
+                        "target": Follow(grid.uid, "displayed"),
+                    },
+                    placement="detach",
+                    make_window=window,
+                    output_name="interpolated",
+                )
+            )
+
+        previous = interpolate(source)
+        result = interpolate(previous)
+        tools = ToolsNamespace(manager)
+        tools[previous.index].data = tools[result.index]
+        graph = manager._operations.graph
+        assert graph.followed_entries(previous.uid) == {source.uid, grid.uid}
+        assert graph.followed_entries(result.uid) == {previous.uid, grid.uid}
+        changed = scan + 10
+        tools[source.index].replace(changed)
+        assert graph.is_stale(previous.uid)
+        assert graph.is_stale(result.uid)
+        assert manager._operations.update(previous.uid)
+        expected = changed.interp_like(tools[grid.index].data)
+        xr.testing.assert_identical(tools[previous.index].data, expected)
+        assert not graph.is_stale(previous.uid)
+        assert graph.is_stale(result.uid)
+
+
+def test_nesting_does_not_capture_an_unrelated_parent(manager_context):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+
+    def window(values):
+        return itool(values, manager=False, execute=False)
+
+    with manager_context() as manager:
+        source, parent = [
+            manager._node_for_target(manager.add_imagetool(window(data), show=False))
+            for data in (scan, scan + 10)
+        ]
+        before = parent.current_revision_id
+        result = manager._operations.submit(
+            AssignAttrsOperation(attrs={"sample": "a"}),
+            {"data": Follow(source.uid)},
+            placement="nest",
+            destination=parent.uid,
+            make_window=window,
+            output_name="tagged",
+        )
+        assert manager._child_node(result).parent_uid == parent.uid
+        assert manager._operations.graph.followed_entries(result) == {source.uid}
+        assert parent.current_revision_id == before
+        parent.slicer_area.replace_source_data(scan + 20)
+        assert not manager._operations.graph.is_stale(result)
+
+
+@pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
+def test_managed_submission_uses_shift_source_roles_and_explicit_destination(
+    qtbot, manager_context, placement
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.analysis.transform import shift
+    from erlab.interactive.imagetool.dialogs import ShiftDialog
+
+    signal = xr.DataArray(
+        10.0 + np.arange(15.0).reshape(3, 5),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.linspace(-0.2, 0.2, 5)},
+    )
+    offsets = xr.DataArray([0.0, 0.1, -0.1], dims="x", coords={"x": np.arange(3)})
+
+    def window(array):
+        return itool(array, manager=False, execute=False)
+
+    with manager_context() as manager:
+        source, offset = [
+            manager._node_for_target(manager.add_imagetool(window(array), show=False))
+            for array in (signal, offsets)
+        ]
+        source.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("eV",), mode="min")
+        )
+        offset.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        dialog = ShiftDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.shift_source_combo.setCurrentIndex(
+            dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+        )
+        dialog.shift_tool_selector.set_current_uid(offset.uid)
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        reference = manager._child_node(source._childtool_indices[-1])
+        expected = shift(signal, -offsets, along="eV")
+        xr.testing.assert_identical(reference.slicer_area.displayed_data, expected)
+
+        # Replace or nest at the second operand, preserving argument order.
+        operands = {
+            "data": Follow(source.uid, "source"),
+            "shift": Follow(offset.uid, "source"),
+        }
+        graph = manager._operations.graph
+        uid = manager._operations.submit(
+            reference.provenance_spec.steps[0].operation,
+            operands,
+            placement=placement,
+            destination=None if placement == "detach" else offset.uid,
+            make_window=window,
+            output_name="shifted",
+        )
+        output = manager._node_for_target(uid)
+        xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
+        assert (uid == offset.uid) == (placement == "replace")
+        assert output.parent_uid == (offset.uid if placement == "nest" else None)
+        assert graph.revision(graph.current_revision(uid)).producer.inputs[0] == (
+            "data",
+            graph.source_revision(source.uid),
+        )
+        history = manager._operations.history_spec(output)
+        primary, shift_input = history.replay_inputs
+        assert primary.data_role == shift_input.data_role == "source"
+        assert shift_input.follow_source == (placement != "replace")
+        assert shift_input.node_uid == (None if placement == "replace" else offset.uid)
+        assert history.steps[0].input_bindings == {"shift": shift_input.name}
+        xr.testing.assert_identical(graph.data(shift_input.revision_id), offsets)
+        # Clearing a display-only filter leaves the raw input unchanged.
+        source.slicer_area.apply_filter_operation(None)
+        assert not graph.is_stale(uid)
+        xr.testing.assert_identical(graph.data(graph.refresh(uid)), expected)
 
 
 @pytest.mark.parametrize("is_imagetool", [False, True])
@@ -6614,7 +9269,10 @@ def test_dependency_tracker_uses_one_input_resolution_path(
         provenance_revision=0,
     )
     graph = types.SimpleNamespace(nodes={"owner": node})
-    tracker = manager_dependency._ManagerDependencyTracker(graph)
+    native = ProvenanceGraph()
+    tracker = manager_dependency._ManagerDependencyTracker(
+        graph, operation_graph=lambda: native
+    )
     expected = {
         "live": ["direct"],
         "revision": [],
@@ -6658,8 +9316,9 @@ def test_script_input_dependency_refs_capture_boundaries() -> None:
 
 
 def test_dependency_cycle_detection_ignores_immutable_fallback() -> None:
+    native = ProvenanceGraph()
     tracker = manager_dependency._ManagerDependencyTracker(
-        types.SimpleNamespace(nodes={})
+        types.SimpleNamespace(nodes={}), operation_graph=lambda: native
     )
     fallback = script(
         start_label="Use owner",
@@ -6743,11 +9402,15 @@ def test_rebuilt_tool_input_captures_follow_adoption(
                 assert store.revision_ids == initial
                 assert tool.script_inputs == (binding,)
             else:
-                if outcome == "rebind":
-                    manager._provenance_revisions = store.copy()
-                assert tool.pending_data is not None
-                tool._data = tool.pending_data
-                tool.finalize_source_refresh()
+                replacement = (
+                    manager._operations.replace_workspace(store.copy())
+                    if outcome == "rebind"
+                    else contextlib.nullcontext()
+                )
+                with replacement:
+                    assert tool.pending_data is not None
+                    tool._data = tool.pending_data
+                    tool.finalize_source_refresh()
                 assert tool.script_inputs[0].revision_id == captured
                 assert manager._provenance_revisions.has_data(captured)
                 if outcome == "rebind":
@@ -6756,8 +9419,9 @@ def test_rebuilt_tool_input_captures_follow_adoption(
 
 
 @pytest.mark.parametrize("outcome", ["accept", "abort", "replace", "close"])
+@pytest.mark.parametrize("native", [False, True])
 def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
-    qtbot, manager_context, tmp_path, outcome: str
+    manager_context, tmp_path, outcome: str, native: bool
 ) -> None:
     from erlab.interactive.imagetool.manager._workspace._revisions import (
         retained_revision_ids,
@@ -6767,16 +9431,6 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
     )
 
     class _DeferredDisplayedInputTool(_ManagedUnaryTool):
-        def __init__(self, data: xr.DataArray) -> None:
-            erlab.interactive.utils.ToolWindow.__init__(self)
-            self._data = data
-            self._status = _ManagedInputTestState()
-            self.update_calls = 0
-            self.set_script_inputs(
-                (ScriptInput(name="data", data_role="displayed"),),
-                primary_input="data",
-            )
-
         def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
             self.pending_data = inputs["data"]
             self._defer_source_refresh()
@@ -6791,7 +9445,9 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
             for _ in range(2)
         ]
         source = manager._node_for_target(source_index)
-        tool = _DeferredDisplayedInputTool(data)
+        if native:
+            manager._operations.observe(source)
+        tool = _DeferredDisplayedInputTool(data, data_role="displayed")
         target_uid = manager.add_childtool(
             tool, script_inputs={"data": source_index}, show=False
         )
@@ -6811,6 +9467,8 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
             GaussianFilterOperation(sigma={"x": 1.5}), emit_edited=True
         )
         assert source.revision_id_for_role("displayed") != captured
+        graph = manager._operations.graph
+        assert (captured in graph.checkpoint_ids) is native
         assert captured in retained_revision_ids(manager)
         manager.remove_imagetool(unrelated)
         assert manager._provenance_revisions.has_data(captured)
@@ -6841,6 +9499,9 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
             else:
                 assert tool.close()
             assert captured not in retained_revision_ids(manager)
+            assert captured not in graph.checkpoint_ids
+            if native:
+                assert not manager._provenance_revisions.has_data(captured)
             assert tool.script_inputs == accepted_inputs
         assert tool._input_state().pending is None
         assert not tool._source_refresh_deferred
@@ -6963,3 +9624,64 @@ def test_cancelled_live_replay_keeps_only_reusable_node_checkpoint(
             xr.testing.assert_identical(
                 manager._provenance_revisions.resolve_data(captured), data
             )
+
+
+def test_edit_managed_shift_uses_new_offset_window(qtbot, manager_context, monkeypatch):
+    from erlab.analysis.transform import shift
+    from erlab.interactive.imagetool.dialogs import ShiftDialog
+
+    signal = xr.DataArray(
+        np.arange(15.0).reshape(3, 5),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.linspace(-0.2, 0.2, 5)},
+    )
+    offsets = xr.DataArray([0.0, 0.1, -0.1], dims="x", coords={"x": np.arange(3)})
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as manager:
+        source, initial, alternate = [
+            manager._node_for_target(manager.add_imagetool(window(data), show=False))
+            for data in (signal, offsets, -offsets)
+        ]
+        dialog = ShiftDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.shift_source_combo.setCurrentIndex(
+            dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+        )
+        dialog.shift_tool_selector.set_current_uid(initial.uid)
+        dialog.negate_check.setChecked(False)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        result = manager._node_for_target(3)
+        uid = result.uid
+        manager._set_metadata_node(result)
+        graph = manager._operations.graph
+        graph.set_auto(uid, enabled=True)
+        row = next(
+            row
+            for row in result.derivation_display_rows
+            if row.application_id == graph.source_revision(uid)
+        )
+
+        def select_offset(dialog):
+            dialog.shift_source_combo.setCurrentIndex(
+                dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+            )
+            dialog.shift_tool_selector.set_current_uid(alternate.uid)
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(ShiftDialog, "exec", select_offset)
+        manager._provenance_edit_controller.edit_row(row)
+        assert graph.followed_entries(uid) == {source.uid, alternate.uid}
+        assert graph.entry(uid).auto
+        xr.testing.assert_identical(
+            result.slicer_area.displayed_data, shift(signal, -offsets, along="eV")
+        )
+        alternate.slicer_area.replace_source_data(0 * offsets)
+        qtbot.wait_until(lambda: not graph.is_stale(uid))
+        xr.testing.assert_identical(
+            result.slicer_area.displayed_data, shift(signal, 0 * offsets, along="eV")
+        )

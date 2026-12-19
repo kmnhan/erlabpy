@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._code import _replace_code_identifiers
-from erlab.interactive.imagetool._provenance._model import (
-    DerivationEntry,
+from erlab._provenance._code import _replace_code_identifiers
+from erlab._provenance._model import (
     ScriptInput,
     ScriptInputDataRole,
     ToolProvenanceSpec,
@@ -16,9 +14,11 @@ from erlab.interactive.imagetool._provenance._model import (
     require_live_source_spec,
     script,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
+    ChunkOperation,
     ImageToolSelectionSourceBinding,
 )
+from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool._provenance._trust import remap_script_input_provenance
 
 __all__ = ["_ImageToolWrapper", "_ManagedWindowNode"]
@@ -42,7 +42,8 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
-from erlab.interactive.imagetool._load_source import (
+from erlab._provenance._checkpoint import checkpoint_data, has_deferred_variables
+from erlab._provenance._files import (
     _default_load_source_name,
     _deserialize_loader_kwargs,
     _file_path_stem,
@@ -55,7 +56,12 @@ from erlab.interactive.imagetool._load_source import (
 )
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
-from erlab.interactive.imagetool.manager._revisions import requires_legacy_replay_source
+from erlab.interactive.imagetool.manager._revision_history import history_rows
+from erlab.interactive.imagetool.manager._revisions import (
+    _script_input_revision_ids,
+    _spec_revision_ids,
+    requires_legacy_replay_source,
+)
 from erlab.interactive.imagetool.manager._source_labels import script_input_source_label
 from erlab.interactive.imagetool.manager._widgets import _curve_preview_data
 
@@ -63,8 +69,9 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
+    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._model import ToolProvenanceOperation
     from erlab.interactive.imagetool._provenance._graph import ReplayGraph
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceOperation
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.slicer import ArraySlicer
@@ -300,7 +307,7 @@ class _NodeProvenanceOwnerSnapshot:
     tool_input_state: _ToolInputState | None
     pending_payload_attrs: dict[str, typing.Any] | None
     workspace_tool_data_references: dict[str, dict[str, typing.Any]]
-    node_current_revision_id: str | None
+    node_legacy_source_history_id: str | None
     node_revision_ids_by_role: dict[ScriptInputDataRole, tuple[str, str]]
 
 
@@ -336,18 +343,6 @@ def _append_unique_path(paths: list[pathlib.Path], path: str | pathlib.Path) -> 
         normalized = normalized.resolve(strict=False)
     if normalized not in paths:
         paths.append(normalized)
-
-
-def _collect_provenance_file_paths(
-    spec: ToolProvenanceSpec | None,
-    paths: list[pathlib.Path],
-) -> None:
-    if spec is None:
-        return
-    if spec.file_load_source is not None:
-        _append_unique_path(paths, spec.file_load_source.path)
-    for script_input in spec.replay_inputs:
-        _collect_provenance_file_paths(script_input.parsed_provenance_spec(), paths)
 
 
 def _compact_file_suffix(paths: Sequence[pathlib.Path]) -> str:
@@ -483,7 +478,7 @@ class _ManagedWindowNode(QtCore.QObject):
             if source_snapshot_token
             else self._snapshot_token
         )
-        self._current_revision_id: str | None = None
+        self._legacy_source_history_id: str | None = None
         self._revision_ids_by_role: dict[ScriptInputDataRole, tuple[str, str]] = {}
         self._note = _coerce_note(note)
         self._suspend_snapshot_token_updates = True
@@ -696,8 +691,10 @@ class _ManagedWindowNode(QtCore.QObject):
             self._recent_geometry = value.saveGeometry()
 
         if isinstance(value, ImageTool):
+            value.slicer_area._take_manager_ownership()
             self._window_kind = "imagetool"
             self._imagetool = value
+            value._managed_node = weakref.ref(self)
             self._tool_window = None
             self.manager._workspace_controller._configure_imagetool_code_trust(
                 value,
@@ -712,7 +709,7 @@ class _ManagedWindowNode(QtCore.QObject):
             value.slicer_area.sigHistoryChanged.connect(
                 self._handle_imagetool_state_changed
             )
-            value.slicer_area.sigShapeChanged.connect(
+            value.slicer_area.sigDisplayedLayoutChanged.connect(
                 self._handle_imagetool_displayed_layout_changed
             )
             value.slicer_area.sigDataEdited.connect(self._handle_imagetool_data_edited)
@@ -728,7 +725,6 @@ class _ManagedWindowNode(QtCore.QObject):
             value.slicer_area.sigDisplayedProvenanceChanged.connect(
                 self._handle_imagetool_provenance_changed
             )
-            value.slicer_area._in_manager = True
             value.remove_act.setVisible(True)
             value._set_managed_reveal_callback(self.reveal_in_manager)
             for plot in value.slicer_area._materialized_axes():
@@ -740,6 +736,8 @@ class _ManagedWindowNode(QtCore.QObject):
         tool = typing.cast("erlab.interactive.utils.ToolWindow", value)
         self._window_kind = "tool"
         self._tool_window = tool
+        # This tool can now finish deferred work at save time.
+        self.manager._workspace_state.binding_generation += 1
         self._tool_provenance_revision_key = (tool, tool.provenance_revision)
         self._imagetool = None
         self.manager._workspace_controller._configure_tool_code_trust(
@@ -826,6 +824,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def _set_workspace_tool_data_references(
         self, references: Mapping[str, Mapping[str, typing.Any]]
     ) -> None:
+        self.manager._workspace_state.binding_generation += 1
         self._workspace_tool_data_references = {
             variable_name: dict(reference)
             for variable_name, reference in references.items()
@@ -913,6 +912,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if close and not self._close_window_for_detach(old):
             return None
         self._imagetool = None
+        old._managed_node = None
         manager = self._manager()
         if manager is not None:
             with contextlib.suppress(Exception):
@@ -931,7 +931,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._handle_imagetool_state_changed
             )
         with contextlib.suppress(Exception):
-            old.slicer_area.sigShapeChanged.disconnect(
+            old.slicer_area.sigDisplayedLayoutChanged.disconnect(
                 self._handle_imagetool_displayed_layout_changed
             )
         with contextlib.suppress(Exception):
@@ -1206,11 +1206,17 @@ class _ManagedWindowNode(QtCore.QObject):
     def set_workspace_link_state(self, key: str, *, link_colors: bool) -> None:
         if self._workspace_link_key != key:
             self.manager._invalidate_workspace_link_color_cache()
+        if (
+            self._workspace_link_key != key
+            or self._workspace_link_colors != link_colors
+        ):
+            self.manager._workspace_state.binding_generation += 1
         self._workspace_link_key = key
         self._workspace_link_colors = bool(link_colors)
 
     def clear_workspace_link_state(self) -> None:
         if self._workspace_link_key is not None:
+            self.manager._workspace_state.binding_generation += 1
             self.manager._invalidate_workspace_link_color_cache()
         self._workspace_link_key = None
         self._workspace_link_colors = True
@@ -1238,7 +1244,16 @@ class _ManagedWindowNode(QtCore.QObject):
             self.manager._mark_node_state_dirty(self.uid)
             return
         if self.imagetool is not None:
-            self._rename_imagetool_data(name, record_provenance=manual)
+            if name_changed and self.uid in self.manager._operations.graph:
+                from erlab._provenance._operations import RenameOperation
+
+                operation = RenameOperation(name=_normalize_dataarray_name(name))
+                with self.manager._operations.authored_edit(
+                    self, operation, input_role="source"
+                ):
+                    self._rename_imagetool_data(name, record_provenance=manual)
+            else:
+                self._rename_imagetool_data(name, record_provenance=manual)
             return
         self._name = name
         self._invalidate_info_text_cache()
@@ -1298,7 +1313,11 @@ class _ManagedWindowNode(QtCore.QObject):
         paths: list[pathlib.Path] = []
         if self.imagetool is not None and self.slicer_area._file_path is not None:
             _append_unique_path(paths, self.slicer_area._file_path)
-        _collect_provenance_file_paths(self.displayed_provenance_spec, paths)
+        key = self.manager._operations.current_history(self)
+        for path in self.manager._provenance_revisions.file_paths(
+            key or self.displayed_provenance_spec
+        ):
+            _append_unique_path(paths, path)
         return tuple(paths)
 
     @property
@@ -1378,10 +1397,6 @@ class _ManagedWindowNode(QtCore.QObject):
         if text is not None:
             self._pending_workspace_metadata_cache = (cache_key, text, data_size)
         return text, data_size
-
-    @property
-    def tree_uid_text(self) -> str:
-        return self.uid
 
     @property
     def created_time(self) -> datetime.datetime:
@@ -1623,7 +1638,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 name: dict(reference)
                 for name, reference in self._workspace_tool_data_references.items()
             },
-            node_current_revision_id=self._current_revision_id,
+            node_legacy_source_history_id=self._legacy_source_history_id,
             node_revision_ids_by_role=self._revision_ids_by_role.copy(),
         )
 
@@ -1687,10 +1702,10 @@ class _ManagedWindowNode(QtCore.QObject):
         self._source_spec = snapshot.node_source_spec
         self._provenance_spec = snapshot.node_provenance_spec
         revision_bindings_changed = (
-            self._current_revision_id != snapshot.node_current_revision_id
+            self._legacy_source_history_id != snapshot.node_legacy_source_history_id
             or self._revision_ids_by_role != snapshot.node_revision_ids_by_role
         )
-        self._current_revision_id = snapshot.node_current_revision_id
+        self._legacy_source_history_id = snapshot.node_legacy_source_history_id
         self._revision_ids_by_role = snapshot.node_revision_ids_by_role.copy()
         references_changed = (
             self._workspace_tool_data_references
@@ -1718,6 +1733,7 @@ class _ManagedWindowNode(QtCore.QObject):
             or references_changed
             or revision_bindings_changed
         ):
+            self._sync_input_readers()
             self._mark_provenance_changed(refresh_display=True)
 
     def remap_provenance_owners(
@@ -1735,11 +1751,12 @@ class _ManagedWindowNode(QtCore.QObject):
         """
         before = self._provenance_owner_snapshot()
         revision_ids = {} if revision_ids is None else revision_ids
-        node_current_revision_id = (
+        node_legacy_source_history_id = (
             None
-            if before.node_current_revision_id is None
+            if before.node_legacy_source_history_id is None
             else revision_ids.get(
-                before.node_current_revision_id, before.node_current_revision_id
+                before.node_legacy_source_history_id,
+                before.node_legacy_source_history_id,
             )
         )
         node_revision_ids_by_role = {
@@ -1818,7 +1835,7 @@ class _ManagedWindowNode(QtCore.QObject):
             or node_provenance_spec != before.node_provenance_spec
             or tool_input_state != before.tool_input_state
             or workspace_tool_data_references != before.workspace_tool_data_references
-            or node_current_revision_id != before.node_current_revision_id
+            or node_legacy_source_history_id != before.node_legacy_source_history_id
             or node_revision_ids_by_role != before.node_revision_ids_by_role
             or pending_attrs_changed
         )
@@ -1835,7 +1852,7 @@ class _ManagedWindowNode(QtCore.QObject):
             tool_input_state=tool_input_state,
             pending_payload_attrs=attrs,
             workspace_tool_data_references=workspace_tool_data_references,
-            node_current_revision_id=node_current_revision_id,
+            node_legacy_source_history_id=node_legacy_source_history_id,
             node_revision_ids_by_role=node_revision_ids_by_role,
         )
         try:
@@ -1884,6 +1901,11 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> ToolProvenanceSpec | None:
         if self.tool_window is not None:
             return self._tool_provenance_spec(flush_deferred_restore=True)
+        operations = self.manager._operations
+        if operations.current_history(self) is not None:
+            key = operations.graph.source_revision(self.uid)
+            if (spec := operations.revisions.recorded_spec(key)) is not None:
+                return spec
         if self._provenance_spec is not None:
             return self._provenance_spec
         return self._source_spec
@@ -1959,6 +1981,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def _mark_tool_provenance_changed(
         self, *, refresh_dependency: bool = False
     ) -> None:
+        self.manager._workspace_state.binding_generation += 1
         self._provenance_revision += 1
         self._invalidate_tool_provenance_spec_cache(
             refresh_dependency=refresh_dependency
@@ -2006,6 +2029,7 @@ class _ManagedWindowNode(QtCore.QObject):
         refresh_display: bool = False,
         invalidate_derivation: bool = True,
     ) -> None:
+        self.manager._workspace_state.binding_generation += 1
         self._provenance_revision += 1
         self._invalidate_provenance_caches(
             refresh_display=refresh_display,
@@ -2017,6 +2041,15 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
     ) -> ToolProvenanceSpec | None:
         if self.imagetool is not None:
+            operations = self.manager._operations
+            if (
+                (key := operations.current_history(self)) is not None
+                and operations.graph.has_producer(
+                    operations.graph.source_revision(self.uid)
+                )
+                and (spec := operations.revisions.recorded_spec(key)) is not None
+            ):
+                return spec
             return self.slicer_area.displayed_provenance_spec(self.provenance_spec)
         return self.provenance_spec
 
@@ -2031,7 +2064,13 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @property
     def persistence_provenance_spec(self) -> ToolProvenanceSpec | None:
-        """Return the saved recipe without reading data or deferred tool state."""
+        """Return only history that the workspace graph does not supply."""
+        if self.is_imagetool:
+            graph = self.manager._operations.graph
+            if self.uid in graph and graph.has_producer(
+                graph.source_revision(self.uid)
+            ):
+                return None
         if (
             isinstance(self, _ImageToolWrapper)
             and self.watched
@@ -2125,7 +2164,7 @@ class _ManagedWindowNode(QtCore.QObject):
         cached = self._revision_ids_by_role.get("source")
         if cached is None or cached[0] != self.source_snapshot_token:
             return None
-        return self._current_revision_id
+        return cached[1]
 
     @current_revision_id.setter
     def current_revision_id(self, revision_id: str | None) -> None:
@@ -2133,26 +2172,120 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def restore_current_revision_id(self, revision_id: str | None) -> None:
         """Bind a saved checkpoint without reading its data or running its recipe."""
-        self._current_revision_id = revision_id
+        installing = self.manager._operations.installing(self.uid)
         self._revision_ids_by_role.clear()
-        if revision_id is not None:
-            self._revision_ids_by_role["source"] = (
-                self.source_snapshot_token,
-                revision_id,
-            )
+        self._legacy_source_history_id = None if installing else revision_id
+        if not installing:
+            self._sync_input_readers()
+        if revision_id is None:
+            return
+        self._revision_ids_by_role["source"] = (self.source_snapshot_token, revision_id)
+
+    def bind_graph_source(self, revision_id: str) -> None:
+        """Expose the graph's current source without starting a legacy history."""
+        graph = self.manager._operations.graph
+        if graph.has_producer(revision_id):
+            # The graph supplies the accepted history and any update bindings.
+            self._provenance_spec = None
+            self._source_spec = None
+            if (attrs := self.pending_workspace_payload_attrs) is not None:
+                # A hidden migrated window no longer needs generated script
+                # text or live selection metadata from its original payload.
+                for name in (
+                    _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR,
+                    _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,
+                    _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR,
+                    "manager_node_live_source_binding",
+                ):
+                    attrs.pop(name, None)
+                self.update_pending_workspace_payload_attrs(attrs)
+            if self.imagetool is not None:
+                self.imagetool.set_provenance_spec(None)
+            self._mark_provenance_changed()
+        self._legacy_source_history_id = None
+        self._revision_ids_by_role["source"] = (self.source_snapshot_token, revision_id)
+        self._sync_input_readers()
+
+    def stage_displayed_revision(
+        self, revision_id: str, rollback: contextlib.ExitStack
+    ) -> None:
+        """Bind a rendered filter while the whole selection can still roll back."""
+        previous = self.snapshot_revision_bindings()
+        token = self._snapshot_token
+
+        def restore() -> None:
+            self._snapshot_token = token
+            self.restore_revision_bindings(previous)
+
+        rollback.callback(restore)
+        self._stage_displayed_snapshot_token()
+        self.bind_displayed_revision(revision_id)
+
+    def bind_displayed_revision(self, revision_id: str) -> None:
+        self._revision_ids_by_role["displayed"] = (self.snapshot_token, revision_id)
+
+    def active_revision_ids(self) -> Iterator[str]:
+        for role, (token, revision_id) in self._revision_ids_by_role.items():
+            if token == self.snapshot_token_for_role(role):
+                yield revision_id
+
+    def release_inactive_graph_bindings(self) -> None:
+        """Retire checkpoints still displayed when this input lost its last follower."""
+        operations = self.manager._operations
+        stale = {
+            role: key
+            for role, (token, key) in self._revision_ids_by_role.items()
+            if token != self.snapshot_token_for_role(role)
+            and operations.revisions.is_graph_owned(key)
+        }
+        if not stale:
+            return
+        for role in stale:
+            del self._revision_ids_by_role[role]
+        for key in set(stale.values()).difference(self.active_revision_ids()):
+            if not operations.graph.has_revision(key):
+                operations.revisions.release_graph_result(key)
+
+    def snapshot_revision_bindings(
+        self,
+    ) -> tuple[str | None, dict[ScriptInputDataRole, tuple[str, str]]]:
+        return self._legacy_source_history_id, self._revision_ids_by_role.copy()
+
+    def restore_revision_bindings(
+        self,
+        previous: tuple[str | None, dict[ScriptInputDataRole, tuple[str, str]]],
+    ) -> None:
+        self._legacy_source_history_id, self._revision_ids_by_role = previous
+
+    @property
+    def recorded_display_filter(self) -> DisplayFilter | ToolProvenanceOperation | None:
+        if self.imagetool is not None:
+            return self.slicer_area._recorded_filter
+        if self.pending_workspace_memory_payload is not None:
+            pending = self.manager._workspace_controller.loading.pending
+            return pending.recorded_display_filter(self)
+        return None
 
     def revision_id_for_role(
         self,
         data_role: ScriptInputDataRole,
         *,
         primary_checkpoint_required: bool = True,
+        graph_owned: bool = False,
+        output_alias: str | None = None,
+        displayed_data: xr.DataArray | None = None,
+        rollback: contextlib.ExitStack | None = None,
     ) -> str:
         """Capture an exact input independently of this window's lifetime."""
         token = self.snapshot_token_for_role(data_role)
         cached = self._revision_ids_by_role.get(data_role)
         if cached is not None and cached[0] == token:
             return cached[1]
-        if data_role == "displayed" and token == self.source_snapshot_token:
+        if (
+            data_role == "displayed"
+            and token == self.source_snapshot_token
+            and self.recorded_display_filter is None
+        ):
             source = self._revision_ids_by_role.get("source")
             if source is not None and source[0] == token:
                 self._revision_ids_by_role[data_role] = source
@@ -2164,25 +2297,76 @@ class _ManagedWindowNode(QtCore.QObject):
                 and self.watched
                 and self._provenance_spec is None
             )
-            if requires_legacy_replay_source(base_spec) and not watched_source:
+            # A selected child already has an explicit parent. Resolving
+            # that parent again here would create an unrelated raw checkpoint.
+            if (
+                requires_legacy_replay_source(base_spec)
+                and not watched_source
+                and not (graph_owned and self.source_spec is not None)
+            ):
                 normalized = self._normalize_provenance(
-                    base_spec, self.resolved_replay_source_data()
+                    base_spec, self.resolved_replay_source_data(), rollback=rollback
                 )
                 if normalized != base_spec:
                     self.set_displayed_provenance(normalized, advance_snapshot=False)
             spec = self.provenance_for_role(data_role)
+            area = self.slicer_area if self.imagetool is not None else None
+            backing = None
+            if (
+                area is not None
+                and area._file_input is not None
+                and (data_role == "source" or not area.has_active_filter)
+            ):
+                backing = area._file_input.backing
+            delayed = area is not None and area._has_delayed_acquisition
+            if (
+                delayed
+                and data_role == "displayed"
+                and self.recorded_display_filter is not None
+                and self.current_revision_id is None
+            ):
+                # A filter may already be active when the window first enters
+                # a calculation. Resolve its source before taking the display.
+                self.revision_id_for_role(
+                    "source", graph_owned=graph_owned, rollback=rollback
+                )
+                displayed_data = None
+            data = (
+                self._finalize_script_input_data(displayed_data)
+                if displayed_data is not None and data_role == "displayed"
+                else self.data_for_role(data_role)
+            )
             revision_id = self.manager._provenance_revisions.add(
-                self.data_for_role(data_role),
+                data,
                 spec,
+                backing=backing,
+                graph_owned=graph_owned,
+                output_alias=output_alias,
                 source_owner_uid=self.uid,
                 primary_revision_id=(
-                    self._current_revision_id if data_role == "source" else None
+                    self._legacy_source_history_id
+                    if data_role == "source" and not graph_owned
+                    else None
                 ),
                 primary_checkpoint_required=primary_checkpoint_required,
             )
+            if rollback is not None:
+                rollback.callback(
+                    self.manager._provenance_revisions.discard_unpublished, revision_id
+                )
+            # The first capture of an unversioned delayed scan has already
+            # evaluated the acquisition. Keep the same frame in the window.
+            if (
+                delayed
+                and area is not None
+                and (data_role == "source" or self.recorded_display_filter is None)
+            ):
+                area._adopt_source_checkpoint(
+                    self.manager._provenance_revisions._captured_data(revision_id)
+                )
             self._revision_ids_by_role[data_role] = (token, revision_id)
             if data_role == "source":
-                self._current_revision_id = revision_id
+                self._legacy_source_history_id = None if graph_owned else revision_id
         return revision_id
 
     def provenance_for_role(
@@ -2271,19 +2455,29 @@ class _ManagedWindowNode(QtCore.QObject):
     def _advance_snapshot_token(self, *, defer_refresh: bool = False) -> None:
         if self._suspend_snapshot_token_updates:
             return
-        self._invalidate_info_text_cache()
-        self._invalidate_preview_image_cache()
-        token = uuid.uuid4().hex
-        self._snapshot_token = token
-        self._source_snapshot_token = token
-        self._schedule_snapshot_token_refresh(defer_refresh=defer_refresh)
+        self._stage_snapshot_token()
+        self._publish_snapshot_token(defer_refresh=defer_refresh)
 
-    def _advance_displayed_snapshot_token(self, *, defer_refresh: bool = False) -> None:
-        if self._suspend_snapshot_token_updates:
-            return
+    def _stage_snapshot_token(self) -> None:
+        self._stage_displayed_snapshot_token()
+        self._source_snapshot_token = self._snapshot_token
+
+    def _stage_displayed_snapshot_token(self) -> None:
         self._invalidate_info_text_cache()
         self._invalidate_preview_image_cache()
         self._snapshot_token = uuid.uuid4().hex
+
+    def _publish_snapshot_token(self, *, defer_refresh: bool) -> None:
+        self.manager._operations.changed(self)
+        self._schedule_snapshot_token_refresh(defer_refresh=defer_refresh)
+
+    def _advance_displayed_snapshot_token(
+        self, *, defer_refresh: bool = False, displayed_data: xr.DataArray | None = None
+    ) -> None:
+        if self._suspend_snapshot_token_updates:
+            return
+        self._stage_displayed_snapshot_token()
+        self.manager._operations.changed(self, displayed_data=displayed_data)
         self._schedule_snapshot_token_refresh(defer_refresh=defer_refresh)
 
     def _advance_source_snapshot_token(self, *, defer_refresh: bool = False) -> None:
@@ -2318,12 +2512,20 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @property
     def source_state(self) -> _source_state_type:
+        graph = self.manager._operations.graph
+        if graph.has_recipe(self.uid):
+            if graph.auto_error(self.uid) is not None:
+                return "unavailable"
+            return "stale" if graph.is_stale(self.uid) else "fresh"
         if self.tool_window is not None:
             return self.tool_window.source_state
         return self._source_state
 
     @property
     def source_auto_update(self) -> bool:
+        graph = self.manager._operations.graph
+        if graph.has_recipe(self.uid):
+            return graph.entry(self.uid).auto
         if self.tool_window is not None:
             return self.tool_window.source_auto_update
         return self._source_auto_update
@@ -2344,6 +2546,22 @@ class _ManagedWindowNode(QtCore.QObject):
     def output_id(self) -> str | None:
         return self._output_id
 
+    def input_revision_ids(self) -> set[str]:
+        """Return the inputs owned by this window, including a pending tool update."""
+        ids = set(_spec_revision_ids(self._source_spec))
+        if self.is_imagetool:
+            ids.update(_spec_revision_ids(self._provenance_spec))
+        else:
+            ids.update(_script_input_revision_ids(self.active_tool_script_inputs))
+        if self._legacy_source_history_id is not None:
+            ids.add(self._legacy_source_history_id)
+        return ids
+
+    def _sync_input_readers(self) -> None:
+        self.manager._provenance_revisions.retain_inputs(
+            self, self.input_revision_ids()
+        )
+
     def set_displayed_provenance(
         self,
         provenance_spec: ToolProvenanceSpec | None,
@@ -2352,9 +2570,16 @@ class _ManagedWindowNode(QtCore.QObject):
         replay_source_data: xr.DataArray | None = None,
     ) -> None:
         with self.manager._workspace_controller.local_provenance_change():
+            previous = self._provenance_spec
             self._provenance_spec = self._normalize_provenance(
                 parse_tool_provenance_spec(provenance_spec), replay_source_data
             )
+            try:
+                if not self.manager._operations.installing(self.uid):
+                    self._sync_input_readers()
+            except Exception:
+                self._provenance_spec = previous
+                raise
             self._replay_source_data = None
             self._mark_provenance_changed()
             self.manager._mark_node_state_dirty(self.uid)
@@ -2362,12 +2587,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 self.imagetool.set_provenance_spec(self.provenance_spec)
             if advance_snapshot:
                 self._advance_snapshot_token()
-
-    @property
-    def derivation_entries(
-        self,
-    ) -> list[DerivationEntry]:
-        return [row.entry for row in self.derivation_display_rows]
 
     @property
     def derivation_display_rows(
@@ -2381,6 +2600,8 @@ class _ManagedWindowNode(QtCore.QObject):
             return self._derivation_display_rows_cache[1]
 
         source_spec = self.source_spec
+        operations = self.manager._operations
+        input_history = operations.revisions.input_history
         source_label_resolver = functools.partial(
             script_input_source_label,
             self.manager,
@@ -2388,14 +2609,25 @@ class _ManagedWindowNode(QtCore.QObject):
                 self.manager._lineage_controller._has_recorded_script_input,
             ),
         )
-        if self.parent_uid is not None and source_spec is not None:
-            rows: list[_ProvenanceDisplayRow] = []
+        key = operations.current_history(self)
+        if (
+            self.is_imagetool
+            and key is not None
+            and (
+                operations.graph.history_output_name(key) is not None
+                or operations.graph.has_recipe(self.uid)
+            )
+        ):
+            rows = history_rows(operations, self.uid, key, source_label_resolver)
+        elif self.parent_uid is not None and source_spec is not None:
+            rows = []
             parent = self.manager._parent_node(self)
             parent_provenance = parent.passive_displayed_provenance_spec
             if parent_provenance is not None:
                 rows.extend(
                     parent_provenance.display_rows(
                         _lazy_script_inputs=True,
+                        _input_history=self.manager._provenance_revisions.input_history,
                         source_label_resolver=source_label_resolver,
                     )
                 )
@@ -2405,16 +2637,18 @@ class _ManagedWindowNode(QtCore.QObject):
                     source_spec.display_rows(
                         scope="source",
                         _lazy_script_inputs=True,
+                        _input_history=input_history,
                         source_label_resolver=source_label_resolver,
                     )
                 )
         else:
-            provenance_spec = self.passive_displayed_provenance_spec
+            provenance_spec = operations.history_spec(self)
             rows = (
                 []
                 if provenance_spec is None
                 else provenance_spec.display_rows(
                     _lazy_script_inputs=True,
+                    _input_history=input_history,
                     source_label_resolver=source_label_resolver,
                 )
             )
@@ -2473,10 +2707,6 @@ class _ManagedWindowNode(QtCore.QObject):
         )
 
     @property
-    def derivation_lines(self) -> list[str]:
-        return [entry.label for entry in self.derivation_entries]
-
-    @property
     def _derivation_provenance_spec(self) -> ToolProvenanceSpec | None:
         if self.tool_window is not None:
             return self._tool_provenance_spec(
@@ -2486,6 +2716,12 @@ class _ManagedWindowNode(QtCore.QObject):
         return self.displayed_provenance_spec
 
     def _derivation_replay_graph(self) -> tuple[ReplayGraph, str] | None:
+        operations = self.manager._operations
+        if self.is_imagetool and (key := operations.current_history(self)) is not None:
+            history = operations.revisions.recorded_history(
+                {key: operations.output_name(self.uid)}
+            )
+            return history.as_spec()._generated_replay_graph()
         provenance_spec = self._derivation_provenance_spec
         if provenance_spec is None:
             return None
@@ -2496,26 +2732,16 @@ class _ManagedWindowNode(QtCore.QObject):
             )
 
             try:
-                compile_replay_graph(provenance_spec, trusted_user_code=True)
+                compile_replay_graph(
+                    provenance_spec,
+                    trusted_user_code=True,
+                    input_store=self.manager._provenance_revisions,
+                )
             except ReplayGraphError:
                 return None
-        return provenance_spec._generated_replay_graph()
-
-    @property
-    def derivation_code(self) -> str | None:
-        from erlab.interactive.imagetool._provenance._graph import (
-            ReplayGraphError,
-            emit_replay_code,
+        return provenance_spec._generated_replay_graph(
+            input_store=self.manager._provenance_revisions
         )
-
-        compiled = self._derivation_replay_graph()
-        if compiled is None:
-            return None
-        graph, output_name = compiled
-        try:
-            return emit_replay_code(graph, output_name=output_name) or None
-        except ReplayGraphError:
-            return None
 
     def add_child_reference(self, uid: str, window: QtWidgets.QWidget | None) -> None:
         if uid not in self._childtool_indices:
@@ -2634,8 +2860,13 @@ class _ManagedWindowNode(QtCore.QObject):
         self._replay_source_data = None
         self._source_auto_update = bool(auto_update)
         self._output_id = output_id
+        graph = self.manager._operations.graph
+        if graph.has_recipe(self.uid):
+            graph.set_auto(self.uid, enabled=auto_update)
         if provenance_spec is not None:
-            self.set_displayed_provenance(provenance_spec)
+            self.set_displayed_provenance(
+                provenance_spec, advance_snapshot=not graph.has_recipe(self.uid)
+            )
         self._set_source_state(state)
         self.manager._mark_node_state_dirty(self.uid)
 
@@ -2668,6 +2899,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
         provenance_spec: ToolProvenanceSpec | None,
         replay_source_data: xr.DataArray | None,
+        *,
+        rollback: contextlib.ExitStack | None = None,
     ) -> ToolProvenanceSpec | None:
         store = self.manager._provenance_revisions
         seed_id = None
@@ -2676,6 +2909,8 @@ class _ManagedWindowNode(QtCore.QObject):
                 seed_id = store.add(replay_source_data)
             elif self._replay_source_data is not None:
                 seed_id = store.add(self._replay_source_data)
+            if seed_id is not None and rollback is not None:
+                rollback.callback(store.discard_unpublished, seed_id)
         return store.normalize_provenance(
             provenance_spec, replay_source_revision_id=seed_id
         )
@@ -2749,6 +2984,41 @@ class _ManagedWindowNode(QtCore.QObject):
         finally:
             self._suspend_snapshot_token_updates = previous
 
+    def _undo_data_installation(self) -> Callable[[], None]:
+        """Retain the references needed to undo a pending graph installation."""
+        source, state = self.slicer_area.persistence_data_and_state()
+        owners = self._provenance_owner_snapshot()
+        restore_inputs = self.manager._operations.graph.restore_inputs_on_failure(self)
+        file_input = self.slicer_area._file_input
+        snapshot = self._snapshot_token
+        source_token = self._source_snapshot_token
+        binding = self._source_binding
+        auto = self._source_auto_update
+        previous_state = self._source_state
+        output = self._output_id
+        replay_data = self._replay_source_data
+
+        def restore() -> None:
+            with (
+                self._suspend_descendant_propagation(),
+                self._suspend_snapshot_updates(),
+            ):
+                self.slicer_area.replace_source_data(source, auto_compute=False)
+                self.slicer_area._restore_state(state)
+                self.slicer_area._file_input = file_input
+                self._source_binding, self._source_auto_update = binding, auto
+                self._source_state, self._output_id = previous_state, output
+                self._snapshot_token, self._source_snapshot_token = (
+                    snapshot,
+                    source_token,
+                )
+                self._replay_source_data = replay_data
+                self.restore_provenance_owners(owners)
+                restore_inputs()
+            self.manager.tree_view.refresh(self.uid)
+
+        return restore
+
     def _replace_imagetool_data(
         self,
         data: xr.DataArray,
@@ -2762,29 +3032,42 @@ class _ManagedWindowNode(QtCore.QObject):
         on_commit: Callable[[], None] | None = None,
         metadata_operations: Sequence[ToolProvenanceOperation] = (),
         restored_revision_id: str | None = None,
+        materialize: bool = True,
+        installation: contextlib.ExitStack | None = None,
     ) -> None:
-        data = data.compute()
-        previous_revision_id = self.revision_id_for_role("source")
-        accepted_filter_operation = None
+        # Refresh of an older parent binding still goes through this installer.
+        # Honor an explicit chunk layout even for a small result.
+        if data.chunks is not None and ChunkOperation.is_final_step(provenance_spec):
+            materialize = False
+        if materialize:
+            data = data.compute()
+        previous_revision_id = self.revision_id_for_role(
+            "source", rollback=installation
+        )
+        view = None
         filtered = None
         if preserve_filter and self.imagetool is not None:
             accepted_filter_operation = (
                 self.slicer_area._accepted_filter_provenance_operation
             )
             if accepted_filter_operation is not None:
+                view = self.slicer_area._replacement_filter(
+                    accepted_filter_operation, data
+                )
                 filtered = self.slicer_area._filter_operation_result_for_replacement(
                     data,
                     accepted_filter_operation,
                 )
         with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
-            self.slicer_area.replace_source_data(data)
-            if accepted_filter_operation is not None:
+            if restored_revision_id is None:
+                self.slicer_area.replace_source_data(data, auto_compute=materialize)
+            else:
+                self.slicer_area._replace_recorded_source(data)
+            if view is not None:
                 self.slicer_area._apply_filter_result(
                     typing.cast("xr.DataArray", filtered),
-                    self.slicer_area._filter_func_from_operation(
-                        accepted_filter_operation
-                    ),
-                    operation=accepted_filter_operation,
+                    view.apply,
+                    view=view,
                     accept=True,
                 )
         if on_commit is not None:
@@ -2799,9 +3082,10 @@ class _ManagedWindowNode(QtCore.QObject):
         bind_revision_before_refresh = restored_revision_id is not None or bool(
             metadata_operations
         )
-        self._advance_snapshot_token(
-            defer_refresh=not propagate_descendants or bind_revision_before_refresh
-        )
+        # Publish only after the source revision is bound. Otherwise the graph
+        # can capture a second checkpoint for the same restored values.
+        if not self._suspend_snapshot_token_updates:
+            self._stage_snapshot_token()
         if restored_revision_id is not None:
             self.restore_current_revision_id(restored_revision_id)
         elif metadata_operations:
@@ -2812,10 +3096,23 @@ class _ManagedWindowNode(QtCore.QObject):
                 self.provenance_for_role("source"),
                 source_owner_uid=self.uid,
             )
+            if installation is not None:
+                installation.callback(
+                    self.manager._provenance_revisions.discard_unpublished, revision_id
+                )
             self.restore_current_revision_id(revision_id)
         else:
             self.revision_id_for_role(
-                "source", primary_checkpoint_required=primary_checkpoint_required
+                "source",
+                primary_checkpoint_required=primary_checkpoint_required,
+                rollback=installation,
+            )
+        if installation is not None:
+            # The batch publishes this token and source state after all peers succeed.
+            return
+        if not self._suspend_snapshot_token_updates:
+            self._publish_snapshot_token(
+                defer_refresh=not propagate_descendants or bind_revision_before_refresh
             )
         self._set_source_state(state)
         self.manager._mark_node_data_dirty(self.uid)
@@ -2833,6 +3130,62 @@ class _ManagedWindowNode(QtCore.QObject):
                     self.uid, state
                 )
 
+    def replace_external_data(
+        self,
+        data: xr.DataArray,
+        provenance: ToolProvenanceSpec | None,
+        *,
+        replay_source: xr.DataArray | None,
+        source_ndim: int,
+        source_dtype: np.dtype[typing.Any],
+        detach: bool = False,
+    ) -> None:
+        """Install an incoming scan before notifying its dependents."""
+
+        def commit_input() -> None:
+            if isinstance(self, _ImageToolWrapper):
+                self.set_source_input_ndim(source_ndim)
+                self.set_source_input_dtype(source_dtype)
+            if detach or not self.has_source_binding:
+                # Keep the old bindings until the new tokens release unused inputs.
+                self._legacy_source_history_id = None
+
+        if detach or (provenance is not None and not self.has_source_binding):
+            self.replace_with_detached_data(
+                checkpoint_data(data) if detach else data,
+                provenance,
+                replay_source_data=replay_source,
+                on_commit=commit_input,
+                materialize=False,
+            )
+            return
+
+        # A tracked input already needs a checkpoint. Read delayed values
+        # before plotting so the viewer cannot fetch a different frame.
+        area = self.manager.get_imagetool(self.uid).slicer_area
+        capture = self.uid in self.manager._operations.graph and has_deferred_variables(
+            data
+        )
+        area.set_data(checkpoint_data(data) if capture else data)
+        commit_input()
+        if not self.has_source_binding and self._provenance_spec is not None:
+            self.set_displayed_provenance(None, advance_snapshot=False)
+        if not capture:
+            area._notify_source_replaced()
+            return
+
+        # Share the protected public layout after ImageTool has applied casts
+        # and axis changes. A second checkpoint would copy all the chunks.
+        key = uuid.uuid4().hex
+        self.manager._provenance_revisions.adopt_result(
+            key, self.data_for_role("displayed"), self.provenance_spec, self.uid
+        )
+        self._stage_snapshot_token()
+        self.bind_graph_source(key)
+        self._publish_snapshot_token(defer_refresh=True)
+        with self._suspend_snapshot_updates():
+            area._notify_source_replaced()
+
     def replace_with_detached_data(
         self,
         data: xr.DataArray,
@@ -2845,38 +3198,57 @@ class _ManagedWindowNode(QtCore.QObject):
         on_commit: Callable[[], None] | None = None,
         metadata_operations: Sequence[ToolProvenanceOperation] = (),
         restored_revision_id: str | None = None,
+        materialize: bool = True,
+        installation: contextlib.ExitStack | None = None,
     ) -> None:
         """Replace displayed ImageTool data with detached provenance."""
-        if (
-            metadata_operations
-            and provenance_spec is not None
-            and self._provenance_spec is None
-            and not self.has_source_binding
-            and requires_legacy_replay_source(provenance_spec)
-        ):
-            provenance_spec = self.manager._provenance_revisions.normalize_provenance(
-                provenance_spec,
-                replay_source_revision_id=self.revision_id_for_role("source"),
+        # Validation or the accepted filter can reject a new source before
+        # installation. Release any temporary replay checkpoint in that case.
+        with contextlib.ExitStack() as rollback:
+            if (
+                metadata_operations
+                and provenance_spec is not None
+                and self._provenance_spec is None
+                and not self.has_source_binding
+                and requires_legacy_replay_source(provenance_spec)
+            ):
+                provenance_spec = (
+                    self.manager._provenance_revisions.normalize_provenance(
+                        provenance_spec,
+                        replay_source_revision_id=self.revision_id_for_role(
+                            "source", rollback=rollback
+                        ),
+                    )
+                )
+            provenance_spec = self._normalize_provenance(
+                provenance_spec, replay_source_data, rollback=rollback
             )
-        provenance_spec = self._normalize_provenance(
-            provenance_spec, replay_source_data
-        )
-        self.manager._lineage_controller._validate_detached_replacement(
-            self,
-            provenance_spec,
-        )
-        self._replace_imagetool_data(
-            data,
-            provenance_spec,
-            state="fresh",
-            propagate_descendants=propagate_descendants,
-            preserve_filter=preserve_filter,
-            detach_source_binding=True,
-            primary_checkpoint_required=primary_checkpoint_required,
-            on_commit=on_commit,
-            metadata_operations=metadata_operations,
-            restored_revision_id=restored_revision_id,
-        )
+            self.manager._lineage_controller._validate_detached_replacement(
+                self,
+                provenance_spec,
+            )
+
+            def commit() -> None:
+                if on_commit is not None:
+                    on_commit()
+                saved = rollback.pop_all()
+                if installation is not None:
+                    installation.callback(saved.close)
+
+            self._replace_imagetool_data(
+                data,
+                provenance_spec,
+                state="fresh",
+                propagate_descendants=propagate_descendants,
+                preserve_filter=preserve_filter,
+                detach_source_binding=True,
+                primary_checkpoint_required=primary_checkpoint_required,
+                on_commit=commit,
+                metadata_operations=metadata_operations,
+                restored_revision_id=restored_revision_id,
+                materialize=materialize,
+                installation=installation,
+            )
 
     def _handle_tool_data_changed(self) -> None:
         manager = self.manager
@@ -2943,6 +3315,7 @@ class _ManagedWindowNode(QtCore.QObject):
         tool_window = self.tool_window
         if tool_window is None:
             return
+        self._sync_input_readers()
         if not resume_pending:
             manager._dependency_tracker.discard_source_refresh_chain(self.uid)
             return
@@ -2958,6 +3331,9 @@ class _ManagedWindowNode(QtCore.QObject):
         )
 
     def _set_source_auto_update(self, value: bool) -> None:
+        graph = self.manager._operations.graph
+        if graph.has_recipe(self.uid):
+            graph.set_auto(self.uid, enabled=value)
         self._source_auto_update = bool(value)
         self._notify_change(_ManagedNodeChange.ROW)
         self.manager._mark_node_state_dirty(self.uid)
@@ -2969,6 +3345,9 @@ class _ManagedWindowNode(QtCore.QObject):
         self._source_state = state
         if tool is not None and tool.source_state != state:
             tool._set_source_state(state)
+        operations = self.manager._operations
+        if not operations.installing(self.uid):
+            operations.graph.set_checkpoint_stale(self.uid, stale=state != "fresh")
         self._notify_change(_ManagedNodeChange.ROW)
         self.manager._mark_node_state_dirty(self.uid)
 
@@ -3060,7 +3439,9 @@ class _ManagedWindowNode(QtCore.QObject):
         if isinstance(window, QtWidgets.QWidget) and self._has_been_shown:
             self._recent_geometry = window.saveGeometry()
             if mark_dirty:
-                self.manager._mark_node_state_dirty(self.uid)
+                self.manager._workspace_controller._mark_workspace_dirty(
+                    uid=self.uid, state=True, display=self.imagetool is not None
+                )
 
     @QtCore.Slot()
     def show(self) -> None:
@@ -3100,6 +3481,8 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def reload_source_data(self) -> bool:
         """Reload this node through its one applicable framework path."""
+        if self.manager._operations.graph.has_recipe(self.uid):
+            return self.manager._operations.update(self.uid, reload=True)
         if self.tool_window is None:
             if not self.is_imagetool:
                 return False
@@ -3152,6 +3535,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot()
     def _handle_tool_provenance_changed(self) -> None:
+        self._sync_input_readers()
         self._sync_tool_provenance_revision(refresh_dependency=True)
 
     @QtCore.Slot()
@@ -3163,7 +3547,29 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot()
     def _handle_imagetool_displayed_layout_changed(self) -> None:
-        self._advance_displayed_snapshot_token(defer_refresh=True)
+        operations = self.manager._operations
+        if (
+            self._suspend_snapshot_token_updates
+            or operations.installing(self.uid)
+            or (self.uid not in operations.graph and self._source_spec is None)
+        ):
+            self._advance_displayed_snapshot_token(defer_refresh=True)
+            return
+        from erlab._provenance._operations import TransposeOperation
+
+        operation = TransposeOperation(
+            dims=self.slicer_area._public_source_dims_for_current_layout()
+        )
+        with operations.authored_edit(self, operation, input_role="source"):
+            if self._source_spec is not None:
+                self._source_spec = self._source_spec.append_operations(operation)
+            if (spec := self.provenance_spec) is not None:
+                self.set_displayed_provenance(
+                    spec.append_operations(operation), advance_snapshot=False
+                )
+            self._advance_snapshot_token(defer_refresh=True)
+            if self.slicer_area._accepted_filter_provenance_operation is not None:
+                self._advance_displayed_snapshot_token(defer_refresh=True)
 
     @QtCore.Slot()
     def _handle_imagetool_provenance_changed(self) -> None:
@@ -3181,8 +3587,11 @@ class _ManagedWindowNode(QtCore.QObject):
         self._advance_source_snapshot_token(defer_refresh=True)
         if (
             not self._suspend_snapshot_token_updates
-            and self._current_revision_id is not None
+            and self._legacy_source_history_id is not None
+            and self.uid not in self.manager._operations.graph
         ):
+            # A managed entry publishes the next input on the displayed-data
+            # signal, even if another window retains the previous input.
             self.revision_id_for_role(
                 "source",
                 primary_checkpoint_required=(
@@ -3197,6 +3606,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self._notify_change(_ManagedNodeChange.ROW | _ManagedNodeChange.INFO)
 
     def _update_from_parent_source(self) -> bool:
+        if not self.materialize_pending_workspace_payload():
+            return False
         if self.tool_window is not None:
             return self.manager._lineage_controller._refresh_tool_inputs(
                 self.uid,
@@ -3249,7 +3660,12 @@ class _ManagedWindowNode(QtCore.QObject):
 
         return True
 
-    def handle_parent_source_replaced(self, parent_data: xr.DataArray) -> bool:
+    def handle_parent_source_replaced(self, parent_data: xr.DataArray | None) -> bool:
+        if self._output_id is not None and self.manager._operations.graph.has_recipe(
+            self.uid
+        ):
+            # The graph already followed the accepted tool preview.
+            return False
         if self.tool_window is not None:
             # The dependency tracker owns every ToolWindow input edge. The tree
             # parent controls placement only.
@@ -3279,6 +3695,9 @@ class _ManagedWindowNode(QtCore.QObject):
                     resolved, provenance_spec = payload
                 else:
                     if not self.has_source_binding:
+                        return False
+                    if parent_data is None:
+                        self._set_source_state("unavailable")
                         return False
                     source_spec = self._materialized_source_spec(parent_data)
                     resolved = self.manager._apply_provenance(
@@ -3313,6 +3732,31 @@ class _ManagedWindowNode(QtCore.QObject):
             self._set_source_state("stale")
             return False
 
+    def _source_update_dialog_state(
+        self,
+    ) -> _source_state_type | typing.Literal["missing_result"]:
+        """Explain a missing tool result without changing the saved source state."""
+        state = self.source_state
+        if (
+            state == "fresh"
+            or self._output_id is None
+            or self.parent_uid is None
+            or self.manager._operations.graph.has_recipe(self.uid)
+            or self.pending_workspace_payload is not None
+        ):
+            return state
+        parent = self.manager._tool_graph.nodes.get(self.parent_uid)
+        if parent is None or parent.pending_workspace_payload is not None:
+            return state
+        tool = parent.tool_window
+        if (
+            tool is not None
+            and parent.source_state == "fresh"
+            and tool._output_needs_calculation(self._output_id)
+        ):
+            return "missing_result"
+        return state
+
     def show_source_update_dialog(
         self, *, parent: QtWidgets.QWidget | None = None
     ) -> int:
@@ -3321,7 +3765,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
         dialog = erlab.interactive.utils._ToolSourceUpdateDialog(
             parent if parent is not None else self.manager,
-            state=self.source_state,
+            state=self._source_update_dialog_state(),
             auto_update=self.source_auto_update,
         )
         result = dialog.exec()
@@ -3343,20 +3787,30 @@ class _ManagedWindowNode(QtCore.QObject):
                 return
             self.clear_pending_workspace_payload()
         self.manager._mark_node_data_dirty(self.uid)
-        self._advance_displayed_snapshot_token(defer_refresh=True)
+        # ImageSlicerArea has already restored the public layout for this signal.
+        self._advance_displayed_snapshot_token(
+            defer_refresh=True,
+            displayed_data=(
+                parent_data
+                if isinstance(parent_data, xr.DataArray)
+                and self.pending_workspace_payload is None
+                else None
+            ),
+        )
         if self._suspend_descendant_signal_propagation:
             return
-        if not isinstance(parent_data, xr.DataArray):
-            try:
-                parent_data = self.current_source_data()
-            except Exception:
-                self.manager._lineage_controller._propagate_source_state_from_uid(
-                    self.uid,
-                    "unavailable",
-                )
-                return
+        if (
+            not isinstance(parent_data, xr.DataArray)
+            and self.window is None
+            and self.pending_workspace_payload is None
+        ):
+            # A detached node has no source. A deferred window still has one.
+            self.manager._lineage_controller._propagate_source_state_from_uid(
+                self.uid, "unavailable"
+            )
+            return
         self.manager._lineage_controller._propagate_source_change_from_uid(
-            self.uid, parent_data
+            self.uid, parent_data if isinstance(parent_data, xr.DataArray) else None
         )
 
 
@@ -3470,6 +3924,8 @@ class _ImageToolWrapper(_ManagedWindowNode):
 
     def set_source_input_ndim(self, ndim: int | None) -> None:
         """Track the latest dimensionality of the root source before UI promotion."""
+        if self._source_input_ndim == ndim:
+            return
         self._source_input_ndim = ndim
         self.manager._mark_node_state_dirty(self.uid)
 

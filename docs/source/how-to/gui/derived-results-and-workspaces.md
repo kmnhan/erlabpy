@@ -51,7 +51,43 @@ before using its parameters.
 
 ### Updating a result with several inputs
 
-For a concatenation or console expression made from several ImageTools:
+For an interpolation from another ImageTool, the history records the scan and
+target grid used for the displayed result. You can edit the interpolation method
+after a later step such as Transpose. The Manager repeats that step and keeps the
+input windows and Auto setting for the next update.
+To edit a calculation owned by a live input window, select that window in the
+Manager and edit its history there. If a source-linked input is stale, refreshing
+the interpolation updates that input first.
+
+Use {guilabel}`Duplicate` to try a change on a copy. Duplicating a scan and its
+child interpolation makes the copy follow the copied scan. It still follows
+the original target grid if that grid is outside the copied branch. Both
+interpolations retain the calculation that produced their displayed data.
+
+After reopening a saved interpolation, use {guilabel}`Copy Full Code` to reproduce
+its recorded values and calculation settings. If two steps use the same
+recorded input, the code loads it once. Each step can still apply its own
+selection. The Manager can verify a file if the workspace recorded its version.
+
+If the file changes during a reload or a batch edit, the Manager cancels the
+update and keeps the previous results. Wait until the file has finished
+saving. Then repeat the update.
+
+Reloading a result can also update its inputs. For example, the target grid
+of an interpolation can stay the same while a recalibrated scan loses some of
+its original axis values. If an affected ImageTool cannot keep its cursor
+positions, the Manager identifies the affected views before replacing data.
+Choose {guilabel}`Open as New` to inspect the result and keep the original
+windows unchanged. Choose {guilabel}`Replace and Reset View` to update the
+windows and reset only the incompatible views. {guilabel}`Cancel` discards
+the update.
+
+For a concatenation, choose {guilabel}`Refresh` to use the current source
+arrays without reading the files again. If you closed a file window,
+{guilabel}`Reload Data` can read its recorded file for this result. Other
+results that used the closed window keep their original data.
+
+To reload a concatenation or console expression made from several ImageTools:
 
 1. Confirm whether the badge is {guilabel}`Changed` or {guilabel}`Missing`.
 2. Check whether a closed input has recorded data or an available source file.
@@ -81,10 +117,24 @@ Use {guilabel}`Reorder Steps…` before copying when the recorded order must cha
 step can be reused only when the target data contains compatible dimensions,
 coordinates, and metadata.
 
+When you paste a Python step from another Manager, the selected ImageTool
+supplies the primary input. Other inputs keep their recorded sources. For
+example, if the step subtracts a reference scan from a sample, paste it
+onto the new sample. Check the reference file in the step list.
+
 To continue in Python, copy the selected steps or choose {guilabel}`Copy Full Code`.
 Inspect file paths, variable names, and operation parameters before running the code.
-Code for data loaded from files includes the load operation. Code for watched data uses
-the watched variable name.
+For a connected watch, the code can use the current notebook variable.
+After disconnection, supply the array that originally produced the result.
+For a file with a recorded version, the copied Python checks that version
+before it reads the data. To use a changed file, choose {guilabel}`Reload Data`
+on the source and {guilabel}`Refresh` on the result.
+
+To reproduce the old result, use the saved array if the Manager still has
+an independent copy. When {guilabel}`Copy Full Code` asks for a notebook
+variable, enter a distinct Python name. In the Manager console, assign the
+result of the `tools.checkpoint(...)` call shown in the dialog to that name
+before you run the copied code.
 
 (how-to-gui-save-manager-workspace)=
 
@@ -106,8 +156,14 @@ needed by saved analyses. Superseded refresh arrays are released when no analysi
 needs them. Recorded operations and their restore checkpoints remain available.
 Identical arrays saved together share storage while keeping separate window and
 revision metadata.
-Older workspaces keep their existing checkpoints when refresh boundaries are not
-recorded.
+Older workspaces keep their existing checkpoints when the Manager cannot
+identify the inputs for Refresh.
+
+```{versionchanged} 3.31.0
+Saving a workspace writes the new file format. If you need to reopen the
+original in an earlier release, choose {menuselection}`File --> Save Workspace As…`
+and give the copy a different name.
+```
 
 To reclaim space from obsolete saved data, reopen the workspace and choose
 {menuselection}`File --> Compact Workspace`. Ordinary saves reuse unchanged data;

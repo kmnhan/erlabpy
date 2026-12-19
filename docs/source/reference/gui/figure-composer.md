@@ -31,6 +31,12 @@ the figure. Use
 {guilabel}`Reveal in Manager` to select their source rows and bring the Manager to
 the front.
 
+For a two-dimensional fit, a parameter plot uses the same fitted values and standard
+errors as the parameter windows in ImageTool. A new fit leaves the figure unchanged
+until you select {guilabel}`Refresh`. Refresh reads the completed results without
+running the fit again. If only some curves have been fitted, the plot has gaps for
+the missing curves.
+
 The {guilabel}`Add to Figure…` action in ImageTool Manager can create a figure, add a
 plotting step, add a source without changing the recipe, or replace a source. See
 {ref}`how-to-gui-reuse-figure-recipe` for the replacement procedure.

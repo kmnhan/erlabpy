@@ -30,14 +30,17 @@ import erlab.interactive.imagetool.manager._workspace._arrays as workspace_array
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.viewer as imagetool_viewer
+from erlab._provenance._model import full_data, public_data
+from erlab._provenance._operations import (
+    GaussianFilterOperation,
+    QSelAggregationOperation,
+)
 from erlab.interactive import _persistence_constants
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._model import full_data
-from erlab.interactive.imagetool._provenance._operations import GaussianFilterOperation
 from erlab.interactive.imagetool.manager import ImageToolManager, fetch, replace_data
 from erlab.interactive.imagetool.manager._dialogs import (
     _ChooseFromDataTreeDialog,
@@ -55,11 +58,11 @@ from tests.interactive.imagetool.manager.helpers import (
     make_fit2d_child,
     select_child_tool,
     select_tools,
-    set_transform_launch_mode,
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _AddedTimeChildTool,
     _compute_first_value,
+    _current_workspace_manifest,
     _open_external_lazy_hdf5_imagetool_data,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
@@ -692,9 +695,7 @@ def test_manager_workspace_preserves_link_groups(
         assert manager.is_workspace_modified
         manager._workspace_controller.saving._save_workspace_document(fname)
 
-        manifest = workspace_format._workspace_manifest_from_attrs(
-            workspace_arrays._read_workspace_root_attrs_h5py(fname)
-        )
+        manifest = _current_workspace_manifest(fname)
         linked_entries = [entry for entry in manifest["nodes"] if "link_group" in entry]
         assert {entry["path"] for entry in linked_entries} == {"0", "1"}
         assert {entry["link_group"] for entry in linked_entries} == {0}
@@ -902,7 +903,7 @@ def test_manager_repeated_tool_dirty_event_defers_document_metadata_until_idle(
             lambda uid, modified: node_modified_calls.append((uid, modified)),
         )
 
-        manager._note_interaction_activity()
+        manager._interaction_gate.note_activity()
         assert manager._workspace_controller._mark_workspace_dirty(uid="n1", **dirty_kw)
         assert not manager._workspace_controller._mark_workspace_dirty(
             uid="n1", **dirty_kw
@@ -1021,7 +1022,6 @@ def test_manager_workspace_window_title_sets_file_path_for_close(
 
 
 def test_workspace_controller_helper_branch_edges(
-    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -1055,49 +1055,6 @@ def test_workspace_controller_helper_branch_edges(
             )
             is None
         )
-
-        calls: list[str] = []
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                controller, "_dirty_workspace_save_choice", lambda _message: "cancel"
-            )
-            assert not controller._run_after_dirty_workspace_saved_or_discarded(
-                "action", lambda: calls.append("cancel") or True
-            )
-            patch.setattr(
-                controller, "_dirty_workspace_save_choice", lambda _message: "clean"
-            )
-            assert controller._run_after_dirty_workspace_saved_or_discarded(
-                "action", lambda: calls.append("clean") or True
-            )
-            patch.setattr(
-                controller, "_dirty_workspace_save_choice", lambda _message: "discard"
-            )
-            assert not controller._run_after_dirty_workspace_saved_or_discarded(
-                "action", lambda: calls.append("discard") or False
-            )
-
-        callbacks: list[Callable[[bool], None]] = []
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                controller, "_dirty_workspace_save_choice", lambda _message: "save"
-            )
-            patch.setattr(
-                controller,
-                "save",
-                lambda *, native=True, on_finished=None: (
-                    callbacks.append(typing.cast("Callable[[bool], None]", on_finished))
-                    or True
-                ),
-            )
-            clean_property = property(lambda _m: False)
-            patch.setattr(type(manager), "is_workspace_modified", clean_property)
-            assert controller._run_after_dirty_workspace_saved_or_discarded(
-                "action", lambda: calls.append("saved") or True
-            )
-            callbacks[0](True)
-
-        assert calls == ["clean", "discard", "saved"]
 
 
 def test_manager_action_and_modelview_helper_branch_edges(
@@ -1198,8 +1155,6 @@ def test_manager_action_and_modelview_helper_branch_edges(
         assert model._decode_mime(
             mime_payload({"parent_id": None, "rows": [2, 0]})
         ) == {"parent_id": None, "rows": [0, 2]}
-        assert model._contiguous_runs([]) == []
-        assert model._contiguous_runs([2, 3, 4, 7, 8]) == [(2, 3), (7, 2)]
 
         assert not model.canDropMimeData(
             None,
@@ -1351,12 +1306,12 @@ def test_choose_from_workspace_manifest_dialog_selected_paths(qtbot) -> None:
     qtbot.addWidget(dialog)
 
     assert dialog._tree_widget.topLevelItemCount() == 3
-    assert dialog._tree_widget.topLevelItem(0).text(0) == "7: Root A"
-    assert dialog.item_for_path("0/childtools/profile") is not None
-    root_item = dialog.item_for_path("0")
-    assert root_item is not None
-    child_item = dialog.item_for_path("0/childtools/profile")
-    assert child_item is not None
+    root_item = dialog._tree_widget.topLevelItem(0)
+    assert root_item.text(0) == "7: Root A"
+    assert (
+        root_item.child(0).data(0, QtCore.Qt.ItemDataRole.UserRole)
+        == "0/childtools/profile"
+    )
     dialog._uncheck_children()
 
     assert dialog.selected_paths() == {"0", "1"}
@@ -1399,6 +1354,7 @@ def test_manager_open_recent_menu_state_labels_and_clear(
 
 def test_manager_recent_workspaces_dedupe_move_to_top_and_cap(
     tmp_path,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -1409,20 +1365,23 @@ def test_manager_recent_workspaces_dedupe_move_to_top_and_cap(
         path.touch()
 
     with manager_context() as manager:
+        controller = manager._workspace_controller
         for path in paths:
-            manager._workspace_controller._record_recent_workspace(path)
+            controller._record_recent_workspace(path)
 
-        assert manager._workspace_controller._recent_workspace_paths() == [
-            path.resolve() for path in reversed(paths[2:])
-        ]
+        expected = [path.resolve() for path in reversed(paths[2:])]
+        assert controller._recent_workspace_paths() == expected
+        previous = expected.pop()
+        controller._record_recent_workspace(previous)
+        assert controller._recent_workspace_paths() == [previous, *expected]
 
-        manager._workspace_controller._record_recent_workspace(paths[6])
+        def unexpected(*args, **kwargs):
+            raise AssertionError("Saving again inspected other recent files")
 
-        assert manager._workspace_controller._recent_workspace_paths() == [
-            paths[6].resolve(),
-            *(path.resolve() for path in reversed(paths[7:])),
-            *(path.resolve() for path in reversed(paths[2:6])),
-        ]
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "_normalize_recent_workspace_paths", unexpected)
+            controller._record_recent_workspace(previous)
+        assert controller._recent_workspace_paths() == [previous, *expected]
 
 
 def test_manager_recent_workspace_normalization_and_settings(
@@ -2710,7 +2669,16 @@ def test_manager_workspace_roundtrip_preserves_controls_visibility(
         assert not manager.is_workspace_modified
 
 
+def _reopen_tool_workspace(manager, path: pathlib.Path) -> None:
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+
+
 def test_manager_workspace_roundtrip_goldtool_child(
+    tmp_path: pathlib.Path,
     qtbot,
     monkeypatch,
     gold,
@@ -2737,20 +2705,7 @@ def test_manager_workspace_roundtrip_goldtool_child(
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
         output_uid = child_node._childtool_indices[0]
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        assert (
-            tree[f"0/childtools/{child_uid}/tool"].attrs["manager_node_uid"]
-            == child_uid
-        )
-
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         loaded_root = manager._tool_graph.root_wrappers[0]
         assert loaded_root._childtool_indices == [child_uid]
@@ -2777,6 +2732,7 @@ def test_manager_workspace_roundtrip_goldtool_child(
 
 
 def test_manager_workspace_roundtrip_dtool_child(
+    tmp_path: pathlib.Path,
     qtbot,
     monkeypatch,
     test_data,
@@ -2810,20 +2766,7 @@ def test_manager_workspace_roundtrip_dtool_child(
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
         output_uid = child_node._childtool_indices[0]
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        assert (
-            tree[f"0/childtools/{child_uid}/tool"].attrs["manager_node_uid"]
-            == child_uid
-        )
-
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         loaded_root = manager._tool_graph.root_wrappers[0]
         assert loaded_root._childtool_indices == [child_uid]
@@ -2850,6 +2793,7 @@ def test_manager_workspace_roundtrip_dtool_child(
 
 
 def test_manager_workspace_roundtrip_fit1d_child(
+    tmp_path: pathlib.Path,
     qtbot,
     exp_decay_model,
     manager_context: Callable[
@@ -2883,15 +2827,7 @@ def test_manager_workspace_roundtrip_fit1d_child(
         expected_fit_ds = child._last_result_ds.copy(deep=True)
         expected_status = child.tool_status.model_dump()
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         loaded_child = manager.get_childtool(child_uid)
         assert isinstance(loaded_child, Fit1DTool)
@@ -2910,6 +2846,7 @@ def test_manager_workspace_roundtrip_fit1d_child(
 
 
 def test_manager_workspace_roundtrip_weighted_ftool_preserves_both_input_uids(
+    tmp_path: pathlib.Path,
     qtbot,
     test_data,
     manager_context: Callable[
@@ -2937,15 +2874,7 @@ def test_manager_workspace_roundtrip_weighted_ftool_preserves_both_input_uids(
         child_uid = manager.open_weighted_ftool(data_node.uid, uncertainty_node.uid)
 
         assert child_uid is not None
-        tree = manager._workspace_controller.saving._to_datatree()
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
         loaded_child = manager.get_childtool(child_uid)
         assert isinstance(loaded_child, (Fit1DTool, Fit2DTool))
@@ -2960,6 +2889,7 @@ def test_manager_workspace_roundtrip_weighted_ftool_preserves_both_input_uids(
 
 
 def test_manager_workspace_roundtrip_fit2d_child(
+    tmp_path: pathlib.Path,
     qtbot,
     exp_decay_model,
     manager_context: Callable[
@@ -2999,15 +2929,7 @@ def test_manager_workspace_roundtrip_fit2d_child(
         ]
         expected_status = child.tool_status.model_dump()
 
-        tree = manager._workspace_controller.saving._to_datatree()
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
+        _reopen_tool_workspace(manager, tmp_path / "tools.itws")
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         loaded_child = manager.get_childtool(child_uid)
         assert isinstance(loaded_child, Fit2DTool)
@@ -3101,7 +3023,6 @@ def test_manager_workspace_roundtrip_fit2d_child_with_spaced_axis(
 
 def test_manager_workspace_roundtrip_recursive_nested_imagetools(
     qtbot,
-    accept_dialog,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -3120,21 +3041,11 @@ def test_manager_workspace_roundtrip_recursive_nested_imagetools(
         itool(data, link=False, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
-        def _nest_average(dialog) -> None:
-            dialog.dim_checks["x"].setChecked(True)
-            set_transform_launch_mode(dialog, "nest")
-
-        accept_dialog(manager.get_imagetool(0).mnb._average, pre_call=_nest_average)
-
-        root_wrapper = manager._tool_graph.root_wrappers[0]
-        qtbot.wait_until(
-            lambda: len(root_wrapper._childtool_indices) == 1, timeout=5000
-        )
-        child_uid = root_wrapper._childtool_indices[0]
+        # Schema 3 stores the live parent binding on the child, outside the graph.
+        child_spec = public_data(QSelAggregationOperation(dims=("x",)))
+        child_tool = itool(data.qsel.mean("x"), manager=False, execute=False)
+        child_uid = manager.add_imagetool_child(child_tool, 0, source_spec=child_spec)
         child_node = manager._child_node(child_uid)
-        child_spec = child_node.source_spec
-
-        child_tool = manager.get_imagetool(child_uid)
         child_tool.slicer_area.images[0].open_in_dtool()
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
         tool_uid = child_node._childtool_indices[0]
@@ -3161,9 +3072,7 @@ def test_manager_workspace_roundtrip_recursive_nested_imagetools(
 
             loaded = workspace_arrays.open_workspace_datatree(filename, chunks="auto")
             try:
-                assert manager._workspace_controller.loading._is_datatree_workspace(
-                    loaded
-                )
+                assert workspace_format._has_workspace_marker(loaded.attrs)
                 assert loaded.attrs["imagetool_workspace_schema_version"] == 3
                 for node in loaded.values():
                     manager._workspace_controller.loading._load_workspace_node(

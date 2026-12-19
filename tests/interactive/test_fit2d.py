@@ -25,6 +25,8 @@ from qtpy import PYSIDE6, QtCore, QtWidgets
 
 import erlab
 import erlab.interactive._fit2d as fit2d_module
+from erlab._provenance._model import ScriptInput, parse_tool_provenance_spec, script
+from erlab._provenance._operations import ModelFitOperation, ScriptCodeOperation
 from erlab.interactive import _fit1d as fit1d_module
 from erlab.interactive._code_trust import (
     create_entry,
@@ -36,11 +38,6 @@ from erlab.interactive._code_trust._api import _document_trust_after_save
 from erlab.interactive._code_trust._payloads import store_code_payload_entries
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
-from erlab.interactive.imagetool._provenance._model import ScriptInput, script
-from erlab.interactive.imagetool._provenance._operations import (
-    ModelFitOperation,
-    ScriptCodeOperation,
-)
 from tests._qt_helpers import signal_receiver_count
 
 
@@ -1553,7 +1550,7 @@ def test_fit2d_run_fit(qtbot, exp_decay_model, monkeypatch) -> None:
     assert not warnings
     assert not errors
 
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert "modelfit" in code
     assert ".isel(" in code
 
@@ -1615,14 +1612,14 @@ def test_fit2d_weighted_fit_broadcasts_uncertainty(
         "sigma": uncertainty,
         "xr": xr,
     }
-    exec(win._copy_code_full(), unnormalized_namespace)  # noqa: S102
+    exec(win.copy_code(), unnormalized_namespace)  # noqa: S102
     unnormalized_replay = unnormalized_namespace["result"]
     for result in unnormalized_replay.modelfit_results.compute().values:
         np.testing.assert_allclose(result.weights, 1.0 / uncertainty.values)
 
     win.normalize_check.setChecked(True)
     namespace = dict(unnormalized_namespace)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert "input_uncertainty" not in code
     exec(code, namespace)  # noqa: S102
     replayed = namespace["result"]
@@ -2106,6 +2103,44 @@ def test_fit2d_active_fit_locks_inputs_and_rejects_slice_change(
     assert win.parameters_group.isEnabled()
     assert win.current_param_group.isEnabled()
     assert win.index_group.isEnabled()
+
+
+@pytest.mark.parametrize("changed", ["data", "uncertainty"])
+def test_fit2d_rejects_result_after_input_rebinding(
+    qtbot, monkeypatch, changed
+) -> None:
+    scan = _make_2d_data()
+    tool = erlab.interactive.ftool(
+        scan,
+        uncertainty=xr.ones_like(scan),
+        uncertainty_name="uncertainty",
+        execute=False,
+    )
+    qtbot.addWidget(tool)
+    inputs = tuple(
+        ScriptInput(name=name, revision_id=name) for name in ("data", "uncertainty")
+    )
+    tool.set_script_inputs(inputs, primary_input="data")
+    monkeypatch.setattr(threading.Thread, "start", lambda _thread: None)
+    assert tool._run_fit()
+    thread = tool._fit_thread
+    submitted = tool._fit_worker_callbacks[thread].job
+    assert tool._fit_job_is_current(submitted)
+    tool.set_script_inputs(
+        tuple(
+            item.model_copy(update={"revision_id": "replacement"})
+            if item.name == changed
+            else item
+            for item in inputs
+        ),
+        primary_input="data",
+    )
+    assert not tool._fit_job_is_current(submitted)
+    thread._outcome = fit1d_module._FitWorkerOutcome(
+        "success", result=_fit_result_dataset(tool._params)
+    )
+    tool._finalize_fit_thread(thread)
+    assert all(ds is None for ds in tool._result_ds_full)
 
 
 def test_fit2d_apply_inputs_auto_refit_after_waiting_cancelled_thread(
@@ -2874,7 +2909,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(win._copy_code_full(), namespace)  # noqa: S102
+    exec(win.copy_code(), namespace)  # noqa: S102
     xr.testing.assert_identical(
         namespace["result"].modelfit_weights,
         weighted_fit_ds.modelfit_weights,
@@ -2900,7 +2935,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(win._copy_code_full(), normalized_namespace)  # noqa: S102
+    exec(win.copy_code(), normalized_namespace)  # noqa: S102
     for idx, result in enumerate(
         normalized_namespace["result"].modelfit_results.compute().values
     ):
@@ -2945,7 +2980,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(y_weighted._copy_code_full(), y_weighted_namespace)  # noqa: S102
+    exec(y_weighted.copy_code(), y_weighted_namespace)  # noqa: S102
     xr.testing.assert_identical(
         y_weighted_namespace["result"].modelfit_weights,
         y_weighted_fit_ds.modelfit_weights.isel(y=slice(1, 3)),
@@ -2995,7 +3030,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "crop_weights": crop_weights,
         "xr": xr,
     }
-    exec(cropped._copy_code_full(), cropped_namespace)  # noqa: S102
+    exec(cropped.copy_code(), cropped_namespace)  # noqa: S102
     xr.testing.assert_identical(
         cropped_namespace["result"].modelfit_weights,
         crop_weights.sel(x=slice(-0.5, 0.5)).rename("modelfit_weights"),
@@ -4217,7 +4252,7 @@ def test_fit2d_refit_after_peak_shape_change(qtbot, monkeypatch, operation) -> N
     # exact seed for every slice so both executions have identical inputs.
     seed_params = tool._params.copy()
     tool._params_full = [seed_params.copy() for _ in tool._params_full]
-    code = tool._copy_code_full()
+    code = tool.copy_code()
     namespace = _exec_generated_code(
         code, data=data, erlab=erlab, era=erlab.analysis, np=np, xr=xr, lmfit=lmfit
     )
@@ -4481,7 +4516,7 @@ def test_fit2d_saved_custom_model_accepts_original_and_copies_code(qtbot, kind) 
     assert tool._build_full_copy_prelude(warn=False)
     seed = tool._params.copy()
     tool._params_full = [seed.copy() for _ in range(2)]
-    code = tool._copy_code_full()
+    code = tool.copy_code()
     namespace = _exec_generated_code(code, saved=decoded, model=model, np=np, xr=xr)
     expected = data.xlm.modelfit(
         "x",
@@ -4704,7 +4739,7 @@ def test_fit2d_mixed_slice_ranges_copy_and_output_provenance(
     assert current_spec is not None
     current_code = current_spec.display_code()
     assert current_code is not None
-    copied_code = win._copy_code_full()
+    copied_code = win.copy_code()
     assert copied_code
 
     for code in (current_code, copied_code):
@@ -4750,7 +4785,7 @@ def test_fit2d_mixed_slice_ranges_copy_and_output_provenance(
         "era": erlab.analysis,
         "xr": xr,
     }
-    exec(win._copy_code_full(), namespace)  # noqa: S102
+    exec(win.copy_code(), namespace)  # noqa: S102
     xr.testing.assert_identical(
         namespace["result"].modelfit_weights,
         direct_weights.rename("modelfit_weights"),
@@ -4923,7 +4958,7 @@ def test_fit2d_copy_code_full_inconsistent_expr_warning(qtbot, monkeypatch) -> N
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 
@@ -4945,7 +4980,7 @@ def test_fit2d_copy_code_full_missing_fit_warning(qtbot, monkeypatch) -> None:
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 
@@ -4973,7 +5008,7 @@ def test_fit2d_copy_code_full_inconsistent_params_warning(qtbot, monkeypatch) ->
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 
@@ -5232,7 +5267,8 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert weighted_fit_values_spec.active_name == "parameter_values"
     assert isinstance(values_spec.operations[-1], ModelFitOperation)
     assert isinstance(stderr_spec.operations[-1], ModelFitOperation)
-    assert isinstance(weighted_fit_values_spec.operations[-1], ScriptCodeOperation)
+    assert isinstance(weighted_fit_values_spec.operations[-1], ModelFitOperation)
+    assert weighted_fit_values_spec.operations[-1].output == "value_valid_stderr"
 
     values_code = values_spec.display_code()
     stderr_code = stderr_spec.display_code()
@@ -5240,10 +5276,10 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert values_code is not None
     assert stderr_code is not None
     assert weighted_fit_values_code is not None
-    assert ".modelfit_coefficients.sel(" in values_code
-    assert ".modelfit_stderr.sel(" in stderr_code
-    assert "param='p0_center'" in values_code
-    assert "param='p0_center'" in stderr_code
+    assert "era.fit.fit_parameter(" in values_code
+    assert "output='stderr'" in stderr_code
+    assert "parameter='p0_center'" in values_code
+    assert "parameter='p0_center'" in stderr_code
     assert "fit_data = " in values_code
     assert "fit_data = " in stderr_code
     assert "_itool_replay_" not in values_code
@@ -5290,8 +5326,8 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert bound_values_spec is not None
     bound_values_code = bound_values_spec.display_code()
     assert bound_values_code is not None
-    assert "param='p0_center'" in bound_values_code
-    assert "param='p0_width'" not in bound_values_code
+    assert "parameter='p0_center'" in bound_values_code
+    assert "parameter='p0_width'" not in bound_values_code
 
     win._set_uncertainty(xr.ones_like(win._data_full))
     assert win.output_imagetool_provenance(values_output_id, values) is None
@@ -5655,6 +5691,95 @@ def test_fit2d_parameter_output_provenance_preserves_standalone_data_name(
     xr.testing.assert_allclose(actual, values)
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+@pytest.mark.parametrize("stack", [False, True], ids=["fit1d", "fit2d"])
+def test_refit_after_update_records_replacement_for_curves_and_parameters(
+    qtbot, stack
+) -> None:
+    x = np.linspace(-1.0, 1.0, 21)
+    scan = xr.DataArray(
+        np.stack([1 + x + 0.1 * x**2, 2 + 3 * x + 0.01 * x**2]),
+        coords={"scan": [0.0, 1.0], "x": x},
+    )
+    if not stack:
+        scan = scan.isel(scan=0, drop=True)
+    model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    tool = erlab.interactive.ftool(scan, model=model, data_name="data", execute=False)
+    qtbot.addWidget(tool)
+    original = ScriptInput(name="data", revision_id="original")
+    replacement = ScriptInput(name="data", revision_id="replacement")
+    tool.set_script_inputs((original,), primary_input="data")
+    tool.refit_on_source_update_check.setChecked(True)
+    if stack:
+        tool._set_current_index(0)
+        tool.y_max_spin.setValue(0)
+    assert tool._run_fit()
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+
+    updated = scan * 3
+    assert tool._apply_inputs({"data": updated}, (replacement,)) is False
+    assert tool.script_inputs == (original,)
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    assert tool.script_inputs == (replacement,)
+    curve = parse_tool_provenance_spec(
+        tool.figure_fit_source_snapshot().provenance_spec
+    )
+    assert curve.script_inputs == (replacement,)
+    if stack:
+        preview = tool._graph_preview()
+        assert preview.spec is not None
+        assert preview.spec.script_inputs == (replacement,)
+        code = preview.spec.display_code()
+        replay = _exec_generated_code(code, data=updated)["fit_parameters"]
+        xr.testing.assert_allclose(replay, preview.data)
+        np.testing.assert_allclose(
+            erlab.analysis.fit.select_parameter(replay, "c1"), [3.0]
+        )
+
+
+def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None:
+    data = _make_2d_data().drop_vars("y")
+    model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    tool = erlab.interactive.ftool(data, model=model, data_name="scan", execute=False)
+    qtbot.addWidget(tool)
+    tool.y_min_spin.setValue(1)
+    tool.nfev_spin.setValue(8)
+    tool.normalize_check.setChecked(True)
+    with xr.set_options(keep_attrs=False):
+        for index in (1, 2):
+            tool._set_current_index(index)
+            tool._params["c0"].set(value=2.0 + index * 1e-8)
+            assert tool._run_fit()
+            qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    tool.normalize_check.setChecked(False)
+    tool.nfev_spin.setValue(100)
+    tool._params["c0"].set(value=8.0)
+    preview = tool._graph_preview()
+    table, spec = preview.data, preview.spec
+    assert preview.settings.as_dict()["keep_attrs"] is False
+    assert spec is not None
+    fit = spec.operations[-1]
+    assert isinstance(fit, ModelFitOperation)
+    assert fit.parameter is None
+    assert fit.parameters["c0"].value == (2.00000001, 2.00000002)
+    assert fit.normalize
+    assert fit.max_nfev == 8
+    np.testing.assert_array_equal(table.y, [1, 2])
+    replay = _exec_generated_code(spec.display_code(), scan=data)["fit_parameters"]
+    xr.testing.assert_allclose(replay, table)
+
+    # A new fit of just one curve uses different settings. There is no
+    # single model_fit operation that can reproduce both accepted results.
+    assert tool._run_fit()
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    mixed = tool._graph_preview()
+    assert mixed.spec is None
+    xr.testing.assert_identical(
+        erlab.analysis.fit.select_parameter(mixed.data, "c0"),
+        tool._param_plot_dataarray("c0"),
+    )
+
+
 def test_fit2d_expression_model_parameter_output_provenance_executes(qtbot) -> None:
     x = np.linspace(-1.0, 1.0, 11)
     y = np.arange(3)
@@ -5801,6 +5926,8 @@ class _FakeFigureManager:
     ) -> None:
         self._managed = managed
         self._figure_workflows = self
+        self._tool_graph = self
+        self.outputs: dict[str, str] = {}
         self._figure_return = figure_return
         self._weighted_ftool_return = weighted_ftool_return
         self.parameter_figure_calls: list[tuple[Fit2DTool, str]] = []
@@ -5809,6 +5936,10 @@ class _FakeFigureManager:
 
     def _node_uid_from_window(self, widget) -> str | None:
         return "ftool" if widget is self._managed else None
+
+    def output_target(self, parent_uid: str, output_id: str) -> str | None:
+        assert parent_uid == "ftool"
+        return self.outputs.get(output_id)
 
     def add_fit_parameters_to_figure(
         self, tool: Fit2DTool, *, parameter: str
@@ -6127,13 +6258,7 @@ def test_fit2d_param_plot_open_parameter_values_does_not_launch_on_output_failur
         values_output_id = win._parameter_output_id(
             Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT, "p0_center"
         )
-        monkeypatch.setattr(
-            win,
-            "_output_imagetool_target",
-            lambda output_id: (
-                "values_target" if output_id == values_output_id else None
-            ),
-        )
+        manager.outputs[values_output_id] = "values_target"
     monkeypatch.setattr(win, "_parameter_output_target", _target_stub)
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -6195,39 +6320,12 @@ def test_fit2d_param_plot_open_parameter_values_cleans_up_failed_launch(
             else "stderr_target"
         ),
     )
-    output_ids = {
-        output: win._parameter_output_id(output, param_name)
-        for output in (
-            Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT,
-            Fit2DTool.Output.PARAMETER_STDERR,
-        )
-    }
-    monkeypatch.setattr(
-        win,
-        "_output_imagetool_target",
-        lambda output_id: (
-            "preexisting"
-            if any(output_id == output_ids[output] for output in preexisting)
-            else None
-        ),
-    )
-    cleared_output_ids: list[str] = []
-    monkeypatch.setattr(
-        win, "_clear_output_imagetool_target", cleared_output_ids.append
-    )
-
+    for output in preexisting:
+        manager.outputs[win._parameter_output_id(output, param_name)] = "preexisting"
     win.param_plot._open_parameter_values_in_ftool()
 
     assert manager.weighted_ftool_calls == [("values_target", "stderr_target")]
     assert manager.remove_calls == expected_removals
-    assert cleared_output_ids == [
-        output_ids[
-            Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
-            if target == "values_target"
-            else Fit2DTool.Output.PARAMETER_STDERR
-        ]
-        for target in expected_removals
-    ]
 
 
 def test_fit2d_param_plot_add_to_figure_requires_manager(qtbot, monkeypatch) -> None:

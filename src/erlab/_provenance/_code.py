@@ -8,15 +8,32 @@ import math
 import symtable
 import typing
 from collections import Counter
-from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 import numpy as np
 
-import erlab.utils._code
 import erlab.utils.misc
 
 if typing.TYPE_CHECKING:
     import types
+
+_REPLAY_ALIASES = {
+    "era": "erlab.analysis",
+    "eri": "erlab.interactive",
+    "eplt": "erlab.plotting",
+}
+_REPLAY_FRAMEWORK_IMPORTS = {
+    "erlab": "import erlab",
+    "np": "import numpy as np",
+    "numpy": "import numpy",
+    "pathlib": "import pathlib",
+    "xr": "import xarray as xr",
+    "xarray": "import xarray",
+    **{
+        alias: f"import {target} as {alias}"
+        for alias, target in _REPLAY_ALIASES.items()
+    },
+}
 
 _LEGACY_NONUNIFORM_RESTORE_PATHS = {
     (
@@ -28,11 +45,15 @@ _LEGACY_NONUNIFORM_RESTORE_PATHS = {
 
 _SLICE_MARKER = "__erlab_slice__"
 
+_RANGE_MARKER = "__erlab_range__"
+
 _DATASET_MARKER = "__erlab_xarray_dataset__"
 
 _FIT_DATASET_MARKER = "__erlab_xarray_lmfit_dataset__"
 
 _DATAARRAY_MARKER = "__erlab_xarray_dataarray__"
+
+_NDARRAY_MARKER = "__erlab_ndarray__"
 
 _TUPLE_MARKER = "__erlab_tuple__"
 
@@ -107,7 +128,7 @@ def _provenance_value_code(value: typing.Any) -> str:
             f"complex({_provenance_value_code(float(value.real))}, "
             f"{_provenance_value_code(float(value.imag))})"
         )
-    if value is None or isinstance(value, (bool, int, str, bytes)):
+    if value is None or isinstance(value, (bool, int, str, bytes, range)):
         return repr(value)
     if isinstance(value, list):
         return "[" + ", ".join(_provenance_value_code(item) for item in value) + "]"
@@ -129,31 +150,6 @@ def _provenance_value_code(value: typing.Any) -> str:
             + "}"
         )
     raise TypeError(f"Cannot generate replay code for {type(value).__name__!r}")
-
-
-def _provenance_numeric_array_code(values: typing.Any) -> str:
-    values = np.asarray(values)
-    if (
-        values.ndim == 1
-        and np.issubdtype(values.dtype, np.number)
-        and not np.issubdtype(values.dtype, np.complexfloating)
-        and np.all(np.isfinite(values.astype(np.float64, copy=False)))
-    ):
-        return erlab.utils._code.format_1d_numeric_array_code(values)
-    return _provenance_value_code(values)
-
-
-def _format_selection_expr(
-    input_name: str, method: str, kwargs: Mapping[Hashable, typing.Any]
-) -> str:
-    if not kwargs:
-        return f"{input_name}.{method}()"
-    args = erlab.utils._code.format_kwargs(dict(kwargs))
-    return f"{input_name}.{method}({args})"
-
-
-def _format_selection_step(method: str, kwargs: Mapping[Hashable, typing.Any]) -> str:
-    return f"derived = {_format_selection_expr('derived', method, kwargs)}"
 
 
 def _validate_active_name(value: typing.Any) -> str | None:

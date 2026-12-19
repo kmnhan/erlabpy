@@ -32,6 +32,10 @@ The `%dtool` line magic (see {ref}`interactive-misc-magics`) provides the same e
 
 :::
 
+- If the input contains missing values, `dtool` replaces them with zero before
+  interpolation or smoothing. The original data stays unchanged. Check the
+  derivative near these points because a jump to zero can give a large signal.
+
 - The first section interpolates the data to a grid prior to smoothing.
 
 - The second section applies smoothing prior to differentiation.
@@ -39,10 +43,19 @@ The `%dtool` line magic (see {ref}`interactive-misc-magics`) provides the same e
 - In the third section, selecting different tabs will apply different methods.
   Each tab contains parameters relevant to the selected method.
 
-- Clicking the copy button will copy the code for differentiation to the clipboard.
+- {guilabel}`Copy code to clipboard` reproduces the preview, including each
+  smoothing pass. {guilabel}`Open in ImageTool` restores the axis order of the
+  original plot. The Manager includes this final transpose in
+  {guilabel}`Copy Full Code` for the result.
 
-- Both the smoothed data and the result can be opened in ImageTool from the right-click
-  menu of each plot, where it can be analyzed further or saved to disk. When `dtool`
-  was opened from an ImageTool in the manager, these ImageTool windows stay under
-  `dtool` in the manager tree and can be updated when the ImageTool that opened
-  `dtool` changes.
+## Comparing two derivative settings
+
+Open the result in ImageTool from a managed `dtool` window. Leave
+{guilabel}`Auto` off for the result and change the smoothing in `dtool`.
+The first window keeps its previous result and copied code. Select
+{guilabel}`Open in ImageTool` again and choose a new window to compare the
+two results. To apply the new settings to the first result, select its row
+in the Manager and use {guilabel}`Refresh`. Changing only the color limits
+does not change the calculation.
+
+You can also right-click either plot to open its data in ImageTool.

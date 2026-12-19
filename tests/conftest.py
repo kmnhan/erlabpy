@@ -392,6 +392,14 @@ def _isolate_qt_clipboard() -> Iterator[InMemoryClipboard]:
         reset_test_qt_clipboard()
 
 
+@pytest.fixture
+def reloadable_interactive_utils(monkeypatch):
+    """Keep reloads from replacing the Qt classes imported by other tests."""
+    monkeypatch.delattr(erlab.interactive, "utils")
+    monkeypatch.delitem(sys.modules, "erlab.interactive.utils")
+    return importlib.import_module("erlab.interactive.utils")
+
+
 @pytest.fixture(autouse=True)
 def _drain_deferred_qt_deletes_after_test() -> Iterator[None]:
     yield
@@ -584,13 +592,19 @@ def manager_context() -> Callable[
         imagetool_manager.PORT_WATCH = 0
         imagetool_manager_server.PORT = 0
         imagetool_manager_server.PORT_WATCH = 0
-        imagetool_manager._always_use_socket = use_socket
 
         _drain_qt_events()
         imagetool_manager.main(execute=False)
 
         try:
-            yield imagetool_manager._manager_instance
+            with pytest.MonkeyPatch.context() as patch:
+                if use_socket:
+                    patch.setattr(
+                        imagetool_manager_server,
+                        "_direct_manager_for_target",
+                        lambda _target: None,
+                    )
+                yield imagetool_manager._manager_instance
         finally:
             manager = imagetool_manager._manager_instance
             if manager is not None:
@@ -639,7 +653,6 @@ def manager_context() -> Callable[
                         time.sleep(0.01)
                 _drain_qt_events(iterations=3)
             imagetool_manager._manager_instance = None
-            imagetool_manager._always_use_socket = False
             imagetool_manager.PORT = original_port
             imagetool_manager.PORT_WATCH = original_port_watch
             imagetool_manager_server.PORT = original_server_port

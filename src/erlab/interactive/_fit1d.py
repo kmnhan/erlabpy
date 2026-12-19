@@ -26,6 +26,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab.analysis.fit._serialization as fit_serialization
 import erlab.interactive.utils
+from erlab.analysis.fit._parameter import _broadcast_uncertainty
 from erlab.interactive._code_trust import execution_capability_allows
 from erlab.interactive._fit_code_trust import (
     lmfit_expression_model_code_entries,
@@ -42,12 +43,12 @@ if typing.TYPE_CHECKING:
     import lmfit
     import varname
 
+    from erlab._provenance._model import ScriptInput, ToolProvenanceSpec
     from erlab.interactive._figurecomposer._fit_sources import (
         FigureFitParameterSourceSnapshot,
         FigureFitSourceSnapshot,
     )
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 else:
@@ -355,30 +356,7 @@ def _validate_uncertainty_input(
     """Validate an absolute standard-uncertainty input against fit data."""
     if uncertainty is None:
         return None
-    if not isinstance(uncertainty, xr.DataArray):
-        raise TypeError("`uncertainty` must be an xarray.DataArray")
-    if not np.issubdtype(uncertainty.dtype, np.number) or np.issubdtype(
-        uncertainty.dtype, np.complexfloating
-    ):
-        raise TypeError("`uncertainty` must contain real numeric values")
-    extra_dims = set(uncertainty.dims).difference(data.dims)
-    if extra_dims:
-        raise ValueError(
-            "`uncertainty` dimensions must be a subset of the data dimensions; "
-            f"unexpected dimensions: {sorted(map(str, extra_dims))}"
-        )
-    try:
-        aligned_data, aligned_uncertainty = xr.align(
-            data, uncertainty, join="exact", copy=False
-        )
-        broadcast_uncertainty = aligned_uncertainty.broadcast_like(
-            aligned_data
-        ).transpose(*aligned_data.dims)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(
-            "`uncertainty` must align exactly and broadcast to the shape of `data`"
-        ) from exc
-    _validate_uncertainty_values(aligned_data, broadcast_uncertainty)
+    _validate_uncertainty_values(data, _broadcast_uncertainty(data, uncertainty))
     return uncertainty
 
 
@@ -395,14 +373,6 @@ def _validate_uncertainty_values(
             "is finite"
         )
     return uncertainty_values
-
-
-def _broadcast_uncertainty(
-    data: xr.DataArray, uncertainty: xr.DataArray
-) -> xr.DataArray:
-    """Return uncertainty aligned and broadcast in data dimension order."""
-    _, aligned = xr.align(data, uncertainty, join="exact", copy=False)
-    return aligned.broadcast_like(data).transpose(*data.dims)
 
 
 def _validate_weights_input(
@@ -4318,31 +4288,6 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             if widget.isVisible():
                 widget.repaint()
 
-    def _fit_progress_paint_widgets(self) -> tuple[QtWidgets.QWidget, ...]:
-        widgets: list[QtWidgets.QWidget] = []
-        for candidate in (
-            self.elapsed_value,
-            self.nfev_out_value,
-            self.redchi_value,
-            self.rsq_value,
-            self.aic_value,
-            self.bic_value,
-            self.fit_multi_button,
-        ):
-            widget: object = candidate
-            if (
-                isinstance(widget, QtWidgets.QWidget)
-                and erlab.interactive.utils.qt_is_valid(widget)
-                and not any(widget is existing for existing in widgets)
-            ):
-                widgets.append(widget)
-        return tuple(widgets)
-
-    def _request_fit_progress_paint(self) -> None:
-        for widget in self._fit_progress_paint_widgets():
-            if widget.isVisible():
-                widget.repaint()
-
     def _fit_multi_sequence_active(self) -> bool:
         return self._fit_multi_total is not None
 
@@ -5386,9 +5331,19 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             module=f"{data_name}.xlm",
         )
 
+    @property
+    def _fit_script_inputs(self) -> tuple[ScriptInput, ...]:
+        """Return the revisions that supplied the data being fitted."""
+        # Refit after update starts the worker before the refresh commits.
+        pending = self._pending_input_transaction
+        return self._script_inputs if pending is None else pending.script_inputs
+
     def _figure_fit_provenance(self) -> ToolProvenanceSpec | None:
-        return self._resolve_script_provenance(
-            Fit1DTool.COPY_PROVENANCE, flush_deferred_restore=False
+        return self._build_script_provenance(
+            Fit1DTool.COPY_PROVENANCE,
+            data=None,
+            script_inputs=self._fit_script_inputs,
+            primary_input=self._primary_input,
         )
 
     def _capture_figure_fit_metadata(self, result_ds: xr.Dataset) -> None:

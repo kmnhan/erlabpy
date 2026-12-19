@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-import keyword
 import os
 import typing
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from numbers import Integral
 
 import numpy as np
@@ -14,13 +13,22 @@ import pydantic
 import xarray as xr
 
 import erlab
-from erlab.interactive.imagetool._provenance._code import (
+from erlab._provenance._calls import (
+    Arithmetic,
+    ArrayMethodOperation,
+    Call,
+    CallOperation,
+    InputRef,
+    NegatedInput,
+    Reduction,
+    TupleOutputOperation,
+)
+from erlab._provenance._code import (
     _DATASET_MARKER,
     _FIT_DATASET_MARKER,
-    _expression_receiver_code,
-    _provenance_value_code,
+    _MAPPING_MARKER,
 )
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     ConsoleCall,
     ConsoleOperationPattern,
     DerivationEntry,
@@ -29,6 +37,7 @@ from erlab.interactive.imagetool._provenance._model import (
     ProvenanceHashable,
     ProvenanceHashablePair,
     ProvenanceHashableTuple,
+    ProvenanceInt,
     ProvenanceIntMapping,
     ProvenanceMapping,
     ToolProvenanceOperation,
@@ -37,29 +46,250 @@ from erlab.interactive.imagetool._provenance._model import (
     _console_values_equal,
     _ensure_float_tuple,
     _format_derivation_value,
-    _is_identifier_string_mapping,
     decode_provenance_value,
     encode_provenance_value,
 )
+from erlab._provenance._operations._core import _FitOperation
 
 
-def _require_integer_mapping(value: typing.Any, *, field_name: str) -> typing.Any:
-    """Reject lossy integer coercion before provenance mapping normalization."""
-    decoded = decode_provenance_value(value)
-    if not isinstance(decoded, Mapping):
+class _ArrayOperator(CallOperation):
+    """Order operands for Python operators and NumPy universal functions."""
+
+    history_output_name: typing.ClassVar[str] = "derived"
+
+    scalar: (
+        pydantic.StrictBool | pydantic.StrictInt | pydantic.StrictFloat | complex | None
+    ) = None
+    scalar_dtype: str | None = None
+    reflected: pydantic.StrictBool = False
+
+    @classmethod
+    def _with_scalar(
+        cls, value: typing.Any, *, reflected: bool, **fields: typing.Any
+    ) -> typing.Self | None:
+        """Capture only scalars that round trip without a change in precision."""
+        dtype = None
+        if isinstance(value, np.generic):
+            if value.dtype.kind not in "biufc":
+                return None
+            dtype = value.dtype.name
+            value = value.item()
+        if type(value) not in (bool, int, float, complex):
+            return None
+        return cls(scalar=value, scalar_dtype=dtype, reflected=reflected, **fields)
+
+    def _is_unary(self) -> bool:
+        raise NotImplementedError
+
+    @pydantic.field_validator("scalar_dtype")
+    @classmethod
+    def _validate_dtype(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            dtype = np.dtype(value)
+        except TypeError as exc:
+            raise ValueError("Unknown scalar dtype") from exc
+        if dtype.kind not in "biufc" or dtype.name != value:
+            raise ValueError("Expected a numeric scalar dtype name")
         return value
-    if any(
-        isinstance(item, bool) or not isinstance(item, Integral)
-        for item in decoded.values()
-    ):
-        raise TypeError(f"{field_name} must be integers")
-    return value
+
+    @pydantic.model_validator(mode="after")
+    def _validate_operands(self) -> typing.Self:
+        if self.scalar is None:
+            if self.reflected or self.scalar_dtype is not None:
+                raise ValueError(
+                    "Only a scalar operand can have a dtype or be reflected"
+                )
+        elif self._is_unary():
+            raise ValueError("This operator does not accept a scalar operand")
+        self.invocation()  # Validate the operator and its arity on load.
+        return self
+
+    def input_slots(self) -> tuple[str, ...]:
+        return () if self._is_unary() or self.scalar is not None else ("other",)
+
+    def _operands(self) -> tuple[typing.Any, ...]:
+        primary = InputRef("data")
+        if self._is_unary():
+            return (primary,)
+        other = InputRef("other") if self.scalar is None else self.scalar
+        if self.scalar_dtype is not None:
+            other = np.dtype(self.scalar_dtype).type(other)
+        return (other, primary) if self.reflected else (primary, other)
+
+    def derivation_label(self) -> str:
+        return self.invocation().expression({"data": "data", "other": "other"})
 
 
-class ConcatOperation(ToolProvenanceOperation):
+class ArithmeticOperation(_ArrayOperator):
+    """Record a unary operator or a binary operator on arrays and numeric scalars."""
+
+    op: typing.Literal["arithmetic"] = "arithmetic"
+    symbol: str
+    unary: pydantic.StrictBool = False
+
+    @classmethod
+    def from_scalar(
+        cls, symbol: str, value: typing.Any, *, reflected: bool = False
+    ) -> typing.Self | None:
+        if symbol == "@":
+            return None
+        return cls._with_scalar(value, symbol=symbol, reflected=reflected)
+
+    def _is_unary(self) -> bool:
+        return self.unary
+
+    def invocation(self) -> Arithmetic:
+        if self.symbol == "@" and self.scalar is not None:
+            raise ValueError("Matrix multiplication requires two arrays")
+        return Arithmetic(self.symbol, *self._operands())
+
+
+class ClipOperation(CallOperation):
+    """Clip an array to scalar bounds."""
+
+    history_output_name: typing.ClassVar[str] = "derived"
+
+    op: typing.Literal["clip"] = "clip"
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            dataarray_method="clip",
+            fields=("min", "max"),
+            defaults={"min": None, "max": None, "keep_attrs": None},
+        ),
+    )
+    min: pydantic.StrictInt | pydantic.StrictFloat | None = None
+    max: pydantic.StrictInt | pydantic.StrictFloat | None = None
+    keep_attrs: pydantic.StrictBool | None = None
+
+    @pydantic.field_validator("min", "max", mode="before")
+    @classmethod
+    def _validate_bound(cls, value: typing.Any) -> typing.Any:
+        if value is not None and type(value) not in (int, float):
+            raise ValueError("Expected a Python numeric bound")
+        return value
+
+    def invocation(self) -> Call:
+        kwargs = self.model_dump(
+            include={"min", "max", "keep_attrs"}, exclude_none=True
+        )
+        return Call.method("clip", kwargs=kwargs)
+
+    def derivation_label(self) -> str:
+        return f"Clip({_format_derivation_value(self.invocation().kwargs)})"
+
+
+_UFUNCS: dict[str, np.ufunc] = {
+    func.__name__: func
+    for func in (
+        np.absolute,
+        np.negative,
+        np.positive,
+        np.sign,
+        np.square,
+        np.sqrt,
+        np.cbrt,
+        np.reciprocal,
+        np.exp,
+        np.exp2,
+        np.expm1,
+        np.log,
+        np.log2,
+        np.log10,
+        np.log1p,
+        np.sin,
+        np.cos,
+        np.tan,
+        np.arcsin,
+        np.arccos,
+        np.arctan,
+        np.sinh,
+        np.cosh,
+        np.tanh,
+        np.arcsinh,
+        np.arccosh,
+        np.arctanh,
+        np.deg2rad,
+        np.rad2deg,
+        np.floor,
+        np.ceil,
+        np.rint,
+        np.trunc,
+        np.conjugate,
+        np.isfinite,
+        np.isinf,
+        np.isnan,
+        np.logical_not,
+        np.invert,
+        np.add,
+        np.subtract,
+        np.multiply,
+        np.true_divide,
+        np.floor_divide,
+        np.power,
+        np.remainder,
+        np.equal,
+        np.not_equal,
+        np.less,
+        np.greater,
+        np.less_equal,
+        np.greater_equal,
+        np.bitwise_and,
+        np.bitwise_or,
+        np.bitwise_xor,
+        np.logical_and,
+        np.logical_or,
+        np.logical_xor,
+        np.maximum,
+        np.minimum,
+        np.fmax,
+        np.fmin,
+        np.hypot,
+        np.arctan2,
+    )
+}
+
+
+class UfuncOperation(_ArrayOperator):
+    """Preserve NumPy's ufunc dispatch, including xarray attribute handling."""
+
+    op: typing.Literal["ufunc"] = "ufunc"
+    name: str
+
+    @classmethod
+    def from_ufunc(cls, ufunc: np.ufunc) -> typing.Self | None:
+        if _UFUNCS.get(ufunc.__name__) is not ufunc:
+            return None
+        return cls(name=ufunc.__name__)
+
+    @classmethod
+    def from_scalar(
+        cls, ufunc: np.ufunc, value: typing.Any, *, reflected: bool = False
+    ) -> typing.Self | None:
+        if _UFUNCS.get(ufunc.__name__) is not ufunc or ufunc.nin != 2:
+            return None
+        return cls._with_scalar(value, name=ufunc.__name__, reflected=reflected)
+
+    @pydantic.field_validator("name")
+    @classmethod
+    def _validate_ufunc(cls, name: str) -> str:
+        if name not in _UFUNCS:
+            raise ValueError(f"Unsupported ufunc {name!r}")
+        return name
+
+    def _is_unary(self) -> bool:
+        return _UFUNCS[self.name].nin == 1
+
+    def invocation(self) -> Call:
+        return Call.function(_UFUNCS[self.name], args=self._operands())
+
+
+class ConcatOperation(CallOperation):
     """Concatenate the current array and ordered, separately bound input arrays."""
 
     op: typing.Literal["concat"] = "concat"
+    history_output_name: typing.ClassVar[str] = "derived"
     live_applicable: typing.ClassVar[bool] = False
     input_count: int = pydantic.Field(strict=True, ge=2)
     dim: str = pydantic.Field(strict=True, min_length=1)
@@ -93,41 +323,23 @@ class ConcatOperation(ToolProvenanceOperation):
     def input_slots(self) -> tuple[str, ...]:
         return tuple(f"other_{index}" for index in range(self.input_count - 1))
 
-    def apply_with_inputs(
-        self,
-        data: xr.DataArray,
-        inputs: Mapping[str, xr.DataArray],
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        del authorization
-        return xr.concat(
-            [data, *(inputs[slot] for slot in self.input_slots())], **self.kwargs
+    def invocation(self) -> Call:
+        slots = ("data", *self.input_slots())
+        return Call.function(
+            xr.concat, args=([InputRef(slot) for slot in slots],), kwargs=self.kwargs
         )
 
     def derivation_label(self) -> str:
         return f"Concatenate({_format_derivation_value(self.kwargs)})"
 
-    def expression_code_with_inputs(
-        self,
-        input_name: str,
-        inputs: Mapping[str, str],
-        *,
-        source_name: str | None = None,
-    ) -> str:
-        del source_name
-        input_names = [input_name, *(inputs[slot] for slot in self.input_slots())]
-        kwargs = ", ".join(
-            f"{name}={_provenance_value_code(value)}"
-            for name, value in self.kwargs.items()
-        )
-        return f"xr.concat([{', '.join(input_names)}], {kwargs})"
 
-
-class DenoiseOperation(ToolProvenanceOperation):
+class DenoiseOperation(CallOperation):
     """Record the inputs for machine learning denoising."""
 
+    history_output_name: typing.ClassVar[str] = "denoised"
+
     op: typing.Literal["denoise"] = "denoise"
+    batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
             target="erlab.analysis.image.ml._denoise.denoise",
@@ -181,27 +393,25 @@ class DenoiseOperation(ToolProvenanceOperation):
             kwargs["provider"] = self.provider
         return kwargs
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.image.ml.denoise(data, **self.kwargs)
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        from erlab.analysis.image.ml._denoise import _processing_grid
+
+        _processing_grid(data, self.along, self.resize)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.image.ml.denoise,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Denoise({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.image.ml.denoise,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.image.ml",
-            name="denoise",
-            remove_defaults=False,
-        )
 
-
-class RotateOperation(ToolProvenanceOperation):
+class RotateOperation(CallOperation):
     op: typing.Literal["rotate"] = "rotate"
+    history_output_name: typing.ClassVar[str] = "rotated"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -242,21 +452,15 @@ class RotateOperation(ToolProvenanceOperation):
             "order": self.order,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.transform.rotate(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.rotate,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Rotate({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.rotate,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.transform",
-        )
 
 
 ShiftMode = typing.Literal[
@@ -281,7 +485,7 @@ SHIFT_MODES: tuple[ShiftMode, ...] = (
 )
 
 
-class _BaseShiftOperation(ToolProvenanceOperation):
+class _BaseShiftOperation(CallOperation):
     """Common interpolation options for scalar and bound-input shifts."""
 
     batch_available: typing.ClassVar[bool] = False
@@ -314,8 +518,7 @@ class _BaseShiftOperation(ToolProvenanceOperation):
             "prefilter": self.prefilter,
         }
 
-    @property
-    def code_kwargs(self) -> dict[str, typing.Any]:
+    def _shift_call(self, shift: float | InputRef | NegatedInput) -> Call:
         kwargs: dict[str, typing.Any] = {"along": self.along}
         defaults = {
             "shift_coords": False,
@@ -329,16 +532,23 @@ class _BaseShiftOperation(ToolProvenanceOperation):
             value = getattr(self, name)
             if value != default:
                 kwargs[name] = value
-        if self.mode == "constant":
-            if not np.isnan(self.cval):
-                kwargs["cval"] = f"|{_provenance_value_code(self.cval)}|"
-        elif self.mode == "grid-constant" and (np.isnan(self.cval) or self.cval != 0.0):
-            kwargs["cval"] = f"|{_provenance_value_code(self.cval)}|"
-        return kwargs
+        # The public shift uses NaN for constant mode. SciPy uses zero
+        # for grid-constant mode when no fill value is supplied.
+        if (self.mode == "constant" and not np.isnan(self.cval)) or (
+            self.mode == "grid-constant" and self.cval != 0.0
+        ):
+            kwargs["cval"] = self.cval
+        return Call.function(
+            erlab.analysis.transform.shift,
+            args=(InputRef("data"), shift),
+            kwargs=kwargs,
+        )
 
 
 class ShiftOperation(_BaseShiftOperation):
     """Shift data by one recorded scalar value along one dimension."""
+
+    history_output_name: typing.ClassVar[str] = "shifted"
 
     op: typing.Literal["shift"] = "shift"
     shift: float
@@ -347,12 +557,8 @@ class ShiftOperation(_BaseShiftOperation):
     def effective_shift(self) -> float:
         return -self.shift if self.negate else self.shift
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.transform.shift(
-            data,
-            self.effective_shift,
-            **self.kwargs,
-        )
+    def invocation(self) -> Call:
+        return self._shift_call(self.effective_shift)
 
     def derivation_label(self) -> str:
         label_kwargs = {
@@ -362,129 +568,47 @@ class ShiftOperation(_BaseShiftOperation):
         }
         return f"Shift({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.shift,
-            [f"|{input_name}|", self.effective_shift],
-            self.code_kwargs,
-            module="era.transform",
-        )
-
 
 class ShiftFromInputOperation(_BaseShiftOperation):
     """Shift data by a separately recorded provenance input."""
 
     op: typing.Literal["shift_from_input"] = "shift_from_input"
+    history_output_name: typing.ClassVar[str] = "shifted"
     live_applicable: typing.ClassVar[bool] = False
 
     def input_slots(self) -> tuple[str, ...]:
         return ("shift",)
 
-    def apply_with_inputs(
-        self,
-        data: xr.DataArray,
-        inputs: Mapping[str, xr.DataArray],
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        del authorization
-        shift = inputs["shift"]
-        return erlab.analysis.transform.shift(
-            data,
-            -shift if self.negate else shift,
-            **self.kwargs,
-        )
+    def invocation(self) -> Call:
+        shift = NegatedInput("shift") if self.negate else InputRef("shift")
+        return self._shift_call(shift)
 
     def derivation_label(self) -> str:
         label_kwargs = {"shift": "input", "negate": self.negate, **self.kwargs}
         return f"Shift({_format_derivation_value(label_kwargs)})"
 
-    def expression_code_with_inputs(
-        self,
-        input_name: str,
-        inputs: Mapping[str, str],
-        *,
-        source_name: str | None = None,
-    ) -> str:
-        del source_name
-        shift_name = inputs["shift"]
-        shift_expression = f"-{shift_name}" if self.negate else shift_name
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.shift,
-            [f"|{input_name}|", f"|{shift_expression}|"],
-            self.code_kwargs,
-            module="era.transform",
-        )
 
-
-def _format_qsel_dims_arg(dims: ProvenanceHashableTuple) -> str:
-    return (
-        erlab.interactive.utils._parse_single_arg(dims[0])
-        if len(dims) == 1 and isinstance(dims[0], str)
-        else erlab.interactive.utils._parse_single_arg(dims)
-    )
-
-
-class AverageOperation(ToolProvenanceOperation):
-    op: typing.Literal["average"] = "average"
-    dims: ProvenanceHashableTuple
-
-    @classmethod
-    def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
-        if (
-            call.has_extra_tracked_inputs
-            or call.dataarray_method is not None
-            or call.accessor_path != ("qsel", "average")
-            or len(call.args) > 1
-        ):
-            return None
-        kwargs = dict(call.kwargs)
-        if call.args:
-            if "dim" in kwargs:
-                return None
-            dim = call.args[0]
-        else:
-            dim = kwargs.pop("dim", None)
-        if kwargs or dim is None:
-            return None
-        dims = (dim,) if isinstance(dim, str) or not isinstance(dim, Sequence) else dim
-        with contextlib.suppress(TypeError, ValueError, pydantic.ValidationError):
-            return cls(dims=typing.cast("tuple[Hashable, ...]", dims))
-        return None
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.qsel.mean(self.dims)
-
-    def derivation_label(self) -> str:
-        label_kwargs = {"dims": self.dims}
-        return f"Average({_format_derivation_value(label_kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        arg = _format_qsel_dims_arg(self.dims)
-        return f"{input_name}.qsel.mean({arg})"
-
-
-class QSelAggregationOperation(ToolProvenanceOperation):
+class QSelAggregationOperation(CallOperation):
     op: typing.Literal["qsel_aggregate"] = "qsel_aggregate"
+    history_output_name: typing.ClassVar[str] = "aggregated"
     batch_available: typing.ClassVar[bool] = True
     dims: ProvenanceHashableTuple
     func: typing.Literal["mean", "min", "max", "sum"] = "mean"
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
-        func = call.accessor_path[1] if len(call.accessor_path) == 2 else None
         if (
             call.has_extra_tracked_inputs
             or call.dataarray_method is not None
             or len(call.accessor_path) != 2
             or call.accessor_path[0] != "qsel"
-            or func not in {"mean", "min", "max", "sum"}
             or len(call.args) > 1
         ):
+            return None
+        func = call.accessor_path[1]
+        if func == "average":
+            func = "mean"
+        if func not in {"mean", "min", "max", "sum"}:
             return None
         kwargs = dict(call.kwargs)
         if call.args:
@@ -504,62 +628,31 @@ class QSelAggregationOperation(ToolProvenanceOperation):
             )
         return None
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return typing.cast("xr.DataArray", getattr(data.qsel, self.func)(self.dims))
+    def invocation(self) -> Call:
+        # A tuple-valued dimension must stay inside the sequence of dimensions.
+        dim = (
+            self.dims[0]
+            if len(self.dims) == 1 and isinstance(self.dims[0], str)
+            else self.dims
+        )
+        return Call.method(f"qsel.{self.func}", args=(dim,))
 
     def derivation_label(self) -> str:
         label_kwargs = {"dims": self.dims, "func": self.func}
         return f"Aggregate({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        arg = _format_qsel_dims_arg(self.dims)
-        return f"{input_name}.qsel.{self.func}({arg})"
 
-
-def _prepare_interpolation_source(
-    data: xr.DataArray, dimensions: Collection[Hashable]
-) -> xr.DataArray:
-    indexers: dict[Hashable, slice | np.ndarray] = {}
-    for dim in dimensions:
-        values = np.asarray(data[dim].values)
-        if values.ndim != 1:
-            raise ValueError("Input DataArray is not 1-D.")
-        if np.all(values[1:] > values[:-1]):
-            continue
-        if np.all(values[1:] < values[:-1]):
-            indexers[dim] = slice(None, None, -1)
-        else:
-            indexers[dim] = np.argsort(values, kind="stable")
-    return data.isel(indexers) if indexers else data
-
-
-def _interpolation_expression_code(
-    input_name: str,
-    coords: Mapping[Hashable, str],
-    method: str,
-) -> str:
-    input_name = _expression_receiver_code(input_name)
-    reserved = {"coords", "method", "assume_sorted", "kwargs"}
-    if _is_identifier_string_mapping(coords) and not reserved.intersection(coords):
-        coords_code = ", ".join(f"{dim}={value}" for dim, value in coords.items())
-    else:
-        coords_code = (
-            "{"
-            + ", ".join(
-                f"{erlab.interactive.utils._parse_single_arg(dim)}: {value}"
-                for dim, value in coords.items()
-            )
-            + "}"
-        )
-    method_code = erlab.interactive.utils._parse_single_arg(method)
-    return f"{input_name}.interp({coords_code}, method={method_code})"
-
-
-class InterpolationOperation(ToolProvenanceOperation):
+class InterpolationOperation(CallOperation):
     op: typing.Literal["interpolate"] = "interpolate"
+    history_output_name: typing.ClassVar[str] = "interpolated"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.interpolate.interp",
+            fields=("coords",),
+            defaults={"method": "linear"},
+        ),
+    )
     coords: ProvenanceMapping
     method: typing.Literal["linear", "nearest"] = "linear"
 
@@ -579,11 +672,9 @@ class InterpolationOperation(ToolProvenanceOperation):
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
-        if (
-            call.has_extra_tracked_inputs
-            or call.dataarray_method != "interp"
-            or call.accessor_path
-        ):
+        if call.dataarray_method != "interp":
+            return super().from_console_call(call)
+        if call.has_extra_tracked_inputs or call.accessor_path:
             return None
         kwargs = dict(call.kwargs)
         method = kwargs.pop("method", "linear")
@@ -602,6 +693,22 @@ class InterpolationOperation(ToolProvenanceOperation):
             return cls(coords=coords, method=method)
         return None
 
+    @pydantic.field_validator("coords", mode="before")
+    @classmethod
+    def _preserve_sequence_precision(cls, value: typing.Any) -> typing.Any:
+        # Preserve NumPy scalar types before ProvenanceMapping unwraps them.
+        if not isinstance(value, Mapping) or _MAPPING_MARKER in value:
+            return value
+        return {
+            dim: np.asarray(coord) if isinstance(coord, (list, tuple)) else coord
+            for dim, coord in value.items()
+        }
+
+    @staticmethod
+    def _decode_indexer(value: typing.Any) -> np.ndarray | xr.DataArray:
+        indexer = decode_provenance_value(value)
+        return indexer if isinstance(indexer, xr.DataArray) else np.asarray(indexer)
+
     @pydantic.field_validator("coords")
     @classmethod
     def _validate_coords(
@@ -609,40 +716,24 @@ class InterpolationOperation(ToolProvenanceOperation):
     ) -> dict[Hashable, typing.Any]:
         if not value:
             raise ValueError("Interpolation requires at least one coordinate.")
-        result = {}
+        result: dict[Hashable, typing.Any] = {}
         for dim, coord in value.items():
-            indexer = cls._decode_stored_field(coord)
+            indexer = cls._decode_indexer(coord)
             values = np.asarray(indexer)
-            if values.ndim != 1:
-                raise ValueError("Interpolation values must be one-dimensional.")
-            if not np.issubdtype(values.dtype, np.number) or np.issubdtype(
-                values.dtype, np.complexfloating
-            ):
-                raise TypeError("Interpolation values must be real numeric values.")
-            if values.size == 0 or not np.all(np.isfinite(values)):
-                raise ValueError("Interpolation values must be nonempty and finite.")
+            erlab.analysis.interpolate._validate_interpolation_coordinate(
+                values, dim, "target"
+            )
             result[dim] = (
-                encode_provenance_value(indexer.copy(deep=True))
-                if isinstance(indexer, xr.DataArray)
-                else values.tolist()
+                values.tolist()
+                if not isinstance(indexer, xr.DataArray)
+                and values.dtype in (np.float64, np.int64)
+                else encode_provenance_value(indexer)
             )
         return result
 
     @property
     def decoded_coords(self) -> dict[Hashable, np.ndarray | xr.DataArray]:
-        coords = {}
-        for dim, value in self.coords.items():
-            indexer = (
-                self._decode_stored_field(value)
-                if isinstance(value, Mapping)
-                else value
-            )
-            coords[dim] = (
-                indexer.copy(deep=True)
-                if isinstance(indexer, xr.DataArray)
-                else np.asarray(indexer)
-            )
-        return coords
+        return {dim: self._decode_indexer(value) for dim, value in self.coords.items()}
 
     @property
     def dim(self) -> Hashable:
@@ -656,44 +747,29 @@ class InterpolationOperation(ToolProvenanceOperation):
 
     @property
     def decoded_values(self) -> np.ndarray:
-        return np.asarray(self._decode_stored_field(self.values))
+        return np.asarray(self._decode_indexer(self.values))
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        coords = self.decoded_coords
-        return _prepare_interpolation_source(data, coords).interp(
-            coords,
-            method=self.method,
-            assume_sorted=True,
-        )
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.interpolate._validate_interpolation_source(data, self.coords)
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return _interpolation_expression_code(
-            input_name,
-            {
-                dim: (
-                    "xr.DataArray.from_dict("
-                    + _provenance_value_code(values.to_dict(data="list"))
-                    + ")"
-                    if isinstance(values, xr.DataArray)
-                    else erlab.interactive.utils.format_1d_numeric_array_code(values)
-                )
-                for dim, values in self.decoded_coords.items()
-            },
-            self.method,
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.interpolate.interp,
+            args=(InputRef("data"), self.decoded_coords),
+            kwargs={"method": self.method},
         )
 
     def derivation_label(self) -> str:
         label_kwargs = {
-            "coords": self.coords,
+            "coords": self.decoded_coords,
             "method": self.method,
         }
         return f"Interpolate({_format_derivation_value(label_kwargs)})"
 
 
-class InterpolationFromInputOperation(ToolProvenanceOperation):
+class InterpolationFromInputOperation(CallOperation):
     op: typing.Literal["interpolate_from_input"] = "interpolate_from_input"
+    history_output_name: typing.ClassVar[str] = "interpolated"
     live_applicable: typing.ClassVar[bool] = False
     dimensions: NullableProvenanceHashableTuple = None
     method: typing.Literal["linear", "nearest"] = "linear"
@@ -713,115 +789,44 @@ class InterpolationFromInputOperation(ToolProvenanceOperation):
     def target_dimensions(
         self, data: xr.DataArray, target: xr.DataArray
     ) -> tuple[Hashable, ...]:
-        if self.dimensions is not None:
-            return self.dimensions
-        return tuple(
-            dim
-            for dim in data.dims
-            if len(target.xindexes.get_all_coords(dim, errors="ignore")) == 1
+        return erlab.analysis.interpolate._target_dimensions(
+            data, target, self.dimensions
         )
 
     def validate_inputs(self, data: xr.DataArray, target: xr.DataArray) -> None:
-        dimensions = self.target_dimensions(data, target)
-        if not dimensions:
-            raise ValueError("The target has no matching dimension coordinates.")
-        for dim in dimensions:
-            if dim not in data.dims:
-                raise ValueError(f"The source dimension {dim!r} is not available.")
-            if dim not in target.dims or dim not in target.coords:
-                raise ValueError(
-                    f"The target dimension coordinate {dim!r} is not available."
-                )
-            for label, coord in (
-                ("source", data[dim]),
-                ("target", target.coords[dim]),
-            ):
-                values = np.asarray(coord.values)
-                if coord.dims != (dim,) or values.ndim != 1:
-                    raise ValueError(
-                        f"The {label} coordinate {dim!r} must be one-dimensional."
-                    )
-                if not np.issubdtype(values.dtype, np.number) or np.issubdtype(
-                    values.dtype, np.complexfloating
-                ):
-                    raise TypeError(
-                        f"The {label} coordinate {dim!r} must contain real numbers."
-                    )
-                if values.size == 0 or not np.all(np.isfinite(values)):
-                    raise ValueError(
-                        f"The {label} coordinate {dim!r} must be nonempty and finite."
-                    )
-                if label == "source" and np.unique(values).size != values.size:
-                    raise ValueError(
-                        f"The source coordinate {dim!r} values must be unique."
-                    )
-
-    def apply_with_inputs(
-        self,
-        data: xr.DataArray,
-        inputs: Mapping[str, xr.DataArray],
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        del authorization
-        target = inputs["target"]
-        self.validate_inputs(data, target)
-        data = _prepare_interpolation_source(data, self.target_dimensions(data, target))
-        if self.dimensions is None:
-            return data.interp_like(target, method=self.method, assume_sorted=True)
-        return data.interp(
-            {dim: target.coords[dim] for dim in self.dimensions},
-            method=self.method,
-            assume_sorted=True,
+        erlab.analysis.interpolate._validate_interp_like(
+            data, target, self.target_dimensions(data, target)
         )
 
-    def expression_code_with_inputs(
-        self,
-        input_name: str,
-        inputs: Mapping[str, str],
-        *,
-        source_name: str | None = None,
-    ) -> str:
-        del source_name
-        target_name = _expression_receiver_code(inputs["target"])
-        if self.dimensions is None:
-            method_code = erlab.interactive.utils._parse_single_arg(self.method)
-            return (
-                f"{_expression_receiver_code(input_name)}.interp_like("
-                f"{target_name}, method={method_code})"
-            )
-        coords: dict[Hashable, str] = {}
-        for dim in self.dimensions:
-            if (
-                isinstance(dim, str)
-                and dim.isidentifier()
-                and not keyword.iskeyword(dim)
-                and not dim.startswith("_")
-                and not hasattr(xr.DataArray, dim)
-            ):
-                coords[dim] = f"{target_name}.{dim}"
-            else:
-                dim_code = erlab.interactive.utils._parse_single_arg(dim)
-                coords[dim] = f"{target_name}.coords[{dim_code}]"
-        return _interpolation_expression_code(input_name, coords, self.method)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.interpolate.interp_like,
+            args=(InputRef("data"), InputRef("target")),
+            kwargs={"dimensions": self.dimensions, "method": self.method},
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"dimensions": self.dimensions, "method": self.method}
         return f"Interpolate Like({_format_derivation_value(label_kwargs)})"
 
 
-class UniformInterpolationOperation(ToolProvenanceOperation):
+class UniformInterpolationOperation(CallOperation):
     """Interpolate dimensions over their current coordinate bounds."""
 
+    history_output_name: typing.ClassVar[str] = "interpolated"
+
     op: typing.Literal["uniform_interpolation"] = "uniform_interpolation"
+    replay_intermediate_name: typing.ClassVar[str] = "processed_data"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.interpolate.interp_uniform",
+            fields=("sizes",),
+            defaults={"method": "linear"},
+        ),
+    )
     sizes: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
     method: typing.Literal["linear", "nearest"] = "linear"
-
-    @pydantic.field_validator("sizes", mode="before")
-    @classmethod
-    def _validate_integer_sizes(cls, value: typing.Any) -> typing.Any:
-        return _require_integer_mapping(value, field_name="interpolation sizes")
 
     @pydantic.model_validator(mode="after")
     def _validate_sizes(self) -> typing.Self:
@@ -831,56 +836,14 @@ class UniformInterpolationOperation(ToolProvenanceOperation):
             raise ValueError("uniform interpolation sizes must be positive integers")
         return self
 
-    @staticmethod
-    def _target_values(data: xr.DataArray, dim: Hashable, size: int) -> np.ndarray:
-        coord = np.asarray(data[dim].values)
-        if coord.ndim != 1 or coord.size == 0:
-            raise ValueError(
-                "uniform interpolation requires a nonempty 1D dimension coordinate"
-            )
-        if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
-            coord.dtype, np.complexfloating
-        ):
-            raise ValueError(
-                "uniform interpolation requires a real numeric dimension coordinate"
-            )
-        endpoints = coord.astype(np.float64, copy=False)[[0, -1]]
-        if not np.all(np.isfinite(endpoints)):
-            raise ValueError("uniform interpolation bounds must be finite")
-        return np.linspace(float(endpoints[0]), float(endpoints[1]), size)
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        erlab.analysis.interpolate._validate_interpolation_source(data, self.sizes)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return _prepare_interpolation_source(data, self.sizes).interp(
-            {
-                dim: self._target_values(data, dim, size)
-                for dim, size in self.sizes.items()
-            },
-            method=self.method,
-            assume_sorted=True,
-        )
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        target_lines = [
-            (
-                f"        {erlab.interactive.utils._parse_single_arg(dim)}: "
-                f"np.linspace(*{input_name}["
-                f"{erlab.interactive.utils._parse_single_arg(dim)}"
-                f"].values[[0, -1]], {size}),"
-            )
-            for dim, size in self.sizes.items()
-        ]
-        method_code = erlab.interactive.utils._parse_single_arg(self.method)
-        return "\n".join(
-            (
-                f"{input_name}.interp(",
-                "    {",
-                *target_lines,
-                "    },",
-                f"    method={method_code},",
-                ")",
-            )
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.interpolate.interp_uniform,
+            args=(InputRef("data"), self.sizes),
+            kwargs={"method": self.method},
         )
 
     def derivation_label(self) -> str:
@@ -890,12 +853,10 @@ class UniformInterpolationOperation(ToolProvenanceOperation):
         }
         return f"Interpolate Uniform Grid({_format_derivation_value(label_kwargs)})"
 
-    def preferred_replay_output_name(self) -> str:
-        return "processed_data"
 
-
-class LeadingEdgeOperation(ToolProvenanceOperation):
+class LeadingEdgeOperation(CallOperation):
     op: typing.Literal["leading_edge"] = "leading_edge"
+    history_output_name: typing.ClassVar[str] = "leading_edge"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -920,96 +881,87 @@ class LeadingEdgeOperation(ToolProvenanceOperation):
             "direction": self.direction,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.interpolate.leading_edge(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.interpolate.leading_edge,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Leading Edge({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.interpolate.leading_edge,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.interpolate",
-        )
 
-
-class DivideByCoordOperation(ToolProvenanceOperation):
+class DivideByCoordOperation(CallOperation):
     op: typing.Literal["divide_by_coord"] = "divide_by_coord"
+    history_output_name: typing.ClassVar[str] = "divided"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.divide_by_coord",
+            fields=("coord_name",),
+        ),
+    )
     coord_name: ProvenanceHashable
 
-    @staticmethod
-    def _raise_if_zero(coord: xr.DataArray) -> None:
-        if np.any(np.asarray(coord.values) == 0):
-            raise ValueError("Coordinate contains zero values and cannot be a divisor.")
-
-    def divisor_code(self, data_name: str) -> str:
-        if (
-            isinstance(self.coord_name, str)
-            and self.coord_name.isidentifier()
-            and not keyword.iskeyword(self.coord_name)
-            and not self.coord_name.startswith("_")
-            and not hasattr(xr.DataArray, self.coord_name)
-        ):
-            return f"{data_name}.{self.coord_name}"
-        coord_name = erlab.interactive.utils._parse_single_arg(self.coord_name)
-        return f"{data_name}.coords[{coord_name}]"
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        coord = data.coords[self.coord_name]
-        self._raise_if_zero(coord)
-        return (data / coord).rename(data.name)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.divide_by_coord,
+            args=(InputRef("data"), self.coord_name),
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"coord_name": self.coord_name}
         return f"Divide by Coordinate({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return f"{input_name} / {self.divisor_code(input_name)}"
 
-
-class GaussianFilterOperation(ToolProvenanceOperation):
+class GaussianFilterOperation(CallOperation):
     op: typing.Literal["gaussian_filter"] = "gaussian_filter"
+    history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.image.gaussian_filter",
+            fields=("sigma",),
+            ignored_defaults={
+                "order": 0,
+                "mode": "nearest",
+                "cval": 0.0,
+                "truncate": 4.0,
+                "radius": None,
+            },
+        ),
+    )
     sigma: ProvenanceFloatMapping = pydantic.Field(default_factory=dict)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.image.gaussian_filter(data, sigma=self.sigma)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.image.gaussian_filter,
+            args=(InputRef("data"),),
+            kwargs={"sigma": self.sigma},
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"sigma": self.sigma}
         return f"Gaussian Filter({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.image.gaussian_filter,
-            [f"|{input_name}|"],
-            {"sigma": self.sigma},
-            module="era.image",
-        )
 
-
-class BoxcarFilterOperation(ToolProvenanceOperation):
+class BoxcarFilterOperation(CallOperation):
     """Apply a coordinate-preserving boxcar filter along selected dimensions."""
 
     op: typing.Literal["boxcar_filter"] = "boxcar_filter"
+    history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.image.boxcar_filter",
+            fields=("size", "mode", "cval"),
+            defaults={"mode": "nearest", "cval": 0.0},
+        ),
+    )
     size: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
     mode: typing.Literal["reflect", "constant", "nearest", "mirror", "wrap"] = "nearest"
     cval: float = 0.0
-
-    @pydantic.field_validator("size", mode="before")
-    @classmethod
-    def _validate_integer_sizes(cls, value: typing.Any) -> typing.Any:
-        return _require_integer_mapping(value, field_name="boxcar filter sizes")
 
     @pydantic.model_validator(mode="after")
     def _validate_boxcar_filter(self) -> typing.Self:
@@ -1025,27 +977,24 @@ class BoxcarFilterOperation(ToolProvenanceOperation):
     def kwargs(self) -> dict[str, typing.Any]:
         return {"size": self.size, "mode": self.mode, "cval": self.cval}
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.image.boxcar_filter(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.image.boxcar_filter,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Boxcar Filter({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.image.boxcar_filter,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.image",
-        )
 
-
-class FillNaOperation(ToolProvenanceOperation):
+class FillNaOperation(ArrayMethodOperation):
     """Replace missing values with a scalar through the public xarray API."""
 
+    history_output_name: typing.ClassVar[str] = "derived"
+
     op: typing.Literal["fillna"] = "fillna"
+    method: typing.ClassVar[str] = "fillna"
     value: float = 0.0
 
     @pydantic.field_validator("value")
@@ -1055,16 +1004,11 @@ class FillNaOperation(ToolProvenanceOperation):
             raise ValueError("fill value must be finite")
         return value
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.fillna(self.value)
+    def arguments(self) -> tuple[float]:
+        return (self.value,)
 
     def derivation_label(self) -> str:
         return f"Fill missing values with {_format_derivation_value(self.value)}"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return f"{input_name}.fillna({_provenance_value_code(self.value)})"
 
 
 _IMAGE_DERIVATIVE_KWARGS: dict[str, frozenset[str]] = {
@@ -1076,10 +1020,13 @@ _IMAGE_DERIVATIVE_KWARGS: dict[str, frozenset[str]] = {
 }
 
 
-class ImageDerivativeOperation(ToolProvenanceOperation):
+class ImageDerivativeOperation(CallOperation):
     """Apply one of the public image-derivative functions."""
 
+    history_output_name: typing.ClassVar[str] = "result"
+
     op: typing.Literal["image_derivative"] = "image_derivative"
+    batch_available: typing.ClassVar[bool] = True
     method: typing.Literal[
         "diffn",
         "scaled_laplace",
@@ -1118,41 +1065,65 @@ class ImageDerivativeOperation(ToolProvenanceOperation):
             raise ValueError("a0 must be positive")
         return self
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        function = getattr(erlab.analysis.image, self.method)
-        kwargs = typing.cast("dict[str, typing.Any]", dict(self.kwargs))
-        result = function(data, **kwargs)
-        if not isinstance(result, xr.DataArray):  # pragma: no cover - validation guard.
-            raise TypeError(f"{self.method} did not return a DataArray")
-        return result
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        dims: tuple[Hashable, ...]
+        if self.method in {"diffn", "curvature1d"}:
+            axis = self.kwargs["coord" if self.method == "diffn" else "along"]
+            if axis not in data.dims:
+                raise ValueError(f"Derivative dimension {axis!r} is not available.")
+            dims = (axis,)
+            order = self.kwargs.get("order", 2)
+            # findiff uses order + 2 points for a one-sided difference at each
+            # of the first (order + 1) // 2 samples.
+            minimum = order + 1 + (order + 1) // 2
+        else:
+            if data.ndim < 2 or (self.method != "curvature" and data.ndim != 2):
+                raise ValueError(f"{self.method} requires a two-dimensional image.")
+            dims = data.dims[:2]
+            minimum = 2 if self.method == "minimum_gradient" else 4
+            if not erlab.utils.array.is_dims_uniform(data):
+                raise ValueError(
+                    f"{self.method} requires uniformly spaced coordinates."
+                )
+        for dim in dims:
+            if data.sizes[dim] < minimum:
+                raise ValueError(
+                    f"{self.method} needs at least {minimum} points along {dim!r}."
+                )
+            values = np.asarray(data[dim].values)
+            if (
+                values.dtype.kind not in "iuf"
+                or not np.isfinite(values).all()
+                or np.unique(values).size != values.size
+            ):
+                raise ValueError(
+                    f"Coordinate {dim!r} must have distinct, finite real values."
+                )
+
+    def invocation(self) -> Call:
+        return Call.function(
+            getattr(erlab.analysis.image, self.method),
+            args=(InputRef("data"),),
+            kwargs=typing.cast("dict[str, typing.Any]", self.kwargs),
+        )
 
     def derivation_label(self) -> str:
         return (
             f"Image Derivative({self.method}, {_format_derivation_value(self.kwargs)})"
         )
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            getattr(erlab.analysis.image, self.method),
-            [f"|{input_name}|"],
-            typing.cast("dict[str, typing.Any]", dict(self.kwargs)),
-            module="era.image",
-            remove_defaults=False,
-        )
-
     def preferred_replay_output_name(self) -> str:
-        return "result"
+        return self.history_output_name
 
     def preferred_replay_input_name(self) -> str:
         return "processed_data"
 
 
-class RemoveMeshOperation(ToolProvenanceOperation):
+class RemoveMeshOperation(TupleOutputOperation):
     """Remove a mesh pattern and select one of the two DataArray outputs."""
 
     op: typing.Literal["remove_mesh"] = "remove_mesh"
+    batch_available: typing.ClassVar[bool] = True
     first_order_peaks: tuple[tuple[int, int], tuple[int, int], tuple[int, int]]
     order: int = pydantic.Field(default=3, ge=0)
     n_pad: int = pydantic.Field(default=90, ge=0)
@@ -1235,171 +1206,64 @@ class RemoveMeshOperation(ToolProvenanceOperation):
             "method": self.method,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        corrected, mesh = typing.cast(
-            "tuple[xr.DataArray, xr.DataArray]",
-            erlab.analysis.mesh.remove_mesh(data, **self.kwargs),
+    outputs: typing.ClassVar[tuple[str, ...]] = ("corrected", "mesh")
+
+    @property
+    def selected_output(self) -> str:
+        return self.output
+
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        if "alpha" not in data.dims or "eV" not in data.dims:
+            raise ValueError("Mesh removal requires 'alpha' and 'eV' dimensions.")
+        erlab.analysis.mesh._validate_first_order_peaks(
+            self.first_order_peaks, (data.sizes["alpha"], data.sizes["eV"])
         )
-        return corrected if self.output == "corrected" else mesh
+
+    def invocation(self, *, full_output: bool = False) -> Call:
+        kwargs = self.kwargs
+        if full_output:
+            kwargs["full_output"] = True
+        return Call.function(
+            erlab.analysis.mesh.remove_mesh,
+            args=(InputRef("data"),),
+            kwargs=kwargs,
+        )
 
     def derivation_label(self) -> str:
         action = "Remove Mesh" if self.output == "corrected" else "Extract Mesh"
         return f"{action}({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        raise NotImplementedError
-
-    def statement_code(
-        self,
-        input_name: str,
-        *,
-        output_name: str,
-        source_name: str | None = None,
-    ) -> str:
-        return self._remove_mesh_statement_code(
-            input_name,
-            output_name=output_name,
-            reserved_names=(),
-        )
-
-    def _statement_replay_code(
-        self,
-        input_name: str,
-        *,
-        output_name: str,
-        source_name: str | None = None,
-        reserved_names: Collection[str] = (),
-    ) -> str:
-        return self._remove_mesh_statement_code(
-            input_name,
-            output_name=output_name,
-            reserved_names=reserved_names,
-        )
-
-    def _remove_mesh_statement_code(
-        self,
-        input_name: str,
-        *,
-        output_name: str,
-        reserved_names: Collection[str],
-    ) -> str:
-        other_base = "mesh" if self.output == "corrected" else "corrected"
-        unavailable = {input_name, output_name, *reserved_names}
-        other_name = other_base
-        suffix = 2
-        while other_name in unavailable:
-            other_name = f"{other_base}_{suffix}"
-            suffix += 1
-        corrected_name, mesh_name = (
-            (output_name, other_name)
-            if self.output == "corrected"
-            else (other_name, output_name)
-        )
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.mesh.remove_mesh,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.mesh",
-            assign=(corrected_name, mesh_name),
-            remove_defaults=False,
-            copy=False,
-        )
-
     def preferred_replay_output_name(self) -> str:
         return self.output
+
+    def _recorded_output_name(self) -> str:
+        return self.preferred_replay_output_name()
 
     def preferred_replay_input_name(self) -> str:
         return "mesh_data"
 
 
-class NormalizeOperation(ToolProvenanceOperation):
+class NormalizeOperation(CallOperation):
     op: typing.Literal["normalize"] = "normalize"
+    history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            target="erlab.analysis.transform.normalize",
+            fields=("dims",),
+            defaults={"mode": "area", "denominator_rtol": 1e-12},
+        ),
+    )
     dims: ProvenanceHashableTuple = ()
     mode: typing.Literal["area", "minmax", "min", "min_area"] = "area"
     denominator_rtol: float = 1e-12
 
-    @staticmethod
-    def _safe_denominator(
-        denominator: xr.DataArray, scale: xr.DataArray, rtol: float
-    ) -> xr.DataArray:
-        threshold = np.maximum(
-            scale * rtol,
-            np.finfo(np.float64).tiny,
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.normalize,
+            args=(InputRef("data"), self.dims),
+            kwargs={"mode": self.mode, "denominator_rtol": self.denominator_rtol},
         )
-        return denominator.where(
-            np.isfinite(denominator)
-            & np.isfinite(scale)
-            & (np.abs(denominator) > threshold)
-        )
-
-    @staticmethod
-    def _dims_code(dims: tuple[Hashable, ...]) -> str:
-        return _format_qsel_dims_arg(dims)
-
-    def _finite_abs_scale(self, data: xr.DataArray) -> xr.DataArray:
-        if data.chunks is not None or data.dtype.kind != "f":
-            return abs(data).where(np.isfinite(data)).max(self.dims, skipna=True)
-        finite = np.isfinite(data.data)
-        minimum = data.reduce(np.min, self.dims, where=finite, initial=np.inf)
-        maximum = data.reduce(np.max, self.dims, where=finite, initial=-np.inf)
-        return typing.cast("xr.DataArray", np.maximum(abs(minimum), abs(maximum)))
-
-    @staticmethod
-    def _subtract_and_divide(
-        data: xr.DataArray, minimum: xr.DataArray, denominator: xr.DataArray
-    ) -> xr.DataArray:
-        shifted = data - minimum
-        if (
-            shifted.dtype.kind in "fc"
-            and np.result_type(shifted.dtype, denominator.dtype) == shifted.dtype
-        ):
-            shifted /= denominator
-            return shifted
-        return shifted / denominator
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        if not self.dims:
-            return data
-
-        if self.mode == "area":
-            finite_abs_scale = self._finite_abs_scale(data)
-            area = self._safe_denominator(
-                data.mean(self.dims),
-                finite_abs_scale,
-                self.denominator_rtol,
-            )
-            return data / area
-
-        if self.mode == "minmax":
-            minimum = data.min(self.dims)
-            maximum = data.max(self.dims)
-            finite_abs_scale = xr.where(
-                abs(minimum) > abs(maximum),
-                abs(minimum),
-                abs(maximum),
-            )
-            denominator = self._safe_denominator(
-                maximum - minimum,
-                finite_abs_scale,
-                self.denominator_rtol,
-            )
-            return self._subtract_and_divide(data, minimum, denominator)
-
-        if self.mode == "min":
-            minimum = data.min(self.dims)
-            return data - minimum
-
-        minimum = data.min(self.dims)
-        finite_abs_scale = self._finite_abs_scale(data)
-        area = self._safe_denominator(
-            data.mean(self.dims),
-            finite_abs_scale,
-            self.denominator_rtol,
-        )
-        return self._subtract_and_divide(data, minimum, area)
 
     def derivation_label(self) -> str:
         label_kwargs = {
@@ -1409,30 +1273,37 @@ class NormalizeOperation(ToolProvenanceOperation):
         }
         return f"Normalize({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        dims_code = self._dims_code(self.dims)
-        if self.mode == "area":
-            return f"{input_name} / {input_name}.mean({dims_code})"
-        if self.mode == "minmax":
-            minimum: str = f"{input_name}.min({dims_code})"
-            maximum: str = f"{input_name}.max({dims_code})"
-            return f"({input_name} - {minimum}) / ({maximum} - {minimum})"
-        if self.mode == "min":
-            return f"{input_name} - {input_name}.min({dims_code})"
-        minimum = f"{input_name}.min({dims_code})"
-        return f"({input_name} - {minimum}) / {input_name}.mean({dims_code})"
 
-
-class CoarsenOperation(ToolProvenanceOperation):
+class CoarsenOperation(CallOperation):
     op: typing.Literal["coarsen"] = "coarsen"
+    history_output_name: typing.ClassVar[str] = "coarsened"
     batch_available: typing.ClassVar[bool] = True
     dim: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
     boundary: str
     side: str
     coord_func: str
     reducer: str
+
+    reducers: typing.ClassVar[tuple[str, ...]] = (
+        "all",
+        "any",
+        "count",
+        "max",
+        "mean",
+        "median",
+        "min",
+        "prod",
+        "std",
+        "sum",
+        "var",
+    )
+
+    @pydantic.field_validator("reducer")
+    @classmethod
+    def _validate_reducer(cls, value: str) -> str:
+        if value not in cls.reducers:
+            raise ValueError(f"Unsupported coarsen reducer {value!r}")
+        return value
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
@@ -1482,44 +1353,89 @@ class CoarsenOperation(ToolProvenanceOperation):
             "coord_func": self.coord_func,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        coarsened = data.coarsen(**self.coarsen_kwargs)
-        return typing.cast("xr.DataArray", getattr(coarsened, self.reducer)())
-
-    def _code_coarsen_kwargs(self) -> Mapping[typing.Any, typing.Any]:
-        coarsen_kwargs: Mapping[typing.Any, typing.Any]
-        if _is_identifier_string_mapping(self.dim):
-            coarsen_kwargs = {
-                **self.dim,
-                "boundary": self.boundary,
-                "side": self.side,
-                "coord_func": self.coord_func,
-            }
-        else:
-            coarsen_kwargs = self.coarsen_kwargs
-        coarsen_kwargs = erlab.interactive.utils._remove_default_kwargs(
-            xr.DataArray.coarsen, dict(coarsen_kwargs)
+    def invocation(self) -> Reduction:
+        # A dimension can itself be named "boundary", "side" or "coord_func".
+        return Reduction(
+            Call.method("coarsen", kwargs=self.coarsen_kwargs), self.reducer
         )
-        return coarsen_kwargs
 
     def derivation_label(self) -> str:
         label_kwargs = {"coarsen_kwargs": self.coarsen_kwargs, "reducer": self.reducer}
         return f"Coarsen({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        formatted_kwargs = erlab.interactive.utils.format_kwargs(
-            self._code_coarsen_kwargs()
-        )
-        return f"{input_name}.coarsen({formatted_kwargs}).{self.reducer}()"
+
+class ReductionOperation(CallOperation):
+    """Reduce a DataArray along named dimensions using xarray's defaults or options."""
+
+    history_output_name: typing.ClassVar[str] = "derived"
+
+    op: typing.Literal["reduction"] = "reduction"
+    method: str
+    dim: pydantic.StrictStr | tuple[pydantic.StrictStr, ...] | None = None
+    skipna: pydantic.StrictBool | None = None
+    keep_attrs: pydantic.StrictBool | None = None
+    keepdims: pydantic.StrictBool | None = None
+    ddof: pydantic.StrictInt | None = None
+    min_count: pydantic.StrictInt | None = None
+
+    @staticmethod
+    def _options(method: str) -> set[str]:
+        options = {"dim", "keep_attrs", "keepdims"}
+        if method not in {"all", "any", "count"}:
+            options.add("skipna")
+        if method in {"std", "var"}:
+            options.add("ddof")
+        if method in {"sum", "prod"}:
+            options.add("min_count")
+        return options
+
+    @pydantic.model_validator(mode="after")
+    def _validate_method(self) -> typing.Self:
+        if self.method not in CoarsenOperation.reducers:
+            raise ValueError(f"Unsupported reduction {self.method!r}")
+        options = self._options(self.method)
+        for name in ("skipna", "ddof", "min_count"):
+            if name not in options and getattr(self, name) is not None:
+                raise ValueError(f"{self.method} does not take {name}")
+        return self
+
+    @classmethod
+    def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
+        if (
+            call.has_extra_tracked_inputs
+            or call.dataarray_method not in CoarsenOperation.reducers
+            or call.accessor_path
+            or len(call.args) > 1
+            or (call.args and "dim" in call.kwargs)
+            or not cls._options(call.dataarray_method).issuperset(call.kwargs)
+            or call.kwargs.get("ddof", 0) is None
+        ):
+            return None
+        kwargs = dict(call.kwargs)
+        dim = call.args[0] if call.args else kwargs.pop("dim", None)
+        if isinstance(dim, list):
+            dim = tuple(dim)
+        if dim is not None and not isinstance(dim, str | tuple):
+            return None
+        try:
+            return cls(method=call.dataarray_method, dim=dim, **kwargs)
+        except pydantic.ValidationError:
+            return None
+
+    def invocation(self) -> Call:
+        kwargs = self.model_dump(include=self._options(self.method), exclude_none=True)
+        return Call.method(self.method, kwargs=kwargs)
+
+    def derivation_label(self) -> str:
+        return self.invocation().expression({"data": "data"})
 
 
-class ThinOperation(ToolProvenanceOperation):
+class ThinOperation(CallOperation):
     op: typing.Literal["thin"] = "thin"
+    history_output_name: typing.ClassVar[str] = "thinned"
     batch_available: typing.ClassVar[bool] = True
     mode: typing.Literal["global", "per_dim"]
-    factor: int | None = None
+    factor: ProvenanceInt | None = None
     factors: ProvenanceIntMapping = pydantic.Field(default_factory=dict)
 
     @classmethod
@@ -1528,27 +1444,19 @@ class ThinOperation(ToolProvenanceOperation):
             call.has_extra_tracked_inputs
             or call.dataarray_method != "thin"
             or call.accessor_path
+            or len(call.args) > 1
+            or (call.args and "indexers" in call.kwargs)
         ):
             return None
-        if (
-            len(call.args) == 1
-            and not call.kwargs
-            and not isinstance(call.args[0], Mapping)
-        ):
-            with contextlib.suppress(TypeError, ValueError, pydantic.ValidationError):
-                return cls(mode="global", factor=call.args[0])
-            return None
-        if len(call.args) > 1:
-            return None
-        factors: typing.Any = dict(call.kwargs)
-        if call.args:
-            if call.args[0] is None:
-                pass
-            elif isinstance(call.args[0], Mapping):
-                factors = {**call.args[0], **factors}
-            else:
-                return None
+        factors: dict[Hashable, typing.Any] = dict(call.kwargs.items())
+        indexers = call.args[0] if call.args else factors.pop("indexers", None)
         with contextlib.suppress(TypeError, ValueError, pydantic.ValidationError):
+            if isinstance(indexers, Mapping):
+                factors = {**indexers, **factors}
+            elif indexers is not None:
+                if factors:
+                    return None
+                return cls(mode="global", factor=indexers)
             return cls(mode="per_dim", factors=factors)
         return None
 
@@ -1566,27 +1474,18 @@ class ThinOperation(ToolProvenanceOperation):
             return {"mode": self.mode, "factor": int(typing.cast("int", self.factor))}
         return {"mode": self.mode, "factors": self.factors}
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
+    def invocation(self) -> Call:
         if self.mode == "global":
-            return data.thin(int(typing.cast("int", self.factor)))
-        return data.thin(self.factors)
+            return Call.method("thin", args=(self.factor,))
+        return Call.indexed_method("thin", self.factors)
 
     def derivation_label(self) -> str:
         return f"Thin({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        if self.mode == "global":
-            return f"{input_name}.thin({int(typing.cast('int', self.factor))})"
-        return (
-            f"{input_name}.thin("
-            f"{erlab.interactive.utils.format_call_kwargs(self.factors)})"
-        )
 
-
-class SymmetrizeOperation(ToolProvenanceOperation):
+class SymmetrizeOperation(CallOperation):
     op: typing.Literal["symmetrize"] = "symmetrize"
+    history_output_name: typing.ClassVar[str] = "symmetrized"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -1620,25 +1519,20 @@ class SymmetrizeOperation(ToolProvenanceOperation):
             "part": self.part,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.transform.symmetrize(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.symmetrize,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Symmetrize({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.symmetrize,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.transform",
-        )
 
-
-class SymmetrizeNfoldOperation(ToolProvenanceOperation):
+class SymmetrizeNfoldOperation(CallOperation):
     op: typing.Literal["symmetrize_nfold"] = "symmetrize_nfold"
+    history_output_name: typing.ClassVar[str] = "symmetrized"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -1683,24 +1577,141 @@ class SymmetrizeNfoldOperation(ToolProvenanceOperation):
             "order": self.order,
         }
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return erlab.analysis.transform.symmetrize_nfold(data, **self.kwargs)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.symmetrize_nfold,
+            args=(InputRef("data"),),
+            kwargs=self.kwargs,
+        )
 
     def derivation_label(self) -> str:
         return f"Rotational Symmetrize({_format_derivation_value(self.kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.symmetrize_nfold,
-            [f"|{input_name}|"],
-            self.kwargs,
-            module="era.transform",
+
+class GoldFitOperation(CallOperation):
+    """Fit an edge once and retain its numerical model for other target grids."""
+
+    op: typing.Literal["gold_fit"] = "gold_fit"
+    mode: typing.Literal["poly", "spl"]
+    along: str = pydantic.Field(default="alpha", min_length=1)
+    angle_range: tuple[pydantic.FiniteFloat, pydantic.FiniteFloat]
+    eV_range: tuple[pydantic.FiniteFloat, pydantic.FiniteFloat]
+    adaptive: bool = False
+    bin_size: tuple[pydantic.PositiveInt, pydantic.PositiveInt] = (1, 1)
+    temp: pydantic.FiniteFloat | None = None
+    vary_temp: bool = False
+    bkg_slope: bool = True
+    resolution: pydantic.FiniteFloat = 0.02
+    use_step_edge: bool = False
+    method: str = pydantic.Field(default="least_squares", min_length=1)
+    scale_covar_edge: bool = True
+    degree: int = pydantic.Field(default=4, ge=0)
+    scale_covar: bool = True
+    lam: pydantic.FiniteFloat | None = pydantic.Field(default=None, ge=0)
+
+    def _common_kwargs(self) -> dict[str, typing.Any]:
+        return {
+            "along": self.along,
+            "angle_range": self.angle_range,
+            "eV_range": self.eV_range,
+            "bin_size": self.bin_size,
+            "temp": self.temp,
+            "vary_temp": self.vary_temp,
+            "bkg_slope": self.bkg_slope,
+            "resolution": self.resolution,
+            "use_step_edge": self.use_step_edge,
+            "adaptive": self.adaptive,
+            "method": self.method,
+        }
+
+    def edge_kwargs(self) -> dict[str, typing.Any]:
+        """Return the EDC fit options for the background worker."""
+        return {
+            **self._common_kwargs(),
+            "scale_covar": self.scale_covar_edge,
+            "drop_nans": True,
+        }
+
+    def fit_kwargs(self) -> dict[str, typing.Any]:
+        """Return the public fit options for the selected edge model."""
+        kwargs = {**self._common_kwargs(), "scale_covar_edge": self.scale_covar_edge}
+        if self.mode == "poly":
+            kwargs.update(degree=self.degree, scale_covar=self.scale_covar)
+        else:
+            kwargs["lam"] = self.lam
+        return kwargs
+
+    def invocation(self) -> Call:
+        fit = Call.function(
+            erlab.analysis.gold.poly
+            if self.mode == "poly"
+            else erlab.analysis.gold.spline,
+            args=(InputRef("data"),),
+            kwargs={**self.fit_kwargs(), "plot": False},
+        )
+        return Call.function(erlab.analysis.gold.edge_model_data, args=(fit,))
+
+    def preferred_replay_output_name(self) -> str:
+        return "edge_model"
+
+    def derivation_label(self) -> str:
+        model = "polynomial" if self.mode == "poly" else "spline"
+        return f"Fit {model} edge({_format_derivation_value(self.fit_kwargs())})"
+
+
+class GoldEdgeOperation(CallOperation):
+    """Evaluate the accepted edge model on a bound spectrum."""
+
+    op: typing.Literal["gold_edge"] = "gold_edge"
+    live_applicable: typing.ClassVar[bool] = False
+    along: str = pydantic.Field(default="alpha", min_length=1)
+
+    def input_slots(self) -> tuple[str, ...]:
+        return ("target",)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.gold.evaluate_edge,
+            args=(InputRef("target"), InputRef("data")),
+            kwargs={"along": self.along},
+        )
+
+    def preferred_replay_output_name(self) -> str:
+        return "edge"
+
+    def derivation_label(self) -> str:
+        return f"Evaluate edge along {self.along!r}"
+
+
+class GoldCorrectionOperation(CallOperation):
+    """Apply the accepted edge model to a separately bound target spectrum."""
+
+    op: typing.Literal["gold_correction"] = "gold_correction"
+    live_applicable: typing.ClassVar[bool] = False
+    along: str = pydantic.Field(default="alpha", min_length=1)
+    shift_coords: bool = True
+
+    def input_slots(self) -> tuple[str, ...]:
+        return ("target",)
+
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.gold.correct_with_edge,
+            args=(InputRef("target"), InputRef("data")),
+            kwargs={"along": self.along, "shift_coords": self.shift_coords},
+        )
+
+    def preferred_replay_output_name(self) -> str:
+        return "corrected"
+
+    def derivation_label(self) -> str:
+        return (
+            f"Correct with fitted edge(along={self.along!r}, "
+            f"shift_coords={self.shift_coords})"
         )
 
 
-class CorrectWithEdgeOperation(ToolProvenanceOperation):
+class CorrectWithEdgeOperation(_FitOperation):
     op: typing.Literal["correct_with_edge"] = "correct_with_edge"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
@@ -1713,16 +1724,44 @@ class CorrectWithEdgeOperation(ToolProvenanceOperation):
     edge_fit: typing.Any
     shift_coords: bool = True
 
+    def _recorded_output_name(self) -> str | None:
+        # Keep serialized fit models on the document owner's approval path.
+        return None if self.serialized_result else "corrected"
+
+    @classmethod
+    def from_fit(cls, fit: xr.Dataset, *, shift_coords: bool) -> typing.Self:
+        """Record a single installed polynomial by its fitted coefficients."""
+        if "modelfit_results" in fit and fit.modelfit_results.ndim == 0:
+            from erlab.analysis.fit._serialization import _builtin_name
+
+            result = fit.modelfit_results.item()
+            model = result.model
+            # xarray-lmfit can restore an installed polynomial as a generic Model.
+            if _builtin_name(model) == "PolynomialModel" and not model.prefix:
+                coefficients = tuple(
+                    result.params[f"c{i}"].value for i in range(model.func.degree + 1)
+                )
+                return cls(edge_fit=coefficients, shift_coords=shift_coords)
+            if type(model) is erlab.analysis.fit.models.FermiEdge2dModel:
+                coefficients = tuple(
+                    result.best_values[f"c{i}"]
+                    for i in range(model.func.poly.degree + 1)
+                )
+                return cls(edge_fit=coefficients, shift_coords=shift_coords)
+        return cls(edge_fit=fit, shift_coords=shift_coords)
+
     @pydantic.field_validator("edge_fit", mode="before")
     @classmethod
     def _validate_edge_fit(cls, value: typing.Any) -> typing.Any:
+        if isinstance(value, (tuple, list)) and value:
+            return _ensure_float_tuple(value)
         if isinstance(value, Mapping) and (
             _DATASET_MARKER in value or _FIT_DATASET_MARKER in value
         ):
             return value
         return cls._validate_encoded_field(
             value,
-            error="correct_with_edge edge_fit must be an xarray.Dataset",
+            error="edge_fit must be an xarray.Dataset or polynomial coefficients",
             predicate=lambda encoded: (
                 isinstance(encoded, Mapping)
                 and (_DATASET_MARKER in encoded or _FIT_DATASET_MARKER in encoded)
@@ -1730,39 +1769,37 @@ class CorrectWithEdgeOperation(ToolProvenanceOperation):
         )
 
     @property
-    def decoded_edge_fit(self) -> xr.Dataset:
-        return self._decode_edge_fit()
+    def serialized_result(self) -> bool:
+        return (
+            isinstance(self.edge_fit, Mapping) and _FIT_DATASET_MARKER in self.edge_fit
+        )
 
     def _decode_edge_fit(
         self,
         authorization: object | None = None,
-    ) -> xr.Dataset:
-        from erlab.interactive._code_trust import execution_capability_allows
-        from erlab.interactive.imagetool._provenance._trust import (
-            provenance_operation_code_trust_entries,
-        )
-
-        entries = provenance_operation_code_trust_entries(
-            self,
-            location_prefix="operation",
-        )
-        if not execution_capability_allows(authorization, entries):
-            raise PermissionError("The serialized lmfit result is not authorized")
+    ) -> xr.Dataset | tuple[float, ...]:
+        if isinstance(self.edge_fit, tuple):
+            return self.edge_fit
+        if self.serialized_result:
+            self._require_approval(
+                authorization, "The serialized lmfit result is not authorized"
+            )
         return typing.cast(
             "xr.Dataset",
-            decode_provenance_value(self.edge_fit, allow_code_payload=True),
+            decode_provenance_value(
+                self.edge_fit, allow_code_payload=self.serialized_result
+            ),
         )
 
-    def apply(
-        self,
-        data: xr.DataArray,
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        return erlab.analysis.gold.correct_with_edge(
-            data,
-            self._decode_edge_fit(authorization),
-            shift_coords=self.shift_coords,
+    def invocation(self, *, authorization: object | None = None) -> Call:
+        return self.correction_call(self._decode_edge_fit(authorization))
+
+    def correction_call(self, fit: xr.Dataset | tuple[float, ...]) -> Call:
+        """Apply the same correction to a reviewed file or a recorded result."""
+        return Call.function(
+            erlab.analysis.gold.correct_with_edge,
+            args=(InputRef("data"), fit),
+            kwargs={"shift_coords": self.shift_coords},
         )
 
     def derivation_label(self) -> str:
@@ -1773,24 +1810,15 @@ class CorrectWithEdgeOperation(ToolProvenanceOperation):
         return f"Edge Correction({_format_derivation_value(label_kwargs)})"
 
     def derivation_entry(self) -> DerivationEntry:
-        if isinstance(self.edge_fit, Mapping) and _FIT_DATASET_MARKER in self.edge_fit:
+        if self.serialized_result:
             return DerivationEntry(self.derivation_label(), None, False)
         return super().derivation_entry()
 
     def expression_code(
         self, input_name: str, *, source_name: str | None = None
     ) -> str:
-        if isinstance(self.edge_fit, Mapping) and _FIT_DATASET_MARKER in self.edge_fit:
+        if self.serialized_result:
             raise NotImplementedError(
                 "Copied code cannot represent a serialized lmfit result cleanly"
             )
-        edge_fit_expr = "xr.Dataset.from_dict({})".format(
-            _provenance_value_code(self.decoded_edge_fit.to_dict(data="list"))
-        )
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.gold.correct_with_edge,
-            [f"|{input_name}|", f"|{edge_fit_expr}|"],
-            {"shift_coords": self.shift_coords},
-            module="era.gold",
-            name="correct_with_edge",
-        )
+        return super().expression_code(input_name, source_name=source_name)

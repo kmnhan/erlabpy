@@ -155,8 +155,9 @@ def test_tutorial_sequence_has_stable_forward_only_ids(monkeypatch, qtbot) -> No
     assert ids.index("select-manager-provenance") < ids.index("provenance-overview")
     assert ids.index("switch-to-manager-operations") < ids.index("top-level-cut")
     assert ids.index("top-level-cut") < ids.index("select-converted-map")
-    assert ids.index("select-converted-map") < ids.index("expand-input-history")
-    assert ids.index("expand-input-history") < ids.index("select-reusable-operations")
+    assert ids.index("select-converted-map") + 1 == ids.index(
+        "select-reusable-operations"
+    )
     assert ids.index("select-raw-cut") < ids.index("select-raw-cut-provenance")
     assert ids.index("select-raw-cut-provenance") < ids.index(
         "paste-reusable-operations"
@@ -231,7 +232,6 @@ def test_tutorial_sequence_has_stable_forward_only_ids(monkeypatch, qtbot) -> No
         "select-manager-provenance",
         "select-cut",
         "select-converted-map",
-        "expand-input-history",
         "select-reusable-operations",
         "copy-reusable-operations",
         "select-raw-cut",
@@ -253,17 +253,14 @@ def test_tutorial_sequence_has_stable_forward_only_ids(monkeypatch, qtbot) -> No
 
 
 def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -> None:
-    from erlab.interactive.imagetool import _kspace_conversion
-    from erlab.interactive.imagetool._provenance._model import (
-        ReplayStep,
-        stamp_operation_group,
-    )
-    from erlab.interactive.imagetool._provenance._operations import (
+    from erlab._provenance._model import ReplayStep, stamp_operation_group
+    from erlab._provenance._operations import (
         AffineCoordOperation,
-        AverageOperation,
         KspaceConvertOperation,
         KspaceSetNormalOperation,
+        QSelAggregationOperation,
     )
+    from erlab.interactive.imagetool import _kspace_conversion
     from erlab.interactive.imagetool.manager import _details_panel
 
     manager = _Manager()
@@ -328,7 +325,7 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
     set_operations(expected)
     assert controller._provenance_steps_on_clipboard()
 
-    set_operations((AverageOperation(dims=("eV",)),))
+    set_operations((QSelAggregationOperation(dims=("eV",)),))
     assert not controller._provenance_steps_on_clipboard()
     menu = QtWidgets.QMenu(manager)
     event = QtCore.QEvent(QtCore.QEvent.Type.MouseButtonPress)
@@ -1584,70 +1581,25 @@ def test_tutorial_real_workflow(
             QtCore.Qt.MouseButton.LeftButton,
             pos=manager.tree_view.visualRect(converted_index).center(),
         )
-        complete_action("expand-input-history")
-
-        input_item = controller._reusable_input_item()
-        assert input_item is not None
-        assert input_item.childCount() > 0
-        assert not input_item.isExpanded()
-        input_item.setExpanded(True)
         complete_action("select-reusable-operations")
 
-        from erlab.interactive.imagetool import _kspace_conversion
-        from erlab.interactive.imagetool._provenance._operations import (
+        from erlab._provenance._operations import (
             AffineCoordOperation,
+            KspaceConvertOperation,
+            KspaceSetNormalOperation,
         )
-        from erlab.interactive.imagetool.manager._widgets import (
-            _METADATA_DERIVATION_ROW_ROLE,
-        )
-
-        converted_uid = controller._converted_map_uid()
-        assert converted_uid is not None
-        node = manager._tool_graph.nodes[converted_uid]
-        assert node.displayed_provenance_spec is not None
 
         def select_reusable_operation_items() -> None:
-            operation_items = []
-            group_items = []
             operation_list = manager.metadata_derivation_list
-            for row_index in range(operation_list.conceptual_count()):
-                item = operation_list.conceptual_item(row_index)
-                if item is None:
-                    continue
-                row = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
-                ref = getattr(row, "replay_ref", None)
-                spec = manager._provenance_edit_controller._display_spec_for_row(
-                    node,
-                    row,
-                )
-                operation = (
-                    None
-                    if ref is None or spec is None
-                    else spec._operation_for_ref(ref)
-                )
-                if operation is None:
-                    continue
-                if (
-                    isinstance(operation, AffineCoordOperation)
-                    and operation.coord_name == "eV"
-                ):
-                    operation_items.append(item)
-                if (
-                    operation.group is not None
-                    and operation.group.kind
-                    == _kspace_conversion.KSPACE_CONVERSION_GROUP_KIND
-                ):
-                    group_items.append(item)
-
-            assert len(operation_items) == 1
-            assert len(group_items) == 2
-            assert operation_items[0].parent() is input_item
-            assert input_item.isExpanded()
+            assert operation_list.isVisible()
+            items = controller._reusable_operation_items()
+            assert items is not None
             operation_list.clearSelection()
-            for item in (*operation_items, *group_items):
+            for item in items:
+                assert item.parent() is None
                 item.setSelected(True)
             operation_list.setCurrentItem(
-                group_items[0],
+                items[1],
                 0,
                 QtCore.QItemSelectionModel.SelectionFlag.NoUpdate,
             )
@@ -1659,6 +1611,13 @@ def test_tutorial_real_workflow(
         assert manager._metadata_copy_selected_action.isEnabled()
         manager._metadata_copy_selected_action.trigger()
         complete_action("select-raw-cut")
+        operations = controller._clipboard_provenance_operations()
+        assert operations is not None
+        assert tuple(type(operation) for operation in operations) == (
+            AffineCoordOperation,
+            KspaceSetNormalOperation,
+            KspaceConvertOperation,
+        )
         QtWidgets.QApplication.processEvents()
 
         controller._select_uid(controller._raw_cut_uid())
@@ -1687,10 +1646,6 @@ def test_tutorial_real_workflow(
 
         controller._select_uid(controller._converted_map_uid())
         controller.notify_state_changed()
-        complete_action("expand-input-history")
-        input_item = controller._reusable_input_item()
-        assert input_item is not None
-        input_item.setExpanded(True)
         complete_action("select-reusable-operations")
         select_reusable_operation_items()
         controller.notify_state_changed()

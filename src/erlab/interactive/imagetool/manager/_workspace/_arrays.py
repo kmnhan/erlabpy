@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import hashlib
-import json
 import math
 import os
 import pathlib
 import threading
 import typing
+import zlib
 
 import h5netcdf
 import hdf5plugin
@@ -18,10 +17,11 @@ import numpy as np
 import xarray as xr
 from xarray.backends import BackendArray, CachingFileManager, H5NetCDFStore
 from xarray.backends.common import ArrayWriter
-from xarray.core import indexing, utils
+from xarray.core import indexing
 from xarray.namedarray.utils import is_duck_dask_array
 
 import erlab
+from erlab._provenance._checkpoint import FileVersion, _same_variable
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool.manager._workspace import _store as workspace_store
@@ -38,10 +38,15 @@ else:
     h5py = _lazy.load("h5py")
 
 from erlab.interactive.imagetool.manager._workspace._format import (
+    _NETCDF_ENCODING_ATTRS,
+    _has_workspace_marker,
+    _restore_unlabeled_dims,
+    _restore_workspace_dataset_attrs,
     _restore_workspace_serialized_attrs,
     _sanitize_workspace_attr_names,
-    _workspace_file_is_workspace,
+    _workspace_file_metadata_from_attrs,
     _workspace_schema_uses_immutable_generations,
+    _workspace_schema_version_from_attrs,
     _workspace_serializable_attrs,
 )
 
@@ -222,11 +227,6 @@ def set_workspace_xarray_sources(
         return
     for variable in _workspace_xarray_variables(value):
         variable.encoding["source"] = target
-
-
-def dataarray_is_numpy_backed(data_array: xr.DataArray) -> bool:
-    """Return True when a DataArray is already backed by an in-memory ndarray."""
-    return isinstance(data_array.variable._data, (np.ndarray, np.generic))
 
 
 @functools.cache
@@ -944,7 +944,7 @@ def _ensure_h5_parent_group(h5_file, path: str):
 
 
 def _h5py_attrs_to_dict(
-    attrs: typing.Any, *, exclude: Iterable[typing.Hashable] = ()
+    attrs: typing.Any, *, exclude: Iterable[typing.Hashable] = (), restore: bool = True
 ) -> dict[typing.Hashable, typing.Any]:
     excluded = set(exclude)
     out: dict[typing.Hashable, typing.Any] = {}
@@ -955,53 +955,36 @@ def _h5py_attrs_to_dict(
         if isinstance(value, bytes):
             value = value.decode()
         out[key] = value
-    return _restore_workspace_serialized_attrs(out)
+    return _restore_workspace_serialized_attrs(out) if restore else out
 
 
-def _read_workspace_root_attrs_h5py(
+def _read_workspace_header(
     fname: str | os.PathLike[str],
-) -> dict[typing.Hashable, typing.Any]:
+) -> tuple[
+    dict[typing.Hashable, typing.Any], workspace_store._WorkspaceGeneration | None
+]:
+    """Read the document header and its exact validated generation together."""
     ensure_workspace_hdf5_filters_registered()
-    active_store = workspace_store.WorkspaceStore.active(fname)
-    if active_store is not None:
-        with active_store.read_session() as h5_file:
-            attrs = _h5py_attrs_to_dict(h5_file.attrs)
-            if _workspace_schema_uses_immutable_generations(
-                int(attrs.get("imagetool_workspace_schema_version", 1))
-            ):
-                attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
-                    active_store.current_generation().manifest
-                )
-            return attrs
-
     with _open_workspace_h5_file_for_read(fname) as h5_file:
-        if not _workspace_file_is_workspace(h5_file):
+        if not _has_workspace_marker(h5_file.attrs):
             raise ValueError("Not a valid workspace file")
         attrs = _h5py_attrs_to_dict(h5_file.attrs)
+        generation = None
         if _workspace_schema_uses_immutable_generations(
-            int(attrs.get("imagetool_workspace_schema_version", 1))
+            _workspace_schema_version_from_attrs(attrs)
         ):
-            generation_root = h5_file.get(
-                _persistence_constants.WORKSPACE_GENERATIONS_GROUP
-            )
-            if generation_root is None:
-                raise ValueError("Workspace has no committed generation")
-            for name in sorted(generation_root, reverse=True):
-                if (
-                    len(name) != _persistence_constants.WORKSPACE_GENERATION_WIDTH
-                    or not name.isdigit()
-                ):
-                    continue
-                with contextlib.suppress(Exception):
-                    attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
-                        workspace_store.WorkspaceStore._read_manifest(
-                            generation_root[name]
-                        )
-                    )
-                    break
-            if _persistence_constants.WORKSPACE_MANIFEST_ATTR not in attrs:
-                raise ValueError("Workspace has no valid committed generation")
-        return attrs
+            generation = workspace_store.WorkspaceStore.read_generation(h5_file)
+        return attrs, generation
+
+
+def _read_workspace_metadata(
+    fname: str | os.PathLike[str],
+) -> tuple[int, dict[str, typing.Any] | None]:
+    attrs, generation = _read_workspace_header(fname)
+    if generation is None:
+        return _workspace_file_metadata_from_attrs(attrs)
+    # Recovery can select the released generation that preceded migration.
+    return generation.manifest["schema_version"], generation.manifest
 
 
 def _workspace_h5py_dataset_storage_supported(dataset: typing.Any) -> bool:
@@ -1096,9 +1079,13 @@ def _workspace_h5py_dataset_variable(
     variable = xr.Variable(
         dims,
         _workspace_h5py_read_values(dataset),
-        _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs),
+        _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs, restore=False),
     )
-    return _workspace_h5py_decode_coord_variable(variable, name)
+    # Decode dates written by the storage backend before restoring user units.
+    decoded = _workspace_h5py_decode_coord_variable(variable, name)
+    if decoded is not None:
+        decoded.attrs = _restore_workspace_serialized_attrs(decoded.attrs)
+    return decoded
 
 
 def _workspace_h5py_create_kwargs(
@@ -1254,6 +1241,30 @@ def _workspace_h5py_rebuild_dimension_scales(
                 target_obj.dims[axis].attach_scale(scale)
 
 
+def _workspace_h5_variables_are_local(group: typing.Any, file: typing.Any) -> bool:
+    for name in group:
+        if not isinstance(group.get(name, getlink=True), h5py.HardLink):
+            return False
+        obj = group[name]
+        if not isinstance(obj, h5py.Dataset) or obj.file.id != file.id:
+            return False
+    return True
+
+
+def _workspace_h5_variable_ids(
+    file: typing.Any, group: typing.Any
+) -> tuple[os.stat_result, tuple[tuple[str, int], ...]] | None:
+    """Identify the open file and its complete set of verified local variables."""
+    with contextlib.suppress(OSError, RuntimeError, TypeError, ValueError):
+        handle = file.id.get_vfd_handle()
+        if isinstance(handle, tuple):
+            handle = handle[0]
+        return os.fstat(handle), tuple(
+            (name, int(h5py.h5o.get_info(obj.id).addr)) for name, obj in group.items()
+        )
+    return None
+
+
 def _copy_workspace_h5_group_to_open_file(
     source_file: typing.Any,
     target_file: typing.Any,
@@ -1275,29 +1286,13 @@ def _copy_workspace_h5_group_to_open_file(
     if target_name in parent:
         del parent[target_name]
     shared_key = None
-    if shared_groups is not None and all(
-        isinstance(source_group.get(name, getlink=True), h5py.HardLink)
-        and isinstance(obj, h5py.Dataset)
-        and obj.file.id == source_file.id
-        for name, obj in source_group.items()
+    if shared_groups is not None and _workspace_h5_variables_are_local(
+        source_group, source_file
     ):
-        # Identify the open file, not only its path: the path can be replaced
-        # while a retained reader still refers to the original file.
-        with contextlib.suppress(OSError, RuntimeError, TypeError, ValueError):
-            handle = source_file.id.get_vfd_handle()
-            if isinstance(handle, tuple):
-                handle = handle[0]
-            stat = os.fstat(handle)
-            shared_key = (
-                stat.st_dev,
-                stat.st_ino,
-                stat.st_size,
-                stat.st_mtime_ns,
-                tuple(
-                    (name, int(h5py.h5o.get_info(obj.id).addr))
-                    for name, obj in source_group.items()
-                ),
-            )
+        variable_ids = _workspace_h5_variable_ids(source_file, source_group)
+        if variable_ids is not None:
+            info, ids = variable_ids
+            shared_key = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, ids
         shared_path = None if shared_key is None else shared_groups.get(shared_key)
         if shared_path is not None:
             shared_group = target_file[shared_path]
@@ -1336,78 +1331,90 @@ class _WorkspaceDatasetSharing:
     """
 
     def __init__(self) -> None:
-        self._datasets: dict[bytes, list[tuple[str, xr.Dataset]]] = {}
+        self._datasets: dict[int, list[tuple[str, xr.Dataset]]] = {}
 
     @staticmethod
-    def _blocks(values: np.ndarray) -> Iterator[bytes]:
-        for block in np.nditer(
-            values,
-            flags=["external_loop", "buffered", "zerosize_ok"],
-            op_flags=[["readonly"]],
-            order="C",
-            buffersize=max(1, (1 << 20) // max(1, values.dtype.itemsize)),
-        ):
-            yield typing.cast("np.ndarray", block).tobytes()
-
-    @classmethod
-    def _key(cls, ds: xr.Dataset) -> bytes | None:
+    def _key(ds: xr.Dataset) -> int | None:
         if any(
             not variable._in_memory or variable.dtype.kind not in "biufcSU"
             for variable in ds.variables.values()
         ) or not _workspace_dataset_can_write_h5py(ds):
             return None
-        digest = hashlib.sha256()
+        # This checksum only selects candidates within one save. A match
+        # still requires the full metadata and byte comparison in _equal.
+        checksum = 0
         for name in sorted(ds.variables, key=str):
             variable = ds.variables[name]
-            digest.update(
-                repr((name, variable.dims, variable.shape, variable.dtype.str)).encode()
-            )
-            for block in cls._blocks(np.asarray(variable.data)):
-                digest.update(block)
-        return digest.digest()
-
-    @staticmethod
-    def _equal(left: xr.Dataset, right: xr.Dataset) -> bool:
-        if (
-            set(left.coords) != set(right.coords)
-            or left.variables.keys() != right.variables.keys()
-        ):
-            return False
-        for name, variable in left.variables.items():
-            other = right.variables[name]
-            if (
-                variable.dims != other.dims
-                or variable.shape != other.shape
-                or variable.dtype != other.dtype
-                or not utils.dict_equiv(variable.attrs, other.attrs)
-            ):
-                return False
-            # Iterate together to align blocks even when array strides differ.
-            # Compare bytes to preserve signed zero and NaN payloads.
-            for a, b in np.nditer(
-                [np.asarray(variable.data), np.asarray(other.data)],
+            layout = (name, variable.dims, variable.shape, variable.dtype.str)
+            checksum = zlib.crc32(repr(layout).encode(), checksum)
+            for block in np.nditer(
+                np.asarray(variable.data),
                 flags=["external_loop", "buffered", "zerosize_ok"],
-                op_flags=[["readonly"], ["readonly"]],
+                op_flags=[["readonly"]],
                 order="C",
                 buffersize=max(1, (1 << 20) // max(1, variable.dtype.itemsize)),
             ):
-                if a.tobytes() != b.tobytes():
-                    return False
+                checksum = zlib.crc32(np.ascontiguousarray(block), checksum)
+        return checksum
+
+    @staticmethod
+    def _equal(left: xr.Dataset, right: xr.Dataset) -> bool:
+        return (
+            set(left.coords) == set(right.coords)
+            and left.variables.keys() == right.variables.keys()
+            and all(
+                _same_variable(variable, right.variables[name])
+                for name, variable in left.variables.items()
+            )
+        )
+
+    @staticmethod
+    def _link_variables(
+        target: typing.Any, path: str, ds: xr.Dataset, previous_path: str
+    ) -> None:
+        parent = _ensure_h5_parent_group(target, path)
+        group = parent.create_group(path.rstrip("/").rsplit("/", maxsplit=1)[-1])
+        for name, obj in target[previous_path].items():
+            group[name] = obj
+        _replace_h5_attrs(group.attrs, ds.attrs)
+
+    def link_existing(
+        self,
+        target: typing.Any,
+        path: str,
+        ds: xr.Dataset,
+        previous_path: str,
+        *,
+        index: bool,
+    ) -> bool:
+        """Link a verified source even when its values are lazy."""
+        if (
+            previous_path not in target
+            or not _workspace_h5_variables_are_local(target[previous_path], target)
+            or set(target[previous_path]) != set(ds.variables)
+        ):
+            return False
+        self._link_variables(target, path, ds, previous_path)
+        # Skip the checksum when all new groups link to known variables.
+        if index and (key := self._key(ds)) is not None:
+            self.remember(key, previous_path, ds)
         return True
 
-    def link(self, target: typing.Any, path: str, ds: xr.Dataset, key: bytes) -> bool:
+    def link(
+        self,
+        target: typing.Any,
+        path: str,
+        ds: xr.Dataset,
+        key: int,
+    ) -> bool:
         for previous_path, previous in self._datasets.get(key, ()):
-            if not self._equal(ds, previous):
+            if ds is not previous and not self._equal(ds, previous):
                 continue
-            parent = _ensure_h5_parent_group(target, path)
-            group = parent.create_group(path.rstrip("/").rsplit("/", maxsplit=1)[-1])
-            for name, obj in target[previous_path].items():
-                group[name] = obj
-            _replace_h5_attrs(group.attrs, ds.attrs)
+            self._link_variables(target, path, ds, previous_path)
             return True
         return False
 
-    def remember(self, key: bytes, path: str, ds: xr.Dataset) -> None:
+    def remember(self, key: int, path: str, ds: xr.Dataset) -> None:
         self._datasets.setdefault(key, []).append((path, ds))
 
 
@@ -1603,12 +1610,39 @@ def _workspace_h5py_dataset_has_only_independent_tool_items(
     )
 
 
+class _WorkspaceImageBackupCache:
+    """In-memory variables and exact source versions for one Replace transaction."""
+
+    def __init__(self) -> None:
+        self.datasets: dict[tuple[typing.Any, ...], xr.Dataset] = {}
+        self.backing_versions: dict[tuple[pathlib.Path, str], FileVersion] = {}
+
+
+def load_workspace_dataset(
+    path: str | os.PathLike[str],
+    group: str,
+    *,
+    data_name: str,
+    image_backup: _WorkspaceImageBackupCache | None = None,
+) -> xr.Dataset:
+    """Read all values now. Use the xarray backend for other encodings."""
+    dataset = _read_workspace_dataset_group_h5py(
+        path, group, preferred_data_name=data_name, image_backup=image_backup
+    )
+    if dataset is not None:
+        return dataset
+
+    with open_workspace_dataset(path, group, chunks=None) as opened:
+        return _restore_workspace_dataset_attrs(opened.load())
+
+
 def _read_workspace_dataset_group_h5py(
     fname: str | os.PathLike[str],
     group_path: str,
     *,
     preferred_data_name: str | None = None,
     data_variables: Mapping[Hashable, xr.Variable] | None = None,
+    image_backup: _WorkspaceImageBackupCache | None = None,
 ) -> xr.Dataset | None:
     """Read native dimensions and metadata, optionally borrowing lazy values.
 
@@ -1631,18 +1665,47 @@ def _read_workspace_dataset_group_h5py(
         if group_path not in h5_file or not isinstance(h5_file[group_path], h5py.Group):
             return None
         group = h5_file[group_path]
+        shared_key = None
+        if (
+            image_backup is not None
+            and _workspace_h5_variables_are_local(group, h5_file)
+            and all(not obj.is_virtual and not obj.external for obj in group.values())
+        ):
+            variable_ids = _workspace_h5_variable_ids(h5_file, group)
+            if variable_ids is not None:
+                info, ids = variable_ids
+                version = FileVersion.from_stat(os.path.abspath(fname), info)
+                shared_key = (version, ids)
+                cached = image_backup.datasets.get(shared_key)
+                if cached is not None:
+                    image_backup.backing_versions[(pathlib.Path(fname), group_path)] = (
+                        version
+                    )
+                    ds = cached.copy(deep=False)
+                    ds.attrs = _h5py_attrs_to_dict(group.attrs)
+                    return _restore_unlabeled_dims(ds)
         datasets: dict[str, h5py.Dataset] = {}
+        checkpoint = (
+            _persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR in group.attrs
+        )
         for name, obj in group.items():
             if not isinstance(
                 obj, h5py.Dataset
             ) or not _workspace_h5py_dataset_storage_supported(obj):
+                if checkpoint:
+                    return None
                 continue
-            marker = obj.attrs.get("CLASS")
-            if isinstance(marker, bytes):
-                marker = marker.decode()
-            if marker == "DIMENSION_SCALE":
-                continue
-            datasets[name] = obj
+            scale = _workspace_h5py_dataset_is_dimension_scale(obj)
+            # The comparison must see the same values and dimensions as a
+            # lazy checkpoint read. Let xarray decode NetCDF encodings and
+            # dimension placeholders that do not represent coordinates.
+            if checkpoint and (
+                not _NETCDF_ENCODING_ATTRS.isdisjoint(obj.attrs)
+                or (scale and _workspace_h5py_attr_text(obj.attrs.get("NAME")) != name)
+            ):
+                return None
+            if not scale:
+                datasets[name] = obj
         if preferred_data_name is not None and preferred_data_name in datasets:
             data_name = preferred_data_name
         elif len(datasets) == 1:
@@ -1847,7 +1910,7 @@ def _read_workspace_dataset_group_h5py(
                     continue
                 data_vars[variable_name] = variable
 
-        return _serialization.restore_private_coords(
+        ds = _serialization.restore_private_coords(
             xr.Dataset(
                 data_vars,
                 coords=coords,
@@ -1855,6 +1918,12 @@ def _read_workspace_dataset_group_h5py(
             ),
             data_name,
         )
+        if image_backup is not None and shared_key is not None:
+            image_backup.datasets[shared_key] = ds
+            image_backup.backing_versions[(pathlib.Path(fname), group_path)] = (
+                shared_key[0]
+            )
+        return _restore_unlabeled_dims(ds)
 
 
 def _workspace_h5py_data_name(ds: xr.Dataset) -> typing.Hashable | None:
@@ -2173,7 +2242,6 @@ def _write_workspace_dataset_group_to_file(
         "source",
     }
     for variable in ds.variables.values():
-        variable.attrs.pop("_FillValue", None)
         for key in stale_encoding_keys:
             variable.encoding.pop(key, None)
 

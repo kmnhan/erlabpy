@@ -1473,13 +1473,6 @@ class FigureOperationEditor(QtWidgets.QWidget):
             return messages[0]
         return f"{len(messages)} invalid inputs: " + "; ".join(messages)
 
-    def record_input_error(
-        self, widget: QtWidgets.QWidget, error: FigureComposerInputError
-    ) -> None:
-        self._record_input_error_for_key(
-            self._input_error_key(widget), self._operation_ids_for_error(), error
-        )
-
     def _record_input_error_for_key(
         self,
         key: str,

@@ -24,5 +24,12 @@ accelerator is unavailable, use **CPU** or **Automatic**. CoreML can take longer
 first run while it prepares the model. The provider choice is saved with the tool and
 included in copied code and result history.
 
-Saved tools include the last completed result, so reopening does not run the model
-again. A custom model file is required only when you run denoise or refresh the input.
+The output in ImageTool uses the last completed result. Changing a setting leaves
+that result and its copied code unchanged. Select **Run denoise** to apply the new
+settings. In the Manager, select **Refresh** on the output or enable **Auto** to
+use the new result.
+
+A saved workspace and a standalone tool file both preserve the completed
+result. You can open the standalone file without the workspace or the model.
+To denoise a new input or run the copied code, keep the custom model file at
+its recorded path.

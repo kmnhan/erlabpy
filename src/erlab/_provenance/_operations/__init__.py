@@ -1,9 +1,10 @@
 """Concrete operations recorded by ImageTool provenance."""
 
-from erlab.interactive.imagetool._provenance._operations._analysis import (
+from erlab._provenance._operations._analysis import (
     SHIFT_MODES,
-    AverageOperation,
+    ArithmeticOperation,
     BoxcarFilterOperation,
+    ClipOperation,
     CoarsenOperation,
     ConcatOperation,
     CorrectWithEdgeOperation,
@@ -11,12 +12,16 @@ from erlab.interactive.imagetool._provenance._operations._analysis import (
     DivideByCoordOperation,
     FillNaOperation,
     GaussianFilterOperation,
+    GoldCorrectionOperation,
+    GoldEdgeOperation,
+    GoldFitOperation,
     ImageDerivativeOperation,
     InterpolationFromInputOperation,
     InterpolationOperation,
     LeadingEdgeOperation,
     NormalizeOperation,
     QSelAggregationOperation,
+    ReductionOperation,
     RemoveMeshOperation,
     RotateOperation,
     ShiftFromInputOperation,
@@ -25,28 +30,29 @@ from erlab.interactive.imagetool._provenance._operations._analysis import (
     SymmetrizeNfoldOperation,
     SymmetrizeOperation,
     ThinOperation,
+    UfuncOperation,
     UniformInterpolationOperation,
 )
-from erlab.interactive.imagetool._provenance._operations._coordinates import (
+from erlab._provenance._operations._coordinates import (
     AffineCoordOperation,
     AssignAttrsOperation,
     AssignCoord1DOperation,
+    AssignCoordFromInputOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
     DropScalarCoordsOperation,
     RenameDimsCoordsOperation,
     SwapDimsOperation,
 )
-from erlab.interactive.imagetool._provenance._operations._core import (
+from erlab._provenance._operations._core import (
+    FitParameterSelectionOperation,
     ModelFitOperation,
     ScriptCodeOperation,
     _model_fit_parameters_code,
     _ModelFitParameterSpec,
 )
-from erlab.interactive.imagetool._provenance._operations._extension import (
-    ExtensionRoutineOperation,
-)
-from erlab.interactive.imagetool._provenance._operations._kspace import (
+from erlab._provenance._operations._extension import ExtensionRoutineOperation
+from erlab._provenance._operations._kspace import (
     KspaceConfigurationOperation,
     KspaceConvertOperation,
     KspaceInnerPotentialOperation,
@@ -55,13 +61,17 @@ from erlab.interactive.imagetool._provenance._operations._kspace import (
     MaskWithPolygonOperation,
     SliceAlongPathOperation,
 )
-from erlab.interactive.imagetool._provenance._operations._selection import (
+from erlab._provenance._operations._selection import (
+    ChunkOperation,
+    ComputeOperation,
+    Float64Operation,
     ImageToolSelectionSourceBinding,
     IselOperation,
     QSelOperation,
     RenameOperation,
     SelectCoordOperation,
     SelOperation,
+    SetItemOperation,
     SortByOperation,
     SortCoordOrderOperation,
     SqueezeOperation,
@@ -71,13 +81,17 @@ from erlab.interactive.imagetool._provenance._operations._selection import (
 __all__ = (
     "SHIFT_MODES",
     "AffineCoordOperation",
+    "ArithmeticOperation",
     "AssignAttrsOperation",
     "AssignCoord1DOperation",
+    "AssignCoordFromInputOperation",
     "AssignCoordsOperation",
     "AssignScalarCoordOperation",
-    "AverageOperation",
     "BoxcarFilterOperation",
+    "ChunkOperation",
+    "ClipOperation",
     "CoarsenOperation",
+    "ComputeOperation",
     "ConcatOperation",
     "CorrectWithEdgeOperation",
     "DenoiseOperation",
@@ -85,7 +99,12 @@ __all__ = (
     "DropScalarCoordsOperation",
     "ExtensionRoutineOperation",
     "FillNaOperation",
+    "FitParameterSelectionOperation",
+    "Float64Operation",
     "GaussianFilterOperation",
+    "GoldCorrectionOperation",
+    "GoldEdgeOperation",
+    "GoldFitOperation",
     "ImageDerivativeOperation",
     "ImageToolSelectionSourceBinding",
     "InterpolationFromInputOperation",
@@ -102,6 +121,7 @@ __all__ = (
     "NormalizeOperation",
     "QSelAggregationOperation",
     "QSelOperation",
+    "ReductionOperation",
     "RemoveMeshOperation",
     "RenameDimsCoordsOperation",
     "RenameOperation",
@@ -109,6 +129,7 @@ __all__ = (
     "ScriptCodeOperation",
     "SelOperation",
     "SelectCoordOperation",
+    "SetItemOperation",
     "ShiftFromInputOperation",
     "ShiftMode",
     "ShiftOperation",
@@ -121,6 +142,7 @@ __all__ = (
     "SymmetrizeOperation",
     "ThinOperation",
     "TransposeOperation",
+    "UfuncOperation",
     "UniformInterpolationOperation",
     "_ModelFitParameterSpec",
     "_model_fit_parameters_code",

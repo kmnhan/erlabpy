@@ -17,10 +17,12 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool._provenance._model import (
-    FileDataSelection,
-    ToolProvenanceOperation,
+from erlab._provenance._files import (
+    _processed_ndim,
+    _reducible_shape,
+    _selectable_file_variables,
 )
+from erlab._provenance._model import FileDataSelection, ToolProvenanceOperation
 
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Sequence
@@ -159,6 +161,8 @@ class ImageSlicerState(typing.TypedDict):
     manual_limits: dict[str, list[float]]
     axis_inversions: typing.NotRequired[dict[str, bool]]
     filter_operation: typing.NotRequired[dict[str, typing.Any] | None]
+    filter_execution: typing.NotRequired[dict[str, bool | str]]
+    filter_input_dims: typing.NotRequired[dict[str, typing.Any]]
     cursor_colors: list[str]
     controls_visible: typing.NotRequired[bool]
     file_path: typing.NotRequired[str | None]
@@ -191,29 +195,8 @@ class _SuppressNanWarning(contextlib.ContextDecorator):
 suppressnanwarning = _SuppressNanWarning()
 
 
-def _processed_ndim(darr: xr.DataArray) -> int:
-    if darr.ndim == 1:
-        nd = 2
-    elif darr.ndim > 4:
-        nd = len(tuple(s for s in darr.shape if s != 1))
-    else:
-        nd = darr.ndim
-    return nd
-
-
 def _supported_shape(darr: xr.DataArray) -> bool:
     return _processed_ndim(darr) in (2, 3, 4)
-
-
-def _reducible_shape(darr: xr.DataArray) -> bool:
-    return _processed_ndim(darr) >= 2
-
-
-def _datatree_dataarray_selection(
-    source_path: str, variable_name: Hashable
-) -> tuple[str, Hashable]:
-    node_path = source_path.rstrip("/") or "/"
-    return node_path, variable_name
 
 
 class _SelectDataArraysDialog(QtWidgets.QDialog):
@@ -223,42 +206,16 @@ class _SelectDataArraysDialog(QtWidgets.QDialog):
     def __init__(
         self,
         parent: QtWidgets.QWidget | None,
-        data: xr.Dataset | xr.DataTree,
+        inputs: Sequence[_PreparedInputData],
     ) -> None:
         super().__init__(parent)
-        self._data_arrays: list[xr.DataArray] = []
-        self._selections: list[FileDataSelection] = []
-        self._source_paths: list[str] = []
-        variable_names: list[str] = []
-
-        if isinstance(data, xr.Dataset):
-            for variable_name, darr in data.data_vars.items():
-                if _reducible_shape(darr):
-                    self._data_arrays.append(darr)
-                    self._selections.append(
-                        FileDataSelection(
-                            kind="dataset_variable",
-                            value=variable_name,
-                        )
-                    )
-                    self._source_paths.append("/")
-                    variable_names.append(str(variable_name))
-        else:
-            for leaf in data.leaves:
-                source_path = str(leaf.path)
-                for variable_name, darr in leaf.dataset.data_vars.items():
-                    if _reducible_shape(darr):
-                        self._data_arrays.append(darr)
-                        self._selections.append(
-                            FileDataSelection(
-                                kind="datatree_variable",
-                                value=_datatree_dataarray_selection(
-                                    source_path, variable_name
-                                ),
-                            )
-                        )
-                        self._source_paths.append(source_path)
-                        variable_names.append(str(variable_name))
+        self._inputs = inputs
+        self._source_paths = [
+            item.selection.value[0]
+            if item.selection.kind == "datatree_variable"
+            else "/"
+            for item in inputs
+        ]
 
         self.setWindowTitle("Select Data Variables")
 
@@ -313,13 +270,13 @@ class _SelectDataArraysDialog(QtWidgets.QDialog):
         else:
             layout.addWidget(self._tree_widget)
 
-        for source_index, (darr, source_path, variable_name) in enumerate(
-            zip(self._data_arrays, self._source_paths, variable_names, strict=True)
-        ):
+        for source_index, prepared in enumerate(inputs):
+            darr = prepared.data
+            source_path = self._source_paths[source_index]
             row_text = [""] * self._tree_widget.columnCount()
             if show_path_tree:
                 row_text[1] = source_path.strip("/")
-            row_text[name_column] = variable_name
+            row_text[name_column] = str(darr.name)
             row_text[ndim_column] = str(darr.ndim)
             row_text[size_column] = erlab.utils.formatting.format_nbytes(darr.nbytes)
             if not _supported_shape(darr):
@@ -532,15 +489,7 @@ class _SelectDataArraysDialog(QtWidgets.QDialog):
                 index = typing.cast(
                     "int", item.data(0, QtCore.Qt.ItemDataRole.UserRole)
                 )
-                data = self._data_arrays[index]
-                selected.append(
-                    _PreparedInputData(
-                        data=data,
-                        selection=self._selections[index],
-                        source_ndim=data.ndim,
-                        source_dtype=np.dtype(data.dtype),
-                    )
-                )
+                selected.append(self._inputs[index])
         return tuple(selected)
 
     def _update_ok_enabled(self, *_args: object) -> None:
@@ -599,7 +548,7 @@ class _SelectDataArraysDialog(QtWidgets.QDialog):
             self._details.clear()
             return
 
-        data_array = self._data_arrays[typing.cast("int", candidate_index)]
+        data_array = self._inputs[typing.cast("int", candidate_index)].data
         self._details.setHtml(
             erlab.interactive.utils._apply_qt_accent_color(
                 erlab.utils.formatting.format_darr_html(
@@ -627,13 +576,12 @@ def _select_input_dataarrays(
 ) -> tuple[_PreparedInputData, ...] | None:
     parsed_data = _parse_input_data(data)
     if len(parsed_data) > 1 and isinstance(data, xr.Dataset | xr.DataTree):
-        dialog = _SelectDataArraysDialog(parent, data)
+        dialog = _SelectDataArraysDialog(parent, parsed_data)
         if not dialog.exec():
             return None
-        selected = dialog.selected_dataarrays()
-        if not selected:
-            return None
-        return _prepare_parsed_input_data(selected, parent, allow_dialog=True)
+        return _prepare_parsed_input_data(
+            dialog.selected_dataarrays(), parent, allow_dialog=True
+        )
     return _prepare_parsed_input_data(parsed_data, parent, allow_dialog=True)
 
 
@@ -766,50 +714,31 @@ def _parse_input_data(
         data_array = xr.DataArray(data) if not isinstance(data, xr.DataArray) else data
         if not _reducible_shape(data_array):
             raise ValueError(f"No valid data for ImageTool found in {input_cls}")
-        parsed = (
+        parsed = [
             _PreparedInputData(
                 data=data_array,
                 selection=FileDataSelection(kind="dataarray"),
                 source_ndim=data_array.ndim,
                 source_dtype=np.dtype(data_array.dtype),
-            ),
-        )
-    elif isinstance(data, xr.Dataset):
-        parsed = tuple(
+            )
+        ]
+    elif isinstance(data, xr.Dataset | xr.DataTree):
+        parsed = [
             _PreparedInputData(
                 data=darr,
-                selection=FileDataSelection(
-                    kind="dataset_variable",
-                    value=variable_name,
-                ),
+                selection=selection,
                 source_ndim=darr.ndim,
                 source_dtype=np.dtype(darr.dtype),
             )
-            for variable_name, darr in data.data_vars.items()
-            if _reducible_shape(darr)
-        )
-    elif isinstance(data, xr.DataTree):
-        parsed = tuple(
-            _PreparedInputData(
-                data=darr,
-                selection=FileDataSelection(
-                    kind="datatree_variable",
-                    value=_datatree_dataarray_selection(str(leaf.path), variable_name),
-                ),
-                source_ndim=darr.ndim,
-                source_dtype=np.dtype(darr.dtype),
-            )
-            for leaf in data.leaves
-            for variable_name, darr in leaf.dataset.data_vars.items()
-            if _reducible_shape(darr)
-        )
+            for darr, selection in _selectable_file_variables(data)
+        ]
     else:
         if not isinstance(data, collections.abc.Sequence):
             raise TypeError(
                 f"Unsupported input type {input_cls}. Expected DataArray, Dataset, "
                 "DataTree, numpy array, or a list of DataArray or numpy arrays."
             )
-        parsed_list: list[_PreparedInputData] = []
+        parsed = []
         for index, d in enumerate(data):
             if not isinstance(d, xr.DataArray | np.ndarray):
                 raise TypeError(
@@ -820,7 +749,7 @@ def _parse_input_data(
             data_array = xr.DataArray(d) if not isinstance(d, xr.DataArray) else d
             if not _reducible_shape(data_array):
                 continue
-            parsed_list.append(
+            parsed.append(
                 _PreparedInputData(
                     data=data_array,
                     selection=FileDataSelection(kind="sequence_index", value=index),
@@ -828,9 +757,8 @@ def _parse_input_data(
                     source_dtype=np.dtype(data_array.dtype),
                 )
             )
-        parsed = tuple(parsed_list)
 
-    if len(parsed) == 0:
+    if not parsed:
         raise ValueError(f"No valid data for ImageTool found in {input_cls}")
 
-    return list(parsed)
+    return parsed

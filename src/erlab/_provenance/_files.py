@@ -7,18 +7,22 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import xarray as xr
 
 import erlab
-from erlab.interactive.imagetool._provenance._code import _provenance_value_code
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._checkpoint import (
+    FileVersion,
+    _guard_file_variables,
+    _read_versioned_file,
+)
+from erlab._provenance._code import _provenance_value_code
+from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
     FileReplayCall,
-    ReplayStage,
     ReplayStep,
     ToolProvenanceSpec,
     file_load,
@@ -26,7 +30,10 @@ from erlab.interactive.imagetool._provenance._model import (
 
 if typing.TYPE_CHECKING:
     import os
+    from collections.abc import Iterator
     from pathlib import Path
+
+    from erlab._provenance._records import FileLoad
 
 
 _LOAD_KWARGS_NOT_FOR_IDENTIFY = frozenset(
@@ -73,13 +80,76 @@ _SUPPORTED_CALLABLE_LOADERS: Mapping[str, Callable[..., typing.Any]] = (
             "xarray.open_dataarray": xr.open_dataarray,
             "xarray.load_dataset": xr.load_dataset,
             "xarray.open_dataset": xr.open_dataset,
-            "xarray.load_datatree": xr.load_datatree,
             "xarray.open_datatree": xr.open_datatree,
+            # xarray 2024.10 provides open_datatree but not its eager counterpart.
+            **(
+                {"xarray.load_datatree": xr.load_datatree}
+                if hasattr(xr, "load_datatree")
+                else {}
+            ),
         }
     )
 )
 
 _LOCAL_CALLABLE_LOADERS: dict[str, Callable[..., typing.Any]] = {}
+_MAX_STORAGE_LINKS = 256
+
+
+def _single_netcdf_file(path: str) -> bool:
+    """Check the storage layout without reading any dataset values."""
+    with open(path, "rb") as stream:
+        if stream.read(4) in {b"CDF\x01", b"CDF\x02", b"CDF\x05"}:
+            return True
+
+    import h5py
+
+    if not h5py.is_hdf5(path):
+        return False
+
+    with h5py.File(path, "r") as handle:
+        inspected = 0
+
+        def unverified(name: bytes, info: typing.Any) -> bool | None:
+            nonlocal inspected
+            inspected += 1
+            if inspected > _MAX_STORAGE_LINKS:
+                return True
+            if info.type == h5py.h5l.TYPE_SOFT:
+                return None
+            if info.type != h5py.h5l.TYPE_HARD:
+                return True
+            item = handle[name]
+            if isinstance(item, h5py.Dataset):
+                layout = item.id.get_create_plist()
+                if (
+                    layout.get_layout() == h5py.h5d.VIRTUAL
+                    or layout.get_external_count()
+                ):
+                    return True
+            return None
+
+        # H5Lvisit sees external links without resolving or opening them.
+        return handle.id.links.visit(unverified, info=True) is None
+
+
+def _capture_loader_file(
+    path: str | os.PathLike[str], loader: object, kwargs: Mapping[str, typing.Any]
+) -> FileVersion | None:
+    """Identify a local xarray file before opening it with a known backend."""
+    if not any(loader is known for known in _SUPPORTED_CALLABLE_LOADERS.values()):
+        return None
+    if kwargs.get("engine") not in {None, "h5netcdf", "netcdf4", "scipy"}:
+        return None
+    if kwargs.get("driver") or (kwargs.get("backend_kwargs") or {}).get("driver"):
+        return None
+    try:
+        version = FileVersion.capture(path)
+        if _single_netcdf_file(version.path):
+            return version
+    except (ImportError, KeyError, OSError, RuntimeError, ValueError):
+        pass
+    # Unrecognized layouts and multi-file stores use an owned checkpoint.
+    return None
 
 
 def _file_path_stem(path: str | os.PathLike[str]) -> str:
@@ -231,6 +301,45 @@ def _parse_serialized_file_data_selection(value: typing.Any) -> FileDataSelectio
     return FileDataSelection.model_validate(value)
 
 
+def _legacy_dataarray_selection(
+    loader: object, selection: FileDataSelection
+) -> FileDataSelection | None:
+    """Resolve only an unambiguous position without opening a saved file."""
+    if (
+        selection.kind == "parsed_index"
+        and selection.value == 0
+        and (loader is xr.load_dataarray or loader is xr.open_dataarray)
+    ):
+        return FileDataSelection(kind="dataarray")
+    return None
+
+
+def _with_migrated_file_source(
+    saved: ToolProvenanceSpec,
+    migrated: ToolProvenanceSpec,
+    previous: FileDataSelection,
+) -> ToolProvenanceSpec:
+    """Update the saved recipe only if it used the same file and array."""
+    source = saved.file_load_source
+    replacement = migrated.file_load_source
+    if source is None or replacement is None or source.path != replacement.path:
+        return saved
+    call = source.replay_call
+    current = replacement.replay_call
+    if (
+        call is None
+        or current is None
+        or call.selection != previous
+        or call.kind != current.kind
+        or call.target.replace(":", ".") != current.target
+        or call.kwargs != current.kwargs
+    ):
+        return saved
+    return saved.model_copy(
+        update={"seed_code": migrated.seed_code, "file_load_source": replacement}
+    )
+
+
 @dataclass(frozen=True)
 class _LoadSourceDetails:
     """Display and copy-code details for data loaded from a file.
@@ -274,7 +383,7 @@ class _ResolvedLoadFunc:
         """Return human-readable kwargs text for the file-source details dialog."""
         if not self.kwargs:
             return "(none)"
-        return erlab.interactive.utils.format_kwargs(
+        return erlab.utils._code.format_kwargs(
             typing.cast(
                 "dict[typing.Hashable, typing.Any]",
                 _loader_kwargs_for_code(self.kwargs),
@@ -295,13 +404,19 @@ class _ResolvedLoadFunc:
             cast_float64=self.cast_float64,
         )
 
-    def load_code(self, file_path: Path, *, assign: str) -> str | None:
+    def load_code(
+        self, file_path: Path, *, assign: str, backing: FileVersion | None = None
+    ) -> str | None:
         """Return user-facing Python that reloads the same selected file data."""
+        if not erlab.utils.misc._is_valid_identifier(assign):
+            raise ValueError("assign must be a valid Python identifier")
         if self.selection.kind == "parsed_index" or not self.loader_expr:
             return None
 
         imports = list(self.imports)
-        call_args = self._call_args(file_path)
+        call_args = self._call_args(file_path, recorded=backing is not None)
+        if backing is not None:
+            imports.append("import erlab")
         if self.kind == "extension_loader" and any(
             "np." in argument for argument in call_args
         ):
@@ -315,16 +430,69 @@ class _ResolvedLoadFunc:
             lines.append("")
         lines.extend(self.setup_lines)
 
-        call_expr = _file_data_selection_code(call_expr, self.selection)
-        if self.cast_float64:
-            call_expr = f'{call_expr}.astype("float64")'
+        if backing is None:
+            call_expr = _file_data_selection_code(call_expr, self.selection)
+            if self.cast_float64:
+                call_expr = f'{call_expr}.astype("float64")'
+        else:
+            file_args = [repr(backing.path)]
+            native = (
+                self.kind == "callable"
+                and self.target in _SUPPORTED_CALLABLE_LOADERS
+                and self.selection.kind
+                in {"dataarray", "dataset_variable", "datatree_variable"}
+            )
+            if native:
+                file_args.append(self.loader_expr)
+                if self.kwargs:
+                    options = _provenance_value_code(
+                        _loader_kwargs_for_code(self.kwargs)
+                    )
+                    file_args.append(f"read_kwargs={options}")
+                if self.selection.kind == "dataset_variable":
+                    file_args.append(
+                        f"variable={_provenance_value_code(self.selection.value)}"
+                    )
+                elif self.selection.kind == "datatree_variable":
+                    node, key = typing.cast(
+                        "tuple[str, typing.Hashable]", self.selection.value
+                    )
+                    file_args.extend(
+                        (
+                            f"node_path={node!r}",
+                            f"variable={_provenance_value_code(key)}",
+                        )
+                    )
+            else:
+                file_args.append(f"lambda path: {call_expr}")
+                if self.selection.kind != "dataarray":
+                    container = {
+                        "dataset_variable": "dataset",
+                        "datatree_variable": "tree",
+                        "sequence_index": "arrays",
+                    }[self.selection.kind]
+                    selected = _file_data_selection_code(container, self.selection)
+                    file_args.append(f"select=lambda {container}: {selected}")
+            if self.cast_float64:
+                file_args.append('dtype="float64"')
+            file_args.extend(
+                (
+                    f"device={backing.device}",
+                    f"inode={backing.inode}",
+                    f"size={backing.size}",
+                    f"modified_ns={backing.modified_ns}",
+                    f"changed_ns={backing.changed_ns}",
+                )
+            )
+            call_expr = f"erlab.io.read_file_version({', '.join(file_args)})"
         lines.append(f"{assign} = {call_expr}")
         return "\n".join(lines)
 
-    def _call_args(self, file_path: Path) -> list[str]:
+    def _call_args(self, file_path: Path, *, recorded: bool = False) -> list[str]:
         """Return loader call arguments, using compact scan-number syntax when safe."""
+        path_expr = "path" if recorded else repr(str(file_path))
         if self.kind == "extension_loader":
-            call_args = [f"pathlib.Path({str(file_path)!r})"]
+            call_args = [f"pathlib.Path({path_expr})"]
             call_args.extend(
                 f"{name}={_provenance_value_code(value)}"
                 for name, value in _loader_kwargs_for_code(self.kwargs).items()
@@ -333,12 +501,12 @@ class _ResolvedLoadFunc:
         kwargs_str = _format_call_kwargs(self.kwargs)
         scan_call_args = (
             _scan_number_load_call_args(file_path, self.loader_name, self.kwargs)
-            if self.loader_name is not None
+            if self.loader_name is not None and not recorded
             else None
         )
         if scan_call_args is not None:
             return scan_call_args
-        call_args = [repr(str(file_path))]
+        call_args = [path_expr]
         if kwargs_str:
             call_args.append(kwargs_str)
         return call_args
@@ -346,7 +514,7 @@ class _ResolvedLoadFunc:
 
 def _format_call_kwargs(kwargs: dict[str, typing.Any]) -> str:
     return (
-        erlab.interactive.utils.format_call_kwargs(
+        erlab.utils._code.format_call_kwargs(
             typing.cast(
                 "dict[typing.Hashable, typing.Any]",
                 _loader_kwargs_for_code(kwargs),
@@ -466,7 +634,7 @@ def _scan_number_load_call_args(
     call_args = [repr(scan_num), f"data_dir={str(data_dir)!r}"]
     if load_kwargs:
         call_args.append(
-            erlab.interactive.utils.format_call_kwargs(
+            erlab.utils._code.format_call_kwargs(
                 typing.cast(
                     "dict[typing.Hashable, typing.Any]",
                     _loader_kwargs_for_code(load_kwargs),
@@ -582,6 +750,7 @@ def _extension_loader_load_code(
     *,
     assign: str,
     loader_expression: str,
+    backing: FileVersion | None = None,
 ) -> str:
     """Build one structured file load from an existing script binding."""
     replay_call = typing.cast("FileReplayCall", load_source.replay_call)
@@ -600,7 +769,9 @@ def _extension_loader_load_code(
         extension_source_hash=typing.cast("str", replay_call.source_hash),
         extension_capability_id=typing.cast("str", replay_call.capability_id),
     )
-    code = resolved.load_code(pathlib.Path(load_source.path), assign=assign)
+    code = resolved.load_code(
+        pathlib.Path(load_source.path), assign=assign, backing=backing
+    )
     if code is None:
         raise ValueError("extension loaders do not support parsed-index selections")
     return code
@@ -721,25 +892,6 @@ def _resolve_load_func(
     )
 
 
-def _load_code_from_file_details(
-    file_path: Path,
-    load_func: _LoadFunc | None,
-    *,
-    assign: str = "data",
-    source_input_dtype: np.dtype[typing.Any] | str | None = None,
-) -> str | None:
-    """Generate replay code for loading one ImageTool data source from a file."""
-    if not erlab.utils.misc._is_valid_identifier(assign):
-        raise ValueError("assign must be a valid Python identifier")
-    resolved = _resolve_load_func(
-        load_func,
-        source_input_dtype=source_input_dtype,
-    )
-    if resolved is None:
-        return None
-    return resolved.load_code(file_path, assign=assign)
-
-
 def _fallback_load_source_label_and_text(
     load_func: _LoadFunc | None,
 ) -> tuple[str, str]:
@@ -749,16 +901,6 @@ def _fallback_load_source_label_and_text(
     if isinstance(loader, str):
         return "Loader", loader
     return "Load Function", repr(loader)
-
-
-def _load_source_label_and_text(
-    load_func: _LoadFunc | None,
-) -> tuple[str, str]:
-    """Return a user-facing loader label and value for metadata display."""
-    resolved = _resolve_load_func(load_func)
-    if resolved is not None:
-        return resolved.loader_label, resolved.loader_text
-    return _fallback_load_source_label_and_text(load_func)
 
 
 def _load_source_details(
@@ -779,7 +921,7 @@ def _load_source_details(
     kwargs_text = "(unavailable)"
     if load_func is not None:
         kwargs_text = (
-            erlab.interactive.utils.format_kwargs(
+            erlab.utils._code.format_kwargs(
                 typing.cast("dict[typing.Hashable, typing.Any]", load_func[1])
             )
             if load_func[1]
@@ -861,7 +1003,7 @@ def _load_source_details_from_provenance(
 
 def _default_load_source_name(file_path: Path) -> str:
     """Choose a non-conflicting variable name for copied file-load code."""
-    name = erlab.interactive.utils.IdentifierValidator().fixup(file_path.stem)
+    name = erlab.utils.misc._normalize_identifier(file_path.stem)
     return "source_data" if name in _RESERVED_REPLAY_SOURCE_NAMES else name
 
 
@@ -870,18 +1012,18 @@ def _load_provenance_from_file_details(
     load_func: _LoadFunc | None,
     *,
     source_input_dtype: np.dtype[typing.Any] | str | None = None,
+    cast_float64: bool | None = None,
     replay_steps: Sequence[ReplayStep] = (),
-    replay_stages: Sequence[ReplayStage] = (),
 ) -> ToolProvenanceSpec | None:
     """Build replay provenance whose seed reloads the current data from disk."""
-    if replay_steps and replay_stages:
-        raise ValueError("Use replay steps or legacy replay stages, not both")
     resolved = _resolve_load_func(
         load_func,
         source_input_dtype=source_input_dtype,
     )
     if resolved is None:
         return None
+    if cast_float64 is not None:
+        resolved = replace(resolved, cast_float64=cast_float64)
     details = _load_source_details(file_path, load_func, resolved)
     seed_code = resolved.load_code(file_path, assign="derived")
     if seed_code is None and resolved.kind != "extension_loader":
@@ -900,8 +1042,27 @@ def _load_provenance_from_file_details(
             ),
         ),
         steps=replay_steps,
-        replay_stages=replay_stages,
     )
+
+
+def _file_loader(call: FileReplayCall) -> _LoadFunc:
+    """Only a built-in single-file loader can supply a verified native origin."""
+    loader = _SUPPORTED_CALLABLE_LOADERS.get(call.target.replace(":", "."))
+    if call.kind != "callable" or loader is None:
+        raise ValueError(f"Cannot reload file with loader {call.target!r}")
+    return loader, _deserialize_loader_kwargs(call.kwargs), call.selection
+
+
+def _describe_file_load(load: FileLoad) -> ToolProvenanceSpec:
+    call = load.call
+    spec = _load_provenance_from_file_details(
+        pathlib.Path(load.source.path),
+        _file_loader(call),
+        cast_float64=call.cast_float64,
+    )
+    if spec is None:
+        raise ValueError(f"Cannot describe the recorded load from {load.source.path}")
+    return spec
 
 
 def _migrate_legacy_file_data_selection(
@@ -909,29 +1070,241 @@ def _migrate_legacy_file_data_selection(
     load_func: _LoadFunc,
 ) -> FileDataSelection:
     """Resolve a persisted parsed index against the selected loader output."""
+    loader, kwargs, selection = load_func
+    if selection.kind != "parsed_index":
+        return selection
     resolved = _resolve_load_func(load_func)
     if resolved is None:
         raise ValueError("Selected loader cannot be replayed")
-    if resolved.selection.kind != "parsed_index":
-        return resolved.selection
 
-    from erlab.interactive.imagetool._provenance._execution import (
-        _load_file_source_object,
-        _semantic_file_data_selection,
-    )
-
-    load_source = FileLoadSource(
-        path=str(file_path),
-        loader_label=resolved.loader_label,
-        loader_text=resolved.loader_text,
-        kwargs_text=resolved.kwargs_text,
-        replay_call=resolved.replay_call(),
-    )
     if resolved.kind == "extension_loader":
-        loader, kwargs, _selection = load_func
         if isinstance(loader, str):
             raise TypeError("Extension loader replay requires a callable")
         loaded = loader(file_path, **kwargs)
     else:
+        load_source = FileLoadSource(
+            path=str(file_path),
+            loader_label=resolved.loader_label,
+            loader_text=resolved.loader_text,
+            kwargs_text=resolved.kwargs_text,
+            replay_call=resolved.replay_call(),
+        )
         loaded = _load_file_source_object(load_source)
-    return _semantic_file_data_selection(loaded, resolved.selection)
+    data, selection = _select_loaded_file_data(loaded, selection)
+    data.close()
+    return selection
+
+
+def _processed_ndim_from_shape(shape: tuple[int, ...]) -> int:
+    """Count axes after ImageTool promotes a line or removes singleton axes."""
+    if len(shape) == 1:
+        return 2
+    if len(shape) > 4:
+        return sum(size != 1 for size in shape)
+    return len(shape)
+
+
+def _processed_ndim(darr: xr.DataArray) -> int:
+    return _processed_ndim_from_shape(darr.shape)
+
+
+def _reducible_shape(darr: xr.DataArray) -> bool:
+    return _processed_ndim(darr) >= 2
+
+
+def _selectable_file_variables(
+    data: xr.Dataset | xr.DataTree,
+) -> Iterator[tuple[xr.DataArray, FileDataSelection]]:
+    """Yield variables in the order used by the picker and saved positions."""
+    if isinstance(data, xr.Dataset):
+        for name, darr in data.data_vars.items():
+            if _reducible_shape(darr):
+                yield darr, FileDataSelection(kind="dataset_variable", value=name)
+        return
+
+    for leaf in data.leaves:
+        path = str(leaf.path).rstrip("/") or "/"
+        for name, darr in leaf.dataset.data_vars.items():
+            if _reducible_shape(darr):
+                yield (
+                    darr,
+                    FileDataSelection(kind="datatree_variable", value=(path, name)),
+                )
+
+
+def _require_replay_dataarray(data: typing.Any) -> xr.DataArray:
+    if isinstance(data, np.ndarray):
+        data = xr.DataArray(data)
+    if not isinstance(data, xr.DataArray):
+        raise TypeError(
+            f"Selected file data must be a DataArray, got {type(data).__name__!r}"
+        )
+    if not _reducible_shape(data):
+        raise ValueError("Selected file data is not valid for ImageTool")
+    return data
+
+
+def _select_replay_input(
+    data: typing.Any,
+    selection: FileDataSelection,
+) -> xr.DataArray:
+    """Select an array after any positional index has been resolved."""
+    if selection.kind == "dataarray":
+        return _require_replay_dataarray(data)
+    if selection.kind == "dataset_variable":
+        if not isinstance(data, xr.Dataset):
+            raise TypeError(
+                "Dataset variable file selections require the loader to return "
+                "a Dataset"
+            )
+        try:
+            selected = data[selection.value]
+        except KeyError as err:
+            raise KeyError(
+                f"Selected file variable {selection.value!r} was not found"
+            ) from err
+        return _require_replay_dataarray(selected)
+    if selection.kind == "datatree_variable":
+        if not isinstance(data, xr.DataTree):
+            raise TypeError(
+                "DataTree variable selections require the loader to return a DataTree"
+            )
+        node_path, variable = typing.cast(
+            "tuple[str, typing.Hashable]", selection.value
+        )
+        try:
+            selected = data[node_path].dataset[variable]
+        except KeyError as err:
+            raise KeyError(
+                f"Selected file DataTree variable {variable!r} at "
+                f"{node_path!r} was not found"
+            ) from err
+        return _require_replay_dataarray(selected)
+    if selection.kind == "sequence_index":
+        if isinstance(data, str | bytes) or not isinstance(data, Sequence):
+            raise TypeError(
+                "Sequence-index file selections require the loader to return a sequence"
+            )
+        index = typing.cast("int", selection.value)
+        try:
+            selected = data[index]
+        except IndexError as err:
+            raise IndexError(
+                f"Selected file sequence index {index} is out of range"
+            ) from err
+        return _require_replay_dataarray(selected)
+
+    raise ValueError(f"Unsupported file data selection kind {selection.kind!r}")
+
+
+def _select_file_position(
+    data: typing.Any, index: int
+) -> tuple[xr.DataArray, FileDataSelection]:
+    """Keep the chosen array and the selection that identifies it on replay."""
+    if isinstance(data, np.ndarray | xr.DataArray):
+        if index != 0:
+            raise IndexError("Selected file replay index is out of range for 1 array")
+        return _require_replay_dataarray(data), FileDataSelection(kind="dataarray")
+    if isinstance(data, xr.Dataset | xr.DataTree):
+        count = 0
+        for count, item in enumerate(_selectable_file_variables(data), 1):
+            if count == index + 1:
+                return item
+        raise IndexError(
+            f"Selected file replay index {index} is out of range for "
+            f"{count} parsed arrays"
+        )
+    if isinstance(data, str | bytes) or not isinstance(data, Sequence):
+        raise TypeError(f"Unsupported file loader output {type(data).__name__}")
+    if index >= len(data):
+        raise IndexError(
+            f"Selected file replay index {index} is out of range for "
+            f"{len(data)} parsed arrays"
+        )
+    return _require_replay_dataarray(data[index]), FileDataSelection(
+        kind="sequence_index", value=index
+    )
+
+
+def _load_file_source_object(
+    load_source: FileLoadSource,
+    *,
+    backing: FileVersion | None = None,
+    extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
+) -> typing.Any:
+    call = load_source.replay_call
+    if call is None:
+        raise ValueError("File load source does not define replay metadata")
+    file_path = pathlib.Path(load_source.path)
+    if call.kind == "erlab_loader":
+        func = erlab.io.loaders[call.target].load
+    elif call.kind == "extension_loader":
+        if extension_loader_executor is not None:
+            return extension_loader_executor(load_source)
+        return erlab.extensions.run_loader(
+            file_path,
+            registered_script=call.target,
+            source_hash=typing.cast("str", call.source_hash),
+            loader_id=typing.cast("str", call.capability_id),
+            parameters=_deserialize_loader_kwargs(call.kwargs),
+        )
+    else:
+        func = _registered_local_callable_loader(call.target)
+        if func is None:
+            raise ValueError(
+                f"Callable file loader {call.target!r} is not registered locally"
+            )
+
+    return _read_versioned_file(
+        func, file_path, _deserialize_loader_kwargs(call.kwargs), backing
+    )
+
+
+def _load_file_source_data(
+    load_source: FileLoadSource,
+    *,
+    backing: FileVersion | None = None,
+    extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
+) -> xr.DataArray:
+    call = load_source.replay_call
+    if call is None:
+        raise ValueError("File load source does not define replay metadata")
+    if backing is not None:
+        backing.verify()
+    loaded = _load_file_source_object(
+        load_source,
+        backing=backing,
+        extension_loader_executor=extension_loader_executor,
+    )
+    data, _ = _select_loaded_file_data(
+        loaded, call.selection, cast_float64=call.cast_float64, backing=backing
+    )
+    return data
+
+
+def _select_loaded_file_data(
+    loaded: typing.Any,
+    selection: FileDataSelection,
+    *,
+    cast_float64: bool = False,
+    backing: FileVersion | None = None,
+) -> tuple[xr.DataArray, FileDataSelection]:
+    """Transfer the file handle to the selected array or close it on failure."""
+    close = erlab.io.utils._take_file_closer(loaded)
+    try:
+        if selection.kind == "parsed_index":
+            data, selection = _select_file_position(loaded, selection.value)
+        else:
+            data = _select_replay_input(loaded, selection)
+        if backing is not None:
+            data = _guard_file_variables(data, backing)
+        if cast_float64:
+            data = data.astype(np.float64)
+        if backing is not None:
+            backing.verify()
+        data.set_close(close)
+        close = None
+        return data, selection
+    finally:
+        if close is not None:
+            close()

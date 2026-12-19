@@ -1,10 +1,18 @@
 """Transformations."""
 
 __all__ = [
+    "affine_coord",
+    "assign_coord",
+    "divide_by_coord",
+    "drop_scalar_coords",
+    "normalize",
+    "replace_coord",
     "rotate",
     "rotateinplane",
     "rotatestackinplane",
+    "select_coord",
     "shift",
+    "swap_to_coords",
     "symmetrize",
     "symmetrize_nfold",
 ]
@@ -12,11 +20,12 @@ __all__ = [
 import threading
 import typing
 import warnings
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 
 import numba
 import numpy as np
+import numpy.typing as npt
 import scipy
 import xarray as xr
 
@@ -1359,3 +1368,370 @@ def rotatestackinplane(data: xr.DataArray, rotate, **interp_kwargs):  # pragma: 
     x = xr.DataArray(data[d0] * np.cos(theta) - data[d1] * np.sin(theta))
     y = xr.DataArray(data[d0] * np.sin(theta) + data[d1] * np.cos(theta))
     return data.interp({d0: x, d1: y}, **interp_kwargs)
+
+
+def _assign_ordered_coord(
+    data: xr.DataArray, coord_name: Hashable, value: typing.Any
+) -> xr.DataArray:
+    return erlab.utils.array.sort_coord_order(
+        data.assign_coords({coord_name: value}),
+        keys=data.coords.keys(),
+        dims_first=False,
+    )
+
+
+def _validate_coord_assignment(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    value: typing.Any,
+    *,
+    dim: Hashable | None,
+    add_only: bool,
+) -> None:
+    if add_only and (coord_name in data.dims or coord_name in data.coords):
+        raise ValueError(
+            f"Coordinate or dimension {coord_name!r} already exists. "
+            "Choose another name or edit the existing coordinate."
+        )
+    if dim is None:
+        if np.ndim(value) != 0:
+            raise ValueError("Specify a dimension for a 1D coordinate.")
+        return
+    if np.ndim(value) != 1:
+        raise ValueError("1D coordinate values must be one-dimensional.")
+    if dim not in data.sizes:
+        raise ValueError(f"Dimension {dim!r} is not present in the data.")
+    if len(value) != data.sizes[dim]:
+        raise ValueError(
+            f"Coordinate {coord_name!r} has length {len(value)}, expected "
+            f"{data.sizes[dim]} for dimension {dim!r}."
+        )
+
+
+def assign_coord(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    value: typing.Any,
+    *,
+    dim: Hashable | None = None,
+    add_only: bool = False,
+) -> xr.DataArray:
+    """Assign a scalar or 1D coordinate and keep the existing coordinate order.
+
+    Supply ``dim`` for a 1D coordinate with one value per point along that
+    dimension. A new coordinate follows the existing coordinates. Set
+    ``add_only=True`` to reject an existing coordinate or dimension name.
+    To keep the attributes of a coordinate when changing its values, use
+    :func:`replace_coord`.
+    """
+    _validate_coord_assignment(data, coord_name, value, dim=dim, add_only=add_only)
+    if dim is not None:
+        value = ((dim,), np.asarray(value))
+    return _assign_ordered_coord(data, coord_name, value)
+
+
+def _replacement_coord(
+    data: xr.DataArray, coord_name: Hashable, values: npt.ArrayLike
+) -> xr.DataArray:
+    if coord_name not in data.coords and coord_name not in data.dims:
+        raise ValueError(f"Coordinate {coord_name!r} is not present in the data.")
+    coord = data[coord_name]
+    if np.shape(values) != coord.shape:
+        raise ValueError(
+            f"Coordinate {coord_name!r} has shape {coord.shape}. "
+            f"Supply values with this shape instead of {np.shape(values)}."
+        )
+    return coord
+
+
+def replace_coord(
+    data: xr.DataArray, coord_name: Hashable, values: npt.ArrayLike
+) -> xr.DataArray:
+    """Replace the values of a coordinate without changing its attributes or order.
+
+    The values must have the same shape as the coordinate. For a dimension
+    without explicit coordinates, supply one value per point on that axis.
+    """
+    coord = _replacement_coord(data, coord_name, values)
+    return _assign_ordered_coord(data, coord_name, coord.copy(data=np.asarray(values)))
+
+
+def _validate_scalar_coords(data: xr.DataArray, names: Sequence[Hashable]) -> None:
+    for name in names:
+        if name not in data.coords:
+            raise ValueError(f"Coordinate {name!r} is not present in the data.")
+        if data.coords[name].ndim != 0:
+            raise ValueError(f"Coordinate {name!r} must be scalar.")
+
+
+def drop_scalar_coords(data: xr.DataArray, names: Sequence[Hashable]) -> xr.DataArray:
+    """Remove the listed coordinates only if each exists and is scalar.
+
+    Pass a list of names, for example ``["temperature", "pressure"]``.
+    This check protects coordinates that vary along an axis in another scan.
+    """
+    if isinstance(names, str):
+        names = [names]
+    _validate_scalar_coords(data, names)
+    return data.reset_coords(list(names), drop=True)
+
+
+def _coordinate_offset(
+    data: xr.DataArray, offset: float, offset_coord: str | None, offset_coord_sign: int
+) -> float:
+    if offset_coord is None:
+        return offset
+    if offset_coord not in data.coords:
+        raise ValueError(
+            f"Offset coordinate {offset_coord!r} is not present in the data."
+        )
+    coord = data.coords[offset_coord]
+    values = np.asarray(coord.values)
+    if values.ndim != 0:
+        raise ValueError(f"Offset coordinate {offset_coord!r} must be scalar.")
+    if values.dtype.kind not in "iuf":
+        raise ValueError(
+            f"Offset coordinate {offset_coord!r} must contain a real number."
+        )
+    value = float(values)
+    if not np.isfinite(value):
+        raise ValueError(f"Offset coordinate {offset_coord!r} must be finite.")
+    return offset + offset_coord_sign * value
+
+
+def _affine_coord_inputs(
+    data: xr.DataArray,
+    coord_name: str,
+    offset: float,
+    offset_coord: str | None,
+    offset_coord_sign: int,
+) -> tuple[xr.DataArray, float]:
+    if coord_name not in data.coords and coord_name not in data.dims:
+        raise ValueError(f"Coordinate {coord_name!r} is not present in the data.")
+    coord = data[coord_name]
+    if coord.ndim > 1 or coord.dtype.kind not in "iuf":
+        raise ValueError(
+            f"Coordinate {coord_name!r} must be a real numeric scalar or 1D coordinate."
+        )
+    return coord, _coordinate_offset(data, offset, offset_coord, offset_coord_sign)
+
+
+def affine_coord(
+    data: xr.DataArray,
+    coord_name: str,
+    *,
+    scale: float = 1.0,
+    offset: float = 0.0,
+    offset_coord: str | None = None,
+    offset_coord_sign: typing.Literal[-1, 1] = 1,
+) -> xr.DataArray:
+    """Scale a coordinate and add a constant and an optional signed scalar coordinate.
+
+    The offsets are combined before adding them to the scaled coordinate. The
+    result retains the coordinate attributes and the original coordinate order.
+    """
+    coord, shift = _affine_coord_inputs(
+        data, coord_name, offset, offset_coord, offset_coord_sign
+    )
+    return _assign_ordered_coord(
+        data, coord_name, coord.copy(data=scale * coord.data + shift)
+    )
+
+
+def _validate_swap_coords(
+    data: xr.DataArray, mapping: Mapping[Hashable, Hashable]
+) -> None:
+    for dim, target in mapping.items():
+        if target not in data.coords or data.coords[target].dims != (dim,):
+            raise ValueError(
+                f"Cannot swap {dim!r} with {target!r}. "
+                f"Choose a 1D coordinate along {dim!r} in every input."
+            )
+
+
+def swap_to_coords(
+    data: xr.DataArray, mapping: Mapping[Hashable, Hashable]
+) -> xr.DataArray:
+    """Use existing 1D coordinates as dimensions.
+
+    Each key in `mapping` is a dimension and its value is the name of a
+    coordinate along that dimension. For example, ``{"pixel": "angle"}``
+    uses the measured angles as the axis. If the calibration is missing,
+    raise :class:`ValueError` before :meth:`xarray.DataArray.swap_dims` can
+    create a dimension without coordinate values.
+    """
+    _validate_swap_coords(data, mapping)
+    return data.swap_dims(mapping)
+
+
+def select_coord(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    *,
+    plot_dims: Sequence[Hashable] | None = None,
+) -> xr.DataArray:
+    """Select a coordinate, optionally for a plot with known dimensions.
+
+    With no `plot_dims`, use the same lookup as ``data.coords[coord_name]``.
+    Supply the dimensions of a profile or image to require an explicit
+    real numeric coordinate on those axes. The order can change when the
+    data is transposed. The result keeps the current order and uses the
+    ImageTool display precision. Float32 values keep their precision and
+    all other real values use float64.
+    """
+    if plot_dims is None:
+        return data.coords[coord_name].copy(deep=False)
+
+    # xarray can supply positional indices for an unlabelled dimension.
+    if coord_name not in data.coords:
+        raise ValueError(
+            f"Coordinate {coord_name!r} is missing. Restore the coordinate "
+            "or open a different associated coordinate."
+        )
+    coord = data.coords[coord_name]
+    dims = tuple(plot_dims)
+    if (
+        not dims
+        or len(dims) != coord.ndim
+        or set(coord.dims) != set(dims)
+        or coord.dtype.kind not in "iuf"
+    ):
+        raise ValueError(
+            f"Coordinate {coord_name!r} must have real numeric values on "
+            f"{dims!r}. Restore the original axes and values or open a new result."
+        )
+    if coord.dtype not in (np.float32, np.float64):
+        return coord.astype(np.float64)
+    return coord.copy(deep=False)
+
+
+def _division_coord(data: xr.DataArray, coord_name: Hashable) -> xr.DataArray:
+    if coord_name not in data.coords:
+        raise ValueError(f"Coordinate {coord_name!r} is not available.")
+    coord = data.coords[coord_name]
+    if coord.dtype.kind not in "iuf":
+        raise ValueError(f"Coordinate {coord_name!r} must contain real numbers.")
+    if np.any(coord.data == 0):
+        raise ValueError(
+            f"Coordinate {coord_name!r} contains zero values and cannot be a divisor."
+        )
+    return coord
+
+
+def divide_by_coord(data: xr.DataArray, coord_name: Hashable) -> xr.DataArray:
+    """Divide data by a coordinate and keep the array name.
+
+    The coordinate must contain real numbers and no zeros. For example, a
+    beam current recorded for each scan can scale every spectrum in that scan.
+    The coordinate broadcasts over the other dimensions by name.
+    """
+    coord = _division_coord(data, coord_name)
+    return (data / coord).rename(data.name)
+
+
+def _safe_denominator(
+    denominator: xr.DataArray, scale: xr.DataArray, rtol: float
+) -> xr.DataArray:
+    threshold = np.maximum(
+        scale * rtol,
+        np.finfo(np.float64).tiny,
+    )
+    return denominator.where(
+        np.isfinite(denominator)
+        & np.isfinite(scale)
+        & (np.abs(denominator) > threshold)
+    )
+
+
+def _abs_extrema(minimum: xr.DataArray, maximum: xr.DataArray) -> xr.DataArray:
+    # The absolute value of the most negative signed integer does not fit.
+    if minimum.dtype.kind == "i":
+        minimum = minimum.astype(np.float64)
+        maximum = maximum.astype(np.float64)
+    return typing.cast("xr.DataArray", np.maximum(abs(minimum), abs(maximum)))
+
+
+def _finite_abs_scale(data: xr.DataArray, dims: tuple[Hashable, ...]) -> xr.DataArray:
+    if data.dtype.kind in "iu":
+        return _abs_extrema(data.min(dims), data.max(dims))
+    if data.chunks is not None or data.dtype.kind != "f":
+        return abs(data).where(np.isfinite(data)).max(dims, skipna=True)
+    finite = np.isfinite(data.data)
+    minimum = data.reduce(np.min, dims, where=finite, initial=np.inf)
+    maximum = data.reduce(np.max, dims, where=finite, initial=-np.inf)
+    return _abs_extrema(minimum, maximum)
+
+
+def _subtract_minimum(data: xr.DataArray, minimum: xr.DataArray) -> xr.DataArray:
+    if data.dtype.kind == "i":
+        if data.dtype.itemsize == 8:
+            # The nonnegative difference fits exactly in uint64, even when
+            # consecutive counts above 2**53 would round to the same float.
+            return data.astype(np.uint64) - minimum.astype(np.uint64)
+        minimum = minimum.astype(np.int64)
+    return data - minimum
+
+
+def _subtract_and_divide(
+    data: xr.DataArray, minimum: xr.DataArray, denominator: xr.DataArray
+) -> xr.DataArray:
+    shifted = _subtract_minimum(data, minimum)
+    if (
+        shifted.dtype.kind in "fc"
+        and np.result_type(shifted.dtype, denominator.dtype) == shifted.dtype
+    ):
+        shifted /= denominator
+        return shifted
+    return shifted / denominator
+
+
+def normalize(
+    data: xr.DataArray,
+    dims: tuple[Hashable, ...],
+    *,
+    mode: typing.Literal["area", "minmax", "min", "min_area"] = "area",
+    denominator_rtol: float = 1e-12,
+) -> xr.DataArray:
+    """Normalize an array along the given dimensions.
+
+    Area normalization divides by the mean. Min-max normalization subtracts
+    the minimum and divides by the range. Min normalization only subtracts
+    the minimum. Min-area normalization subtracts the minimum and divides by
+    the original mean. Nonfinite or near-zero denominators give NaN.
+    """
+    if mode not in {"area", "minmax", "min", "min_area"}:
+        raise ValueError(f"Unknown normalization mode {mode!r}")
+    if not dims:
+        return data
+
+    if mode == "area":
+        finite_abs_scale = _finite_abs_scale(data, dims)
+        area = _safe_denominator(
+            data.mean(dims),
+            finite_abs_scale,
+            denominator_rtol,
+        )
+        return data / area
+
+    if mode == "minmax":
+        minimum = data.min(dims)
+        maximum = data.max(dims)
+        denominator = _safe_denominator(
+            _subtract_minimum(maximum, minimum),
+            _abs_extrema(minimum, maximum),
+            denominator_rtol,
+        )
+        return _subtract_and_divide(data, minimum, denominator)
+
+    if mode == "min":
+        minimum = data.min(dims)
+        return _subtract_minimum(data, minimum)
+
+    minimum = data.min(dims)
+    finite_abs_scale = _finite_abs_scale(data, dims)
+    area = _safe_denominator(
+        data.mean(dims),
+        finite_abs_scale,
+        denominator_rtol,
+    )
+    return _subtract_and_divide(data, minimum, area)

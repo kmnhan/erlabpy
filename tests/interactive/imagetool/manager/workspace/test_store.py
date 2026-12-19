@@ -9,7 +9,6 @@ import shutil
 import threading
 import typing
 import uuid
-from types import SimpleNamespace
 
 import dask
 import dask.array as da
@@ -18,9 +17,10 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Follow, ProvenanceGraph, Recipe
+from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._document import GraphDocument
+from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
     full_data,
@@ -29,18 +29,27 @@ from erlab.interactive.imagetool._provenance._model import (
     script,
     selection,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignAttrsOperation,
     AssignScalarCoordOperation,
     IselOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
+    ThinOperation,
 )
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import itool
+from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
+from erlab.interactive.imagetool.dialogs import InterpolationDialog
+from erlab.interactive.imagetool.manager._revision_history import _InputLabel
 from erlab.interactive.imagetool.manager._revisions import (
+    _ProvenanceRevision,
     _ProvenanceRevisionStore,
+    _RevisionCheckpoint,
     _RevisionCheckpointSource,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
+from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace import (
     _revisions as workspace_revisions,
 )
@@ -57,6 +66,9 @@ if typing.TYPE_CHECKING:
 def _manifest(*object_ids: str) -> dict[str, object]:
     return {
         "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+        "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
+            mode="json"
+        ),
         "nodes": [
             {
                 "uid": f"node-{index}",
@@ -115,6 +127,72 @@ def test_provenance_revision_checkpoints_isolate_data_and_nested_inputs() -> Non
     restored = rollback.resolve_data(first)
     np.testing.assert_array_equal(restored.values, np.arange(4.0))
     assert restored.attrs["nested"]["value"] == 1
+
+
+def test_checkpoint_reuse_checks_input_identity_and_exact_values():
+    store = _ProvenanceRevisionStore()
+    data = xr.DataArray([0.0, 1.0], coords={"x": [0, 1]}, name="signal")
+    producer = full_data()
+    key = store.add(data, producer)
+
+    def reused(other, spec=producer, *, previous=key):
+        return (
+            store.capture_rebuilt_input(
+                store.stage(),
+                other,
+                ScriptInput(name="data", provenance_spec=spec),
+                previous,
+            )
+            == previous
+        )
+
+    assert reused(data.copy())
+    assert not reused(data.astype("float32"))
+    assert not reused(data.copy(data=[-0.0, 1.0]))
+    assert not reused(data.rename("other"))
+    assert not reused(data.assign_coords(x=[0, 2]))
+    assert not reused(data.assign_attrs(units="counts"))
+    positions = np.array([2.0, 3.0])
+    measured = data.assign_attrs(scan={"motors": [("x", positions)]})
+    recorded = store.add(measured, producer)
+    assert reused(measured.copy(), previous=recorded)
+    positions[0] += 1
+    assert not reused(measured, previous=recorded)
+    assert not reused(data, public_data())
+    assert not reused(data, previous=store.add(data.chunk({"x": 1}), producer))
+    offset = data.assign_coords(offset=("x", [3.0, 4.0]))
+    lazy_offset = offset.assign_coords(offset=offset.offset.chunk({"x": 1}))
+    assert not reused(lazy_offset, previous=store.add(offset, producer))
+    store.use_graph_history(key)
+    assert not reused(data)
+
+
+@pytest.mark.parametrize(("offset", "chunk"), [(0, 2), (1, 2), (0, 4)])
+def test_replayed_lazy_input_reads_once_and_keeps_chunks(offset, chunk):
+    reads = []
+
+    @dask.delayed
+    def load():
+        reads.append(None)
+        return np.arange(4.0) + offset
+
+    original = xr.DataArray(np.arange(4.0), dims="x").chunk({"x": 2})
+    current = original.copy(data=da.from_delayed(load(), (4,), float).rechunk(chunk))
+    store = _ProvenanceRevisionStore()
+    staged = store.stage()
+    source = full_data()
+    previous = store.add(original, source)
+    key = store.capture_rebuilt_input(
+        staged, current, ScriptInput(name="data", provenance_spec=source), previous
+    )
+    changed = offset != 0 or chunk != 2
+    assert (key != previous) == changed
+    assert staged.revision_ids == ({key} if changed else set())
+    store.merge(staged)
+    captured = store.resolve_data(key)
+    assert captured.chunks == current.chunks
+    np.testing.assert_array_equal(captured.values, np.arange(4.0) + offset)
+    assert reads == [None]
 
 
 @pytest.mark.parametrize("file_backed", [False, True])
@@ -236,6 +314,104 @@ def test_revision_save_snapshot_borrows_values_and_isolates_metadata(monkeypatch
     np.testing.assert_array_equal(saved.offset.values, [3.0, 4.0, 5.0])
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_graph_checkpoint_save_shares_buffers_and_keeps_lazy_data(lazy):
+    class OffsetIndex(xr.Index):
+        @classmethod
+        def from_variables(cls, variables, *, options):
+            return cls()
+
+    def read():
+        pytest.fail("A save snapshot must keep a deferred checkpoint lazy")
+
+    values = (
+        da.from_delayed(dask.delayed(read)(), shape=(2, 3), dtype=float)
+        if lazy
+        else np.arange(6.0).reshape(2, 3)
+    )
+    data = xr.DataArray(
+        values, dims=("x", "y"), coords={"offset": ("y", [3.0, 4.0, 5.0])}
+    ).set_xindex("offset", OffsetIndex)
+    data.attrs["nested"] = {"value": 1}
+    data.offset.encoding["nested"] = {"value": 2}
+    captured = protected_data(data)
+    graph = ProvenanceGraph()
+    graph.adopt_checkpoint("scan", "original", captured)
+    record = _ProvenanceRevision("original", None, checkpoint=_RevisionCheckpoint())
+    (write,) = workspace_revisions.revision_object_writes(
+        _ProvenanceRevisionStore(), (record,), graph=graph
+    )
+    serialized = write.dataset[_persistence_constants.ITOOL_DATA_NAME]
+    assert np.shares_memory(serialized.offset.data, captured.offset.data)
+    if lazy:
+        assert serialized.chunks == captured.chunks
+    else:
+        assert np.shares_memory(serialized.data, captured.data)
+        assert not serialized.data.flags.writeable
+    saved = graph._checkpoint_data_for_save("original")
+    saved.attrs["nested"]["value"] = 10
+    saved.offset.encoding["nested"]["value"] = 20
+    assert captured.offset.encoding["nested"]["value"] == 2
+    serialized.offset.encoding["nested"]["value"] = 30
+    assert captured.attrs["nested"]["value"] == 1
+    assert captured.offset.encoding["nested"]["value"] == 2
+    graph.remove_entry("scan")
+    assert not graph.has_revision("original")
+    np.testing.assert_array_equal(serialized.offset.values, [3.0, 4.0, 5.0])
+
+
+def test_workspace_collects_revisions_once_per_snapshot(
+    manager_context, tmp_path, monkeypatch
+):
+    revisions = ProvenanceGraph.workspace_revision_ids
+    calls = 0
+
+    def collect_once(graph):
+        nonlocal calls
+        calls += 1
+        return revisions.__get__(graph)
+
+    with manager_context() as manager:
+        data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        saver = manager._workspace_controller.saving
+        monkeypatch.setattr(
+            ProvenanceGraph, "workspace_revision_ids", property(collect_once)
+        )
+        graph = manager._operations.graph
+        held = None
+        for generation in (1, 2):
+            manager._data_replace([data + generation], [node.index])
+            manager._operations.observe(node)
+            key = graph.current_revision(node.uid)
+            # Approval can inspect the graph separately before serialization.
+            snapshot = saver._workspace_generation_save_snapshot(
+                manager._workspace_state.dirty_generation, fname=tmp_path / "scan.itws"
+            )
+            try:
+                plan = snapshot.generation_plan
+                assert calls == generation
+                objects = {
+                    entry["checkpoint_object_id"]
+                    for entry in plan.manifest["provenance_revisions"]
+                    if entry["checkpoint_object_id"] is not None
+                }
+                assert f"revision-{key}" in objects
+                assert objects <= {item.object_id for item in plan.objects}
+                if held is not None:
+                    # A delayed console expression still owns the previous scan.
+                    assert graph.has_revision(held.revision_id)
+                    assert (
+                        held.revision_id
+                        not in plan.manifest["operation_graph"]["revisions"]
+                    )
+                    assert f"revision-{held.revision_id}" not in objects
+                held = graph.capture(node.uid)
+            finally:
+                snapshot.close()
+
+
 @pytest.mark.parametrize("release", ["discard", "rebind"])
 def test_revision_save_snapshot_survives_checkpoint_release(tmp_path, release):
     registry = _ProvenanceRevisionStore()
@@ -249,7 +425,7 @@ def test_revision_save_snapshot_survives_checkpoint_release(tmp_path, release):
         registry, registry.reachable((revision_id,))
     )
 
-    def _no_read(_path, _group):
+    def _no_read(*_args):
         raise AssertionError("The pending save must retain the captured values")
 
     if release == "discard":
@@ -282,7 +458,7 @@ def test_revision_save_snapshot_survives_checkpoint_release(tmp_path, release):
 def test_revision_save_copies_file_checkpoint_without_loading():
     registry = _ProvenanceRevisionStore()
 
-    def _no_read(_path, _group):
+    def _no_read(*_args):
         raise AssertionError("Saving a file checkpoint must not load its values")
 
     revision_id = registry.add(
@@ -334,6 +510,67 @@ def test_refresh_retention_preserves_inputs_operation_states_and_temporary_roots
     registry.discard_unreachable((latest,))
     assert not registry.has_data(edited)
     assert registry.has_data(original)  # Preserve the distinct operation boundary.
+
+
+def test_workspace_retains_graph_result_and_inputs_across_refresh(
+    qtbot, manager_context
+):
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(6, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(6), "y": np.arange(4)},
+        name="scan",
+    )
+    grid = scan.isel(x=[1, 3], y=[0, 2]).rename("grid")
+    with manager_context() as manager:
+        for data in (scan, grid):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source, target = (manager._node_for_target(i) for i in (0, 1))
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(target.uid)
+        dialog.accept()
+        child = source._childtool_indices[-1]
+        graph = manager._operations.graph
+        store = manager._provenance_revisions
+        scan_id, grid_id, result_id = (
+            graph.current_revision(uid) for uid in (source.uid, target.uid, child)
+        )
+        with store.retain((scan_id,)):
+            with store.retain((result_id,)):
+                manager._data_replace(
+                    [scan + 1, grid + 1], [source.index, target.index]
+                )
+                assert manager._operations.update(child)
+                xr.testing.assert_identical(
+                    store.resolve_data(result_id), scan.interp_like(grid)
+                )
+                xr.testing.assert_identical(store.resolve_data(scan_id), scan)
+                xr.testing.assert_identical(store.resolve_data(grid_id), grid)
+
+                intermediate = graph.current_revision(child)
+                manager._data_replace([scan + 2], [source.index])
+                assert manager._operations.update(child)
+                assert intermediate not in store
+
+                # An independent recorded result also needs the original grid.
+                reader = manager.add_imagetool(
+                    itool(grid, manager=False, execute=False),
+                    provenance_spec=script(
+                        start_label="Old grid",
+                        root_input=ScriptInput(
+                            name="grid", revision_id=grid_id, follow_source=False
+                        ),
+                    ),
+                    show=False,
+                )
+            assert result_id not in store
+            xr.testing.assert_identical(store.resolve_data(scan_id), scan)
+        assert scan_id not in store
+        xr.testing.assert_identical(store.resolve_data(grid_id), grid)
+        manager._remove_imagetool(reader, preflight=False)
+        assert grid_id not in store
 
 
 def test_refresh_retention_roundtrip_keeps_metadata_without_reading_old_arrays(
@@ -391,6 +628,299 @@ def test_revision_import_merges_optional_checkpoint_without_changing_recipe(
         )
     xr.testing.assert_identical(restored.resolve_data(revision), data)
     assert restored.get(revision).provenance_spec == full_data()
+
+
+def test_revision_import_validates_saved_output_names():
+    registry = _ProvenanceRevisionStore()
+    spec = script(
+        IselOperation(kwargs={"x": slice(1, 3)}),
+        start_label="Crop",
+        active_name="cropped",
+    )
+    key = registry.add(spec=spec, output_alias="cropped")
+    entry = workspace_revisions.revision_manifest_entry(registry.get(key))
+
+    def restore(record, *, legacy=False):
+        manifest = {
+            "schema_version": 7 if legacy else 8,
+            "provenance_revisions": [record],
+        }
+        if not legacy:
+            manifest["operation_graph"] = GraphDocument.capture(
+                ProvenanceGraph()
+            ).model_dump(mode="json")
+        workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
+
+    restore(entry)
+    assert entry.pop("output_alias") == "cropped"
+    restore(entry, legacy=True)
+    with pytest.raises(
+        ValueError, match="Conflicting workspace provenance revision ID"
+    ):
+        restore(entry)
+    with pytest.raises(
+        ValueError, match="Conflicting workspace provenance revision ID"
+    ):
+        restore({**entry, "output_alias": "another_name"})
+    with pytest.raises(ValueError, match="identifier"):
+        restore({**entry, "output_alias": "not a name"})
+    assert registry.get(key).output_alias == "cropped"
+
+
+def test_revision_input_labels_round_trip_and_conflicts():
+    registry = _ProvenanceRevisionStore()
+    labels = (
+        ("data", _InputLabel("counts", "Original scan", "at-load")),
+        ("target", _InputLabel("coordinates", "Selected grid", None)),
+    )
+    key = registry.add(input_labels=labels)
+    entry = workspace_revisions.revision_manifest_entry(registry.get(key))
+    assert "provenance_spec" not in entry
+    restored = _ProvenanceRevisionStore()
+
+    def restore():
+        workspace_revisions.restore_revision_store(
+            restored,
+            {
+                "schema_version": 8,
+                "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
+                    mode="json"
+                ),
+                "provenance_revisions": [entry],
+            },
+            "incoming.itws",
+        )
+
+    restore()
+    restore()
+    assert restored.input_labels(key) == labels
+    entry["input_labels"]["data"][2] = "later"
+    with pytest.raises(
+        ValueError, match="Conflicting workspace provenance revision ID"
+    ):
+        restore()
+    assert restored.input_labels(key) == labels
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        [],
+        {"not a slot": ["counts", "Scan", None]},
+        {"data": ["counts", "Scan"]},
+        {"data": ["if", "Scan", None]},
+        {"data": ["counts", " ", None]},
+        {"data": ["counts", "Scan", ""]},
+        {"data": ["counts", "Scan", 1]},
+        {"data": ["scan", "Scan", None], "target": ["scan", "Grid", None]},
+    ],
+)
+def test_revision_import_rejects_invalid_input_labels(labels):
+    registry = _ProvenanceRevisionStore()
+    manifest = {
+        "schema_version": 8,
+        "operation_graph": GraphDocument.capture(ProvenanceGraph()).model_dump(
+            mode="json"
+        ),
+        "provenance_revisions": [
+            {"revision_id": "scan"},
+            {"revision_id": "aligned", "input_labels": labels},
+        ],
+    }
+    with pytest.raises((TypeError, ValueError), match=r"input label|identifier"):
+        workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
+    assert not registry.revision_ids
+
+
+@pytest.mark.parametrize("slot", ["data", "unknown"])
+def test_revision_input_labels_must_match_the_graph(slot):
+    from erlab._provenance._operations import InterpolationFromInputOperation
+
+    graph = ProvenanceGraph()
+    data = xr.DataArray(np.arange(5.0), dims="x", coords={"x": np.arange(5.0)})
+    graph.adopt_checkpoint("scan", "original", data)
+    graph.adopt_checkpoint("grid", "coordinates", data[::2])
+    graph.derive(
+        "result",
+        Recipe.bind(
+            InterpolationFromInputOperation(), Follow("scan"), target=Follow("grid")
+        ),
+    )
+    document = GraphDocument.capture(graph)
+    entry = {
+        "revision_id": graph.current_revision("result"),
+        # A primary alias of "target" would hide the implicit grid name.
+        "input_labels": {slot: ["target", "Scan", None]},
+    }
+    registry = _ProvenanceRevisionStore()
+    with pytest.raises(ValueError, match="input label"):
+        workspace_revisions.restore_revision_store(
+            registry,
+            {
+                "operation_graph": document.model_dump(mode="json"),
+                "provenance_revisions": [entry],
+            },
+            "incoming.itws",
+            document=document,
+        )
+    assert not registry.revision_ids
+
+
+@pytest.mark.parametrize("version", [7, 8])
+def test_workspace_schema_determines_the_history_reader(version):
+    store = _ProvenanceRevisionStore()
+    manifest = {
+        "schema_version": version,
+        "provenance_revisions": [{"revision_id": "new", "provenance_spec": None}],
+    }
+    if version == 7:
+        # No released schema 7 workspace contained an operation graph.
+        manifest["operation_graph"] = GraphDocument.capture(
+            ProvenanceGraph()
+        ).model_dump(mode="json")
+    with pytest.raises(ValueError, match="operation graph"):
+        workspace_revisions.restore_revision_store(store, manifest, "incoming.itws")
+    assert not store.revision_ids
+
+
+def test_graph_history_has_one_owner_and_rejects_conflicting_imports(monkeypatch):
+    from erlab.interactive.imagetool.manager import _revisions
+
+    graph = ProvenanceGraph()
+    graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))
+    thin = ThinOperation(mode="per_dim", factors={"x": 2})
+    graph.derive("result", Recipe.bind(thin, Follow("scan")))
+    key = graph.current_revision("result")
+    document = GraphDocument.capture(graph)
+    registry = _ProvenanceRevisionStore()
+    registry.bind_graph(graph)
+    registry.add(revision_id=key)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            _revisions,
+            "describe_applications",
+            lambda *args: pytest.fail("Expanded history during collection or save"),
+        )
+        record = registry.get(key)
+        assert record.provenance_spec is None
+        assert registry.has_provenance(key)
+        assert registry.checkpoint_revision_ids([key]) == {key}
+        snapshot = registry.reachable([key])
+        compact = [workspace_revisions.revision_manifest_entry(row) for row in snapshot]
+    assert "provenance_spec" not in compact[0]
+    exported = registry.recorded_spec(key)
+    assert exported.operations == (thin,)
+    exported.operations[0].factors["x"] = 3
+    assert graph.revision(key).producer.operation == thin
+
+    payload = document.model_dump(mode="json")
+    manifest = {
+        "schema_version": 8,
+        "operation_graph": payload,
+        "provenance_revisions": compact,
+    }
+    workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
+    # The same ID must still reject a different recorded calculation.
+    index = payload["revisions"][key]["calculation"]
+    payload["calculations"][index]["operation"] = ThinOperation(
+        mode="per_dim", factors={"x": 3}
+    ).model_dump(mode="json")
+    with pytest.raises(
+        ValueError, match="Conflicting workspace provenance revision ID"
+    ):
+        workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
+    assert registry.get(key) == record
+
+    # A new description of the raw source cannot add a second calculation.
+    registry.add(revision_id="original", spec=full_data())
+    expanded = [
+        workspace_revisions.revision_manifest_entry(row)
+        for row in registry.reachable([key])
+    ]
+    result = next(row for row in expanded if row["revision_id"] == key)
+    assert "provenance_spec" not in result
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing", "explicit", "primary", "uid", "conflict", "auto"]
+)
+def test_window_history_requires_an_unambiguous_incoming_source(damage):
+    graph = ProvenanceGraph()
+    graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))
+    graph.derive(
+        "result",
+        Recipe.bind(ThinOperation(mode="per_dim", factors={"x": 2}), Follow("scan")),
+    )
+    key = graph.source_revision("result")
+    document = GraphDocument.capture(graph)
+    store = _ProvenanceRevisionStore()
+    store.bind_graph(graph)
+    spec = store.recorded_spec(key)
+    # A matching revision already in the destination cannot stand in for
+    # missing or inconsistent records in the file being imported.
+    store.add(revision_id=key)
+    attrs = {"manager_node_uid": "result"}
+    rows = [{"revision_id": key, "checkpoint_object_id": f"revision-{key}"}]
+    if damage == "missing":
+        rows.clear()
+    elif damage == "explicit":
+        rows[0]["provenance_spec"] = spec.model_dump(mode="json")
+    elif damage == "primary":
+        rows[0]["primary_revision_id"] = "new"
+    elif damage == "uid":
+        attrs["manager_node_uid"] = "scan"
+    elif damage == "auto":
+        attrs["manager_node_source_auto_update"] = True
+    elif damage == "conflict":
+        attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = (
+            full_data().model_dump_json()
+        )
+    rows.append({"revision_id": "new", "provenance_spec": None})
+    manifest = {
+        "schema_version": 8,
+        "operation_graph": document.model_dump(mode="json"),
+        "provenance_revisions": rows,
+        "nodes": [
+            {
+                "kind": "imagetool",
+                "uid": "result",
+                "parent_uid": "scan",
+                "payload_attrs": workspace_format._workspace_manifest_attrs(attrs),
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match="ImageTool history"):
+        workspace_revisions.restore_revision_store(store, manifest, "incoming.itws")
+    assert store.revision_ids == {key}
+    assert store.get(key).provenance_spec is None
+    assert store.recorded_spec(key) == spec
+
+
+def test_publication_does_not_retain_a_second_recipe(manager_context):
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"))
+    thin = ThinOperation(mode="per_dim", factors={"x": 2})
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        operations = manager._operations
+        store = operations.revisions
+        result = operations.submit(
+            thin,
+            {"data": Follow(source.uid)},
+            placement="detach",
+            make_window=lambda data: itool(data, manager=False, execute=False),
+            output_name="thinned",
+        )
+        key = operations.graph.current_revision(result)
+        assert store.get(key).provenance_spec is None
+        assert operations.graph.revision(key).producer.operation == thin
+        xr.testing.assert_identical(store.resolve_data(key), scan.thin(x=2))
+        source.slicer_area.replace_source_data(scan + 1)
+        operations.update(result)
+        assert key not in store
+        updated = operations.graph.current_revision(result)
+        assert store.get(updated).provenance_spec is None
+        assert operations.graph.revision(updated).producer.operation == thin
 
 
 def test_completed_save_does_not_restore_released_refresh_checkpoint():
@@ -523,7 +1053,7 @@ def test_revision_normalization_replaces_recipes_and_dependent_links() -> None:
     )
     reads = []
 
-    def read_checkpoint(_path, _group):
+    def read_checkpoint(*_args):
         reads.append(True)
         return data.isel(x=0)
 
@@ -773,7 +1303,7 @@ def test_bound_revision_requires_explicit_legacy_normalization_seed() -> None:
 
 
 def test_bound_revision_keeps_loader_arguments_exact() -> None:
-    from erlab.interactive.imagetool._provenance._model import (
+    from erlab._provenance._model import (
         FileDataSelection,
         FileLoadSource,
         FileReplayCall,
@@ -851,10 +1381,11 @@ def test_revision_capture_freezes_lazy_values_and_coordinates(tmp_path) -> None:
         attrs={"nested": {"value": 1}},
     )
     resolved = registry.resolve_data(revision_id)
-    assert not isinstance(resolved.data, da.Array)
-    assert not isinstance(resolved.offset.data, da.Array)
+    assert resolved.chunks == data.chunks
+    assert resolved.offset.chunks == data.offset.chunks
     xr.testing.assert_identical(resolved, expected)
-    resolved.values[:] = -1
+    resolved.data[:] = -1
+    np.testing.assert_array_equal(resolved.values, np.full_like(original, -1))
     xr.testing.assert_identical(registry.resolve_data(revision_id), expected)
 
 
@@ -882,7 +1413,7 @@ def test_revision_consumer_releases_on_error_and_does_not_transfer_to_copy() -> 
     registry = _ProvenanceRevisionStore()
     reads = []
 
-    def _read(file_path, group_path):
+    def _read(file_path, group_path, _load_data):
         reads.append((file_path, group_path))
         return xr.DataArray([1])
 
@@ -940,7 +1471,7 @@ def test_revision_capture_validates_before_reading_and_keeps_failures_atomic() -
                 "source": _RevisionCheckpointSource(
                     "source.itws",
                     "/checkpoint",
-                    lambda _file, _group: xr.DataArray([2]),
+                    lambda *_args: xr.DataArray([2]),
                 ),
             },
             "Supply revision data or a checkpoint source",
@@ -960,7 +1491,7 @@ def test_revision_registration_rejects_ambiguous_checkpoints_and_inputs(
 def test_checkpoint_source_rebinds_reader_and_owner_together() -> None:
     calls = []
 
-    def read(file_path, group_path):
+    def read(file_path, group_path, _load_data):
         calls.append((file_path, group_path))
         return xr.DataArray([1.0 if file_path == "original.itws" else 2.0])
 
@@ -979,12 +1510,30 @@ def test_checkpoint_source_rebinds_reader_and_owner_together() -> None:
     assert calls == [("original.itws", "/old"), ("copy.itws", "/new")]
 
 
-def test_workspace_revision_restore_validates_all_records_before_adoption() -> None:
+@pytest.mark.parametrize(
+    "omitted",
+    [None, "source_owner_uid", "primary_revision_id", "primary_checkpoint_required"],
+    ids=["different-owner", "missing-owner", "missing-input", "missing-retention"],
+)
+def test_workspace_revision_restore_validates_all_records_before_adoption(
+    omitted,
+) -> None:
     registry = _ProvenanceRevisionStore()
     data = xr.DataArray([1.0, 2.0])
-    current = registry.add(data, full_data())
-    conflict = workspace_revisions.revision_manifest_entry(registry.get(current))
-    conflict["source_owner_uid"] = "conflicting-owner"
+    parent = registry.add(data)
+    current = registry.add(
+        data,
+        full_data(),
+        primary_revision_id=parent,
+        primary_checkpoint_required=False,
+        source_owner_uid="owner",
+    )
+    original = registry.get(current)
+    conflict = workspace_revisions.revision_manifest_entry(original)
+    if omitted is None:
+        conflict["source_owner_uid"] = "conflicting-owner"
+    else:
+        del conflict[omitted]
     manifest = {
         "provenance_revisions": [
             {"revision_id": "new", "checkpoint_object_id": "revision-new"},
@@ -995,8 +1544,8 @@ def test_workspace_revision_restore_validates_all_records_before_adoption() -> N
         ValueError, match="Conflicting workspace provenance revision ID"
     ):
         workspace_revisions.restore_revision_store(registry, manifest, "incoming.itws")
-    assert registry.revision_ids == {current}
-    assert registry.get(current).source_owner_uid is None
+    assert registry.revision_ids == {parent, current}
+    assert registry.get(current) == original
     assert registry.get(current).checkpoint.source is None
     xr.testing.assert_identical(registry.resolve_data(current), data)
 
@@ -1008,7 +1557,7 @@ def test_staged_revision_captures_merge_without_copying_or_reading_sources() -> 
     captured = staged.add(xr.DataArray([3.0, 4.0], dims="x"))
     reads = []
 
-    def _read_checkpoint(file_path, group_path):
+    def _read_checkpoint(file_path, group_path, _load_data):
         assert (file_path, group_path) == ("source.itws", "/checkpoint")
         reads.append(True)
         return xr.DataArray([5.0, 6.0], dims="x")
@@ -1056,7 +1605,9 @@ def test_revision_lazy_checkpoint_cache_and_source_binding_are_isolated() -> Non
     data = xr.DataArray([1.0, 2.0], dims="x", attrs={"nested": {"value": 1}})
     calls = []
 
-    def read_checkpoint(file_path: str, group_path: str) -> xr.DataArray:
+    def read_checkpoint(
+        file_path: str, group_path: str, _load_data: bool
+    ) -> xr.DataArray:
         assert (file_path, group_path) == ("original.itws", "/checkpoint")
         calls.append("original")
         return data
@@ -1075,7 +1626,9 @@ def test_revision_lazy_checkpoint_cache_and_source_binding_are_isolated() -> Non
 
     replacement = data + 10
 
-    def read_replacement(file_path: str, group_path: str) -> xr.DataArray:
+    def read_replacement(
+        file_path: str, group_path: str, _load_data: bool
+    ) -> xr.DataArray:
         assert (file_path, group_path) == ("saved.itws", "/saved-checkpoint")
         calls.append("replacement")
         return replacement
@@ -1099,7 +1652,7 @@ def test_immutable_checkpoint_provider_keeps_array_reads_lazy() -> None:
         reads.append(True)
         return np.arange(6.0).reshape(2, 3)
 
-    def _open_checkpoint(_file_path, _group_path):
+    def _open_checkpoint(*_args):
         return xr.DataArray(
             da.from_delayed(dask.delayed(_read_values)(), shape=(2, 3), dtype=float),
             dims=("x", "eV"),
@@ -1162,6 +1715,50 @@ def test_revision_restore_rejects_malformed_metadata_without_reading_data(
             registry, {"provenance_revisions": entries}, "missing.itws"
         )
     assert registry.revision_ids == frozenset()
+
+
+def test_restore_checks_compact_producer_cycles_before_publishing():
+    def recipe(*inputs):
+        return script(
+            start_label="Compute result", active_name="result", script_inputs=inputs
+        )
+
+    def reference(name, revision):
+        return ScriptInput(name=name, revision_id=revision)
+
+    def import_recipe(revision, spec):
+        entry = {
+            "revision_id": revision,
+            "provenance_spec": spec.model_dump(mode="json"),
+        }
+        workspace_revisions.restore_revision_store(
+            store, {"provenance_revisions": [entry]}, "incoming.itws"
+        )
+
+    # An unavailable producer is allowed until a later import supplies its recipe.
+    store = _ProvenanceRevisionStore()
+    import_recipe("A", recipe(reference("missing", "B")))
+    # Inline history needs no producer lookup. A bare revision reference
+    # must have a distinct input even when its data are unavailable.
+    with pytest.raises(ValueError, match="Cycle"):
+        import_recipe("saved", recipe(reference("checkpoint", "saved")))
+    import_recipe(
+        "saved",
+        recipe(
+            ScriptInput(name="checkpoint", revision_id="raw"),
+            ScriptInput(
+                name="inline",
+                revision_id="saved",
+                provenance_spec=full_data(),
+            ),
+        ),
+    )
+    nested = ScriptInput(
+        name="inline", provenance_spec=recipe(reference("source", "A"))
+    )
+    with pytest.raises(ValueError, match="Cycle"):
+        import_recipe("B", recipe(nested))
+    assert store.revision_ids == {"A", "saved"}
 
 
 def test_recipe_only_revision_roundtrip_preserves_unavailable_inputs() -> None:
@@ -1239,21 +1836,31 @@ def test_provenance_revision_workspace_roundtrip_is_lazy_and_retains_objects(
             compression_mode="none",
         )
         restored = _ProvenanceRevisionStore()
-        original_open = workspace_arrays.open_workspace_dataset
 
-        def _forbid_open(*args, **kwargs):
-            raise AssertionError("restoration read a checkpoint")
+        def forbid_read(*_args, **_kwargs):
+            pytest.fail("Unexpected workspace checkpoint read")
 
-        monkeypatch.setattr(workspace_arrays, "open_workspace_dataset", _forbid_open)
-        workspace_revisions.restore_revision_store(restored, manifest, path)
-        assert restored.has_data(first)
-        writes = workspace_revisions.revision_object_writes(
-            restored, restored.reachable([second])
-        )
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace_arrays, "open_workspace_dataset", forbid_read)
+            patch.setattr(workspace_arrays, "load_workspace_dataset", forbid_read)
+            workspace_revisions.restore_revision_store(restored, manifest, path)
+            assert restored.has_data(first)
+            writes = workspace_revisions.revision_object_writes(
+                restored, restored.reachable([second])
+            )
         assert all(
             item.dataset is None and item.source_file == str(path) for item in writes
         )
-        monkeypatch.setattr(workspace_arrays, "open_workspace_dataset", original_open)
+        # Rebuilding needs the values of this one scan. Compare them directly
+        # without constructing a lazy array or retaining it in the registry.
+        item = ScriptInput(name="scan", provenance_spec=full_data())
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace_arrays, "open_workspace_dataset", forbid_read)
+            assert (
+                restored.capture_rebuilt_input(restored.stage(), data, item, first)
+                == first
+            )
+        assert not restored._data
         xr.testing.assert_identical(restored.resolve_data(first).compute(), data)
         assert store.manifest_revision_object_ids(manifest) == {
             record.checkpoint_object_id for record in records
@@ -1284,9 +1891,9 @@ def test_provenance_revision_workspace_roundtrip_is_lazy_and_retains_objects(
             )
             old_checkpoint_reader = workspace_revisions._read_revision_checkpoint
 
-            def _read_only_new_location(path, group):
+            def _read_only_new_location(path, group, load_data):
                 assert path == str(destination)
-                return old_checkpoint_reader(path, group)
+                return old_checkpoint_reader(path, group, load_data)
 
             monkeypatch.setattr(
                 workspace_revisions,
@@ -1351,7 +1958,7 @@ def test_revision_reimport_normalizes_metadata_and_compares_nan_values() -> None
         ),
     )
 
-    def _forbid_checkpoint_read(_file_path: str, _group_path: str) -> xr.DataArray:
+    def _forbid_checkpoint_read(*_args) -> xr.DataArray:
         raise AssertionError("metadata normalization read immutable data")
 
     source = _RevisionCheckpointSource(
@@ -1454,51 +2061,65 @@ def test_revision_retention_preserves_unavailable_input_references() -> None:
         registry.resolve_data("missing-input")
 
 
-def test_revision_retention_includes_tool_inputs_and_current_role_caches() -> None:
-    registry = _ProvenanceRevisionStore()
-    data = xr.DataArray([1.0], dims="x")
-    current, displayed, stale, nested_id, tool_id = [
-        registry.add(data) for _ in range(5)
-    ]
-    nested = script(
-        start_label="Nested",
-        active_name="derived",
-        seed_code="derived = inner",
-        script_inputs=(ScriptInput(name="inner", revision_id=nested_id),),
-    )
-    node = SimpleNamespace(
-        _current_revision_id=current,
-        _revision_ids_by_role={
-            "source": ("stale-source", stale),
-            "displayed": ("live-display", displayed),
-        },
-        snapshot_token_for_role=lambda role: {
-            "source": "live-source",
-            "displayed": "live-display",
-        }[role],
-        passive_displayed_provenance_spec=None,
-        source_spec=None,
-        active_tool_script_inputs=(
-            ScriptInput(
-                name="outer",
-                revision_id=tool_id,
-                provenance_spec=nested.model_dump(mode="json"),
+def test_revision_retention_includes_tool_inputs_and_current_role_caches(
+    manager_context,
+):
+    from erlab.interactive.utils import ToolWindow
+
+    data = xr.DataArray(np.ones((2, 3)), dims=("x", "y"))
+    with manager_context() as manager:
+        parent = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        tool = ToolWindow()
+        tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        uid = manager.add_childtool(tool, script_inputs={"data": parent}, show=False)
+        node = manager._node_for_target(uid)
+        registry = manager._provenance_revisions
+        current, displayed, stale, nested_id, tool_id, leased = (
+            registry.add(data) for _ in range(6)
+        )
+        nested = script(
+            start_label="Nested",
+            active_name="inner",
+            primary_input="inner",
+            script_inputs=(ScriptInput(name="inner", revision_id=nested_id),),
+        )
+        tool.set_script_inputs(
+            (
+                ScriptInput(
+                    name="data",
+                    revision_id=tool_id,
+                    provenance_spec=nested.model_dump(mode="json"),
+                ),
             ),
-        ),
-    )
-    manager = SimpleNamespace(
-        _tool_graph=SimpleNamespace(nodes={"tool": node}),
-        _provenance_revisions=registry,
-    )
-    expected = {current, displayed, nested_id, tool_id}
-    leased = registry.add(data)
-    with registry.retain((leased,)):
-        assert workspace_revisions.retained_revision_ids(manager) == expected | {leased}
-    retained = workspace_revisions.retained_revision_ids(manager)
-    assert retained == expected
-    registry.discard_unreachable(retained)
-    assert stale not in registry
-    assert leased not in registry
+            primary_input="data",
+        )
+        node.restore_revision_bindings(
+            (
+                current,
+                {
+                    "displayed": (node.snapshot_token_for_role("displayed"), displayed),
+                    "source": ("superseded", stale),
+                },
+            )
+        )
+        expected = {
+            current,
+            displayed,
+            nested_id,
+            tool_id,
+            *manager._node_for_target(parent).active_revision_ids(),
+        }
+        with registry.retain((leased,)):
+            assert workspace_revisions.retained_revision_ids(manager) == expected | {
+                leased
+            }
+        retained = workspace_revisions.retained_revision_ids(manager)
+        assert retained == expected
+        registry.discard_unreachable(retained)
+        assert stale not in registry
+        assert leased not in registry
 
 
 @pytest.mark.parametrize("factory", [full_data, public_data, selection])
@@ -1551,7 +2172,7 @@ def test_provenance_revision_migrates_only_the_known_legacy_owner_seed() -> None
     )
     reads = 0
 
-    def _read_immutable_legacy_seed(_file_path: str, _group_path: str) -> xr.DataArray:
+    def _read_immutable_legacy_seed(*_args) -> xr.DataArray:
         nonlocal reads
         reads += 1
         return xr.DataArray([1.0, 2.0], dims="x")
@@ -1709,69 +2330,54 @@ def test_workspace_file_access_retry_contract(
         )
 
 
-def test_workspace_store_manifest_validation_contract() -> None:
-    class _Dataset:
-        def __init__(self, raw: object, checksum: object) -> None:
-            self._raw = raw
-            self.attrs = {"sha256": checksum}
+def test_workspace_store_requires_manifest_text_and_checksum(tmp_path) -> None:
+    with h5py.File(tmp_path / "malformed.itws", "w") as group:
+        with pytest.raises(ValueError, match="no manifest"):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
-        def asstr(self):
-            return self
+        group.create_group("manifest")
+        with pytest.raises(TypeError, match="not a dataset"):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
-        def __getitem__(self, _key):
-            return self._raw
+        del group["manifest"]
+        group.create_dataset("manifest", data=[b"{}"])
+        with pytest.raises(TypeError, match="not text"):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
-    class _Group(dict):
-        def __init__(
-            self, dataset: _Dataset | None, objects: set[str] | None = None
-        ) -> None:
-            super().__init__()
-            if dataset is not None:
-                self["manifest"] = dataset
-            self.file = set() if objects is None else objects
+        del group["manifest"]
+        dataset = group.create_dataset("manifest", data=b"{}")
+        dataset.attrs["sha256"] = "wrong"
+        with pytest.raises(ValueError, match="checksum"):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
-    def _group(manifest: object, *, objects: set[str] | None = None) -> _Group:
-        raw = json.dumps(manifest)
-        checksum = hashlib.sha256(raw.encode()).hexdigest().encode()
-        return _Group(_Dataset(raw, checksum), objects)
 
-    with pytest.raises(ValueError, match="no manifest"):
-        workspace_store.WorkspaceStore._read_manifest(_Group(None))
-    with pytest.raises(TypeError, match="not text"):
-        workspace_store.WorkspaceStore._read_manifest(_Group(_Dataset(1, "unused")))
-    with pytest.raises(ValueError, match="checksum"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _Group(_Dataset(json.dumps(_manifest()), "wrong"))
-        )
-    with pytest.raises(TypeError, match="not an object"):
-        workspace_store.WorkspaceStore._read_manifest(_group([]))
-    with pytest.raises(ValueError, match="unsupported schema"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group({"schema_version": 4, "nodes": []})
-        )
-    with pytest.raises(TypeError, match="not a list"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group({"schema_version": 5, "nodes": {}})
-        )
-    with pytest.raises(TypeError, match="not an object"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group({"schema_version": 5, "nodes": [None]})
-        )
-    with pytest.raises(TypeError, match="no payload object"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group({"schema_version": 5, "nodes": [{}]})
-        )
-    with pytest.raises(ValueError, match="not canonical"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group(
-                {
-                    "schema_version": 5,
-                    "nodes": [{"payload_object_id": "data", "payload_path": "/bad"}],
-                }
-            )
-        )
-    with pytest.raises(ValueError, match="object is missing"):
-        workspace_store.WorkspaceStore._read_manifest(_group(_manifest("data")))
+@pytest.mark.parametrize(
+    ("manifest", "error", "reason"),
+    [
+        ([], TypeError, "not an object"),
+        ({"schema_version": 4, "nodes": []}, ValueError, "unsupported schema"),
+        ({"schema_version": 5, "nodes": {}}, TypeError, "not a list"),
+        ({"schema_version": 5, "nodes": [None]}, TypeError, "not an object"),
+        ({"schema_version": 5, "nodes": [{}]}, TypeError, "no payload object"),
+        (
+            {
+                "schema_version": 5,
+                "nodes": [{"payload_object_id": "data", "payload_path": "/bad"}],
+            },
+            ValueError,
+            "not canonical",
+        ),
+    ],
+)
+def test_workspace_store_manifest_validation_contract(
+    tmp_path, manifest, error, reason
+) -> None:
+    raw = json.dumps(manifest).encode()
+    with h5py.File(tmp_path / "invalid.itws", "w") as group:
+        dataset = group.create_dataset("manifest", data=raw)
+        dataset.attrs["sha256"] = hashlib.sha256(raw).hexdigest().encode()
+        with pytest.raises(error, match=reason):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
 
 def test_workspace_store_value_validation_and_closed_state(
@@ -2315,8 +2921,8 @@ def test_workspace_store_defers_missing_identity_until_publish(tmp_path) -> None
             legacy_group_path="/legacy",
         )
         old_pins = store.serialized_reader_pin_snapshot()
-        assert store.serialized_object_ids == {"old-object"}
-        assert store.serialized_legacy_group_paths == {"/legacy"}
+        assert old_pins.object_ids == {"old-object"}
+        assert old_pins.legacy_group_paths == {"/legacy"}
     assert path.read_bytes() == unchanged
     with h5py.File(path, "r") as h5_file:
         assert _persistence_constants.WORKSPACE_ID_ATTR not in h5_file.attrs
@@ -2324,9 +2930,7 @@ def test_workspace_store_defers_missing_identity_until_publish(tmp_path) -> None
     with workspace_store.WorkspaceStore(path) as store:
         store.publish(_manifest())
         workspace_id = store.workspace_id
-        assert store.serialized_object_ids == {"old-object"}
-        assert store.serialized_legacy_group_paths == {"/legacy"}
-        assert store.has_serialized_readers
+        assert store.serialized_reader_pin_snapshot() == old_pins
         workspace_store.WorkspaceStore.pin_serialized_reader(
             workspace_id=workspace_id,
             path=path,
@@ -2334,12 +2938,11 @@ def test_workspace_store_defers_missing_identity_until_publish(tmp_path) -> None
             legacy_group_path="/kept-legacy",
         )
         store.release_serialized_reader_pins(old_pins)
-        assert store.serialized_object_ids == {"kept-object"}
-        assert store.serialized_legacy_group_paths == {"/kept-legacy"}
-        store.clear_serialized_reader_pins()
-        assert not store.has_serialized_readers
-        assert store.serialized_object_ids == set()
-        assert store.serialized_legacy_group_paths == set()
+        kept = store.serialized_reader_pin_snapshot()
+        assert kept.object_ids == {"kept-object"}
+        assert kept.legacy_group_paths == {"/kept-legacy"}
+        store.release_serialized_reader_pins(kept)
+        assert store.serialized_reader_pin_snapshot().empty
 
     assert workspace_id
     with h5py.File(path, "r") as h5_file:
@@ -2427,8 +3030,6 @@ def test_workspace_store_conflicted_guards(tmp_path) -> None:
         store._mark_conflicted()
         with pytest.raises(workspace_store.WorkspaceStoreConflictError):
             store.require_current_path()
-        with pytest.raises(workspace_store.WorkspaceStoreConflictError):
-            store.reopen()
         with pytest.raises(workspace_store.WorkspaceStoreConflictError):
             store.replace_from(prepared, lambda _source, _target: None)
 
@@ -2626,21 +3227,30 @@ def test_workspace_store_reports_reopen_failure_after_successful_replace(
             store.replace_from(prepared, lambda source, target: source.replace(target))
 
 
-def test_workspace_store_rejects_invalid_gc_limit_and_clears_staging(
-    tmp_path,
-) -> None:
+def test_workspace_store_rejects_invalid_gc_limit(tmp_path) -> None:
+    path = tmp_path / "workspace.itws"
+    with (
+        workspace_store.WorkspaceStore(path, create=True) as store,
+        pytest.raises(ValueError, match="must be positive"),
+    ):
+        store.collect_garbage(max_objects=0)
+
+
+def test_workspace_store_clears_only_unfinished_saves(tmp_path, monkeypatch) -> None:
     path = tmp_path / "workspace.itws"
     with workspace_store.WorkspaceStore(path, create=True) as store:
-        with pytest.raises(ValueError, match="must be positive"):
-            store.collect_garbage(max_objects=0)
-
-        store.clear_staging()
         with store.write_session() as h5_file:
             h5_file[_persistence_constants.WORKSPACE_STAGING_GROUP].create_group(
                 "orphan"
             )
         store.clear_staging()
         assert len(store.h5_file[_persistence_constants.WORKSPACE_STAGING_GROUP]) == 0
+        monkeypatch.setattr(
+            store,
+            "write_session",
+            lambda: pytest.fail("Clean workspace opened for writing"),
+        )
+        store.clear_staging()
 
 
 def test_workspace_store_publishes_valid_generations(
@@ -2688,13 +3298,203 @@ def test_workspace_store_publishes_valid_generations(
         ]
 
 
+def test_workspace_store_separates_display_and_validates_ownership(tmp_path) -> None:
+    path = tmp_path / "display.itws"
+    manifest = _manifest("scan")
+    layout = {"window_state": {"visible": True}, "metadata_editor": {"width": 100}}
+    manifest["manager_layout"] = layout
+    node = manifest["nodes"][0]
+    window = json.dumps({"visible": False, "rect": [10, 20, 300, 400]})
+    node["payload_attrs"] = workspace_format._workspace_manifest_attrs(
+        {"itool_window_state": window, "manager_node_note": "sample"}
+    )
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        with store.write_session() as h5_file:
+            h5_file.require_group(store.object_path("scan"))
+        first = store.publish(manifest)
+        assert first.manifest == manifest
+        assert layout["window_state"] == {"visible": True}
+        with pytest.raises(ValueError, match="ownership"):
+            store.publish_display(
+                first, windows={"foreign": window}, layout={"window_state": {}}
+            )
+        for invalid in (
+            {},
+            {"node-0": window, "foreign": window},
+            {"node-0": '{"script":"bad"}'},
+            {"node-0": '{"visible":true,"visible":false}'},
+        ):
+            saved = store.publish(manifest)
+            with store.write_session() as h5_file:
+                group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP][
+                    f"{saved.sequence:020d}"
+                ]
+                root = json.loads(group["manifest"][()])
+                body = json.loads(group["body"][()])
+                assert root["windows"] == {"node-0": window}
+                assert "operation_graph" in body
+                assert "operation_graph" not in root
+                assert body["manager_layout"] == {"metadata_editor": {"width": 100}}
+                assert body["nodes"][0]["payload_attrs"][0] == [
+                    node["payload_attrs"][0][0],
+                    None,
+                ]
+                root["windows"] = invalid
+                del group["manifest"]
+                raw = json.dumps(root).encode()
+                group.create_dataset("manifest", data=raw).attrs["sha256"] = (
+                    hashlib.sha256(raw).hexdigest()
+                )
+            assert store.current_generation() == first
+
+
+def test_display_metadata_rejects_duplicate_owners():
+    manifest = _manifest("a", "b")
+    attrs = workspace_format._workspace_manifest_attrs(
+        {"itool_window_state": '{"visible":true}'}
+    )
+    for entry in manifest["nodes"]:
+        entry.update(uid="repeated", payload_attrs=attrs)
+    with pytest.raises(ValueError, match="UID"):
+        workspace_store.WorkspaceStore.encode_manifest(manifest)
+    manifest["nodes"][1].update(uid="unique", payload_attrs=attrs * 2)
+    with pytest.raises(ValueError, match="Duplicate"):
+        workspace_store.WorkspaceStore.encode_manifest(manifest)
+
+
+@pytest.mark.parametrize(
+    ("body", "fields", "error"),
+    [
+        ([], {}, TypeError),
+        ({}, {"unknown": True}, ValueError),
+        ({"nodes": []}, {"layout": {"metadata_editor": {}}}, ValueError),
+        ({"nodes": []}, {"layout": {"right_splitter": 123}}, ValueError),
+        ({"nodes": [], "manager_layout": {"window_state": {}}}, {}, ValueError),
+    ],
+)
+def test_malformed_display_metadata_cannot_replace_a_commit(
+    tmp_path, body, fields, error
+):
+    path = tmp_path / "invalid.itws"
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        saved = store.publish(_manifest())
+        raw = json.dumps(body).encode()
+        root = {
+            "schema_version": 8,
+            "body_sha256": hashlib.sha256(raw).hexdigest(),
+            "windows": {},
+            "layout": {},
+            **fields,
+        }
+        with pytest.raises(error):
+            store.publish(
+                workspace_store._EncodedManifest(json.dumps(root).encode(), raw)
+            )
+        assert store.current_generation() == saved
+        with store.read_session() as file:
+            assert not len(file[_persistence_constants.WORKSPACE_STAGING_GROUP])
+
+
+@pytest.mark.parametrize(
+    "changed", ["file", "mtime", "workspace_id", "sequence", "root"]
+)
+def test_display_save_rejects_changed_base(tmp_path, changed):
+    path = tmp_path / "display.itws"
+    manifest = dict(_manifest(), manager_layout={"main_splitter": "before"})
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        base = store.publish(manifest)
+        if changed == "file":
+            replacement = tmp_path / "replacement.itws"
+            shutil.copyfile(path, replacement)
+            replacement.replace(path)
+        elif changed == "mtime":
+            stamp = path.stat().st_mtime_ns + 1_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+        elif changed == "sequence":
+            store.publish(manifest)
+        else:
+            with store.write_session() as h5_file:
+                if changed == "workspace_id":
+                    h5_file.attrs[_persistence_constants.WORKSPACE_ID_ATTR] = (
+                        uuid.uuid4().hex
+                    )
+                else:
+                    groups = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                    group = groups[max(groups)]
+                    root = json.loads(group["manifest"][()])
+                    root["layout"]["main_splitter"] = "external"
+                    del group["manifest"]
+                    store._write_metadata(group, "manifest", json.dumps(root).encode())
+        before = path.read_bytes()
+        with pytest.raises(workspace_store.WorkspaceStoreConflictError):
+            store.publish_display(base, windows={}, layout={"main_splitter": "new"})
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("locking", [False, True])
+@pytest.mark.parametrize("damage", ["body", "manifest"])
+def test_display_save_recovers_damaged_backup_and_keeps_pins(tmp_path, locking, damage):
+    path = tmp_path / "repair.itws"
+    manifest = dict(_manifest("live"), manager_layout={"main_splitter": "initial"})
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        store._locking_supported = locking
+        with store.write_session() as h5_file:
+            for obj in ("live", "leased", "exported", "obsolete"):
+                h5_file.require_group(store.object_path(obj))
+        store.acquire_object("leased")
+        store.pin_serialized_reader(
+            workspace_id=store.workspace_id,
+            path=path,
+            object_id="exported",
+            legacy_group_path=None,
+        )
+        try:
+            store.publish(_manifest("live", "leased", "exported", "obsolete"))
+            saved = store.publish(manifest)
+            first = store.publish_display(
+                saved, windows={}, layout={"main_splitter": "first"}
+            )
+            assert first.needs_gc
+            assert not store.collect_garbage()
+            with store.write_session() as h5_file:
+                objects = h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
+                assert set(objects) == {"live", "leased", "exported"}
+                groups = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                backup = groups[min(groups)]
+                if damage == "body":
+                    backup["body"][()] = b"{}"
+                else:
+                    del backup["manifest"]
+                    backup.create_group("manifest")
+            assert store.current_generation() == first
+            next_save = store.publish_display(
+                first, windows={}, layout={"main_splitter": "second"}
+            )
+            assert store.generations() == (first, next_save)
+            with store.write_session() as h5_file:
+                groups = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                groups[max(groups)]["body"][()] = b"{}"
+            recovered = store.current_generation()
+            assert recovered == first
+            assert recovered.root_checksum is None
+            with pytest.raises(ValueError, match="body checksum"):
+                store.publish_display(
+                    next_save, windows={}, layout={"main_splitter": "third"}
+                )
+            assert store.current_generation() == recovered
+        finally:
+            store.release_object("leased")
+            store.release_serialized_reader_pins(store.serialized_reader_pin_snapshot())
+
+
 def test_workspace_store_reads_legacy_and_fixed_length_unicode_manifests(
     tmp_path: pathlib.Path,
 ) -> None:
     path = tmp_path / "unicode.itws"
     manifest = _manifest()
     manifest["note"] = "한글 αβγ 🌏"
-    legacy_text = json.dumps(manifest, ensure_ascii=False)
+    legacy_manifest = dict(manifest, schema_version=7)
+    legacy_text = json.dumps(legacy_manifest, ensure_ascii=False)
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
             legacy = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
@@ -2705,7 +3505,7 @@ def test_workspace_store_reads_legacy_and_fixed_length_unicode_manifests(
             dataset.attrs["sha256"] = hashlib.sha256(
                 legacy_text.encode("utf-8")
             ).hexdigest()
-        assert store.current_generation().manifest == manifest
+        assert store.current_generation().manifest == legacy_manifest
         published = store.publish(manifest)
         assert published.sequence == 2
         assert published.manifest == manifest
@@ -2721,7 +3521,7 @@ def test_workspace_store_reads_legacy_and_fixed_length_unicode_manifests(
             ]["manifest"]
             current.attrs.modify("sha256", b"invalid")
         assert store.current_generation().sequence == 1
-        assert store.current_generation().manifest == manifest
+        assert store.current_generation().manifest == legacy_manifest
 
 
 @pytest.mark.parametrize("version_storage", ["variable", "fixed", "short-fixed"])
@@ -3043,15 +3843,15 @@ def test_workspace_store_gc_preserves_serialized_reader_objects(
             "second",
             "third",
         }
-        assert store.serialized_object_ids == {"first"}
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.object_ids == {"first"}
 
     with workspace_store.WorkspaceStore(path) as reopened:
-        assert reopened.serialized_object_ids == {"first"}
-        assert reopened.has_serialized_readers
+        assert reopened.serialized_reader_pin_snapshot() == pins
         assert reopened.current_generation().sequence > first_generation.sequence
         workspace_id = reopened.workspace_id
-        reopened.clear_serialized_reader_pins()
-        assert not reopened.has_serialized_readers
+        reopened.release_serialized_reader_pins(pins)
+        assert reopened.serialized_reader_pin_snapshot().empty
         assert not reopened.collect_garbage(max_objects=10)
         assert set(
             reopened.h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
@@ -3064,7 +3864,7 @@ def test_workspace_store_gc_preserves_serialized_reader_objects(
     shutil.copy2(path, copied_path)
     with workspace_store.WorkspaceStore(copied_path) as copied:
         assert copied.workspace_id == workspace_id
-        assert copied.serialized_object_ids == set()
+        assert copied.serialized_reader_pin_snapshot().empty
 
 
 def test_workspace_reader_export_waits_for_compaction_boundary(tmp_path) -> None:
@@ -3107,7 +3907,7 @@ def test_workspace_reader_export_waits_for_compaction_boundary(tmp_path) -> None
         assert isinstance(
             export_errors[0], workspace_store.WorkspaceReaderUnavailableError
         )
-        assert not store.has_serialized_readers
+        assert store.serialized_reader_pin_snapshot().empty
 
 
 def test_workspace_reader_export_rejects_unavailable_targets(tmp_path) -> None:
@@ -3600,7 +4400,9 @@ def test_workspace_lazy_array_uses_process_localcluster_without_copy(
             ):
                 result = client.compute(opened["data"].sum()).result()
             assert float(result) == 435.0
-            assert store.serialized_object_ids == {object_id}
+            pins = store.serialized_reader_pin_snapshot()
+            assert pins.object_ids == {object_id}
+            store.release_serialized_reader_pins(pins)
             assert set(tmp_path.iterdir()) == {path}
         finally:
             opened.close()
@@ -4021,8 +4823,10 @@ def test_workspace_raw_reads_reuse_active_store_handle(
         assert h5_file is store.h5_file
 
 
+@pytest.mark.parametrize("schema", [7, 8])
 def test_workspace_compaction_keeps_current_state_and_reopens_store(
     tmp_path: pathlib.Path,
+    schema: int,
 ) -> None:
     path = tmp_path / "workspace.itws"
     with workspace_store.WorkspaceStore(path, create=True) as store:
@@ -4035,7 +4839,11 @@ def test_workspace_compaction_keeps_current_state_and_reopens_store(
                 "data", data=np.arange(10, dtype=np.float64)
             )
         store.publish(_manifest("obsolete"))
-        store.publish(_manifest("current"))
+        current = _manifest("current")
+        if schema == 7:
+            current.pop("operation_graph")
+            current["schema_version"] = 7
+        store.publish(current)
         size_before = path.stat().st_size
         workspace_id = store.workspace_id
 
@@ -4050,7 +4858,8 @@ def test_workspace_compaction_keeps_current_state_and_reopens_store(
         generations = store.generations()
         assert len(generations) == 2
         assert generations[0].manifest == generations[1].manifest
-        assert store.current_generation().manifest == _manifest("current")
+        assert store.current_generation().manifest == current
+        assert store.h5_file.attrs["imagetool_workspace_schema_version"] == schema
         assert path.stat().st_size < size_before
 
 
@@ -4391,9 +5200,10 @@ def test_workspace_compaction_preserves_leased_and_serialized_payloads(
             "current",
             "leased",
         }
-        assert store.serialized_object_ids == {"serialized"}
+        assert store.serialized_reader_pin_snapshot() == discarded_pins
+        assert discarded_pins.object_ids == {"serialized"}
         store.release_serialized_reader_pins(discarded_pins)
-        assert not store.has_serialized_readers
+        assert store.serialized_reader_pin_snapshot().empty
         store.release_object("leased")
         assert not store.collect_garbage(max_objects=1)
         remaining = set(store.h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP])
@@ -4675,3 +5485,68 @@ def test_workspace_store_conflict_keeps_lazy_data_for_save_as(
         path if replace_open_file else replacement
     ) as replacement_store:
         assert replacement_store.current_generation().manifest == _manifest("external")
+
+
+@pytest.mark.parametrize("with_coordinates", [True, False])
+def test_checkpoint_comparison_preserves_netcdf_values(tmp_path, with_coordinates):
+    coords = {"x": [3, 4, 5]} if with_coordinates else {}
+    data = xr.DataArray([2.0, 3.0, 4.0], dims="x", coords=coords)
+    registry = _ProvenanceRevisionStore()
+    key = registry.add(data, full_data())
+    (write,) = workspace_revisions.revision_object_writes(
+        registry, registry.reachable((key,))
+    )
+    path = tmp_path / "encoded.itws"
+    encoding = (
+        {"scale_factor": 0.5, "add_offset": 1.0, "_FillValue": -999, "dtype": "int16"}
+        if with_coordinates
+        else {"_FillValue": None}
+    )
+    write.dataset.to_netcdf(
+        path,
+        group="scan",
+        engine="h5netcdf",
+        encoding={_persistence_constants.ITOOL_DATA_NAME: encoding},
+    )
+    loaded = workspace_revisions._read_revision_checkpoint(
+        str(path), "scan", load_data=True
+    )
+    xr.testing.assert_identical(loaded, data)
+
+
+@pytest.mark.parametrize("load_data", [True, False])
+@pytest.mark.parametrize("chunked", [True, False])
+def test_checkpoint_restores_each_variables_calculation_chunks(
+    tmp_path, chunked, load_data
+):
+    registry = _ProvenanceRevisionStore()
+    data = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
+    if chunked:
+        data = data.chunk({"x": (1, 3), "y": (2, 1, 3)})
+    data = data.assign_coords(
+        offset=xr.DataArray(np.arange(4.0), dims="x").chunk({"x": (3, 1)}),
+        sample=("y", np.arange(6)),
+    )
+    key = "calculated"
+    registry.adopt_result(key, data, full_data(), "window")
+    (write,) = workspace_revisions.revision_object_writes(
+        registry, registry.reachable((key,))
+    )
+    path = tmp_path / "layout.h5"
+    ds = write.dataset
+    ds.to_netcdf(path, group="current", engine="h5netcdf")
+    restored = workspace_revisions._read_revision_checkpoint(
+        str(path), "current", load_data
+    )
+    assert restored.chunks == data.chunks
+    assert restored.offset.chunks == data.offset.chunks
+    assert restored.sample.chunks is None
+    xr.testing.assert_identical(restored, data)
+    del ds.attrs["revision_chunks"]
+    legacy_path = tmp_path / "legacy.h5"
+    ds.to_netcdf(legacy_path, group="legacy", engine="h5netcdf")
+    legacy = workspace_revisions._read_revision_checkpoint(
+        str(legacy_path), "legacy", load_data
+    )
+    assert (legacy.chunks is None) == load_data
+    xr.testing.assert_identical(legacy, data)

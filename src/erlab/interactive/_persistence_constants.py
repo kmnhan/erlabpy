@@ -28,6 +28,7 @@ NONE_TOOL_DATA_NAME = "<none-value>"
 
 # ImageTool and Manager provenance metadata.
 MANAGER_LIVE_SOURCE_SPEC_ATTR = "manager_node_live_source_spec"
+# Older workspaces can store a separate Manager copy of ImageTool history.
 MANAGER_PROVENANCE_SPEC_ATTR = "manager_node_provenance_spec"
 ITOOL_PROVENANCE_SPEC_ATTR = "itool_provenance_spec"
 
@@ -35,7 +36,7 @@ ITOOL_PROVENANCE_SPEC_ATTR = "itool_provenance_spec"
 CODE_PAYLOAD_ENTRIES_ATTR = "erlab_code_trust_payload_entries"
 
 # Workspace document formats and legacy transactions.
-WORKSPACE_SCHEMA_VERSION = 7
+WORKSPACE_SCHEMA_VERSION = 8
 WORKSPACE_LEGACY_SCHEMA_VERSION = 3
 WORKSPACE_MANIFEST_ATTR = "imagetool_workspace_manifest"
 WORKSPACE_LEGACY_TEMP_GROUP_PREFIXES = ("__itws_pending_", "__itws_backup_")
@@ -50,3 +51,4 @@ WORKSPACE_STAGING_GROUP = "__itws_staging"
 WORKSPACE_GENERATIONS_GROUP = "__itws_generations"
 WORKSPACE_GENERATION_WIDTH = 20
 WORKSPACE_ID_ATTR = "imagetool_workspace_id"
+WORKSPACE_REVISION_COORDINATES_ATTR = "revision_coordinate_names"

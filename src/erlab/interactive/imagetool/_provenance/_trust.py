@@ -12,24 +12,27 @@ import json
 import typing
 from collections.abc import Mapping
 
+from erlab._provenance._code import _FIT_DATASET_MARKER
+from erlab._provenance._model import (
+    ToolProvenanceSpec,
+    _direct_replay_source_name,
+    parse_tool_provenance_spec,
+)
 from erlab.interactive._code_trust import create_entry, execution_capability_allows
 from erlab.interactive._fit_code_trust import (
     lmfit_model_default_parameter_expressions,
     lmfit_parameter_expression_entries,
     lmfit_result_code_entry,
 )
-from erlab.interactive.imagetool._provenance._code import _FIT_DATASET_MARKER
-from erlab.interactive.imagetool._provenance._model import (
-    ToolProvenanceSpec,
-    _direct_replay_source_name,
-    parse_tool_provenance_spec,
-)
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
-    from erlab.interactive.imagetool._provenance._graph import LiveInputResolver
-    from erlab.interactive.imagetool._provenance._model import ScriptInput
+    from erlab._provenance._model import ScriptInput
+    from erlab.interactive.imagetool._provenance._graph import (
+        LiveInputResolver,
+        ReplayStore,
+    )
 
 
 def _model_fit_parameter_expressions(
@@ -169,7 +172,9 @@ def provenance_spec_normalizer(
         return (
             spec
             if normalized == encoded
-            else ToolProvenanceSpec.model_validate(normalized)
+            else typing.cast(
+                "ToolProvenanceSpec", parse_tool_provenance_spec(normalized)
+            )
         )
 
     return normalize
@@ -285,6 +290,8 @@ def _stored_spec_code_trust_entries(
     *,
     location_prefix: str,
     include_inputs: bool | Callable[[ScriptInput], bool] = True,
+    input_store: ReplayStore | None = None,
+    visited_revisions: set[str] | None = None,
 ):
     """Conservatively inventory stored code when a graph cannot compile."""
     parsed = parse_tool_provenance_spec(spec)
@@ -331,18 +338,31 @@ def _stored_spec_code_trust_entries(
                     context=context,
                 )
             )
+    if visited_revisions is None:
+        visited_revisions = set()
     for index, script_input in enumerate(parsed.replay_inputs):
         if not (
             include_inputs(script_input) if callable(include_inputs) else include_inputs
         ):
             continue
-        entries.extend(
-            _stored_spec_code_trust_entries(
-                script_input.parsed_provenance_spec(),
-                location_prefix=f"{location_prefix}/inputs/{index}:{script_input.name}",
-                include_inputs=include_inputs,
+        revision = script_input.producer_revision_id
+        if revision is None or revision not in visited_revisions:
+            if revision is not None:
+                visited_revisions.add(revision)
+            producer = (
+                script_input.parsed_provenance_spec()
+                if input_store is None
+                else input_store.input_producer(script_input)
             )
-        )
+            entries.extend(
+                _stored_spec_code_trust_entries(
+                    producer,
+                    location_prefix=f"{location_prefix}/inputs/{index}:{script_input.name}",
+                    include_inputs=include_inputs,
+                    input_store=input_store,
+                    visited_revisions=visited_revisions,
+                )
+            )
         entries.extend(
             _stored_spec_code_trust_entries(
                 script_input.parsed_source_spec(),
@@ -350,6 +370,8 @@ def _stored_spec_code_trust_entries(
                     f"{location_prefix}/inputs/{index}:{script_input.name}/source"
                 ),
                 include_inputs=include_inputs,
+                input_store=input_store,
+                visited_revisions=visited_revisions,
             )
         )
     return tuple(entries)
@@ -391,6 +413,7 @@ def provenance_code_trust_entries(
     location_prefix: str,
     external_input_names: set[str] | None = None,
     live_input_resolver: LiveInputResolver | None = None,
+    input_store: ReplayStore | None = None,
     include_inputs: bool | Callable[[ScriptInput], bool] = True,
 ):
     """Return stored code that can reach a provenance execution boundary."""
@@ -401,6 +424,15 @@ def provenance_code_trust_entries(
 
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None:
+        return ()
+    if (
+        parsed.kind == "file"
+        and not parsed.steps
+        and not parsed.replay_inputs
+        and parsed._recording is None
+    ):
+        # A bare file load has no script or operation boundary. Its loader
+        # metadata is never an executable Python contribution.
         return ()
     if external_input_names is None:
         external_input_names = set(script_replay_source_input_names(parsed))
@@ -413,6 +445,7 @@ def provenance_code_trust_entries(
             trusted_user_code=True,
             external_inputs=external_inputs or None,
             live_input_resolver=live_input_resolver,
+            input_store=input_store,
             allow_unresolved_inputs=True,
         )
     except (ReplayGraphError, TypeError, ValueError):
@@ -420,6 +453,7 @@ def provenance_code_trust_entries(
             parsed,
             location_prefix=location_prefix,
             include_inputs=include_inputs,
+            input_store=input_store,
         )
     return provenance_replay_graph_code_trust_entries(
         graph,

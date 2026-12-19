@@ -9,6 +9,7 @@ from matplotlib.figure import Figure
 from qtpy import QtCore, QtWidgets
 
 import erlab
+from erlab._provenance._model import ScriptInput, parse_tool_provenance_spec
 from erlab.interactive._figurecomposer import (
     FigureAxesSelectionState,
     FigureComposerTool,
@@ -22,11 +23,14 @@ from erlab.interactive._figurecomposer import (
     FigureSubplotsState,
 )
 from erlab.interactive._figurecomposer._providers import FigureSourceTarget
-from erlab.interactive.imagetool._provenance._model import ScriptInput
 from erlab.interactive.imagetool.manager._figurecomposer import _dialogs
+from tests.interactive.imagetool.manager.figurecomposer._common import (
+    _materialized_figure_tool,
+)
+from tests.interactive.imagetool.manager.figurecomposer.test_manager_sources import (
+    _source_picker_item,
+)
 from tests.interactive.imagetool.manager.helpers import select_child_tool, select_tools
-
-from .test_manager_sources import _source_picker_item
 
 
 class _ProviderToolState(pydantic.BaseModel):
@@ -144,7 +148,7 @@ def test_manager_discovers_and_refreshes_multiple_nonfit_outputs(
         xr.testing.assert_identical(composer.source_data()[source.name], data + 2.0)
         assert composer.source_states()[0].provider_selection == {"scale": 1.0}
 
-        assert workflow._add_imagetool_sources_to_figure(figure_uid, (second,))
+        assert workflow._add_figure_sources_from_targets(figure_uid, (second,))
         assert {item.provider_id for item in composer.source_states()} == {
             "first",
             "second",
@@ -728,7 +732,7 @@ def test_manager_fit_workflows_skip_unavailable_targets(qtbot, manager_context, 
                     show=False,
                 )
             else:
-                assert manager._figure_workflows._add_fit_targets_to_figure(
+                assert manager._figure_workflows._add_figure_sources_from_targets(
                     figure_uid, targets
                 )
         composer = manager._child_node(figure_uid).tool_window
@@ -1104,7 +1108,7 @@ def test_manager_fit_sources_replay_refresh_and_retain_snapshot(
         assert FigureSourceTarget(fit_uid, "fit") in picker.selected_targets()
         empty_uid = manager.create_empty_figure(show=False)
         empty = manager._child_node(empty_uid).tool_window
-        assert manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert manager._figure_workflows._add_figure_sources_from_targets(
             empty_uid, (FigureSourceTarget(fit_uid, "fit"),)
         )
         assert empty.source_states()[0].kind == "fit"
@@ -1119,7 +1123,7 @@ def test_manager_fit_sources_replay_refresh_and_retain_snapshot(
         assert drag_composer._add_sources_from_mime(mime)
         assert drag_composer.source_states()[0].kind == "fit"
         assert not drag_composer.tool_status.operations
-        assert manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert manager._figure_workflows._add_figure_sources_from_targets(
             drag_uid, (0,)
         )
         for source_kind in ("array", "fit"):
@@ -1193,6 +1197,117 @@ def test_manager_fit_sources_replay_refresh_and_retain_snapshot(
         xr.testing.assert_identical(
             composer.source_payloads()[source.name].native_dataset,
             stored.native_dataset,
+        )
+
+
+def test_fit2d_figure_reuses_accepted_parameter_outputs(
+    qtbot, manager_context, tmp_path
+):
+    from erlab.analysis.fit.models import PolynomialModel
+
+    x = np.linspace(-1.0, 1.0, 21)
+    data = xr.DataArray(
+        np.arange(2.0, 5.0)[:, None] * x + 0.2 * x**3 + 0.01 * np.cos(5 * x),
+        dims=("cut", "energy"),
+        coords={"cut": [10, 20, 30], "energy": x},
+    )
+    sigma = xr.DataArray(np.linspace(0.1, 0.3, x.size), coords={"energy": x})
+    with manager_context() as manager:
+        for array in (data, sigma):
+            manager.add_imagetool(
+                erlab.interactive.itool(array, manager=False, execute=False), show=False
+            )
+        fit_uid = manager.open_weighted_ftool(0, 1)
+        tool = manager.get_childtool(fit_uid)
+        graph = manager._operations.graph
+
+        def fit_rows(degree):
+            tool.set_model(PolynomialModel(degree=degree))
+            tool.nfev_spin.setValue(0)
+            tool.y_index_spin.setValue(0)
+            tool._run_fit_2d("up")
+            qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
+            manager._flush_idle_work(force=True)
+
+        def without_refitting():
+            return patch.object(
+                type(data.xlm.modelfit),
+                "__call__",
+                side_effect=AssertionError("Unexpected fit"),
+            )
+
+        fit_rows(1)
+        tool.param_plot_combo.setCurrentText("c1")
+        with without_refitting():
+            tool.param_plot._show_parameter_values()
+            tool.param_plot._show_parameter_stderr()
+            values_uid, stderr_uid = manager._child_node(fit_uid)._childtool_indices
+            with patch.object(
+                tool, "_graph_preview", side_effect=AssertionError("Rebuilt fit table")
+            ):
+                tool.param_plot._add_parameter_plot_to_figure()
+        [figure_uid] = manager._figure_uids()
+        composer = manager._child_node(figure_uid).tool_window
+
+        def check_source(figure):
+            [source] = figure.source_states()
+            assert source.node_uid == fit_uid
+            saved = figure.source_payloads()[source.name].native_dataset
+            values = manager.get_imagetool(values_uid).slicer_area.displayed_data
+            errors = manager.get_imagetool(stderr_uid).slicer_area.displayed_data
+            xr.testing.assert_equal(
+                saved.modelfit_coefficients.sel(param="c1", drop=True), values
+            )
+            xr.testing.assert_equal(
+                saved.modelfit_stderr.sel(param="c1", drop=True), errors
+            )
+            namespace = {"data": data, "uncertainty": sigma}
+            exec(figure.current_provenance_spec().display_code(), namespace)  # noqa: S102
+            axis = namespace["axs"].flat[0]
+            np.testing.assert_array_equal(axis.lines[0].get_xdata(), data.cut)
+            np.testing.assert_allclose(axis.lines[0].get_ydata(), values)
+            limits = np.array(axis.collections[0].get_segments())[:, :, 1]
+            np.testing.assert_allclose(
+                limits, np.column_stack((values - errors, values + errors))
+            )
+            spec = parse_tool_provenance_spec(source.provenance_spec)
+            assert spec is not None
+            assert all(op.op != "script_code" for op in spec.operations)
+            [fit] = [op for op in spec.operations if op.op == "model_fit"]
+            selection = graph.revision(graph.current_revision(values_uid)).producer
+            assert fit == graph.revision(selection.inputs[0][1]).producer.operation
+            return saved
+
+        original = check_source(composer)
+        fit_rows(3)
+        tool.param_plot_combo.setCurrentText("c0")
+        [source] = composer.source_states()
+        xr.testing.assert_identical(
+            composer.source_payloads()[source.name].native_dataset, original
+        )
+        # The saved figure and both ImageTools still refer to the first fit.
+        with without_refitting():
+            workspace = manager._workspace_controller
+            path = tmp_path / "fit.itws"
+            workspace.saving._save_workspace_document(path)
+            assert workspace.loading._load_workspace_file(
+                path, replace=True, associate=False, mark_dirty=False, select=False
+            )
+            composer = _materialized_figure_tool(manager, figure_uid)
+            graph = manager._operations.graph
+        xr.testing.assert_identical(check_source(composer), original)
+        with without_refitting():
+            assert manager._child_node(fit_uid).materialize_pending_workspace_payload()
+            assert manager._figure_workflows._refresh_figure_source(
+                figure_uid, source.name
+            )
+            for uid in (values_uid, stderr_uid):
+                assert graph.is_stale(uid)
+                graph.refresh(uid)
+        updated = check_source(composer)
+        assert not np.allclose(
+            original.modelfit_coefficients.sel(param="c1"),
+            updated.modelfit_coefficients.sel(param="c1"),
         )
 
 

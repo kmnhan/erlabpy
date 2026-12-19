@@ -45,10 +45,16 @@ This tool accepts any DataArray with `eV` and `alpha` dimensions. When additiona
 
 - Once you are satisfied with the parameters, click {guilabel}`Go!` to perform mesh removal.
 
-If you open the corrected data in ImageTool from a `meshtool` that was opened from an
-ImageTool in the manager, the new ImageTool window is kept as a child row under
-`meshtool` in the manager tree. The manager side panel can then show the data in the
-ImageTool that opened `meshtool` and the code for repeating the mesh-removal steps.
+You can open the corrected scan and the extracted mesh in separate ImageTool
+windows. The corrected scan keeps all input dimensions. The mesh has only the
+`alpha` and `eV` dimensions.
+
+Changing the controls leaves both results and their copied code unchanged until
+you select {guilabel}`Go!` again. In the Manager, select {guilabel}`Refresh` on
+either output or enable {guilabel}`Auto` to use the new result. Opening the
+outputs or reopening a saved workspace does not repeat mesh removal.
+A standalone tool file includes the input and both results. You can reopen
+it without the original workspace.
 
 :::{note}
 Mesh removal is currently experimental and may not work well for all datasets, and may introduce unwanted artifacts. Please use with caution and verify the results carefully.

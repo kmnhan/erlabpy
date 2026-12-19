@@ -115,16 +115,24 @@ reduction dialog before ImageTool creates a window.
 
 - Non-uniform coordinates are converted with a `_idx` suffix for plotting. Their true values are displayed in the cursor readouts.
 
-- Use {menuselection}`Edit --> Edit Coordinates` to open the {guilabel}`Coordinate
-  Editor` dialog. This dialog is an interface for
-  {meth}`xarray.DataArray.assign_coords`. Use the dialog to do these actions:
+- Open {menuselection}`Edit --> Edit Coordinates` to change the coordinates
+  without changing the measured intensities.
 
-  - Set the start and end values.
-  - Edit individual values.
-  - Scale and offset a numeric scalar or 1D coordinate with
-    `new = scale * old + offset`.
-  - Add a scalar coordinate.
-  - Add a 1D associated coordinate along an existing dimension.
+  - In {guilabel}`Edit Existing`, enter values or set the range. The editor
+    uses {func}`erlab.analysis.transform.replace_coord` to keep the coordinate
+    attributes and order.
+  - Use {guilabel}`Scale/Offset` for a numeric scalar or 1D coordinate.
+    {func}`erlab.analysis.transform.affine_coord` scales the original values
+    and adds the offset. You can add or subtract a scalar coordinate as
+    part of the offset.
+  - In {guilabel}`Add Coordinate`, give the new coordinate a unique name.
+    Supply a scalar or one value per point along a dimension. For text labels,
+    select {guilabel}`Python Literal` and enter a list such as
+    `["LH", "LV"]` for two points. The editor uses
+    {func}`erlab.analysis.transform.assign_coord`.
+  - In {guilabel}`Remove Coordinates`, select one or more scalar coordinates.
+    {func}`erlab.analysis.transform.drop_scalar_coords` checks that each
+    selected coordinate is still scalar before removal.
 
 - Use {menuselection}`Edit --> Edit Attributes` to open the {guilabel}`Attribute Editor`
   dialog. This is a GUI for {meth}`xarray.DataArray.assign_attrs` that lets you change
@@ -137,17 +145,36 @@ reduction dialog before ImageTool creates a window.
   rename coordinates and dimensions.
 
 - Use {menuselection}`Edit --> Swap Dimensions` to open the {guilabel}`Swap Dimensions` dialog.
-  This is an interface for {meth}`xarray.DataArray.swap_dims`.
+  Choose a 1D coordinate along each dimension you want to change. For example,
+  replace detector pixels with calibrated angles. The dialog and copied code use
+  {func}`erlab.analysis.transform.swap_to_coords`. If the angle coordinate is
+  missing on Refresh, the previous result stays on screen. Restore the
+  calibration or select another coordinate.
 
-- Dask-backed arrays are fully supported. The dedicated {guilabel}`Dask` menu exposes
-  actions to compute the array into memory, rechunk automatically, or choose custom
-  chunk shapes within ImageTool.
+- Use {menuselection}`Dask --> Chunk…` to set chunk sizes by dimension.
+  {guilabel}`Auto Chunk` lets Dask choose the sizes. {guilabel}`Load Into Memory`
+  reads the entire array into memory.
+
+  In the Manager, each action changes the source before ImageTool applies
+  the accepted display filter. A stale result keeps its original inputs
+  until you refresh it. The Manager records the automatic chunk settings
+  for Refresh and {guilabel}`Copy Full Code`. Dask can choose different
+  chunk sizes if the shape of the input changes.
+
+  A verified file can stay lazy while you change chunks. If the Manager
+  has no reproducible source for a lazy array, it can read the array to
+  save an independent copy of the original input.
 
 - Overlay plots of numeric non-dimensional coordinates, such as temperature, on profile
   plots from {menuselection}`View --> Plot Associated Coordinates`. Multi-dimensional
   coordinates are sliced with the active cursor and averaged over binned hidden
-  dimensions. Right-click a profile plot to open associated coordinates in a new
-  ImageTool window.
+  dimensions. Right-click a profile plot and select {guilabel}`Open Associated
+  Coordinate`. A one-dimensional coordinate opens directly in a new ImageTool.
+  For a coordinate with more dimensions, choose {guilabel}`Displayed Profile`
+  to use the current slice and bins. Choose {guilabel}`Full Coordinate` to open
+  the entire coordinate, regardless of the cursor, bins, or plot limits.
+  Copied Python uses {func}`erlab.analysis.transform.select_coord` to check
+  the axes and match the precision of the plotted values.
 
 - Use {menuselection}`View --> Set Cursor Colors by Coordinate…` to color cursors by a
   dimension coordinate or numeric associated coordinate value at each cursor position.
@@ -198,6 +225,18 @@ For a procedure that synchronizes slices and bins across windows, see
 - Right-click on an image plot or line plot to open a useful context menu. Common
   options include copying the slicing code, locking the aspect ratio on image plots,
   exporting the current selection, and opening tools.
+
+  Choose {guilabel}`New Window` to open the selected data with the current
+  filters and color settings. Hold {kbd}`Option` on macOS or {kbd}`Alt` on
+  other platforms when you choose {guilabel}`New Window` or
+  {guilabel}`Displayed Profile` to crop the result to the visible range.
+
+  In the Manager, these windows keep the selection you made when you opened
+  them. Moving the cursor does not change the selection. After the parent
+  data changes, use {guilabel}`Refresh` to apply the saved selection to the
+  updated data. If an associated coordinate is missing or its dimensions
+  have changed, the previous result stays visible. Restore the coordinate
+  and refresh again, or open a different coordinate.
 
   On image plots, the context menu can launch {ref}`goldtool <guide-goldtool>`,
   {ref}`restool <guide-restool>`, {ref}`dtool <guide-dtool>`, {ref}`dntool
@@ -250,26 +289,70 @@ top-level row, or replace the current row.
 - {menuselection}`Edit --> Rotate` applies
   {func}`erlab.analysis.transform.rotate`. A visible rotation guideline supplies the
   initial angle and center.
-- {menuselection}`Edit --> Select Data…` builds selections with
-  {meth}`xarray.DataArray.qsel`, {meth}`xarray.DataArray.sel`, or
-  {meth}`xarray.DataArray.isel`.
+- {menuselection}`Edit --> Convert to kspace…` converts emission angles to
+  momentum. Check the input coordinates, normal emission angles and work
+  function. If the output array exceeds available memory, reduce the momentum
+  range or increase the grid spacing.
+- {menuselection}`Edit --> Image Derivative…` applies a derivative, scaled
+  Laplace, curvature or minimum gradient. For a derivative or 1D curvature,
+  choose the dimension along which to differentiate.
+- {menuselection}`Edit --> Denoise…` processes each plane defined by `eV`
+  and the selected angle dimension. Choose the model and grid size.
+  Leave {guilabel}`Restore original grid` checked to keep the input coordinates.
+  For Dask arrays, keep each of these two dimensions in one chunk.
+- {menuselection}`Edit --> Remove Mesh…` takes the center and two first-order
+  peaks of the unpadded Fourier image. Enter indices starting at zero, with
+  `alpha` first and `eV` second. Choose {guilabel}`Corrected Data` to keep
+  all dimensions or {guilabel}`Extracted Mesh` to inspect the mesh pattern.
+- In {menuselection}`Edit --> Select Data…`, choose a method for each dimension.
+  ImageTool first selects positions with {meth}`xarray.DataArray.isel`, then
+  exact labels or ranges with {meth}`xarray.DataArray.sel`, then points or
+  ranges with {meth}`xarray.DataArray.qsel`. For a point, `qsel` selects the
+  nearest coordinate. Set {guilabel}`Width` to average over a bin centered
+  on the point. A point or bin removes one dimension. Leave two to four
+  dimensions in the result.
 - {menuselection}`Edit --> Aggregate…` reduces selected dimensions with mean, minimum,
-  maximum, or sum.
+  maximum, or sum. Numeric coordinates that depend on these dimensions always
+  use the mean. For example, if you sum the intensity over an energy range,
+  the result keeps the mean energy as a coordinate.
 - {menuselection}`Edit --> Interpolate…` interpolates with `linear` or `nearest`.
   In {guilabel}`Custom Grid`, set the target coordinate values for a dimension.
+  {func}`erlab.analysis.interpolate.interp` keeps these values on Refresh.
+  Points outside the new range have missing values.
   In {guilabel}`From ImageTool`, select another ImageTool from the Manager tree.
   Leave all matching coordinates checked to use {meth}`xarray.DataArray.interp_like`,
   or check only the coordinates to match with {meth}`xarray.DataArray.interp`.
   The list shows the input and target point counts and the target coordinate range.
   A result in Manager keeps both input tools as dependencies. Refresh the result
   after an input changes. This mode is available for individual tools in Manager.
+- {menuselection}`Edit --> Interpolate Uniform Grid…` sets the number of points
+  for each selected dimension. {func}`erlab.analysis.interpolate.interp_uniform`
+  spaces these points evenly from the first coordinate to the last. A
+  descending axis stays descending. Refresh uses the current endpoints.
 - {menuselection}`Edit --> Sort By…` calls {meth}`xarray.DataArray.sortby` with one or
-  more coordinate keys.
+  more coordinate keys. When keys share a dimension, the first selected key
+  in the list has priority. Use {guilabel}`Move Up` and {guilabel}`Move Down`
+  to change the order. Later keys break ties.
 - {menuselection}`Edit --> Leading Edge…` calls
   {func}`erlab.analysis.interpolate.leading_edge` along a selected dimension.
-- {menuselection}`Edit --> Coarsen` provides window, boundary, side, coordinate, and
-  reduction controls for {meth}`xarray.DataArray.coarsen`.
-- {menuselection}`Edit --> Thin` calls {meth}`xarray.DataArray.thin`.
+  Set the fraction of the peak intensity. From the peak, {guilabel}`Positive`
+  searches toward larger coordinate values and {guilabel}`Negative` searches
+  toward smaller values, even if the axis runs in descending order.
+- {menuselection}`Edit --> Divide by Coordinate…` calls
+  {func}`erlab.analysis.transform.divide_by_coord`. For example, divide a scan
+  by the beam current at each point. Choose a real numeric coordinate without
+  zeros. The result keeps the name of the scan.
+- {menuselection}`Edit --> Coarsen` groups adjacent points into windows with
+  {meth}`xarray.DataArray.coarsen`. Select separate functions for the data and
+  coordinate values. With `exact`, each window size must divide the dimension
+  length evenly. Use `trim` to discard a partial window or `pad` to fill it
+  with missing values.
+- {menuselection}`Edit --> Squeeze…` removes selected dimensions of size one.
+  Leave at least one dimension to display. Select {guilabel}`Drop squeezed coordinates`
+  to remove their coordinates. Otherwise, they remain as scalar coordinates.
+- {menuselection}`Edit --> Thin` calls {meth}`xarray.DataArray.thin`. Apply one
+  factor to all dimensions or set a factor for each selected dimension.
+  A factor of 2 keeps every second point, starting with the first.
 - {menuselection}`Edit --> Symmetrize --> Mirror…` applies reflection or
   antisymmetrization about a selected coordinate.
 - {menuselection}`Edit --> Symmetrize --> Rotational…` applies rotational
@@ -277,21 +360,37 @@ top-level row, or replace the current row.
   count.
 - {menuselection}`Edit --> Crop` selects data between cursors.
   {menuselection}`Edit --> Crop to View` selects the visible coordinate range.
+  Both include the endpoints. On a nonuniform axis, ImageTool records
+  the corresponding range of indices along the original dimension.
 - {menuselection}`Edit --> Shift…` shifts data along one dimension with a scalar or a
   compatible ImageTool in the same Manager. A managed ImageTool source is recorded as
   a second input to the result. The operation uses
   {func}`erlab.analysis.transform.shift`.
-- {menuselection}`Edit --> Correct With Edge…` loads a saved fit with
-  {func}`xarray_lmfit.load_fit` and applies
-  {func}`erlab.analysis.gold.correct_with_edge`.
-- {menuselection}`View --> Normalize` applies a reversible display filter with area,
+- {menuselection}`Edit --> Correct With Edge…` applies a saved fit with
+  {func}`erlab.analysis.gold.correct_with_edge`. If ImageTool asks to run
+  code in a fit file, approve it only if you trust its source.
+  For a single ERLab polynomial edge, the Manager records the fitted
+  coefficients. Refresh evaluates the polynomial at the current angles.
+  Copy Full Code includes the coefficients, so you can run the correction
+  without the fit file. A result that requires a serialized model cannot
+  provide this code.
+- {menuselection}`View --> Normalize…` applies a reversible display filter with area,
   min-max, and baseline options.
-- {menuselection}`View --> Gaussian Filter` applies a reversible, coordinate-aware
+- {menuselection}`View --> Gaussian Filter…` applies a reversible, coordinate-aware
   Gaussian display filter.
+- {menuselection}`View --> Boxcar Filter…` averages neighboring samples. Set the
+  window size in samples for each selected dimension and choose how to handle
+  the edges.
 
-{menuselection}`Edit --> Undo` and {menuselection}`Edit --> Redo` move through editing
-history. {menuselection}`View --> Reset` removes the active display filter. Opening the
-active filter dialog again starts from and replaces its current settings.
+{guilabel}`Preview` changes only the open view. {guilabel}`Cancel` restores
+the accepted display. {guilabel}`OK` applies the filter to the original
+data in the window and replaces the previous filter. For example, if you
+normalize a scan and then apply a boxcar filter, ImageTool averages the
+original samples.
+
+Reopen the active filter to edit its settings. {menuselection}`View --> Reset`
+removes the filter. Use {menuselection}`Edit --> Undo` and
+{menuselection}`Edit --> Redo` to move through the display history.
 
 See {ref}`how-to-gui-fermi-edge-correction` for the Manager workflow that applies a
 fitted reference edge to another measurement.

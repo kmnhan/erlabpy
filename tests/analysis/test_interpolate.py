@@ -4,14 +4,58 @@ import numpy as np
 import pytest
 import scipy.interpolate
 import xarray as xr
+from pandas.errors import InvalidIndexError
 
 import erlab
 from erlab.analysis.interpolate import (
+    interp,
+    interp_uniform,
     interpn,
     leading_edge,
     slice_along_path,
     slice_along_vector,
 )
+
+
+@pytest.mark.parametrize("method", ["linear", "nearest"])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_interp_grids_use_original_endpoints(method, chunked) -> None:
+    source = xr.DataArray(
+        np.arange(15.0).reshape(5, 3) ** 2,
+        dims=("x", "y"),
+        coords={"x": np.array([3.1, 4.5, 1.5, -1.0, 0.2], dtype=np.float32)},
+        attrs={"units": "counts"},
+    )
+    if chunked:
+        source = source.chunk({"x": 3, "y": 2})
+    coords = {"x": (0.3, 2.0, 4.0, 8.0), "y": (0.5, 1.5)}
+    fixed = interp(source, coords, method=method)
+    uniform = interp_uniform(source, {"x": 7, "y": 1}, method=method)
+    endpoints = source.x.values[[0, -1]].astype(float)
+    for result, target in (
+        (fixed, {dim: np.asarray(values) for dim, values in coords.items()}),
+        (uniform, {"x": np.linspace(*endpoints, 7), "y": [0.0]}),
+    ):
+        assert (result.chunks is not None) == chunked
+        xr.testing.assert_identical(result, source.interp(target, method=method))
+    assert uniform.x.dtype == np.float64
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_interp_rejects_duplicate_coordinate_even_without_an_index(indexed) -> None:
+    data = xr.DataArray([1.0, 2.0, 3.0], dims="x", coords={"x": [0, 1, 1]})
+    if not indexed:
+        data = data.drop_indexes("x")
+    with pytest.raises(InvalidIndexError, match="unique"):
+        interp(data, {"x": [0.5]})
+    with pytest.raises(InvalidIndexError, match="unique"):
+        interp_uniform(data, {"x": 5})
+
+
+@pytest.mark.parametrize("count", [0, -2, True, 3.5])
+def test_interp_uniform_rejects_invalid_count(count) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        interp_uniform(xr.DataArray([1.0, 2.0], dims="x"), {"x": count})
 
 
 def value_func_1d(x):

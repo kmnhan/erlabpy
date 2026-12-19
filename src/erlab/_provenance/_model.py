@@ -1,8 +1,12 @@
 """Helpers for recording, displaying, and replaying ImageTool provenance.
 
-The saved provenance model stores enough history to explain or rebuild an ImageTool
-without persisting runtime-only replay state. :class:`ToolProvenanceSpec` has a small
-set of source forms:
+In the Manager, :class:`~erlab._provenance.ProvenanceGraph` records the inputs
+and settings that produced each result. Its recipes identify the inputs for the
+next update. A standalone ImageTool can keep the recorded calculation without
+any links to open windows.
+
+Use :class:`ToolProvenanceSpec` to describe a tool input or expose a result
+through the tool interface. The source forms are as follows.
 
 1. Live single-parent source specs.
 
@@ -20,7 +24,7 @@ set of source forms:
    - Use :func:`file_load` for data that can be reloaded from a recorded file source
      and replayed through an ordered sequence of :class:`ReplayStep` objects.
 
-   - Use :func:`script` for console-derived and other durable replay results. Script
+   - Use :func:`script` for saved programs and legacy console results. Script
      specs may reference any number of :class:`ScriptInput` records. Each input stores
      an immutable replay name, a historical display label, optional live manager node
      identity and role-specific ``node_snapshot_token``, whether it represents source
@@ -30,89 +34,40 @@ set of source forms:
 
 Each transformation is represented by a frozen
 :class:`ToolProvenanceOperation` model whose serialized fields are safe to persist in
-JSON. Nested fields keep their normal decoded Python types. Replace an operation or
-spec instead of changing one in place. Manager owners advance explicit revisions when
-they replace provenance. Persisted specs are the source of truth for workspace
-save/load. Runtime reload, copied code, and shared-input deduplication compile those
-specs on demand through :mod:`erlab.interactive.imagetool._provenance._graph`; the
-graph itself is not saved.
+JSON. Nested fields keep their normal decoded Python types. Create a new operation
+or spec to change a parameter.
 
-Operations are intentionally primitive: a user action that needs several public API
-calls should normally remain several structured operations rather than falling back to
-one raw script block. When those primitive operations should behave as one edit unit,
-authoring code can stamp them with optional :class:`OperationGroupMarker` metadata.
-Group markers are edit/copy metadata only. They do not change replay semantics, and
-broken or partial groups can be stripped without changing the numerical operation list.
+If a user action needs several public API calls, record each call as an
+operation. Use :class:`OperationGroupMarker` to let the user edit or copy
+them together. Removing a group marker leaves the calculation unchanged.
 
 Manager children opened from an ImageTool cursor or bin selection keep the explicit
 ``qsel`` or ``isel`` arguments generated when the child is opened. Legacy selection
 source bindings are materialized once into a normal source spec before refresh.
 
-Adding a new provenance-carrying operation follows the same pattern every time:
+Define a built-in calculation with :class:`~erlab._provenance._calls.CallOperation`.
+Its ``invocation`` method describes a public function, method, or operator.
+Use an :class:`~erlab._provenance._calls.InputRef` for each array argument and
+ordinary Python values for parameters. Declare extra operands with
+:meth:`ToolProvenanceOperation.input_slots`. A new operation also defines a
+unique ``op`` discriminator and a derivation label. Its saved parameters drive
+both evaluation and notebook code.
+:class:`~erlab._provenance._calls.TupleOutputOperation` preserves notebook unpacking
+when a function returns several outputs.
+:class:`~erlab._provenance._calls.MetadataSetterOperation` describes a public setter.
 
-1. Define a new :class:`ToolProvenanceOperation` subclass with a unique ``op``
-   discriminator literal. Subclasses register themselves automatically so serialized
-   payloads can dispatch to the right model.
-
-2. Prefer the annotated provenance field aliases defined in this module for hashable
-   dimension identifiers and dim-keyed mappings so runtime values stay decoded while
-   JSON dumps remain lossless.
-
-3. If the operation needs already-encoded payloads such as xarray objects or array-like
-   vertex data, validate them with
-   :meth:`ToolProvenanceOperation._validate_encoded_field` and expose decoded
-   convenience properties for runtime use.
-
-4. Implement :meth:`ToolProvenanceOperation.apply` so it transforms a derived array
-   using only its recorded parameters. If the operation also needs named inputs,
-   implement :meth:`ToolProvenanceOperation.apply_with_inputs` and declare their
-   semantic slots with :meth:`ToolProvenanceOperation.input_slots`.
-
-5. Implement :meth:`ToolProvenanceOperation.expression_code` and
-   :meth:`ToolProvenanceOperation.derivation_label` so copied code and manager
-   derivation entries come from the same operation metadata. Override
-   :meth:`ToolProvenanceOperation.derivation_entry` only when the operation is not a
-   structured transform, such as free-form script code. Operations with named inputs
-   should also implement :meth:`ToolProvenanceOperation.expression_code_with_inputs`.
-
-6. If the public API for the operation is mutating and cannot be represented as a
-   single expression, implement :meth:`ToolProvenanceOperation.statement_code` and set
-   :attr:`ToolProvenanceOperation.statement_mutates_input`. Mixed expression and
-   statement operation chains are still emitted as ordinary public Python code.
-
-7. If several primitive operations form one user-editable action, stamp the complete
-   contiguous sequence with :func:`stamp_operation_group`. Group-aware dialogs should
-   validate the complete group with :func:`operation_group_range` plus any
-   operation-specific rule, and clipboard code should call
-   :func:`strip_partial_operation_groups` when users copy a subset of rows. Paste code
-   should call :func:`restamp_operation_groups` before appending copied rows to another
-   provenance chain.
-
-8. If the operation maps cleanly from manager-console calls, declare
-   :attr:`ToolProvenanceOperation.console_patterns` or implement
-   :meth:`ToolProvenanceOperation.from_console_call`. Unsupported or ambiguous console
-   calls should return ``None`` so they remain valid script provenance instead of being
-   recorded as lossy structured operations.
-
-9. Make generated code executable in the replay namespace. Use the literal helpers in
-   this module for persisted values, and make ``expression_code`` honor the input name
-   it is given. The base ``replay_code`` wrapper assigns the caller-selected output
-   name.
-
-10. Export the operation class from the concrete operation catalog so runtime call
-    sites can instantiate it directly.
-
-11. Add tests that cover round-trip validation, :meth:`apply`, derivation text/code,
-    console matching when supported, and any save/load or reload path that persists the
-    new operation. For grouped operations, also cover full-group copy/paste, partial
-    group stripping, group replacement/deletion, and generated-code execution.
+Use the annotated provenance field aliases for hashable dimension identifiers
+and mappings. For a user-editable group of steps, see :func:`stamp_operation_group`.
+Use :attr:`ToolProvenanceOperation.console_patterns` when a console call maps
+exactly to the operation. Export the class from the operation catalog and test
+that executing its saved record and notebook code gives the expected array.
 
 Parsing of serialized payloads happens only through :func:`parse_tool_provenance_spec`,
 :func:`parse_tool_provenance_operation`, and :func:`parse_script_inputs`. Runtime
 authoring code should create specs with :func:`full_data`, :func:`public_data`,
 :func:`selection`, :func:`file_load`, or :func:`script`, then instantiate operation
 models from
-:mod:`erlab.interactive.imagetool._provenance._operations` directly.
+:mod:`erlab._provenance._operations` directly.
 """
 
 from __future__ import annotations
@@ -128,18 +83,20 @@ import typing
 import uuid
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from numbers import Integral
 
 import numpy as np
 import pydantic
 import xarray as xr
 
 import erlab
-from erlab.extensions._models import _script_name_key, _validate_source_hash
-from erlab.interactive.imagetool._provenance._code import (
+from erlab._provenance._code import (
     _DATAARRAY_MARKER,
     _DATASET_MARKER,
     _FIT_DATASET_MARKER,
     _MAPPING_MARKER,
+    _NDARRAY_MARKER,
+    _RANGE_MARKER,
     _SLICE_MARKER,
     _TUPLE_MARKER,
     _CodeAnalyzer,
@@ -149,11 +106,19 @@ from erlab.interactive.imagetool._provenance._code import (
     _script_codes_output_name,
     _validate_active_name,
 )
+from erlab._provenance._settings import ExecutionSettings
+from erlab.extensions._models import _script_name_key, _validate_source_hash
+from erlab.utils._code import format_kwargs
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from erlab.interactive.imagetool._provenance._graph import ReplayGraph
+    from erlab._provenance._document import RecordedHistory
+    from erlab.interactive.imagetool._provenance._graph import ReplayGraph, ReplayStore
+else:
+    # The document uses the operation classes defined here. Resolve its model
+    # lazily at the input boundary to keep the two modules importable.
+    RecordedHistory = typing.Any
 
 _SourceKind: typing.TypeAlias = typing.Literal["full_data", "public_data", "selection"]
 _ReplayInputPolicy: typing.TypeAlias = typing.Literal["current", "restored"]
@@ -176,6 +141,9 @@ FileLoadSourceStatus: typing.TypeAlias = typing.Literal[
 _DEFAULT_REPLAY_SEED_CODE = "derived = data"
 _PROMOTED_1D_SOURCE_ATTR = "_erlab_promoted_from_1d_source"
 _SORT_COORD_ORDER_DERIVATION_LABEL = "Sort coordinates to parent order"
+_SORT_COORD_ORDER_DERIVATION_CODE = (
+    "derived = erlab.utils.array.sort_coord_order(derived, data.coords.keys())"
+)
 
 
 @dataclass(frozen=True)
@@ -208,6 +176,10 @@ class _ProvenanceDisplayRow:
     script_input_path: tuple[int, ...] = ()
     on_primary_chain: bool = True
     revision_id: str | None = None
+    application_id: str | None = None
+    block_revision: str | None = None
+    edit_owner_uid: str | None = None
+    is_display_filter: bool = False
     _children_factory: Callable[[], tuple[_ProvenanceDisplayRow, ...]] | None = field(
         default=None, compare=False, repr=False
     )
@@ -484,15 +456,69 @@ def _is_whole_array_rename_entry(entry: DerivationEntry) -> bool:
     )
 
 
+def _xarray_payload(value: xr.DataArray | xr.Dataset) -> dict[str, typing.Any]:
+    """Collect the original variables for both saved arguments and Python.
+
+    Even in array mode, xarray's to_dict converts timestamps to microseconds.
+    """
+
+    def variable(array: xr.DataArray) -> dict[str, typing.Any]:
+        return {"dims": array.dims, "attrs": array.attrs, "data": array.values}
+
+    coords = {k: variable(v) for k, v in value.coords.items()}
+    if isinstance(value, xr.DataArray):
+        return {**variable(value), "name": value.name, "coords": coords}
+    return {
+        "attrs": value.attrs,
+        "coords": coords,
+        "data_vars": {k: variable(v) for k, v in value.data_vars.items()},
+    }
+
+
+def _encode_array(
+    value: np.ndarray | np.datetime64 | np.timedelta64,
+) -> dict[str, typing.Any]:
+    array = np.asarray(value)
+    dtype = array.dtype
+    if dtype.hasobject:
+        if dtype.fields:
+            raise TypeError("Cannot record structured arrays with object fields")
+        items = encode_provenance_value(array.ravel().tolist())
+    else:
+        # Preserve units, nonfinite values and the exact bits of large integers.
+        items = base64.b64encode(array.tobytes()).decode("ascii")
+    return {
+        "dtype": encode_provenance_value(dtype.descr) if dtype.fields else dtype.str,
+        "shape": list(array.shape) if isinstance(value, np.ndarray) else None,
+        "data": items,
+    }
+
+
+def _decode_array(payload: dict[str, typing.Any]) -> typing.Any:
+    dtype = np.dtype(decode_provenance_value(payload["dtype"]))
+    items = payload["data"]
+    if dtype.hasobject:
+        if dtype.fields or not isinstance(items, list):
+            raise ValueError("Invalid provenance object array")
+        array = np.empty(len(items), dtype=object)
+        array[:] = decode_provenance_value(items)
+    else:
+        raw = base64.b64decode(items, validate=True)
+        array = np.frombuffer(raw, dtype=dtype).copy()
+    shape = payload["shape"]
+    return array.reshape(())[()] if shape is None else array.reshape(tuple(shape))
+
+
 def encode_provenance_value(value: typing.Any) -> typing.Any:
     """Encode non-JSON provenance values into a JSON-safe representation."""
     if isinstance(value, xr.Dataset):
         if any(str(var).endswith("modelfit_results") for var in value.data_vars):
             return {_FIT_DATASET_MARKER: _encode_fit_dataset(value)}
-        return {_DATASET_MARKER: value.to_dict(data="list")}
+        return {_DATASET_MARKER: encode_provenance_value(_xarray_payload(value))}
     if isinstance(value, xr.DataArray):
-        return {_DATAARRAY_MARKER: value.to_dict(data="list")}
-    value = erlab.utils.misc._convert_to_native(value)
+        return {_DATAARRAY_MARKER: encode_provenance_value(_xarray_payload(value))}
+    if isinstance(value, np.ndarray | np.datetime64 | np.timedelta64):
+        return {_NDARRAY_MARKER: _encode_array(value)}
     if isinstance(value, slice):
         return {
             _SLICE_MARKER: [
@@ -501,8 +527,8 @@ def encode_provenance_value(value: typing.Any) -> typing.Any:
                 encode_provenance_value(value.step),
             ]
         }
-    if isinstance(value, np.ndarray):
-        return [encode_provenance_value(item) for item in value.tolist()]
+    if isinstance(value, range):
+        return {_RANGE_MARKER: [value.start, value.stop, value.step]}
     if isinstance(value, tuple):
         return {_TUPLE_MARKER: [encode_provenance_value(item) for item in value]}
     if isinstance(value, list):
@@ -514,7 +540,7 @@ def encode_provenance_value(value: typing.Any) -> typing.Any:
                 for key, item in value.items()
             ]
         }
-    return value
+    return erlab.utils.misc._convert_to_native(value)
 
 
 def decode_provenance_value(
@@ -534,14 +560,22 @@ def decode_provenance_value(
                     "Opaque lmfit result payload requires code authorization"
                 )
             return _decode_fit_dataset(value[_FIT_DATASET_MARKER])
-        if _DATASET_MARKER in value:
-            return xr.Dataset.from_dict(
-                typing.cast("dict[str, typing.Any]", value[_DATASET_MARKER])
+        if _NDARRAY_MARKER in value:
+            return _decode_array(value[_NDARRAY_MARKER])
+        if _DATASET_MARKER in value or _DATAARRAY_MARKER in value:
+            dataset = _DATASET_MARKER in value
+            payload = value[_DATASET_MARKER if dataset else _DATAARRAY_MARKER]
+            # Released files used plain xarray dictionaries with list data.
+            if _MAPPING_MARKER in payload:
+                payload = decode_provenance_value(payload)
+            return (
+                xr.Dataset.from_dict(payload)
+                if dataset
+                else xr.DataArray.from_dict(payload)
             )
-        if _DATAARRAY_MARKER in value:
-            return xr.DataArray.from_dict(
-                typing.cast("dict[str, typing.Any]", value[_DATAARRAY_MARKER])
-            )
+        if _RANGE_MARKER in value:
+            start, stop, step = value[_RANGE_MARKER]
+            return range(start, stop, step)
         if _SLICE_MARKER in value:
             start, stop, step = typing.cast("list[typing.Any]", value[_SLICE_MARKER])
             return slice(
@@ -574,6 +608,8 @@ def decode_provenance_value(
             decode_provenance_value(item, allow_code_payload=allow_code_payload)
             for item in value
         ]
+    if isinstance(value, np.datetime64 | np.timedelta64):
+        return value
     return erlab.utils.misc._convert_to_native(value)
 
 
@@ -598,13 +634,6 @@ def _encode_provenance_hashable(value: typing.Any) -> typing.Any:
     return normalized
 
 
-def _is_identifier_string_mapping(value: Mapping[typing.Any, typing.Any]) -> bool:
-    return all(
-        isinstance(key, str) and key.isidentifier() and not keyword.iskeyword(key)
-        for key in value
-    )
-
-
 def _redact_opaque_fit_results(value: typing.Any) -> typing.Any:
     """Return a display-safe copy that never decodes an opaque fit result."""
     if isinstance(value, Mapping):
@@ -622,7 +651,7 @@ def _redact_opaque_fit_results(value: typing.Any) -> typing.Any:
 def _format_derivation_value(value: typing.Any) -> str:
     decoded = decode_provenance_value(_redact_opaque_fit_results(value))
     if isinstance(decoded, Mapping):
-        return erlab.interactive.utils.format_kwargs(dict(decoded))
+        return format_kwargs(dict(decoded))
     if isinstance(decoded, (tuple, list)):
         return repr(tuple(decoded))
     return repr(decoded)
@@ -648,21 +677,29 @@ _OPERATION_TYPES: dict[str, type[ToolProvenanceOperation]] = {}
 
 def _ensure_operation_catalog_loaded() -> None:
     """Load concrete operations before resolving a serialized discriminator."""
-    importlib.import_module("erlab.interactive.imagetool._provenance._operations")
+    importlib.import_module("erlab._provenance._operations")
 
 
 def _operation_is(operation: ToolProvenanceOperation, *operation_names: str) -> bool:
     return getattr(operation, "op", None) in operation_names
 
 
+class _UnknownOperation(ValueError):
+    """Distinguish a missing operation from invalid arguments to a known one."""
+
+    def __init__(self, op: str) -> None:
+        self.operation = op
+        super().__init__(
+            f"Unknown provenance operation {op!r}; "
+            f"expected one of {sorted(_OPERATION_TYPES)}"
+        )
+
+
 def _operation_type(op: str) -> type[ToolProvenanceOperation]:
     _ensure_operation_catalog_loaded()
     operation_type = _OPERATION_TYPES.get(op)
     if operation_type is None:
-        raise ValueError(
-            f"Unknown provenance operation {op!r}; "
-            f"expected one of {sorted(_OPERATION_TYPES)}"
-        )
+        raise _UnknownOperation(op)
     return operation_type
 
 
@@ -976,6 +1013,8 @@ class ConsoleOperationPattern:
         if len(call.args) > len(self.fields):
             return None
         values: dict[str, typing.Any] = dict(zip(self.fields, call.args, strict=False))
+        if values.keys() & kwargs.keys():
+            return None
         for field_name in self.fields[len(call.args) :]:
             if field_name in kwargs:
                 values[field_name] = kwargs.pop(field_name)
@@ -1000,7 +1039,9 @@ def _console_values_equal(value: typing.Any, default: typing.Any) -> bool:
         and np.isnan(default)
     ):
         return True
-    return value == default
+    # Array comparisons cannot establish that a scalar default was supplied.
+    equal = value == default
+    return isinstance(equal, (bool, np.bool_)) and bool(equal)
 
 
 def _console_mapping_values(
@@ -1084,12 +1125,11 @@ def _assignment_code(
 class ToolProvenanceOperation(pydantic.BaseModel):
     """Base class for typed operations stored in :class:`ToolProvenanceSpec`.
 
-    New operations should keep runtime fields in their decoded Python form, prefer the
-    annotated provenance field aliases in this module for lossless JSON serialization,
-    implement :meth:`apply` to replay the transformation, implement
-    :meth:`expression_code` to emit the public Python expression for the same
-    transformation, and implement :meth:`derivation_label` to describe the step in
-    manager UI.
+    Built-in transforms define the calculation with
+    :class:`~erlab._provenance._calls.CallOperation`.
+    This base also supports existing operations with separate
+    execution and code generation methods, and stored programs with additional
+    trust requirements.
 
     Treat an operation as a value snapshot. Use :meth:`model_copy` to replace nested
     arguments. Nested lists, dictionaries, arrays, and other decoded values keep their
@@ -1098,14 +1138,16 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     Operation instances store the exact arguments used by live refresh, replay graph
     execution, copied code, and derivation display. If a public console call maps
     exactly to an operation, expose it with ``console_patterns`` or
-    :meth:`from_console_call`; ambiguous calls should return ``None`` so script
-    provenance records the original code instead.
+    :meth:`from_console_call`. Return ``None`` for ambiguous calls. If no operation
+    matches, the console directs the user to work on a snapshot.
     """
 
     live_applicable: typing.ClassVar[bool] = True
     batch_available: typing.ClassVar[bool] = False
-    console_applies_to_receiver: typing.ClassVar[bool] = False
     statement_mutates_input: typing.ClassVar[bool] = False
+    replay_intermediate_name: typing.ClassVar[str | None] = None
+    # Applications with a result name can describe their own Manager history row.
+    history_output_name: typing.ClassVar[str | None] = None
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = ()
     group: OperationGroupMarker | None = pydantic.Field(
         default=None,
@@ -1190,6 +1232,9 @@ class ToolProvenanceOperation(pydantic.BaseModel):
             _normalize_provenance_hashable(key): transform(item)
             for key, item in decoded.items()
         }
+
+    def validate_batch_input(self, data: xr.DataArray) -> None:
+        """Check one input against the recorded settings before a batch starts."""
 
     def apply(self, data: xr.DataArray) -> xr.DataArray:
         """Apply this operation to the current derived array.
@@ -1498,6 +1543,10 @@ class ToolProvenanceOperation(pydantic.BaseModel):
             return expression
         return _assignment_code(output_name, expression)
 
+    def _recorded_output_name(self) -> str | None:
+        """Name a single recorded transform that can supply its own history."""
+        return self.history_output_name
+
     def preferred_replay_output_name(self) -> str | None:
         """Return a semantic output name when this operation changes value kind.
 
@@ -1507,6 +1556,12 @@ class ToolProvenanceOperation(pydantic.BaseModel):
         active output.
         """
         return None
+
+    def replay_step_output_name(self, *, final: bool) -> str | None:
+        """Keep required result names distinct from names used only between steps."""
+        return self.preferred_replay_output_name() or (
+            None if final else self.replay_intermediate_name
+        )
 
     def preferred_replay_input_name(self) -> str | None:
         """Return a semantic name for an input reused by generated code.
@@ -1523,8 +1578,9 @@ class ToolProvenanceOperation(pydantic.BaseModel):
 
         Subclasses should reimplement this when a console call maps cleanly to the
         operation but cannot be expressed with declarative ``console_patterns`` alone.
-        Return ``None`` for unsupported, ambiguous, or lossy calls so the original
-        console code remains recorded as script provenance.
+        Return ``None`` if this operation cannot represent the exact call. The
+        console tries the other registered operations before it asks the user
+        to call the function on a snapshot.
 
         Parameters
         ----------
@@ -1765,6 +1821,8 @@ def _single_assign_coord(call: ConsoleCall) -> tuple[typing.Any, typing.Any] | N
 
 
 def _scalar_coord_value(value: typing.Any) -> bool:
+    if isinstance(value, np.ndarray):
+        return value.ndim == 0
     encoded = encode_provenance_value(value)
     decoded = decode_provenance_value(encoded)
     return not isinstance(decoded, (Mapping, Sequence)) or isinstance(decoded, str)
@@ -1791,11 +1849,10 @@ def _coerce_hashable_pair_field(value: typing.Any) -> tuple[Hashable, Hashable]:
     )
 
 
-def _coerce_int_mapping_field(value: typing.Any) -> dict[Hashable, int]:
-    return typing.cast(
-        "dict[Hashable, int]",
-        ToolProvenanceOperation._coerce_hashable_mapping_field(value, value_coerce=int),
-    )
+def _coerce_integer(value: typing.Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError("expected an integer")
+    return int(value)
 
 
 def _coerce_float_mapping_field(value: typing.Any) -> dict[Hashable, float]:
@@ -1875,9 +1932,13 @@ ProvenanceMapping: typing.TypeAlias = typing.Annotated[
     ),
 ]
 
+ProvenanceInt: typing.TypeAlias = typing.Annotated[
+    int, pydantic.BeforeValidator(_coerce_integer)
+]
+
 ProvenanceIntMapping: typing.TypeAlias = typing.Annotated[
-    dict[Hashable, int],
-    pydantic.BeforeValidator(_coerce_int_mapping_field),
+    dict[Hashable, ProvenanceInt],
+    pydantic.BeforeValidator(ToolProvenanceOperation._coerce_hashable_mapping_field),
     pydantic.PlainSerializer(
         ToolProvenanceOperation._json_encode_field, when_used="json"
     ),
@@ -1937,20 +1998,18 @@ def parse_tool_provenance_operation(
     if not isinstance(op, str):
         raise TypeError("Serialized provenance operations must include a string `op`")
 
-    _ensure_operation_catalog_loaded()
-    operation_type = _OPERATION_TYPES.get(op)
-    if operation_type is None:
-        raise ValueError(
-            f"Unknown provenance operation {op!r}; "
-            f"expected one of {sorted(_OPERATION_TYPES)}"
-        )
     payload = dict(value)
-    if op == "script_code" and isinstance(payload.get("code"), str):
+    if op == "average":
+        if "func" in payload:
+            raise ValueError("A saved average operation cannot specify a reducer")
+        op = payload["op"] = "qsel_aggregate"
+        payload["func"] = "mean"
+    elif op == "script_code" and isinstance(payload.get("code"), str):
         original_code = payload["code"]
         payload["code"] = _migrate_legacy_nonuniform_restore_code(original_code)
         if payload["code"] != original_code:
             payload["uses_implicit_framework_imports"] = True
-    return operation_type.model_validate(payload)
+    return _operation_type(op).model_validate(payload)
 
 
 def _normalize_legacy_display_operation(
@@ -1961,7 +2020,6 @@ def _normalize_legacy_display_operation(
     operation = parse_tool_provenance_operation(value)
     # Averaging and coordinate edits retain their meaning after dimension renaming.
     fields = {
-        "average": "dims",
         "qsel_aggregate": "dims",
         "assign_coords": "coord_name",
     }
@@ -2017,8 +2075,12 @@ def _is_legacy_coord_order_cleanup(
     """Identify cosmetic coordinate sorting retained only for saved-data parsing."""
     if _operation_is(operation, "sort_coord_order"):
         return True
-    return _operation_is(operation, "script_code") and (
-        operation.derivation_entry().label == _SORT_COORD_ORDER_DERIVATION_LABEL
+    if not _operation_is(operation, "script_code"):
+        return False
+    entry = operation.derivation_entry()
+    return (
+        entry.label == _SORT_COORD_ORDER_DERIVATION_LABEL
+        and entry.code == _SORT_COORD_ORDER_DERIVATION_CODE
     )
 
 
@@ -2100,16 +2162,14 @@ def _normalize_script_code_operations(
     operations = tuple(normalized_operations)
     if operations == spec.operations:
         return spec
-    if spec.kind in {"script", "file"}:
-        return spec.model_copy(
-            update={
-                "steps": tuple(
-                    step.model_copy(update={"operation": operation})
-                    for step, operation in zip(spec.steps, operations, strict=True)
-                )
-            }
-        )
-    return spec.model_copy(update={"source_operations": operations})
+    return spec.model_copy(
+        update={
+            "steps": tuple(
+                step.model_copy(update={"operation": operation})
+                for step, operation in zip(spec.steps, operations, strict=True)
+            )
+        }
+    )
 
 
 def _normalize_legacy_concat_script(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
@@ -2401,6 +2461,7 @@ class ReplayStage(pydantic.BaseModel):
 
 
 class _SourceViewOperation(ToolProvenanceOperation):
+    history_output_name: typing.ClassVar[str] = "derived"
     op: typing.Literal["source_view"] = "source_view"
     source_kind: _SourceKind
 
@@ -2435,10 +2496,17 @@ class _LegacyReplayContext(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
 
 
+_EXECUTION_OPTIONS = pydantic.TypeAdapter(dict[str, bool | str])
+
+
 class ReplayStep(pydantic.BaseModel):
-    """One operation in the canonical ordered durable replay pipeline."""
+    """One operation and its input bindings in a file or script."""
 
     operation: pydantic.SerializeAsAny[ToolProvenanceOperation]
+    # A step copied out of the graph keeps the options of that application.
+    execution: ExecutionSettings = pydantic.Field(
+        default=ExecutionSettings(), exclude_if=lambda settings: not settings.options
+    )
     input_bindings: dict[str, str] = pydantic.Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -2463,6 +2531,17 @@ class ReplayStep(pydantic.BaseModel):
     @classmethod
     def _validate_operation(cls, value: typing.Any) -> ToolProvenanceOperation:
         return parse_tool_provenance_operation(value)
+
+    @pydantic.field_validator("execution", mode="before")
+    @classmethod
+    def _parse_execution(cls, value: typing.Any) -> ExecutionSettings:
+        if isinstance(value, ExecutionSettings):
+            return value
+        return ExecutionSettings.from_options(_EXECUTION_OPTIONS.validate_python(value))
+
+    @pydantic.field_serializer("execution")
+    def _execution_options(self, value: ExecutionSettings) -> dict[str, bool | str]:
+        return value.as_dict()
 
     @pydantic.field_validator("input_bindings", mode="before")
     @classmethod
@@ -2687,9 +2766,10 @@ class ScriptInput(pydantic.BaseModel):
     recorded revision. ``data_role`` selects its durable source or displayed view, and
     ``source_spec`` stores an optional immutable transform applied to raw live manager
     data or to a display-only external placeholder. ``provenance_spec`` stores the
-    raw producer fallback. ``fallback_role`` identifies older complete resolved
-    fallbacks explicitly. ``revision_id`` identifies the raw checkpoint, and
-    ``resolved_revision_id`` identifies the value after the source transform.
+    raw producer fallback. The Manager looks up the raw revision if there is
+    no inline producer. ``fallback_role`` identifies older
+    complete resolved fallbacks explicitly. ``revision_id`` selects the raw
+    checkpoint. ``resolved_revision_id`` selects the value after the source transform.
     When omitted, ``label`` defaults to ``name``.
     """
 
@@ -2819,6 +2899,11 @@ class ScriptInput(pydantic.BaseModel):
         """Parse the relative transform applied to the live input value."""
         return require_live_source_spec(parse_tool_provenance_spec(self.source_spec))
 
+    @property
+    def producer_revision_id(self) -> str | None:
+        """Return the producer to look up when this input has no inline history."""
+        return self.revision_id if self.provenance_spec is None else None
+
     def parsed_provenance_spec(self) -> ToolProvenanceSpec | None:
         """Parse the current serialized snapshot.
 
@@ -2828,9 +2913,17 @@ class ScriptInput(pydantic.BaseModel):
         """
         return parse_tool_provenance_spec(self.provenance_spec)
 
-    def resolved_provenance_spec(self) -> ToolProvenanceSpec | None:
+    def resolved_provenance_spec(
+        self,
+        input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+        | None = None,
+    ) -> ToolProvenanceSpec | None:
         item = _normalize_legacy_script_input(self)
-        producer = item.parsed_provenance_spec()
+        producer = (
+            input_provenance_resolver(item)
+            if input_provenance_resolver is not None
+            else item.parsed_provenance_spec()
+        )
         source = item.parsed_source_spec()
         if item.fallback_role == "resolved" or source is None:
             return producer
@@ -2917,25 +3010,22 @@ class _ScriptContextBinding(pydantic.BaseModel):
 
 
 class ToolProvenanceSpec(pydantic.BaseModel):
-    """Saved provenance recipe for ImageTool data.
+    """Describe the input to a tool or the recorded result of a calculation.
 
-    Live child-tool refresh uses single-parent specs from :func:`full_data`,
-    :func:`public_data`, or :func:`selection`. Durable reload and copied code use replay
-    specs. The ``kind`` field selects the replay representation, not the user-visible
-    origin: ``file_load_source`` is the file-origin capability, and ``steps`` is the
-    single ordered operation sequence used by both ``file`` and ``script`` replay
-    specs. ``script`` specs may also include multi-input ``script_inputs`` for console
-    or UI actions that combine several ImageTools.
-    Deserialize saved payloads with
-    :func:`parse_tool_provenance_spec`.
+    Use :func:`full_data`, :func:`public_data` or :func:`selection` to specify
+    what a child tool reads from its parent. The selection includes the cursor
+    and bin arguments needed to repeat it. A file or script can supply a
+    sequence of replay steps and named inputs.
 
-    A spec records exact operation arguments for live refresh, runtime replay, copied
-    code, and derivation display. Manager children opened from ImageTool cursor or bin
-    selections refresh by replaying those explicit arguments; legacy selection
-    bindings are converted to source specs once for compatibility.
+    In the Manager, the graph records which input revisions produced a result
+    and which inputs a future update will use. A spec exposes the accepted
+    calculation to a tool. Its steps can describe only the last operation
+    or group. Follow the inputs to inspect earlier calculations.
 
-    Treat a spec as a value snapshot. Manager caches use the owning node's provenance
-    revision. They do not inspect or wrap nested operation values.
+    .. versionchanged:: 3.31.0
+       A standalone result can retain its recorded input graph. Deserialize
+       saved data with :func:`parse_tool_provenance_spec`. This preserves
+       shared inputs and the settings of each operation.
     """
 
     schema_version: typing.Literal[3] = 3
@@ -2951,6 +3041,9 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         )
     )
     steps: tuple[ReplayStep, ...] = ()
+    recorded_inputs: RecordedHistory | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     file_load_source: FileLoadSource | None = None
     script_inputs: tuple[ScriptInput, ...] = ()
     root_input: ScriptInput | None = pydantic.Field(
@@ -2979,6 +3072,17 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         if payload.get("kind") == "script" and "active_name" not in payload:
             raise ValueError("script provenance specs must define `active_name`")
         return payload
+
+    @pydantic.field_validator("recorded_inputs", mode="before")
+    @classmethod
+    def _validate_recorded_inputs(cls, value: typing.Any) -> RecordedHistory | None:
+        if value is None:
+            return None
+        from erlab._provenance._document import RecordedHistory
+
+        history = RecordedHistory.model_validate(value)
+        history.lineage()
+        return history
 
     @staticmethod
     def _migrate_legacy_replay_shape(
@@ -3285,17 +3389,6 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         return self.source_operations
 
     @property
-    def script_context_bindings(self) -> tuple[_ScriptContextBinding, ...]:
-        """Compatibility projection of explicit replay-step context names."""
-        if self.kind != "script":
-            return ()
-        return tuple(
-            _ScriptContextBinding(operation_index=index, names=step.context_names)
-            for index, step in enumerate(self.steps)
-            if step.context_names
-        )
-
-    @property
     def is_live_source(self) -> bool:
         return self.kind in {"full_data", "public_data", "selection"} and all(
             operation.live_applicable and not operation.input_slots()
@@ -3395,6 +3488,30 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             copied._check_kind_fields()
         return copied
 
+    @property
+    def _recording(self) -> RecordedHistory | None:
+        """A portable graph owns its inputs independently of the Manager."""
+        return None
+
+    def _script_with_recorded_input(self) -> ToolProvenanceSpec:
+        """Use the complete accepted result as the input to author-supplied code."""
+        history = self._recording
+        if history is None:
+            raise ValueError("A recorded input needs a history")
+        ((key, name),) = history.roots.items()
+        return ToolProvenanceSpec(
+            kind="script",
+            start_label=self.start_label or "Input data",
+            active_name=name,
+            recorded_inputs=history,
+            root_input=ScriptInput(
+                name=name,
+                follow_source=False,
+                revision_id=key,
+                resolved_revision_id=key,
+            ),
+        )
+
     def append_operations(
         self, *operations: ToolProvenanceOperation
     ) -> ToolProvenanceSpec:
@@ -3406,6 +3523,12 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         """
         appended = tuple(_require_operation_instance(op) for op in operations)
         if self.kind in {"script", "file"}:
+            if history := self._recording:
+                if any(_operation_is(op, "script_code") for op in appended):
+                    return self._script_with_recorded_input().append_operations(
+                        *appended
+                    )
+                return history.append(appended, self.active_name or "derived")
             return self.model_copy(
                 update={
                     "steps": (
@@ -3421,6 +3544,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     def drop_trailing_rename(self) -> ToolProvenanceSpec:
         if not self.operations or not _operation_is(self.operations[-1], "rename"):
             return self
+        if history := self._recording:
+            return history.without_final_rename()
         if self.kind in {"script", "file"}:
             return self.model_copy(update={"steps": self.steps[:-1]})
         return self.model_copy(
@@ -3457,9 +3582,10 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         """Compatibility alias for appending a live source as flat replay steps."""
         if self.kind not in {"file", "script"}:
             raise TypeError("Replay steps can only be appended to replay provenance")
-        return self.model_copy(
-            update={"steps": (*self.steps, *ReplayStep.from_source_spec(source))}
-        )
+        steps = ReplayStep.from_source_spec(source)
+        if self._recording is not None:
+            return self.append_operations(*(step.operation for step in steps))
+        return self.model_copy(update={"steps": (*self.steps, *steps)})
 
     def _operation_for_ref(
         self, ref: _ProvenanceStepRef
@@ -3717,15 +3843,15 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             for segment_index, segment in enumerate(movable_segments, start=1)
         )
 
-    def _reorder_operation_blocks(
+    def _reorder_indices(
         self,
         sections: Sequence[_ProvenanceReorderSection],
         orders: Mapping[
             _ProvenanceReorderSectionRef,
             Sequence[_ProvenanceOperationBlockRef],
         ],
-    ) -> ToolProvenanceSpec:
-        """Return a validated spec with allowed provenance blocks permuted."""
+    ) -> list[int]:
+        """Validate the permutation and return the new order of the operations."""
         expected_section_refs = tuple(section.ref for section in sections)
         if len(set(expected_section_refs)) != len(expected_section_refs):
             raise ValueError("Provenance reorder sections must be unique")
@@ -3788,6 +3914,18 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 for index in range(block_ref.start, block_ref.stop)
             ]
 
+        return index_order
+
+    def _reorder_operation_blocks(
+        self,
+        sections: Sequence[_ProvenanceReorderSection],
+        orders: Mapping[
+            _ProvenanceReorderSectionRef,
+            Sequence[_ProvenanceOperationBlockRef],
+        ],
+    ) -> ToolProvenanceSpec:
+        """Return a validated spec with allowed provenance blocks permuted."""
+        index_order = self._reorder_indices(sections, orders)
         if self.kind in {"script", "file"}:
             candidate = self.model_copy(
                 update={"steps": tuple(self.steps[index] for index in index_order)}
@@ -3858,7 +3996,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                             current_name=current_name,
                         )
                     continue
-                if preferred_name := operation.preferred_replay_output_name():
+                if preferred_name := operation.replay_step_output_name(final=False):
                     current_name = preferred_name
             if current_name is not None:
                 updates["active_name"] = current_name
@@ -3994,11 +4132,10 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     def to_replay_spec(self) -> ToolProvenanceSpec:
         """Return the durable replay form for this spec.
 
-        Replay specs are the canonical, composable form used for derivation metadata,
-        copied code, workspace save/load, and manager dependency status. Structured
-        file provenance remains structured so runtime reloads can replay typed
-        operations without ``exec``. Live-source operations are kept structured inside
-        script replay specs so editable manager rows remain typed after composition.
+        File and script specs already describe replay. For a live source, this
+        method converts its operations to steps that a tool can compose with
+        an earlier calculation. The Manager reads the recorded revisions for
+        history and Python export. It uses the graph recipe for Refresh.
         Live ImageTool refresh uses the original single-parent spec via
         :func:`require_live_source_spec`.
         """
@@ -4047,29 +4184,15 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             data = erlab.utils.array.sort_coord_order(data, parent_data.coords.keys())
         return data
 
-    def derivation_entries(self) -> list[DerivationEntry]:
-        entries: list[DerivationEntry] = [self._start_entry()]
-        if self.kind == "script":
-            entries.extend(
-                DerivationEntry(
-                    f"Use {_script_input_reference_text(script_input)}",
-                    None,
-                    False,
-                )
-                for script_input in self.script_inputs
-            )
-        entries.extend(operation.derivation_entry() for operation in self.operations)
-        return entries
-
     def _generated_replay_graph(
         self,
         *,
         parent_data: xr.DataArray | None = None,
+        input_store: ReplayStore | None = None,
     ) -> tuple[ReplayGraph, str] | None:
         """Compile the graph used for concise public replay code.
 
-        Structured provenance remains the exact replay authority. Copied code omits
-        ImageTool rendering repairs and other defensive runtime scaffolding.
+        Copied code omits the adjustments ImageTool makes for rendering.
         """
         from erlab.interactive.imagetool._provenance._graph import (
             ReplayGraphError,
@@ -4088,35 +4211,16 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                     update={"source_operations": display_operations}
                 )
                 source = source.to_replay_spec()
-            graph = compile_replay_graph(source, display=True)
+            graph = compile_replay_graph(
+                source,
+                display=True,
+                input_store=input_store,
+            )
             output_name = typing.cast("str", source.active_name)
         except ReplayGraphError:
             return None
         else:
             return graph, output_name
-
-    def _generated_code(
-        self,
-        *,
-        parent_data: xr.DataArray | None = None,
-    ) -> str | None:
-        """Return concise public code that represents the recorded workflow."""
-        from erlab.interactive.imagetool._provenance._graph import (
-            ReplayGraphError,
-            emit_replay_code,
-        )
-
-        compiled = self._generated_replay_graph(parent_data=parent_data)
-        if compiled is None:
-            return None
-        graph, output_name = compiled
-        try:
-            return emit_replay_code(graph, output_name=output_name) or None
-        except ReplayGraphError:
-            return None
-
-    def derivation_code(self) -> str | None:
-        return self._generated_code()
 
     def display_rows(
         self,
@@ -4124,26 +4228,33 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         parent_data: xr.DataArray | None = None,
         scope: typing.Literal["display", "source"] = "display",
         source_label_resolver: Callable[[ScriptInput], str] | None = None,
+        _input_history: Callable[
+            [ScriptInput], ToolProvenanceSpec | None
+        ] = ScriptInput.resolved_provenance_spec,
         _lazy_script_inputs: bool = False,
         _script_input_path: tuple[int, ...] = (),
         _on_primary_chain: bool = True,
         _code_analyzer: _CodeAnalyzer | None = None,
+        _edit_owner_uid: str | None = None,
     ) -> list[_ProvenanceDisplayRow]:
         """Return streamlined derivation rows for UI, editing, and copy-code output.
 
-        The display path hides internal ImageTool normalization steps while keeping the
-        recorded replay steps available through :meth:`derivation_entries`.
+        The display hides internal ImageTool normalization steps. The recorded
+        operations remain available through :attr:`operations`.
         """
         if self.root_input is not None:
             return self.as_bound_script().display_rows(
                 parent_data=parent_data,
                 scope=scope,
                 source_label_resolver=source_label_resolver,
+                _input_history=_input_history,
                 _lazy_script_inputs=_lazy_script_inputs,
                 _script_input_path=_script_input_path,
                 _on_primary_chain=_on_primary_chain,
                 _code_analyzer=_code_analyzer,
+                _edit_owner_uid=_edit_owner_uid,
             )
+        operations = self.operations
         code_analyzer = _code_analyzer or _CodeAnalyzer()
         start_ref = _ProvenanceStepRef(
             "file_load"
@@ -4177,16 +4288,18 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 )
 
                 def load_children() -> tuple[_ProvenanceDisplayRow, ...]:
-                    nested = script_input.resolved_provenance_spec()
+                    nested = _input_history(script_input)
                     if nested is None:
                         return ()
                     nested_rows = nested.display_rows(
                         scope=scope,
                         source_label_resolver=source_label_resolver,
+                        _input_history=_input_history,
                         _lazy_script_inputs=_lazy_script_inputs,
                         _script_input_path=child_path,
                         _on_primary_chain=on_primary_chain,
                         _code_analyzer=code_analyzer,
+                        _edit_owner_uid=_edit_owner_uid,
                     )
                     if nested_rows and revision_id is not None:
                         final_index = next(
@@ -4204,7 +4317,10 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 children: tuple[_ProvenanceDisplayRow, ...] = ()
                 children_factory = None
                 if _lazy_script_inputs and not primary:
-                    if script_input.provenance_spec is not None:
+                    if (
+                        script_input.provenance_spec is not None
+                        or revision_id is not None
+                    ):
                         children_factory = load_children
                 else:
                     children = load_children()
@@ -4230,7 +4346,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                     _children_factory=children_factory,
                 )
 
-            displayed_operations = self._streamlined_operation_refs(self.operations)
+            displayed_operations = self._streamlined_operation_refs(operations)
             if self.primary_input is not None:
                 primary_index = next(
                     index
@@ -4276,6 +4392,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 rows.append(
                     _ProvenanceDisplayRow(
                         operation.derivation_entry(),
+                        edit_owner_uid=_edit_owner_uid,
                         edit_ref=(
                             None
                             if (
@@ -4306,6 +4423,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         rows.extend(
             _ProvenanceDisplayRow(
                 operation.derivation_entry(),
+                edit_owner_uid=_edit_owner_uid,
                 edit_ref=_ProvenanceStepRef(
                     "operation", operation_index=operation_index
                 ),
@@ -4317,33 +4435,31 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 on_primary_chain=_on_primary_chain,
             )
             for operation_index, operation in self._streamlined_operation_refs(
-                self.operations,
+                operations,
                 parent_data=parent_data,
             )
         )
         return rows
 
-    def display_entries(
-        self,
-        *,
-        parent_data: xr.DataArray | None = None,
-        source_label_resolver: Callable[[ScriptInput], str] | None = None,
-    ) -> list[DerivationEntry]:
-        """Return streamlined derivation entries for UI and copy-code output."""
-        return [
-            row.entry
-            for row in self.display_rows(
-                parent_data=parent_data, source_label_resolver=source_label_resolver
-            )
-        ]
-
     def display_code(self, *, parent_data: xr.DataArray | None = None) -> str | None:
         """Return representative public code for UI and clipboard actions.
 
-        The display path omits user-facing no-ops, ImageTool normalization, and
-        defensive copies. Structured provenance retains exact replay behavior.
+        The code describes the calculation. It can omit internal display
+        adjustments and copies that protect the original array.
         """
-        return self._generated_code(parent_data=parent_data)
+        from erlab.interactive.imagetool._provenance._graph import (
+            ReplayGraphError,
+            emit_replay_code,
+        )
+
+        compiled = self._generated_replay_graph(parent_data=parent_data)
+        if compiled is None:
+            return None
+        graph, output_name = compiled
+        try:
+            return emit_replay_code(graph, output_name=output_name) or None
+        except ReplayGraphError:
+            return None
 
 
 def parse_tool_provenance_spec(
@@ -4358,6 +4474,10 @@ def parse_tool_provenance_spec(
         return None
     if isinstance(value, ToolProvenanceSpec):
         return value
+    if isinstance(value, dict) and value.get("kind") == "recorded":
+        from erlab._provenance._document import RecordedHistory
+
+        return RecordedHistory.model_validate(value).as_spec()
     return _normalize_legacy_concat_script(
         _normalize_script_code_operations(
             _normalize_legacy_display_script(ToolProvenanceSpec.model_validate(value))
@@ -4391,17 +4511,15 @@ def script_inputs_dependency_refs(
     script_inputs: Sequence[ScriptInput],
     *,
     resolved_input: Callable[[ScriptInput], bool] | None = None,
+    input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+    | None = None,
 ) -> tuple[ScriptInputDependencyRef, ...]:
     """Return the live dependencies selected by named input resolution."""
     refs: list[ScriptInputDependencyRef] = []
-    pending: list[ScriptInput | Mapping[str, typing.Any]] = list(
-        reversed(script_inputs)
-    )
+    visited: set[str] = set()
+    pending = list(reversed(script_inputs))
     while pending:
-        item = pending.pop()
-        script_input = (
-            item if isinstance(item, ScriptInput) else ScriptInput.model_validate(item)
-        )
+        script_input = pending.pop()
         if not script_input.follow_source or (
             resolved_input is not None and resolved_input(script_input)
         ):
@@ -4417,11 +4535,18 @@ def script_inputs_dependency_refs(
                 )
             )
             continue
-        fallback = script_input.provenance_spec
-        if fallback is not None:
-            pending.extend(reversed(fallback.get("script_inputs", ())))
-            if fallback.get("root_input") is not None:
-                pending.append(fallback["root_input"])
+        revision = script_input.producer_revision_id
+        if revision is not None:
+            if revision in visited:
+                continue
+            visited.add(revision)
+        producer = (
+            script_input.parsed_provenance_spec()
+            if input_provenance_resolver is None
+            else input_provenance_resolver(script_input)
+        )
+        if producer is not None and producer._recording is None:
+            pending.extend(reversed(producer.replay_inputs))
     return tuple(refs)
 
 
@@ -4429,6 +4554,8 @@ def script_input_dependency_refs(
     value: ToolProvenanceSpec | Mapping[str, typing.Any] | None,
     *,
     resolved_input: Callable[[ScriptInput], bool] | None = None,
+    input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+    | None = None,
 ) -> tuple[ScriptInputDependencyRef, ...]:
     """Return live dependency references selected by a provenance spec."""
     spec = parse_tool_provenance_spec(value)
@@ -4436,7 +4563,9 @@ def script_input_dependency_refs(
         ()
         if spec is None
         else script_inputs_dependency_refs(
-            spec.replay_inputs, resolved_input=resolved_input
+            spec.replay_inputs,
+            resolved_input=resolved_input,
+            input_provenance_resolver=input_provenance_resolver,
         )
     )
 
@@ -4487,7 +4616,7 @@ def rebase_script_input_node_uids(
 def to_replay_provenance_spec(
     value: ToolProvenanceSpec | Mapping[str, typing.Any] | None,
 ) -> ToolProvenanceSpec | None:
-    """Parse ``value`` and normalize it into canonical replay provenance."""
+    """Parse a tool spec and return its replay form."""
     spec = parse_tool_provenance_spec(value)
     if spec is None:
         return None
@@ -4495,7 +4624,11 @@ def to_replay_provenance_spec(
 
 
 def mark_promoted_1d_source(data: xr.DataArray) -> xr.DataArray:
-    """Return ``data`` tagged as originating from a promoted 1D source."""
+    """Identify a synthetic dimension on a previously promoted 1D source."""
+    # The renderer can add an axis without changing the public input. Only
+    # a stored array that still has that extra axis needs cleanup on replay.
+    if data.ndim == 1:
+        return data
     data.attrs = dict(data.attrs)
     data.attrs[_PROMOTED_1D_SOURCE_ATTR] = True
     return data
@@ -4559,6 +4692,8 @@ def compose_display_provenance(
             parent_data=parent_data,
         )
     )
+    if parent_spec is not None and (history := parent_spec._recording):
+        return history.append(display_operations, "derived")
     local_spec = ToolProvenanceSpec(
         kind="script",
         start_label=source._start_entry().label,
@@ -4671,6 +4806,8 @@ def replay_input_name(
 
 def _as_script_replay_spec(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
     """Return a generated-code replay spec for composition fallbacks."""
+    if spec._recording is not None:
+        return spec._script_with_recorded_input()
     if spec.kind == "script":
         return spec
     if spec.kind == "file":
@@ -4691,7 +4828,7 @@ def compose_full_provenance(
     *,
     script_context_names: Sequence[str] = (),
 ) -> ToolProvenanceSpec | None:
-    """Compose canonical full provenance from parent and local provenance.
+    """Compose the calculation for a tool with the history of its input.
 
     ``parent`` represents the replay provenance for the current input data. ``local``
     represents the additional steps performed by the current node. File-backed parents
@@ -4708,7 +4845,7 @@ def compose_full_provenance(
 
     parent_replay = parent_value.to_replay_spec()
     local_replay = local_value.to_replay_spec()
-    if local_replay.root_input is not None:
+    if local_replay._recording is not None or local_replay.root_input is not None:
         return local_replay
     if local_replay.kind == "script" and local_replay.primary_input is not None:
         primary_index = next(
@@ -4718,20 +4855,44 @@ def compose_full_provenance(
         )
         primary = local_replay.script_inputs[primary_index]
         inputs = list(local_replay.script_inputs)
+        if history := parent_replay._recording:
+            (key,) = history.roots
+            inputs[primary_index] = primary.model_copy(
+                update={
+                    "provenance_spec": None,
+                    "revision_id": key,
+                    "resolved_revision_id": key
+                    if primary.source_spec is None
+                    else None,
+                    "input_version": 2,
+                    "fallback_role": "raw",
+                }
+            )
+            return history.bind_inputs(local_replay.with_replay_inputs(inputs))
+
+        history = parent_replay.recorded_inputs
+        program = (
+            parent_replay
+            if history is None
+            else parent_replay.model_copy(update={"recorded_inputs": None})
+        )
         inputs[primary_index] = primary.model_copy(
             update={
-                "provenance_spec": parent_replay.model_dump(mode="json"),
+                "provenance_spec": program.model_dump(mode="json"),
                 "input_version": 2,
                 "fallback_role": "raw",
             }
         )
-        return local_replay.model_copy(update={"script_inputs": tuple(inputs)})
+        composed = local_replay.with_replay_inputs(inputs)
+        return composed if history is None else history.bind_inputs(composed)
 
     with contextlib.suppress(TypeError):
         local_live = require_live_source_spec(local_value)
         if local_live is not None:
             if local_live.kind == "full_data" and not local_live.operations:
                 return parent_replay
+            if history := parent_replay._recording:
+                return history.append(local_live.operations, "derived")
             prefix_steps: tuple[ReplayStep, ...] = ()
             if (
                 parent_replay.kind == "script"
@@ -4812,7 +4973,11 @@ def compose_full_provenance(
                     )
                 ),
             )
-    elif local_spec.active_name == "derived":
+    elif (
+        local_spec.active_name == "derived" and parent_spec.replay_primary_input is None
+    ):
+        # A recipe already supplies its active value through the primary input.
+        # A source view may have no Python assignment to its display name.
         parent_input = replay_input_name(parent_spec)
         if (
             parent_input is not None
@@ -4844,7 +5009,7 @@ def compose_full_provenance(
             }
         )
 
-    return ToolProvenanceSpec(
+    composed = ToolProvenanceSpec(
         kind="script",
         start_label=typing.cast("str", parent_spec.start_label),
         seed_code=parent_spec.seed_code,
@@ -4853,8 +5018,12 @@ def compose_full_provenance(
         script_inputs=(*parent_spec.script_inputs, *local_spec.script_inputs),
         primary_input=parent_spec.primary_input or local_spec.primary_input,
         root_input=parent_spec.root_input,
+        recorded_inputs=local_spec.recorded_inputs,
         steps=(*parent_spec.steps, *local_steps),
     )
+    if parent_spec.recorded_inputs is not None:
+        return parent_spec.recorded_inputs.bind_inputs(composed)
+    return composed
 
 
 def require_live_source_spec(

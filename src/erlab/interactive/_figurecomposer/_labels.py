@@ -93,14 +93,6 @@ def _field_names(text: str) -> set[str]:
     return names
 
 
-def _explicit_field_names(text: str) -> set[str]:
-    names: set[str] = set()
-    for chunk in _iter_label_chunks(text):
-        if isinstance(chunk, _ParsedLabelField) and _placeholder_is_explicit(chunk):
-            names.update(_field_names_from_parsed_field(chunk))
-    return names
-
-
 def _available_field_names(
     contexts: Sequence[Mapping[str, typing.Any]],
 ) -> set[str]:

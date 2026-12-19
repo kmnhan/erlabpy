@@ -7,13 +7,13 @@ functionality of the ImageTool window, including GUI controls and keyboard short
 
 from __future__ import annotations
 
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     FileDataSelection,
     ReplayStep,
     ToolProvenanceSpec,
     parse_tool_provenance_spec,
 )
+from erlab.interactive import _persistence_constants
 
 __all__ = ["BaseImageTool", "ImageTool"]
 
@@ -27,6 +27,14 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._checkpoint import _read_versioned_file
+from erlab._provenance._document import RecordedHistory
+from erlab._provenance._files import (
+    _capture_loader_file,
+    _legacy_dataarray_selection,
+    _load_provenance_from_file_details,
+    _with_migrated_file_source,
+)
 from erlab.interactive import _qt_state, _shortcut_sequences
 from erlab.interactive._code_trust import (
     create_manifest,
@@ -37,14 +45,15 @@ from erlab.interactive._code_trust import (
 )
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._controls_bar import _ControlsBar
-from erlab.interactive.imagetool._load_source import _load_provenance_from_file_details
 from erlab.interactive.imagetool.viewer_state import _select_input_dataarrays
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from weakref import ReferenceType
 
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._code_trust._core import CodeTrustManifest
+    from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
     from erlab.interactive.imagetool.slicer import ArraySlicer
 
 
@@ -84,6 +93,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
         state = kwargs.pop("state", None)
         transpose = bool(kwargs.pop("transpose", False))
         self._provenance_spec: ToolProvenanceSpec | None = None
+        self._managed_node: ReferenceType[_ManagedWindowNode] | None = None
         self._provenance_code_trust = new_document_trust()
         self._slicer_area = erlab.interactive.imagetool.viewer.ImageSlicerArea(
             self, data, **kwargs
@@ -187,7 +197,13 @@ class BaseImageTool(QtWidgets.QMainWindow):
     def provenance_spec(
         self,
     ) -> ToolProvenanceSpec | None:
-        """Canonical replay provenance for the current ImageTool data."""
+        """Return the recorded calculation for the current ImageTool data."""
+        if (
+            self._managed_node is not None
+            and (node := self._managed_node()) is not None
+            and node.manager._operations.current_history(node) is not None
+        ):
+            return node.provenance_spec
         return self._provenance_spec
 
     def set_provenance_spec(
@@ -196,22 +212,41 @@ class BaseImageTool(QtWidgets.QMainWindow):
         *,
         _code_trust: _DocumentTrust | None = None,
     ) -> None:
-        """Set canonical replay provenance for the current ImageTool data."""
+        """Set a standalone description or the fallback for a managed window."""
         self._provenance_spec = parse_tool_provenance_spec(provenance_spec)
         if _code_trust is not None:
             self._provenance_code_trust = _code_trust
+
+    def _portable_provenance(
+        self, spec: ToolProvenanceSpec | None
+    ) -> ToolProvenanceSpec | RecordedHistory | None:
+        if (
+            self._managed_node is not None
+            and (node := self._managed_node()) is not None
+        ):
+            manager = node.manager
+            history = manager._operations.portable_history(node)
+            if history is not None:
+                return history
+            if spec is not None:
+                return manager._provenance_revisions.portable_spec(spec)
+        return spec
 
     def _provenance_code_trust_manifest(self) -> CodeTrustManifest:
         from erlab.interactive.imagetool._provenance._trust import (
             provenance_code_trust_entries,
         )
 
+        manager = (
+            self.slicer_area._manager_instance if self.slicer_area._in_manager else None
+        )
         return create_manifest(
             "erlab.imagetool-provenance",
             1,
             provenance_code_trust_entries(
                 self.slicer_area.displayed_provenance_spec(),
                 location_prefix="runtime",
+                input_store=None if manager is None else manager._provenance_revisions,
             ),
         )
 
@@ -254,25 +289,25 @@ class BaseImageTool(QtWidgets.QMainWindow):
         )
         self.set_provenance_spec(provenance_spec)
 
-    def _migrate_legacy_file_load_selection(self) -> bool:
-        """Migrate known loader selections without invoking persisted callables."""
-        file_path = self.slicer_area._file_path
+    def _migrate_legacy_file_load_selection(self) -> FileDataSelection | None:
+        """Return the old selection only if its array is known without a read."""
         load_func = self.slicer_area._load_func
-        if (
-            file_path is None
-            or load_func is None
-            or load_func[2].kind != "parsed_index"
-        ):
-            return False
-        loader = load_func[0]
-        if loader is xr.load_dataarray or loader is xr.open_dataarray:
-            selection = FileDataSelection(kind="dataarray")
-        else:
-            return False
-        self.slicer_area._load_func = (load_func[0], load_func[1], selection)
-        return True
+        if self.slicer_area._file_path is None or load_func is None:
+            return None
+        loader, kwargs, previous = load_func
+        selection = _legacy_dataarray_selection(loader, previous)
+        if selection is None:
+            return None
+        self.slicer_area._load_func = (loader, kwargs, selection)
+        self._sync_file_load_provenance()
+        return previous
 
     def to_dataset(self) -> xr.Dataset:
+        return self._state_dataset(self._portable_provenance(self.provenance_spec))
+
+    def _state_dataset(
+        self, spec: ToolProvenanceSpec | RecordedHistory | None
+    ) -> xr.Dataset:
         data, state = self.slicer_area.persistence_data_and_state()
         name = data.name
         if name is None:
@@ -287,9 +322,11 @@ class BaseImageTool(QtWidgets.QMainWindow):
             "itool_window_state": _qt_state.qt_window_state_json(self),
             "erlab_version": erlab.__version__,
         }
-        if self._provenance_spec is not None:
+        if state.get("filter_operation") is not None:
+            attrs["itool_filter_chunks"] = _serialization.calculation_chunks(ds)
+        if spec is not None:
             attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = json.dumps(
-                self._provenance_spec.model_dump(mode="json")
+                spec.model_dump(mode="json")
             )
         return ds.assign_attrs(attrs)
 
@@ -331,6 +368,8 @@ class BaseImageTool(QtWidgets.QMainWindow):
                 f"({saved_version}) than the current version "
                 f"({erlab.__version__}). Some features may not be supported.",
             )
+        if (layout := ds.attrs.get("itool_filter_chunks")) is not None:
+            ds = _serialization.restore_calculation_chunks(ds, layout)
         name = ds.attrs["itool_name"]
         name = None if name == "" else name
         tool = cls(
@@ -342,10 +381,8 @@ class BaseImageTool(QtWidgets.QMainWindow):
             _legacy_window_rect=ds.attrs.get("itool_rect"),
             **kwargs,
         )
-        migrated_file_selection = tool._migrate_legacy_file_load_selection()
-        if migrated_file_selection:
-            tool._sync_file_load_provenance()
-        migrated_file_provenance = tool.provenance_spec
+        previous_selection = tool._migrate_legacy_file_load_selection()
+        migrated = tool.provenance_spec
 
         provenance_spec = ds.attrs.get(
             _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
@@ -356,22 +393,12 @@ class BaseImageTool(QtWidgets.QMainWindow):
                     typing.cast("Mapping[str, typing.Any]", json.loads(provenance_spec))
                 )
                 if (
-                    migrated_file_selection
+                    previous_selection is not None
                     and saved_provenance is not None
-                    and saved_provenance.file_load_source is not None
-                    and saved_provenance.file_load_source.replay_call is not None
-                    and saved_provenance.file_load_source.replay_call.selection.kind
-                    == "parsed_index"
-                    and migrated_file_provenance is not None
-                    and migrated_file_provenance.file_load_source is not None
+                    and migrated is not None
                 ):
-                    saved_provenance = saved_provenance.model_copy(
-                        update={
-                            "seed_code": migrated_file_provenance.seed_code,
-                            "file_load_source": (
-                                migrated_file_provenance.file_load_source
-                            ),
-                        }
+                    saved_provenance = _with_migrated_file_source(
+                        saved_provenance, migrated, previous_selection
                     )
                 tool.set_provenance_spec(saved_provenance)
             except Exception:
@@ -417,8 +444,16 @@ class BaseImageTool(QtWidgets.QMainWindow):
         data, state = self.slicer_area.persistence_data_and_state()
         kwargs["state"] = state
         new_tool = self.__class__(data.copy(deep=False), **kwargs)
+        spec = self.provenance_spec
+        if not kwargs.get("_in_manager"):
+            portable = self._portable_provenance(spec)
+            spec = (
+                portable.as_spec()
+                if isinstance(portable, RecordedHistory)
+                else portable
+            )
         new_tool.set_provenance_spec(
-            self.provenance_spec, _code_trust=self._provenance_code_trust_for_copy()
+            spec, _code_trust=self._provenance_code_trust_for_copy()
         )
         new_tool.setGeometry(self.geometry())
         return new_tool
@@ -650,13 +685,15 @@ class ImageTool(BaseImageTool):
 
             try:
                 with erlab.interactive.utils.wait_dialog(self, "Loading..."):
-                    loaded_data = fn(fname, **kargs)
+                    backing = _capture_loader_file(fname, fn, kargs)
+                    loaded_data = _read_versioned_file(fn, fname, kargs, backing)
                 selected_data = _select_input_dataarrays(loaded_data, self)
                 if selected_data is None:
                     return
                 first = selected_data[0]
                 self.slicer_area.replace_source_data(
                     first.data,
+                    _file_backing=backing,
                     file_path=fname,
                     load_func=(fn, kargs, first.selection),
                     preparation_operations=first.operations,
@@ -664,6 +701,7 @@ class ImageTool(BaseImageTool):
                 for prepared in selected_data[1:]:
                     tool = ImageTool(
                         prepared.data,
+                        _file_backing=backing,
                         file_path=fname,
                         load_func=(fn, kargs, prepared.selection),
                         preparation_operations=prepared.operations,
@@ -840,6 +878,10 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
                         "text": "Interpolate…",
                         "triggered": self._interpolate,
                     },
+                    "uniformInterpolateAct": {
+                        "text": "Interpolate Uniform Grid…",
+                        "triggered": self._interpolate_uniform,
+                    },
                     "sortByAct": {
                         "text": "Sort By…",
                         "triggered": self._sort_by,
@@ -877,6 +919,19 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
                     "correctWithEdgeAct": {
                         "text": "Correct With Edge…",
                         "triggered": self._correct_with_edge,
+                        "sep_after": True,
+                    },
+                    "imageDerivativeAct": {
+                        "text": "Image Derivative…",
+                        "triggered": self._image_derivative,
+                    },
+                    "denoiseAct": {
+                        "text": "Denoise…",
+                        "triggered": self._denoise,
+                    },
+                    "removeMeshAct": {
+                        "text": "Remove Mesh…",
+                        "triggered": self._remove_mesh,
                     },
                 },
             },
@@ -917,8 +972,15 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
                     "ktoolAct": self.slicer_area.ktool_act,
                     "meshtoolAct": self.slicer_area.meshtool_act,
                     "sep4": {"separator": True},
-                    "Gaussian Filter": {"triggered": self._gaussian_filter},
-                    "Normalize": {"triggered": self._normalize},
+                    "Gaussian Filter": {
+                        "text": "Gaussian Filter…",
+                        "triggered": self._gaussian_filter,
+                    },
+                    "boxcarFilterAct": {
+                        "text": "Boxcar Filter…",
+                        "triggered": self._boxcar_filter,
+                    },
+                    "Normalize": {"text": "Normalize…", "triggered": self._normalize},
                     "resetAct": {
                         "text": "Reset",
                         "triggered": self._reset_filters,
@@ -1111,12 +1173,14 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
         self.execute_dialog(erlab.interactive.imagetool.dialogs.AggregateDialog)
 
     @QtCore.Slot()
-    def _average(self) -> None:
-        self._aggregate()
-
-    @QtCore.Slot()
     def _interpolate(self) -> None:
         self.execute_dialog(erlab.interactive.imagetool.dialogs.InterpolationDialog)
+
+    @QtCore.Slot()
+    def _interpolate_uniform(self) -> None:
+        self.execute_dialog(
+            erlab.interactive.imagetool.dialogs._UniformInterpolationDialog
+        )
 
     @QtCore.Slot()
     def _sort_by(self) -> None:
@@ -1159,6 +1223,18 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
         self.execute_dialog(erlab.interactive.imagetool.dialogs.EdgeCorrectionDialog)
 
     @QtCore.Slot()
+    def _image_derivative(self) -> None:
+        self.execute_dialog(erlab.interactive.imagetool.dialogs._ImageDerivativeDialog)
+
+    @QtCore.Slot()
+    def _denoise(self) -> None:
+        self.execute_dialog(erlab.interactive.imagetool.dialogs._DenoiseDialog)
+
+    @QtCore.Slot()
+    def _remove_mesh(self) -> None:
+        self.execute_dialog(erlab.interactive.imagetool.dialogs._RemoveMeshDialog)
+
+    @QtCore.Slot()
     def _crop_to_view(self) -> None:
         self.execute_dialog(erlab.interactive.imagetool.dialogs.CropToViewDialog)
 
@@ -1169,6 +1245,10 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
     @QtCore.Slot()
     def _gaussian_filter(self) -> None:
         self.execute_dialog(erlab.interactive.imagetool.dialogs.GaussianFilterDialog)
+
+    @QtCore.Slot()
+    def _boxcar_filter(self) -> None:
+        self.execute_dialog(erlab.interactive.imagetool.dialogs._BoxcarFilterDialog)
 
     @QtCore.Slot()
     def _normalize(self) -> None:
@@ -1192,13 +1272,7 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
 
     @QtCore.Slot()
     def _reset_filters(self) -> None:
-        self.slicer_area.record_history_mutation(
-            None,
-            lambda: self.slicer_area.apply_filter_operation(
-                None,
-                emit_edited=True,
-            ),
-        )
+        self.slicer_area._accept_display_filter(None)
 
     @QtCore.Slot()
     def _copy_cursor_val(self) -> None:

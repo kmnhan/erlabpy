@@ -36,9 +36,9 @@ from erlab.interactive.imagetool.manager._server import _ManagerServer, _Watcher
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+    from erlab._provenance._files import _LoadSourceDetails
+    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
-    from erlab.interactive.imagetool._load_source import _LoadSourceDetails
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 
@@ -172,27 +172,6 @@ class _MetadataDerivationListWidget(QtWidgets.QTreeWidget):
         if self._item_children_populator is not None:
             self._item_children_populator(item)
 
-    def _flattened_items(self) -> list[QtWidgets.QTreeWidgetItem]:
-        items: list[QtWidgets.QTreeWidgetItem] = []
-
-        def collect(item: QtWidgets.QTreeWidgetItem) -> None:
-            items.append(item)
-            for child_index in range(item.childCount()):
-                child = item.child(child_index)
-                # Valid child indices return items; guard for Qt binding safety.
-                if child is not None:  # pragma: no branch
-                    collect(child)
-
-        for row in range(self.topLevelItemCount()):
-            item = self.topLevelItem(row)
-            # Valid top-level indices return items; guard for Qt binding safety.
-            if item is not None:  # pragma: no branch
-                collect(item)
-        return items
-
-    def addItem(self, item: QtWidgets.QTreeWidgetItem) -> None:
-        self.addTopLevelItem(item)
-
     def _clear_contents_safely(self) -> None:
         """Remove items after transferring each item to Python ownership."""
         # QTreeWidget.clear() can delete items while PySide6 still has live wrappers.
@@ -213,167 +192,6 @@ class _MetadataDerivationListWidget(QtWidgets.QTreeWidget):
                 detached.append(item)
                 for child in children:
                     self.addTopLevelItem(child)
-
-    def setUniformItemSizes(self, enabled: bool) -> None:
-        self.setUniformRowHeights(enabled)
-
-    def count(self) -> int:
-        """Return the number of materialized tree items."""
-        return len(self._flattened_items())
-
-    def conceptual_count(self) -> int:
-        """Return the total row count, materializing lazy provenance as needed."""
-        count = 0
-        for row in range(self.topLevelItemCount()):
-            item = self.topLevelItem(row)
-            if item is not None:  # pragma: no branch - valid Qt row
-                count += self._conceptual_item_count(item)
-        return count
-
-    def item(self, row: int) -> QtWidgets.QTreeWidgetItem | None:
-        """Return a materialized item without populating lazy branches."""
-        items = self._flattened_items()
-        if not 0 <= row < len(items):
-            return None
-        return items[row]
-
-    def conceptual_item(self, row: int) -> QtWidgets.QTreeWidgetItem | None:
-        """Return a conceptual row, materializing its branch as needed."""
-        if row < 0:
-            return None
-        offset = 0
-        for top_level_row in range(self.topLevelItemCount()):
-            item = self.topLevelItem(top_level_row)
-            if item is None:  # pragma: no cover - invalid Qt tree state
-                continue
-            found, offset = self._item_at_row(item, row, offset)
-            if found is not None:
-                return found
-        return None
-
-    def row(self, item: QtWidgets.QTreeWidgetItem) -> int:
-        """Return the materialized row without populating lazy branches."""
-        return self.display_order(item)
-
-    def conceptual_row(self, item: QtWidgets.QTreeWidgetItem) -> int:
-        """Return the conceptual row, materializing lazy row data as needed."""
-        offset = 0
-        for top_level_row in range(self.topLevelItemCount()):
-            top_level_item = self.topLevelItem(top_level_row)
-            if top_level_item is None:  # pragma: no cover - invalid Qt tree state
-                continue
-            found, offset = self._conceptual_row_for_item(
-                top_level_item,
-                item,
-                offset,
-            )
-            if found is not None:
-                return found
-        return -1
-
-    def display_order(self, item: QtWidgets.QTreeWidgetItem) -> int:
-        try:
-            return self._flattened_items().index(item)
-        except ValueError:
-            return -1
-
-    @staticmethod
-    def _row_children(row: object) -> tuple[object, ...]:
-        materialized_children = getattr(row, "materialized_children", None)
-        if callable(materialized_children):
-            return tuple(materialized_children())
-        children = getattr(row, "children", ())
-        return tuple(children) if isinstance(children, tuple) else ()
-
-    @classmethod
-    def _conceptual_row_count(cls, row: object) -> int:
-        return 1 + sum(
-            cls._conceptual_row_count(child) for child in cls._row_children(row)
-        )
-
-    @classmethod
-    def _conceptual_item_count(
-        cls,
-        item: QtWidgets.QTreeWidgetItem,
-    ) -> int:
-        row = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
-        if row is not None:
-            return cls._conceptual_row_count(row)
-        count = 1
-        for index in range(item.childCount()):
-            child = item.child(index)
-            if child is not None:  # pragma: no branch - valid Qt row
-                count += cls._conceptual_item_count(child)
-        return count
-
-    def _item_at_row(
-        self,
-        item: QtWidgets.QTreeWidgetItem,
-        target: int,
-        offset: int,
-    ) -> tuple[QtWidgets.QTreeWidgetItem | None, int]:
-        if offset == target:
-            return item, offset + 1
-        offset += 1
-        row = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
-        row_children = self._row_children(row)
-        if row_children:
-            for child_index, child_row in enumerate(row_children):
-                child_count = self._conceptual_row_count(child_row)
-                if target < offset + child_count:
-                    self._populate_item_children(item)
-                    child_item = item.child(child_index)
-                    if child_item is None:  # pragma: no cover - invalid Qt tree state
-                        return None, offset + child_count
-                    return self._item_at_row(child_item, target, offset)
-                offset += child_count
-            return None, offset
-        for child_index in range(item.childCount()):
-            child_item = item.child(child_index)
-            if child_item is None:  # pragma: no cover - invalid Qt tree state
-                continue
-            found, offset = self._item_at_row(child_item, target, offset)
-            if found is not None:
-                return found, offset
-        return None, offset
-
-    def _conceptual_row_for_item(
-        self,
-        current: QtWidgets.QTreeWidgetItem,
-        target: QtWidgets.QTreeWidgetItem,
-        offset: int,
-    ) -> tuple[int | None, int]:
-        if current is target:
-            return offset, offset + 1
-        offset += 1
-        row = current.data(0, _METADATA_DERIVATION_ROW_ROLE)
-        row_children = self._row_children(row)
-        if row_children:
-            for child_index, child_row in enumerate(row_children):
-                child_item = current.child(child_index)
-                if child_item is None:
-                    offset += self._conceptual_row_count(child_row)
-                    continue
-                found, offset = self._conceptual_row_for_item(
-                    child_item,
-                    target,
-                    offset,
-                )
-                if found is not None:
-                    return found, offset
-            return None, offset
-        for child_index in range(current.childCount()):
-            child_item = current.child(child_index)
-            if child_item is None:  # pragma: no cover - invalid Qt tree state
-                continue
-            found, offset = self._conceptual_row_for_item(
-                child_item,
-                target,
-                offset,
-            )
-            if found is not None:
-                return found, offset
-        return None, offset
 
     def keyPressEvent(self, event: QtGui.QKeyEvent | None) -> None:
         if event is None:
@@ -1365,17 +1183,6 @@ def _window_title_with_modified_placeholder(title: object) -> str:
     if sys.platform == "darwin":
         return title
     return f"{title}[*]"
-
-
-_manager_instance: ImageToolManager | None = None
-"""Reference to the running manager instance."""
-
-_always_use_socket: bool = False
-"""Internal flag to use sockets within same process for test coverage."""
-
-
-class ItoolManagerParseError(Exception):
-    """Raised when the data received from the client cannot be parsed."""
 
 
 def _curve_preview_data(

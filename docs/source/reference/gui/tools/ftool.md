@@ -155,6 +155,21 @@ When working in ImageTool Manager, open the parameter values in `ftool` to fit t
 using their standard errors. The weighted fit omits points without a finite, positive
 standard error. If no valid points remain, `ftool` does not open.
 
+In ImageTool Manager, each parameter output keeps the parameter you selected
+when you opened it. Changing the plotted parameter leaves the open outputs
+unchanged. When you fit the curves again, use {guilabel}`Refresh` on an output
+to read the new values or standard errors. With {guilabel}`Auto` enabled, the
+output updates automatically. Both actions use the fit results already in
+`ftool`. A curve without a result has a missing value.
+
+For a complete fit with a supported model and common settings,
+{guilabel}`Copy Full Code` on an output uses
+{func}`erlab.analysis.fit.fit_parameter` to repeat the fit in Python and
+{func}`erlab.analysis.fit.select_parameter` to select the recorded parameter.
+For a subsequent weighted fit, `output="value_valid_stderr"` keeps only finite
+values with finite, positive standard errors. For a partial fit, the Manager
+can ask for the name of the saved parameter table instead.
+
 :::::{tab-set}
 
 ::::{tab-item} Setup

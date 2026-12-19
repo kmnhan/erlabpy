@@ -19,7 +19,7 @@ Use the `%goldtool` magic (see {ref}`interactive-misc-magics`) to launch it dire
 
 When `goldtool` is opened from an ImageTool in the manager, it remembers the selected
 spectrum or slice that opened it. If that ImageTool changes, the manager can mark the
-tool and its corrected ImageTool window as {guilabel}`Stale`. Enable
+tool and its edge and corrected outputs as {guilabel}`Stale`. Enable
 {guilabel}`Refit after update` when you want the edge fit to rerun automatically
 after compatible updates.
 
@@ -49,13 +49,26 @@ The {guilabel}`Polynomial` and {guilabel}`Spline` tabs control the model fitted 
 edge centers:
 
 - {guilabel}`Residuals` shows the difference between the fitted model and edge centers.
-- {guilabel}`Corrected` shows the corrected reference data.
+- {guilabel}`Corrected` shows the corrected spectrum. If you supply `data_corr`, the
+  preview shows that spectrum averaged over any additional dimensions.
 - {guilabel}`Shift coords` lets the corrected output change its energy coordinate and
   length so that it retains the complete shifted range.
-- {guilabel}`Open corrected in ImageTool` opens the corrected reference data.
+- {guilabel}`Open corrected in ImageTool` applies the model to `data_corr` if supplied,
+  or to the gold spectrum. The output keeps all dimensions of the target data.
 - {guilabel}`Open edge in ImageTool` evaluates the selected model on the input detector
   coordinates and opens the resulting edge positions. In Manager, this output can be
   used as the shift source for another compatible ImageTool.
+
+## Fit and output updates
+
+Both outputs use the same fitted model. After a fit, you can edit the ROI and the
+Fermi edge controls for the next fit. The outputs and copied code keep the settings
+of the last successful fit until you select {guilabel}`Go` and the new fit completes.
+
+Change the polynomial degree or spline smoothing to fit a new model to the existing
+edge centers. This step does not repeat the fits of the individual spectra.
+{guilabel}`Shift coords` changes only the correction. In Manager, opening or
+refreshing either output uses the saved model on the target coordinates.
 
 See {ref}`how-to-gui-fermi-edge-correction` for more information on using the Fermi edge
 fit controls and the corrected output.

@@ -36,13 +36,8 @@ class FigureFitParameterSourceSnapshot:
         errors = data.modelfit_stderr
         data["modelfit_stderr"] = errors.where(np.isfinite(errors) & (errors > 0))
         if provenance_spec is not None:
-            from erlab.interactive.imagetool._provenance._model import (
-                ReplayStep,
-                parse_tool_provenance_spec,
-            )
-            from erlab.interactive.imagetool._provenance._operations import (
-                ScriptCodeOperation,
-            )
+            from erlab._provenance._model import ReplayStep, parse_tool_provenance_spec
+            from erlab._provenance._operations import ScriptCodeOperation
 
             spec = parse_tool_provenance_spec(dict(provenance_spec))
             if spec is None or spec.active_name is None:
@@ -75,18 +70,13 @@ class FigureFitParameterSourceSnapshot:
 
     @property
     def parameter_names(self) -> tuple[str, ...]:
-        return tuple(str(value) for value in self.dataset.param.values)
+        parameter = self.dataset.modelfit_coefficients.dims[-1]
+        return tuple(str(value) for value in self.dataset[parameter].values)
 
     @property
     def dimension(self) -> str | None:
-        return next(
-            (
-                str(dim)
-                for dim in self.dataset.modelfit_coefficients.dims
-                if dim != "param"
-            ),
-            None,
-        )
+        dims = self.dataset.modelfit_coefficients.dims
+        return str(dims[0]) if len(dims) > 1 else None
 
     @property
     def native_dataset(self) -> xr.Dataset:

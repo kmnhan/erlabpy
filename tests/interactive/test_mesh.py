@@ -4,11 +4,10 @@ import typing
 import numpy as np
 import pytest
 import xarray as xr
-from qtpy import QtWidgets
+from qtpy import QtCore, QtWidgets
 
 import erlab
-from erlab.interactive._mesh import MeshTool, meshtool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     FileLoadSource,
     FileReplayCall,
     ScriptInput,
@@ -17,10 +16,8 @@ from erlab.interactive.imagetool._provenance._model import (
     parse_tool_provenance_spec,
     script,
 )
-from erlab.interactive.imagetool._provenance._operations import (
-    RemoveMeshOperation,
-    ScriptCodeOperation,
-)
+from erlab._provenance._operations import RemoveMeshOperation, ScriptCodeOperation
+from erlab.interactive._mesh import MeshTool, meshtool
 
 
 def _exec_generated_code(
@@ -49,6 +46,16 @@ def meshy_data() -> xr.DataArray:
         coords={"rep": [0, 1], "alpha": alpha, "eV": ev},
         name="mesh_data",
     )
+
+
+def _set_mesh_peaks(win: MeshTool) -> None:
+    win.order_spin.setValue(1)
+    win.n_pad_spin.setValue(0)
+    win.roi_hw_spin.setValue(8)
+    win.p0_spin0.setValue(16)
+    win.p0_spin1.setValue(20)
+    win.p1_spin0.setValue(16)
+    win.p1_spin1.setValue(12)
 
 
 def test_meshtool_update_and_copy_code(qtbot, meshy_data) -> None:
@@ -119,13 +126,7 @@ def test_meshtool_output_provenance_roundtrip_uses_tuple_assignment(
 ) -> None:
     win: MeshTool = meshtool(meshy_data, data_name="mesh_data", execute=False)
     qtbot.addWidget(win)
-    win.order_spin.setValue(1)
-    win.n_pad_spin.setValue(0)
-    win.roi_hw_spin.setValue(8)
-    win.p0_spin0.setValue(16)
-    win.p0_spin1.setValue(20)
-    win.p1_spin0.setValue(16)
-    win.p1_spin1.setValue(12)
+    _set_mesh_peaks(win)
     win.update()
     qtbot.wait_until(lambda: win._corrected is not None and win._mesh is not None)
 
@@ -204,6 +205,144 @@ def test_meshtool_output_provenance_roundtrip_uses_tuple_assignment(
     xr.testing.assert_identical(
         typing.cast("xr.DataArray", mesh_namespace["corrected_output"]),
         mesh_operation.apply(meshy_data),
+    )
+
+
+@pytest.mark.parametrize("undo_edge_correction", [False, True])
+def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
+    qtbot, meshy_data, monkeypatch, undo_edge_correction
+) -> None:
+    win = MeshTool(meshy_data, data_name="scan")
+    qtbot.addWidget(win)
+    assert win._graph_preview() is None
+    assert (
+        win.detached_output_imagetool_provenance(
+            win.mesh_image._imagetool_data(), source=win.mesh_image
+        )
+        is None
+    )
+    assert not win.itool_corr_btn.isEnabled()
+    assert not win.itool_mesh_btn.isEnabled()
+    _set_mesh_peaks(win)
+    win.undo_edge_correction_check.setChecked(undo_edge_correction)
+    with xr.set_options(keep_attrs=True):
+        win.update()
+    corrected, mesh = win._corrected, win._mesh
+    assert corrected is not None
+    assert mesh is not None
+    assert corrected.dims == ("rep", "alpha", "eV")
+    assert mesh.dims == ("alpha", "eV")
+    win.feather_spin.setValue(0.0)
+    win.method_combo.setCurrentText("gaussian")
+    win.undo_edge_correction_check.setChecked(not undo_edge_correction)
+    original_fft = win.main_fft_image.image.copy()
+    win.n_pad_spin.setValue(4)
+    assert not np.array_equal(win.main_fft_image.image, original_fft)
+
+    def unexpected_removal(*args, **kwargs):
+        pytest.fail("Opening a result must not run mesh removal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(erlab.analysis.mesh, "remove_mesh", unexpected_removal)
+        restored = MeshTool.from_dataset(win.to_dataset(), _defer_restore_work=True)
+        qtbot.addWidget(restored)
+        assert restored.tool_status == win.tool_status
+        assert restored.itool_corr_btn.isEnabled()
+        assert restored.itool_mesh_btn.isEnabled()
+        preview = restored._graph_preview()
+        assert preview is not None
+        assert restored.corr_fft_image.image is None
+        restored.show()
+        qtbot.wait_until(lambda: restored.corr_fft_image.image is not None)
+        for name in (
+            "corr_image",
+            "mesh_image",
+            "main_fft_image",
+            "corr_fft_image",
+            "mask_fft_image",
+        ):
+            np.testing.assert_array_equal(
+                getattr(restored, name).image, getattr(win, name).image
+            )
+        restored._corr_itool()
+        restored._mesh_itool()
+        for tool, expected in (
+            (restored._itool_corr, corrected),
+            (restored._itool_mesh, mesh),
+        ):
+            qtbot.addWidget(tool)
+            xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
+
+    inputs = {"era": erlab.analysis, "scan": meshy_data}
+    for output_id, name, item, expected in (
+        (MeshTool.Output.CORRECTED, "corrected", preview, corrected),
+        (MeshTool.Output.MESH, "mesh", preview.outputs[MeshTool.Output.MESH], mesh),
+    ):
+        assert item.retain
+        assert item.settings.as_dict()["keep_attrs"] is True
+        assert item.spec is not None
+        [operation] = item.spec.operations
+        assert isinstance(operation, RemoveMeshOperation)
+        assert operation.output == name
+        assert operation.method == "constant"
+        assert operation.n_pad == 0
+        assert operation.undo_edge_correction == undo_edge_correction
+        step = restored._graph_output_step(output_id)
+        xr.testing.assert_identical(step.apply(item.data), expected)
+        generated = _exec_generated_code(item.spec.display_code(), inputs)
+        xr.testing.assert_identical(generated[name], expected)
+
+    for source in (restored.main_image, restored.corr_image, restored.mask_fft_image):
+        assert (
+            restored.detached_output_imagetool_provenance(
+                source._imagetool_data(), source=source
+            )
+            is None
+        )
+    source = restored.mesh_image
+    spec = restored.detached_output_imagetool_provenance(
+        source._imagetool_data(), source=source
+    )
+    if undo_edge_correction:
+        assert spec is None
+    else:
+        assert spec is not None
+        output = _exec_generated_code(spec.display_code(), inputs)
+        xr.testing.assert_identical(output[spec.active_name], source._imagetool_data())
+
+    namespace = _exec_generated_code(restored.copy_code(), inputs)
+    xr.testing.assert_identical(namespace["corrected"], corrected)
+    xr.testing.assert_identical(namespace["mesh"], mesh)
+    restored.p1_spin1.setValue(20)
+    with pytest.raises(ValueError, match="distinct first-order peaks"):
+        restored.update()
+    xr.testing.assert_identical(restored._corrected, corrected)
+    xr.testing.assert_identical(restored._mesh, mesh)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_meshtool_plot_menu_replays_2d_cuts(qtbot, meshy_data, transpose):
+    data = meshy_data.isel(rep=0).assign_attrs(description="raw detector")
+    if transpose:
+        data = data.T
+    win = MeshTool(data, data_name="scan")
+    qtbot.addWidget(win)
+    _set_mesh_peaks(win)
+    win.update()
+    for source in (win.main_image, win.corr_image):
+        cut = source._imagetool_data()
+        spec = win.detached_output_imagetool_provenance(cut, source=source)
+        assert spec is not None
+        namespace = _exec_generated_code(
+            spec.display_code(), {"era": erlab.analysis, "scan": data}
+        )
+        xr.testing.assert_identical(namespace[spec.active_name], cut)
+    win.undo_edge_correction_check.setChecked(True)
+    assert (
+        win.detached_output_imagetool_provenance(
+            win.main_image._imagetool_data(), source=win.main_image
+        )
+        is None
     )
 
 
@@ -381,6 +520,26 @@ def test_meshtool_autofind_and_persistence(
     xr.testing.assert_identical(typing.cast("xr.DataArray", namespace["mesh"]), mesh)
 
 
+def test_hidden_meshtool_close_after_save(qtbot, meshy_data) -> None:
+    tool = MeshTool(meshy_data, data_name="scan")
+    qtbot.addWidget(tool)
+    _set_mesh_peaks(tool)
+    tool.update()
+    restored = MeshTool.from_dataset(tool.to_dataset(), _defer_restore_work=True)
+    qtbot.addWidget(restored)
+    restored.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+
+    # A workspace replacement saves the hidden tool before closing it.
+    QtWidgets.QApplication.processEvents()
+    restored.to_dataset()
+    assert not restored.isVisible()
+    restored.close()
+    QtWidgets.QApplication.sendPostedEvents(
+        restored, int(QtCore.QEvent.Type.DeferredDelete.value)
+    )
+    assert not erlab.interactive.utils.qt_is_valid(restored)
+
+
 def test_meshtool_deferred_restore_queues_initial_preview(
     qtbot, meshy_data, monkeypatch
 ) -> None:
@@ -554,6 +713,9 @@ def test_meshtool_update_inputs_preserves_state(qtbot, meshy_data) -> None:
     xr.testing.assert_identical(win.tool_data, new_data)
     assert win._corrected is None
     assert win._mesh is None
+    assert win._graph_preview() is None
+    assert not win.itool_corr_btn.isEnabled()
+    assert not win.itool_mesh_btn.isEnabled()
     assert win.main_image.data_array is not None
 
 

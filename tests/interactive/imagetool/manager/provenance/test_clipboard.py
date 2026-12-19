@@ -15,13 +15,8 @@ import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab.interactive.imagetool import _kspace_conversion, itool
-from erlab.interactive.imagetool._provenance._execution import (
-    replay_file_provenance,
-    replay_script_provenance,
-)
-from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Follow, Recipe
+from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
     ScriptInput,
@@ -37,10 +32,12 @@ from erlab.interactive.imagetool._provenance._model import (
     stamp_operation_group,
     strip_operation_groups,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AffineCoordOperation,
     AssignAttrsOperation,
-    AverageOperation,
+    BoxcarFilterOperation,
+    CoarsenOperation,
+    ConcatOperation,
     DivideByCoordOperation,
     GaussianFilterOperation,
     InterpolationFromInputOperation,
@@ -48,34 +45,49 @@ from erlab.interactive.imagetool._provenance._operations import (
     KspaceConvertOperation,
     KspaceSetNormalOperation,
     KspaceWorkFunctionOperation,
+    NormalizeOperation,
+    QSelAggregationOperation,
+    RenameOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
     SortByOperation,
     SwapDimsOperation,
+    ThinOperation,
     TransposeOperation,
 )
+from erlab.interactive.imagetool import _kspace_conversion, itool
+from erlab.interactive.imagetool._provenance._execution import (
+    replay_file_provenance,
+    replay_script_provenance,
+)
 from erlab.interactive.imagetool.manager import replace_data
+from erlab.interactive.imagetool.manager._console import ToolsNamespace
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
+from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
+    metadata_items,
     select_child_tool,
+    select_metadata_items,
     select_metadata_rows,
     select_tools,
     set_transform_launch_mode,
     trigger_menu_action,
 )
-
-from ._common import (
+from tests.interactive.imagetool.manager.provenance._common import (
     _add_file_replay_tool,
     _authorize_execution,
     _authorize_local_edit,
     _fake_edit_controller,
     _fake_edit_node,
+    _legacy_two_input_spec,
     _manager_replay_file_spec,
     _provenance_paste_test_data,
+    _reopen_history,
     _set_provenance_steps_clipboard,
 )
 
@@ -90,8 +102,11 @@ def derivation_panel(qtbot, monkeypatch):
     ):
         tree = manager_widgets._MetadataDerivationListWidget()
         qtbot.addWidget(tree)
+        next_inputs = QtWidgets.QGroupBox()
+        qtbot.addWidget(next_inputs)
         manager = types.SimpleNamespace(
             metadata_derivation_list=tree,
+            next_inputs_box=next_inputs,
             _metadata_node_uid=None,
             _tool_graph=(
                 types.SimpleNamespace(
@@ -105,13 +120,21 @@ def derivation_panel(qtbot, monkeypatch):
             ),
             _set_metadata_fields=lambda _fields: None,
             _update_metadata_pane=lambda: None,
-            _lineage_controller=types.SimpleNamespace(
-                _dependency_refs_for_uid=lambda _uid: (
-                    () if spec is None else script_input_dependency_refs(spec)
+            _dependency_tracker=types.SimpleNamespace(
+                source_uids=lambda _uid: (
+                    ()
+                    if spec is None
+                    else tuple(
+                        ref.node_uid for ref in script_input_dependency_refs(spec)
+                    )
                 ),
+            ),
+            _lineage_controller=types.SimpleNamespace(
                 _has_recorded_script_input=lambda _input: False,
             ),
         )
+        manager._operations = _ManagedOperations(typing.cast("typing.Any", manager))
+        manager._provenance_revisions = manager._operations.revisions
         controller = manager_details_panel._DetailsPanelController(
             typing.cast("typing.Any", manager)
         )
@@ -173,7 +196,7 @@ def test_released_clipboard_normalizes_whole_display_operation_sequence(
         coords={"energy": [0.0, 0.2, 0.8, 1.4], "y": np.arange(3.0)},
     )
     operations = [
-        AverageOperation(dims=("energy_idx",)).model_dump(mode="json"),
+        {"op": "average", "dims": ["energy_idx"]},
         {
             "op": "restore_nonuniform_dims",
             "dimension_mapping": {"energy_idx": "energy"},
@@ -202,7 +225,7 @@ def test_released_clipboard_normalizes_whole_display_operation_sequence(
     )
     payload = manager_details_panel._provenance_step_clipboard_payload(mime)
     assert payload is not None
-    assert payload.operations == (AverageOperation(dims=("energy",)),)
+    assert payload.operations == (QSelAggregationOperation(dims=("energy",)),)
     pasted = full_data(*payload.operations)
     code = pasted.display_code(parent_data=data)
     assert code is not None
@@ -214,7 +237,7 @@ def test_released_clipboard_normalizes_whole_display_operation_sequence(
 
 
 def test_manager_provenance_step_clipboard_payload_validation() -> None:
-    operation_payload = AverageOperation(dims=("z",)).model_dump(mode="json")
+    operation_payload = QSelAggregationOperation(dims=("z",)).model_dump(mode="json")
     valid_payload = {
         "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
         "version": 2,
@@ -232,10 +255,12 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     )
     payload = manager_details_panel._provenance_step_clipboard_payload(mime_data)
     assert payload is not None
-    assert payload.steps == (ReplayStep(operation=AverageOperation(dims=("z",))),)
-    assert payload.active_name == "derived"
-    assert payload.primary_input is None
-    assert payload.script_inputs == ()
+    assert payload.steps == (
+        ReplayStep(operation=QSelAggregationOperation(dims=("z",))),
+    )
+    assert payload.spec.active_name == "derived"
+    assert payload.spec.replay_primary_input is None
+    assert payload.spec.replay_inputs == ()
     assert payload.source_manager_id is None
 
     canonical_payload = {
@@ -269,16 +294,18 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     )
     v1_payload = manager_details_panel._provenance_step_clipboard_payload(v1_mime_data)
     assert v1_payload is not None
-    assert v1_payload.steps == (ReplayStep(operation=AverageOperation(dims=("z",))),)
-    assert v1_payload.primary_input is None
-    assert v1_payload.script_inputs == ()
+    assert v1_payload.steps == (
+        ReplayStep(operation=QSelAggregationOperation(dims=("z",))),
+    )
+    assert v1_payload.spec.replay_primary_input is None
+    assert v1_payload.spec.replay_inputs == ()
     assert v1_payload.source_manager_id is None
 
     text_mime_data = QtCore.QMimeData()
     text_mime_data.setText(json.dumps({**valid_payload, "active_name": "result"}))
     payload = manager_details_panel._provenance_step_clipboard_payload(text_mime_data)
     assert payload is not None
-    assert payload.active_name == "result"
+    assert payload.spec.active_name == "result"
 
     plain_text_mime_data = QtCore.QMimeData()
     plain_text_mime_data.setText("derived = data")
@@ -335,9 +362,9 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
         },
         {
             **canonical_payload,
-            "provenance_spec": full_data(AverageOperation(dims=("z",))).model_dump(
-                mode="json"
-            ),
+            "provenance_spec": full_data(
+                QSelAggregationOperation(dims=("z",))
+            ).model_dump(mode="json"),
         },
         {**canonical_payload, "source_manager_id": 1},
         {
@@ -454,7 +481,7 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
             start_label="Start script b",
             active_name="b",
         ),
-        missing_operation_row: full_data(AverageOperation(dims=("x",))),
+        missing_operation_row: full_data(QSelAggregationOperation(dims=("x",))),
         non_copyable_script_row: types.SimpleNamespace(
             kind="full",
             _operation_for_ref=lambda _ref: ScriptCodeOperation(
@@ -530,7 +557,7 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
     payload = controller._selected_derivation_step_payload()
     assert payload is not None
     assert payload.steps == (bound_step,)
-    assert payload.primary_input == "data"
+    assert payload.spec.replay_primary_input == "data"
 
 
 def test_manager_metadata_derivation_rows_render_as_tree(derivation_panel) -> None:
@@ -591,26 +618,17 @@ def test_manager_metadata_derivation_rows_render_as_tree(derivation_panel) -> No
         sibling_item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
         is sibling_row
     )
-    assert derivation_list.count() == 3
-    assert derivation_list.conceptual_count() == 3
-    assert derivation_list.item(0) is parent_item
-    assert derivation_list.item(1) is child_item
-    assert derivation_list.item(2) is sibling_item
-    assert derivation_list.item(3) is None
-    assert derivation_list.conceptual_item(0) is parent_item
-    assert derivation_list.conceptual_item(1) is child_item
-    assert derivation_list.conceptual_item(2) is sibling_item
-    assert derivation_list.conceptual_item(3) is None
-    assert derivation_list.row(parent_item) == 0
-    assert derivation_list.row(child_item) == 1
-    assert derivation_list.row(sibling_item) == 2
-    assert derivation_list.conceptual_row(parent_item) == 0
-    assert derivation_list.conceptual_row(child_item) == 1
-    assert derivation_list.conceptual_row(sibling_item) == 2
-    assert derivation_list.display_order(child_item) == 1
-    assert derivation_list.display_order(QtWidgets.QTreeWidgetItem(["orphan"])) == -1
-    derivation_list.setUniformItemSizes(True)
-    assert derivation_list.uniformRowHeights()
+    derivation_list.setSelectionMode(
+        QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+    )
+    for item in (sibling_item, child_item, parent_item):
+        item.setSelected(True)
+    parent_item.setExpanded(False)
+    assert controller._selected_derivation_items() == [
+        parent_item,
+        child_item,
+        sibling_item,
+    ]
 
 
 def test_manager_metadata_derivation_tree_populates_only_expanded_branches(
@@ -648,8 +666,7 @@ def test_manager_metadata_derivation_tree_populates_only_expanded_branches(
 
     root_item = derivation_list.topLevelItem(0)
     assert root_item is not None
-    assert derivation_list.count() == 1
-    assert derivation_list.conceptual_count() == 101
+    assert derivation_list.topLevelItemCount() == 1
     assert root_item.childCount() == 0
     assert editability_checks == [row]
 
@@ -766,7 +783,7 @@ def test_manager_metadata_derivation_refresh_uses_stable_cache_key(
     assert derivation_list.topLevelItem(0) is not original_item
 
 
-def test_manager_metadata_row_mapping_keeps_collapsed_rows_consistent(
+def test_manager_metadata_selection_does_not_load_collapsed_rows(
     derivation_panel,
 ) -> None:
     materialization_calls = 0
@@ -797,21 +814,20 @@ def test_manager_metadata_row_mapping_keeps_collapsed_rows_consistent(
 
     sibling_item = derivation_list.topLevelItem(1)
     assert sibling_item is not None
-    assert derivation_list.display_order(sibling_item) == 1
-    assert materialization_calls == 0
-    sibling_row_index = derivation_list.row(sibling_item)
-    assert sibling_row_index == 1
-    assert derivation_list.item(sibling_row_index) is sibling_item
-    assert materialization_calls == 0
-
-    sibling_conceptual_row = derivation_list.conceptual_row(sibling_item)
-    assert sibling_conceptual_row == 2
-    assert materialization_calls == 1
-    assert parent_row._materialized_children_cache is not None
     parent_item = derivation_list.topLevelItem(0)
     assert parent_item is not None
+    sibling_item.setSelected(True)
+    assert controller._selected_derivation_items() == [sibling_item]
+    derivation_list.setSelectionMode(
+        QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+    )
+    parent_item.setSelected(True)
+    assert controller._selected_derivation_items() == [parent_item, sibling_item]
+    assert materialization_calls == 0
     assert parent_item.childCount() == 0
-    assert derivation_list.conceptual_item(sibling_conceptual_row) is sibling_item
+
+    parent_item.setExpanded(True)
+    assert parent_item.childCount() == 1
     assert materialization_calls == 1
 
 
@@ -840,7 +856,7 @@ def test_metadata_derivation_tree_repopulates_with_plain_qt_items(qtbot) -> None
         assert type(parent_item) is QtWidgets.QTreeWidgetItem
         assert type(child_item) is QtWidgets.QTreeWidgetItem
         parent_item.addChild(child_item)
-        derivation_list.addItem(parent_item)
+        derivation_list.addTopLevelItem(parent_item)
         derivation_list.setCurrentItem(child_item)
         child_item.setSelected(True)
         parent_item.setExpanded(True)
@@ -971,7 +987,10 @@ def test_manager_metadata_missing_script_input_uses_neutral_label(
 def test_manager_copy_selected_derivation_code_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = types.SimpleNamespace(_selected_derivation_code=lambda: "derived = data")
+    manager = types.SimpleNamespace(
+        _selected_derivation_code=lambda: "derived = data",
+        _provenance_revisions=_ProvenanceRevisionStore(),
+    )
     controller = manager_details_panel._DetailsPanelController(
         typing.cast("typing.Any", manager)
     )
@@ -995,7 +1014,7 @@ def test_manager_copy_selected_derivation_code_fallbacks(
         "_selected_derivation_step_payload",
         lambda: manager_details_panel._ProvenanceStepsClipboardPayload(
             spec=script(
-                AverageOperation(dims=("x",)),
+                QSelAggregationOperation(dims=("x",)),
                 start_label="Average data",
                 seed_code="derived = data",
                 active_name="derived",
@@ -1012,6 +1031,8 @@ def test_manager_unavailable_replay_details_skip_replayable_script_inputs() -> N
         seed_code="derived = xr.DataArray([1.0], dims=('x',))",
         active_name="derived",
     )
+    store = _ProvenanceRevisionStore()
+    revision = store.add(spec=source_spec)
     spec = script(
         ScriptCodeOperation(
             label="Run opaque code",
@@ -1024,25 +1045,26 @@ def test_manager_unavailable_replay_details_skip_replayable_script_inputs() -> N
             ScriptInput(
                 name="data_3",
                 label="ImageTool 3: D10cu",
-                provenance_spec=source_spec,
+                revision_id=revision,
             ),
         ),
     )
     node = types.SimpleNamespace(
+        uid="selected",
         displayed_provenance_spec=spec,
         passive_displayed_provenance_spec=spec,
         derivation_display_rows=spec.display_rows(),
     )
+    manager = types.SimpleNamespace(
+        _provenance_revisions=store,
+        _tool_graph=types.SimpleNamespace(nodes={}),
+        _lineage_controller=types.SimpleNamespace(
+            _has_recorded_script_input=lambda _input: False
+        ),
+    )
+    manager._operations = _ManagedOperations(typing.cast("typing.Any", manager), store)
     controller = manager_details_panel._DetailsPanelController(
-        typing.cast(
-            "typing.Any",
-            types.SimpleNamespace(
-                _tool_graph=types.SimpleNamespace(nodes={}),
-                _lineage_controller=types.SimpleNamespace(
-                    _has_recorded_script_input=lambda _input: False
-                ),
-            ),
-        )
+        typing.cast("typing.Any", manager)
     )
 
     details = controller._unavailable_replay_code_details(
@@ -1091,7 +1113,7 @@ def test_manager_paste_steps_validation_error_branches(
     monkeypatch.setattr(controller, "_show_unavailable", unavailable.append)
     controller.paste_steps(
         script(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             start_label="Copied average",
             active_name="derived",
         ),
@@ -1114,7 +1136,7 @@ def test_manager_paste_steps_validation_error_branches(
     with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure) as exc_info:
         controller._paste_structured_steps(
             node,
-            (AverageOperation(dims=("x",)),),
+            (QSelAggregationOperation(dims=("x",)),),
         )
     assert "pasted provenance steps" in exc_info.value.where
 
@@ -1153,55 +1175,6 @@ def test_manager_paste_steps_targets_editable_imagetools_only() -> None:
     ) == (True, "")
 
 
-def test_manager_paste_detached_steps_uses_replay_spec_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    data = _provenance_paste_test_data()
-    replay_source = data.copy(deep=True)
-    local = full_data(AverageOperation(dims=("z",)))
-    controller = _fake_edit_controller(None, metadata_uid=None)
-    replaced: list[
-        tuple[xr.DataArray, ToolProvenanceSpec, bool, xr.DataArray | None]
-    ] = []
-
-    def _replace_with_detached_data(
-        result: xr.DataArray,
-        spec: ToolProvenanceSpec,
-        *,
-        preserve_filter: bool,
-        replay_source_data: xr.DataArray | None,
-        on_commit: Callable[[], None] | None = None,
-    ) -> None:
-        replaced.append((result, spec, preserve_filter, replay_source_data))
-        if on_commit is not None:
-            on_commit()
-
-    node = types.SimpleNamespace(
-        uid="node",
-        displayed_provenance_spec=full_data(),
-        current_public_data=lambda: data,
-        resolved_replay_source_data=lambda: replay_source,
-        replace_with_detached_data=_replace_with_detached_data,
-    )
-    monkeypatch.setattr(
-        provenance_edit_controller,
-        "compose_full_provenance",
-        lambda _parent, _local: None,
-    )
-
-    controller._paste_detached_steps(
-        typing.cast("typing.Any", node),
-        local,
-        where="testing fallback",
-    )
-
-    assert len(replaced) == 1
-    xr.testing.assert_identical(replaced[0][0], local.apply(data))
-    assert replaced[0][1] == local.to_replay_spec()
-    assert replaced[0][2] is False
-    assert replaced[0][3] is replay_source
-
-
 def test_manager_can_delete_row_reports_unavailable_branches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1220,7 +1193,7 @@ def test_manager_can_delete_row_reports_unavailable_branches(
     assert reason
 
     source_child = _fake_edit_node(
-        full_data(AverageOperation(dims=("x",))),
+        full_data(QSelAggregationOperation(dims=("x",))),
         parent_uid="parent",
         source_spec=full_data(),
     )
@@ -1242,7 +1215,7 @@ def test_manager_can_delete_row_reports_unavailable_branches(
         ),
     )
     controller = _fake_edit_controller(
-        _fake_edit_node(full_data(AverageOperation(dims=("x",))))
+        _fake_edit_node(full_data(QSelAggregationOperation(dims=("x",))))
     )
     deletable, reason = controller.can_delete_row(missing_ref_row)
     assert not deletable
@@ -1291,7 +1264,7 @@ def test_manager_can_delete_row_reports_unavailable_branches(
     assert deletable
     assert reason == ""
 
-    source_live_spec = full_data(AverageOperation(dims=("x",)))
+    source_live_spec = full_data(QSelAggregationOperation(dims=("x",)))
     live_row = source_live_spec.display_rows(scope="source")[1]
     source_bound = _fake_edit_node(
         full_data(),
@@ -1319,7 +1292,7 @@ def test_manager_delete_row_error_branches(
             operation_index=0,
         ),
     )
-    node = _fake_edit_node(full_data(AverageOperation(dims=("x",))))
+    node = _fake_edit_node(full_data(QSelAggregationOperation(dims=("x",))))
     controller = _fake_edit_controller(node)
     monkeypatch.setattr(controller, "can_delete_row", lambda _row: (True, ""))
 
@@ -1337,7 +1310,7 @@ def test_manager_delete_row_error_branches(
     monkeypatch.setattr(
         controller,
         "_display_spec_for_row",
-        lambda *_args: full_data(AverageOperation(dims=("x",))),
+        lambda *_args: full_data(QSelAggregationOperation(dims=("x",))),
     )
     monkeypatch.setattr(
         controller,
@@ -1361,7 +1334,7 @@ def test_manager_delete_row_error_branches(
     controller.delete_row(row)
     assert failures == []
 
-    live_row = full_data(AverageOperation(dims=("x",))).display_rows()[1]
+    live_row = full_data(QSelAggregationOperation(dims=("x",))).display_rows()[1]
     replaced: list[
         tuple[
             object,
@@ -1373,7 +1346,7 @@ def test_manager_delete_row_error_branches(
     monkeypatch.setattr(
         controller,
         "_display_spec_for_row",
-        lambda *_args: full_data(AverageOperation(dims=("x",))),
+        lambda *_args: full_data(QSelAggregationOperation(dims=("x",))),
     )
     monkeypatch.setattr(
         controller,
@@ -1397,7 +1370,7 @@ def test_manager_delete_provenance_step_preserves_later_operations(
     file_path = tmp_path / "scan.h5"
     data.to_netcdf(file_path, engine="h5netcdf")
     operations = (
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
         IselOperation(kwargs={"y": 1}),
     )
     spec = _manager_replay_file_spec(file_path, *operations)
@@ -1489,6 +1462,417 @@ def test_manager_delete_invalid_script_step_rolls_back(
         assert manager._tool_graph.root_wrappers[index].provenance_spec == before_spec
 
 
+def _application_rows(sender):
+    tree = sender.metadata_derivation_list
+    rows = []
+    for index, item in enumerate(metadata_items(tree)):
+        row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+        if isinstance(row, _ProvenanceDisplayRow) and row.application_id:
+            rows.append(index)
+    return rows
+
+
+def _replay_full_copy(sender, target, monkeypatch):
+    copied = []
+    with monkeypatch.context() as patch:
+        patch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        patch.setattr(sender._details_panel, "_checkpoint_name", lambda *_: "data")
+        sender._copy_full_derivation_code()
+    return _exec_generated_code(copied.pop(), {"data": target})
+
+
+def _replay_selected_copy(sender, target):
+    clipboard = QtWidgets.QApplication.clipboard()
+    clipboard.clear()
+    sender._details_panel._copy_selected_derivation_code()
+    mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+    payload = bytes(clipboard.mimeData().data(mime_type))
+    assert payload
+    return _exec_generated_code(clipboard.text(), {"data": target}), payload
+
+
+def _paste_copied_steps(receiver, index, payload):
+    if isinstance(index, str):
+        select_child_tool(receiver, index)
+    else:
+        select_tools(receiver, [index])
+    mime = QtCore.QMimeData()
+    mime.setData(manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME, payload)
+    QtWidgets.QApplication.clipboard().setMimeData(mime)
+    receiver._paste_provenance_steps_from_clipboard()
+    return receiver._node_for_target(index).current_source_data()
+
+
+@pytest.mark.parametrize("live_target", [False, True])
+def test_paste_reopened_history_into_another_manager(
+    manager_context, tmp_path, monkeypatch, live_target
+) -> None:
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
+    target = (scan + 100).rename("target")
+    expected = target.thin(z=2).qsel.mean("x")
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        source = sender._node_for_target(index).uid
+        result = sender._operations.submit(
+            ThinOperation(mode="per_dim", factors={"z": 2}),
+            {"data": Follow(source)},
+            placement="detach",
+            make_window=window,
+            output_name="thinned",
+        )
+        graph = sender._operations.graph
+        sender._operations.submit(
+            QSelAggregationOperation(dims=("x",), func="mean"),
+            {"data": Follow(result)},
+            placement="replace",
+            destination=result,
+            make_window=window,
+            output_name="aggregated",
+        )
+        # The next Refresh will sum. History and both forms of Copy must
+        # reproduce the mean that the user can still see.
+        graph.set_auto(result, enabled=False)
+        graph.set_recipe(
+            result,
+            Recipe(
+                QSelAggregationOperation(dims=("x",), func="sum"),
+                graph.entry(result).recipe.inputs,
+            ),
+        )
+        node = _reopen_history(sender, result, tmp_path / "history.itws")
+        graph = sender._operations.graph
+        assert graph.is_stale(result)
+        assert sender._operations.output_name(result) == "aggregated"
+        replay = _replay_full_copy(sender, target, monkeypatch)
+        xr.testing.assert_identical(replay["aggregated"], expected)
+
+        sender.metadata_derivation_list.selectAll()
+        replay, payload = _replay_selected_copy(sender, target)
+        xr.testing.assert_identical(replay["aggregated"], expected)
+        assert node.imagetool is None
+        graph.refresh(result)
+        xr.testing.assert_identical(
+            node.current_source_data(), scan.thin(z=2).qsel.sum("x")
+        )
+
+    # The receiving Manager has no access to the sender's intermediate revision.
+    with manager_context() as receiver:
+        index = receiver.add_imagetool(window(target), show=False)
+        source = receiver._node_for_target(index).uid
+        destination = source
+        if live_target:
+            destination = receiver._operations.submit(
+                RenameOperation(name="target"),
+                {"data": Follow(source)},
+                placement="detach",
+                make_window=window,
+                output_name="renamed",
+            )
+        index = receiver._node_for_target(destination).index
+        xr.testing.assert_identical(
+            _paste_copied_steps(receiver, index, payload), expected
+        )
+        if live_target:
+            path = tmp_path / "pasted.itws"
+            workspace = receiver._workspace_controller
+            workspace.saving._save_workspace_document(path)
+            assert workspace.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            assert receiver._operations.output_name(destination) == "aggregated"
+            changed = (target + 50).rename("new scan")
+            receiver.get_imagetool(source).slicer_area.replace_source_data(changed)
+            receiver._operations.graph.refresh(destination)
+            xr.testing.assert_identical(
+                receiver._node_for_target(destination).current_source_data(),
+                changed.rename("target").thin(z=2).qsel.mean("x"),
+            )
+
+
+def test_copy_reopened_selection_preserves_the_output_name(
+    manager_context, tmp_path, monkeypatch
+) -> None:
+    scan = _provenance_paste_test_data("scan")
+    target = (scan + 100).rename("target")
+    indices = np.array([0, 2])
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        source = sender._node_for_target(index).uid
+        result = sender._operations.submit(
+            IselOperation(kwargs={"x": indices}),
+            {"data": Follow(source)},
+            placement="detach",
+            make_window=window,
+            output_name="cropped",
+        )
+        _reopen_history(sender, result, tmp_path / "selection.itws")
+        assert sender._operations.output_name(result) == "cropped"
+        expected = target.isel(x=indices)
+        replay = _replay_full_copy(sender, target, monkeypatch)
+        xr.testing.assert_identical(replay["cropped"], expected)
+        sender.metadata_derivation_list.selectAll()
+        replay, _ = _replay_selected_copy(sender, target)
+        xr.testing.assert_identical(replay["cropped"], expected)
+
+
+def test_copy_reopened_coordinate_steps_without_the_final_reduction(
+    manager_context, tmp_path, monkeypatch
+) -> None:
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0), hv=21.2)
+    target = (scan + 100).rename("target").assign_coords(hv=40.0)
+    # The offset comes from the receiving scan. The sort reverses the data
+    # after the coordinate changes direction.
+    sorted_target = target.assign_coords(z=target.hv - target.z).sortby("z")
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        result = sender._operations.submit(
+            AffineCoordOperation(
+                coord_name="z", scale=-1.0, offset=0.0, offset_coord="hv"
+            ),
+            {"data": Follow(sender._node_for_target(index).uid, role="source")},
+            then=(
+                SortByOperation(variables=("z",)),
+                CoarsenOperation(
+                    dim={"z": 2},
+                    boundary="trim",
+                    side="left",
+                    coord_func="mean",
+                    reducer="mean",
+                ),
+            ),
+            placement="detach",
+            make_window=window,
+            output_name="coarsened",
+        )
+        node = _reopen_history(sender, result, tmp_path / "coords.itws")
+        full = _replay_full_copy(sender, target, monkeypatch)
+        xr.testing.assert_identical(
+            full["coarsened"], sorted_target.coarsen(z=2, boundary="trim").mean()
+        )
+        rows = _application_rows(sender)
+        assert len(rows) == 3
+        select_metadata_rows(sender, rows[:2])
+        selected, payload = _replay_selected_copy(sender, target)
+        xr.testing.assert_identical(selected["sorted_data"], sorted_target)
+        assert node.imagetool is None
+
+    with manager_context() as receiver:
+        index = receiver.add_imagetool(window(target), show=False)
+        xr.testing.assert_identical(
+            _paste_copied_steps(receiver, index, payload), sorted_target
+        )
+
+
+def _check_transposed_filter_copy(sender, target, operation, full_copy):
+    # Only the user's transpose has its own row. Copying the filter includes
+    # the two changes in axis order needed to reproduce its calculation.
+    display = (
+        TransposeOperation(dims=target.dims),
+        operation,
+        TransposeOperation(dims=target.T.dims),
+    )
+    assert full_copy.operations[2:-1] == display
+    rows = _application_rows(sender)
+    assert len(rows) == 4  # Thin, Transpose, Gaussian Filter, Coarsen
+    select_metadata_rows(sender, [rows[2]])
+    thinned = target.thin(x=2)
+    replay, _ = _replay_selected_copy(sender, thinned.T)
+    selected = manager_details_panel._provenance_step_clipboard_payload(
+        QtWidgets.QApplication.clipboard().mimeData()
+    )
+    assert selected is not None
+    assert selected.operations == display
+    xr.testing.assert_identical(
+        replay[selected.spec.active_name], operation.apply(thinned).T
+    )
+
+
+@pytest.mark.parametrize("role", ["displayed", "source"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        NormalizeOperation(dims=("x",), mode="min"),
+        BoxcarFilterOperation(size={"y": 3}),
+        GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5}),
+    ],
+    ids=["normalize", "boxcar", "gaussian-transposed"],
+)
+def test_copy_reopened_transform_after_display_filter(
+    manager_context, tmp_path, monkeypatch, operation, role
+) -> None:
+    rng = np.random.default_rng(77)
+    scan = xr.DataArray(
+        rng.normal(size=(22, 14)).astype(np.float32),
+        dims=("x", "y"),
+        coords={"x": np.arange(22.0), "y": np.arange(14.0)},
+        name="scan",
+    )
+    target = scan.copy(data=rng.normal(size=scan.shape).astype(np.float32)).rename(
+        "target"
+    )
+    # Filtering these float32 values after swapping the axes changes rounding.
+    transpose = isinstance(operation, GaussianFilterOperation)
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    def expected(data):
+        thinned = data.thin(x=2)
+        if role == "displayed":
+            thinned = operation.apply(thinned)
+        if transpose:
+            thinned = thinned.T
+        return thinned.coarsen(y=2).mean()
+
+    expected_target = expected(target)
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        result = sender._operations.submit(
+            ThinOperation(mode="per_dim", factors={"x": 2}),
+            {"data": Follow(sender._node_for_target(index).uid)},
+            placement="detach",
+            make_window=window,
+            output_name="thinned",
+        )
+        area = sender.get_imagetool(result).slicer_area
+        area.apply_filter_operation(operation)
+        if transpose:
+            area.transpose_act.trigger()
+        sender._operations.submit(
+            CoarsenOperation(
+                dim={"y": 2},
+                boundary="exact",
+                side="left",
+                coord_func="mean",
+                reducer="mean",
+            ),
+            {"data": Follow(result, role)},
+            placement="replace",
+            destination=result,
+            make_window=window,
+            output_name="coarsened",
+        )
+        xr.testing.assert_identical(area.displayed_data, expected(scan))
+        node = _reopen_history(sender, result, tmp_path / "filtered.itws")
+        replay = _replay_full_copy(sender, target, monkeypatch)
+        xr.testing.assert_identical(replay["coarsened"], expected_target)
+        sender.metadata_derivation_list.selectAll()
+        replay, payload = _replay_selected_copy(sender, target)
+        xr.testing.assert_identical(replay["coarsened"], expected_target)
+        # Subtracting the minimum twice can yield the same array as doing it once.
+        copied = manager_details_panel._provenance_step_clipboard_payload(
+            QtWidgets.QApplication.clipboard().mimeData()
+        )
+        assert copied is not None
+        assert copied.operations.count(operation) == (1 if role == "displayed" else 0)
+        if transpose and role == "displayed":
+            _check_transposed_filter_copy(sender, target, operation, copied)
+        assert node.imagetool is None
+
+    with manager_context() as receiver:
+        index = receiver.add_imagetool(window(target), show=False)
+        xr.testing.assert_identical(
+            _paste_copied_steps(receiver, index, payload), expected_target
+        )
+
+
+def test_copy_reopened_kspace_group_without_following_thin(
+    qtbot, anglemap, manager_context, tmp_path
+) -> None:
+    from erlab.interactive.imagetool.dialogs import KspaceConversionDialog, ThinDialog
+
+    scan = anglemap.isel(alpha=slice(4), beta=slice(5), eV=slice(3)).rename("scan")
+    target = scan.copy(data=scan.data + 100).assign_coords(hv=41.0).rename("target")
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    def calibrate(data):
+        prepared = data.copy(deep=True)
+        prepared.kspace.analyzer_work_function = 4.7
+        prepared.kspace.set_normal(alpha=1.0, beta=-2.0, delta=0.0)
+        return prepared
+
+    expected = calibrate(target).kspace.convert(jacobian=True)
+
+    with manager_context() as sender:
+        index = sender.add_imagetool(window(scan), show=False)
+        dialog = KspaceConversionDialog(sender.get_imagetool(index).slicer_area)
+        qtbot.addWidget(dialog)
+        dialog._offset_spins["wf"].setValue(4.7)
+        dialog._set_normal_emission_spins((1.0, -2.0))
+        dialog.jacobian_check.setChecked(True)
+        set_transform_launch_mode(dialog, "detach")
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        result = sender._node_for_target(1).uid
+        thin = ThinDialog(sender.get_imagetool(result).slicer_area)
+        qtbot.addWidget(thin)
+        thin.restore_transform_operation(
+            ThinOperation(mode="per_dim", factors={"eV": 2})
+        )
+        set_transform_launch_mode(thin, "replace")
+        thin.accept()
+        assert thin.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+        node = _reopen_history(sender, result, tmp_path / "kspace.itws")
+        rows = _application_rows(sender)
+        assert len(rows) == 4
+        select_metadata_rows(sender, rows[:2])
+        replay, _ = _replay_selected_copy(sender, target.copy(deep=True))
+        xr.testing.assert_identical(replay["data"], calibrate(target))
+        partial = manager_details_panel._provenance_step_clipboard_payload(
+            QtWidgets.QApplication.clipboard().mimeData()
+        )
+        assert partial is not None
+        assert [op.op for op in partial.operations] == [
+            "kspace_work_function",
+            "kspace_set_normal",
+        ]
+        assert all(op.group is None for op in partial.operations)
+
+        select_metadata_rows(sender, rows[:-1])
+        replay, payload = _replay_selected_copy(sender, target.copy(deep=True))
+        xr.testing.assert_identical(replay["converted"], expected)
+        assert node.imagetool is None
+
+    with manager_context() as receiver:
+        index = receiver.add_imagetool(window(target), show=False)
+        source = receiver._node_for_target(index).uid
+        result = receiver._operations.submit(
+            RenameOperation(name="target"),
+            {"data": Follow(source)},
+            placement="detach",
+            make_window=window,
+            output_name="renamed",
+        )
+        pasted = _paste_copied_steps(
+            receiver, receiver._node_for_target(result).index, payload
+        )
+        xr.testing.assert_identical(pasted, expected)
+        graph = receiver._operations.graph
+        assert len(graph.operation_group(result, graph.source_revision(result))) == 3
+        changed = target.copy(data=target.data + 50).assign_coords(hv=52.0)
+        receiver.get_imagetool(source).slicer_area.replace_source_data(changed)
+        graph.refresh(result)
+        xr.testing.assert_identical(
+            receiver._node_for_target(result).current_source_data(),
+            calibrate(changed).kspace.convert(jacobian=True),
+        )
+
+
 def test_manager_copy_paste_structured_provenance_steps(
     qtbot,
     monkeypatch: pytest.MonkeyPatch,
@@ -1499,7 +1883,7 @@ def test_manager_copy_paste_structured_provenance_steps(
     source_base = _provenance_paste_test_data("source")
     source_operations = (
         AssignAttrsOperation(attrs={"copied": "yes"}),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
     )
     source_spec = full_data(*source_operations)
     source_data = source_spec.apply(source_base)
@@ -1546,13 +1930,13 @@ def test_manager_copy_paste_structured_provenance_steps(
             QtCore.Qt.Key.Key_C,
             QtCore.Qt.KeyboardModifier.ControlModifier,
         )
+        qtbot.keyRelease(manager.metadata_derivation_list, QtCore.Qt.Key.Key_Control)
 
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
         )
         assert payload is not None
         assert payload.operations == source_operations
-        assert not payload.contains_script
         assert clipboard.mimeData().hasFormat(
             manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
         )
@@ -1580,13 +1964,16 @@ def test_manager_copy_paste_structured_provenance_steps(
             QtCore.Qt.Key.Key_V,
             QtCore.Qt.KeyboardModifier.ControlModifier,
         )
+        qtbot.keyRelease(manager.metadata_derivation_list, QtCore.Qt.Key.Key_Control)
         xr.testing.assert_identical(dest_tool.slicer_area._data, expected)
 
         dest_node = manager._tool_graph.root_wrappers[dest_index]
         assert dest_node.displayed_provenance_spec is not None
-        assert dest_node.displayed_provenance_spec.script_context_bindings == ()
+        assert all(
+            not step.context_names for step in dest_node.displayed_provenance_spec.steps
+        )
         replay_namespace = _exec_generated_code(
-            dest_node.displayed_provenance_spec.derivation_code(),
+            dest_node.displayed_provenance_spec.display_code(),
             {"data": dest_base.copy(deep=True)},
         )
         replayed = replay_namespace["derived"]
@@ -1617,7 +2004,7 @@ def test_manager_copied_nonuniform_steps_use_physical_inputs(
     ],
 ) -> None:
     data = _provenance_paste_test_data().assign_coords(x=[0.0, 0.2, 1.0])
-    operations = (AverageOperation(dims=("z",)),)
+    operations = (QSelAggregationOperation(dims=("z",)),)
     spec = script(
         *operations,
         start_label="Start from notebook data",
@@ -1650,7 +2037,7 @@ def test_manager_copied_nonuniform_steps_use_physical_inputs(
         replay_spec = script(
             start_label="Replay copied steps",
             seed_code="derived = data",
-            active_name=payload.active_name,
+            active_name=payload.spec.active_name,
             steps=payload.steps,
         )
         xr.testing.assert_identical(
@@ -1673,7 +2060,7 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
         ScriptCodeOperation(
             label="Offset magnitude", code="derived = np.abs(derived) + 1"
         ),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
         ScriptCodeOperation(label="Scale result", code="result = derived * 2"),
         start_label="Use notebook data",
         seed_code="derived = data",
@@ -1729,15 +2116,13 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         source_index = manager.add_imagetool(source_tool, show=False)
         shift_index = manager.add_imagetool(shift_tool, show=False)
         shift_node = manager._node_for_target(shift_index)
-        bound_spec = manager._multi_input_operation_provenance(
+        bound_spec = _legacy_two_input_spec(
+            manager,
             (source_index, shift_index),
-            operation=operation,
+            operation,
             active_name="shifted",
-            start_label="Shift ImageTool data",
             data_role="source",
             input_names=("data", shift_name),
-            primary_input="data",
-            input_bindings={"shift": shift_name},
         )
         source_expected = erlab.analysis.transform.shift(
             source_data, -shift_data, along="eV"
@@ -1761,11 +2146,11 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         manager._update_info(uid=source_child_uid)
         operation_rows = [
             index
-            for index in range(manager.metadata_derivation_list.conceptual_count())
+            for index, item in enumerate(
+                metadata_items(manager.metadata_derivation_list)
+            )
             if (
-                (item := manager.metadata_derivation_list.conceptual_item(index))
-                is not None
-                and isinstance(
+                isinstance(
                     row := item.data(
                         0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
                     ),
@@ -1777,11 +2162,7 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         ]
         assert len(operation_rows) == 1
         select_metadata_rows(manager, operation_rows)
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
+        manager._copy_selected_derivation_code()
         payload = manager_details_panel._provenance_step_clipboard_payload(
             QtWidgets.QApplication.clipboard().mimeData()
         )
@@ -1791,10 +2172,12 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         assert payload.steps[0].operation.negate is True
         assert payload.steps[0].operation.along == "eV"
         assert payload.steps[0].input_bindings == {"shift": shift_name}
-        assert payload.primary_input == "data"
-        assert [item.name for item in payload.script_inputs] == [shift_name]
+        assert payload.spec.replay_primary_input == "data"
+        assert {item.name for item in payload.spec.replay_inputs} == {
+            "data",
+            shift_name,
+        }
         assert payload.source_manager_id == manager._manager_record.internal_id
-        assert not payload.contains_script
         assert not any(
             isinstance(item, ScriptCodeOperation) for item in payload.operations
         )
@@ -1849,6 +2232,445 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
         assert manager.dependency_status_for_uid(target_node.uid) == "current"
 
 
+def _history_window(data):
+    return itool(data, manager=False, execute=False)
+
+
+def test_selected_addition_uses_recorded_alignment(manager_context, monkeypatch):
+    left = xr.DataArray(
+        np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
+    )
+    right = (left + 10).assign_coords(x=[1, 2, 3])
+    with manager_context() as manager:
+        for scan in (left, right):
+            manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        with xr.set_options(arithmetic_join="outer"):
+            tools.itool(tools[0] + tools[1], manager=True, execute=False)
+            expected = left + right
+        with xr.set_options(arithmetic_join="inner"):
+            tools.itool(tools[0] + 100, manager=True, execute=False)
+            select_tools(manager, [2])
+            manager._update_info()
+            (row,) = _application_rows(manager)
+            select_metadata_rows(manager, [row])
+            manager._copy_selected_derivation_code()
+            clipboard = QtWidgets.QApplication.clipboard()
+            payload = manager_details_panel._provenance_step_clipboard_payload(
+                clipboard.mimeData()
+            )
+            assert payload is not None
+            copied = _exec_generated_code(
+                clipboard.text(), {"data": left, "other": right}
+            )
+            xr.testing.assert_identical(copied[payload.spec.active_name], expected)
+            manager.tree_view.clearSelection()
+            select_tools(manager, [3])
+            manager._update_info()
+            monkeypatch.setattr(
+                manager._provenance_edit_controller,
+                "_show_failed",
+                lambda _title, exc, **kwargs: pytest.fail(str(exc)),
+            )
+            manager._paste_provenance_steps_from_clipboard()
+            xr.testing.assert_identical(tools[3].data, expected + 100)
+            graph = manager._operations.graph
+            xr.testing.assert_identical(
+                graph.data(graph.refresh(tools[3].uid)), expected + 100
+            )
+
+
+@pytest.mark.parametrize("destination", ["calculated", "raw", "script", "child"])
+def test_paste_preserves_each_applications_options(
+    manager_context, monkeypatch, destination
+):
+    scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
+    with manager_context() as manager:
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **kwargs: pytest.fail(str(exc)),
+        )
+        manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        with xr.set_options(keep_attrs=False):
+            result = tools[0].thin(z=2)
+        with xr.set_options(keep_attrs=True):
+            tools.itool(result.qsel.mean("x"), manager=True, execute=False)
+        select_tools(manager, [1])
+        manager._update_info()
+        rows = _application_rows(manager)
+        assert len(rows) == 2
+        select_metadata_rows(manager, rows)
+        _, payload = _replay_selected_copy(manager, scan)
+
+        target = 2
+        if destination == "calculated":
+            tools.itool(tools[0] + 1, manager=True, execute=False)
+        elif destination == "script":
+            # A named result such as a converted map must not use its
+            # output name to look up the input of the pasted operation.
+            copied = json.loads(payload)
+            copied["provenance_spec"]["active_name"] = "converted"
+            payload = json.dumps(copied).encode()
+            manager.add_imagetool(
+                _history_window(scan + 1),
+                show=False,
+                provenance_spec=script(
+                    start_label="Input",
+                    active_name="scan",
+                    seed_code="scan = data + 1",
+                ),
+                replay_source_data=scan,
+            )
+        else:
+            manager.add_imagetool(_history_window(scan + 1), show=False)
+            if destination == "child":
+                target = manager.add_imagetool_child(
+                    _history_window(scan + 1),
+                    target,
+                    show=False,
+                    source_spec=full_data(),
+                )
+        node = manager._node_for_target(target)
+        graph = manager._operations.graph
+        manager.tree_view.clearSelection()
+        with xr.set_options(keep_attrs="default"):
+            pasted = _paste_copied_steps(manager, target, payload)
+            if destination == "script":
+                steps = node.provenance_spec.steps[-2:]
+            else:
+                lineage = graph.recorded_lineage(graph.refresh(node.uid))
+                steps = [row.producer for row in lineage[-2:]]
+        assert [step.execution.as_dict()["keep_attrs"] for step in steps] == [
+            False,
+            True,
+        ]
+        xr.testing.assert_identical(pasted, (scan + 1).thin(z=2).qsel.mean("x"))
+
+
+def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
+    )
+    with manager_context() as manager:
+        for data in (scan, scan + 10):
+            manager.add_imagetool(_history_window(data), show=False)
+        tools = ToolsNamespace(manager)
+        offset = tools[1]
+        for _ in range(5):
+            offset = offset + offset
+        tools.itool(tools[0] + offset, manager=True, execute=False)
+        select_tools(manager, [2])
+        manager._update_info()
+        tree = manager.metadata_derivation_list
+        (row,) = [
+            index
+            for index, item in enumerate(metadata_items(tree))
+            if (
+                entry := item.data(
+                    0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
+                )
+            )
+            and entry.application_id
+            and not entry.script_input_path
+        ]
+        select_metadata_rows(manager, [row])
+        manager._copy_selected_derivation_code()
+        clipboard = QtWidgets.QApplication.clipboard()
+        raw = bytes(
+            clipboard.mimeData().data(
+                manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+            )
+        )
+        document = json.loads(raw)
+        assert document["version"] == 4
+        assert len(document["provenance_spec"]["steps"]) == 1
+        assert len(document["provenance_spec"]["recorded_inputs"]["calculations"]) == 5
+        assert all(
+            item.get("provenance_spec") is None
+            for item in document["provenance_spec"]["script_inputs"]
+        )
+        payload = manager_details_panel._provenance_step_clipboard_payload(
+            clipboard.mimeData()
+        )
+        assert len(payload.steps) == 1
+        other = payload.spec.replay_inputs[1]
+        assert other.provenance_spec is None
+        assert other.revision_id in payload.spec.recorded_inputs.roots
+        copied = _exec_generated_code(
+            payload.spec.display_code(),
+            {"data": scan, "data_2": scan + 10},
+        )
+        xr.testing.assert_identical(
+            copied[payload.spec.active_name], scan + (scan + 10) * 32
+        )
+
+
+def test_copy_concat_of_selected_thin_inputs(manager_context):
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(2, 6),
+        dims=("y", "x"),
+        coords={"y": [0, 1], "x": np.arange(6)},
+        name="spectrum",
+    )
+
+    with manager_context() as manager:
+        uids = []
+        for data in (scan, scan + 20):
+            index = manager.add_imagetool(_history_window(data), show=False)
+            uid = manager._operations.submit(
+                ThinOperation(mode="per_dim", factors={"x": 2}),
+                {"data": Follow(manager._node_for_target(index).uid)},
+                placement="detach",
+                make_window=_history_window,
+                output_name="thinned",
+            )
+            uids.append(uid)
+        operation = ConcatOperation(input_count=3, dim="y")
+        result = manager._operations.submit(
+            operation,
+            {
+                "data": Follow(uids[0]),
+                "other_0": Follow(uids[1]),
+                "other_1": Follow(uids[0]),
+            },
+            placement="detach",
+            make_window=_history_window,
+            output_name="derived",
+        )
+        select_tools(manager, [manager._node_for_target(result).index])
+        manager._update_info()
+        tree = manager.metadata_derivation_list
+        select_metadata_items(manager, metadata_items(tree))
+        code = manager._selected_derivation_code()
+        assert code
+        # Each Thin step calls its input "data". The third branch reuses
+        # the first scan. Only the second branch needs a new caller input.
+        copied = _exec_generated_code(code, {"data": scan, "data_2": scan + 20})
+        xr.testing.assert_identical(
+            copied["derived"],
+            xr.concat(
+                [scan.thin(x=2), (scan + 20).thin(x=2), scan.thin(x=2)],
+                **operation.kwargs,
+            ),
+        )
+
+
+@pytest.mark.parametrize("role", ["source", "displayed"])
+@pytest.mark.parametrize("native", [True, False], ids=["graph", "plain"])
+def test_copy_reopened_concat_preserves_repeated_inputs(
+    manager_context, tmp_path, monkeypatch, role, native
+):
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("y", "x"),
+        coords={"y": [0, 1], "x": [0, 1, 2]},
+        name="spectrum",
+    )
+    first, second, target = scan + 10, scan + 20, scan + 100
+
+    with manager_context() as manager:
+        for data in (first, second, scan):
+            manager.add_imagetool(_history_window(data), show=False)
+        operation = ConcatOperation(input_count=4, dim="y")
+        slots = ("data", *operation.input_slots())
+        # Use a different order from the Manager and include the same scan twice.
+        result = manager._operations.submit(
+            operation,
+            {
+                slot: Follow(manager._node_for_target(index).uid, role)
+                for slot, index in zip(slots, (2, 1, 0, 1), strict=True)
+            },
+            placement="detach",
+            make_window=_history_window,
+            output_name="derived",
+        )
+        node = _reopen_history(manager, result, tmp_path / "concat.itws")
+        (row,) = _application_rows(manager)
+        select_metadata_rows(manager, [row])
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.clear()
+        manager._copy_selected_derivation_code()
+        payload = manager_details_panel._provenance_step_clipboard_payload(
+            clipboard.mimeData()
+        )
+        assert payload is not None
+        assert payload.steps[0].input_bindings == {
+            slot: slot for slot in operation.input_slots()
+        }
+        assert [item.data_role for item in payload.spec.replay_inputs] == [role] * 4
+        assert node.imagetool is None
+        filtered = target - target.min("x")
+        data = target if role == "source" else filtered
+        expected = xr.concat([data, second, first, second], **operation.kwargs)
+        copied = _exec_generated_code(
+            clipboard.text(),
+            {"data": data, "other_0": second, "other_1": first, "other_2": second},
+        )
+        xr.testing.assert_identical(copied["derived"], expected)
+
+        if native:
+            index = manager.next_idx
+            tools = ToolsNamespace(manager)
+            tools.itool(tools[2] + 100)
+        else:
+            index = manager.add_imagetool(_history_window(target), show=False)
+        manager.get_imagetool(index).slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        manager.tree_view.clearSelection()
+        select_tools(manager, [index])
+        manager._update_info()
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **kwargs: pytest.fail(str(exc)),
+        )
+        manager._paste_provenance_steps_from_clipboard()
+        destination = manager._node_for_target(index)
+        xr.testing.assert_identical(destination.current_source_data(), expected)
+        if native:
+            graph = manager._operations.graph
+            xr.testing.assert_identical(
+                graph.data(graph.refresh(destination.uid)), expected
+            )
+
+
+def test_copy_reopened_successive_shifts_keeps_both_corrections(
+    manager_context, tmp_path
+):
+    scan = xr.DataArray(
+        np.arange(27.0).reshape(3, 9),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.arange(9.0)},
+    )
+    first = xr.DataArray([0.0, 1.0, -1.0], dims="x", coords={"x": scan.x})
+    second = first + 1
+
+    with manager_context() as manager:
+        for data in (scan, first, second):
+            manager.add_imagetool(_history_window(data), show=False)
+        uid = manager._node_for_target(0).uid
+        for index in (1, 2):
+            manager._operations.submit(
+                ShiftFromInputOperation(along="eV", negate=False),
+                {
+                    "data": Follow(uid),
+                    "shift": Follow(manager._node_for_target(index).uid),
+                },
+                placement="replace",
+                destination=uid,
+                make_window=_history_window,
+                output_name="shifted",
+            )
+        _reopen_history(manager, uid, tmp_path / "shifts.itws")
+        rows = _application_rows(manager)
+        assert len(rows) == 2
+        select_metadata_rows(manager, rows)
+        code = manager._selected_derivation_code()
+        assert code
+        copied = _exec_generated_code(
+            code, {"data": scan, "shift": first, "shift_2": second}
+        )
+        expected = erlab.analysis.transform.shift(scan, first, along="eV")
+        xr.testing.assert_identical(
+            copied["shifted"],
+            erlab.analysis.transform.shift(expected, second, along="eV"),
+        )
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["graph", "plain"])
+@pytest.mark.parametrize("console", [True, False], ids=["console", "dialog"])
+def test_paste_shift_keeps_the_selected_input_role(
+    qtbot, manager_context, native, console
+):
+    from erlab.interactive.imagetool.dialogs import ShiftDialog
+
+    scan = xr.DataArray(
+        np.arange(15.0).reshape(3, 5),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.arange(5.0)},
+    )
+    offsets = xr.DataArray([0.0, 1.0, -1.0], dims="x", coords={"x": scan.x})
+    with manager_context() as manager:
+        for array in (scan, offsets):
+            manager.add_imagetool(
+                itool(array, manager=False, execute=False), show=False
+            )
+        tools = ToolsNamespace(manager)
+        if console:
+            tools.itool(
+                tools.apply(
+                    erlab.analysis.transform.shift, tools[0], tools[1], along="eV"
+                )
+            )
+        else:
+            dialog = ShiftDialog(manager.get_imagetool(0).slicer_area)
+            qtbot.addWidget(dialog)
+            dialog.negate_check.setChecked(False)
+            dialog.shift_source_combo.setCurrentIndex(
+                dialog.shift_source_combo.findData(dialog._SOURCE_MANAGER)
+            )
+            dialog.shift_tool_selector.set_current_uid(manager._node_for_target(1).uid)
+            set_transform_launch_mode(dialog, "detach")
+            dialog.accept()
+            assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+        select_tools(manager, [2])
+        manager._update_info()
+        graph = manager._operations.graph
+        shifted = graph.source_revision(manager._node_for_target(2).uid)
+        tree = manager.metadata_derivation_list
+        (index,) = [
+            index
+            for index, item in enumerate(metadata_items(tree))
+            if (
+                row := item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+            )
+            and row.application_id == shifted
+        ]
+        select_metadata_rows(manager, [index])
+        manager._copy_selected_derivation_code()
+        payload = manager_details_panel._provenance_step_clipboard_payload(
+            QtWidgets.QApplication.clipboard().mimeData()
+        )
+        assert payload is not None
+        inputs = {item.name: item for item in payload.spec.replay_inputs}
+        primary = inputs.pop(payload.spec.replay_primary_input)
+        (shift_name,) = inputs
+        assert primary.node_uid is None
+        assert primary.revision_id is None
+        assert primary.data_role == ("displayed" if console else "source")
+
+        raw = scan + 100
+        if native:
+            tools.itool(tools[0] + 100)
+        else:
+            manager.add_imagetool(itool(raw, manager=False, execute=False), show=False)
+        target = manager._node_for_target(3)
+        target.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("eV",), mode="min")
+        )
+        expected_input = raw - raw.min("eV") if console else raw
+        expected = erlab.analysis.transform.shift(expected_input, offsets, along="eV")
+        copied = _exec_generated_code(
+            QtWidgets.QApplication.clipboard().text(),
+            {primary.name: expected_input, shift_name: offsets},
+        )
+        xr.testing.assert_identical(copied[payload.spec.active_name], expected)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [3])
+        manager._update_info()
+        manager._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(target.slicer_area.displayed_data, expected)
+        if native:
+            xr.testing.assert_identical(graph.data(graph.refresh(target.uid)), expected)
+            assert (
+                target.provenance_spec.replay_inputs[0].data_role == primary.data_role
+            )
+
+
 @pytest.mark.parametrize("dimensions", [None, ("eV",)])
 def test_manager_copy_paste_interpolation_keeps_target_dependency(
     qtbot,
@@ -1883,14 +2705,12 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         ]
         target_node = manager._node_for_target(indices[1])
         destination_node = manager._node_for_target(indices[2])
-        spec = manager._multi_input_operation_provenance(
+        spec = _legacy_two_input_spec(
+            manager,
             indices[:2],
-            operation=operation,
+            operation,
             active_name="interpolated",
-            start_label="Interpolate ImageTool data",
             input_names=("data", "target"),
-            primary_input="data",
-            input_bindings={"target": "target"},
         )
         child_uid = manager.add_imagetool_child(
             erlab.interactive.imagetool.ImageTool(
@@ -1906,11 +2726,11 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         manager._update_info(uid=child_uid)
         rows = [
             index
-            for index in range(manager.metadata_derivation_list.conceptual_count())
+            for index, item in enumerate(
+                metadata_items(manager.metadata_derivation_list)
+            )
             if (
-                (item := manager.metadata_derivation_list.conceptual_item(index))
-                is not None
-                and isinstance(
+                isinstance(
                     row := item.data(
                         0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE
                     ),
@@ -1925,18 +2745,13 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         ]
         assert len(rows) == 1
         select_metadata_rows(manager, rows)
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
+        manager._copy_selected_derivation_code()
         payload = manager_details_panel._provenance_step_clipboard_payload(
             QtWidgets.QApplication.clipboard().mimeData()
         )
         assert payload is not None
         assert payload.steps[0].operation == operation
         assert payload.steps[0].input_bindings == {"target": "target"}
-        assert not payload.contains_script
         expected = operation.apply_with_inputs(destination, {"target": grid})
         copied = _exec_generated_code(
             QtWidgets.QApplication.clipboard().text(),
@@ -1985,6 +2800,90 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         assert manager.dependency_status_for_uid(destination_node.uid) == "current"
 
 
+def test_copied_interpolation_uses_file_backed_target_history_in_another_manager(
+    qtbot, manager_context, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("x", "y"),
+        coords={"x": [0, 1, 2, 3], "y": [0, 1, 2]},
+        name="signal",
+    )
+    grid = scan.isel(x=[0, 2], y=[0, 2]).rename("grid")
+    destination = (scan * 10).rename("other")
+    mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+    with manager_context() as manager:
+        for array in (scan, grid):
+            path = tmp_path / f"{array.name}.h5"
+            array.to_netcdf(path, engine="h5netcdf")
+            handler = _MultiFileHandler(
+                manager, [path], xr.load_dataset, {"engine": "h5netcdf"}
+            )
+            with qtbot.waitSignal(handler.sigFinished, timeout=10000):
+                handler.start()
+        source = manager._node_for_target(0)
+        target = manager._node_for_target(1)
+        for dimensions in (("x",), None):
+            uid = manager._operations.submit(
+                InterpolationFromInputOperation(dimensions=dimensions),
+                {
+                    "data": Follow(source.uid, "displayed"),
+                    "target": Follow(target.uid, "displayed"),
+                },
+                placement="detach",
+                make_window=lambda data: itool(data, manager=False, execute=False),
+                output_name="interpolated",
+            )
+            target = manager._node_for_target(uid)
+        select_tools(manager, [3])
+        manager._update_info()
+        spec = target.provenance_spec
+        tree = manager.metadata_derivation_list
+        (row_index,) = [
+            index
+            for index, item in enumerate(metadata_items(tree))
+            if (
+                row := item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+            )
+            and row.edit_ref is not None
+            and not row.script_input_path
+            and isinstance(
+                spec._operation_for_ref(row.edit_ref), InterpolationFromInputOperation
+            )
+        ]
+        select_metadata_rows(manager, [row_index])
+        manager._copy_selected_derivation_code()
+        payload_bytes = bytes(
+            QtWidgets.QApplication.clipboard().mimeData().data(mime_type)
+        )
+        assert payload_bytes
+
+    with manager_context() as receiver:
+        receiver._workspace_controller.local_code_edit = _authorize_local_edit
+        index = receiver.add_imagetool(
+            itool(destination, manager=False, execute=False), show=False
+        )
+        select_tools(receiver, [index])
+        receiver._update_info()
+        mime = QtCore.QMimeData()
+        mime.setData(mime_type, payload_bytes)
+        QtWidgets.QApplication.clipboard().setMimeData(mime)
+
+        def fail_paste(_title, error, **kwargs):
+            raise error
+
+        monkeypatch.setattr(
+            receiver._provenance_edit_controller, "_show_failed", fail_paste
+        )
+        receiver._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(
+            receiver._node_for_target(index).current_source_data(),
+            destination.interp(x=grid.x),
+        )
+
+
 def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
     monkeypatch: pytest.MonkeyPatch,
     manager_context: Callable[
@@ -2000,7 +2899,7 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
         [0.0, 0.05, -0.05], dims="x", coords={"x": data.x}, name="offsets"
     )
     primary_spec = script(
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
         start_label="Use sample data",
         seed_code="prepared = sample",
         active_name="prepared",
@@ -2037,15 +2936,13 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             provenance_spec=auxiliary_spec,
         )
         auxiliary_node = manager._node_for_target(auxiliary)
-        bound_spec = manager._multi_input_operation_provenance(
+        bound_spec = _legacy_two_input_spec(
+            manager,
             (primary, auxiliary),
-            operation=ShiftFromInputOperation(along="eV", negate=False),
+            ShiftFromInputOperation(along="eV", negate=False),
             active_name="shifted",
-            start_label="Shift sample data",
             data_role="source",
             input_names=("prepared", "correction"),
-            primary_input="prepared",
-            input_bindings={"shift": "correction"},
         )
         captured_revision = auxiliary_node.current_revision_id
         assert captured_revision is not None
@@ -2083,9 +2980,9 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             ((), {"prepared": prepared, "correction": correction}, "shifted", expected),
         ):
             rows = []
-            for index in range(manager.metadata_derivation_list.conceptual_count()):
-                item = manager.metadata_derivation_list.conceptual_item(index)
-                assert item is not None
+            for index, item in enumerate(
+                metadata_items(manager.metadata_derivation_list)
+            ):
                 row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
                 if (
                     isinstance(row, _ProvenanceDisplayRow)
@@ -2117,10 +3014,11 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             clipboard.mimeData()
         )
         assert payload is not None
-        assert payload.primary_input == "prepared"
+        assert payload.spec.replay_primary_input == "prepared"
         assert payload.steps[0].input_bindings == {"shift": "correction"}
-        assert payload.script_inputs[0].revision_id == captured_revision
-        assert not payload.script_inputs[0].follow_source
+        inputs = {item.name: item for item in payload.spec.replay_inputs}
+        assert inputs["correction"].revision_id == captured_revision
+        assert not inputs["correction"].follow_source
 
         select_metadata_rows(manager, separate_branch_rows)
         separate_code = manager._selected_derivation_code()
@@ -2180,7 +3078,7 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
     correction = xr.DataArray(
         [0.0, 0.25, -0.25], dims="x", coords={"x": data.x}, name="offsets"
     )
-    average = AverageOperation(dims=("z",))
+    average = QSelAggregationOperation(dims=("z",))
     average_step: ToolProvenanceOperation = average
     if script_steps:
         average_step = ScriptCodeOperation(
@@ -2284,9 +3182,7 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         select_tools(manager, [source])
         manager._update_info()
         rows = []
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -2312,7 +3208,7 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         assert [operation.model_dump_json() for operation in payload.operations] == [
             operation.model_dump_json() for operation in (*operations, outer_operation)
         ]
-        assert payload.active_name == active_name
+        assert payload.spec.active_name == active_name
         selected_spec = payload.spec
         assert [
             operation.model_dump_json() for operation in selected_spec.operations
@@ -2328,13 +3224,17 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
                 primary_input.provenance_spec
             )
             assert selected_spec.operations == (operation,)
+        extra_inputs = {
+            item.name: item
+            for item in payload.spec.replay_inputs
+            if item.name != payload.spec.replay_primary_input
+        }
         if alias_seed:
-            assert payload.script_inputs == ()
+            assert not extra_inputs
         else:
             bound_name = payload.steps[-1].input_bindings["shift"]
-            assert len(payload.script_inputs) == 1
-            captured_input = payload.script_inputs[0]
-            assert captured_input.name == bound_name
+            assert extra_inputs.keys() == {bound_name}
+            captured_input = extra_inputs[bound_name]
             assert captured_input.revision_id == correction_revision
             assert not captured_input.follow_source
 
@@ -2441,9 +3341,7 @@ def test_manager_copied_branches_keep_display_order(
         select_tools(manager, [source])
         manager._update_info()
         rows = []
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -2531,9 +3429,7 @@ def test_manager_copied_nested_scopes_preserve_outputs_across_generated_aliases(
         select_tools(manager, [source_index])
         manager._update_info()
         rows = []
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -2601,9 +3497,9 @@ def test_manager_copied_nested_scopes_publish_swapped_inputs_together(
         select_tools(manager, [index])
         manager._update_info()
         rows = []
-        for row_index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(row_index)
-            assert item is not None
+        for row_index, item in enumerate(
+            metadata_items(manager.metadata_derivation_list)
+        ):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -2666,9 +3562,9 @@ def test_manager_copied_bound_operation_runs_selected_input_history_first(
         select_tools(manager, [index])
         manager._update_info()
         rows = []
-        for row_index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(row_index)
-            assert item is not None
+        for row_index, item in enumerate(
+            metadata_items(manager.metadata_derivation_list)
+        ):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if (
                 isinstance(row, _ProvenanceDisplayRow)
@@ -2743,9 +3639,7 @@ def test_manager_copied_auxiliary_precedes_reused_bound_input(
         manager._update_info()
         rows = []
         auxiliary_selected = False
-        for index in range(manager.metadata_derivation_list.conceptual_count()):
-            item = manager.metadata_derivation_list.conceptual_item(index)
-            assert item is not None
+        for index, item in enumerate(metadata_items(manager.metadata_derivation_list)):
             row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
             if not isinstance(row, _ProvenanceDisplayRow) or row.replay_ref is None:
                 continue
@@ -2844,7 +3738,7 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
 
         before_data = tool.slicer_area._data.copy(deep=True)
         before_spec = node.provenance_spec
-        with pytest.raises(ReplayGraphError, match="no portable recorded provenance"):
+        with pytest.raises(ValueError, match="no portable recorded provenance"):
             manager._provenance_edit_controller._paste_steps_into_node(
                 node,
                 script(
@@ -2875,7 +3769,7 @@ def test_manager_paste_structured_provenance_steps_into_selected_imagetools(
 ) -> None:
     operations = (
         AssignAttrsOperation(attrs={"copied": "yes"}),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
     )
     source_spec = full_data(*operations)
     dest_data_a = _provenance_paste_test_data("dest_a") + 100.0
@@ -3059,7 +3953,6 @@ def test_manager_paste_steps_starts_from_public_target_data(
         name="scan",
     )
     operations: tuple[ToolProvenanceOperation, ...]
-    displayed_expected: xr.DataArray
     if case == "nonuniform_attr":
         operations = (AssignAttrsOperation(attrs={"sample": "reference"}),)
         expected = operations[0].apply(data)
@@ -3083,7 +3976,6 @@ def test_manager_paste_steps_starts_from_public_target_data(
         data = data.expand_dims(a=[1.0], b=[2.0], c=[3.0])
         operations = (AssignAttrsOperation(attrs={"sample": "reference"}),)
         expected = operations[0].apply(data)
-    displayed_expected = expected.transpose(*data.dims, transpose_coords=True)
 
     with manager_context() as manager:
         tool = itool(data.copy(deep=True), manager=False, execute=False)
@@ -3105,7 +3997,8 @@ def test_manager_paste_steps_starts_from_public_target_data(
         )
 
         xr.testing.assert_identical(tool.slicer_area._data, expected)
-        xr.testing.assert_identical(tool.slicer_area.displayed_data, displayed_expected)
+        # A pasted transpose sets the calculation layout just as a live transpose does.
+        xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
         xr.testing.assert_identical(node.current_public_data(), expected)
         assert isinstance(node.info_text, str)
 
@@ -3186,7 +4079,7 @@ def test_manager_paste_structured_provenance_steps_reports_partial_failures(
 ) -> None:
     operations = (
         AssignAttrsOperation(attrs={"copied": "yes"}),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
     )
     source_spec = full_data(*operations)
     good_data = _provenance_paste_test_data("good") + 100.0
@@ -3250,13 +4143,10 @@ def test_manager_paste_structured_provenance_steps_reports_partial_failures(
         assert reports[0][1][0][0] == manager._tool_graph.root_wrappers[bad_index].uid
 
 
+@pytest.mark.parametrize("whole", [False, True], ids=["partial", "whole"])
 def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
-    qtbot,
-    anglemap,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+    anglemap, manager_context, whole
+):
     source_base = anglemap.qsel(eV=-0.1).copy(deep=True)
     source_operations = stamp_operation_group(
         (
@@ -3270,142 +4160,69 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
     source_data = source_spec.apply(source_base)
     dest_base = source_base.copy(deep=True)
     dest_base.values = dest_base.values + 100.0
-    expected = source_spec.apply(dest_base)
-    child_base_spec = full_data()
-
     with manager_context() as manager:
-        source_tool = itool(source_data, manager=False, execute=False)
-        assert isinstance(source_tool, erlab.interactive.imagetool.ImageTool)
         source_index = manager.add_imagetool(
-            source_tool,
-            show=False,
-            provenance_spec=source_spec,
+            _history_window(source_data), show=False, provenance_spec=source_spec
         )
-        parent_tool = itool(dest_base, manager=False, execute=False)
-        assert isinstance(parent_tool, erlab.interactive.imagetool.ImageTool)
-        parent_index = manager.add_imagetool(parent_tool, show=False)
-        child_tool = itool(dest_base, manager=False, execute=False)
-        assert isinstance(child_tool, erlab.interactive.imagetool.ImageTool)
-        child_uid = manager.add_imagetool_child(
-            child_tool,
-            parent_index,
-            show=False,
-            source_spec=child_base_spec,
+        parent = manager.add_imagetool(_history_window(dest_base), show=False)
+        uid = manager.add_imagetool_child(
+            _history_window(dest_base), parent, show=False, source_spec=full_data()
         )
-        partial_child_tool = itool(dest_base, manager=False, execute=False)
-        assert isinstance(partial_child_tool, erlab.interactive.imagetool.ImageTool)
-        partial_child_uid = manager.add_imagetool_child(
-            partial_child_tool,
-            parent_index,
-            show=False,
-            source_spec=child_base_spec,
-        )
-
         clipboard = QtWidgets.QApplication.clipboard()
         clipboard.clear()
-        manager.tree_view.clearSelection()
         select_tools(manager, [source_index])
         manager._update_info()
-
-        select_metadata_rows(manager, [1, 2])
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
-        partial_payload = manager_details_panel._provenance_step_clipboard_payload(
-            clipboard.mimeData()
-        )
-        assert partial_payload is not None
-        partial_operations = partial_payload.operations
-        assert [operation.op for operation in partial_operations] == [
-            "kspace_work_function",
-            "kspace_set_normal",
-        ]
-        assert all(operation.group is None for operation in partial_operations)
-        assert not partial_payload.contains_script
-
-        manager.tree_view.clearSelection()
-        select_child_tool(manager, partial_child_uid)
-        manager._update_info(uid=partial_child_uid)
-        manager._paste_provenance_steps_from_clipboard()
-        partial_node = manager._child_node(partial_child_uid)
-        assert partial_node.displayed_source_spec is not None
-        assert partial_node.displayed_source_spec.operations == partial_operations
-        manager._update_info(uid=partial_child_uid)
-        for row_index in (1, 2):
-            row_item = manager.metadata_derivation_list.item(row_index)
-            assert row_item is not None
-            row = row_item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
-            assert isinstance(row, _ProvenanceDisplayRow)
-            editable, reason = manager._provenance_edit_controller.can_edit_row(row)
-            assert not editable
-            assert "complete editable momentum-conversion group" in reason
-            assert "`Set normal emission`" in reason
-            assert "`Convert to momentum`" in reason
-
-        manager.tree_view.clearSelection()
-        select_tools(manager, [source_index])
-        manager._update_info()
-        select_metadata_rows(manager, [1, 2, 3])
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
-
+        select_metadata_rows(manager, [1, 2, 3] if whole else [1, 2])
+        manager._copy_selected_derivation_code()
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
         )
         assert payload is not None
-        assert payload.operations == source_operations
-        assert not payload.contains_script
+        expected = (
+            source_operations
+            if whole
+            else strip_operation_groups(source_operations[:2])
+        )
+        assert payload.operations == expected
 
         manager.tree_view.clearSelection()
-        select_child_tool(manager, child_uid)
-        manager._update_info(uid=child_uid)
+        select_child_tool(manager, uid)
+        manager._update_info(uid=uid)
         manager._paste_provenance_steps_from_clipboard()
 
-        xr.testing.assert_allclose(child_tool.slicer_area._data, expected)
-        child_node = manager._child_node(child_uid)
-        assert child_node.displayed_source_spec is not None
-        pasted_operations = child_node.displayed_source_spec.operations
-        assert strip_operation_groups(pasted_operations) == strip_operation_groups(
-            source_operations
-        )
-        assert operation_group_range(
-            pasted_operations,
-            0,
-            kind=_kspace_conversion.KSPACE_CONVERSION_GROUP_KIND,
-        ) == (0, len(pasted_operations))
-        source_group_ids = {
-            operation.group.id for operation in source_operations if operation.group
-        }
-        pasted_group_ids = {
-            operation.group.id for operation in pasted_operations if operation.group
-        }
-        assert len(pasted_group_ids) == 1
-        assert pasted_group_ids.isdisjoint(source_group_ids)
+        node = manager._child_node(uid)
+        graph = manager._operations.graph
+        assert graph.followed_entries(uid) == {manager._node_for_target(parent).uid}
+        _, *history = graph.recorded_lineage(graph.current_revision(uid))
+        pasted = tuple(step.producer.operation for step in history)
+        if whole:
+            xr.testing.assert_allclose(
+                node.current_source_data(), source_spec.apply(dest_base)
+            )
+            assert strip_operation_groups(pasted) == strip_operation_groups(expected)
+            assert operation_group_range(
+                pasted, 0, kind=_kspace_conversion.KSPACE_CONVERSION_GROUP_KIND
+            ) == (0, len(pasted))
+            assert pasted[0].group.id != expected[0].group.id
+        else:
+            assert pasted == expected
 
-        manager.tree_view.clearSelection()
-        select_child_tool(manager, child_uid)
-        manager._update_info(uid=child_uid)
-        for row_index in (1, 2, 3):
-            row_item = manager.metadata_derivation_list.item(row_index)
-            assert row_item is not None
-            row = row_item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
-            assert isinstance(row, _ProvenanceDisplayRow)
+        rows = [row for row in node.derivation_display_rows if row.application_id]
+        assert len(rows) == len(expected)
+        for row in rows:
             editable, reason = manager._provenance_edit_controller.can_edit_row(row)
-            assert editable, reason
+            assert editable == whole, reason
+            if not whole:
+                assert "complete editable momentum-conversion group" in reason
+                assert "`Set normal emission`" in reason
+                assert "`Convert to momentum`" in reason
 
 
 def test_manager_paste_structured_steps_preserves_source_binding(
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+    qtbot, manager_context
+):
     parent_data = _provenance_paste_test_data("parent")
-    copied_operation = AverageOperation(dims=("z",))
+    copied_operation = QSelAggregationOperation(dims=("z",))
     source_spec = full_data(copied_operation)
     source_data = source_spec.apply(parent_data)
     child_base_spec = full_data(AssignAttrsOperation(attrs={"child": "bound"}))
@@ -3427,8 +4244,6 @@ def test_manager_paste_structured_steps_preserves_source_binding(
         child_node = manager._child_node(child_uid)
         filter_operation = GaussianFilterOperation(sigma={"z": 1.0})
         child_tool.slicer_area.apply_filter_operation(filter_operation)
-        displayed_child_source = child_node.displayed_source_spec
-        assert displayed_child_source is not None
         source_tool = itool(source_data, manager=False, execute=False)
         assert isinstance(source_tool, erlab.interactive.imagetool.ImageTool)
         source_index = manager.add_imagetool(
@@ -3448,18 +4263,30 @@ def test_manager_paste_structured_steps_preserves_source_binding(
         manager._update_info()
         manager._paste_provenance_steps_from_clipboard()
 
-        child_node = manager._child_node(child_uid)
-        assert (
-            child_node.parent_uid == manager._tool_graph.root_wrappers[parent_index].uid
-        )
-        assert child_node.source_auto_update is True
-        expected_source_spec = displayed_child_source.append_replacement_operations(
-            copied_operation
-        )
-        assert child_node.source_spec == expected_source_spec
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {
+            manager._node_for_target(parent_index).uid
+        }
+        assert child_node.source_auto_update
+        assert not child_node.has_source_binding
         assert child_tool.slicer_area._accepted_filter_provenance_operation is None
-        expected = child_node.source_spec.apply(parent_data)
-        xr.testing.assert_identical(child_tool.slicer_area._data, expected)
+        _, *steps = graph.recorded_lineage(graph.current_revision(child_uid))
+        assert [step.producer.operation for step in steps] == [
+            *child_base_spec.operations,
+            filter_operation,
+            copied_operation,
+        ]
+
+        def expected(data):
+            return copied_operation.apply(
+                filter_operation.apply(child_base_spec.apply(data))
+            )
+
+        xr.testing.assert_identical(child_tool.slicer_area._data, expected(parent_data))
+        updated = parent_data**2
+        parent_tool.slicer_area.replace_source_data(updated)
+        qtbot.wait_until(lambda: child_node.source_state == "fresh")
+        xr.testing.assert_identical(child_tool.slicer_area._data, expected(updated))
 
 
 def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
@@ -3478,7 +4305,7 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
             label="Offset data",
             code="result = derived + 2.0",
         ),
-        AverageOperation(dims=("z",)),
+        QSelAggregationOperation(dims=("z",)),
     )
     script_spec = script(
         *script_operations,
@@ -3521,7 +4348,6 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         )
         assert payload is not None
         assert payload.operations == script_operations
-        assert payload.contains_script
         copied = _exec_generated_code(
             QtWidgets.QApplication.clipboard().text(), {"data": data}
         )
@@ -3541,7 +4367,7 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         xr.testing.assert_identical(child_tool.slicer_area._data, expected)
         assert child_node.source_spec is None
         assert child_node.source_auto_update is False
-        pasted_code = child_node.displayed_provenance_spec.derivation_code()
+        pasted_code = child_node.displayed_provenance_spec.display_code()
         assert pasted_code is not None
         replay_namespace = _exec_generated_code(
             pasted_code,
@@ -3695,12 +4521,9 @@ def test_manager_paste_script_steps_replays_from_current_output_name(
         assert primary.provenance_spec is not None
         destination_spec = ToolProvenanceSpec.model_validate(primary.provenance_spec)
         assert destination_spec.operations == dest_base_spec.operations
-        assert [
-            binding.model_dump(mode="json")
-            for binding in pasted_spec.script_context_bindings
-        ] == [{"operation_index": 0, "names": ["derived"]}]
+        assert pasted_spec.steps[0].context_names == ("derived",)
 
-        code = dest_node.displayed_provenance_spec.derivation_code()
+        code = dest_node.displayed_provenance_spec.display_code()
         assert code is not None
         assert "Start from current ImageTool data" not in code
         assert "derived = derived" not in code
@@ -3750,17 +4573,15 @@ def test_manager_divide_by_coord_child_refresh_and_code(
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
         child_uid = parent._childtool_indices[0]
-        child_node = manager._child_node(child_uid)
         child_tool = manager.get_imagetool(child_uid)
 
         expected = (data / data.mesh_current).rename("scan")
-        xr.testing.assert_identical(child_tool.slicer_area._data, expected)
-        assert child_node.source_spec is not None
-        operations = [
-            op for op in child_node.source_spec.operations if op.op == "divide_by_coord"
-        ]
-        assert len(operations) == 1
-        assert operations[0].coord_name == "mesh_current"
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        assert graph.entry(child_uid).recipe.operation == DivideByCoordOperation(
+            coord_name="mesh_current"
+        )
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)
@@ -3769,43 +4590,39 @@ def test_manager_divide_by_coord_child_refresh_and_code(
         assert any("Divide by Coordinate" in line for line in derivation)
 
         copied: list[str] = []
-        monkeypatch.setattr(
-            erlab.interactive.utils,
-            "copy_to_clipboard",
-            lambda text: copied.append(text) or text,
-        )
-        monkeypatch.setattr(
-            manager,
-            "_prompt_replay_input_name",
-            lambda _node: "source_data",
-        )
+        inputs = {}
+
+        def checkpoint(key, _reserved):
+            inputs["source_data"] = ToolsNamespace(manager).checkpoint(key)
+            return "source_data"
+
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
         trigger_menu_action(menu, manager._metadata_copy_full_action)
 
-        namespace = _exec_generated_code(
-            copied[-1], {"source_data": data.copy(deep=True)}
-        )
-        xr.testing.assert_identical(
-            namespace["derived"].rename(None), expected.rename(None)
-        )
+        namespace = _exec_generated_code(copied.pop(), inputs)
+        xr.testing.assert_identical(namespace["divided"], expected)
 
-        updated = data.copy(deep=True)
-        updated.data = np.asarray(updated.data) * 2
+        updated = (data * 2).assign_coords(mesh_current=("x", [4.0, 2.0, 1.0]))
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
+        assert graph.is_stale(child_uid)
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        manager.refresh_revision_button.click()
+        assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            (updated / updated.mesh_current).rename(None),
+            child_tool.slicer_area.displayed_data,
+            (updated / updated.mesh_current).rename("scan"),
         )
 
 
 def test_manager_affine_coord_child_refreshes_from_formula(
     qtbot,
     accept_dialog,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -3813,7 +4630,7 @@ def test_manager_affine_coord_child_refreshes_from_formula(
     data = xr.DataArray(
         np.arange(12, dtype=float).reshape((3, 4)),
         dims=["x", "y"],
-        coords={"x": np.arange(3), "y": np.arange(4)},
+        coords={"x": np.arange(3), "y": ("y", [0.0, 0.2, 1.0, 3.0], {"units": "eV"})},
         name="scan",
     )
 
@@ -3825,6 +4642,7 @@ def test_manager_affine_coord_child_refreshes_from_formula(
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         parent_tool = manager.get_imagetool(0)
+        assert parent_tool.slicer_area.data.dims == ("x", "y_idx")
 
         def _nest_affine(dialog) -> None:
             set_transform_launch_mode(dialog, "nest")
@@ -3839,33 +4657,42 @@ def test_manager_affine_coord_child_refreshes_from_formula(
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
         child_uid = parent._childtool_indices[0]
         child_node = manager._child_node(child_uid)
-        child_tool = manager.get_imagetool(child_uid)
-
-        operation = AffineCoordOperation(
-            coord_name="y",
-            scale=2.0,
-            offset=0.5,
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        assert graph.entry(child_uid).recipe.operation == AffineCoordOperation(
+            coord_name="y", scale=2.0, offset=0.5
         )
-        expected = operation.apply(data).rename("scan")
-        xr.testing.assert_identical(child_tool.slicer_area._data, expected)
 
-        assert child_node.source_spec is not None
-        operations = [
-            op for op in child_node.source_spec.operations if op.op == "affine_coord"
-        ]
-        assert len(operations) == 1
-        assert operations[0] == operation
+        copied = []
+        namespace = {}
 
-        updated = data.assign_coords(y=np.arange(4, dtype=float) + 10.0)
+        def checkpoint(key, _reserved):
+            namespace["source_data"] = ToolsNamespace(manager).checkpoint(key)
+            return "source_data"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._set_metadata_node(child_node)
+
+        def check_result(scan):
+            expected = scan.assign_coords(y=scan.y.copy(data=2.0 * scan.y.values + 0.5))
+            xr.testing.assert_identical(child_node.slicer_area.displayed_data, expected)
+            manager._copy_full_derivation_code()
+            code = copied.pop()
+            assert "y_idx" not in code
+            replayed = _exec_generated_code(code, namespace)["edited"]
+            xr.testing.assert_identical(replayed, expected)
+
+        check_result(data)
+        updated = data.assign_coords(y=data.y.copy(data=data.y.values + 10.0))
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
-        xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            operation.apply(updated).rename(None),
-        )
+        assert graph.is_stale(child_uid)
+        check_result(data)
+        manager.refresh_revision_button.click()
+        assert not graph.is_stale(child_uid)
+        check_result(updated)
 
 
 def test_manager_assign_attrs_child_refreshes_from_operation(
@@ -3913,26 +4740,25 @@ def test_manager_assign_attrs_child_refreshes_from_operation(
         parent = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent._childtool_indices) == 1, timeout=5000)
         child_uid = parent._childtool_indices[0]
-        child_node = manager._child_node(child_uid)
         child_tool = manager.get_imagetool(child_uid)
 
-        operation = AssignAttrsOperation(attrs={"source": "new", "flag": True})
-        expected = operation.apply(data).rename("scan")
-        xr.testing.assert_identical(child_tool.slicer_area._data, expected)
-
-        assert child_node.source_spec is not None
-        operations = [
-            op for op in child_node.source_spec.operations if op.op == "assign_attrs"
-        ]
-        assert operations == [operation]
+        attrs = {"source": "new", "flag": True}
+        expected = data.assign_attrs(attrs)
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        graph = manager._operations.graph
+        assert graph.followed_entries(child_uid) == {parent.uid}
+        assert graph.entry(child_uid).recipe.operation == AssignAttrsOperation(
+            attrs=attrs
+        )
 
         updated = data.assign_attrs(source="updated", count=2)
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated)
 
-        qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
-        assert child_node._update_from_parent_source() is True
+        assert graph.is_stale(child_uid)
+        xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
+        graph.refresh(child_uid)
+        assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
-            child_tool.slicer_area._data.rename(None),
-            operation.apply(updated).rename(None),
+            child_tool.slicer_area.displayed_data, updated.assign_attrs(attrs)
         )

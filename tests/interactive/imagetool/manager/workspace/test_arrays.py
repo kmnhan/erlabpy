@@ -1292,19 +1292,23 @@ def test_workspace_file_manager_serialization_pins_exact_payload(tmp_path) -> No
             path,
             group_path="/legacy",
         )
-        assert store.serialized_object_ids == set()
+        assert store.serialized_reader_pin_snapshot().empty
         state = manager.__getstate__()
         legacy_manager.__getstate__()
-        assert store.serialized_object_ids == {"payload"}
-        assert store.serialized_legacy_group_paths == {"/legacy"}
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.object_ids == {"payload"}
+        assert pins.legacy_group_paths == {"/legacy"}
 
-        store.clear_serialized_reader_pins()
+        store.release_serialized_reader_pins(pins)
         forwarded_manager = workspace_arrays.WorkspaceFileManager.__new__(
             workspace_arrays.WorkspaceFileManager
         )
         forwarded_manager.__setstate__(state)
         forwarded_manager.__getstate__()
-        assert store.serialized_object_ids == {"payload"}
+        forwarded = store.serialized_reader_pin_snapshot()
+        assert forwarded.object_ids == {"payload"}
+        assert not forwarded.legacy_group_paths
+        store.release_serialized_reader_pins(forwarded)
         del manager, legacy_manager
         gc.collect()
 
@@ -1323,8 +1327,9 @@ def test_detached_workspace_file_manager_serialization_pins_legacy_group(
     manager.__getstate__()
 
     with workspace_store.WorkspaceStore(path) as store:
-        assert store.serialized_legacy_group_paths == {"/legacy"}
-        store.clear_serialized_reader_pins()
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.legacy_group_paths == {"/legacy"}
+        store.release_serialized_reader_pins(pins)
     manager.close()
 
 
@@ -1384,11 +1389,13 @@ def test_workspace_dask_tokenization_pins_only_serialized_graph(tmp_path) -> Non
             chunks={},
         )
         try:
-            assert store.serialized_object_ids == set()
+            assert store.serialized_reader_pin_snapshot().empty
             pickle.dumps(
                 opened[_persistence_constants.ITOOL_DATA_NAME].data.__dask_graph__()
             )
-            assert store.serialized_object_ids == {object_id}
+            pins = store.serialized_reader_pin_snapshot()
+            assert pins.object_ids == {object_id}
+            store.release_serialized_reader_pins(pins)
         finally:
             opened.close()
 
@@ -1487,7 +1494,7 @@ def test_workspace_root_attrs_require_valid_generation(tmp_path) -> None:
         h5_file.attrs["imagetool_workspace_schema_version"] = 5
 
     with pytest.raises(ValueError, match="no committed generation"):
-        workspace_arrays._read_workspace_root_attrs_h5py(path)
+        workspace_arrays._read_workspace_header(path)
 
     with h5py.File(path, "r+") as h5_file:
         generations = h5_file.create_group(
@@ -1496,7 +1503,7 @@ def test_workspace_root_attrs_require_valid_generation(tmp_path) -> None:
         generations.create_group("invalid-name")
         generations.create_group("00000000000000000001")
     with pytest.raises(ValueError, match="no valid committed generation"):
-        workspace_arrays._read_workspace_root_attrs_h5py(path)
+        workspace_arrays._read_workspace_header(path)
 
 
 @pytest.mark.parametrize("cache", [None, False])
@@ -1624,7 +1631,7 @@ def test_workspace_h5py_attrs_and_root_validation(tmp_path) -> None:
         pass
 
     with pytest.raises(ValueError, match="Not a valid workspace file"):
-        workspace_arrays._read_workspace_root_attrs_h5py(fname)
+        workspace_arrays._read_workspace_header(fname)
 
 
 def test_workspace_h5py_attrs_excludes_values_before_reading(

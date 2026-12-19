@@ -17,9 +17,11 @@ import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._loading as workspace_loading
+from erlab._provenance import ProvenanceGraph
+from erlab._provenance._document import GraphDocument
+from erlab._provenance._model import ScriptInput, script
 from erlab.extensions._models import _script_name_key
 from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._model import ScriptInput, script
 from tests.interactive.imagetool.manager.workspace._support import (
     _workspace_test_file_spec,
 )
@@ -949,10 +951,15 @@ def test_imagetool_private_coord_serialization_edge_cases() -> None:
             data_name: ("x", np.arange(2.0)),
             f"{private_prefix}0": ("x", np.arange(2.0) + 10.0),
         },
-        coords={"x": np.arange(2.0), "Fake Motor": ("x", np.arange(2.0) + 20.0)},
+        coords={
+            "x": np.arange(2.0),
+            "Fake Motor": ("x", np.arange(2.0) + 20.0),
+            "Other Motor": ("y", np.arange(3.0)),
+        },
     )
     encoded = imagetool_serialization.encode_private_coords(ds)
 
+    xr.testing.assert_identical(encoded.coords["Other Motor"], ds.coords["Other Motor"])
     assert imagetool_serialization.private_coord_variable_names(encoded) == (
         f"{private_prefix}1",
     )
@@ -1264,6 +1271,7 @@ def test_workspace_attr_typed_encoding_roundtrips_safe_values(caplog) -> None:
 
 def test_workspace_metadata_helpers_cover_invalid_payloads() -> None:
     manifest = workspace_format._workspace_manifest_payload(
+        document=GraphDocument.capture(ProvenanceGraph()),
         root_order=["1"],
         nodes=[{"path": "1"}],
         erlab_version="test",
@@ -1328,6 +1336,19 @@ def test_workspace_embedded_script_entry_uses_exact_filename_and_hash() -> None:
             source_hash=source_hash,
             object_id="extension-source-wrong",
         )
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning:erlab")
+def test_workspace_schema_from_single_value_hdf5_attribute(tmp_path) -> None:
+    path = tmp_path / "schema-3.itws"
+    key = "imagetool_workspace_schema_version"
+    with h5py.File(path, "w") as h5_file:
+        # The 3.21 writer used h5netcdf, which can store a scalar as an array.
+        h5_file.attrs[key] = np.array([3])
+
+    assert workspace_arrays._read_workspace_metadata(path) == (3, None)
+    with pytest.raises(ValueError, match="schema version"):
+        workspace_format._workspace_file_metadata_from_attrs({key: np.array([3, 7])})
 
 
 def test_workspace_immutable_generation_helpers_filter_invalid_manifest_entries() -> (

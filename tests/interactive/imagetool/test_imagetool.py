@@ -5,6 +5,7 @@ import gc
 import json
 import logging
 import pathlib
+import sys
 import tempfile
 import types
 import typing
@@ -22,9 +23,9 @@ from numpy.testing import assert_almost_equal
 from qtpy import QtCore, QtGui, QtTest, QtWidgets
 
 import erlab
+import erlab._provenance._files as imagetool_load_source
 import erlab.interactive.imagetool._highdim as imagetool_highdim
 import erlab.interactive.imagetool._itool as itool_mod
-import erlab.interactive.imagetool._load_source as imagetool_load_source
 import erlab.interactive.imagetool._mainwindow as imagetool_mainwindow
 import erlab.interactive.imagetool._provenance._execution as provenance_execution
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
@@ -32,57 +33,27 @@ import erlab.interactive.imagetool.manager._server as imagetool_manager_server
 import erlab.interactive.imagetool.viewer as imagetool_viewer
 import erlab.interactive.imagetool.viewer_linking as imagetool_viewer_linking
 import erlab.interactive.imagetool.viewer_state as imagetool_viewer_state
-from erlab.interactive import _persistence_constants
-from erlab.interactive._code_trust import (
-    issue_complete_execution_capability,
-    new_document_trust,
-)
-from erlab.interactive._figurecomposer import (
-    FigureDataSelectionState,
-    FigureOperationKind,
-    FigureOperationState,
-)
-from erlab.interactive._figurecomposer._exceptions import (
-    FigureComposerPlotSlicesSelectionError,
-)
-from erlab.interactive._widgets import _Separator
-from erlab.interactive.derivative import DerivativeTool, dtool
-from erlab.interactive.fermiedge import GoldTool, ResolutionTool
-from erlab.interactive.imagetool import ImageTool, itool
-from erlab.interactive.imagetool._figurecomposer_adapter import (
-    _multicursor_variable_key,
-    _norm_updates,
-    _operation_updates,
-    _plain_value,
-    _PlotOperationBuilder,
-    build_figure_composer_operation,
-)
-from erlab.interactive.imagetool._load_source import _register_local_callable_loader
-from erlab.interactive.imagetool._provenance._execution import (
-    replay_file_provenance,
-    replay_script_provenance,
-)
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._files import _register_local_callable_loader
+from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
     FileReplayCall,
     ReplayStage,
     ScriptInput,
     ToolProvenanceOperation,
-    ToolProvenanceSpec,
     compose_display_provenance,
     file_load,
     full_data,
+    parse_tool_provenance_operation,
     script,
     selection,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AffineCoordOperation,
     AssignAttrsOperation,
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
-    AverageOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
     DivideByCoordOperation,
@@ -111,6 +82,35 @@ from erlab.interactive.imagetool._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
+from erlab.interactive import _persistence_constants
+from erlab.interactive._code_trust import (
+    issue_complete_execution_capability,
+    new_document_trust,
+)
+from erlab.interactive._figurecomposer import (
+    FigureDataSelectionState,
+    FigureOperationKind,
+    FigureOperationState,
+)
+from erlab.interactive._figurecomposer._exceptions import (
+    FigureComposerPlotSlicesSelectionError,
+)
+from erlab.interactive._widgets import _Separator
+from erlab.interactive.derivative import DerivativeTool, dtool
+from erlab.interactive.fermiedge import GoldTool, ResolutionTool
+from erlab.interactive.imagetool import ImageTool, itool
+from erlab.interactive.imagetool._figurecomposer_adapter import (
+    _multicursor_variable_key,
+    _norm_updates,
+    _operation_updates,
+    _plain_value,
+    _PlotOperationBuilder,
+    build_figure_composer_operation,
+)
+from erlab.interactive.imagetool._provenance._execution import (
+    replay_file_provenance,
+    replay_script_provenance,
+)
 from erlab.interactive.imagetool._viewer_dialogs import (
     _AssociatedCoordsDialog,
     _CursorColorCoordDialog,
@@ -124,7 +124,6 @@ from erlab.interactive.imagetool.dialogs import (
     AggregateDialog,
     AssignAttrsDialog,
     AssignCoordsDialog,
-    AverageDialog,
     CoarsenDialog,
     CropDialog,
     CropToViewDialog,
@@ -1160,6 +1159,7 @@ def test_itool_dataset_metadata_fields_roundtrip(qtbot, tmp_path: pathlib.Path) 
         "itool_window_state",
         "erlab_version",
         "itool_provenance_spec",
+        "itool_filter_chunks",
     }
     assert ds.attrs["itool_title"] == "saved scan"
     assert ds.attrs["itool_name"] == "scan"
@@ -1181,6 +1181,8 @@ def test_itool_dataset_metadata_fields_roundtrip(qtbot, tmp_path: pathlib.Path) 
         "controls_visible",
         "plotitem_states",
         "filter_operation",
+        "filter_input_dims",
+        "filter_execution",
     }
     assert set(saved_state["color"]) == {
         "cmap",
@@ -1331,6 +1333,7 @@ def test_itool_dataset_metadata_fields_roundtrip(qtbot, tmp_path: pathlib.Path) 
     assert kwargs == {"engine": "h5netcdf"}
     assert selection == FileDataSelection(kind="dataarray")
     assert restored_area.reloadable
+    assert restored_area._recorded_filter == area._recorded_filter
     assert restored_area.state["filter_operation"] == operation.model_dump(mode="json")
     _assert_guideline_state(
         restored_area.main_image,
@@ -1363,6 +1366,8 @@ def test_itool_state_schema_guard() -> None:
         "manual_limits",
         "axis_inversions",
         "filter_operation",
+        "filter_input_dims",
+        "filter_execution",
         "cursor_colors",
         "controls_visible",
         "file_path",
@@ -1591,38 +1596,18 @@ def test_itool_state_spreadsheet_metadata_source_roundtrip(
     win.close()
 
 
-@pytest.mark.parametrize(
-    ("loader", "saved_data", "selection", "expected_selection"),
-    [
-        (
-            xr.load_dataarray,
-            xr.DataArray(
-                np.arange(6, dtype=float).reshape(2, 3),
-                dims=("x", "y"),
-                name="signal",
-            ),
-            FileDataSelection(kind="dataarray"),
-            FileDataSelection(kind="dataarray"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("loader", [xr.load_dataarray, xr.open_dataarray])
+@pytest.mark.parametrize("index", [0, 1])
 @pytest.mark.parametrize("with_saved_provenance", [False, True])
 def test_itool_legacy_file_selection_restore_recovers_provenance(
-    qtbot,
-    tmp_path: pathlib.Path,
-    loader,
-    saved_data: xr.DataArray | xr.Dataset,
-    selection: FileDataSelection,
-    expected_selection: FileDataSelection,
-    with_saved_provenance: bool,
+    qtbot, tmp_path: pathlib.Path, loader, index, with_saved_provenance, monkeypatch
 ) -> None:
     file_path = tmp_path / "legacy-selection.h5"
-    saved_data.to_netcdf(file_path, engine="h5netcdf")
-    displayed = (
-        saved_data
-        if isinstance(saved_data, xr.DataArray)
-        else saved_data[selection.value]
+    displayed = xr.DataArray(
+        np.arange(6, dtype=float).reshape(2, 3), dims=("x", "y"), name="signal"
     )
+    displayed.to_netcdf(file_path, engine="h5netcdf")
+    selection = FileDataSelection(kind="dataarray")
     win = ImageTool(
         displayed,
         file_path=file_path,
@@ -1631,17 +1616,17 @@ def test_itool_legacy_file_selection_restore_recovers_provenance(
     qtbot.addWidget(win)
     serialized = win.to_dataset()
     state = json.loads(serialized.attrs["itool_state"])
-    state["load_func"][2] = 0
+    state["load_func"][2] = index
     serialized.attrs["itool_state"] = json.dumps(state)
     if with_saved_provenance:
         provenance_payload = json.loads(serialized.attrs["itool_provenance_spec"])
         provenance_payload["file_load_source"]["replay_call"]["selection"] = {
             "kind": "parsed_index",
-            "value": 0,
+            "value": index,
         }
         provenance_payload["seed_code"] = (
             "derived = erlab.interactive.imagetool.viewer_state._parse_input("
-            f"{loader.__module__}.{loader.__name__}({str(file_path)!r}))[0]"
+            f"{loader.__module__}.{loader.__name__}({str(file_path)!r}))[{index}]"
         )
         provenance_payload["file_load_source"]["load_code"] = provenance_payload[
             "seed_code"
@@ -1653,27 +1638,119 @@ def test_itool_legacy_file_selection_restore_recovers_provenance(
     restored = ImageTool.from_dataset(serialized)
     qtbot.addWidget(restored)
 
-    assert restored.slicer_area._load_func is not None
-    assert restored.slicer_area._load_func[2] == expected_selection
-    assert restored.provenance_spec is not None
-    assert restored.provenance_spec.file_load_source is not None
-    assert restored.provenance_spec.file_load_source.replay_call is not None
-    assert (
-        restored.provenance_spec.file_load_source.replay_call.selection
-        == expected_selection
+    area = restored.slicer_area
+    assert area._load_func is not None
+    expected_selection = (
+        FileDataSelection(kind="parsed_index", value=index) if index else selection
     )
-    code = restored.provenance_spec.display_code()
+    assert area._load_func[2] == expected_selection
+    spec = restored.provenance_spec
+    if not index or with_saved_provenance:
+        assert spec is not None
+        assert spec.file_load_source.replay_call.selection == expected_selection
+    else:
+        assert spec is None
+
+    errors = []
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *_args: errors.append(sys.exception()),
+    )
+    changed = displayed + 100
+    changed.to_netcdf(file_path, engine="h5netcdf")
+    area.reload_act.trigger()
+    assert area._load_func[2] == expected_selection
+    if index:
+        assert len(errors) == 1
+        assert isinstance(errors[0], IndexError)
+        xarray.testing.assert_identical(area._data, displayed)
+        assert restored.provenance_spec == spec
+        return
+
+    assert not errors
+    xarray.testing.assert_identical(area._data, changed)
+    code = spec.display_code()
     assert code is not None
     assert "imagetool" not in code
     namespace: dict[str, typing.Any] = {}
     exec(code, namespace)  # noqa: S102
-    xarray.testing.assert_identical(
-        namespace[restored.provenance_spec.active_name],
-        displayed,
-    )
+    with namespace[spec.active_name] as reloaded:
+        xarray.testing.assert_identical(reloaded, changed)
 
     restored.close()
     win.close()
+
+
+@pytest.mark.parametrize("conflict", ["index", "loader", "path", "kwargs"])
+def test_itool_restoring_a_position_does_not_replace_a_different_origin(
+    qtbot, tmp_path: pathlib.Path, conflict
+) -> None:
+    data = xr.DataArray(np.zeros((2, 3)), dims=("x", "y"), name="scan")
+    window = ImageTool(
+        data,
+        file_path=tmp_path / "scan.h5",
+        load_func=(xr.load_dataarray, {}, FileDataSelection(kind="dataarray")),
+    )
+    qtbot.addWidget(window)
+    serialized = window.to_dataset()
+    state = json.loads(serialized.attrs["itool_state"])
+    state["load_func"][2] = 0
+    serialized.attrs["itool_state"] = json.dumps(state)
+    recipe = json.loads(serialized.attrs["itool_provenance_spec"])
+    source = recipe["file_load_source"]
+    call = source["replay_call"]
+    call["selection"] = {"kind": "parsed_index", "value": int(conflict == "index")}
+    if conflict == "loader":
+        call["target"] = "xarray.load_dataset"
+    elif conflict == "path":
+        source["path"] = str(tmp_path / "other.h5")
+    elif conflict == "kwargs":
+        call["kwargs"] = {"group": "other"}
+    serialized.attrs["itool_provenance_spec"] = json.dumps(recipe)
+
+    restored = ImageTool.from_dataset(serialized)
+    qtbot.addWidget(restored)
+    assert restored.slicer_area._load_func[2].kind == "dataarray"
+    assert restored.provenance_spec.file_load_source.model_dump(mode="json") == source
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_itool_reload_closes_the_reader_if_selection_fails_or_result_closes(
+    qtbot, tmp_path: pathlib.Path, index
+) -> None:
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"), name="scan")
+    path = tmp_path / "reader.h5"
+    data.to_netcdf(path, engine="h5netcdf")
+    closed = []
+
+    def read(path):
+        dataset = xr.open_dataset(path, engine="h5netcdf")
+        close = dataset._close
+
+        def record_close():
+            close()
+            closed.append(path)
+
+        dataset.set_close(record_close)
+        return dataset
+
+    position = FileDataSelection(kind="parsed_index", value=index)
+    window = ImageTool(data, file_path=path, load_func=(read, {}, position))
+    qtbot.addWidget(window)
+    area = window.slicer_area
+    if index:
+        with pytest.raises(IndexError, match="out of range"):
+            area._fetch_for_reload()
+        assert area._load_func[2] == position
+    else:
+        with area._fetch_for_reload() as reloaded:
+            assert not closed
+            xarray.testing.assert_identical(reloaded, data)
+            assert area._load_func[2] == FileDataSelection(
+                kind="dataset_variable", value="scan"
+            )
+    assert closed == [path]
 
 
 def test_itool_restore_does_not_invoke_persisted_legacy_loader(
@@ -1948,7 +2025,7 @@ def test_extension_loader_execution_uses_public_runner(
         lambda path, **kwargs: calls.append((path, kwargs)) or xr.DataArray([1.0]),
     )
 
-    result = provenance_execution._load_file_source_object(source)
+    result = imagetool_load_source._load_file_source_object(source)
 
     xr.testing.assert_identical(result, xr.DataArray([1.0]))
     assert calls[0][0] == source_file
@@ -3820,18 +3897,14 @@ def test_profile_menu_opens_associated_coord_targets(
     profile = win.slicer_area.profiles[0]
     win.slicer_area.array_slicer.twin_coord_names = {"plane", "temp"}
 
-    captured: list[
-        tuple[
-            xr.DataArray,
-            ToolProvenanceSpec,
-            bool,
-        ]
-    ] = []
-
-    def _capture_open(data, source_spec, *, use_parent_colormap):
-        captured.append((data, source_spec, use_parent_colormap))
-
-    monkeypatch.setattr(profile, "_open_data_in_new_window", _capture_open)
+    def check_window(expected):
+        child = win.slicer_area._associated_tools_list[-1]
+        xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
+        assert child.provenance_spec is not None
+        code = child.provenance_spec.display_code()
+        namespace = _exec_generated_code(code, {"data": data})
+        xr.testing.assert_identical(namespace["derived"], expected)
+        child.close()
 
     profile._refresh_associated_coord_menu()
     assert profile._associated_coord_menu is not None
@@ -3850,11 +3923,7 @@ def test_profile_menu_opens_associated_coord_targets(
     )
     assert temp_action.menu() is None
     temp_action.trigger()
-    temp_data, temp_spec, use_parent_colormap = captured[-1]
-    xr.testing.assert_identical(temp_data, data.coords["temp"])
-    assert temp_spec.kind == "public_data"
-    assert temp_spec.operations[-1].op == "select_coord"
-    assert use_parent_colormap is False
+    check_window(data.coords["temp"])
 
     coord_menu = _menu_action_by_data(
         profile._associated_coord_menu, ("associated_coord", "plane")
@@ -3862,18 +3931,29 @@ def test_profile_menu_opens_associated_coord_targets(
     assert coord_menu is not None
 
     _menu_action_by_data(coord_menu, ("associated_coord_full", "plane")).trigger()
-    full_data, full_spec, use_parent_colormap = captured[-1]
-    xr.testing.assert_identical(full_data, data.coords["plane"])
-    assert full_spec.kind == "public_data"
-    assert full_spec.operations[-1].op == "select_coord"
-    assert use_parent_colormap is False
+    check_window(data.coords["plane"])
 
     _menu_action_by_data(coord_menu, ("associated_coord_profile", "plane")).trigger()
-    profile_data, profile_spec, use_parent_colormap = captured[-1]
-    xr.testing.assert_identical(profile_data, data.isel(y=1, z=0).coords["plane"])
-    assert profile_spec.kind == "selection"
-    assert profile_spec.operations[-1].op == "select_coord"
-    assert use_parent_colormap is False
+    check_window(data.isel(y=1, z=0).coords["plane"])
+
+    # The scan can change while the context menu is open.
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *args: warnings.append(args[2])
+    )
+    win.slicer_area.replace_source_data(data.drop_vars("plane"))
+    for displayed in (False, True):
+        profile.open_associated_coord("plane", displayed_profile=displayed)
+    assert len(warnings) == 2
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *args: warnings.append(args[2]),
+    )
+    win.slicer_area.replace_source_data(data.assign_coords(plane=("y", y)))
+    profile.open_associated_coord("plane", displayed_profile=True)
+    assert "plane" in warnings[-1]
+    assert "numeric" in warnings[-1]
     win.close()
 
 
@@ -4529,15 +4609,15 @@ def test_itool_load(qtbot, monkeypatch, move_and_compare_values, accept_dialog) 
         accept_dialog(lambda: win._open_file(native=False), pre_call=_go_to_file)
         move_and_compare_values(qtbot, win, [12.0, 7.0, 6.0, 11.0])
 
-        def _replace_average(dialog: AverageDialog) -> None:
+        def _replace_average(dialog: AggregateDialog) -> None:
             dialog.dim_checks["x"].setChecked(True)
             dialog.launch_mode_combo.setCurrentText("Replace Current")
 
-        accept_dialog(win.mnb._average, pre_call=_replace_average)
+        accept_dialog(win.mnb._aggregate, pre_call=_replace_average)
 
         assert win.provenance_spec is not None
-        entries = win.provenance_spec.display_entries()
-        assert entries[0].label == "Load data from file 'data.h5'"
+        rows = win.provenance_spec.display_rows()
+        assert rows[0].entry.label == "Load data from file 'data.h5'"
         assert any(op.op == "qsel_aggregate" for op in win.provenance_spec.operations)
 
         display_code = win.provenance_spec.display_code()
@@ -4556,13 +4636,13 @@ def test_itool_load(qtbot, monkeypatch, move_and_compare_values, accept_dialog) 
         updated = data + 100
         updated.to_netcdf(filename, engine="h5netcdf")
 
-        def _fail_derivation_code(self) -> str | None:
+        def _fail_display_code(self, *, parent_data=None) -> str | None:
             raise AssertionError("provenance reload must not execute generated code")
 
         monkeypatch.setattr(
             type(win.provenance_spec),
-            "derivation_code",
-            _fail_derivation_code,
+            "display_code",
+            _fail_display_code,
         )
 
         with qtbot.wait_signal(win.slicer_area.sigDataChanged):
@@ -4653,6 +4733,76 @@ def test_itool_file_open_uses_selected_dataset_variable(
         win.slicer_area.reload()
     xr.testing.assert_identical(win.slicer_area.data, updated_second)
 
+    win.close()
+
+
+def test_itool_file_open_and_reload_keep_native_slice_reads(
+    qtbot, monkeypatch, accept_dialog, tmp_path, request
+) -> None:
+    from xarray.backends.h5netcdf_ import H5NetCDFArrayWrapper
+
+    grid = xr.DataArray(
+        np.arange(48.0).reshape(6, 8),
+        dims=("x", "y"),
+        coords={"x": np.arange(6.0), "y": np.arange(8.0)},
+        name="grid",
+    )
+    path = tmp_path / "grid.h5"
+    encoding = {"grid": {"chunksizes": (2, 4)}}
+    grid.to_netcdf(path, engine="h5netcdf", encoding=encoding)
+    menu_filter = "xarray HDF5 Files Chunked (*.h5)"
+    assert erlab.interactive.utils.file_loaders(path)[menu_filter] == (
+        xr.open_dataarray,
+        {"engine": "h5netcdf", "chunks": "auto"},
+    )
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    erlab.interactive.options[option] = 0
+
+    win = itool(np.zeros((2, 2)), manager=False, execute=False)
+    qtbot.addWidget(win)
+
+    def choose(dialog: QtWidgets.QFileDialog) -> None:
+        dialog.setDirectory(str(tmp_path))
+        dialog.selectFile(str(path))
+        dialog.selectNameFilter(menu_filter)
+        focused = dialog.focusWidget()
+        if isinstance(focused, QtWidgets.QLineEdit):
+            focused.setText(path.name)
+
+    accept_dialog(lambda: win._open_file(native=False), pre_call=choose)
+    sizes = []
+    read = H5NetCDFArrayWrapper._getitem
+
+    def track(self, key):
+        result = read(self, key)
+        if self.variable_name == "grid":
+            sizes.append(result.size)
+        return result
+
+    monkeypatch.setattr(H5NetCDFArrayWrapper, "_getitem", track)
+    selected = win.slicer_area.displayed_data.isel(x=1, y=slice(1, 3))
+    xr.testing.assert_identical(selected.compute(), grid.isel(x=1, y=slice(1, 3)))
+    assert sizes == [2]
+
+    updated = (grid + 100).rename("grid")
+    replacement = tmp_path / "changed.nc"
+    updated.to_netcdf(replacement, engine="h5netcdf", encoding=encoding)
+    replacement.replace(path)
+    sizes.clear()
+    with pytest.raises(OSError, match="has changed"):
+        selected.compute()
+    assert not sizes
+
+    with qtbot.wait_signal(win.slicer_area.sigDataChanged):
+        win.slicer_area.reload()
+    sizes.clear()
+    xr.testing.assert_identical(
+        win.slicer_area.displayed_data.isel(x=1, y=slice(1, 3)).compute(),
+        updated.isel(x=1, y=slice(1, 3)),
+    )
+    assert sizes == [2]
     win.close()
 
 
@@ -4908,7 +5058,7 @@ def test_itool_provenance_reload_rejects_incomplete_or_invalid_replay(
         seed_code=safe_seed,
         active_name="derived",
         file_load_source=safe_load_source,
-    ).append_replay_stage(full_data(AverageOperation(dims=("x",))))
+    ).append_replay_stage(full_data(QSelAggregationOperation(dims=("x",))))
     win.set_provenance_spec(safe_script_spec)
     assert win.slicer_area.reloadable
     assert win.slicer_area._provenance_reload_unavailable_reason() is None
@@ -5131,15 +5281,11 @@ def test_itool_reload_reports_failure_and_nonreloadable_noop(
         "critical",
         lambda _parent, title, text: errors.append((title, text)),
     )
-    monkeypatch.setattr(
-        type(win.slicer_area), "reloadable", property(lambda _area: True)
-    )
-    monkeypatch.setattr(
-        win.slicer_area,
-        "_fetch_reload_data",
-        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
-    )
 
+    def failed_read(*, authorize):
+        raise OSError("Cannot read the scan.")
+
+    monkeypatch.setattr(win.slicer_area, "_fetch_reload_data", failed_read)
     assert not win.slicer_area._reload()
     assert errors == [("Error", "An error occurred while reloading data.")]
     win.close()
@@ -6380,7 +6526,9 @@ def test_select_dataarrays_dialog_preserves_tree_source_paths(qtbot) -> None:
         }
     )
 
-    dialog = _SelectDataArraysDialog(None, tree)
+    dialog = _SelectDataArraysDialog(
+        None, imagetool_viewer_state._parse_input_data(tree)
+    )
     qtbot.addWidget(dialog)
     assert dialog.sizeHint() == QtCore.QSize(820, 420)
     selected_data = dialog.selected_dataarrays()
@@ -6405,7 +6553,7 @@ def test_select_dataarrays_dialog_includes_high_dimensional_variables(qtbot) -> 
     high = _high_dimensional_data()
     ds = xr.Dataset({"high": high, "scalar": xr.DataArray(1)})
 
-    dialog = _SelectDataArraysDialog(None, ds)
+    dialog = _SelectDataArraysDialog(None, imagetool_viewer_state._parse_input_data(ds))
     qtbot.addWidget(dialog)
 
     assert dialog._tree_widget.topLevelItemCount() == 1
@@ -6454,7 +6602,7 @@ def test_select_dataarrays_dialog_formats_selected_dataarray(
 
     monkeypatch.setattr(erlab.utils.formatting, "format_darr_html", format_darr_html)
 
-    dialog = _SelectDataArraysDialog(None, ds)
+    dialog = _SelectDataArraysDialog(None, imagetool_viewer_state._parse_input_data(ds))
     qtbot.addWidget(dialog)
 
     first_item = dialog._tree_widget.topLevelItem(0)
@@ -6492,7 +6640,9 @@ def test_select_dataarrays_dialog_formats_selected_dataarray(
     assert formatted[-1][2] is False
     assert formatted[-1][3] == ()
 
-    accepted_dialog = _SelectDataArraysDialog(None, ds)
+    accepted_dialog = _SelectDataArraysDialog(
+        None, imagetool_viewer_state._parse_input_data(ds)
+    )
     qtbot.addWidget(accepted_dialog)
     accepted_dialog.accept()
     assert accepted_dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
@@ -6509,7 +6659,7 @@ def test_select_dataarrays_dialog_formats_selected_dataarray(
 
     tree_dialog = _SelectDataArraysDialog(
         None,
-        xr.DataTree.from_dict({"branch": ds}),
+        imagetool_viewer_state._parse_input_data(xr.DataTree.from_dict({"branch": ds})),
     )
     qtbot.addWidget(tree_dialog)
 
@@ -6551,7 +6701,9 @@ def test_select_dataarrays_dialog_nests_datatree_paths(qtbot) -> None:
         }
     )
 
-    dialog = _SelectDataArraysDialog(None, tree)
+    dialog = _SelectDataArraysDialog(
+        None, imagetool_viewer_state._parse_input_data(tree)
+    )
     qtbot.addWidget(dialog)
 
     assert dialog._path_tree is not None
@@ -6615,7 +6767,9 @@ def test_select_dataarrays_dialog_collapses_single_child_datatree_paths(qtbot) -
         }
     )
 
-    dialog = _SelectDataArraysDialog(None, tree)
+    dialog = _SelectDataArraysDialog(
+        None, imagetool_viewer_state._parse_input_data(tree)
+    )
     qtbot.addWidget(dialog)
 
     assert dialog._path_tree is not None
@@ -6635,75 +6789,51 @@ def test_select_dataarrays_dialog_collapses_single_child_datatree_paths(qtbot) -
     assert visible_items[0].toolTip(0) == "/nested/cut_b"
 
 
-@pytest.mark.parametrize(
-    ("dialog_result", "selected", "expected"),
-    [
-        (
-            False,
-            (
-                (
-                    xr.DataArray(np.ones((2, 2)), dims=("x", "y")),
-                    FileDataSelection(kind="dataset_variable", value="first"),
-                ),
-            ),
-            None,
-        ),
-        (True, (), None),
-        (
-            True,
-            (
-                (
-                    xr.DataArray(np.ones((3, 4)), dims=("u", "v")),
-                    FileDataSelection(kind="dataset_variable", value="second"),
-                ),
-            ),
-            (FileDataSelection(kind="dataset_variable", value="second"),),
-        ),
-    ],
-)
-def test_select_input_dataarrays_dialog_branches(
-    monkeypatch,
-    dialog_result: bool,
-    selected: tuple[tuple[xr.DataArray, FileDataSelection], ...],
-    expected: tuple[FileDataSelection, ...] | None,
-) -> None:
-    ds = xr.Dataset(
+@pytest.mark.parametrize("tree", [False, True])
+def test_picker_and_replay_use_the_same_positions(qtbot, tree, monkeypatch) -> None:
+    first = xr.Dataset(
         {
-            "first": xr.DataArray(np.zeros((2, 3)), dims=("x", "y")),
-            "second": xr.DataArray(np.ones((4, 5)), dims=("u", "v")),
+            "skip": xr.DataArray(0),
+            "line": xr.DataArray(np.arange(3.0), dims="x"),
+            "image": xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("y", "x")),
+            "high": xr.DataArray(
+                np.zeros((1, 2, 3, 1, 4)), dims=("u", "y", "x", "v", "z")
+            ),
         }
     )
+    second = xr.Dataset({"image": first.image + 10})
+    source = xr.DataTree.from_dict({"/a": first, "/b": second}) if tree else first
+    prepared = imagetool_viewer_state._parse_input_data(source)
+    dialog = _SelectDataArraysDialog(None, prepared)
+    qtbot.addWidget(dialog)
+    selected = dialog.selected_dataarrays()
+    expected = [first.line, first.image, first.high]
+    if tree:
+        expected.append(second.image)
+    visited = []
+    variables = imagetool_load_source._selectable_file_variables
 
-    class _Dialog:
-        def __init__(self, parent, data) -> None:
-            assert parent is None
-            assert data is ds
+    def record_variables(data):
+        for array, selection in variables(data):
+            visited.append(array)
+            yield array, selection
 
-        def exec(self) -> bool:
-            return dialog_result
-
-        def selected_dataarrays(
-            self,
-        ) -> tuple[imagetool_viewer_state._PreparedInputData, ...]:
-            return tuple(
-                imagetool_viewer_state._PreparedInputData(
-                    data=darr,
-                    selection=source_selection,
-                    source_ndim=darr.ndim,
-                    source_dtype=np.dtype(darr.dtype),
-                )
-                for darr, source_selection in selected
-            )
-
-    monkeypatch.setattr(imagetool_viewer_state, "_SelectDataArraysDialog", _Dialog)
-
-    result = imagetool_viewer_state._select_input_dataarrays(ds)
-
-    if expected is None:
-        assert result is None
-    else:
-        assert result is not None
-        assert [prepared.selection for prepared in result] == list(expected)
+    monkeypatch.setattr(
+        imagetool_load_source, "_selectable_file_variables", record_variables
+    )
+    for index, (item, array) in enumerate(zip(selected, expected, strict=True)):
+        assert item is prepared[index]
+        xr.testing.assert_identical(item.data, array)
+        actual, selection = imagetool_load_source._select_loaded_file_data(
+            source, FileDataSelection(kind="parsed_index", value=index)
+        )
+        assert selection == item.selection
+        assert actual is visited[-1]
+        xr.testing.assert_identical(actual, array)
+    with pytest.raises(IndexError, match="out of range"):
+        imagetool_load_source._select_loaded_file_data(
+            source, FileDataSelection(kind="parsed_index", value=len(expected))
+        )
 
 
 def test_parse_input_data_records_dataset_and_datatree_selectors() -> None:
@@ -6728,7 +6858,8 @@ def test_parse_input_data_records_dataset_and_datatree_selectors() -> None:
     )
 
 
-def test_itool_dataset_selection_returns_selected_variable(qtbot, monkeypatch) -> None:
+@pytest.mark.parametrize("action", ["select", "cancel", "empty"])
+def test_itool_dataset_selection(qtbot, accept_dialog, action) -> None:
     ds = xr.Dataset(
         {
             "first": xr.DataArray(np.zeros((2, 3)), dims=("x", "y")),
@@ -6739,41 +6870,27 @@ def test_itool_dataset_selection_returns_selected_variable(qtbot, monkeypatch) -
             ),
         }
     )
-    monkeypatch.setattr(
-        itool_mod,
-        "_select_input_dataarrays",
-        lambda _data: (
-            imagetool_viewer_state._PreparedInputData(
-                data=ds["second"],
-                selection=FileDataSelection(kind="dataset_variable", value="second"),
-                source_ndim=ds["second"].ndim,
-                source_dtype=np.dtype(ds["second"].dtype),
-            ),
-        ),
-    )
 
-    win = itool(ds, execute=False)
-    qtbot.addWidget(win)
+    def choose(dialog):
+        assert isinstance(dialog, _SelectDataArraysDialog)
+        if action == "cancel":
+            dialog.reject()
+            return
+        for item in dialog._items():
+            dialog._item_checkbox(item).setChecked(
+                action == "select" and item.text(1) == "second"
+            )
+        dialog.accept()
 
+    result = []
+    accept_dialog(lambda: result.append(itool(ds, execute=False)), accept_call=choose)
+    (win,) = result
+    if action != "select":
+        assert win is None
+        return
     assert isinstance(win, ImageTool)
+    qtbot.addWidget(win)
     xr.testing.assert_identical(win.slicer_area.data, ds["second"])
-    win.close()
-
-
-def test_itool_dataset_selection_cancel(monkeypatch) -> None:
-    ds = xr.Dataset(
-        {
-            "first": xr.DataArray(np.zeros((2, 3)), dims=("x", "y")),
-            "second": xr.DataArray(
-                np.ones((4, 5)),
-                dims=("u", "v"),
-                coords={"u": np.arange(4), "v": np.arange(5)},
-            ),
-        }
-    )
-    monkeypatch.setattr(itool_mod, "_select_input_dataarrays", lambda _data: None)
-
-    assert itool(ds, execute=False) is None
 
 
 def test_itool_promotes_1d_input(qtbot) -> None:
@@ -8777,44 +8894,6 @@ def test_eager_preview_from_dask_source_updates_readout(qtbot) -> None:
     win.close()
 
 
-def test_set_source_item_restores_preview_before_source_write(qtbot) -> None:
-    data = xr.DataArray(
-        np.arange(25).reshape((5, 5)).astype(np.float32),
-        dims=["x", "y"],
-        coords={"x": np.arange(5), "y": np.arange(5)},
-    )
-
-    win = ImageTool(data)
-    qtbot.addWidget(win)
-    with qtbot.waitExposed(win):
-        win.show()
-        win.activateWindow()
-
-    win.slicer_area.apply_func(lambda darr: darr + 10, preview=True)
-    win.slicer_area._set_source_item((0, 0), -5.0)
-
-    assert float(data.values[0, 0]) == 0.0
-    assert float(win.slicer_area._data.values[0, 0]) == -5.0
-    assert float(win.slicer_area.data.values[0, 0]) == -5.0
-    assert win.slicer_area._applied_func is None
-    win.close()
-
-
-def test_owned_values_copy_handles_dask_and_array_fallback() -> None:
-    da = pytest.importorskip("dask.array")
-
-    darr = xr.DataArray(
-        da.from_array(np.arange(6, dtype=np.float32).reshape(2, 3), chunks=(1, 3)),
-        dims=("x", "y"),
-    )
-    copied = ImageSlicerArea._owned_values_copy(darr)
-    np.testing.assert_array_equal(copied, np.arange(6, dtype=np.float32).reshape(2, 3))
-
-    fake = types.SimpleNamespace(data=(1, 2, 3))
-    fallback = ImageSlicerArea._owned_values_copy(fake)
-    np.testing.assert_array_equal(fallback, np.array([1, 2, 3]))
-
-
 @pytest.mark.parametrize("defer_state_refresh", [False, True])
 def test_dask_state_refresh_waits_for_delayed_initial_update(
     qtbot, defer_state_refresh: bool
@@ -10752,103 +10831,147 @@ def test_itool_roi_lifecycle(qtbot) -> None:
 
 def test_itool_roi_dialogs(qtbot, monkeypatch) -> None:
     data = xr.DataArray(
-        np.arange(25).reshape((5, 5)).astype(float),
-        dims=["x", "y"],
-        coords={
-            "x": np.array([0.1, 0.4, 0.55, 0.65, 0.95]),
-            "y": np.linspace(-1.0, 1.0, 5),
-        },
+        np.arange(25.0).reshape(5, 5),
+        dims=("x", "y"),
+        coords={"x": [0.1, 0.4, 0.55, 0.65, 0.95], "y": np.linspace(1.0, 0.6, 5)},
+        name="scan",
     )
     win = itool(data, execute=False)
     qtbot.addWidget(win)
+    plot = win.slicer_area.main_image
+    plot.add_roi()
+    (roi,) = plot._roi_list
+    roi.setPoints([(0, 1.0), (2, 0.8), (4, 0.7)], closed=True)
 
-    plot_item = win.slicer_area.main_image
-    plot_item.add_roi()
-    roi = plot_item._roi_list[0]
-
-    array_slicer = win.slicer_area.array_slicer
-    x_axis, y_axis = plot_item.display_axis
-    roi_points = [
-        (
-            float(array_slicer.coords_uniform[x_axis][idx]),
-            float(array_slicer.coords_uniform[y_axis][idy]),
-        )
-        for idx, idy in [(0, 0), (2, 2), (4, 3)]
-    ]
-    roi.setPoints(roi_points, closed=True)
-    assert roi.closed
-
-    vertices = roi._get_vertices()
-
-    path_dialog = ROIPathDialog(roi)
-    qtbot.addWidget(path_dialog)
-    path_dialog._dim_name_line.setText("trace_dim")
-
-    path_calls: dict[str, object] = {}
-
-    def fake_slice(data_arg, **kwargs):
-        path_calls["data"] = data_arg
-        path_calls["params"] = kwargs
-        return data_arg
-
-    fake_slice.__name__ = "slice_along_path"
-
-    monkeypatch.setattr(
-        erlab.analysis.interpolate, "slice_along_path", fake_slice, raising=False
+    path = ROIPathDialog(roi)
+    qtbot.addWidget(path)
+    assert path._step_spin.value() == pytest.approx(0.1)
+    path._dim_name_line.setText("trace_dim")
+    expected_path = erlab.analysis.interpolate.slice_along_path(
+        data,
+        vertices={"x": [0.1, 0.55, 0.95, 0.1], "y": [1.0, 0.8, 0.7, 1.0]},
+        step_size=0.1,
+        dim_name="trace_dim",
     )
+    mask = ROIMaskDialog(roi)
+    qtbot.addWidget(mask)
+    mask._invert_check.setChecked(True)
+    mask._drop_check.setChecked(True)
+    expected_mask = erlab.analysis.mask.mask_with_polygon(
+        data,
+        np.array([[0.1, 1.0], [0.55, 0.8], [0.95, 0.7]]),
+        dims=("x", "y"),
+        invert=True,
+        drop=True,
+    )
+    copied = []
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    for dialog, expected in ((path, expected_path), (mask, expected_mask)):
+        xr.testing.assert_identical(dialog.process_data(data), expected)
+        dialog.copy_button.click()
+        xr.testing.assert_identical(_exec_data_fragment(data, copied.pop()), expected)
+    win.close()
 
-    result = path_dialog.process_data(win.slicer_area.data)
-    assert result is win.slicer_area.data
 
-    expected_vertices = {
-        dim: [*list(values), values[0]] for dim, values in vertices.items()
+def test_invalid_roi_keeps_data_and_clipboard(qtbot, monkeypatch) -> None:
+    data = xr.DataArray(np.arange(25.0).reshape(5, 5), dims=("x", "y"))
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    plot = win.slicer_area.main_image
+    plot.add_roi()
+    (roi,) = plot._roi_list
+    roi.setPoints([(0, 0), (3, 2)], closed=False)
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *args: warnings.append(args[2])
+    )
+    copied = []
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    mask = ROIMaskDialog(roi)
+    path = ROIPathDialog(roi)
+    for dialog in (mask, path):
+        qtbot.addWidget(dialog)
+        _set_combo_data(dialog.launch_mode_combo, "replace")
+    for dialog, name in ((mask, None), (path, ""), (path, "x")):
+        if name is not None:
+            path._dim_name_line.setText(name)
+        dialog.copy_button.click()
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+        assert len(warnings) == 2
+        warnings.clear()
+        assert not copied
+        xr.testing.assert_identical(win.slicer_area.displayed_data, data)
+    path._dim_name_line.setText("distance")
+    path._step_spin.setValue(3.0)
+    path.accept()
+    assert path.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert len(warnings) == 1
+    path._step_spin.setValue(0.25)
+    expected = erlab.analysis.interpolate.slice_along_path(
+        data, {"x": [0, 3], "y": [0, 2]}, step_size=0.25, dim_name="distance"
+    )
+    path.accept()
+    assert path.result() == QtWidgets.QDialog.DialogCode.Accepted
+    xr.testing.assert_identical(win.slicer_area.displayed_data, expected)
+    win.close()
+
+
+def test_roi_history_edits_exact_physical_vertices(qtbot, monkeypatch) -> None:
+    data = xr.DataArray(
+        np.arange(25.0).reshape(5, 5),
+        dims=("x", "y"),
+        coords={"x": [0.0, 0.1, 0.3, 0.8, 1.5], "y": np.arange(5)},
+    )
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    plot = win.slicer_area.main_image
+    plot.add_roi()
+    (roi,) = plot._roi_list
+    roi.setPoints([(0, 0), (2, 1), (4, 3)], closed=False)
+    path = ROIPathDialog(roi)
+    qtbot.addWidget(path)
+    path._step_spin.setValue(np.nextafter(0.125, 1.0))
+    saved = path.source_transform_operation()
+    plot.clear_rois()
+    editor = ROIPathDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(editor)
+    editor.restore_transform_operation(saved)
+    assert editor.source_transform_operation() == saved
+    assert not editor._closed_check.isChecked()
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *args: warnings.append(args[2])
+    )
+    editor._vertex_table.item(1, 0).setText("invalid")
+    editor.accept()
+    assert editor.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert len(warnings) == 1
+    editor._vertex_table.item(1, 0).setText("0.2")
+    editor._closed_check.setChecked(True)
+    editor.accept()
+    assert editor.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert editor.source_transform_operation().vertices == {
+        "x": [0.0, 0.2, 1.5, 0.0],
+        "y": [0.0, 1.0, 3.0, 0.0],
     }
+    win.close()
 
-    assert path_calls["data"] is win.slicer_area.data
-    assert path_calls["params"]["dim_name"] == "trace_dim"
-    assert np.isclose(path_calls["params"]["step_size"], path_dialog._step_spin.value())
-    assert path_calls["params"]["vertices"] == expected_vertices
-    for dim in expected_vertices:
-        assert path_calls["params"]["vertices"][dim][-1] == expected_vertices[dim][0]
 
-    path_code = path_dialog.make_code()
-    assert "era.interpolate.slice_along_path" in path_code
-    assert 'dim_name="trace_dim"' in path_code
-
-    mask_dialog = ROIMaskDialog(roi)
-    qtbot.addWidget(mask_dialog)
-    mask_dialog._invert_check.setChecked(True)
-    mask_dialog._drop_check.setChecked(True)
-
-    mask_calls: dict[str, object] = {}
-
-    def fake_mask(data_arg, **kwargs):
-        mask_calls["data"] = data_arg
-        mask_calls["params"] = kwargs
-        return data_arg
-
-    fake_mask.__name__ = "mask_with_polygon"
-
-    monkeypatch.setattr(
-        erlab.analysis.mask, "mask_with_polygon", fake_mask, raising=False
+def test_roi_history_keeps_legacy_two_point_mask(qtbot) -> None:
+    data = _restore_dialog_data()
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    saved = parse_tool_provenance_operation(
+        {"op": "mask_with_polygon", "dims": ["y", "x"], "vertices": [[0, 0], [3, 3]]}
     )
-
-    mask_dialog.process_data(win.slicer_area.data)
-
-    expected_vertices_array = np.column_stack(tuple(vertices.values()))
-    np.testing.assert_allclose(
-        mask_calls["params"]["vertices"], expected_vertices_array
+    editor = ROIMaskDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(editor)
+    editor.restore_transform_operation(saved)
+    assert editor.source_transform_operation() == saved
+    xr.testing.assert_identical(
+        _exec_data_fragment(data, editor.make_code()), saved.apply(data)
     )
-    assert mask_calls["params"]["dims"] == tuple(vertices.keys())
-    assert mask_calls["params"]["invert"] is True
-    assert mask_calls["params"]["drop"] is True
-
-    mask_code = mask_dialog.make_code()
-    assert "era.mask.mask_with_polygon" in mask_code
-    assert "vertices=np.array(" in mask_code
-    assert "invert=True" in mask_code
-    assert "drop=True" in mask_code
-
     win.close()
 
 
@@ -11083,13 +11206,13 @@ def test_itool_average(qtbot, accept_dialog) -> None:
     qtbot.addWidget(win)
 
     # Test dialog
-    def _set_dialog_params(dialog: AverageDialog) -> None:
+    def _set_dialog_params(dialog: AggregateDialog) -> None:
         dialog.dim_checks["x"].setChecked(True)
         with qtbot.wait_signal(dialog._sigCodeCopied):
             dialog.copy_button.click()
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
-    accept_dialog(win.mnb._average, pre_call=_set_dialog_params)
+    accept_dialog(win.mnb._aggregate, pre_call=_set_dialog_params)
     xarray.testing.assert_identical(
         win.slicer_area._data.rename(None), data.qsel.mean("x")
     )
@@ -11130,11 +11253,11 @@ def test_itool_transform_after_filter_uses_displayed_data_and_provenance(
     qtbot.addWidget(win)
     win.slicer_area.apply_filter_operation(filter_operation)
 
-    def _set_dialog_params(dialog: AverageDialog) -> None:
+    def _set_dialog_params(dialog: AggregateDialog) -> None:
         dialog.dim_checks["y"].setChecked(True)
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
-    accept_dialog(win.mnb._average, pre_call=_set_dialog_params)
+    accept_dialog(win.mnb._aggregate, pre_call=_set_dialog_params)
 
     assert win.slicer_area._applied_func is None
     xarray.testing.assert_identical(win.slicer_area._data, expected)
@@ -11202,7 +11325,7 @@ def test_itool_aggregate_sum(qtbot, accept_dialog) -> None:
     win.close()
 
 
-@pytest.mark.parametrize("reducer", ["mean", "sum"])
+@pytest.mark.parametrize("reducer", ["mean", "min", "max", "sum"])
 @pytest.mark.parametrize("dim", ["x", "y"])
 def test_aggregate_uses_physical_nonuniform_dimensions(qtbot, reducer, dim) -> None:
     data = xr.DataArray(
@@ -11306,12 +11429,12 @@ def test_itool_average_marks_incompatible_child_tools_unavailable(
     child = next(iter(win.slicer_area._associated_tools.values()))
     assert child.source_state == "fresh"
 
-    def _set_dialog_params(dialog: AverageDialog) -> None:
+    def _set_dialog_params(dialog: AggregateDialog) -> None:
         dialog.dim_checks["alpha"].setChecked(True)
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
     with qtbot.wait_signal(win.slicer_area.sigSourceDataReplaced):
-        accept_dialog(win.mnb._average, pre_call=_set_dialog_params)
+        accept_dialog(win.mnb._aggregate, pre_call=_set_dialog_params)
 
     xarray.testing.assert_identical(
         win.slicer_area._data.rename(None), data.qsel.mean("alpha")
@@ -11330,7 +11453,7 @@ def test_average_dialog_make_code_preserves_nonstring_dim(qtbot) -> None:
     win = itool(data, execute=False)
     qtbot.addWidget(win)
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     qtbot.addWidget(dialog)
     dialog.dim_checks["k-space"].setChecked(True)
 
@@ -11655,8 +11778,11 @@ def test_high_dimensional_reduction_dialog_metadata_and_warning_paths(
         )
         == 4
     )
-    assert dialog._processed_ndim_from_shape((5,)) == 2
-    assert dialog._processed_ndim_from_shape((2, 1, 3, 1, 4)) == 3
+    assert imagetool_viewer_state._processed_ndim(xr.DataArray(np.zeros(5))) == 2
+    assert (
+        imagetool_viewer_state._processed_ndim(xr.DataArray(np.zeros((2, 1, 3, 1, 4))))
+        == 3
+    )
     assert dialog._set_preview_from_metadata(("profile",), (5,))
 
     row = dialog.rows[-1]
@@ -12058,7 +12184,7 @@ def test_selection_dialog_formats_non_identifier_dim_as_mapping(qtbot) -> None:
     row.index_start_spin.setValue(1)
 
     expected = data.isel({"Fake Motor": 1})
-    assert dialog.make_code() == 'data.isel({"Fake Motor": 1})'
+    assert dialog.make_code().startswith("data.isel({")
     xarray.testing.assert_identical(
         _exec_data_fragment(data, dialog.make_code()), expected
     )
@@ -12292,7 +12418,7 @@ def _restore_dialog_data() -> xr.DataArray:
     [
         (
             AggregateDialog,
-            AverageOperation(dims=("x",)),
+            parse_tool_provenance_operation({"op": "average", "dims": ["x"]}),
             QSelAggregationOperation(dims=("x",), func="mean"),
         ),
         (
@@ -12397,7 +12523,7 @@ def _restore_dialog_data() -> xr.DataArray:
         (
             SwapDimsDialog,
             SwapDimsOperation(mapping={"x": "kx"}),
-            SwapDimsOperation(mapping={"x": "kx"}),
+            SwapDimsOperation(mapping={"x": "kx"}, require_coords=True),
         ),
         (
             RenameDimsCoordsDialog,
@@ -12417,7 +12543,9 @@ def _restore_dialog_data() -> xr.DataArray:
         (
             AssignCoordsDialog,
             AssignScalarCoordOperation(coord_name="sample_temp", value=20.0),
-            AssignScalarCoordOperation(coord_name="sample_temp", value=20.0),
+            AssignScalarCoordOperation(
+                coord_name="sample_temp", value=20.0, add_only=True
+            ),
         ),
         (
             AssignCoordsDialog,
@@ -12430,6 +12558,7 @@ def _restore_dialog_data() -> xr.DataArray:
                 coord_name="kx_new",
                 dim="x",
                 values=[0.0, 0.1, 0.2, 0.3],
+                add_only=True,
             ),
         ),
         (
@@ -12456,6 +12585,46 @@ def test_transform_dialog_restore_operation_roundtrip(
 
     dialog.close()
     win.close()
+
+
+def test_aggregate_edit_preserves_recorded_dimension_order(qtbot) -> None:
+    data = _restore_dialog_data().expand_dims(z=[0.0, 1.0])
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = AggregateDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(dialog)
+    dialog.restore_transform_operation(
+        parse_tool_provenance_operation({"op": "average", "dims": ["y", "x"]})
+    )
+    _set_combo_data(dialog.reducer_combo, "sum")
+    assert dialog.source_transform_operation() == QSelAggregationOperation(
+        dims=("y", "x"), func="sum"
+    )
+    dialog.dim_checks["x"].setChecked(False)
+    assert dialog.source_transform_operation() == QSelAggregationOperation(
+        dims=("y",), func="sum"
+    )
+
+
+@pytest.mark.parametrize("name", ["hv", "pixels"])
+def test_coordinate_editor_keeps_fractional_replacements_on_integer_inputs(
+    qtbot, name
+) -> None:
+    data = _restore_dialog_data().assign_coords(hv=21, pixels=("x", [1, 2, 3, 4]))
+    data.coords[name].attrs["units"] = "eV"
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = AssignCoordsDialog(win.slicer_area)
+    qtbot.addWidget(dialog)
+    values = data.coords[name].values + 0.25
+    operation = AssignCoordsOperation(coord_name=name, values=values)
+    dialog.restore_transform_operation(operation)
+    restored = dialog.source_transform_operation()
+    assert restored == operation
+    expected = data.assign_coords({name: data.coords[name].copy(data=values)})
+    for result in (restored.apply(data), _exec_data_fragment(data, dialog.make_code())):
+        xr.testing.assert_identical(result, expected)
+        assert tuple(result.coords) == tuple(data.coords)
 
 
 def test_assign_coords_restore_scalar_offset_requires_coordinate(qtbot) -> None:
@@ -12638,6 +12807,8 @@ def test_restore_transform_operation_ignores_unrelated_operations(qtbot) -> None
     qtbot.addWidget(win)
     dialogs = [
         imagetool_dialogs.DataTransformDialog(win.slicer_area),
+        ROIMaskDialog(win.slicer_area, provenance_edit_mode=True),
+        ROIPathDialog(win.slicer_area, provenance_edit_mode=True),
         RotationDialog(win.slicer_area),
         AggregateDialog(win.slicer_area),
         InterpolationDialog(win.slicer_area),
@@ -12820,6 +12991,36 @@ def test_selection_dialog_rejects_empty_selection(qtbot) -> None:
     win.close()
 
 
+def test_selection_dialog_recovers_from_invalid_label_without_applying(
+    qtbot, monkeypatch
+) -> None:
+    data = _selection_4d_data()
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = SelectionDialog(win.slicer_area)
+    qtbot.addWidget(dialog)
+    _set_combo_data(dialog.launch_mode_combo, "replace")
+    row = dialog.rows[-1]
+    row.restore_indexer(method="sel", indexer=37.5)
+    ok = dialog.buttonBox.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+    assert not ok.isEnabled()
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *_args: warnings.append(_args[-1])
+    )
+    dialog.accept()
+    assert len(warnings) == 1
+    assert warnings[0] in dialog.preview_label.text()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    xr.testing.assert_identical(win.slicer_area.displayed_data, data)
+
+    row.value_start_spin.setValue(40.0)
+    assert ok.isEnabled()
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    xr.testing.assert_identical(win.slicer_area.displayed_data, data.sel(hv=40.0))
+
+
 def test_average_dialog_rejects_empty_dimension_selection(qtbot, monkeypatch) -> None:
     data = xr.DataArray(
         np.arange(6).reshape((2, 3)).astype(float),
@@ -12836,7 +13037,7 @@ def test_average_dialog_rejects_empty_dimension_selection(qtbot, monkeypatch) ->
         lambda _parent, title, text: warnings.append((title, text)),
     )
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     dialog.accept()
 
     assert warnings == [
@@ -12870,7 +13071,7 @@ def test_transform_dialog_restores_filter_after_processing_error(
         lambda _parent, title, text, **_kwargs: errors.append((title, text)),
     )
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     dialog.dim_checks["x"].setChecked(True)
     monkeypatch.setattr(
         dialog,
@@ -12908,13 +13109,13 @@ def test_transform_replace_composes_after_script_active_name(qtbot) -> None:
         )
     )
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     dialog.dim_checks["x"].setChecked(True)
     dialog.launch_mode_combo.setCurrentText("Replace Current")
     dialog.accept()
 
     assert win.provenance_spec is not None
-    code = win.provenance_spec.derivation_code()
+    code = win.provenance_spec.display_code()
     assert code.count("derived =") == 1
     assert "result =" not in code
     namespace = _exec_generated_code(code, {"data": source.copy(deep=True)})
@@ -12937,7 +13138,7 @@ def test_average_dialog_launch_modes_for_standalone(qtbot, monkeypatch) -> None:
     win = itool(data, execute=False)
     qtbot.addWidget(win)
 
-    dialog = AverageDialog(win.slicer_area)
+    dialog = AggregateDialog(win.slicer_area)
     qtbot.addWidget(dialog)
     mode_labels = [
         dialog.launch_mode_combo.itemText(i)
@@ -12955,7 +13156,7 @@ def test_average_dialog_launch_modes_for_standalone(qtbot, monkeypatch) -> None:
     dialog.accept()
     xarray.testing.assert_identical(launched[0].rename(None), data.qsel.mean("x"))
 
-    dialog_replace = AverageDialog(win.slicer_area)
+    dialog_replace = AggregateDialog(win.slicer_area)
     qtbot.addWidget(dialog_replace)
     dialog_replace.dim_checks["y"].setChecked(True)
     dialog_replace.launch_mode_combo.setCurrentText("Replace Current")
@@ -12965,6 +13166,137 @@ def test_average_dialog_launch_modes_for_standalone(qtbot, monkeypatch) -> None:
     )
 
     win.close()
+
+
+@pytest.mark.parametrize(
+    "action", ["imageDerivativeAct", "denoiseAct", "removeMeshAct"]
+)
+def test_itool_image_transform_menu(qtbot, accept_dialog, monkeypatch, action) -> None:
+    data = xr.DataArray(
+        np.arange(1.0, 122.0).reshape(11, 11),
+        dims=("alpha", "eV"),
+        coords={"alpha": np.arange(11.0), "eV": np.arange(11.0) / 2},
+        name="scan",
+    )
+    if action == "denoiseAct":
+        from erlab.analysis.image.ml import _denoise
+
+        monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+        monkeypatch.setattr(_denoise, "_predict", lambda _s, image, _tta, **kw: image)
+        expected = erlab.analysis.image.ml.denoise(data, resize=(7, 8), tta=False)
+    elif action == "removeMeshAct":
+        peaks = ((5, 5), (5, 7), (3, 5))
+        expected = erlab.analysis.mesh.remove_mesh(
+            data, first_order_peaks=peaks, order=1, n_pad=0, roi_hw=2
+        )[1]
+    else:
+        expected = erlab.analysis.image.diffn(data, coord="eV", order=1)
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+
+    def configure(dialog):
+        _set_combo_data(dialog.launch_mode_combo, "replace")
+        if action == "denoiseAct":
+            dialog.energy_spin.setValue(7)
+            dialog.angle_spin.setValue(8)
+            dialog.tta_check.setChecked(False)
+        elif action == "removeMeshAct":
+            assert dialog._first_order_peaks[0] == peaks[0]
+            _set_combo_data(dialog.output_combo, "mesh")
+            dialog.peak_spins[1][1].setValue(7)
+            dialog.peak_spins[2][0].setValue(3)
+            dialog.order_spin.setValue(1)
+            dialog.n_pad_spin.setValue(0)
+            dialog.roi_hw_spin.setValue(2)
+            copied = _exec_generated_code(dialog.make_code(), {"data": data})
+            xr.testing.assert_identical(copied["mesh"], expected)
+            return
+        else:
+            _set_combo_data(dialog.dimension_combo, "eV")
+            dialog.order_spin.setValue(1)
+        xr.testing.assert_identical(
+            _exec_data_fragment(data, dialog.make_code()), expected
+        )
+
+    accept_dialog(win.mnb.action_dict[action].trigger, pre_call=configure)
+    xr.testing.assert_identical(win.slicer_area.displayed_data, expected)
+    win.close()
+
+
+@pytest.mark.parametrize(
+    "dialog_type",
+    [
+        imagetool_dialogs._ImageDerivativeDialog,
+        imagetool_dialogs._DenoiseDialog,
+        imagetool_dialogs._RemoveMeshDialog,
+    ],
+)
+def test_itool_image_transform_rejects_invalid_input(qtbot, monkeypatch, dialog_type):
+    # The first axis is too short for the default derivative. Denoising needs
+    # an energy axis. Mesh removal requires two peaks distinct from the center.
+    energy = "y" if dialog_type is imagetool_dialogs._DenoiseDialog else "eV"
+    data = xr.DataArray(np.ones((3, 5)), dims=("alpha", energy))
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = dialog_type(win.slicer_area)
+    qtbot.addWidget(dialog)
+    _set_combo_data(dialog.launch_mode_combo, "replace")
+    messages = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda _parent, _title, text: messages.append(text),
+    )
+    dialog.accept()
+    assert len(messages) == 1
+    assert messages[0]
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert not dialog._handle_process_error(RuntimeError())
+    xr.testing.assert_identical(win.slicer_area.displayed_data, data)
+    win.close()
+
+
+def test_itool_uniform_interpolation_menu(qtbot, accept_dialog) -> None:
+    data = xr.DataArray(
+        np.arange(12.0).reshape(4, 3),
+        dims=("energy", "y"),
+        coords={"energy": np.array([3.1, 2.5, 1.75, 0.2], dtype=np.float32)},
+    )
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    expected = data.interp(
+        energy=np.linspace(*data.energy.values[[0, -1]].astype(float), 7)
+    )
+
+    def configure(dialog):
+        dialog.dim_checks["energy"].setChecked(True)
+        dialog.size_spins["energy"].setValue(7)
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData("replace")
+        )
+        xr.testing.assert_identical(
+            _exec_data_fragment(data, dialog.make_code()), expected
+        )
+
+    accept_dialog(
+        win.mnb.action_dict["uniformInterpolateAct"].trigger, pre_call=configure
+    )
+    xr.testing.assert_identical(win.slicer_area.displayed_data, expected)
+    win.close()
+
+
+def test_interpolation_method_edit_keeps_grid_dtype(qtbot) -> None:
+    data = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"))
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = InterpolationDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(dialog)
+    grid = np.array([0.1, 2.7], dtype=np.float32)
+    dialog.restore_transform_operation(InterpolationOperation(coords={"x": grid}))
+    dialog.method_combo.setCurrentText("nearest")
+    result = dialog.source_transform_operation().apply(data)
+    assert result.x.dtype == grid.dtype
+    xr.testing.assert_identical(result, data.interp(x=grid, method="nearest"))
 
 
 def test_itool_interpolate(qtbot, accept_dialog) -> None:
@@ -13188,7 +13520,7 @@ def test_interpolation_dialog_restores_recorded_target(qtbot) -> None:
     dialog.restore_manager_target(operation, None, recorded_data=target)
     assert dialog.source_transform_operation() == operation
     assert dialog.target_coords_table.rowCount() == 2
-    assert dialog._selected_target_dimensions == ("eV",)
+    assert dialog._target_dimensions == ("eV",)
     assert dialog.copy_button.isEnabled()
     namespace = _exec_generated_code(
         "result = " + dialog.make_code(), {"data": data, "target": target}
@@ -13203,16 +13535,16 @@ def test_interpolation_dialog_restores_recorded_target(qtbot) -> None:
     )
     xr.testing.assert_identical(namespace["result"], data.interp(eV=target.eV))
     dialog.all_coords_check.click()
-    assert dialog._selected_target_dimensions is None
+    assert dialog._target_dimensions is None
     assert dialog.source_transform_operation().dimensions is None
     dialog.all_coords_check.click()
-    assert dialog._selected_target_dimensions == ()
+    assert dialog._target_dimensions == ()
     assert not dialog.copy_button.isEnabled()
     with pytest.raises(ValueError, match="Select at least one coordinate"):
         dialog.source_transform_operation()
     dialog.all_coords_check.click()
     assert dialog.copy_button.isEnabled()
-    assert dialog._selected_target_dimensions is None
+    assert dialog._target_dimensions is None
 
 
 @pytest.mark.parametrize("accept", [False, True])
@@ -13765,6 +14097,7 @@ def test_leading_edge_dialog_defaults_to_first_dimension(qtbot) -> None:
     [
         np.zeros((2, 2)),
         np.array(["a", "b"]),
+        np.array([1j, 2j]),
         np.array([0.0, np.nan]),
         np.array([0.0, 0.0]),
     ],
@@ -13778,12 +14111,34 @@ def test_leading_edge_dialog_source_coord_validation(qtbot, coord) -> None:
     win = itool(data, execute=False)
     qtbot.addWidget(win)
     dialog = LeadingEdgeDialog(win.slicer_area)
-    dialog._source_data = {"eV": types.SimpleNamespace(values=coord)}
-
-    assert dialog._source_coord_error("eV") is not None
+    invalid = xr.DataArray(
+        np.ones((2, 2)),
+        dims=("x", "eV"),
+        coords={"eV": (("x", "eV"), coord) if coord.ndim == 2 else coord},
+    )
+    with pytest.raises(ValueError, match="coordinate"):
+        dialog._validate_input(invalid)
 
     dialog.close()
     win.close()
+
+
+def test_leading_edge_rejects_scalar_result(qtbot, monkeypatch) -> None:
+    data = xr.DataArray([1.0, 3.0, 1.0], dims="eV", coords={"eV": [-1.0, 0.0, 1.0]})
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = LeadingEdgeDialog(win.slicer_area)
+    qtbot.addWidget(dialog)
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda _parent, _title, text: warnings.append(text),
+    )
+    dialog.accept()
+    assert "at least two dimensions" in warnings.pop()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    xr.testing.assert_identical(win.slicer_area.displayed_data, data)
 
 
 def test_leading_edge_dialog_rejects_invalid_source_coord(qtbot, monkeypatch) -> None:
@@ -13982,15 +14337,12 @@ def test_itool_coarsen(qtbot, accept_dialog) -> None:
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
     accept_dialog(win.mnb._coarsen, pre_call=_set_dialog_params)
+    expected = data.coarsen(
+        x=2, y=4, boundary="trim", side="right", coord_func="min"
+    ).sum()
+    xarray.testing.assert_identical(win.slicer_area._data.rename(None), expected)
     xarray.testing.assert_identical(
-        win.slicer_area._data.rename(None),
-        data.coarsen(x=2, y=4, boundary="trim", side="right", coord_func="min").sum(),
-    )
-
-    assert (
-        pyperclip.paste() == "data.coarsen("
-        'x=2, y=4, boundary="trim", side="right", coord_func="min"'
-        ").sum()"
+        _exec_data_fragment(data, pyperclip.paste()), expected
     )
     win.close()
 
@@ -14016,15 +14368,14 @@ def test_itool_coarsen_nonuniform_public_dims(qtbot, accept_dialog) -> None:
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
     accept_dialog(win.mnb._coarsen, pre_call=_set_dialog_params)
-    xarray.testing.assert_identical(
-        win.slicer_area._data.rename(None),
-        data.coarsen(x=2, boundary="trim", side="left", coord_func="mean").mean(),
-    )
+    expected = data.coarsen(x=2, boundary="trim", side="left", coord_func="mean").mean()
+    xarray.testing.assert_identical(win.slicer_area._data.rename(None), expected)
     assert win.provenance_spec is not None
     display_code = win.provenance_spec.display_code()
     assert display_code is not None
-    assert "coarsen(x=2" in display_code
     assert "x_idx" not in display_code
+    namespace = _exec_generated_code(display_code, {"data": data})
+    xarray.testing.assert_identical(namespace["derived"], expected)
 
     win.close()
 
@@ -14422,7 +14773,12 @@ def test_itool_assoc_coords(qtbot, accept_dialog) -> None:
 
 
 @pytest.mark.parametrize("shift_coords", [True, False], ids=["shift", "no_shift"])
-def test_itool_edgecorr(qtbot, accept_dialog, gold, gold_fit_res, shift_coords) -> None:
+def test_itool_edgecorr(
+    qtbot, accept_dialog, gold, gold_fit_res, shift_coords, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        erlab.interactive.utils, "confirm_code_trust", lambda *a, **kw: True
+    )
     win = itool(gold, execute=False)
     qtbot.addWidget(win)
 
@@ -14454,6 +14810,41 @@ def test_itool_edgecorr(qtbot, accept_dialog, gold, gold_fit_res, shift_coords) 
                 gold, gold_fit_res, shift_coords=shift_coords
             ),
         )
+
+
+def test_edge_correction_uses_reviewed_custom_fit_once(qtbot, monkeypatch) -> None:
+    import lmfit
+
+    x = np.arange(6.0)
+    scan = xr.DataArray(
+        np.arange(48.0).reshape(6, 8),
+        coords={"alpha": x, "eV": np.linspace(-0.2, 0.2, 8)},
+        dims=("alpha", "eV"),
+    )
+    # Coefficient names alone do not identify a polynomial.
+    model = lmfit.models.ExpressionModel("c0 + c1 * sin(x)")
+    edge = xr.DataArray(0.02 + 0.03 * np.sin(x), coords={"x": x})
+    fit = edge.xlm.modelfit("x", model=model, params={"c0": 0.01, "c1": 0.02})
+    expected = erlab.analysis.gold.correct_with_edge(scan, fit, shift_coords=False)
+    window = itool(scan, manager=False, execute=False)
+    qtbot.addWidget(window)
+    dialog = EdgeCorrectionDialog(window.slicer_area)
+    qtbot.addWidget(dialog)
+    monkeypatch.setattr(erlab.interactive.utils, "load_fit_ui", lambda **_: fit)
+    assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
+    monkeypatch.setattr(
+        erlab.interactive.utils,
+        "_deserialize_fit_dataset_blob",
+        lambda *_: pytest.fail("Decoded the fit twice"),
+    )
+    assert dialog.graph_output_name is None
+    dialog.shift_coord_check.setChecked(False)
+    operation = dialog.source_transform_operation()
+    assert operation.serialized_result
+    assert not operation.derivation_entry().copyable
+    with pytest.raises(PermissionError, match="not authorized"):
+        operation.apply(scan)
+    xr.testing.assert_identical(dialog.process_data(scan), expected)
 
 
 def test_itool_shift_dialog_scalar_and_restore(qtbot, monkeypatch) -> None:
@@ -14729,9 +15120,8 @@ def test_itool_assign_coords_affine(qtbot, accept_dialog) -> None:
     assert win.provenance_spec is not None
     display_code = win.provenance_spec.display_code(parent_data=data)
     assert display_code is not None
-    assert "['y'].values - 3.7" in display_code
-    assert "1.0 *" not in display_code
-    assert "+ -3.7" not in display_code
+    namespace = _exec_generated_code(display_code, {"data": data.copy(deep=True)})
+    xr.testing.assert_identical(namespace["derived"], win.slicer_area._data)
 
 
 def test_itool_assign_coords_affine_scalar_coordinate_offset(
@@ -15275,8 +15665,9 @@ def test_itool_rename_dims_coords_nonuniform_public_dims(qtbot, accept_dialog) -
     assert win.provenance_spec is not None
     display_code = win.provenance_spec.display_code()
     assert display_code is not None
-    assert ".rename(" in display_code
     assert "x_idx" not in display_code
+    namespace = _exec_generated_code(display_code, {"data": data})
+    xarray.testing.assert_identical(namespace["derived"], data.rename({"x": "kx"}))
 
     win.close()
 
@@ -15370,14 +15761,11 @@ def test_itool_swap_dims_multiple_and_code(qtbot, accept_dialog) -> None:
         dialog.launch_mode_combo.setCurrentText("Replace Current")
 
     accept_dialog(win.mnb._swap_dims, pre_call=_set_dialog_params)
+    expected = data.swap_dims({"x": "u", "y": "v"})
+    xarray.testing.assert_identical(win.slicer_area._data.rename(None), expected)
     xarray.testing.assert_identical(
-        win.slicer_area._data.rename(None), data.swap_dims({"x": "u", "y": "v"})
+        _exec_data_fragment(data, pyperclip.paste()), expected
     )
-
-    code = pyperclip.paste()
-    assert code == 'data.swap_dims(x="u", y="v")'
-    assert "z=" not in code
-    assert '"z"' not in code
 
     win.close()
 
@@ -15851,13 +16239,8 @@ def test_itool_divide_by_coord(qtbot, accept_dialog) -> None:
 
     expected = (data / data.mesh_current).rename("scan")
     xarray.testing.assert_identical(win.slicer_area._data, expected)
-    copied_code = pyperclip.paste()
-    assert "data.mesh_current" in copied_code
-    assert ".rename(" not in copied_code
-    namespace: dict[str, typing.Any] = {"data": data.copy(deep=True)}
-    exec(f"result = {copied_code}", {}, namespace)  # noqa: S102
     xarray.testing.assert_identical(
-        namespace["result"].rename(None), expected.rename(None)
+        _exec_data_fragment(data, pyperclip.paste()), expected
     )
 
     win.close()
@@ -15891,13 +16274,9 @@ def test_itool_divide_by_coord_rejects_zero_values(qtbot, monkeypatch) -> None:
 
     dialog.accept()
 
-    assert warnings == [
-        (
-            "Zero Coordinate Values",
-            "The selected coordinate contains zero values and cannot be used as a "
-            "divisor.",
-        )
-    ]
+    ((_, message),) = warnings
+    assert "mesh_current" in message
+    assert "zero" in message
     xarray.testing.assert_identical(win.slicer_area._data, data)
 
     dialog.close()
@@ -15915,6 +16294,7 @@ def test_divide_by_coord_dialog_edge_paths(qtbot, monkeypatch) -> None:
             "scalar_current": 2.0,
             "label": ("x", ["a", "b", "c"]),
             "complex_current": ("x", [1.0 + 0.0j, 2.0 + 0.0j, 4.0 + 0.0j]),
+            "duration": ("x", np.arange(1, 4).astype("timedelta64[s]")),
         },
         name="scan",
     )
@@ -15929,6 +16309,7 @@ def test_divide_by_coord_dialog_edge_paths(qtbot, monkeypatch) -> None:
     }
     assert "label" not in coord_names
     assert "complex_current" not in coord_names
+    assert "duration" not in coord_names
 
     dialog.coord_combo.setCurrentText("scalar_current")
     assert dialog.coord_dims_label.text() == "scalar"
@@ -15994,12 +16375,48 @@ def test_itool_divide_by_coord_nonuniform_generated_code(qtbot, accept_dialog) -
     assert win.provenance_spec is not None
     display_code = win.provenance_spec.display_code()
     assert display_code is not None
-    assert "mesh_current" in display_code
     assert "x_idx" not in display_code
-    namespace = {"data": data.copy(deep=True)}
-    exec(display_code, {}, namespace)  # noqa: S102
-    xarray.testing.assert_identical(namespace["derived"], (data / data.mesh_current))
+    namespace = _exec_generated_code(display_code, {"data": data})
+    xarray.testing.assert_identical(
+        namespace["derived"], (data / data.mesh_current).rename("scan")
+    )
 
+    win.close()
+
+
+def test_boxcar_filter_menu_preview_history_and_copy(qtbot, accept_dialog) -> None:
+    data = xr.DataArray(
+        np.arange(15.0).reshape(5, 3),
+        dims=("x", "y"),
+        coords={"x": [0.0, 1.0, 1.5, 2.0, 4.0], "y": [0.0, 1.0, 2.0]},
+    )
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    area = win.slicer_area
+    operation = BoxcarFilterOperation(size={"x": 3}, mode="constant", cval=-1.5)
+    expected = operation.apply(data)
+
+    def configure(dialog):
+        assert not dialog.cval_spin.isEnabled()
+        dialog.dim_checks["x"].setChecked(True)
+        dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData("constant"))
+        assert dialog.cval_spin.isEnabled()
+        dialog.cval_spin.setValue(-1.5)
+        dialog._preview()
+        xr.testing.assert_identical(area.displayed_data, data)
+        namespace = _exec_generated_code(
+            f"result = {dialog.make_code()}", {"data": data}
+        )
+        xr.testing.assert_identical(namespace["result"], expected)
+
+    action = win.mnb.action_dict["boxcarFilterAct"]
+    accept_dialog(action.trigger, pre_call=configure)
+    xr.testing.assert_identical(area.displayed_data, expected)
+    assert area._accepted_filter_provenance_operation == operation
+    area.undo()
+    xr.testing.assert_identical(area.displayed_data, data)
+    area.redo()
+    xr.testing.assert_identical(area.displayed_data, expected)
     win.close()
 
 
@@ -16030,7 +16447,6 @@ def test_itool_gaussian_filter_sigma_path(qtbot, accept_dialog, monkeypatch) -> 
         _set_spinbox_text(dialog.sigma_spins["x"], sigma_literal)
         assert dialog.sigma_spins["x"].text() == sigma_literal
         code = dialog.make_code()
-        assert f'sigma={{"x": {sigma_literal}}}' in code
         namespace = _exec_generated_code(
             f"result = {code}",
             {"data": data.copy(deep=True)},
@@ -16184,22 +16600,19 @@ def test_gaussian_filter_restore_skips_unknown_dimensions(qtbot) -> None:
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_filter_result_shares_committed_buffer(qtbot, monkeypatch, dtype) -> None:
+def test_filter_result_shares_committed_buffer(qtbot, dtype) -> None:
     data = xr.DataArray(np.arange(20, dtype=dtype).reshape(4, 5), dims=("x", "y"))
     operation = NormalizeOperation(dims=("x",), mode="min")
     expected = operation.apply(data)
     win = ImageTool(data)
     qtbot.addWidget(win)
     area = win.slicer_area
-    monkeypatch.setattr(
-        area,
-        "_owned_values_copy",
-        lambda _data: pytest.fail("Filtering must not clone the old source buffer"),
-    )
+    source = area._data.data
 
     area.apply_filter_operation(operation)
     assert area._accepted_filter_data is not None
     assert np.shares_memory(area.data.data, area._accepted_filter_data.data)
+    assert np.shares_memory(area._data.data, source)
     assert not np.shares_memory(area.data.data, data.data)
     xarray.testing.assert_identical(area._data, data)
 
@@ -16407,10 +16820,12 @@ def test_filter_preview_cancel_reuses_committed_result(
     )
 
     gc.collect()
-    assert len(calls) == (2 if replace_source else 1)
+    assert len(calls) == 1
     assert preview_values[0]() is None
     if replace_source:
-        expected = apply(first, data + 10.0)
+        # Replacing the source cleared the accepted filter while the dialog
+        # was open. Cancel must not bring back an unrecorded filtered view.
+        expected = data + 10.0
     xarray.testing.assert_identical(area.data, expected)
     if replace_source:
         xarray.testing.assert_identical(area.displayed_data, data + 10.0)
@@ -16453,7 +16868,7 @@ def test_itool_filter_preview_reject_restores_active_filter(qtbot) -> None:
 
     xarray.testing.assert_identical(win.slicer_area.data, first_expected)
     xarray.testing.assert_identical(win.slicer_area.displayed_data, first_expected)
-    assert win.slicer_area._applied_provenance_operation == first_operation
+    assert win.slicer_area._applied_filter.operation == first_operation
     win.close()
 
 
@@ -16579,15 +16994,8 @@ def test_filter_helpers_reject_invalid_normalized_results(qtbot, monkeypatch) ->
         dims=["x", "y"],
         coords={"x": np.arange(3, dtype=float), "y": np.arange(3, dtype=float)},
     )
-    operation = NormalizeOperation(
-        dims=("x",),
-        mode="min",
-    )
     win = ImageTool(data)
     qtbot.addWidget(win)
-
-    func = win.slicer_area._filter_func_from_operation(operation)
-    xarray.testing.assert_identical(func(data), operation.apply(data))
 
     monkeypatch.setattr(
         win.slicer_area,
@@ -16721,7 +17129,7 @@ def test_itool_reload_reapplies_accepted_filter(qtbot, tmp_path: pathlib.Path) -
     xarray.testing.assert_identical(win.slicer_area._data, updated)
     xarray.testing.assert_identical(win.slicer_area.data, updated_expected)
     xarray.testing.assert_identical(win.slicer_area.displayed_data, updated_expected)
-    assert win.slicer_area._applied_provenance_operation == operation
+    assert win.slicer_area._applied_filter.operation == operation
     assert source_changed == [True]
     assert len(source_replaced) == 1
     xarray.testing.assert_identical(source_replaced[0], updated_expected)
@@ -16797,7 +17205,7 @@ def test_itool_empty_filter_accept_clears_active_filter(qtbot) -> None:
     dialog.accept()
 
     assert win.slicer_area._applied_func is None
-    assert win.slicer_area._applied_provenance_operation is None
+    assert win.slicer_area._applied_filter is None
     xarray.testing.assert_identical(win.slicer_area.data, data)
     win.close()
 
@@ -16869,8 +17277,6 @@ def test_itool_normalize_filter_copies_code_and_records_display_provenance(
 
     expected = normalize(data, ("x",), 1)
     xarray.testing.assert_identical(win.slicer_area.data, expected)
-    assert ".min(" in pyperclip.paste()
-    assert ".max(" in pyperclip.paste()
     xarray.testing.assert_identical(
         _exec_data_fragment(data, pyperclip.paste()),
         expected,
@@ -16880,8 +17286,6 @@ def test_itool_normalize_filter_copies_code_and_records_display_provenance(
     assert display_code is not None
     code = display_code.display_code()
     assert code is not None
-    assert ".min(" in code
-    assert ".max(" in code
     namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
     xarray.testing.assert_identical(namespace["derived"], expected)
 
@@ -16965,6 +17369,52 @@ def test_itool_gaussian_filter_disables_unsupported_dimensions(qtbot) -> None:
 
     dialog.close()
     win.close()
+
+
+@pytest.mark.parametrize("exported", [False, True])
+def test_standalone_dask_menu_replays_layout_after_reload(
+    qtbot, tmp_path, manager_context, exported
+):
+    import dask
+
+    from erlab._provenance import FileVersion
+
+    scan = xr.DataArray(np.arange(48.0).reshape(6, 8), dims=("x", "y"), name="scan")
+    path = tmp_path / "chunked.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    win = ImageTool(
+        scan,
+        file_path=path,
+        _file_backing=FileVersion.capture(path) if exported else None,
+        load_func=(
+            xr.load_dataarray,
+            {"engine": "h5netcdf"},
+            FileDataSelection(kind="dataarray"),
+        ),
+    )
+    if exported:
+        with manager_context() as manager:
+            manager.add_imagetool(win, show=False)
+            saved = win.to_dataset()
+        win = ImageTool.from_dataset(saved)
+    qtbot.addWidget(win)
+    area = win.slicer_area
+    with dask.config.set({"array.chunk-size": "64 B"}):
+        expected = scan.chunk("auto")
+        area.chunk_auto_act.trigger()
+    for action in ("auto", "chunk", "compute"):
+        if action == "chunk":
+            area._set_chunks({"x": 3})
+            expected = expected.chunk({"x": 3})
+        elif action == "compute":
+            area.compute_act.trigger()
+            expected = expected.compute()
+        assert area._reload()
+        code = win.provenance_spec.display_code()
+        copied = _exec_generated_code(code, {})[win.provenance_spec.active_name]
+        for actual in (area.displayed_data, copied):
+            assert actual.chunks == expected.chunks
+            xr.testing.assert_identical(actual, expected)
 
 
 def test_itool_auto_chunk(qtbot) -> None:

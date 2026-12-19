@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import contextlib
 import typing
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Mapping, Sequence
 
 import pydantic
 import xarray as xr
 
 import erlab
-from erlab.interactive.imagetool._provenance._code import _format_selection_expr
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._calls import (
+    ArrayMethodOperation,
+    AssignmentOperation,
+    Call,
+    CallOperation,
+    InputRef,
+    SetItem,
+)
+from erlab._provenance._code import _code_uses_name_any_scope, _provenance_value_code
+from erlab._provenance._model import (
     _SORT_COORD_ORDER_DERIVATION_LABEL,
     ConsoleCall,
     ConsoleOperationPattern,
@@ -24,6 +32,7 @@ from erlab.interactive.imagetool._provenance._model import (
     _console_values_equal,
     _format_derivation_value,
     decode_provenance_value,
+    encode_provenance_value,
 )
 
 
@@ -98,90 +107,180 @@ class ImageToolSelectionSourceBinding(pydantic.BaseModel):
         return ToolProvenanceSpec(kind="selection").append_operations(*operations)
 
 
-class QSelOperation(ToolProvenanceOperation):
-    op: typing.Literal["qsel"] = "qsel"
-    batch_available: typing.ClassVar[bool] = True
-    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
-        ConsoleOperationPattern(
-            accessor_path=("qsel",),
-            kwargs_field="kwargs",
-            mapping_kwarg="indexers",
-        ),
+def _item_literal(value) -> bool:
+    if value is None or type(value) in (bool, int, float, str):
+        return True
+    if isinstance(value, slice):
+        return all(
+            part is None or type(part) is int
+            for part in (value.start, value.stop, value.step)
+        )
+    if type(value) in (tuple, list):
+        return all(_item_literal(item) for item in value)
+    if type(value) is dict:
+        return all(
+            _item_literal(key) and _item_literal(item) for key, item in value.items()
+        )
+    return False
+
+
+def _item_key(key) -> bool:
+    def indexer(value):
+        return (
+            type(value) in (int, bool)
+            or isinstance(value, slice)
+            or (type(value) is list and all(type(i) in (int, bool) for i in value))
+        )
+
+    if type(key) is tuple:
+        return all(indexer(index) for index in key)
+    if type(key) is dict:
+        return all(indexer(index) for index in key.values())
+    return type(key) is str or indexer(key)
+
+
+class SetItemOperation(AssignmentOperation):
+    """Assign a literal value or the array from another recorded calculation."""
+
+    history_output_name: typing.ClassVar[str] = "derived"
+
+    op: typing.Literal["set_item"] = "set_item"
+    key: pydantic.JsonValue
+    value: pydantic.JsonValue
+    value_from_input: pydantic.StrictBool = pydantic.Field(
+        default=False, exclude_if=lambda bound: not bound
     )
+
+    @classmethod
+    def from_literals(cls, key, value) -> typing.Self | None:
+        return cls._capture(key, value, value_from_input=False)
+
+    @classmethod
+    def from_input(cls, key) -> typing.Self | None:
+        return cls._capture(key, None, value_from_input=True)
+
+    @classmethod
+    def _capture(cls, key, value, *, value_from_input: bool) -> typing.Self | None:
+        try:
+            if _item_literal(key) and _item_key(key) and _item_literal(value):
+                return cls(
+                    key=encode_provenance_value(key),
+                    value=encode_provenance_value(value),
+                    value_from_input=value_from_input,
+                )
+        except (TypeError, RecursionError):
+            # A recursive container or an unsupported dimension key cannot be stored.
+            pass
+        return None
+
+    @pydantic.field_validator("key", "value")
+    @classmethod
+    def _validate_literal(cls, value, info: pydantic.ValidationInfo):
+        decoded = decode_provenance_value(value)
+        if not _item_literal(decoded) or (
+            info.field_name == "key" and not _item_key(decoded)
+        ):
+            raise ValueError(f"Invalid literal assignment {info.field_name}")
+        return value
+
+    @pydantic.model_validator(mode="after")
+    def _validate_value(self) -> typing.Self:
+        if self.value_from_input and self.value is not None:
+            raise ValueError("A bound assignment cannot also store a literal value")
+        return self
+
+    def input_slots(self) -> tuple[str, ...]:
+        return ("value",) if self.value_from_input else ()
+
+    def assignment(self) -> SetItem:
+        value = (
+            InputRef("value")
+            if self.value_from_input
+            else decode_provenance_value(self.value)
+        )
+        return SetItem(decode_provenance_value(self.key), value)
+
+    def apply_with_inputs(
+        self,
+        data: xr.DataArray,
+        inputs: Mapping[str, xr.DataArray],
+        *,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        return self.assignment().evaluate(data, inputs)
+
+    def _statement_replay_code_with_inputs(
+        self,
+        input_name: str,
+        inputs: Mapping[str, str],
+        *,
+        output_name: str,
+        source_name: str | None = None,
+        reserved_names: Collection[str] = (),
+    ) -> str:
+        return self.assignment().statement(
+            input_name, output_name, inputs, reserved_names
+        )
+
+    def derivation_label(self) -> str:
+        key = _format_derivation_value(decode_provenance_value(self.key))
+        return f"Set item {key}"
+
+
+class _SelectionOperation(CallOperation):
+    history_output_name: typing.ClassVar[str] = "selected"
+    batch_available: typing.ClassVar[bool] = True
+    method: typing.ClassVar[str]
     kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
 
     @property
     def decoded_kwargs(self) -> dict[Hashable, typing.Any]:
         return dict(self.kwargs)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.qsel(self.decoded_kwargs)
+    def invocation(self) -> Call:
+        return Call.indexed_method(self.method, self.kwargs)
 
     def derivation_label(self) -> str:
-        return f"qsel({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return _format_selection_expr(input_name, "qsel", self.decoded_kwargs)
+        return f"{self.method}({_format_derivation_value(self.kwargs)})"
 
 
-class IselOperation(ToolProvenanceOperation):
-    op: typing.Literal["isel"] = "isel"
-    batch_available: typing.ClassVar[bool] = True
+class QSelOperation(_SelectionOperation):
+    op: typing.Literal["qsel"] = "qsel"
+    method: typing.ClassVar[str] = "qsel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
-            dataarray_method="isel",
+            accessor_path=(method,),
+            kwargs_field="kwargs",
+            mapping_kwarg="indexers",
+            ignored_defaults={"func": "mean"},
+        ),
+    )
+
+
+class IselOperation(_SelectionOperation):
+    op: typing.Literal["isel"] = "isel"
+    method: typing.ClassVar[str] = "isel"
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(
+            dataarray_method=method,
             kwargs_field="kwargs",
             mapping_kwarg="indexers",
             ignored_defaults={"drop": False, "missing_dims": "raise"},
         ),
     )
-    kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
-
-    @property
-    def decoded_kwargs(self) -> dict[Hashable, typing.Any]:
-        return dict(self.kwargs)
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.isel(self.decoded_kwargs)
-
-    def derivation_label(self) -> str:
-        return f"isel({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return _format_selection_expr(input_name, "isel", self.decoded_kwargs)
 
 
-class SelOperation(ToolProvenanceOperation):
+class SelOperation(_SelectionOperation):
     op: typing.Literal["sel"] = "sel"
-    batch_available: typing.ClassVar[bool] = True
+    method: typing.ClassVar[str] = "sel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
-            dataarray_method="sel",
+            dataarray_method=method,
             kwargs_field="kwargs",
             mapping_kwarg="indexers",
             ignored_defaults={"method": None, "tolerance": None, "drop": False},
         ),
     )
-    kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
-
-    @property
-    def decoded_kwargs(self) -> dict[Hashable, typing.Any]:
-        return dict(self.kwargs)
-
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.sel(self.decoded_kwargs)
-
-    def derivation_label(self) -> str:
-        return f"sel({_format_derivation_value(self.kwargs)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        return _format_selection_expr(input_name, "sel", self.decoded_kwargs)
 
 
 class SortCoordOrderOperation(ToolProvenanceOperation):
@@ -234,8 +333,9 @@ class SortCoordOrderOperation(ToolProvenanceOperation):
         )
 
 
-class SortByOperation(ToolProvenanceOperation):
+class SortByOperation(CallOperation):
     op: typing.Literal["sortby"] = "sortby"
+    history_output_name: typing.ClassVar[str] = "sorted_data"
     batch_available: typing.ClassVar[bool] = True
     variables: ProvenanceHashableTuple
     ascending: bool = True
@@ -246,11 +346,13 @@ class SortByOperation(ToolProvenanceOperation):
             call.has_extra_tracked_inputs
             or call.dataarray_method != "sortby"
             or call.accessor_path
-            or len(call.args) > 1
+            or len(call.args) > 2
         ):
             return None
         kwargs = dict(call.kwargs)
-        ascending = kwargs.pop("ascending", True)
+        ascending = (
+            call.args[1] if len(call.args) == 2 else kwargs.pop("ascending", True)
+        )
         if not isinstance(ascending, bool):
             return None
         if call.args:
@@ -282,47 +384,163 @@ class SortByOperation(ToolProvenanceOperation):
             raise TypeError("sortby variables must be coordinate names")
         return typing.cast("tuple[Hashable, ...]", values)
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
+    def invocation(self) -> Call:
+        # A tuple can name one coordinate. Only a list specifies multiple keys.
         variables: Hashable | list[Hashable] = (
             self.variables[0] if len(self.variables) == 1 else list(self.variables)
         )
-        return data.sortby(variables, ascending=self.ascending)
+        return Call.method(
+            "sortby",
+            args=(variables,),
+            kwargs={} if self.ascending else {"ascending": False},
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"variables": self.variables, "ascending": self.ascending}
         return f"Sort By({_format_derivation_value(label_kwargs)})"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        variables: Hashable | list[Hashable] = (
-            self.variables[0] if len(self.variables) == 1 else list(self.variables)
-        )
-        args = erlab.interactive.utils._parse_single_arg(variables)
-        if self.ascending:
-            return f"{input_name}.sortby({args})"
-        return f"{input_name}.sortby({args}, ascending=False)"
 
-
-class SelectCoordOperation(ToolProvenanceOperation):
+class SelectCoordOperation(CallOperation):
     op: typing.Literal["select_coord"] = "select_coord"
+    history_output_name: typing.ClassVar[str] = "coordinate"
     coord_name: ProvenanceHashable
+    # Older records only specified a name, with xarray's usual lookup rules.
+    associated_dims: NullableProvenanceHashableTuple = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.coords[self.coord_name].copy(deep=False)
+    def invocation(self) -> Call:
+        return Call.function(
+            erlab.analysis.transform.select_coord,
+            args=(InputRef("data"), self.coord_name),
+            kwargs=(
+                {}
+                if self.associated_dims is None
+                else {"plot_dims": self.associated_dims}
+            ),
+        )
 
     def derivation_label(self) -> str:
         label_kwargs = {"coord_name": self.coord_name}
         return f"Select Coordinate({_format_derivation_value(label_kwargs)})"
 
+
+class ComputeOperation(ArrayMethodOperation):
+    op: typing.Literal["compute"] = "compute"
+    history_output_name: typing.ClassVar[str] = "derived"
+    method: typing.ClassVar[str] = "compute"
+
+    def arguments(self) -> tuple[()]:
+        return ()
+
+    def derivation_label(self) -> str:
+        return "Load into memory"
+
+
+class Float64Operation(ArrayMethodOperation):
+    """Convert a calculated result to the numeric type used by ImageTool."""
+
+    history_output_name: typing.ClassVar[str] = "derived"
+    op: typing.Literal["float64"] = "float64"
+    method: typing.ClassVar[str] = "astype"
+
+    def arguments(self) -> tuple[str]:
+        return ("float64",)
+
+    def derivation_label(self) -> str:
+        return "Convert to float64 for display"
+
+
+class ChunkOperation(CallOperation):
+    op: typing.Literal["chunk"] = "chunk"
+    history_output_name: typing.ClassVar[str] = "derived"
+    chunks: typing.Literal["auto"] | ProvenanceMapping
+    auto_options: dict[str, str | float] = pydantic.Field(default_factory=dict)
+
+    @staticmethod
+    def _option_names(
+        chunks: typing.Literal["auto"] | ProvenanceMapping,
+    ) -> tuple[str, ...]:
+        if chunks == "auto" or "auto" in chunks.values():
+            return ("array.chunk-size", "array.chunk-size-tolerance")
+        return ()
+
+    @pydantic.model_validator(mode="after")
+    def _validate_options(self) -> typing.Self:
+        names = self._option_names(self.chunks)
+        if self.auto_options.keys() != set(names):
+            if names:
+                raise ValueError(
+                    f"Auto Chunk requires the Dask settings {', '.join(names)}"
+                )
+            raise ValueError("Explicit chunks do not use automatic Dask settings")
+        return self
+
+    @classmethod
+    def is_final_step(cls, spec: ToolProvenanceSpec | None) -> bool:
+        """Keep explicit chunks when a legacy or standalone window reloads data."""
+        steps = spec.operations if spec is not None else ()
+        return bool(steps) and isinstance(steps[-1], cls)
+
+    @classmethod
+    def capture(cls, chunks: typing.Literal["auto"] | ProvenanceMapping) -> typing.Self:
+        names = cls._option_names(chunks)
+        if not names:
+            return cls(chunks=chunks)
+        import dask
+
+        return cls(
+            chunks=chunks,
+            auto_options={name: dask.config.get(name) for name in names},
+        )
+
+    def invocation(self) -> Call:
+        return Call.method("chunk", args=(self.chunks,))
+
+    def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        if not self.auto_options:
+            return super().evaluate(operands)
+        import dask
+
+        with dask.config.set(self.auto_options):
+            return super().evaluate(operands)
+
+    def derivation_label(self) -> str:
+        return f"Set chunks ({_provenance_value_code(self.chunks)})"
+
     def expression_code(
         self, input_name: str, *, source_name: str | None = None
     ) -> str:
-        coord_name_code = erlab.interactive.utils._parse_single_arg(self.coord_name)
-        return f"{input_name}.coords[{coord_name_code}]"
+        if self.auto_options:
+            raise NotImplementedError
+        return super().expression_code(input_name, source_name=source_name)
+
+    def _statement_replay_code(
+        self,
+        input_name: str,
+        *,
+        output_name: str,
+        source_name: str | None = None,
+        reserved_names: Collection[str] = (),
+    ) -> str:
+        alias = "dask"
+        while alias in {*reserved_names, output_name} or _code_uses_name_any_scope(
+            input_name, alias
+        ):
+            alias += "_"
+        imported = "import dask" if alias == "dask" else f"import dask as {alias}"
+        expression = super().expression_code(input_name, source_name=source_name)
+        return (
+            f"{imported}\n"
+            f"with {alias}.config.set({self.auto_options!r}):\n"
+            f"    {output_name} = {expression}"
+        )
 
 
-class TransposeOperation(ToolProvenanceOperation):
+class TransposeOperation(ArrayMethodOperation):
+    history_output_name: typing.ClassVar[str] = "derived"
+    method: typing.ClassVar[str] = "transpose"
+
     op: typing.Literal["transpose"] = "transpose"
     dims: NullableProvenanceHashableTuple = None
 
@@ -347,10 +565,8 @@ class TransposeOperation(ToolProvenanceOperation):
             return cls(dims=tuple(call.args) or None)
         return None
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        if self.dims:
-            return data.transpose(*self.dims)
-        return data.transpose()
+    def arguments(self) -> tuple[typing.Any, ...]:
+        return self.dims or ()
 
     def derivation_label(self) -> str:
         if self.dims:
@@ -358,20 +574,10 @@ class TransposeOperation(ToolProvenanceOperation):
             return f"transpose({_format_derivation_value(dims_tuple)})"
         return "transpose()"
 
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        if self.dims:
-            dims_tuple = tuple(self.dims)
-            return (
-                f"{input_name}.transpose(*"
-                f"{erlab.interactive.utils._parse_single_arg(dims_tuple)})"
-            )
-        return f"{input_name}.transpose()"
 
-
-class SqueezeOperation(ToolProvenanceOperation):
+class SqueezeOperation(CallOperation):
     op: typing.Literal["squeeze"] = "squeeze"
+    history_output_name: typing.ClassVar[str] = "squeezed"
     batch_available: typing.ClassVar[bool] = True
     dims: NullableProvenanceHashableTuple = None
     drop: bool = False
@@ -410,35 +616,25 @@ class SqueezeOperation(ToolProvenanceOperation):
             )
         return None
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        if self.dims is None:
-            return data.squeeze(drop=self.drop)
-        return data.squeeze(dim=tuple(self.dims), drop=self.drop)
-
-    def derivation_label(self) -> str:
-        label_kwargs: dict[str, typing.Any] = {}
-        if self.dims is not None:
-            label_kwargs["dim"] = tuple(self.dims)
-        if self.drop:
-            label_kwargs["drop"] = self.drop
-        if label_kwargs:
-            return f"squeeze({_format_derivation_value(label_kwargs)})"
-        return "squeeze()"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
+    def invocation(self) -> Call:
         kwargs: dict[str, typing.Any] = {}
         if self.dims is not None:
-            kwargs["dim"] = tuple(self.dims)
+            kwargs["dim"] = self.dims
         if self.drop:
-            kwargs["drop"] = self.drop
-        if not kwargs:
-            return f"{input_name}.squeeze()"
-        return f"{input_name}.squeeze({erlab.interactive.utils.format_kwargs(kwargs)})"
+            kwargs["drop"] = True
+        return Call.method("squeeze", kwargs=kwargs)
+
+    def derivation_label(self) -> str:
+        kwargs = self.invocation().kwargs
+        if kwargs:
+            return f"squeeze({_format_derivation_value(kwargs)})"
+        return "squeeze()"
 
 
-class RenameOperation(ToolProvenanceOperation):
+class RenameOperation(ArrayMethodOperation):
+    history_output_name: typing.ClassVar[str] = "derived"
+    method: typing.ClassVar[str] = "rename"
+
     op: typing.Literal["rename"] = "rename"
     name: str | None
 
@@ -457,14 +653,8 @@ class RenameOperation(ToolProvenanceOperation):
             return cls(name=call.args[0])
         return None
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
-        return data.rename(self.name)
+    def arguments(self) -> tuple[typing.Any, ...]:
+        return (self.name,)
 
     def derivation_label(self) -> str:
         return f"rename({_format_derivation_value(self.name)})"
-
-    def expression_code(
-        self, input_name: str, *, source_name: str | None = None
-    ) -> str:
-        name_code = erlab.interactive.utils._parse_single_arg(self.name)
-        return f"{input_name}.rename({name_code})"

@@ -102,8 +102,11 @@ The toolbar and row context menu provide these actions:
 - {guilabel}`Offload to Workspace` replaces in-memory data with a Dask-backed array from
   the saved workspace. {menuselection}`Dask --> Load Into Memory` in ImageTool reverses
   this operation.
-- {guilabel}`Concatenate` calls {func}`xarray.concat` for selected ImageTool data and
-  opens the result.
+- {guilabel}`Concatenate` passes the selected source arrays to {func}`xarray.concat`
+  in the order shown in the dialog. Display filters do not change these inputs.
+  {guilabel}`Replace Source Tool` selects the destination and keeps the input order.
+  {guilabel}`Remove Source Tools` closes the other sources after success. It keeps
+  the replacement, its children and any ancestor needed to keep it open.
 - {guilabel}`Open in ftool…` opens a weighted fit from two selected ImageTool rows.
   The dialog assigns one row to {guilabel}`Data` and one to
   {guilabel}`Standard uncertainty`; use {guilabel}`Swap` to exchange them. The data
@@ -114,10 +117,9 @@ The toolbar and row context menu provide these actions:
 - {guilabel}`New Empty Figure` creates a Figure Composer window without data sources or
   recipe steps.
 - {guilabel}`Add to Figure…` creates or updates a Figure Composer figure.
-- {guilabel}`Reload Data` resolves current sources and repeats the recorded operations.
-  Inputs captured by {guilabel}`Replace Current` retain their recorded data.
-  The action reports missing files or inputs when replay is not possible. Stored Python
-  remains paused until you review an unverified workspace.
+- {guilabel}`Reload Data` reads the source files again and repeats the recorded
+  operations. The Manager checks the selected results for missing files first.
+  Stored Python remains paused until you review an unverified workspace.
 - {guilabel}`Edit Note` and {guilabel}`Copy Note` manage the plain-text note stored with
   a workspace row.
 
@@ -134,8 +136,9 @@ Tree badges describe live state:
 - A variable-name badge identifies a watched notebook variable.
 - {guilabel}`Stale`, {guilabel}`Unavailable`, and {guilabel}`Auto` describe update state
   for child results.
-- {guilabel}`Changed` and {guilabel}`Missing` describe results that depend on several
-  live ImageTools.
+- {guilabel}`Changed` means an input or a calculation has changed.
+  {guilabel}`Missing` means an input window has closed. Click the badge to check
+  whether you can reload the result.
 
 ```{versionchanged} 3.28.0
 Manager's {guilabel}`Link` action leaves color linking off by default. The link badge
@@ -153,6 +156,41 @@ An ImageTool or analysis tool opened from another managed row appears below the 
 created it. The child stores the source selection or operation needed to reproduce its
 data. Compatible source changes can mark the child as stale or update it automatically.
 
+Suppose you interpolate a scan onto a grid from a second ImageTool. You then
+close the grid window and change the scan. In the {guilabel}`Provenance` tab,
+{guilabel}`Inputs used` identifies the revisions that produced the displayed
+result. {guilabel}`Inputs for next update` shows which values will change.
+{guilabel}`Refresh` uses the current scan and the last grid from the closed
+window. If the grid came from a file, {guilabel}`Reload Data` can read a new
+grid from disk. A closed calculation can be rebuilt this way only if all its
+inputs lead to closed files. An input fixed at an earlier revision stays fixed.
+
+```{versionchanged} 3.31.0
+Suppose you open an older workspace after the scan file has changed.
+The Manager shows the saved scan and its results. If the workspace
+identifies the file, the selected array and the steps that produced a slice,
+{guilabel}`Refresh` can repeat the selection on the scan in memory.
+{guilabel}`Reload Data` reads the file again. The Manager does not guess
+which variable to load from its position in a Dataset. If a saved operation
+is no longer available, the Manager keeps the saved values and shows the
+operation name in the history.
+
+Suppose an older script doubles a scan and you add the scan to that result
+in the console. {guilabel}`Refresh` calculates the sum from the current scan.
+{guilabel}`Reload Data` reads the file once for both calculations. If a change
+to the scan would reset cursors, the Manager lists the affected windows in
+one dialog. Cancel keeps the previous data in all three windows. The same
+applies if a calculation fails. If you select only the sum and choose
+{guilabel}`Open as New`, the new window keeps its own copy of the script
+result and the original windows stay unchanged.
+
+When a watched notebook variable changes, the Manager reapplies the metadata
+edits and accepted display filter to the new scan. If the scan lacks an axis
+that the filter needs, the previous result stays visible. Correct the scan or
+reset the filter, then update the variable again. Reload uses the last scan
+the Manager accepted from the notebook.
+```
+
 (imagetool-manager-result-placement)=
 
 ### Result placement
@@ -160,10 +198,91 @@ data. Compatible source changes can mark the child as stale or update it automat
 ImageTool transformation dialogs use {guilabel}`Result Placement`:
 
 - {guilabel}`Open Child Window` preserves the source and records a child result.
-- {guilabel}`Open Top-Level Window` preserves the source but creates an independent
-  top-level row.
+- {guilabel}`Open Top-Level Window` preserves the source and creates a top-level row.
 - {guilabel}`Replace Current` replaces the data in the active ImageTool and retains
   the earlier data and recorded steps in its history.
+
+For the following operations, child and top-level results both follow the
+displayed input, including accepted filters.
+
+- {guilabel}`Rotate`, {guilabel}`Symmetrize` and {guilabel}`Rotational Symmetrize`
+- {guilabel}`Sort By`, {guilabel}`Thin`, {guilabel}`Aggregate`, {guilabel}`Leading Edge`
+  and {guilabel}`Coarsen`
+- {guilabel}`Divide by Coordinate`, {guilabel}`Squeeze Dimensions` and
+  {guilabel}`Swap Dimensions`
+- {guilabel}`Rename Coordinates and Dimensions`, {guilabel}`Coordinate Editor`
+  and {guilabel}`Attribute Editor`
+- {guilabel}`Select Data`, {guilabel}`Crop Between Cursors` and
+  {guilabel}`Crop to View`
+- {guilabel}`Interpolate` with {guilabel}`Custom Grid` and
+  {guilabel}`Interpolate Uniform Grid`
+- {guilabel}`Image Derivative`, {guilabel}`Denoise`, {guilabel}`Remove Mesh`
+  and {guilabel}`Convert to kspace`
+
+Refresh uses the current input with the recorded settings. For example,
+if a scan's temperature coordinates change, {guilabel}`Sort By` uses the new
+temperatures in the original sort direction.
+
+To apply one of these transforms to several rows, select the rows and
+choose {menuselection}`Edit --> Batch Operation…`. Each result uses the data
+shown in its own window when you start the operation. For {guilabel}`Aggregate`
+and {guilabel}`Leading Edge`, select dimensions that all inputs have in common.
+Leave at least one dimension in each result. For {guilabel}`Leading Edge`,
+each scan can have its own coordinate grid. The coordinate values must be
+real, finite and unique within each scan.
+
+To compare scans at the same energies, use {guilabel}`Custom Grid`.
+Every scan uses the specified energies, including after Refresh.
+To keep each scan's energy range, use {guilabel}`Interpolate Uniform Grid`
+and specify a point count. Each selected source axis must have distinct,
+finite, real coordinates. If a scan fails this check, the Manager identifies
+it before interpolating any scan. To follow the grid of another ImageTool,
+open {guilabel}`Interpolate` on a single scan and select {guilabel}`From ImageTool`.
+
+For {guilabel}`Remove Mesh`, use a batch only when the Fourier peaks have
+the same indices in all scans. Each result keeps the selected output.
+For {guilabel}`Denoise`, keep a custom model file at its recorded path
+so that Refresh can load it again.
+
+For {guilabel}`Convert to kspace`, each scan supplies its own input
+coordinates unless you edit them. For example, leave the photon energy
+unchanged to convert scans taken at different photon energies. The Manager
+checks the output grid for every scan before conversion. The setup steps and
+conversion form one group in history. Editing or deleting a member applies
+to the whole group.
+
+The {guilabel}`Filters` group in {guilabel}`Batch Operation` includes
+{guilabel}`Normalize`, {guilabel}`Gaussian Filter` and {guilabel}`Boxcar Filter`.
+Each filter replaces the active filter on each selected scan. If a scan
+cannot use the settings, the Manager identifies the scan and keeps all
+previous displays.
+
+A filter preview leaves existing results unchanged. When you accept,
+replace or reset a filter, results that follow the display, such as
+{guilabel}`Select Data`, become stale or update automatically. Results
+that use the source data, such as {guilabel}`Shift`, stay current.
+
+In {guilabel}`Coordinate Editor`, choose {guilabel}`Edit Existing` and
+{guilabel}`Scale/Offset` to apply a formula to each scan. For example,
+if you subtract the scalar coordinate `hv`, each scan uses its own photon
+energy. Refresh reads the current value of `hv`. Entering replacement values
+or adding a 1D coordinate instead records the displayed values. All selected
+scans must fit those values. A new coordinate name must be unused in each
+scan, including when you refresh the result.
+
+For a batch crop, set the cursors or zoom in the first selected window.
+The Manager reuses those bounds for every scan and on Refresh. On a
+uniform axis, each scan contributes the points in the recorded coordinate
+range. On a nonuniform axis, the same indices can correspond to different
+coordinates in each scan. Use {guilabel}`Select Data` with `sel` to specify
+a coordinate range on a monotonic nonuniform axis. A selection can have
+several steps in the history. The Manager displays only the final result.
+
+The Manager checks the settings against each selected row. For example,
+{guilabel}`Divide by Coordinate` uses each scan's own coordinate values.
+If a scan has a zero divisor, the error identifies that scan. Choose a different
+coordinate or remove the scan from the selection. If a check, calculation or
+window update fails, the Manager keeps all selected rows unchanged.
 
 (imagetool-manager-workspace-properties)=
 
@@ -257,12 +376,12 @@ For quick calculations and data exploration without leaving the manager, the emb
 IPython console is useful.
 
 Toggle the embedded IPython console with {kbd}`Ctrl+J` or via the {guilabel}`View` menu.
-The console exposes a `tools` list containing a provenance-aware handle for every
-ImageTool. These handles are not {class}`xarray.DataArray` objects, but they support
-many of the same operations and keep track of the manager history. For example:
+Enter `tools` to list the open windows and their indices. Each entry, such as
+`tools[0]`, is a handle to a window. A calculation reads the data that the window
+displays at that time, including any accepted filter.
 
   ```python
-  # Access the underlying DataArray of the first window
+  # Read the displayed DataArray of the first window
   tools[0].data
 
   # Inspect the child rows under the first window
@@ -271,14 +390,16 @@ many of the same operations and keep track of the manager history. For example:
   # Create an ImageTool containing the difference of the first two windows
   tools[0] - tools[1]
 
-  # Use complicated expressions
-  tools[0].qsel(alpha=slice(-1, 1)).qsel.average("eV")
+  # Select an angle range and average over energy
+  tools[0].qsel(alpha=slice(-1, 1)).qsel.mean("eV")
+
+  # Rotate the displayed scan
   era.transform.rotate(tools[0], 2.0, axes=("alpha", "eV"), reshape=False)
 
   # Use a child ImageTool in a similar calculation
   tools[0].children[0] - tools[1]
 
-  # xarray module calls also keep manager inputs when they receive tool handles
+  # Stack two windows in the specified order
   xr.concat([tools[0], tools[1]], dim="scan")
 
 
@@ -293,9 +414,58 @@ many of the same operations and keep track of the manager history. For example:
   diff = tools[0] - tools[1]
   diff.qshow(manager=True)
 
-  # Replace data in the first window
-  tools[0].data = tools[0].assign_coords(time=tools[1].time)
+  # Edit one element and record the change in Manager history
+  tools[0][0, 0] = 0.0
   ```
+
+Assigning `result = tools[0] + 1` leaves window 0 unchanged. If the window changes
+before you open `result`, the result still contains the values you calculated.
+Use {guilabel}`Copy Full Code` to reproduce those values. Use {guilabel}`Refresh`
+to repeat the calculation with the current input.
+
+To replace window 1 with that result, use `result.qshow(replace=1)`. To add 1 to
+each value in window 0 and keep the calculation in its history, use `replace`.
+
+```python
+tools[0].replace(tools[0] + 1)
+```
+
+Use `snapshot()` on a handle or a calculated result when you need an editable
+{class}`xarray.DataArray`. A snapshot has independent values, coordinates and
+attributes. The Manager records the array you pass to `replace` as a new
+starting point. It cannot reconstruct the edits you made to that array.
+
+```python
+edited = tools[0].snapshot()
+edited[-1] = 0
+tools[0].replace(edited)
+```
+
+For Dask arrays, `snapshot()` keeps the data lazy. When you pass a plain array to
+`replace()`, the Manager reads the values and preserves the chunk sizes.
+
+Python functions can work directly with handles, as in `normalize` above.
+The Manager records the array operations that run. If a function uses an
+`if` statement, Refresh repeats the operations in the branch you took.
+It keeps any numbers you obtained with `.item()` fixed.
+
+Use the supplied `xr` and `era` names for supported library calls. If you import a
+function yourself, use `tools.apply` to record the same call. For example, after
+`from xarray import concat`, use
+`tools.apply(concat, [tools[0], tools[1]], dim="scan")`. For an unsupported
+operation or a callback that needs an ordinary {class}`xarray.DataArray`, pass
+`tools[0].snapshot()` to the function.
+
+```{versionchanged} 3.31.0
+The console now records supported calculations in the Manager graph. It no
+longer saves the source code of Python helpers for replay. Existing code that assigns
+`tools[0].data = value` uses the same replacement path as `tools[0].replace(value)`.
+A managed ImageTool captures incoming NumPy values and coordinates. An acquisition
+program can reuse its input buffer after the window opens. To publish the next
+scan to the same row, call {func}`erlab.interactive.imagetool.manager.replace_data`.
+Code that wrote to `slicer_area.data.values` or `tools[0].data.values` must use
+one of these edit paths so the Manager can record the change.
+```
 
 :::{tip}
 Drag one row from the {guilabel}`Data/Tools` tree into the console to insert its

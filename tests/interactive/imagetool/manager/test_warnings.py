@@ -5,6 +5,7 @@ import tempfile
 import typing
 from collections.abc import Callable
 
+import h5py
 import numpy as np
 import pytest
 import xarray as xr
@@ -15,6 +16,7 @@ import erlab.interactive.imagetool.manager._io as manager_io
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
+from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import ImageToolManager
 from erlab.interactive.imagetool.manager._workspace import (
@@ -544,12 +546,14 @@ def test_data_ingress_dataarray_creation_error_no_duplicate_alert(
 
 
 def test_load_workspace_error_no_duplicate_alert(
-    qtbot,
+    tmp_path,
     monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
+    source = tmp_path / "broken_workspace.itws"
+    source.write_bytes(b"invalid HDF5")
     critical_calls: list[tuple[typing.Any, ...]] = []
     exec_calls = {"count": 0}
     native_opt_calls = {"count": 0}
@@ -561,9 +565,6 @@ def test_load_workspace_error_no_duplicate_alert(
     def _fake_exec(self):
         exec_calls["count"] += 1
         return exec_calls["count"] == 1
-
-    def _raise_open_datatree(*args, **kwargs):
-        raise RuntimeError("broken workspace")
 
     def _track_set_option(self, option, on=True):
         if option == QtWidgets.QFileDialog.Option.DontUseNativeDialog and on:
@@ -579,16 +580,11 @@ def test_load_workspace_error_no_duplicate_alert(
     monkeypatch.setattr(QtWidgets.QFileDialog, "setOption", _track_set_option)
     monkeypatch.setattr(QtWidgets.QFileDialog, "exec", _fake_exec)
     monkeypatch.setattr(
-        QtWidgets.QFileDialog,
-        "selectedFiles",
-        lambda self: ["broken_workspace.itws"],
-    )
-    monkeypatch.setattr(
-        workspace_arrays, "open_workspace_datatree", _raise_open_datatree
+        QtWidgets.QFileDialog, "selectedFiles", lambda self: [str(source)]
     )
 
     with manager_context() as manager:
-        ImageToolManager.load(manager, native=False)
+        assert not manager.load(native=False)
 
         QtWidgets.QApplication.processEvents()
 
@@ -608,8 +604,9 @@ def test_workspace_file_lock_error_detects_nested_blocking_io() -> None:
     )
 
 
-def test_import_workspace_locked_file_shows_specific_error(
-    qtbot,
+@pytest.mark.parametrize("route", ["open", "import", "ingress"])
+def test_locked_workspace_shows_specific_error(
+    route,
     monkeypatch,
     tmp_path,
     manager_context: Callable[
@@ -624,8 +621,17 @@ def test_import_workspace_locked_file_shows_specific_error(
         raise BlockingIOError(35, "unable to lock file")
 
     monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda self: True)
-    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda self: [fname])
-    monkeypatch.setattr(workspace_arrays, "open_workspace_datatree", _raise_locked)
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "selectedFiles", lambda self: [str(fname)]
+    )
+    monkeypatch.setattr(
+        workspace_arrays, "_open_workspace_h5_file_for_read", _raise_locked
+    )
+    monkeypatch.setattr(
+        erlab.interactive.utils,
+        "file_loaders",
+        lambda *args: pytest.fail("A locked workspace reached the data loaders"),
+    )
     monkeypatch.setattr(
         workspace_controller,
         "_show_workspace_file_lock_error",
@@ -638,42 +644,15 @@ def test_import_workspace_locked_file_shows_specific_error(
     )
 
     with manager_context() as manager:
-        assert not manager.import_workspace(native=False)
+        if route == "open":
+            assert not manager.load(native=False)
+        elif route == "import":
+            assert not manager.import_workspace(native=False)
+        else:
+            manager._data_ingress.open_multiple_files([fname], try_workspace=True)
 
     assert lock_calls == [fname]
     assert generic_calls == []
-
-
-def test_open_multiple_files_locked_workspace_does_not_fall_through_to_loaders(
-    monkeypatch,
-    tmp_path,
-    manager_context,
-) -> None:
-    lock_calls: list[pathlib.Path] = []
-    fname = tmp_path / "locked.itws"
-
-    def _raise_locked(*args, **kwargs):
-        raise BlockingIOError(35, "unable to lock file")
-
-    def _file_loaders_should_not_run(*args, **kwargs):
-        raise AssertionError("locked workspace should not fall through to loaders")
-
-    monkeypatch.setattr(workspace_arrays, "open_workspace_datatree", _raise_locked)
-    monkeypatch.setattr(
-        workspace_controller,
-        "_show_workspace_file_lock_error",
-        lambda _parent, locked_fname: lock_calls.append(pathlib.Path(locked_fname)),
-    )
-    monkeypatch.setattr(
-        erlab.interactive.utils, "file_loaders", _file_loaders_should_not_run
-    )
-
-    with manager_context() as manager:
-        assert (
-            manager._workspace_controller.open_workspace_candidate(fname) == "handled"
-        )
-
-    assert lock_calls == [fname]
 
 
 @pytest.mark.parametrize("suffix", [".ITWS", ".ItWs"])
@@ -760,9 +739,6 @@ def test_open_multiple_files_dropped_itws_error_does_not_fall_through_to_loaders
         critical_calls.append((args, kwargs))
         return int(QtWidgets.QDialog.DialogCode.Accepted)
 
-    def _raise_open_datatree(*args, **kwargs):
-        raise RuntimeError("cannot read workspace")
-
     def _file_loaders_should_not_run(*args, **kwargs):
         raise AssertionError("broken .itws should not fall through to loaders")
 
@@ -772,9 +748,6 @@ def test_open_multiple_files_dropped_itws_error_does_not_fall_through_to_loaders
         staticmethod(_fake_critical),
     )
     monkeypatch.setattr(
-        workspace_arrays, "open_workspace_datatree", _raise_open_datatree
-    )
-    monkeypatch.setattr(
         erlab.interactive.utils, "file_loaders", _file_loaders_should_not_run
     )
 
@@ -782,10 +755,7 @@ def test_open_multiple_files_dropped_itws_error_does_not_fall_through_to_loaders
         manager._data_ingress.open_multiple_files([fname], try_workspace=True)
 
     assert len(critical_calls) == 1
-    assert critical_calls[0][0][2] == (
-        "An error occurred while loading the workspace file."
-    )
-    assert "cannot read workspace" in critical_calls[0][1]["detailed_text"]
+    assert critical_calls[0][1]["detailed_text"]
 
 
 @pytest.mark.parametrize(
@@ -803,9 +773,8 @@ def test_open_multiple_files_h5_workspace_probe_failure_falls_back_to_loaders(
     file_loader_calls: list[list[pathlib.Path]] = []
     add_calls: list[tuple[list[pathlib.Path], Callable]] = []
     fname = tmp_path / "data.h5"
-    fname.write_bytes(b"not a workspace")
 
-    def _raise_open_datatree(*args, **kwargs):
+    def _raise_probe_error(*args, **kwargs):
         raise probe_error
 
     def _fake_file_loaders(paths):
@@ -818,7 +787,7 @@ def test_open_multiple_files_h5_workspace_probe_failure_falls_back_to_loaders(
         add_calls.append((queued, func))
 
     monkeypatch.setattr(
-        workspace_arrays, "open_workspace_datatree", _raise_open_datatree
+        workspace_arrays, "_open_workspace_h5_file_for_read", _raise_probe_error
     )
     monkeypatch.setattr(erlab.interactive.utils, "file_loaders", _fake_file_loaders)
 
@@ -834,94 +803,44 @@ def test_open_multiple_files_h5_workspace_probe_failure_falls_back_to_loaders(
     assert add_calls[0][0] == [fname]
 
 
-def test_open_multiple_files_h5_non_workspace_falls_back_to_loaders(
-    monkeypatch,
-    tmp_path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
+@pytest.mark.parametrize("suffix", [".h5", ".itws"])
+def test_non_workspace_hdf5_dispatch_by_suffix(
+    monkeypatch, tmp_path, manager_context, suffix
 ) -> None:
-    file_loader_calls: list[list[pathlib.Path]] = []
-    closed = {"value": False}
-    fname = tmp_path / "data.h5"
-    fname.write_bytes(b"hdf5 but not a workspace")
+    source = tmp_path / f"data{suffix}"
+    with h5py.File(source, "w") as file:
+        file["data"] = [1, 2, 3]
 
-    class _FakeDataTree:
-        attrs: typing.ClassVar[dict[str, typing.Any]] = {}
+    errors = []
+    loader_requests = []
 
-        def close(self) -> None:
-            closed["value"] = True
+    def _file_loaders(paths):
+        loader_requests.extend(paths)
+        return {"Fake HDF5 (*.h5)": (lambda *args, **kwargs: None, {})}
 
-    def _fake_file_loaders(paths):
-        file_loader_calls.append(list(paths))
-        return {"Fake HDF5 (*.h5)": (lambda *_args, **_kwargs: None, {})}
-
+    monkeypatch.setattr(erlab.interactive.utils, "file_loaders", _file_loaders)
     monkeypatch.setattr(
-        workspace_arrays,
-        "open_workspace_datatree",
-        lambda *args, **kwargs: _FakeDataTree(),
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        staticmethod(lambda *args, **kwargs: errors.append(args)),
     )
-    monkeypatch.setattr(erlab.interactive.utils, "file_loaders", _fake_file_loaders)
-
     with manager_context() as manager:
         monkeypatch.setattr(
             manager._data_ingress,
             "add_from_multiple_files",
             lambda *args, **kwargs: None,
         )
-        manager._data_ingress.open_multiple_files([fname], try_workspace=True)
+        manager._data_ingress.open_multiple_files([source], try_workspace=True)
+        # The probe must release its read handle even when it rejects a file.
+        with h5py.File(source, "r+") as file:
+            assert "data" in file
 
-    assert closed["value"]
-    assert file_loader_calls == [[fname]]
-
-
-def test_open_multiple_files_dropped_itws_non_workspace_does_not_fall_through(
-    monkeypatch,
-    tmp_path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    critical_calls: list[tuple[typing.Any, ...]] = []
-    closed = {"value": False}
-    fname = tmp_path / "not-workspace.itws"
-    fname.write_text("hdf5 but not a workspace", encoding="utf-8")
-
-    class _FakeDataTree:
-        attrs: typing.ClassVar[dict[str, typing.Any]] = {}
-
-        def close(self) -> None:
-            closed["value"] = True
-
-    def _file_loaders_should_not_run(*args, **kwargs):
-        raise AssertionError("non-workspace .itws should not fall through to loaders")
-
-    def _fake_critical(*args, **kwargs):
-        critical_calls.append((args, kwargs))
-        return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-    monkeypatch.setattr(
-        erlab.interactive.utils.MessageDialog,
-        "critical",
-        staticmethod(_fake_critical),
-    )
-    monkeypatch.setattr(
-        workspace_arrays,
-        "open_workspace_datatree",
-        lambda *args, **kwargs: _FakeDataTree(),
-    )
-    monkeypatch.setattr(
-        erlab.interactive.utils, "file_loaders", _file_loaders_should_not_run
-    )
-
-    with manager_context() as manager:
-        manager._data_ingress.open_multiple_files([fname], try_workspace=True)
-
-    assert closed["value"]
-    assert len(critical_calls) == 1
-    assert critical_calls[0][0][2] == (
-        "An error occurred while loading the workspace file."
-    )
+    if suffix == ".h5":
+        assert loader_requests == [source]
+        assert not errors
+    else:
+        assert not loader_requests
+        assert len(errors) == 1
 
 
 def test_open_retry_preserves_non_native_dialog(
@@ -989,61 +908,33 @@ def test_open_retry_preserves_non_native_dialog(
     assert native_opt_calls["count"] >= 2
 
 
-def test_open_multiple_files_workspace_error_no_duplicate_alert(
-    qtbot,
-    monkeypatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
+def test_dropped_workspace_without_a_generation_shows_one_alert(
+    tmp_path, monkeypatch, manager_context
 ) -> None:
-    critical_calls: list[tuple[typing.Any, ...]] = []
-
-    def _fake_critical(*args, **kwargs):
-        critical_calls.append((args, kwargs))
-        return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-    class _FakeDataTree:
-        def __init__(self) -> None:
-            self.attrs = {"imagetool_workspace_schema_version": 4}
-
-        def close(self) -> None:
-            pass
-
-    def _fake_open_datatree(*args, **kwargs):
-        return _FakeDataTree()
-
-    def _raise_from_datatree(*args, **kwargs):
-        raise RuntimeError("cannot restore workspace")
-
+    source = tmp_path / "interrupted.itws"
+    with h5py.File(source, "w") as file:
+        file.attrs["imagetool_workspace_schema_version"] = (
+            _persistence_constants.WORKSPACE_SCHEMA_VERSION
+        )
+    errors = []
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog,
         "critical",
-        staticmethod(_fake_critical),
+        staticmethod(lambda *args, **kwargs: errors.append(args)),
     )
     monkeypatch.setattr(
-        workspace_arrays, "open_workspace_datatree", _fake_open_datatree
+        workspace_arrays,
+        "open_workspace_datatree",
+        lambda *args, **kwargs: pytest.fail(
+            "A missing generation triggered a tree scan"
+        ),
     )
 
     with manager_context() as manager:
-        monkeypatch.setattr(
-            manager._workspace_controller.loading,
-            "_is_datatree_workspace",
-            lambda *args: True,
-        )
-        monkeypatch.setattr(
-            manager._workspace_controller.loading,
-            "_load_workspace_file",
-            _raise_from_datatree,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            p = pathlib.Path(tmp_dir) / "workspace.itws"
-            p.write_text("placeholder", encoding="utf-8")
-            manager._data_ingress.open_multiple_files([p], try_workspace=True)
-
+        manager._data_ingress.open_multiple_files([source], try_workspace=True)
         QtWidgets.QApplication.processEvents()
-
-        assert len(critical_calls) == 1
+        assert manager.workspace_path is None
+        assert len(errors) == 1
         assert manager._alert_dialogs == []
 
 
@@ -1284,7 +1175,7 @@ def test_workspace_consistency_error_shows_recovery_steps_once(
         erlab.interactive.utils.MessageDialog, "critical", staticmethod(_critical)
     )
     monkeypatch.setattr(
-        workspace_arrays, "open_workspace_datatree", _raise_consistency_error
+        workspace_arrays, "_open_workspace_h5_file_for_read", _raise_consistency_error
     )
     monkeypatch.setattr(
         workspace_controller,
@@ -1302,12 +1193,8 @@ def test_workspace_consistency_error_shows_recovery_steps_once(
     )
 
     with manager_context() as manager:
-        controller = manager._workspace_controller
-        monkeypatch.setattr(
-            controller.loading, "_load_workspace_file", _raise_consistency_error
-        )
         if route == "open":
-            assert not controller._load_workspace_path(source, native=False)
+            assert not manager.load(native=False)
         elif route == "import":
             assert not manager.import_workspace(native=False)
         else:

@@ -6,7 +6,6 @@ import contextlib
 import ctypes
 import errno
 import functools
-import hashlib
 import json
 import logging
 import os
@@ -27,7 +26,7 @@ import erlab.interactive.imagetool.manager._workspace._format as workspace_forma
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool.manager._workspace._format import (
-    _workspace_file_is_workspace,
+    _has_workspace_marker,
     _workspace_path_is_itws,
 )
 
@@ -56,6 +55,7 @@ class _WorkspaceObjectWrite:
     source_path: str | None = None
     blob: bytes | None = None
     blob_kind: str | None = None
+    variables_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -256,21 +256,19 @@ def _seed_workspace_save_as(
             if (
                 set(source_h5) != roots
                 or not workspace_format._workspace_schema_uses_immutable_generations(
-                    int(source_h5.attrs.get("imagetool_workspace_schema_version", 0))
+                    workspace_format._workspace_schema_version_from_attrs(
+                        source_h5.attrs
+                    )
                 )
                 or workspace_store.WorkspaceStore._workspace_id_from_file(source_h5)
                 is None
             ):
                 return False
             try:
-                _, source_manifest = (
-                    workspace_format._workspace_file_metadata_from_attrs(
-                        workspace_arrays._read_workspace_root_attrs_h5py(source)
-                    )
-                )
-            except (TypeError, ValueError):
-                return False
-            if source_manifest is None:
+                source_manifest = workspace_store.WorkspaceStore.read_generation(
+                    source_h5
+                ).manifest
+            except ValueError:
                 return False
             source_nodes = tuple(
                 workspace_format._iter_workspace_manifest_node_entries(source_manifest)
@@ -449,68 +447,36 @@ def _write_workspace_generation(
     on_contention: Callable[[], None] | None = None,
 ) -> workspace_store._WorkspaceGeneration:
     """Write required objects, publishing only when the saved state changes."""
+    encoded = target_store.encode_manifest(plan.manifest)
     with target_store.write_lock, target_store.read_session() as h5_file:
         target_store.require_current_path()
         saved_version = h5_file.attrs.get("erlab_version")
         if isinstance(saved_version, bytes):
             saved_version = saved_version.decode("utf-8")
-        root = h5_file.get(_persistence_constants.WORKSPACE_GENERATIONS_GROUP)
-        names = (
-            [
-                name
-                for name in root
-                if len(name) == _persistence_constants.WORKSPACE_GENERATION_WIDTH
-                and name.isdigit()
-            ]
-            if root is not None
-            else []
-        )
         if (
-            names
-            and target_store.workspace_id is not None
-            and h5_file.attrs.get("imagetool_workspace_schema_version")
-            == workspace_format._current_workspace_schema_version()
+            target_store.workspace_id is not None
+            and workspace_format._workspace_schema_version_from_attrs(h5_file.attrs)
+            == plan.manifest.get(
+                "schema_version", workspace_format._current_workspace_schema_version()
+            )
             and saved_version == str(erlab.__version__)
+            and (saved := target_store.matching_generation(h5_file, encoded))
+            is not None
             and all(
                 target_store.object_path(item.object_id) in h5_file
                 for item in plan.objects
             )
             and all(item.target_path in h5_file for item in plan.preserved_groups)
         ):
-            manifest = dict(plan.manifest)
-            manifest["schema_version"] = (
-                workspace_format._current_workspace_schema_version()
-            )
-            manifest.pop("generation", None)
-            text = target_store._manifest_text(manifest)
-            try:
-                group = root[max(names)]
-                checksum = group["manifest"].attrs.get("sha256")
-                if isinstance(checksum, bytes):
-                    checksum = checksum.decode()
-                if checksum == hashlib.sha256(text.encode()).hexdigest():
-                    # Validate the actual newest commit; a corrupt newer commit
-                    # must be repaired even when its older fallback is identical.
-                    saved = target_store._read_manifest(group)
-                    if group["manifest"].asstr()[()] == text:
-                        target_store.rebind_legacy_readers(
-                            dict(plan.legacy_reader_rebindings)
-                        )
-                        return workspace_store._WorkspaceGeneration(
-                            int(max(names)), saved
-                        )
-            except (
-                AttributeError,
-                KeyError,
-                OSError,
-                RuntimeError,
-                TypeError,
-                ValueError,
-            ):
-                pass
+            target_store.rebind_legacy_readers(dict(plan.legacy_reader_rebindings))
+            return saved
 
     with target_store.write_session(on_contention=on_contention):
         sharing = workspace_arrays._WorkspaceDatasetSharing()
+        has_new_arrays = any(
+            obj.dataset is not None and obj.variables_from is None
+            for obj in plan.objects
+        )
         shared_groups: dict[tuple[typing.Any, ...], str] = {}
         created_object_ids: list[str] = []
         created_legacy_links: list[str] = []
@@ -551,6 +517,16 @@ def _write_workspace_generation(
                     continue
                 created_object_ids.append(item.object_id)
                 if item.dataset is not None:
+                    if item.variables_from is not None:
+                        with target_store.lock:
+                            if sharing.link_existing(
+                                target_store.h5_file,
+                                target_path,
+                                item.dataset,
+                                target_store.object_path(item.variables_from),
+                                index=has_new_arrays,
+                            ):
+                                continue
                     if workspace_arrays._workspace_dataset_can_write_h5py(item.dataset):
                         with target_store.lock:
                             workspace_arrays._write_workspace_dataset_group_to_file(
@@ -598,7 +574,7 @@ def _write_workspace_generation(
                     target_path=item.target_path,
                 ):
                     created_legacy_links.append(item.target_path)
-            committed = target_store.publish(plan.manifest)
+            committed = target_store.publish(encoded)
             target_store.rebind_legacy_readers(dict(plan.legacy_reader_rebindings))
         except Exception:
             with contextlib.suppress(Exception), target_store.lock:
@@ -874,8 +850,9 @@ def _compact_workspace_store(
                             if object_id in optional_missing_script_source_ids:
                                 continue
                             raise KeyError(f"Workspace object {object_id!r} is missing")
-                compacted.publish(baseline_manifest)
-                compacted.publish(baseline_manifest)
+                encoded = compacted.encode_manifest(baseline_manifest)
+                compacted.publish(encoded)
+                compacted.publish(encoded)
                 generations = compacted.generations()
                 if (
                     len(generations) != 2
@@ -1016,14 +993,6 @@ class _WorkspaceDocumentLockInfo:
     pid: int | None
 
 
-@contextlib.contextmanager
-def _open_workspace_h5_file_for_update(
-    fname: str | os.PathLike[str],
-) -> Iterator[typing.Any]:
-    with workspace_arrays._workspace_file_lock(fname), h5py.File(fname, "a") as h5_file:
-        yield h5_file
-
-
 def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -1144,16 +1113,6 @@ def _workspace_txn_attr_target(h5_file, target_path: str):
     if group_path not in h5_file:
         return None
     return h5_file[group_path].attrs
-
-
-def _write_workspace_attr_backup(
-    txn_group, index: int, target_path: str, attrs
-) -> None:
-    backup_group = txn_group.require_group("attr_backups").create_group(str(index))
-    backup_group.attrs["target_path"] = target_path
-    attrs_group = backup_group.create_group("attrs")
-    for key, value in attrs.items():
-        attrs_group.attrs[key] = value
 
 
 def _restore_workspace_attr_backups(h5_file, txn_group) -> None:
@@ -1291,7 +1250,7 @@ def _recover_workspace_transactions(fname: str | os.PathLike[str]) -> None:
             else h5py.File(fname, "r")
         )
         with read_context as h5_file:
-            if not _workspace_file_is_workspace(h5_file):
+            if not _has_workspace_marker(h5_file.attrs):
                 return
             transaction_names = {
                 name
@@ -1321,7 +1280,7 @@ def _recover_workspace_transactions(fname: str | os.PathLike[str]) -> None:
             else h5py.File(fname, "a")
         )
         with file_context as h5_file:
-            if not _workspace_file_is_workspace(h5_file):
+            if not _has_workspace_marker(h5_file.attrs):
                 return
             for name in list(h5_file):
                 if name.startswith(

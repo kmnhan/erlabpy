@@ -13,8 +13,8 @@
         :class: only-dark
 """
 
-from erlab.interactive.imagetool._provenance._model import ToolProvenanceOperation
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._model import ToolProvenanceOperation, ToolProvenanceSpec
+from erlab._provenance._operations import (
     BoxcarFilterOperation,
     FillNaOperation,
     GaussianFilterOperation,
@@ -22,14 +22,16 @@ from erlab.interactive.imagetool._provenance._operations import (
     TransposeOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._settings import ExecutionSettings
 
 __all__ = ["dtool"]
 
+import contextlib
 import enum
-import functools
 import importlib.resources
 import typing
 from collections.abc import Callable, Hashable, Mapping
+from dataclasses import dataclass
 
 import numpy as np
 import pydantic
@@ -47,8 +49,19 @@ else:
     varname = _lazy.load("varname")
 
 
+@dataclass(frozen=True)
+class _DerivativePreview:
+    data: xr.DataArray
+    has_nan: bool
+    processed: xr.DataArray
+    result: xr.DataArray
+    settings: ExecutionSettings
+    operations: tuple[ToolProvenanceOperation, ...]
+
+
 class DerivativeTool(erlab.interactive.utils.ToolWindow):
     tool_name = "dtool"
+    _OUTPUT_TRANSPOSE: typing.ClassVar = TransposeOperation()
     COPY_PROVENANCE: typing.ClassVar = (
         erlab.interactive.utils.ToolScriptProvenanceDefinition(
             start_label="Start from current dtool input data",
@@ -80,6 +93,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     class StateModel(pydantic.BaseModel):
         data_name: str
         data_has_nan: bool = False
+        execution_options: dict[str, bool | str] = pydantic.Field(default_factory=dict)
         interp: bool
         nx_value: int
         ny_value: int
@@ -147,6 +161,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         return self.StateModel(
             data_name=self.data_name,
             data_has_nan=self.data_has_nan,
+            execution_options=self._result_settings.as_dict(),
             interp=self.interp_group.isChecked(),
             nx_value=self.nx_spin.value(),
             ny_value=self.ny_spin.value(),
@@ -166,6 +181,10 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
         self.data_name: str = status.data_name
         self.data_has_nan = status.data_has_nan
+        if status.execution_options:
+            self._result_settings = ExecutionSettings.from_options(
+                status.execution_options
+            )
         self.interp_group.setChecked(status.interp)
         self.nx_spin.setValue(status.nx_value)
         self.ny_spin.setValue(status.ny_value)
@@ -177,19 +196,11 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         self.sy_spin.setValue(status.sy_value)
         self.sn_spin.setValue(status.sn_value)
         self.tab_widget.setCurrentIndex(status.process_mode)
+        self._restore_derivative_axis(status.mode_kwargs)
         match self.tab_widget.currentIndex():
-            case 0:
-                if status.mode_kwargs["coord"] == self.xdim:
-                    self.x_radio.setChecked(True)
-                else:
-                    self.y_radio.setChecked(True)
             case 1:
                 self.lapl_factor_spin.setValue(status.mode_kwargs["factor"])
             case 2:
-                if status.mode_kwargs["along"] == self.xdim:
-                    self.x_radio_curv1d.setChecked(True)
-                else:
-                    self.y_radio_curv1d.setChecked(True)
                 self.curv1d_a0_spin.setValue(status.mode_kwargs["a0"])
             case 3:
                 self.curv_a0_spin.setValue(status.mode_kwargs["a0"])
@@ -197,6 +208,18 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
         self._pause_update = False
         self.update_preprocess()
+
+    def _restore_derivative_axis(self, kwargs: Mapping[typing.Any, typing.Any]) -> None:
+        if "coord" in kwargs:
+            button = self.x_radio if kwargs["coord"] == self.xdim else self.y_radio
+            button.setChecked(True)
+        elif "along" in kwargs:
+            button = (
+                self.x_radio_curv1d
+                if kwargs["along"] == self.xdim
+                else self.y_radio_curv1d
+            )
+            button.setChecked(True)
 
     @property
     def tool_data(self) -> xr.DataArray:
@@ -217,23 +240,19 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
         self._pause_update = False  # To temporarily pause updates during state changes
 
-        self.data_has_nan = False
-
-        if data.isnull().any():
-            self.data_has_nan = True
+        self.data = self.validate_update_inputs({"data": data})["data"]
+        self.data_has_nan = bool(self.data.isnull().any())
+        if self.data_has_nan and not self._dataset_restore_in_progress:
             self.show()
             QtWidgets.QMessageBox.warning(
                 self,
                 "Warning",
                 "Input DataArray contains NaN values. These will be filled with zeros.",
             )
-            data = data.fillna(0.0)
-
-        if data.ndim != 2:
-            raise ValueError("Input DataArray must be 2D")
-
-        self.data: xr.DataArray = erlab.interactive.utils.parse_data(data)
-        self._result: xr.DataArray = self.data.copy()
+        self._result: xr.DataArray = self.data
+        self._processed_data: xr.DataArray = self.data
+        self._result_settings = ExecutionSettings.capture()
+        self._result_operations: tuple[ToolProvenanceOperation, ...] = ()
 
         self.xdim: Hashable = self.data.dims[1]
         self.ydim: Hashable = self.data.dims[0]
@@ -297,10 +316,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         self.open_btn.clicked.connect(self.open_itool)
         self.copy_btn.clicked.connect(self.copy_code)
 
-        self.images[0].setDataArray(self.data)
-        self.plots[0].autoRange()
-
-        self.update_result()
+        self.update_preprocess()
         self._write_state()
 
     @QtCore.Slot()
@@ -331,14 +347,15 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def smooth_args(self) -> dict[Hashable, float]:
+        return self._smooth_args(self.data)
+
+    def _smooth_args(self, data: xr.DataArray) -> dict[Hashable, float]:
+        ydim, xdim = data.dims
         sx_value = round(self.sx_spin.value(), self.sx_spin.decimals())
         sy_value = round(self.sy_spin.value(), self.sy_spin.decimals())
         match self.smooth_combo.currentIndex():
             case 0:
-                xcoords, ycoords = (
-                    self.data[self.xdim].values,
-                    self.data[self.ydim].values,
-                )
+                xcoords, ycoords = data[xdim].values, data[ydim].values
                 xinc = np.abs(xcoords[1] - xcoords[0]) if xcoords.size > 1 else 1.0
                 yinc = np.abs(ycoords[1] - ycoords[0]) if ycoords.size > 1 else 1.0
 
@@ -351,9 +368,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
         out = {}
         if sx_value > 0:
-            out[self.xdim] = sx_value
+            out[xdim] = sx_value
         if sy_value > 0:
-            out[self.ydim] = sy_value
+            out[ydim] = sy_value
         return out
 
     @property
@@ -366,36 +383,10 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         self._result = value
         self.update_image()
 
-    @functools.cached_property
+    @property
     def processed_data(self) -> xr.DataArray:
-        out = self.data
-        if self.interp_group.isChecked():
-            out = self.data.interp(
-                {
-                    self.xdim: np.linspace(  # type: ignore[call-overload]
-                        *self.data[self.xdim].values[[0, -1]], self.nx_spin.value()
-                    ),
-                    self.ydim: np.linspace(  # type: ignore[call-overload]
-                        *self.data[self.ydim].values[[0, -1]], self.ny_spin.value()
-                    ),
-                }
-            )
-        if self.smooth_group.isChecked():
-            match self.smooth_combo.currentIndex():
-                case 0:
-                    for _ in range(self.sn_spin.value()):
-                        out = erlab.analysis.image.gaussian_filter(
-                            out, sigma=self.smooth_args
-                        )
-                case 1:
-                    for _ in range(self.sn_spin.value()):
-                        out = erlab.analysis.image.boxcar_filter(
-                            out,
-                            size=typing.cast("dict[Hashable, int]", self.smooth_args),
-                        )
-
-        self.images[0].setDataArray(out)
-        return out
+        self._flush_restore_work(self._update_result_now)
+        return self._processed_data
 
     @QtCore.Slot()
     def update_color_limits(self) -> None:
@@ -420,7 +411,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     @QtCore.Slot()
     def update_preprocess(self) -> None:
         if not self._pause_update:
-            self.__dict__.pop("processed_data", None)
+            self._preprocess_changed = True
             self.update_result()
 
     @property
@@ -481,36 +472,152 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             )
 
     def _update_result_now(self) -> None:
-        self.result = self.process_func(self.processed_data, **self.process_kwargs)
-        self._notify_data_changed()
+        restoring = self._dataset_restore_in_progress or self._flushing_restore_work
+        settings = self._result_settings if restoring else ExecutionSettings()
+        with settings.scope():
+            preview = self._calculate_preview(
+                self.data, self.data_has_nan, preprocess=self._preprocess_changed
+            )
+            self._show_preview(preview, preprocess=self._preprocess_changed)
+
+    def _calculate_preview(
+        self,
+        data: xr.DataArray,
+        has_nan: bool | None = None,
+        *,
+        preprocess: bool = True,
+    ) -> _DerivativePreview:
+        if has_nan is None:
+            has_nan = bool(data.isnull().any())
+        derivative = self._derivative_operation()
+        settings = ExecutionSettings.capture()
+        if preprocess:
+            operations = self._preprocess_operations(data, has_nan)
+            processed = data
+            for operation in operations:
+                processed = operation.apply(processed)
+        else:
+            operations = self._result_operations[:-1]
+            processed = self._processed_data
+        return _DerivativePreview(
+            data,
+            has_nan,
+            processed,
+            derivative.apply(processed),
+            settings,
+            (*operations, derivative),
+        )
+
+    def _show_preview(self, preview: _DerivativePreview, *, preprocess: bool) -> None:
+        first_preview = not self._result_operations
+        self._result_settings = preview.settings
+        self._result_operations = preview.operations
+        if preprocess:
+            self.data = preview.data
+            self.data_has_nan = preview.has_nan
+            self.ydim, self.xdim = self.data.dims
+            derivative = typing.cast("ImageDerivativeOperation", preview.operations[-1])
+            self._restore_derivative_axis(derivative.kwargs)
+            self._processed_data = preview.processed
+            self._preprocess_changed = False
+            self.images[0].setDataArray(preview.processed)
+            if first_preview:
+                self.plots[0].autoRange()
+        self.result = preview.result
+        # Showing a restored preview does not change its saved calculation.
+        if not self._flushing_restore_work:
+            self._notify_data_changed()
         self._write_state()
 
     @QtCore.Slot()
     def open_itool(self) -> None:
-        tool = self._launch_output_imagetool(
-            self.result.T,
-            output_id=self.Output.RESULT,
-        )
+        tool = self._launch_output_imagetool(output_id=self.Output.RESULT)
         if tool is not None:
             self._itool = tool
 
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-        status = self.tool_status
-        data = inputs["data"]
+        self._replace_preview(self._calculate_preview(inputs["data"]))
 
-        data_has_nan = bool(data.isnull().any())
-        if data_has_nan:
-            data = data.fillna(0.0)
-
-        self.data = data
-        self._result = self.data.copy()
-        self.xdim = self.data.dims[1]
-        self.ydim = self.data.dims[0]
-        self.__dict__.pop("processed_data", None)
+    def _replace_preview(self, preview: _DerivativePreview) -> None:
         with self._history_suppressed():
-            self.tool_status = status.model_copy(update={"data_has_nan": data_has_nan})
-            self.update_preprocess()
+            # A listener can read the result as soon as the preview is shown.
+            self._discard_restore_work(self._update_result_now)
+            self._show_preview(preview, preprocess=True)
         self._reset_history_stack()
+
+    def _stage_graph_preview(
+        self, inputs: Mapping[str, xr.DataArray]
+    ) -> erlab.interactive.utils._StagedToolPreview:
+        data = self.validate_update_inputs(inputs)["data"]
+        if data.chunks is not None:
+            data = data.compute()
+        preview = self._calculate_preview(data)
+
+        def install(undo: contextlib.ExitStack) -> None:
+            undo.callback(self._undo_preview_installation())
+            self._replace_preview(preview)
+
+        return erlab.interactive.utils._StagedToolPreview(
+            preview.result, preview.operations, preview.settings, install
+        )
+
+    def _undo_preview_installation(self) -> Callable[[], None]:
+        # Reading the public properties would compute a deferred preview.
+        previous = _DerivativePreview(
+            self.data,
+            self.data_has_nan,
+            self._processed_data,
+            self._result,
+            self._result_settings,
+            self._result_operations,
+        )
+        axis = self.process_kwargs
+        changed = self._preprocess_changed
+        deferred = self._deferred_restore_work.copy()
+        images = [
+            (
+                image.data_array,
+                image.getLevels(),
+                plot.viewRect(),
+                plot.getViewBox().autoRangeEnabled(),
+            )
+            for image, plot in zip(self.images, self.plots, strict=True)
+        ]
+        history = self._prev_states.copy(), self._next_states.copy()
+        pending = self._history_write_pending
+
+        def restore() -> None:
+            self.data = previous.data
+            self.data_has_nan = previous.has_nan
+            self.ydim, self.xdim = self.data.dims
+            self._restore_derivative_axis(axis)
+            self._processed_data = previous.processed
+            self._result = previous.result
+            self._result_settings = previous.settings
+            self._result_operations = previous.operations
+            self._preprocess_changed = changed
+            self._deferred_restore_work = deferred
+            self._prev_states, self._next_states = history
+            self._history_write_pending = pending
+            if pending:
+                self._history_write_timer.start()
+            self._update_history_actions()
+            for index, (array, levels, rect, auto) in enumerate(images):
+                image = self.images[index]
+                if array is None:
+                    # The first preview also sets the axis labels and ranges.
+                    image.clear()
+                    image.data_array = None
+                    self.hists[index].plot.clear()
+                    self.hists[index].setLevels(*levels)
+                    plot = self.plots[index]
+                    plot.setLabels(left="", bottom="")
+                    plot.setRange(rect, padding=0)
+                    plot.enableAutoRange(x=auto[0], y=auto[1])
+                else:
+                    image.setDataArray(array, levels=levels)
+
+        return restore
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]
@@ -520,23 +627,23 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             raise ValueError("Input DataArray must be 2D")
         return {"data": data}
 
-    def _result_provenance(
-        self, *, transpose_output: bool = False
+    def _preprocess_operations(
+        self, data: xr.DataArray, has_nan: bool
     ) -> tuple[ToolProvenanceOperation, ...]:
         operations: list[ToolProvenanceOperation] = []
-        if self.data_has_nan:
+        if has_nan:
             operations.append(FillNaOperation(value=0.0))
         if self.interp_group.isChecked():
             operations.append(
                 UniformInterpolationOperation(
                     sizes={
-                        self.xdim: self.nx_spin.value(),
-                        self.ydim: self.ny_spin.value(),
+                        data.dims[1]: self.nx_spin.value(),
+                        data.dims[0]: self.ny_spin.value(),
                     }
                 )
             )
         if self.smooth_group.isChecked():
-            smooth_args = self.smooth_args
+            smooth_args = self._smooth_args(data)
             if self.smooth_combo.currentIndex() == 0:
                 operations.extend(
                     GaussianFilterOperation(sigma=smooth_args)
@@ -552,19 +659,17 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
                     for _ in range(self.sn_spin.value())
                     if boxcar_sizes
                 )
-        operations.append(
-            ImageDerivativeOperation(
-                method=typing.cast(
-                    "typing.Literal['diffn', 'scaled_laplace', 'curvature1d', "
-                    "'curvature', 'minimum_gradient']",
-                    self.process_func.__name__,
-                ),
-                kwargs=typing.cast("dict[Hashable, typing.Any]", self.process_kwargs),
-            )
-        )
-        if transpose_output:
-            operations.append(TransposeOperation())
         return tuple(operations)
+
+    def _derivative_operation(self) -> ImageDerivativeOperation:
+        return ImageDerivativeOperation(
+            method=typing.cast(
+                "typing.Literal['diffn', 'scaled_laplace', 'curvature1d', "
+                "'curvature', 'minimum_gradient']",
+                self.process_func.__name__,
+            ),
+            kwargs=typing.cast("dict[Hashable, typing.Any]", self.process_kwargs),
+        )
 
     def _provenance_seed_code(
         self,
@@ -582,7 +687,53 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         data: xr.DataArray | None = None,
     ) -> tuple[ToolProvenanceOperation, ...]:
         del primary_input, data
-        return self._result_provenance()
+        # The Manager can inspect metadata before the first preview is restored.
+        return self._result_operations or (
+            *self._preprocess_operations(self.data, self.data_has_nan),
+            self._derivative_operation(),
+        )
+
+    _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
+
+    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
+        # The preview can change before the cached description is invalidated.
+        return erlab.interactive.utils._ToolPreview(
+            self.result, self._result_settings, self.current_provenance_spec()
+        )
+
+    def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
+        self._image_output_definition(output_id)
+        return self._OUTPUT_TRANSPOSE
+
+    def _copy_provenance_code(self, spec: ToolProvenanceSpec | None) -> str:
+        from erlab.interactive.imagetool._provenance._graph import (
+            ReplayGraphError,
+            emit_replay_code,
+        )
+
+        # Minimum Gradient uses xarray arithmetic. Keep its attribute policy
+        # local to that step, including when the input is a recorded selection.
+        if (
+            spec is None
+            or not isinstance(step := spec.operations[-1], ImageDerivativeOperation)
+            or step.method != "minimum_gradient"
+        ):
+            return super()._copy_provenance_code(spec)
+        compiled = spec._generated_replay_graph()
+        if compiled is None:
+            return ""
+        graph, output_name = compiled
+        output = next(node for node in graph.nodes if node.key == graph.output_key)
+        output.payload["execution_settings"] = ExecutionSettings.from_options(
+            {"keep_attrs": self._result_settings.as_dict()["keep_attrs"]}
+        )
+        try:
+            code = emit_replay_code(
+                graph, output_name=output_name, include_framework_imports=True
+            )
+        except ReplayGraphError:
+            return ""
+        return erlab.interactive.utils.copy_to_clipboard(code)
 
     def _output_provenance(
         self,
@@ -591,10 +742,10 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         data: xr.DataArray | None = None,
     ) -> tuple[ToolProvenanceOperation, ...]:
         del primary_input, data
-        return self._result_provenance(transpose_output=True)
+        return (*self._copy_provenance(), self._graph_output_step(self.Output.RESULT))
 
     def _result_output_data(self) -> xr.DataArray:
-        return self.result.T
+        return self._OUTPUT_TRANSPOSE.apply(self.result)
 
 
 def dtool(
@@ -608,7 +759,8 @@ def dtool(
     Parameters
     ----------
     data
-        Data to visualize. Must be a 2D DataArray with no NaN values.
+        A 2D DataArray. The tool replaces missing values with zero before
+        interpolation, smoothing and differentiation. The input stays unchanged.
     data_name
         Name of the data variable in the generated code. If not provided, the name is
         automatically determined.
