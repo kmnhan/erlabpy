@@ -544,12 +544,14 @@ def test_data_ingress_dataarray_creation_error_no_duplicate_alert(
 
 
 def test_load_workspace_error_no_duplicate_alert(
-    qtbot,
+    tmp_path,
     monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
+    source = tmp_path / "broken_workspace.itws"
+    source.write_bytes(b"invalid HDF5")
     critical_calls: list[tuple[typing.Any, ...]] = []
     exec_calls = {"count": 0}
     native_opt_calls = {"count": 0}
@@ -561,9 +563,6 @@ def test_load_workspace_error_no_duplicate_alert(
     def _fake_exec(self):
         exec_calls["count"] += 1
         return exec_calls["count"] == 1
-
-    def _raise_open_datatree(*args, **kwargs):
-        raise RuntimeError("broken workspace")
 
     def _track_set_option(self, option, on=True):
         if option == QtWidgets.QFileDialog.Option.DontUseNativeDialog and on:
@@ -579,16 +578,11 @@ def test_load_workspace_error_no_duplicate_alert(
     monkeypatch.setattr(QtWidgets.QFileDialog, "setOption", _track_set_option)
     monkeypatch.setattr(QtWidgets.QFileDialog, "exec", _fake_exec)
     monkeypatch.setattr(
-        QtWidgets.QFileDialog,
-        "selectedFiles",
-        lambda self: ["broken_workspace.itws"],
-    )
-    monkeypatch.setattr(
-        workspace_arrays, "open_workspace_datatree", _raise_open_datatree
+        QtWidgets.QFileDialog, "selectedFiles", lambda self: [str(source)]
     )
 
     with manager_context() as manager:
-        ImageToolManager.load(manager, native=False)
+        assert not manager.load(native=False)
 
         QtWidgets.QApplication.processEvents()
 
@@ -608,8 +602,9 @@ def test_workspace_file_lock_error_detects_nested_blocking_io() -> None:
     )
 
 
-def test_import_workspace_locked_file_shows_specific_error(
-    qtbot,
+@pytest.mark.parametrize("route", ["open", "import"])
+def test_locked_workspace_shows_specific_error(
+    route,
     monkeypatch,
     tmp_path,
     manager_context: Callable[
@@ -624,8 +619,10 @@ def test_import_workspace_locked_file_shows_specific_error(
         raise BlockingIOError(35, "unable to lock file")
 
     monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda self: True)
-    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda self: [fname])
-    monkeypatch.setattr(workspace_arrays, "open_workspace_datatree", _raise_locked)
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "selectedFiles", lambda self: [str(fname)]
+    )
+    monkeypatch.setattr(workspace_arrays, "_read_workspace_header", _raise_locked)
     monkeypatch.setattr(
         workspace_controller,
         "_show_workspace_file_lock_error",
@@ -638,7 +635,10 @@ def test_import_workspace_locked_file_shows_specific_error(
     )
 
     with manager_context() as manager:
-        assert not manager.import_workspace(native=False)
+        if route == "open":
+            assert not manager.load(native=False)
+        else:
+            assert not manager.import_workspace(native=False)
 
     assert lock_calls == [fname]
     assert generic_calls == []
