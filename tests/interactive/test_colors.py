@@ -653,6 +653,7 @@ def test_itool_child_inherits_robust_colormap_preference(
             child = manager.get_imagetool(uid)
         else:
             (child,) = area._associated_tools_list
+            qtbot.addWidget(child)
         assert child.slicer_area.levels_robust is use_parent_colormap
         assert not child.slicer_area.undoable
         if use_parent_colormap:
@@ -1308,6 +1309,20 @@ def test_colormap_combobox_popup_populates_once_before_loading_thumbnails(
     combo._populate()
 
     assert combo.count() == count
+
+
+def test_colormap_combobox_hiding_window_does_not_activate_color(qtbot) -> None:
+    combo = ColorMapComboBox()
+    qtbot.addWidget(combo)
+    combo.ensure_populated()
+    combo.show()
+    with qtbot.assert_not_emitted(combo.currentTextChanged):
+        combo.hide()
+    combo.show()
+    combo.showPopup()
+    with qtbot.wait_signal(combo.currentTextChanged) as signal:
+        combo.hidePopup()
+    assert signal.args == [combo.currentText()]
 
 
 def test_colormap_combobox_load_all_keeps_current_selection(qtbot) -> None:

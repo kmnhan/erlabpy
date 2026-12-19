@@ -287,6 +287,7 @@ def _imported_input_labels(spec: ToolProvenanceSpec | None) -> _InputLabels:
 class _ProvenanceRevisionStore:
     def __init__(self) -> None:
         self._records: dict[str, _ProvenanceRevision] = {}
+        self.generation = 0
         self._data: dict[str, xr.DataArray] = {}
         self._graph_owned: set[str] = set()
         self._graph: weakref.ReferenceType[ProvenanceGraph] | None = None
@@ -294,6 +295,11 @@ class _ProvenanceRevisionStore:
 
     def __contains__(self, revision_id: object) -> bool:
         return revision_id in self._records
+
+    def _set_record(self, record: _ProvenanceRevision) -> None:
+        """Track record changes independently of reads that populate the data cache."""
+        self._records[record.revision_id] = record
+        self.generation += 1
 
     def bind_graph(self, graph: ProvenanceGraph) -> None:
         # A pending save or a release callback can outlive the Manager.
@@ -311,7 +317,7 @@ class _ProvenanceRevisionStore:
         self._graph_owned.add(key)
         graph = self.graph
         if graph is not None and graph.has_producer(key):
-            self._records[key] = record.without_history()
+            self._set_record(record.without_history())
 
     def add(
         self,
@@ -369,7 +375,7 @@ class _ProvenanceRevisionStore:
             output_alias=output_alias,
             input_labels=input_labels,
         )
-        self._records[revision_id] = record
+        self._set_record(record)
         if protected is not None:
             self._data[revision_id] = protected
         if graph_owned:
@@ -390,7 +396,7 @@ class _ProvenanceRevisionStore:
         if record.source_owner_uid == owner:
             return revision_id
         key = uuid.uuid4().hex
-        self._records[key] = replace(record, revision_id=key, source_owner_uid=owner)
+        self._set_record(replace(record, revision_id=key, source_owner_uid=owner))
         if revision_id in self._data:
             self._data[key] = self._data[revision_id]
         return key
@@ -421,13 +427,12 @@ class _ProvenanceRevisionStore:
     def release_checkpoint(self, revision_id: str) -> None:
         """Release replayable values when the last reader stops using them."""
         if self.has_data(revision_id):
-            self._records[revision_id] = replace(
-                self._records[revision_id], checkpoint=None
-            )
+            self._set_record(replace(self._records[revision_id], checkpoint=None))
             self._data.pop(revision_id, None)
 
     def discard_unpublished(self, revision_id: str) -> None:
         """Release a candidate after its installation was cancelled or failed."""
+        self.generation += 1
         self._graph_owned.discard(revision_id)
         self._records.pop(revision_id, None)
         self._data.pop(revision_id, None)
@@ -463,8 +468,8 @@ class _ProvenanceRevisionStore:
     def attach_checkpoint(self, revision_id: str, protected: xr.DataArray) -> None:
         if self.has_data(revision_id):
             return
-        self._records[revision_id] = replace(
-            self._records[revision_id], checkpoint=_RevisionCheckpoint()
+        self._set_record(
+            replace(self._records[revision_id], checkpoint=_RevisionCheckpoint())
         )
         self._data[revision_id] = protected
 
@@ -495,10 +500,7 @@ class _ProvenanceRevisionStore:
             primary_revision_id=source_revision_id,
             source_owner_uid=source_owner_uid,
         )
-        self._records[revision_id] = replace(
-            self._records[revision_id], checkpoint=_RevisionCheckpoint()
-        )
-        self._data[revision_id] = protected
+        self.attach_checkpoint(revision_id, protected)
         return revision_id
 
     @property
@@ -819,7 +821,7 @@ class _ProvenanceRevisionStore:
     def set_input_labels(self, key: str, labels: _InputLabels, *, owner: str) -> None:
         """Name the external operands of a calculation imported from a release."""
         if key in self._records:
-            self._records[key] = replace(self._records[key], input_labels=labels)
+            self._set_record(replace(self._records[key], input_labels=labels))
         elif labels:
             self.add(
                 revision_id=key,
@@ -1148,6 +1150,8 @@ class _ProvenanceRevisionStore:
             raise ValueError(
                 f"Provenance revisions already exist: {', '.join(sorted(conflicts))}"
             )
+        if staged._records:
+            self.generation += 1
         self._records.update(staged._records)
         self._data.update(staged._data)
 
@@ -1161,16 +1165,14 @@ class _ProvenanceRevisionStore:
         record = self._records[revision_id]
         if record.checkpoint is None and not restore:
             raise ValueError("Cannot bind a revision without a data checkpoint")
-        self._records[revision_id] = replace(
-            record,
-            checkpoint=_RevisionCheckpoint(source),
-        )
+        self._set_record(replace(record, checkpoint=_RevisionCheckpoint(source)))
         self._data.pop(revision_id, None)
 
     def discard_unreachable(self, revision_ids: Iterable[str]) -> None:
         roots = set(revision_ids) | self.retained_roots
         retained = self._reachable_ids(roots)
         checkpoints = self.checkpoint_revision_ids(roots)
+        self.generation += 1
         self._records = {
             key: record if key in checkpoints else replace(record, checkpoint=None)
             for key, record in self._records.items()

@@ -952,10 +952,7 @@ class _WorkspaceLoader:
 
     def _workspace_file_can_restore_replace_backup(self, path: pathlib.Path) -> bool:
         try:
-            root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(path)
-            schema_version, manifest = (
-                workspace_format._workspace_file_metadata_from_attrs(root_attrs)
-            )
+            _, generation = workspace_arrays._read_workspace_header(path)
         except Exception:
             logger.debug(
                 "Cannot use workspace file rollback backup for %s",
@@ -963,12 +960,7 @@ class _WorkspaceLoader:
                 exc_info=True,
             )
             return False
-        return (
-            workspace_format._workspace_schema_uses_immutable_generations(
-                schema_version
-            )
-            and manifest is not None
-        )
+        return generation is not None
 
     def _workspace_replace_backup_for_load(
         self,
@@ -2488,19 +2480,11 @@ class _WorkspaceLoader:
     def _restore_replaced_workspace_file(self, path: pathlib.Path) -> None:
         self._manager.remove_all_tools()
         self._controller._drain_workspace_restore_events()
-        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(path)
-        schema_version, manifest = workspace_format._workspace_file_metadata_from_attrs(
-            root_attrs
-        )
-        if (
-            workspace_format._workspace_schema_uses_immutable_generations(
-                schema_version
-            )
-            and manifest is not None
-        ):
+        _, generation = workspace_arrays._read_workspace_header(path)
+        if generation is not None:
             self._from_h5py_workspace_file(
                 path,
-                manifest,
+                generation.manifest,
                 replace=False,
                 mark_dirty=False,
             )
@@ -2950,10 +2934,7 @@ class _WorkspaceLoader:
                 manifest = store.current_generation().manifest
         if manifest is None:
             with contextlib.suppress(Exception):
-                attrs = workspace_arrays._read_workspace_root_attrs_h5py(fname)
-                _schema, manifest = (
-                    workspace_format._workspace_file_metadata_from_attrs(attrs)
-                )
+                _, manifest = workspace_arrays._read_workspace_metadata(fname)
         return manifest
 
     def _workspace_payload_path_for_uid(
@@ -3097,11 +3078,10 @@ class _WorkspaceLoader:
         self._missing_workspace_colormaps = []
         self._skipped_workspace_nodes = []
         profiler = _WorkspaceLoadProfiler(fname)
-        schema_version = 1
         nodes_before_load = frozenset(self._manager._tool_graph.nodes)
 
         def _remember_associated_metadata(
-            path: pathlib.Path, manifest: Mapping[str, typing.Any] | None
+            path: pathlib.Path, manifest: dict[str, typing.Any] | None
         ) -> None:
             state = self._manager._workspace_state
             if state.path is None:
@@ -3113,9 +3093,7 @@ class _WorkspaceLoader:
                 if store is None:
                     return
                 manifest = store.current_generation().manifest
-            state.saved_manifest = (
-                None if manifest is None else copy.deepcopy(dict(manifest))
-            )
+            state.saved_manifest = manifest
             state.saved_extension_object_ids = (
                 frozenset()
                 if manifest is None
@@ -3127,193 +3105,128 @@ class _WorkspaceLoader:
                 )
             )
 
-        def _retain_imported_source(
-            access: _WorkspaceDocumentAccess, loaded: bool
-        ) -> bool:
-            finished = self._finish_workspace_file_load(loaded)
-            if finished:
-                candidate_uids = (
-                    frozenset(self._manager._tool_graph.nodes)
-                    if replace
-                    else frozenset(self._manager._tool_graph.nodes) - nodes_before_load
-                )
-                for uid in candidate_uids:
-                    self._controller._sync_node_workspace_sources(
-                        self._manager._tool_graph.nodes[uid]
-                    )
-            return finished
-
         try:
             with self._controller._workspace_document_access_context(fname) as access:
                 with profiler.stage("metadata read"):
                     workspace_storage._recover_workspace_transactions(access.path)
-                try:
-                    with profiler.stage("metadata read"):
-                        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(
-                            access.path
-                        )
-                        schema_version, manifest = (
-                            workspace_format._workspace_file_metadata_from_attrs(
-                                root_attrs
-                            )
-                        )
-                    if (
-                        workspace_format._workspace_schema_uses_immutable_generations(
-                            schema_version
-                        )
-                        and manifest is not None
-                    ):
-                        current_manifest = typing.cast(
-                            "Mapping[str, typing.Any]", manifest
-                        )
-                        load_store = None
-                        owns_load_store = False
-                        store_adopted = False
-                        if associate:
-                            load_store = workspace_store.WorkspaceStore.active(
-                                access.path
-                            )
-                            if load_store is None:
-                                load_store = workspace_store.WorkspaceStore(access.path)
-                                owns_load_store = True
-                        try:
-                            selected_paths: set[str] | None = None
-                            if select:
-                                with profiler.stage("selection dialog setup"):
-                                    dialog = _ChooseFromWorkspaceManifestDialog(
-                                        self._manager, current_manifest
-                                    )
-                                if (
-                                    dialog.exec()
-                                    != QtWidgets.QDialog.DialogCode.Accepted
-                                ):
-                                    return self._finish_workspace_file_load(False)
-                                selected_paths = dialog.selected_paths()
-                            incoming_extension_state = self._prepare_extension_scripts(
-                                access.path,
-                                current_manifest,
-                                selected_paths=selected_paths,
-                            )
-                            incoming_trust = (
-                                self._controller._loaded_workspace_code_trust(
-                                    access.path,
-                                    current_manifest,
-                                    selected_paths=selected_paths,
-                                )
-                            )
-                            loaded = self._controller._load_with_code_trust(
-                                incoming_trust,
-                                replace=replace,
-                                load=lambda: self._from_h5py_workspace_file(
-                                    access.path,
-                                    current_manifest,
-                                    replace=replace,
-                                    mark_dirty=mark_dirty,
-                                    selected_paths=selected_paths,
-                                    profiler=profiler,
-                                    incoming_extension_state=(incoming_extension_state),
-                                ),
-                            )
-                            if loaded and associate:
-                                self._controller._associate_loaded_workspace_file(
-                                    access.path,
-                                    schema_version,
-                                    native=native,
-                                    workspace_access=access,
-                                    rebind_data=False,
-                                )
-                                _remember_associated_metadata(access.path, manifest)
-                                store_adopted = (
-                                    self._controller._workspace_store is load_store
-                                )
-                                if replace:
-                                    self._restore_workspace_option_overrides(manifest)
-                                    self._restore_workspace_loader_state(
-                                        manifest, apply_explorer=False
-                                    )
-                            if loaded:
-                                self._manager._extensions.notify_unavailable_workspace_requirements()
-                            return _retain_imported_source(access, loaded)
-                        finally:
-                            if (
-                                owns_load_store
-                                and not store_adopted
-                                and load_store is not None
-                            ):
-                                load_store.close()
-                except Exception:
-                    if workspace_format._workspace_schema_uses_immutable_generations(
-                        schema_version
-                    ):
-                        raise
-                    logger.debug(
-                        "Failed h5py workspace load path; falling back to DataTree",
-                        exc_info=True,
+                    attrs, generation = workspace_arrays._read_workspace_header(
+                        access.path
                     )
-                fallback_store = None
-                owns_fallback_store = False
-                fallback_store_adopted = False
+                    # Recovery can select a released save after a failed migration.
+                    schema_version = (
+                        workspace_format._workspace_schema_version_from_attrs(attrs)
+                        if generation is None
+                        else generation.manifest["schema_version"]
+                    )
+
+                owned_store = None
                 if (
                     associate
                     and schema_version
                     >= _persistence_constants.WORKSPACE_LEGACY_SCHEMA_VERSION
+                    and workspace_store.WorkspaceStore.active(access.path) is None
                 ):
-                    fallback_store = workspace_store.WorkspaceStore.active(access.path)
-                    if fallback_store is None:
-                        fallback_store = workspace_store.WorkspaceStore(access.path)
-                        owns_fallback_store = True
+                    owned_store = workspace_store.WorkspaceStore(access.path)
+                manifest: dict[str, typing.Any] | None
                 try:
-                    with profiler.stage("metadata read"):
-                        tree = workspace_arrays.open_workspace_datatree(
-                            access.path, chunks=None
+                    if generation is not None:
+                        # Restore can remap IDs. Keep the verified copy private.
+                        current_manifest = copy.deepcopy(generation.manifest)
+                        selected_paths: set[str] | None = None
+                        if select:
+                            with profiler.stage("selection dialog setup"):
+                                dialog = _ChooseFromWorkspaceManifestDialog(
+                                    self._manager, current_manifest
+                                )
+                            if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                                return self._finish_workspace_file_load(False)
+                            selected_paths = dialog.selected_paths()
+                        incoming_extension_state = self._prepare_extension_scripts(
+                            access.path,
+                            current_manifest,
+                            selected_paths=selected_paths,
                         )
-                        schema_version, manifest = (
-                            workspace_format._workspace_file_metadata_from_attrs(
-                                tree.attrs
-                            )
+                        incoming_trust = self._controller._loaded_workspace_code_trust(
+                            access.path,
+                            current_manifest,
+                            selected_paths=selected_paths,
                         )
-                    incoming_trust = self._controller._legacy_workspace_code_trust(
-                        access.path
-                    )
-                    loaded = self._controller._load_with_code_trust(
-                        incoming_trust,
-                        replace=replace,
-                        load=lambda: self._from_datatree(
-                            tree,
+                        loaded = self._controller._load_with_code_trust(
+                            incoming_trust,
                             replace=replace,
-                            mark_dirty=mark_dirty,
-                            select=select,
-                            workspace_file_path=access.path,
-                            profiler=profiler,
-                        ),
-                    )
-                    if replace:
-                        self._manager._workspace_state.save_as_only = False
-                        self._manager._workspace_state.degraded_reasons = ()
+                            load=lambda: self._from_h5py_workspace_file(
+                                access.path,
+                                current_manifest,
+                                replace=replace,
+                                mark_dirty=mark_dirty,
+                                selected_paths=selected_paths,
+                                profiler=profiler,
+                                incoming_extension_state=incoming_extension_state,
+                            ),
+                        )
+                        manifest = current_manifest
+                    else:
+                        with profiler.stage("metadata read"):
+                            tree = workspace_arrays.open_workspace_datatree(
+                                access.path, chunks=None
+                            )
+                            schema_version, manifest = (
+                                workspace_format._workspace_file_metadata_from_attrs(
+                                    tree.attrs
+                                )
+                            )
+                        incoming_trust = self._controller._legacy_workspace_code_trust(
+                            access.path
+                        )
+                        loaded = self._controller._load_with_code_trust(
+                            incoming_trust,
+                            replace=replace,
+                            load=lambda: self._from_datatree(
+                                tree,
+                                replace=replace,
+                                mark_dirty=mark_dirty,
+                                select=select,
+                                workspace_file_path=access.path,
+                                profiler=profiler,
+                            ),
+                        )
+                        if replace:
+                            self._manager._workspace_state.save_as_only = False
+                            self._manager._workspace_state.degraded_reasons = ()
                     if loaded and associate:
                         self._controller._associate_loaded_workspace_file(
                             access.path,
                             schema_version,
                             native=native,
                             workspace_access=access,
+                            rebind_data=generation is None,
                         )
-                        _remember_associated_metadata(access.path, manifest)
-                        fallback_store_adopted = (
-                            self._controller._workspace_store is fallback_store
+                        _remember_associated_metadata(
+                            access.path,
+                            generation.manifest if generation is not None else manifest,
                         )
                         if replace:
                             self._restore_workspace_option_overrides(manifest)
                             self._restore_workspace_loader_state(
                                 manifest, apply_explorer=False
                             )
-                    return _retain_imported_source(access, loaded)
+                    if loaded and generation is not None:
+                        self._manager._extensions.notify_unavailable_workspace_requirements()
+                    if not self._finish_workspace_file_load(loaded):
+                        return False
+                    nodes = self._manager._tool_graph.nodes
+                    for uid, node in nodes.items():
+                        if replace or uid not in nodes_before_load:
+                            self._controller._sync_node_workspace_sources(node)
+                    if associate and replace and not select:
+                        self._controller.saving._bind_display_base(generation)
+                    return True
                 finally:
                     if (
-                        owns_fallback_store
-                        and not fallback_store_adopted
-                        and fallback_store is not None
+                        owned_store is not None
+                        and self._controller._workspace_store is not owned_store
                     ):
-                        fallback_store.close()
+                        owned_store.close()
         finally:
             self._missing_workspace_colormaps = previous_missing_colormaps
             self._skipped_workspace_nodes = previous_skipped_nodes

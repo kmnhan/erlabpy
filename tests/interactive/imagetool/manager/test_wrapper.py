@@ -71,21 +71,24 @@ def test_manager_activation_respects_show_option(
         assert window.isVisible() is show
 
 
-def test_reapplying_workspace_link_state_keeps_color_cache_valid() -> None:
-    invalidated: list[None] = []
-    node = types.SimpleNamespace(
-        _workspace_link_key="link-group",
-        _workspace_link_colors=True,
-        manager=types.SimpleNamespace(
-            _invalidate_workspace_link_color_cache=lambda: invalidated.append(None)
-        ),
-    )
+def test_reapplying_workspace_link_state_keeps_color_cache_valid(
+    manager_context,
+) -> None:
+    with manager_context() as manager:
+        data = xr.DataArray(np.arange(12.0).reshape(3, 4))
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        node.set_workspace_link_state("link-group", link_colors=True)
+        manager._reconcile_workspace_link_color_cache()
+        state = manager._workspace_state
+        previous = state.binding_generation
 
-    _ManagedWindowNode.set_workspace_link_state(node, "link-group", link_colors=False)
+        node.set_workspace_link_state("link-group", link_colors=False)
 
-    assert invalidated == []
-    assert node._workspace_link_key == "link-group"
-    assert node._workspace_link_colors is False
+        assert not manager._workspace_link_color_cache_dirty
+        assert node.workspace_link_key == "link-group"
+        assert not node.workspace_link_colors
+        assert state.binding_generation > previous
 
 
 def test_wrapper_provenance_value_remap_updates_input_specs() -> None:

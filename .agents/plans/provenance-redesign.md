@@ -21,6 +21,8 @@ Use the [workflow evidence](#workflow-coverage), the
 [developer guide](../../docs/source/contributing/imagetool-transforms.md)
 and the [new performance measurements](#measurements-for-the-six-follow-up-phases).
 The [milestones](#milestones) record the changes and checks at each step.
+[Display saves](#60-display-saves) reuse the saved calculation and its
+data when only the window layout changes.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -3193,8 +3195,8 @@ Existing revisions retain their IDs. In the measured file, different map
 states still refer to both sets of scans. Merging those IDs would change
 recorded input bindings and could change the signed locations of code.
 
-The Manager converts older fit payloads on load or approval. A save walks
-the reachable revisions and the native graph. The writer returns the
+The Manager converts older fit payloads on load or approval. A full save
+walks the reachable revisions and the native graph. The writer returns the
 verified manifest of the committed generation. The Manager uses it for
 the next delta and checks its executable content in document order.
 Each Manager retains one set of inspection results. An unchanged program
@@ -3225,6 +3227,172 @@ As a control, the 154 pairs of stored scans were compared. All matched.
 The comparison took 1.09 s with the eager reader and 4.74 s with the lazy
 reader. Neither run kept the arrays in the revision store. This check
 excludes loading the incoming scans.
+
+### 60. Display saves
+
+After a user hides an ImageTool, Save records the window change without
+visiting unrelated inputs. The native graph owns the calculation. The
+accepted revisions, the next recipe, the array references and the approval
+of each program stay the same.
+
+At `1852ae668`, a save with 64 windows and 1,536 scan inputs made 3,072
+file path resolutions and 3,264 HDF5 object checks for the inputs. It
+wrote no new arrays. Code trust took about 25 ms of the 308 ms in
+section 59. The Manager also built every window label twice and the
+worker serialized the entire manifest twice.
+
+#### Storage and compatibility
+
+Development schema 8 uses one compact display table per generation. A
+generation is a complete, independently readable save. It requires no
+edit log. The Manager reads supported releases through schema 7 and
+converts them on save. Opening a released file leaves its bytes unchanged.
+Earlier development layouts and the paging prototype have no reader.
+
+| Owner | Saved fields |
+| --- | --- |
+| Immutable metadata body | Native graph, retained revisions, scripts, tool results, bindings, node order and paths, payload references, notes, filters and other settings |
+| Display table | ImageTool visibility and geometry by stable window ID (UID), Manager window geometry and splitter positions |
+| Generation manifest | Schema version, body checksum and the display table, protected by the manifest checksum |
+
+The body keeps a slot for each ImageTool window state. The value occurs
+only in the display table. This preserves the order of the attributes when
+the reader restores the complete manifest. Save writes no window state to
+new array objects. Existing array objects can retain older attributes.
+The manifest supplies the current values.
+
+#### Implementation and checks
+
+1. **Regression tests.** The workspace tests check both writers after
+   reopen. A reverted note, a show and hide with unchanged geometry, and
+   an identical full plan leave the bytes and sequence unchanged. A match
+   starts no write session or cleanup. A missing object, damaged newest
+   generation or required migration still needs repair or a reported error.
+
+2. **One encoding.** The store encodes each part once. For a full save
+   it compares the proposed manifest bytes with the actual newest
+   generation. An exact match also requires a valid body, valid objects
+   and current file attributes. The reader rejects missing, duplicate and
+   foreign window IDs and unknown display fields. The loader, importer
+   and compactor use the same restored manifest. The loader and importer
+   read the schema version of the recovered generation. If all generations
+   are damaged, they report the failure without scanning a legacy tree.
+
+3. **Edit ownership.** Visibility and geometry use the existing list of
+   dirty events. A note and a hide on the same window require a full save
+   in either order. The color selector only restores a preview after its
+   popup opens. Hiding the parent used to emit an extra color change.
+   A link color setting changes saved state. Only a change of link group
+   requires new badge colors.
+
+4. **Capture.** After a complete load or full save the Manager indexes the
+   verified manifest by UID and records which windows can hold readers
+   of this file. It checks the document, store, approval, window order,
+   graph, revision records and bindings before reusing that body.
+   It drains queued events and captures the changed windows and Manager
+   settings. A first show can normalize cursor values or replace an older
+   writer version. If any other saved field would change, the Manager uses
+   the full writer. Cursor, color, filter and code edits stay on that path.
+   The same rule applies to migration, recovery, Save As, mixed edits,
+   extensions, unfinished tool results and embedded figure repairs.
+
+5. **Publication and recovery.** The worker checks the file identity,
+   workspace ID, sequence and manifest checksum under the store lock.
+   It verifies staged metadata before publication and flushes the file
+   before reporting success. The first display save after a body change
+   can need a second verified copy of the body. Once both copies match,
+   the next generation links the older independent copy before removing
+   its previous link. The two retained generations always use separate
+   body datasets. The store can retire matching links directly. It runs
+   ordinary collection when a different body leaves retention and
+   preserves leased objects and pinned readers. The tests damage each
+   copy in turn and also exercise the file copy fallback without locking.
+
+6. **Completion.** Only the captured edits in the same document become
+   clean. A later edit to the same UID stays dirty. A queued save retains
+   the cleanup request even if its own changes were reverted. On failure
+   the Manager keeps the previous baseline and revalidates through the
+   full writer on retry. This covers failure on either side of publication.
+   Display saves update only the affected modified flags. They skip label
+   construction, revision rebinding, code inspection and signing. When
+   the workspace is already first in Open Recent, Save leaves the list
+   in place and avoids resolving paths to other files.
+   A checksum never grants approval. Open and full save still inspect
+   executable content. Tests cover changed recipes, moved and reordered
+   owners, partial approval and unapproved code.
+
+#### Measurements
+
+Local tests ran on an M1 Pro with Python 3.14.3 and offscreen PyQt6.
+Timing started at the Manager Save call and ended at its completion
+callback. This includes publication and excludes drawing the window
+and later cleanup. Section 59 used a different Python environment.
+
+**Signed files from main.** Main (`1e1a65303`) wrote a signed schema 7 file
+for each size. Each build opened two fresh copies with 64 hidden ImageTools.
+After the first show and hide, each trial toggled one window eight times.
+All saved signatures and data passed the reopen checks.
+
+| Inputs | Main median | `1852ae668` median | Section 60 median | Section 60 95th percentile |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 281 ms | 31 ms | 2.76 ms | 3.27 ms |
+| 384 | 1,009 ms | 85 ms | 2.86 ms | 3.39 ms |
+| 1,536 | 3,577 ms | 275 ms | 2.90 ms | 3.53 ms |
+
+For 1,536 inputs the first save converted the file in 243 ms. The next
+save took 8.2 ms. Reopening each build's output took 6.98 s on main,
+4.27 s at `1852ae668` and 4.29 s here. These last figures use only two
+opens each and leave all 64 ImageTools deferred.
+
+**Number of edits.** Two runs reversed the build order. Both used files
+with 64 ImageTools and 1,536 inputs. Each input was a 32 × 32 `float32`
+array. The median of 20 saves for 1, 8, 32 and 64 changed windows was
+2.8, 4.7, 8.6 and 13.8 ms. For one change the GUI returned in 0.59 ms.
+A separate instrumented save wrote 10,511 bytes, down from 3,226,648.
+It read no body or array, resolved no scan paths and did no graph capture,
+payload checks, label construction, code inspection or workspace cleanup.
+
+**Restored windows.** The two builds opened copies of a 0.96 GiB file
+with identical logical manifests and arrays. Seven of the 12 ImageTools
+needed a full save the first time they appeared. With 300 ms between the
+edit and Save to let the plots settle, the median of 144 repeat saves
+across two runs fell from 94.9 to 9.9 ms. The 95th percentile fell
+from 105.4 to 16.8 ms.
+Reopening preserved all 12 arrays, 327 revisions, 340 object references
+and 17 code entries. Unapproved code stayed unapproved.
+
+**Other edits.** In six cycles with 1,536 inputs, a note took 251 ms,
+a recipe change 288 ms and a data replacement 265 ms. The previous
+medians were 292, 286 and 273 ms. After 50 visibility changes, however,
+a replacement took 332 ms here and 279 ms before. A trace showed
+59 ms of Python garbage collection during that save. The earlier build
+had similar pauses during visibility saves. The first display save
+after a note took 9.5 ms with background cleanup complete at 53 ms.
+The next took 3.7 ms. A full save with no edits still took 247 ms to
+prepare and verify. Save As took 401 ms and reopen took 4.37 s.
+
+**Scale and recovery.** One ImageTool with 1, 64 and 256 native additions
+took 2.67, 2.41 and 2.57 ms per display save. At fixed history, files of
+0.27, 13.2 and 209 MiB took 2.66, 2.72 and 2.75 ms. The tests opened five
+released fixtures and three files from main six times each. Opening a
+file preserved its size and modification time. The first note save read no
+ImageTool signal datasets. A separate check traced 27–28 ms pauses in two small
+fixtures to Python garbage collection. They affected the medians only
+when the test forced a collection between Manager sessions.
+
+With 64 windows and 1,536 inputs, 1,024 consecutive saves retained two
+independent body datasets at the same addresses. After the first save,
+peak additional growth was 11.1 KiB. The median was 2.81 ms and the 95th
+percentile was 3.43 ms. The two generations retained all 1,600 objects
+and 64 code entries. Closing the workspace released all readers and leases.
+
+**Limit on window count.** The worker rewrites one display table. In a
+storage test with a shared payload, changing one row took 1.37 ms at
+64 windows, 3.96 ms at 1,024 and 25.41 ms at 8,192. At 8,192 windows,
+64 adjacent changes took 25.89 ms and 64 scattered changes took 25.99 ms.
+This excludes the GUI. Pages of 32 took 2.05 ms at 8,192 windows in the
+earlier prototype. Defer an index until end-to-end measurements on real
+workspaces justify another storage format.
 
 ## Review priorities
 

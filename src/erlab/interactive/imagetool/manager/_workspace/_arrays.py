@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import json
 import math
 import os
 import pathlib
@@ -45,6 +44,7 @@ from erlab.interactive.imagetool.manager._workspace._format import (
     _restore_workspace_serialized_attrs,
     _sanitize_workspace_attr_names,
     _workspace_file_is_workspace,
+    _workspace_file_metadata_from_attrs,
     _workspace_schema_uses_immutable_generations,
     _workspace_schema_version_from_attrs,
     _workspace_serializable_attrs,
@@ -958,50 +958,33 @@ def _h5py_attrs_to_dict(
     return _restore_workspace_serialized_attrs(out) if restore else out
 
 
-def _read_workspace_root_attrs_h5py(
+def _read_workspace_header(
     fname: str | os.PathLike[str],
-) -> dict[typing.Hashable, typing.Any]:
+) -> tuple[
+    dict[typing.Hashable, typing.Any], workspace_store._WorkspaceGeneration | None
+]:
+    """Read the document header and its exact validated generation together."""
     ensure_workspace_hdf5_filters_registered()
-    active_store = workspace_store.WorkspaceStore.active(fname)
-    if active_store is not None:
-        with active_store.read_session() as h5_file:
-            attrs = _h5py_attrs_to_dict(h5_file.attrs)
-            if _workspace_schema_uses_immutable_generations(
-                _workspace_schema_version_from_attrs(attrs)
-            ):
-                attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
-                    active_store.current_generation().manifest
-                )
-            return attrs
-
     with _open_workspace_h5_file_for_read(fname) as h5_file:
         if not _workspace_file_is_workspace(h5_file):
             raise ValueError("Not a valid workspace file")
         attrs = _h5py_attrs_to_dict(h5_file.attrs)
+        generation = None
         if _workspace_schema_uses_immutable_generations(
             _workspace_schema_version_from_attrs(attrs)
         ):
-            generation_root = h5_file.get(
-                _persistence_constants.WORKSPACE_GENERATIONS_GROUP
-            )
-            if generation_root is None:
-                raise ValueError("Workspace has no committed generation")
-            for name in sorted(generation_root, reverse=True):
-                if (
-                    len(name) != _persistence_constants.WORKSPACE_GENERATION_WIDTH
-                    or not name.isdigit()
-                ):
-                    continue
-                with contextlib.suppress(Exception):
-                    attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
-                        workspace_store.WorkspaceStore._read_manifest(
-                            generation_root[name]
-                        )
-                    )
-                    break
-            if _persistence_constants.WORKSPACE_MANIFEST_ATTR not in attrs:
-                raise ValueError("Workspace has no valid committed generation")
-        return attrs
+            generation = workspace_store.WorkspaceStore.read_generation(h5_file)
+        return attrs, generation
+
+
+def _read_workspace_metadata(
+    fname: str | os.PathLike[str],
+) -> tuple[int, dict[str, typing.Any] | None]:
+    attrs, generation = _read_workspace_header(fname)
+    if generation is None:
+        return _workspace_file_metadata_from_attrs(attrs)
+    # Recovery can select the released generation that preceded migration.
+    return generation.manifest["schema_version"], generation.manifest
 
 
 def _workspace_h5py_dataset_storage_supported(dataset: typing.Any) -> bool:

@@ -1346,8 +1346,7 @@ def test_workspace_schema_from_single_value_hdf5_attribute(tmp_path) -> None:
         # The 3.21 writer used h5netcdf, which can store a scalar as an array.
         h5_file.attrs[key] = np.array([3])
 
-    attrs = workspace_arrays._read_workspace_root_attrs_h5py(path)
-    assert workspace_format._workspace_file_metadata_from_attrs(attrs) == (3, None)
+    assert workspace_arrays._read_workspace_metadata(path) == (3, None)
     with pytest.raises(ValueError, match="schema version"):
         workspace_format._workspace_file_metadata_from_attrs({key: np.array([3, 7])})
 

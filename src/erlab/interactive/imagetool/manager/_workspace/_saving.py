@@ -82,6 +82,9 @@ class _WorkspaceSaveSnapshot:
     generation_plan: workspace_storage._WorkspaceGenerationPlan
     compression_mode: WorkspaceCompressionMode
     trusted_lineage: bool
+    committed: workspace_store._WorkspaceGeneration | None = field(
+        default=None, init=False
+    )
     repair_embedded_figure_data: bool = False
     serialized_tool_data_references: tuple[
         tuple[str, str, dict[str, dict[str, typing.Any]]], ...
@@ -148,6 +151,35 @@ class _WorkspaceSaveSnapshot:
                 self._figure_source_ownership.close()
             finally:
                 self._source_ownership.close()
+
+
+@dataclass
+class _DisplayBase:
+    """UI indexes that are valid only for one saved body and its live owners."""
+
+    saved: workspace_store._WorkspaceGeneration
+    owners: tuple[object, ...]
+    positions: dict[str, int]
+    readers: set[str]
+
+
+@dataclass
+class _DisplaySave:
+    """A display capture owns no datasets, scripts or lazy readers."""
+
+    generation: int
+    base: workspace_store._WorkspaceGeneration
+    windows: dict[str, str]
+    layout: dict[str, typing.Any]
+    committed: workspace_store._WorkspaceGeneration | None = field(
+        default=None, init=False
+    )
+
+    def close(self) -> None:
+        """No resources to release after this save."""
+
+
+_SaveRequest = _WorkspaceSaveSnapshot | _DisplaySave
 
 
 def _prepare_workspace_figure_repairs(snapshot: _WorkspaceSaveSnapshot) -> None:
@@ -252,7 +284,7 @@ class _WorkspaceSaveWorker(QtCore.QRunnable):
     def __init__(
         self,
         fname: str | os.PathLike[str],
-        snapshot: _WorkspaceSaveSnapshot,
+        snapshot: _SaveRequest,
         *,
         store: workspace_store.WorkspaceStore | None = None,
         reader_closers: tuple[Callable[[], None], ...] = (),
@@ -272,45 +304,61 @@ class _WorkspaceSaveWorker(QtCore.QRunnable):
             self._waiting_reported = True
             self.signals.waiting.emit()
 
+    def _write(self, snapshot: _SaveRequest) -> None:
+        if isinstance(snapshot, _DisplaySave):
+            if self._store is None:
+                raise workspace_store.WorkspaceStoreConflictError(
+                    "The workspace store changed"
+                )
+            snapshot.committed = self._store.publish_display(
+                snapshot.base,
+                windows=snapshot.windows,
+                layout=snapshot.layout,
+                on_contention=self._handle_contention,
+            )
+            return
+        _prepare_workspace_figure_repairs(snapshot)
+        owned_store = False
+        target_store = self._store
+        if target_store is None:
+            target_store = workspace_store.WorkspaceStore.active(self._fname)
+        if target_store is None:
+            workspace_storage._seed_workspace_save_as(
+                self._fname,
+                snapshot.generation_plan,
+                on_contention=self._handle_contention,
+            )
+            target_store = workspace_store.WorkspaceStore(
+                self._fname,
+                create=not pathlib.Path(self._fname).exists(),
+            )
+            owned_store = True
+        try:
+            committed = workspace_storage._write_workspace_generation(
+                target_store,
+                snapshot.generation_plan,
+                compression_mode=snapshot.compression_mode,
+                on_contention=self._handle_contention,
+            )
+            snapshot.committed = committed
+            # The store read and verified a private copy of the published
+            # metadata. Use it for adoption and the saved code signature.
+            snapshot.generation_plan = replace(
+                snapshot.generation_plan, manifest=committed.manifest
+            )
+            snapshot._figure_source_ownership.close()
+            if snapshot.repair_embedded_figure_data:
+                snapshot.close_data()
+                workspace_storage._compact_workspace_store(target_store)
+        finally:
+            if owned_store:
+                target_store.close()
+
     def run(self) -> None:
         start_time = time.perf_counter()
         error: _WorkspaceSaveError | None = None
         try:
-            _prepare_workspace_figure_repairs(self._snapshot)
-            owned_store = False
-            target_store = self._store
-            if target_store is None:
-                target_store = workspace_store.WorkspaceStore.active(self._fname)
-            if target_store is None:
-                workspace_storage._seed_workspace_save_as(
-                    self._fname,
-                    self._snapshot.generation_plan,
-                    on_contention=self._handle_contention,
-                )
-                target_store = workspace_store.WorkspaceStore(
-                    self._fname,
-                    create=not pathlib.Path(self._fname).exists(),
-                )
-                owned_store = True
-            try:
-                committed = workspace_storage._write_workspace_generation(
-                    target_store,
-                    self._snapshot.generation_plan,
-                    compression_mode=self._snapshot.compression_mode,
-                    on_contention=self._handle_contention,
-                )
-                # The store read and verified a private copy of the published
-                # metadata. Use it for adoption and the saved code signature.
-                self._snapshot.generation_plan = replace(
-                    self._snapshot.generation_plan, manifest=committed.manifest
-                )
-                self._snapshot._figure_source_ownership.close()
-                if self._snapshot.repair_embedded_figure_data:
-                    self._snapshot.close_data()
-                    workspace_storage._compact_workspace_store(target_store)
-            finally:
-                if owned_store:
-                    target_store.close()
+            self._write(self._snapshot)
         except workspace_storage._WorkspaceBackingFileNotFoundError as exc:
             error = _WorkspaceSaveError(
                 traceback_text=traceback.format_exc(),
@@ -335,8 +383,9 @@ class _WorkspaceSaveWorker(QtCore.QRunnable):
             error = _WorkspaceSaveError(traceback_text=traceback.format_exc())
         finally:
             # Source ownership ends when the GUI handles completion.
-            with contextlib.suppress(Exception):
-                self._snapshot.close_data()
+            if isinstance(self._snapshot, _WorkspaceSaveSnapshot):
+                with contextlib.suppress(Exception):
+                    self._snapshot.close_data()
         self.signals.finished.emit(time.perf_counter() - start_time, error)
 
 
@@ -411,6 +460,7 @@ class _WorkspaceSaver:
     ) -> None:
         self._manager = manager
         self._controller = controller
+        self._display_base: _DisplayBase | None = None
         self._figure_repair_cache: dict[
             str, tuple[bytes, tuple[figure_repair._WorkspaceFigureMismatch, ...]]
         ] = {}
@@ -499,28 +549,43 @@ class _WorkspaceSaver:
             snapshot.close()
             raise
 
+    @staticmethod
+    def _workspace_reader_closer(
+        node: _ManagedWindowNode, target: str | None
+    ) -> Callable[[], None] | None:
+        """Check the source only when the reader has not been identified yet."""
+        if node.imagetool is None:
+            return None
+        closer = node.slicer_area._data_resource_close_callback()
+        if (
+            closer is not None
+            and target is not None
+            and target
+            not in workspace_arrays.dataarray_source_paths(node.slicer_area._data)
+        ):
+            return None
+        return closer
+
     def _workspace_reader_closers(
-        self, fname: str | os.PathLike[str]
+        self, fname: str | os.PathLike[str], *, display: bool = False
     ) -> tuple[Callable[[], None], ...]:
         """Return reusable closers for displayed data from one workspace."""
-        target = workspace_arrays._normalized_file_path(fname)
-        if target is None:
-            return ()
-        closers: list[Callable[[], None]] = []
-        seen: set[int] = set()
-        for node in self._manager._tool_graph.nodes.values():
-            if node.imagetool is None:
-                continue
-            if target not in workspace_arrays.dataarray_source_paths(
-                node.slicer_area._data
-            ):
-                continue
-            closer = node.slicer_area._data_resource_close_callback()
-            if closer is None or id(closer) in seen:
-                continue
-            seen.add(id(closer))
-            closers.append(closer)
-        return tuple(closers)
+        nodes = self._manager._tool_graph.nodes
+        base = self._display_base if display else None
+        if base is None:
+            target = workspace_arrays._normalized_file_path(fname)
+            if target is None:
+                return ()
+            readers = nodes.keys()
+        else:
+            target = None
+            readers = base.readers
+        closers = {}
+        for uid in readers:
+            closer = self._workspace_reader_closer(nodes[uid], target)
+            if closer is not None:
+                closers[id(closer)] = closer
+        return tuple(closers.values())
 
     def _close_workspace_idle_readers(self, fname: str | os.PathLike[str]) -> None:
         for closer in self._workspace_reader_closers(fname):
@@ -1237,6 +1302,9 @@ class _WorkspaceSaver:
                 committed_generation.manifest,
                 trusted_lineage=snapshot.trusted_lineage,
             )
+            self._bind_display_base(
+                None if snapshot.repair_embedded_figure_data else committed_generation
+            )
         finally:
             if snapshot is not None:
                 snapshot.close()
@@ -1504,10 +1572,167 @@ class _WorkspaceSaver:
                 unavailable_uids.add(node_uid)
         return available, tuple(sorted(unavailable_uids))
 
-    def _workspace_save_snapshot(
-        self, fname: str | os.PathLike[str]
-    ) -> _WorkspaceSaveSnapshot:
+    def _owner_versions(self) -> tuple[object, ...]:
+        """Identify the live owners whose contents are in the saved body."""
+        state = self._manager._workspace_state
+        graph = self._manager._operations.graph
+        revisions = self._manager._provenance_revisions
+        return (
+            state.document_id,
+            self._controller._workspace_store,
+            state.code_trust,
+            self._manager._tool_graph.structure_generation,
+            graph,
+            graph.generation,
+            revisions,
+            revisions.generation,
+            state.binding_generation,
+        )
+
+    def _bind_display_base(
+        self, saved: workspace_store._WorkspaceGeneration | None
+    ) -> None:
+        """Bind the exact saved manifest once, after all full save or load work."""
+        self._display_base = None
+        state = self._manager._workspace_state
+        store = self._controller._workspace_store
+        if (
+            saved is None
+            or saved.root_checksum is None
+            or store is None
+            or store.workspace_id is None
+            or state.save_as_only
+            or state.saved_manifest is not saved.manifest
+            or state.schema_version
+            != workspace_format._current_workspace_schema_version()
+            or saved.manifest.get("erlab_version") != str(erlab.__version__)
+            or saved.manifest.get("extension_requirements")
+            or saved.manifest.get("embedded_extension_sources")
+        ):
+            return
+        nodes = self._manager._tool_graph.nodes
+        entries = saved.manifest["nodes"]
+        if len(entries) != len(nodes):
+            return
+        positions = {}
+        readers = set()
+        for i, entry in enumerate(entries):
+            uid = entry.get("uid")
+            if not isinstance(uid, str) or uid not in nodes or uid in positions:
+                return
+            positions[uid] = i
+            node = nodes[uid]
+            if node.is_imagetool:
+                # Keep IDs only. A callback can keep an old dataset alive.
+                if self._workspace_reader_closer(node, str(store.path)) is not None:
+                    readers.add(uid)
+                continue
+            # A full save may have to publish a tool result or repair a
+            # figure even if the user never opened its window.
+            if node.tool_window is not None and node.tool_window._result_definitions():
+                return
+            payload = entry.get("payload_attrs")
+            if not isinstance(payload, list):
+                return
+            attrs = workspace_format._restore_workspace_manifest_attrs(
+                payload,
+                keys=frozenset(
+                    {
+                        "tool_cls_qualname",
+                        "tool_state",
+                        _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR,
+                        _persistence_constants.TOOL_DATA_REFERENCES_ATTR,
+                    }
+                ),
+            )
+            if (
+                _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR in attrs
+                or figure_source_storage.embedded_workspace_sources(
+                    typing.cast("Mapping[str, typing.Any]", attrs)
+                )
+            ):
+                return
+        self._display_base = _DisplayBase(
+            saved, self._owner_versions(), positions, readers
+        )
+
+    def _adopt_display_save(self, snapshot: _DisplaySave) -> None:
+        if snapshot.committed is None:
+            raise RuntimeError("Display save did not return a verified generation")
+        self._manager._workspace_state.saved_manifest = snapshot.committed.manifest
+        base = self._display_base
+        if base is not None and base.saved is snapshot.base:
+            base.saved = snapshot.committed
+
+    def _display_save(self, fname: str | os.PathLike[str]) -> _DisplaySave | None:
+        state = self._manager._workspace_state
+        base = self._display_base
+        store = self._controller._workspace_store
+        if (
+            base is None
+            or base.saved.manifest is not state.saved_manifest
+            or not state.display_only
+            or state.extension_scripts.has_content
+            or store is None
+            or store.closed
+            or store.path != state.path
+            or pathlib.Path(fname) != state.path
+            or base.owners != self._owner_versions()
+        ):
+            return None
+        metadata = self._workspace_metadata_snapshot()
+        layout = metadata["manager_layout"]
+        display_layout = {
+            key: layout[key] for key in workspace_format._MANAGER_DISPLAY_FIELDS
+        }
+        saved_layout = base.saved.manifest.get("manager_layout", {})
+        if not display_layout.keys() <= saved_layout.keys():
+            return None
+        metadata["manager_layout"] = {
+            **layout,
+            **{key: saved_layout[key] for key in display_layout},
+        }
+        if any(
+            value != base.saved.manifest.get(key) for key, value in metadata.items()
+        ):
+            return None
+        windows = {}
+        for uid in state.dirty_state:
+            node = self._manager._tool_graph.nodes.get(uid)
+            position = base.positions.get(uid)
+            if node is None or node.imagetool is None or position is None:
+                return None
+            entry = base.saved.manifest["nodes"][position]
+            if workspace_format._window_slot(entry) is None:
+                return None
+            attrs = workspace_format._restore_workspace_manifest_attrs(
+                entry["payload_attrs"],
+                keys=frozenset(
+                    {"itool_state", "erlab_version", "itool_title", "manager_node_note"}
+                ),
+            )
+            # First show can normalize cursor positions and older writer fields.
+            if (
+                attrs.get("erlab_version") != str(erlab.__version__)
+                or attrs.get("itool_state") != json.dumps(node.slicer_area.state)
+                or attrs.get("itool_title") != node.name
+                or attrs.get("manager_node_note", "") != node.note
+            ):
+                return None
+            # First show can open a deferred reader. Replacing the data or its
+            # backing already requires a full save.
+            if (
+                uid not in base.readers
+                and self._workspace_reader_closer(node, str(store.path)) is not None
+            ):
+                base.readers.add(uid)
+            windows[uid] = _qt_state.qt_window_state_json(node.imagetool)
+        return _DisplaySave(state.dirty_generation, base.saved, windows, display_layout)
+
+    def _workspace_save_snapshot(self, fname: str | os.PathLike[str]) -> _SaveRequest:
         self._controller._drain_workspace_deferred_events()
+        if (display := self._display_save(fname)) is not None:
+            return display
         self._controller._discard_unreachable_provenance_revisions()
         generation = self._manager._workspace_state.dirty_generation
         self._manager._workspace_state.saving_depth += 1
@@ -1599,11 +1824,8 @@ class _WorkspaceSaver:
             and metadata_path is not None
         ):
             with contextlib.suppress(Exception):
-                root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(
+                schema_version, manifest = workspace_arrays._read_workspace_metadata(
                     metadata_path
-                )
-                schema_version, manifest = (
-                    workspace_format._workspace_file_metadata_from_attrs(root_attrs)
                 )
                 if workspace_format._workspace_schema_uses_immutable_generations(
                     schema_version
@@ -1915,6 +2137,9 @@ class _WorkspaceSaver:
                     if id(dataset) not in serialized_dataset_ids:
                         serialized_datasets.append(dataset)
                         serialized_dataset_ids.add(id(dataset))
+                    if kind == "imagetool":
+                        # Only the display table owns window state.
+                        dataset.attrs.pop("itool_window_state", None)
                     object_writes[object_id] = workspace_storage._WorkspaceObjectWrite(
                         object_id,
                         dataset=dataset,

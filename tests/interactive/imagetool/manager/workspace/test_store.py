@@ -2330,69 +2330,54 @@ def test_workspace_file_access_retry_contract(
         )
 
 
-def test_workspace_store_manifest_validation_contract() -> None:
-    class _Dataset:
-        def __init__(self, raw: object, checksum: object) -> None:
-            self._raw = raw
-            self.attrs = {"sha256": checksum}
+def test_workspace_store_requires_manifest_text_and_checksum(tmp_path) -> None:
+    with h5py.File(tmp_path / "malformed.itws", "w") as group:
+        with pytest.raises(ValueError, match="no manifest"):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
-        def asstr(self):
-            return self
+        group.create_group("manifest")
+        with pytest.raises(TypeError, match="not a dataset"):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
-        def __getitem__(self, _key):
-            return self._raw
+        del group["manifest"]
+        group.create_dataset("manifest", data=[b"{}"])
+        with pytest.raises(TypeError, match="not text"):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
-    class _Group(dict):
-        def __init__(
-            self, dataset: _Dataset | None, objects: set[str] | None = None
-        ) -> None:
-            super().__init__()
-            if dataset is not None:
-                self["manifest"] = dataset
-            self.file = set() if objects is None else objects
+        del group["manifest"]
+        dataset = group.create_dataset("manifest", data=b"{}")
+        dataset.attrs["sha256"] = "wrong"
+        with pytest.raises(ValueError, match="checksum"):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
-    def _group(manifest: object, *, objects: set[str] | None = None) -> _Group:
-        raw = json.dumps(manifest)
-        checksum = hashlib.sha256(raw.encode()).hexdigest().encode()
-        return _Group(_Dataset(raw, checksum), objects)
 
-    with pytest.raises(ValueError, match="no manifest"):
-        workspace_store.WorkspaceStore._read_manifest(_Group(None))
-    with pytest.raises(TypeError, match="not text"):
-        workspace_store.WorkspaceStore._read_manifest(_Group(_Dataset(1, "unused")))
-    with pytest.raises(ValueError, match="checksum"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _Group(_Dataset(json.dumps(_manifest()), "wrong"))
-        )
-    with pytest.raises(TypeError, match="not an object"):
-        workspace_store.WorkspaceStore._read_manifest(_group([]))
-    with pytest.raises(ValueError, match="unsupported schema"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group({"schema_version": 4, "nodes": []})
-        )
-    with pytest.raises(TypeError, match="not a list"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group({"schema_version": 5, "nodes": {}})
-        )
-    with pytest.raises(TypeError, match="not an object"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group({"schema_version": 5, "nodes": [None]})
-        )
-    with pytest.raises(TypeError, match="no payload object"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group({"schema_version": 5, "nodes": [{}]})
-        )
-    with pytest.raises(ValueError, match="not canonical"):
-        workspace_store.WorkspaceStore._read_manifest(
-            _group(
-                {
-                    "schema_version": 5,
-                    "nodes": [{"payload_object_id": "data", "payload_path": "/bad"}],
-                }
-            )
-        )
-    with pytest.raises(ValueError, match="object is missing"):
-        workspace_store.WorkspaceStore._read_manifest(_group(_manifest("data")))
+@pytest.mark.parametrize(
+    ("manifest", "error", "reason"),
+    [
+        ([], TypeError, "not an object"),
+        ({"schema_version": 4, "nodes": []}, ValueError, "unsupported schema"),
+        ({"schema_version": 5, "nodes": {}}, TypeError, "not a list"),
+        ({"schema_version": 5, "nodes": [None]}, TypeError, "not an object"),
+        ({"schema_version": 5, "nodes": [{}]}, TypeError, "no payload object"),
+        (
+            {
+                "schema_version": 5,
+                "nodes": [{"payload_object_id": "data", "payload_path": "/bad"}],
+            },
+            ValueError,
+            "not canonical",
+        ),
+    ],
+)
+def test_workspace_store_manifest_validation_contract(
+    tmp_path, manifest, error, reason
+) -> None:
+    raw = json.dumps(manifest).encode()
+    with h5py.File(tmp_path / "invalid.itws", "w") as group:
+        dataset = group.create_dataset("manifest", data=raw)
+        dataset.attrs["sha256"] = hashlib.sha256(raw).hexdigest().encode()
+        with pytest.raises(error, match=reason):
+            workspace_store.WorkspaceStore._read_manifest(group)
 
 
 def test_workspace_store_value_validation_and_closed_state(
@@ -3313,13 +3298,203 @@ def test_workspace_store_publishes_valid_generations(
         ]
 
 
+def test_workspace_store_separates_display_and_validates_ownership(tmp_path) -> None:
+    path = tmp_path / "display.itws"
+    manifest = _manifest("scan")
+    layout = {"window_state": {"visible": True}, "metadata_editor": {"width": 100}}
+    manifest["manager_layout"] = layout
+    node = manifest["nodes"][0]
+    window = json.dumps({"visible": False, "rect": [10, 20, 300, 400]})
+    node["payload_attrs"] = workspace_format._workspace_manifest_attrs(
+        {"itool_window_state": window, "manager_node_note": "sample"}
+    )
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        with store.write_session() as h5_file:
+            h5_file.require_group(store.object_path("scan"))
+        first = store.publish(manifest)
+        assert first.manifest == manifest
+        assert layout["window_state"] == {"visible": True}
+        with pytest.raises(ValueError, match="ownership"):
+            store.publish_display(
+                first, windows={"foreign": window}, layout={"window_state": {}}
+            )
+        for invalid in (
+            {},
+            {"node-0": window, "foreign": window},
+            {"node-0": '{"script":"bad"}'},
+            {"node-0": '{"visible":true,"visible":false}'},
+        ):
+            saved = store.publish(manifest)
+            with store.write_session() as h5_file:
+                group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP][
+                    f"{saved.sequence:020d}"
+                ]
+                root = json.loads(group["manifest"][()])
+                body = json.loads(group["body"][()])
+                assert root["windows"] == {"node-0": window}
+                assert "operation_graph" in body
+                assert "operation_graph" not in root
+                assert body["manager_layout"] == {"metadata_editor": {"width": 100}}
+                assert body["nodes"][0]["payload_attrs"][0] == [
+                    node["payload_attrs"][0][0],
+                    None,
+                ]
+                root["windows"] = invalid
+                del group["manifest"]
+                raw = json.dumps(root).encode()
+                group.create_dataset("manifest", data=raw).attrs["sha256"] = (
+                    hashlib.sha256(raw).hexdigest()
+                )
+            assert store.current_generation() == first
+
+
+def test_display_metadata_rejects_duplicate_owners():
+    manifest = _manifest("a", "b")
+    attrs = workspace_format._workspace_manifest_attrs(
+        {"itool_window_state": '{"visible":true}'}
+    )
+    for entry in manifest["nodes"]:
+        entry.update(uid="repeated", payload_attrs=attrs)
+    with pytest.raises(ValueError, match="UID"):
+        workspace_store.WorkspaceStore.encode_manifest(manifest)
+    manifest["nodes"][1].update(uid="unique", payload_attrs=attrs * 2)
+    with pytest.raises(ValueError, match="Duplicate"):
+        workspace_store.WorkspaceStore.encode_manifest(manifest)
+
+
+@pytest.mark.parametrize(
+    ("body", "fields", "error"),
+    [
+        ([], {}, TypeError),
+        ({}, {"unknown": True}, ValueError),
+        ({"nodes": []}, {"layout": {"metadata_editor": {}}}, ValueError),
+        ({"nodes": []}, {"layout": {"right_splitter": 123}}, ValueError),
+        ({"nodes": [], "manager_layout": {"window_state": {}}}, {}, ValueError),
+    ],
+)
+def test_malformed_display_metadata_cannot_replace_a_commit(
+    tmp_path, body, fields, error
+):
+    path = tmp_path / "invalid.itws"
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        saved = store.publish(_manifest())
+        raw = json.dumps(body).encode()
+        root = {
+            "schema_version": 8,
+            "body_sha256": hashlib.sha256(raw).hexdigest(),
+            "windows": {},
+            "layout": {},
+            **fields,
+        }
+        with pytest.raises(error):
+            store.publish(
+                workspace_store._EncodedManifest(json.dumps(root).encode(), raw)
+            )
+        assert store.current_generation() == saved
+        with store.read_session() as file:
+            assert not len(file[_persistence_constants.WORKSPACE_STAGING_GROUP])
+
+
+@pytest.mark.parametrize(
+    "changed", ["file", "mtime", "workspace_id", "sequence", "root"]
+)
+def test_display_save_rejects_changed_base(tmp_path, changed):
+    path = tmp_path / "display.itws"
+    manifest = dict(_manifest(), manager_layout={"main_splitter": "before"})
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        base = store.publish(manifest)
+        if changed == "file":
+            replacement = tmp_path / "replacement.itws"
+            shutil.copyfile(path, replacement)
+            replacement.replace(path)
+        elif changed == "mtime":
+            stamp = path.stat().st_mtime_ns + 1_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+        elif changed == "sequence":
+            store.publish(manifest)
+        else:
+            with store.write_session() as h5_file:
+                if changed == "workspace_id":
+                    h5_file.attrs[_persistence_constants.WORKSPACE_ID_ATTR] = (
+                        uuid.uuid4().hex
+                    )
+                else:
+                    groups = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                    group = groups[max(groups)]
+                    root = json.loads(group["manifest"][()])
+                    root["layout"]["main_splitter"] = "external"
+                    del group["manifest"]
+                    store._write_metadata(group, "manifest", json.dumps(root).encode())
+        before = path.read_bytes()
+        with pytest.raises(workspace_store.WorkspaceStoreConflictError):
+            store.publish_display(base, windows={}, layout={"main_splitter": "new"})
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("locking", [False, True])
+@pytest.mark.parametrize("damage", ["body", "manifest"])
+def test_display_save_recovers_damaged_backup_and_keeps_pins(tmp_path, locking, damage):
+    path = tmp_path / "repair.itws"
+    manifest = dict(_manifest("live"), manager_layout={"main_splitter": "initial"})
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        store._locking_supported = locking
+        with store.write_session() as h5_file:
+            for obj in ("live", "leased", "exported", "obsolete"):
+                h5_file.require_group(store.object_path(obj))
+        store.acquire_object("leased")
+        store.pin_serialized_reader(
+            workspace_id=store.workspace_id,
+            path=path,
+            object_id="exported",
+            legacy_group_path=None,
+        )
+        try:
+            store.publish(_manifest("live", "leased", "exported", "obsolete"))
+            saved = store.publish(manifest)
+            first = store.publish_display(
+                saved, windows={}, layout={"main_splitter": "first"}
+            )
+            assert first.needs_gc
+            assert not store.collect_garbage()
+            with store.write_session() as h5_file:
+                objects = h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
+                assert set(objects) == {"live", "leased", "exported"}
+                groups = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                backup = groups[min(groups)]
+                if damage == "body":
+                    backup["body"][()] = b"{}"
+                else:
+                    del backup["manifest"]
+                    backup.create_group("manifest")
+            assert store.current_generation() == first
+            next_save = store.publish_display(
+                first, windows={}, layout={"main_splitter": "second"}
+            )
+            assert store.generations() == (first, next_save)
+            with store.write_session() as h5_file:
+                groups = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                groups[max(groups)]["body"][()] = b"{}"
+            recovered = store.current_generation()
+            assert recovered == first
+            assert recovered.root_checksum is None
+            with pytest.raises(ValueError, match="body checksum"):
+                store.publish_display(
+                    next_save, windows={}, layout={"main_splitter": "third"}
+                )
+            assert store.current_generation() == recovered
+        finally:
+            store.release_object("leased")
+            store.release_serialized_reader_pins(store.serialized_reader_pin_snapshot())
+
+
 def test_workspace_store_reads_legacy_and_fixed_length_unicode_manifests(
     tmp_path: pathlib.Path,
 ) -> None:
     path = tmp_path / "unicode.itws"
     manifest = _manifest()
     manifest["note"] = "한글 αβγ 🌏"
-    legacy_text = json.dumps(manifest, ensure_ascii=False)
+    legacy_manifest = dict(manifest, schema_version=7)
+    legacy_text = json.dumps(legacy_manifest, ensure_ascii=False)
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
             legacy = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
@@ -3330,7 +3505,7 @@ def test_workspace_store_reads_legacy_and_fixed_length_unicode_manifests(
             dataset.attrs["sha256"] = hashlib.sha256(
                 legacy_text.encode("utf-8")
             ).hexdigest()
-        assert store.current_generation().manifest == manifest
+        assert store.current_generation().manifest == legacy_manifest
         published = store.publish(manifest)
         assert published.sequence == 2
         assert published.manifest == manifest
@@ -3346,7 +3521,7 @@ def test_workspace_store_reads_legacy_and_fixed_length_unicode_manifests(
             ]["manifest"]
             current.attrs.modify("sha256", b"invalid")
         assert store.current_generation().sequence == 1
-        assert store.current_generation().manifest == manifest
+        assert store.current_generation().manifest == legacy_manifest
 
 
 @pytest.mark.parametrize("version_storage", ["variable", "fixed", "short-fixed"])

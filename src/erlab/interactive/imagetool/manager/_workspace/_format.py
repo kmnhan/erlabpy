@@ -20,7 +20,7 @@ from xarray.coding.times import TIME_UNITS
 
 from erlab._provenance._document import GraphDocument
 from erlab.extensions._models import _script_name_key, _validate_source_hash
-from erlab.interactive import _persistence_constants
+from erlab.interactive import _persistence_constants, _qt_state
 from erlab.interactive.imagetool import _serialization
 
 if typing.TYPE_CHECKING:
@@ -310,6 +310,115 @@ def _workspace_manifest_payload(
             list(embedded_extension_sources)
         )
     return manifest
+
+
+_MANAGER_DISPLAY_FIELDS = frozenset({"window_state", "main_splitter", "right_splitter"})
+_WINDOW_STATE_KEY = _serialization.encode_attr_key("itool_window_state")
+
+
+def _window_slot(entry: Mapping[str, typing.Any]) -> int | None:
+    """Locate the display field without decoding any other payload attributes."""
+    if entry.get("kind") != "imagetool":
+        return None
+    slot = None
+    for i, (name, _) in enumerate(entry.get("payload_attrs", ())):
+        if name == _WINDOW_STATE_KEY:
+            if slot is not None:
+                raise ValueError("Duplicate ImageTool window state")
+            slot = i
+    return slot
+
+
+def _split_workspace_display(
+    manifest: dict[str, typing.Any],
+) -> tuple[dict[str, str], dict[str, typing.Any]]:
+    """Take display values out of a shallow copy, preserving attribute order."""
+    windows: dict[str, str] = {}
+    nodes = list(manifest["nodes"])
+    manifest["nodes"] = nodes
+    for i, entry in enumerate(nodes):
+        slot = _window_slot(entry)
+        if slot is None:
+            continue
+        uid = entry["uid"]
+        if not isinstance(uid, str) or not uid or uid in windows:
+            raise ValueError("Invalid ImageTool window UID")
+        attrs = list(entry["payload_attrs"])
+        name, value = attrs[slot]
+        windows[uid] = _serialization.decode_attr_value(value)
+        attrs[slot] = [name, None]
+        nodes[i] = dict(entry, payload_attrs=attrs)
+    layout = dict(manifest.get("manager_layout", {}))
+    if layout:
+        manifest["manager_layout"] = layout
+    return windows, {
+        key: layout.pop(key) for key in _MANAGER_DISPLAY_FIELDS if key in layout
+    }
+
+
+def _unique_fields(items: list[tuple[str, typing.Any]]) -> dict[str, typing.Any]:
+    """Reject ambiguous window owners and duplicate display fields in JSON."""
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("Duplicate workspace display field")
+    return fields
+
+
+def _validate_window_state(state: object) -> None:
+    if (
+        not isinstance(state, dict)
+        or state.keys() - _qt_state.QtWindowState.model_fields.keys()
+    ):
+        raise ValueError("Invalid workspace window state")
+    _qt_state.QtWindowState.model_validate(state)
+
+
+def _apply_workspace_display(
+    manifest: dict[str, typing.Any],
+    windows: object,
+    layout: object,
+    *,
+    restoring: bool = False,
+) -> dict[str, typing.Any]:
+    """Fill all the slots in a new body, or replace just the changed rows."""
+    if (
+        not isinstance(windows, dict)
+        or not isinstance(layout, dict)
+        or layout.keys() - _MANAGER_DISPLAY_FIELDS
+    ):
+        raise ValueError("Invalid workspace display table")
+    for key, value in layout.items():
+        if key == "window_state":
+            _validate_window_state(value)
+        elif not isinstance(value, str):
+            raise ValueError("Invalid workspace splitter state")
+    result = dict(manifest)
+    saved_layout = manifest.get("manager_layout", {})
+    if restoring and saved_layout.keys() & _MANAGER_DISPLAY_FIELDS:
+        raise ValueError("Duplicate Manager display state")
+    if layout:
+        result["manager_layout"] = {**saved_layout, **layout}
+    nodes = list(manifest["nodes"])
+    remaining = dict(windows)
+    for i, entry in enumerate(nodes):
+        uid = entry.get("uid")
+        if not restoring and uid not in remaining:
+            continue
+        slot = _window_slot(entry)
+        if slot is None:
+            continue
+        attrs = list(entry["payload_attrs"])
+        key, value = attrs[slot]
+        raw = remaining.pop(uid, None)
+        if (restoring and value is not None) or not isinstance(raw, str):
+            raise ValueError("Invalid ImageTool window state")
+        _validate_window_state(json.loads(raw, object_pairs_hook=_unique_fields))
+        attrs[slot] = [key, _serialization.encode_attr_value(raw)]
+        nodes[i] = dict(entry, payload_attrs=attrs)
+    if remaining:
+        raise ValueError("Unknown ImageTool window UID")
+    result["nodes"] = nodes
+    return result
 
 
 def _is_workspace_internal_group_name(name: typing.Any) -> bool:

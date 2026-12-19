@@ -2506,8 +2506,9 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
         expected_snapshot = _workspace_sweep_runtime_snapshot(manager)
         expected_data_items = _workspace_sweep_data_items(manager)
 
-        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(fname)
-        manifest = workspace_format._workspace_manifest_from_attrs(root_attrs)
+        root_attrs, generation = workspace_arrays._read_workspace_header(fname)
+        assert generation is not None
+        manifest = generation.manifest
         assert root_attrs["imagetool_workspace_schema_version"] == (
             workspace_format._current_workspace_schema_version()
         )
@@ -3831,6 +3832,35 @@ def test_manager_from_h5py_workspace_falls_back_after_fast_read_error(
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
 
+@pytest.mark.parametrize("associate", [True, False])
+def test_unreadable_generation_does_not_open_a_legacy_tree(
+    tmp_path, manager_context, monkeypatch, associate
+):
+    path = tmp_path / "missing-body.itws"
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        store.publish({"nodes": []})
+    with h5py.File(path, "r+") as file:
+        generations = file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+        del next(iter(generations.values()))["body"]
+    damaged = path.read_bytes()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A damaged generation must not trigger a legacy tree scan")
+
+    monkeypatch.setattr(workspace_arrays, "open_workspace_datatree", unexpected)
+    with manager_context() as manager:
+        with pytest.raises(ValueError, match="no valid committed generation"):
+            manager._workspace_controller.loading._load_workspace_file(
+                path,
+                replace=associate,
+                associate=associate,
+                mark_dirty=not associate,
+                select=False,
+            )
+        assert manager.workspace_path is None
+    assert path.read_bytes() == damaged
+
+
 def test_manager_load_workspace_file_reports_generation_loader_error(
     qtbot,
     monkeypatch,
@@ -4630,7 +4660,7 @@ def test_manager_workspace_load_uses_h5py_fast_path(
         monkeypatch.setattr(store, "current_generation", _unexpected_metadata_read)
         monkeypatch.setattr(
             workspace_arrays,
-            "_read_workspace_root_attrs_h5py",
+            "_read_workspace_header",
             _unexpected_metadata_read,
         )
         monkeypatch.setattr(
@@ -4680,6 +4710,8 @@ def test_manager_h5py_workspace_load_decodes_manifest_attrs_once(
         expected_attrs = _current_workspace_payload_attrs(fname, "1")
         if attrs_mode == "missing":
             del entry["payload_attrs"]
+            # The immutable data object has no copy of the display table.
+            expected_attrs.pop("itool_window_state")
         elif attrs_mode == "empty":
             entry["payload_attrs"] = []
             expected_attrs = {}
@@ -4761,9 +4793,7 @@ def test_manager_h5py_workspace_load_defers_hidden_imagetool_refresh_and_profile
 
         fname = tmp_path / "profiled-h5py-load.itws"
         manager._workspace_controller.saving._save_workspace_document(fname)
-        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(fname)
-        _, manifest = workspace_format._workspace_file_metadata_from_attrs(root_attrs)
-        assert manifest is not None
+        manifest = _current_workspace_manifest(fname)
 
         manager.remove_all_tools()
         qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
@@ -6792,9 +6822,7 @@ def test_manager_workspace_roundtrip_angle_calculator(qtbot, manager_context, tm
         expected = angle_calculator.workspace_state_payload()
         path = tmp_path / "angle_calculator.itws"
         manager._workspace_controller.saving._save_workspace_document(path)
-        manifest = workspace_format._workspace_manifest_from_attrs(
-            workspace_arrays._read_workspace_root_attrs_h5py(path)
-        )
+        manifest = _current_workspace_manifest(path)
         saved = manifest["standalone_apps"]["apps"]["angle_calculator"]
         # The window manager can adjust the frame position while saving.
         assert {

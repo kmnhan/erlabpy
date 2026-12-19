@@ -984,6 +984,11 @@ class ProvenanceGraph:
         self._auto_errors: dict[str, str] = {}
 
     @property
+    def generation(self) -> int:
+        """Sequence of changes published by this graph."""
+        return self._generation
+
+    @property
     def entry_ids(self) -> tuple[str, ...]:
         return tuple(self._entries)
 

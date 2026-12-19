@@ -1494,7 +1494,7 @@ def test_workspace_root_attrs_require_valid_generation(tmp_path) -> None:
         h5_file.attrs["imagetool_workspace_schema_version"] = 5
 
     with pytest.raises(ValueError, match="no committed generation"):
-        workspace_arrays._read_workspace_root_attrs_h5py(path)
+        workspace_arrays._read_workspace_header(path)
 
     with h5py.File(path, "r+") as h5_file:
         generations = h5_file.create_group(
@@ -1503,7 +1503,7 @@ def test_workspace_root_attrs_require_valid_generation(tmp_path) -> None:
         generations.create_group("invalid-name")
         generations.create_group("00000000000000000001")
     with pytest.raises(ValueError, match="no valid committed generation"):
-        workspace_arrays._read_workspace_root_attrs_h5py(path)
+        workspace_arrays._read_workspace_header(path)
 
 
 @pytest.mark.parametrize("cache", [None, False])
@@ -1631,7 +1631,7 @@ def test_workspace_h5py_attrs_and_root_validation(tmp_path) -> None:
         pass
 
     with pytest.raises(ValueError, match="Not a valid workspace file"):
-        workspace_arrays._read_workspace_root_attrs_h5py(fname)
+        workspace_arrays._read_workspace_header(fname)
 
 
 def test_workspace_h5py_attrs_excludes_values_before_reading(

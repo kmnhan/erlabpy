@@ -20,7 +20,6 @@ import erlab.interactive.imagetool.manager._console as manager_console
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._mainwindow as manager_mainwindow
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
-import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._loading as workspace_loading
 import erlab.interactive.imagetool.manager._workspace._pending as workspace_pending
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
@@ -1291,9 +1290,7 @@ def test_manager_remove_pending_linked_root_prunes_partner_without_materializing
         assert survivor.uid not in manager._workspace_state.dirty_data
 
         manager._workspace_controller.saving._save_workspace_document(fname)
-        manifest = workspace_format._workspace_manifest_from_attrs(
-            workspace_arrays._read_workspace_root_attrs_h5py(fname)
-        )
+        manifest = _current_workspace_manifest(fname)
         assert all("link_group" not in entry for entry in manifest["nodes"])
 
 
@@ -1372,9 +1369,7 @@ def test_manager_remove_pending_linked_child_prunes_partner_without_materializin
         assert survivor.uid not in manager._workspace_state.dirty_data
 
         manager._workspace_controller.saving._save_workspace_document(fname)
-        manifest = workspace_format._workspace_manifest_from_attrs(
-            workspace_arrays._read_workspace_root_attrs_h5py(fname)
-        )
+        manifest = _current_workspace_manifest(fname)
         assert all("link_group" not in entry for entry in manifest["nodes"])
 
 

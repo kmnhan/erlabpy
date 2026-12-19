@@ -226,13 +226,9 @@ def _open_external_hdf5_imagetool_data(
     if chunks is not None:
         open_kwargs["chunks"] = chunks
     try:
-        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(fname)
+        schema_version, _ = workspace_arrays._read_workspace_metadata(fname)
     except ValueError:
         schema_version = None
-    else:
-        schema_version, _manifest = (
-            workspace_format._workspace_file_metadata_from_attrs(root_attrs)
-        )
     if schema_version == workspace_format._current_workspace_schema_version():
         ds = xr.open_dataset(
             fname,
@@ -264,9 +260,9 @@ def _compute_first_value(darr: xr.DataArray) -> object:
 
 
 def _current_workspace_manifest(path: pathlib.Path) -> dict[str, typing.Any]:
-    return workspace_format._workspace_manifest_from_attrs(
-        workspace_arrays._read_workspace_root_attrs_h5py(path)
-    )
+    _, manifest = workspace_arrays._read_workspace_metadata(path)
+    assert manifest is not None
+    return manifest
 
 
 def _current_workspace_manifest_entry(
@@ -486,6 +482,16 @@ def _assert_rich_workspace_attr(value: typing.Any) -> None:
     assert value["raw"] == b"\xff"
     np.testing.assert_array_equal(value["points"], np.array([1, 2, 3], dtype=np.int16))
     assert value["window"] == (None, complex(1.0, -2.0))
+
+
+def _wait_for_workspace_cleanup(qtbot, controller) -> None:
+    qtbot.wait_until(
+        lambda: (
+            controller._workspace_gc_worker is None
+            and not controller._workspace_gc_requested
+        ),
+        timeout=5000,
+    )
 
 
 def _request_workspace_save_and_wait(

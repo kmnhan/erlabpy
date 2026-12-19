@@ -6,7 +6,6 @@ import contextlib
 import ctypes
 import errno
 import functools
-import hashlib
 import json
 import logging
 import os
@@ -266,14 +265,10 @@ def _seed_workspace_save_as(
             ):
                 return False
             try:
-                _, source_manifest = (
-                    workspace_format._workspace_file_metadata_from_attrs(
-                        workspace_arrays._read_workspace_root_attrs_h5py(source)
-                    )
-                )
-            except (TypeError, ValueError):
-                return False
-            if source_manifest is None:
+                source_manifest = workspace_store.WorkspaceStore.read_generation(
+                    source_h5
+                ).manifest
+            except ValueError:
                 return False
             source_nodes = tuple(
                 workspace_format._iter_workspace_manifest_node_entries(source_manifest)
@@ -452,67 +447,29 @@ def _write_workspace_generation(
     on_contention: Callable[[], None] | None = None,
 ) -> workspace_store._WorkspaceGeneration:
     """Write required objects, publishing only when the saved state changes."""
+    encoded = target_store.encode_manifest(plan.manifest)
     with target_store.write_lock, target_store.read_session() as h5_file:
         target_store.require_current_path()
         saved_version = h5_file.attrs.get("erlab_version")
         if isinstance(saved_version, bytes):
             saved_version = saved_version.decode("utf-8")
-        root = h5_file.get(_persistence_constants.WORKSPACE_GENERATIONS_GROUP)
-        names = (
-            [
-                name
-                for name in root
-                if len(name) == _persistence_constants.WORKSPACE_GENERATION_WIDTH
-                and name.isdigit()
-            ]
-            if root is not None
-            else []
-        )
         if (
-            names
-            and target_store.workspace_id is not None
+            target_store.workspace_id is not None
             and workspace_format._workspace_schema_version_from_attrs(h5_file.attrs)
             == plan.manifest.get(
                 "schema_version", workspace_format._current_workspace_schema_version()
             )
             and saved_version == str(erlab.__version__)
+            and (saved := target_store.matching_generation(h5_file, encoded))
+            is not None
             and all(
                 target_store.object_path(item.object_id) in h5_file
                 for item in plan.objects
             )
             and all(item.target_path in h5_file for item in plan.preserved_groups)
         ):
-            manifest = dict(plan.manifest)
-            manifest.setdefault(
-                "schema_version", workspace_format._current_workspace_schema_version()
-            )
-            manifest.pop("generation", None)
-            text = target_store._manifest_text(manifest)
-            try:
-                group = root[max(names)]
-                checksum = group["manifest"].attrs.get("sha256")
-                if isinstance(checksum, bytes):
-                    checksum = checksum.decode()
-                if checksum == hashlib.sha256(text.encode()).hexdigest():
-                    # Validate the actual newest commit; a corrupt newer commit
-                    # must be repaired even when its older fallback is identical.
-                    saved = target_store._read_manifest(group)
-                    if group["manifest"].asstr()[()] == text:
-                        target_store.rebind_legacy_readers(
-                            dict(plan.legacy_reader_rebindings)
-                        )
-                        return workspace_store._WorkspaceGeneration(
-                            int(max(names)), saved
-                        )
-            except (
-                AttributeError,
-                KeyError,
-                OSError,
-                RuntimeError,
-                TypeError,
-                ValueError,
-            ):
-                pass
+            target_store.rebind_legacy_readers(dict(plan.legacy_reader_rebindings))
+            return saved
 
     with target_store.write_session(on_contention=on_contention):
         sharing = workspace_arrays._WorkspaceDatasetSharing()
@@ -617,7 +574,7 @@ def _write_workspace_generation(
                     target_path=item.target_path,
                 ):
                     created_legacy_links.append(item.target_path)
-            committed = target_store.publish(plan.manifest)
+            committed = target_store.publish(encoded)
             target_store.rebind_legacy_readers(dict(plan.legacy_reader_rebindings))
         except Exception:
             with contextlib.suppress(Exception), target_store.lock:
@@ -893,8 +850,9 @@ def _compact_workspace_store(
                             if object_id in optional_missing_script_source_ids:
                                 continue
                             raise KeyError(f"Workspace object {object_id!r} is missing")
-                compacted.publish(baseline_manifest)
-                compacted.publish(baseline_manifest)
+                encoded = compacted.encode_manifest(baseline_manifest)
+                compacted.publish(encoded)
+                compacted.publish(encoded)
                 generations = compacted.generations()
                 if (
                     len(generations) != 2

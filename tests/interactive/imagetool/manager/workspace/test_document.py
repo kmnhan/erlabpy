@@ -62,6 +62,7 @@ from tests.interactive.imagetool.manager.helpers import (
 from tests.interactive.imagetool.manager.workspace._support import (
     _AddedTimeChildTool,
     _compute_first_value,
+    _current_workspace_manifest,
     _open_external_lazy_hdf5_imagetool_data,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
@@ -694,9 +695,7 @@ def test_manager_workspace_preserves_link_groups(
         assert manager.is_workspace_modified
         manager._workspace_controller.saving._save_workspace_document(fname)
 
-        manifest = workspace_format._workspace_manifest_from_attrs(
-            workspace_arrays._read_workspace_root_attrs_h5py(fname)
-        )
+        manifest = _current_workspace_manifest(fname)
         linked_entries = [entry for entry in manifest["nodes"] if "link_group" in entry]
         assert {entry["path"] for entry in linked_entries} == {"0", "1"}
         assert {entry["link_group"] for entry in linked_entries} == {0}
@@ -1355,6 +1354,7 @@ def test_manager_open_recent_menu_state_labels_and_clear(
 
 def test_manager_recent_workspaces_dedupe_move_to_top_and_cap(
     tmp_path,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -1365,20 +1365,23 @@ def test_manager_recent_workspaces_dedupe_move_to_top_and_cap(
         path.touch()
 
     with manager_context() as manager:
+        controller = manager._workspace_controller
         for path in paths:
-            manager._workspace_controller._record_recent_workspace(path)
+            controller._record_recent_workspace(path)
 
-        assert manager._workspace_controller._recent_workspace_paths() == [
-            path.resolve() for path in reversed(paths[2:])
-        ]
+        expected = [path.resolve() for path in reversed(paths[2:])]
+        assert controller._recent_workspace_paths() == expected
+        previous = expected.pop()
+        controller._record_recent_workspace(previous)
+        assert controller._recent_workspace_paths() == [previous, *expected]
 
-        manager._workspace_controller._record_recent_workspace(paths[6])
+        def unexpected(*args, **kwargs):
+            raise AssertionError("Saving again inspected other recent files")
 
-        assert manager._workspace_controller._recent_workspace_paths() == [
-            paths[6].resolve(),
-            *(path.resolve() for path in reversed(paths[7:])),
-            *(path.resolve() for path in reversed(paths[2:6])),
-        ]
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "_normalize_recent_workspace_paths", unexpected)
+            controller._record_recent_workspace(previous)
+        assert controller._recent_workspace_paths() == [previous, *expected]
 
 
 def test_manager_recent_workspace_normalization_and_settings(

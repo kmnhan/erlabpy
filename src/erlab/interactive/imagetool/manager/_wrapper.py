@@ -736,6 +736,8 @@ class _ManagedWindowNode(QtCore.QObject):
         tool = typing.cast("erlab.interactive.utils.ToolWindow", value)
         self._window_kind = "tool"
         self._tool_window = tool
+        # This tool can now finish deferred work at save time.
+        self.manager._workspace_state.binding_generation += 1
         self._tool_provenance_revision_key = (tool, tool.provenance_revision)
         self._imagetool = None
         self.manager._workspace_controller._configure_tool_code_trust(
@@ -822,6 +824,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def _set_workspace_tool_data_references(
         self, references: Mapping[str, Mapping[str, typing.Any]]
     ) -> None:
+        self.manager._workspace_state.binding_generation += 1
         self._workspace_tool_data_references = {
             variable_name: dict(reference)
             for variable_name, reference in references.items()
@@ -1203,11 +1206,17 @@ class _ManagedWindowNode(QtCore.QObject):
     def set_workspace_link_state(self, key: str, *, link_colors: bool) -> None:
         if self._workspace_link_key != key:
             self.manager._invalidate_workspace_link_color_cache()
+        if (
+            self._workspace_link_key != key
+            or self._workspace_link_colors != link_colors
+        ):
+            self.manager._workspace_state.binding_generation += 1
         self._workspace_link_key = key
         self._workspace_link_colors = bool(link_colors)
 
     def clear_workspace_link_state(self) -> None:
         if self._workspace_link_key is not None:
+            self.manager._workspace_state.binding_generation += 1
             self.manager._invalidate_workspace_link_color_cache()
         self._workspace_link_key = None
         self._workspace_link_colors = True
@@ -1972,6 +1981,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def _mark_tool_provenance_changed(
         self, *, refresh_dependency: bool = False
     ) -> None:
+        self.manager._workspace_state.binding_generation += 1
         self._provenance_revision += 1
         self._invalidate_tool_provenance_spec_cache(
             refresh_dependency=refresh_dependency
@@ -2019,6 +2029,7 @@ class _ManagedWindowNode(QtCore.QObject):
         refresh_display: bool = False,
         invalidate_derivation: bool = True,
     ) -> None:
+        self.manager._workspace_state.binding_generation += 1
         self._provenance_revision += 1
         self._invalidate_provenance_caches(
             refresh_display=refresh_display,
@@ -3428,7 +3439,9 @@ class _ManagedWindowNode(QtCore.QObject):
         if isinstance(window, QtWidgets.QWidget) and self._has_been_shown:
             self._recent_geometry = window.saveGeometry()
             if mark_dirty:
-                self.manager._mark_node_state_dirty(self.uid)
+                self.manager._workspace_controller._mark_workspace_dirty(
+                    uid=self.uid, state=True, display=self.imagetool is not None
+                )
 
     @QtCore.Slot()
     def show(self) -> None:

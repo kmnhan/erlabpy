@@ -14,13 +14,16 @@ import time
 import typing
 import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Self
 
 import erlab
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool.manager._workspace._format import (
+    _apply_workspace_display,
     _current_workspace_schema_version,
+    _split_workspace_display,
+    _unique_fields,
     _workspace_schema_uses_immutable_generations,
     _WorkspaceEmbeddedScriptEntry,
 )
@@ -159,11 +162,21 @@ def _wait_for_hdf5_access(
 
 
 @dataclass(frozen=True)
+class _EncodedManifest:
+    """Exact metadata bytes for both comparison and publication."""
+
+    root: bytes
+    body: bytes | None = None
+
+
+@dataclass(frozen=True)
 class _WorkspaceGeneration:
     """One validated committed workspace generation."""
 
     sequence: int
     manifest: dict[str, typing.Any]
+    root_checksum: str | None = field(default=None, compare=False)
+    needs_gc: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -244,6 +257,7 @@ class WorkspaceStore:
         self._locking_supported = True
         self._workspace_id: str | None = None
         self._path_identity: tuple[int, int] | None = None
+        self._verified_pair: int | None = None
         self._recovery_path: pathlib.Path | None = None
         try:
             self._close_pending_reader_caches()
@@ -565,6 +579,8 @@ class WorkspaceStore:
         self._h5_file = None
         path_stat = self._path.stat()
         self._path_identity = (path_stat.st_dev, path_stat.st_ino)
+        self._file_state = self._path_state(path_stat)
+        self._verified_pair = None
         self._recovery_path = None
         self._state = "open"
 
@@ -657,6 +673,7 @@ class WorkspaceStore:
                 self.require_current_path()
                 outermost = self._write_depth == 0
                 if outermost:
+                    self._verified_pair = None
                     self._write_pending = True
                     path_identity = self._path_identity
                     if not self._locking_supported and path_identity is None:
@@ -695,12 +712,7 @@ class WorkspaceStore:
                             self._release_handle()
                             self._write_opening = True
                         path_stat = self._path.stat()
-                        expected_path_state = (
-                            path_stat.st_dev,
-                            path_stat.st_ino,
-                            path_stat.st_size,
-                            path_stat.st_mtime_ns,
-                        )
+                        expected_path_state = self._path_state(path_stat)
                         copy_on_write_path = self._prepare_copy_on_write()
                         h5_file = h5py.File(
                             copy_on_write_path,
@@ -764,6 +776,8 @@ class WorkspaceStore:
                                 else:
                                     copy_on_write_path = None
                                 raise
+                        if succeeded:
+                            self._file_state = self._path_state(self._path.stat())
                     finally:
                         with self._access_condition:
                             self._write_owner_thread = None
@@ -817,21 +831,19 @@ class WorkspaceStore:
                 f"Open workspace path now identifies another file: {self._path}"
             )
 
+    @staticmethod
+    def _path_state(stat: os.stat_result) -> tuple[int, int, int, int]:
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
     def _require_path_state(self, expected: tuple[int, int, int, int]) -> None:
-        """Fail if an unlocked copy-on-write source changed before publication."""
+        """Fail if the file changed since the last verified operation."""
         try:
             path_stat = self._path.stat()
         except OSError as exc:
             raise WorkspaceStoreConflictError(
                 f"Open workspace path is no longer available: {self._path}"
             ) from exc
-        current = (
-            path_stat.st_dev,
-            path_stat.st_ino,
-            path_stat.st_size,
-            path_stat.st_mtime_ns,
-        )
-        if current != expected:
+        if self._path_state(path_stat) != expected:
             raise WorkspaceStoreConflictError(
                 f"Open workspace changed during save: {self._path}"
             )
@@ -891,6 +903,8 @@ class WorkspaceStore:
                 self._workspace_id = workspace_id
                 self._locking_supported = locking_supported
                 self._path_identity = new_identity
+                self._file_state = self._path_state(new_stat)
+                self._verified_pair = None
                 self._recovery_path = None
                 self._state = "open"
                 self._active[self._key(new_path)] = self
@@ -1175,42 +1189,90 @@ class WorkspaceStore:
         return json.dumps(manifest, sort_keys=True, separators=(",", ":"))
 
     @classmethod
-    def _write_manifest(
-        cls,
-        group: typing.Any,
-        manifest: Mapping[str, typing.Any],
-    ) -> None:
-        encoded = cls._manifest_text(manifest).encode("utf-8")
+    def encode_manifest(cls, manifest: Mapping[str, typing.Any]) -> _EncodedManifest:
+        """Encode once for both comparison and publication."""
+        data = dict(manifest)
+        # Compaction preserves the original schema until the next ordinary save.
+        version = data.setdefault("schema_version", _current_workspace_schema_version())
+        data.pop("generation", None)
+        if version < 8:
+            return _EncodedManifest(cls._manifest_text(data).encode())
+        del data["schema_version"]
+        windows, layout = _split_workspace_display(data)
+        body = cls._manifest_text(data).encode()
+        root = {
+            "schema_version": version,
+            "body_sha256": hashlib.sha256(body).hexdigest(),
+            "windows": windows,
+            "layout": layout,
+        }
+        return _EncodedManifest(cls._manifest_text(root).encode(), body)
+
+    @staticmethod
+    def _write_metadata(group: typing.Any, name: str, encoded: bytes) -> None:
         dataset = group.create_dataset(
-            "manifest",
+            name,
             data=encoded,
             dtype=h5py.string_dtype(encoding="utf-8", length=len(encoded)),
         )
-        dataset.attrs.create(
-            "sha256", hashlib.sha256(encoded).hexdigest().encode("ascii"), dtype="S64"
-        )
+        if name == "manifest":
+            dataset.attrs.create(
+                "sha256",
+                hashlib.sha256(encoded).hexdigest().encode("ascii"),
+                dtype="S64",
+            )
 
-    @classmethod
-    def _read_manifest(cls, group: typing.Any) -> dict[str, typing.Any]:
+    @staticmethod
+    def _read_root(
+        group: typing.Any, *, expected_checksum: str | None = None
+    ) -> dict[str, typing.Any]:
         if "manifest" not in group:
             raise ValueError("Workspace generation has no manifest")
         dataset = group["manifest"]
+        if not isinstance(dataset, h5py.Dataset):
+            raise TypeError("Workspace generation manifest is not a dataset")
         raw = dataset.asstr()[()]
         if not isinstance(raw, str):
             raise TypeError("Workspace generation manifest is not text")
         expected = dataset.attrs.get("sha256")
         if isinstance(expected, bytes):
             expected = expected.decode()
-        actual = hashlib.sha256(raw.encode()).hexdigest()
-        if expected != actual:
+        if expected != hashlib.sha256(raw.encode()).hexdigest():
             raise ValueError("Workspace generation manifest checksum does not match")
-        manifest = json.loads(raw)
+        if expected_checksum is not None and expected != expected_checksum:
+            raise WorkspaceStoreConflictError("The workspace manifest changed")
+        manifest = json.loads(
+            raw, object_pairs_hook=_unique_fields if "body" in group else None
+        )
         if not isinstance(manifest, dict):
             raise TypeError("Workspace generation manifest is not an object")
         if not _workspace_schema_uses_immutable_generations(
             int(manifest.get("schema_version", 0))
         ):
             raise ValueError("Workspace generation has an unsupported schema")
+        return manifest
+
+    @staticmethod
+    def _body_bytes(group: typing.Any, checksum: str) -> bytes:
+        raw = group["body"][()]
+        if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != checksum:
+            raise ValueError("Workspace generation body checksum does not match")
+        return raw
+
+    @classmethod
+    def _read_manifest(cls, group: typing.Any) -> dict[str, typing.Any]:
+        manifest = cls._read_root(group)
+        if manifest["schema_version"] >= 8:
+            root = manifest
+            manifest = json.loads(cls._body_bytes(group, root["body_sha256"]))
+            if not isinstance(manifest, dict):
+                raise TypeError("Workspace generation body is not an object")
+            if root.keys() != {"schema_version", "body_sha256", "windows", "layout"}:
+                raise ValueError("Invalid workspace display manifest")
+            manifest["schema_version"] = root["schema_version"]
+            manifest = _apply_workspace_display(
+                manifest, root["windows"], root["layout"], restoring=True
+            )
         nodes = manifest.get("nodes")
         if not isinstance(nodes, list):
             raise TypeError("Workspace generation nodes are not a list")
@@ -1227,90 +1289,227 @@ class WorkspaceStore:
                 raise ValueError("Workspace generation payload object is missing")
         return manifest
 
+    @staticmethod
+    def _generation_names(h5_file: typing.Any) -> list[str]:
+        return sorted(
+            name
+            for name in h5_file.get(
+                _persistence_constants.WORKSPACE_GENERATIONS_GROUP, ()
+            )
+            if len(name) == _persistence_constants.WORKSPACE_GENERATION_WIDTH
+            and name.isdigit()
+        )
+
+    def matching_generation(
+        self, h5_file: typing.Any, encoded: _EncodedManifest
+    ) -> _WorkspaceGeneration | None:
+        """Only a valid newest commit can make a save redundant."""
+        names = self._generation_names(h5_file)
+        if not names:
+            return None
+        try:
+            group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP][
+                names[-1]
+            ]
+            if group["manifest"][()] == encoded.root:
+                manifest = self._read_manifest(group)
+                # A previous write may have failed after publishing this commit.
+                self._file_state = self._path_state(self._path.stat())
+                return _WorkspaceGeneration(
+                    int(names[-1]),
+                    manifest,
+                    hashlib.sha256(encoded.root).hexdigest(),
+                    needs_gc=False,
+                )
+        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # Do not silently reuse an older commit if the latest one is damaged.
+            pass
+        return None
+
     def generations(self) -> tuple[_WorkspaceGeneration, ...]:
         """Return all valid committed generations in ascending order."""
         with self.read_session() as h5_file:
-            root = h5_file.get(_persistence_constants.WORKSPACE_GENERATIONS_GROUP)
-            if root is None:
-                return ()
             generations: list[_WorkspaceGeneration] = []
-            for name in sorted(root):
-                if (
-                    len(name) != _persistence_constants.WORKSPACE_GENERATION_WIDTH
-                    or not name.isdigit()
-                ):
-                    continue
+            for name in self._generation_names(h5_file):
                 with contextlib.suppress(Exception):
+                    group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP][
+                        name
+                    ]
                     generations.append(
-                        _WorkspaceGeneration(int(name), self._read_manifest(root[name]))
+                        _WorkspaceGeneration(int(name), self._read_manifest(group))
                     )
             return tuple(generations)
+
+    @classmethod
+    def read_generation(cls, h5_file: typing.Any) -> _WorkspaceGeneration:
+        """Read the newest valid generation. Recovery always requires a full save."""
+        root = h5_file.get(_persistence_constants.WORKSPACE_GENERATIONS_GROUP)
+        if root is None:
+            raise ValueError("Workspace has no committed generation")
+        names = cls._generation_names(h5_file)
+        for name in reversed(names):
+            with contextlib.suppress(Exception):
+                group = root[name]
+                manifest = cls._read_manifest(group)
+                checksum = None
+                if name == names[-1] and manifest["schema_version"] >= 8:
+                    checksum = group["manifest"].attrs["sha256"]
+                    if isinstance(checksum, bytes):
+                        checksum = checksum.decode()
+                return _WorkspaceGeneration(int(name), manifest, checksum)
+        raise ValueError("Workspace has no valid committed generation")
 
     def current_generation(self) -> _WorkspaceGeneration:
         """Return the newest valid committed generation."""
         with self.read_session() as h5_file:
-            root = h5_file.get(_persistence_constants.WORKSPACE_GENERATIONS_GROUP)
-            if root is not None:
-                for name in sorted(root, reverse=True):
-                    if (
-                        len(name) != _persistence_constants.WORKSPACE_GENERATION_WIDTH
-                        or not name.isdigit()
-                    ):
-                        continue
-                    with contextlib.suppress(Exception):
-                        return _WorkspaceGeneration(
-                            int(name), self._read_manifest(root[name])
-                        )
-        raise ValueError("Workspace has no committed generation")
+            return self.read_generation(h5_file)
 
-    def publish(self, manifest: Mapping[str, typing.Any]) -> _WorkspaceGeneration:
+    @contextlib.contextmanager
+    def _stage_generation(self, sequence: int) -> typing.Iterator[typing.Any]:
+        """Publish only after the caller has verified the staged metadata."""
+        staging_root = self.h5_file.require_group(
+            _persistence_constants.WORKSPACE_STAGING_GROUP
+        )
+        staging_name = uuid.uuid4().hex
+        staging = staging_root.create_group(staging_name)
+        try:
+            yield staging
+            self.flush()
+            name = f"{sequence:0{_persistence_constants.WORKSPACE_GENERATION_WIDTH}d}"
+            self.h5_file.move(
+                staging.name,
+                f"/{_persistence_constants.WORKSPACE_GENERATIONS_GROUP}/{name}",
+            )
+        except Exception:
+            with contextlib.suppress(Exception):
+                del staging_root[staging_name]
+                self.flush()
+            raise
+
+    def publish(
+        self, manifest: Mapping[str, typing.Any] | _EncodedManifest
+    ) -> _WorkspaceGeneration:
         """Publish one completed manifest as the newest generation."""
+        encoded = (
+            manifest
+            if isinstance(manifest, _EncodedManifest)
+            else self.encode_manifest(manifest)
+        )
         with self.write_session():
             if self._workspace_id is None:
                 self._workspace_id = self._ensure_workspace_id(self.h5_file)
-            generation_root = self.h5_file.require_group(
+            self.h5_file.require_group(
                 _persistence_constants.WORKSPACE_GENERATIONS_GROUP
             )
-            existing_sequences = [
-                int(name)
-                for name in generation_root
-                if len(name) == _persistence_constants.WORKSPACE_GENERATION_WIDTH
-                and name.isdigit()
-            ]
-            sequence = 1 if not existing_sequences else max(existing_sequences) + 1
-            staging_root = self.h5_file.require_group(
-                _persistence_constants.WORKSPACE_STAGING_GROUP
-            )
-            staging_name = uuid.uuid4().hex
-            staging = staging_root.create_group(staging_name)
-            generation_manifest = dict(manifest)
-            # Compaction copies the active manifest. Only a new save converts it.
-            generation_manifest.setdefault(
-                "schema_version", _current_workspace_schema_version()
-            )
-            generation_manifest.pop("generation", None)
-            try:
-                self._write_manifest(staging, generation_manifest)
+            names = self._generation_names(self.h5_file)
+            sequence = int(names[-1]) + 1 if names else 1
+            with self._stage_generation(sequence) as staging:
+                if encoded.body is not None:
+                    self._write_metadata(staging, "body", encoded.body)
+                self._write_metadata(staging, "manifest", encoded.root)
                 generation_manifest = self._read_manifest(staging)
-                self.flush()
-            except Exception:
-                with contextlib.suppress(Exception):
-                    del staging_root[staging_name]
-                    self.flush()
-                raise
-
-            generation_name = (
-                f"{sequence:0{_persistence_constants.WORKSPACE_GENERATION_WIDTH}d}"
-            )
-            self.h5_file.move(
-                f"/{_persistence_constants.WORKSPACE_STAGING_GROUP}/{staging_name}",
-                f"/{_persistence_constants.WORKSPACE_GENERATIONS_GROUP}/{generation_name}",
-            )
             self._update_format_attrs(
                 self.h5_file, generation_manifest["schema_version"]
             )
             self.flush(durable=True)
-            return _WorkspaceGeneration(sequence, generation_manifest)
+            return _WorkspaceGeneration(
+                sequence, generation_manifest, hashlib.sha256(encoded.root).hexdigest()
+            )
+
+    def _display_root(
+        self, h5_file: typing.Any, base: _WorkspaceGeneration
+    ) -> tuple[list[str], dict[str, typing.Any]]:
+        names = self._generation_names(h5_file)
+        if (
+            self.workspace_id is None
+            or self._workspace_id_from_file(h5_file) != self.workspace_id
+            or not names
+            or int(names[-1]) != base.sequence
+            or base.root_checksum is None
+        ):
+            raise WorkspaceStoreConflictError("The saved workspace changed")
+        latest = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP][names[-1]]
+        return names, self._read_root(latest, expected_checksum=base.root_checksum)
+
+    def _stage_display_body(
+        self,
+        staging: typing.Any,
+        groups: typing.Any,
+        names: list[str],
+        checksum: str,
+        body: bytes | None,
+    ) -> bool:
+        """Use the older independent copy when both checksums match."""
+        latest = groups[names[-1]]
+        if len(names) >= 2:
+            with contextlib.suppress(KeyError, OSError, TypeError, ValueError):
+                previous = groups[names[-2]]
+                if (
+                    previous["body"].id != latest["body"].id
+                    and self._read_root(previous)["body_sha256"] == checksum
+                ):
+                    if body is not None:
+                        self._body_bytes(previous, checksum)
+                    staging["body"] = previous["body"]
+                    return True
+        if body is None:
+            body = self._body_bytes(latest, checksum)
+        self._write_metadata(staging, "body", body)
+        self._body_bytes(staging, checksum)
+        return False
+
+    def publish_display(
+        self,
+        base: _WorkspaceGeneration,
+        *,
+        windows: dict[str, str],
+        layout: dict[str, typing.Any],
+        on_contention: Callable[[], None] | None = None,
+    ) -> _WorkspaceGeneration:
+        """Publish a display edit against its exact, verified base generation."""
+        with self.write_lock:
+            self.require_current_path()
+            self._require_path_state(self._file_state)
+            with self.read_session() as reader:
+                names, root = self._display_root(reader, base)
+                body = None
+                if self._verified_pair != base.sequence:
+                    groups = reader[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                    body = self._body_bytes(groups[names[-1]], root["body_sha256"])
+            if (
+                not windows.keys() <= root["windows"].keys()
+                or layout.keys() != root["layout"].keys()
+            ):
+                raise ValueError("Display edits must preserve window ownership")
+            manifest = _apply_workspace_display(base.manifest, windows, layout)
+            root["windows"].update(windows)
+            root["layout"] = layout
+            encoded = self._manifest_text(root).encode()
+            checksum = hashlib.sha256(encoded).hexdigest()
+            if checksum == base.root_checksum:
+                return _WorkspaceGeneration(
+                    base.sequence, base.manifest, checksum, needs_gc=False
+                )
+
+            sequence = base.sequence + 1
+            with self.write_session(on_contention=on_contention) as writer:
+                self.require_current_path()
+                names, _ = self._display_root(writer, base)
+                groups = writer[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                with self._stage_generation(sequence) as staging:
+                    reused = self._stage_display_body(
+                        staging, groups, names, root["body_sha256"], body
+                    )
+                    self._write_metadata(staging, "manifest", encoded)
+                    self._read_root(staging, expected_checksum=checksum)
+                if reused:
+                    # Both bodies reference precisely the same objects and arrays.
+                    del groups[names[-2]]
+                self.flush(durable=True)
+            self._verified_pair = sequence
+            return _WorkspaceGeneration(
+                sequence, manifest, checksum, needs_gc=len(names) > (2 if reused else 1)
+            )
 
     def flush(self, *, durable: bool = False) -> None:
         """Flush HDF5 buffers and optionally ask the operating system to sync."""
@@ -1430,6 +1629,10 @@ class WorkspaceStore:
             for name in obsolete[:remove_count]:
                 del object_root[name]
             self.h5_file.flush()
+            # generations() already verified both bodies. The display writer
+            # checks their identity and matching checksums before linking.
+            if len(retained) == 2:
+                self._verified_pair = retained[-1].sequence
             return len(obsolete) > remove_count
 
     def clear_staging(self) -> None:

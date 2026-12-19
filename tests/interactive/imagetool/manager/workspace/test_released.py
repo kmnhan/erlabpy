@@ -26,6 +26,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _edit_current_workspace_payload_attrs,
     _released_workspace,
+    _request_workspace_save_and_wait,
 )
 
 
@@ -38,6 +39,39 @@ def _open(manager, path, *, replace=True, associate=True):
 
 def _reject_read(*args, **kwargs):
     pytest.fail("Reading a checkpoint during workspace recovery")
+
+
+def test_damaged_first_migration_recovers_released_generation(
+    qtbot, manager_context, tmp_path
+) -> None:
+    path = _released_workspace(tmp_path, "v3.29.1-slice")
+    released = _current_workspace_manifest(path)
+    with manager_context() as manager:
+        _open(manager, path)
+        manager._workspace_controller.saving._save_workspace_document(path)
+
+    with h5py.File(path, "r+") as file:
+        generations = file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+        latest = max(generations)
+        generations[latest]["body"][()] = b"{}"
+    damaged = path.read_bytes()
+    with manager_context() as manager:
+        _open(manager, path)
+        assert path.read_bytes() == damaged
+        assert manager._workspace_state.saved_manifest == released
+        assert manager._workspace_state.schema_version == released["schema_version"]
+        manager._mark_workspace_layout_dirty()
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        store = manager._workspace_controller._workspace_store
+        repaired = store.current_generation()
+        assert repaired.sequence == int(latest) + 1
+        assert repaired.manifest["schema_version"] == 8
+        assert "operation_graph" in repaired.manifest
+
+    with manager_context() as restored:
+        _open(restored, path)
+        assert restored._workspace_state.saved_manifest == repaired.manifest
+        assert len(restored._tool_graph.nodes) == len(released["nodes"])
 
 
 def test_released_duplicate_follows_its_own_parent(

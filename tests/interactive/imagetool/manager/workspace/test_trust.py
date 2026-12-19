@@ -90,6 +90,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
     _save_legacy_generation,
+    _wait_for_workspace_cleanup,
     add_source_childtool,
 )
 
@@ -371,8 +372,121 @@ def test_saved_native_fit_inspection_tracks_the_recipe(monkeypatch):
     assert len(models) == 1
 
 
+def _add_script_windows(manager, monkeypatch, path):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    reset_saved_code_trust(domain="erlab.workspace")
+    monkeypatch.setattr(workspace_trust, "workspace_path_is_trusted", lambda _: False)
+    monkeypatch.setattr(
+        manager._workspace_controller, "_workspace_save_dialog", lambda **_: str(path)
+    )
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    for i in (1, 2):
+        manager.add_imagetool(
+            ImageTool(data + i, _in_manager=True),
+            provenance_spec=_script_source(f"derived = data + {i}"),
+            replay_source_data=data,
+            show=True,
+        )
+    tools = ToolsNamespace(manager)
+    tools.itool(tools[0] * 2)
+
+
+def _check_untrusted_reopen(manager_context, path, saved):
+    assert not document_trust_is_trusted(load_document_trust(saved))
+    with manager_context() as restored:
+        assert _load_workspace(restored, path)
+        assert current_workspace_code_trust_manifest(restored) == saved
+        trust = restored._workspace_state.code_trust
+        assert not document_trust_is_trusted(trust)
+        assert not trust.local_document_identities
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_display_save_does_not_grant_approval(
+    qtbot, tmp_path, manager_context, monkeypatch, partial
+):
+    path = tmp_path / "untrusted.itws"
+    with manager_context() as manager:
+        _add_script_windows(manager, monkeypatch, path)
+        controller = manager._workspace_controller
+        controller._set_workspace_code_trust(
+            untrusted_document_trust(current_workspace_code_trust_manifest(manager))
+        )
+        first = manager._node_for_target(0)
+        if partial:
+            entries = provenance_code_trust_entries(
+                first.provenance_spec, location_prefix="0/provenance"
+            )
+            with controller.local_code_edit(entries, edited_entries=entries):
+                pass
+        assert _request_workspace_save_as_and_wait(qtbot, manager)
+        state = manager._workspace_state
+        before = state.code_trust
+        assert not document_trust_is_trusted(before)
+        assert bool(before.local_document_identities) is partial
+        earlier = workspace_code_trust_manifest(state.saved_manifest)
+        assert earlier.entries
+
+        first.hide()
+        qtbot.wait_until(lambda: manager.is_workspace_modified)
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        assert state.code_trust is before
+        assert workspace_code_trust_manifest(state.saved_manifest) == earlier
+
+    _check_untrusted_reopen(manager_context, path, earlier)
+
+
+@pytest.mark.parametrize("change", ["order", "recipe", "during-full", "during-display"])
+def test_display_save_checks_actual_code_owners(
+    qtbot, tmp_path, manager_context, monkeypatch, change
+):
+    from erlab._provenance import Follow, Recipe
+
+    path = tmp_path / "code.itws"
+    with manager_context() as manager:
+        _add_script_windows(manager, monkeypatch, path)
+        controller = manager._workspace_controller
+        assert _request_workspace_save_as_and_wait(qtbot, manager)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        state = manager._workspace_state
+        assert _trust_uses_saved_signature(state.code_trust)
+        earlier = workspace_code_trust_manifest(state.saved_manifest)
+        assert earlier.entries
+        first = manager._node_for_target(0)
+        if change != "during-full":
+            first.hide()
+            qtbot.wait_until(lambda: manager.is_workspace_modified)
+        in_flight = change in {"during-full", "during-display"}
+        if in_flight:
+            results = []
+            assert controller.save(on_finished=results.append)
+            assert controller._background_save_worker is not None
+        if change == "order":
+            manager._tool_graph.move_root_rows([(1, 0)])
+        else:
+            target = manager._node_for_target(2)
+            manager._operations.graph.set_recipe(
+                target.uid, Recipe.bind(_model_fit_operation(), Follow(first.uid))
+            )
+        if in_flight:
+            qtbot.wait_until(lambda: results == [True])
+            assert workspace_code_trust_manifest(state.saved_manifest) == earlier
+            assert manager.is_workspace_modified
+            if change == "during-full":
+                first.hide()
+            else:
+                first.show()
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        saved = workspace_code_trust_manifest(state.saved_manifest)
+        assert saved != earlier
+        assert not document_trust_is_trusted(state.code_trust)
+
+    _check_untrusted_reopen(manager_context, path, saved)
+
+
 def test_signed_visibility_save_reuses_unchanged_scripts(
-    qtbot, tmp_path, manager_context, inspected_programs
+    qtbot, tmp_path, manager_context, inspected_programs, monkeypatch
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
     from tests.interactive.imagetool.manager.provenance._common import (
@@ -380,7 +494,11 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
     )
 
     path = tmp_path / "signed.itws"
-    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    # Keep cursor values in the writer's float format on the first show.
+    data = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        coords={"x": np.arange(2.0), "y": np.arange(3.0)},
+    )
     with manager_context() as manager:
         file = _manager_replay_file_spec(tmp_path / "scan.nc")
         previous = manager._provenance_revisions.add(data, file)
@@ -418,12 +536,23 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
         assert any(e.location.startswith("revisions/") for e in trust.manifest.entries)
         node = manager._node_for_target(manager._tool_graph.displayed_indices[-1])
         inspected_programs.clear()
-        for change in (node.show, node.hide):
+        inspections = []
+        inspect = workspace_trust.workspace_code_trust_manifest
+
+        def count_inspection(*args, **kwargs):
+            inspections.append(True)
+            return inspect(*args, **kwargs)
+
+        monkeypatch.setattr(
+            workspace_trust, "workspace_code_trust_manifest", count_inspection
+        )
+        for change in (node.show, node.hide, node.show, node.hide):
             change()
             qtbot.wait_until(lambda: manager.is_workspace_modified)
             assert _request_workspace_save_and_wait(qtbot, manager)
             assert manager._workspace_state.code_trust == trust
         assert not inspected_programs
+        assert not inspections
         saved = controller._workspace_store.current_generation().manifest
         assert workspace_code_trust_manifest(saved) == trust.manifest
 

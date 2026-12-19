@@ -91,7 +91,6 @@ from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
-from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace import _state as workspace_state
 from erlab.interactive.imagetool.manager._workspace import _store as workspace_store
 from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -5681,8 +5680,8 @@ def test_collecting_requirements_merges_duplicate_loaded_capability(
     assert collected[0].referencing_nodes == (loaded_uid, "unresolved-existing")
     assert collected[0].script_name == "shared_routines.py"
     assert collected[0].capability_name == "Normalize"
-    attrs = workspace_arrays._read_workspace_root_attrs_h5py(workspace_path)
-    manifest = workspace_format._workspace_manifest_from_attrs(attrs)
+    _, manifest = workspace_arrays._read_workspace_metadata(workspace_path)
+    assert manifest is not None
     assert len(manifest["extension_requirements"]) == 1
     assert manifest["extension_requirements"][0]["referencing_nodes"] == [
         loaded_uid,
@@ -7844,8 +7843,8 @@ def test_unused_script_follows_current_embedding_policy_without_requirements(
         workspace_path = tmp_path / f"unused-{embed_policy}.itws"
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
 
-    attrs = workspace_arrays._read_workspace_root_attrs_h5py(workspace_path)
-    manifest = workspace_format._workspace_manifest_from_attrs(attrs)
+    _, manifest = workspace_arrays._read_workspace_metadata(workspace_path)
+    assert manifest is not None
     assert manifest["extension_requirements"] == []
     with workspace_store.WorkspaceStore(workspace_path) as workspace:
         assert f"extension-source-{source_hash}" not in workspace.manifest_object_ids(

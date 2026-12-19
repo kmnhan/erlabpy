@@ -1408,12 +1408,13 @@ def test_workspace_unchanged_generation_reuses_legacy_manifest_storage(
     tmp_path, monkeypatch
 ) -> None:
     path = tmp_path / "legacy-manifest.itws"
-    manifest = _save_as_seed_manifest("kept")
+    manifest = dict(_save_as_seed_manifest("kept"), schema_version=7)
     text = workspace_store.WorkspaceStore._manifest_text(manifest)
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
             h5_file.require_group(store.object_path("kept"))
             group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+            h5_file.attrs["imagetool_workspace_schema_version"] = 7
             committed = group.create_group("00000000000000000001")
             dataset = committed.create_dataset(
                 "manifest", data=text, dtype=h5py.string_dtype("utf-8")
@@ -1428,7 +1429,9 @@ def test_workspace_unchanged_generation_reuses_legacy_manifest_storage(
 
         monkeypatch.setattr(store, "write_session", unexpected_write)
         saved = workspace_storage._write_workspace_generation(
-            store, _save_as_seed_plan(path), compression_mode="none"
+            store,
+            replace(_save_as_seed_plan(path), manifest=manifest),
+            compression_mode="none",
         )
         assert saved.sequence == 1
         assert saved.manifest == manifest
@@ -1445,6 +1448,7 @@ def test_workspace_unchanged_generation_reuses_legacy_manifest_storage(
         "checksum",
         "missing_checksum",
         "manifest_text",
+        "body",
         "manifest_type",
         "dangling_generation",
         "missing_preserved_group",
@@ -1485,6 +1489,8 @@ def test_workspace_unchanged_generation_does_not_skip_required_writes(
                 del h5_file[newest]["manifest"].attrs["sha256"]
             elif change == "manifest_text":
                 h5_file[newest]["manifest"][()] = b"{}"
+            elif change == "body":
+                h5_file[newest]["body"][()] = b"{}"
             elif change == "manifest_type":
                 checksum = h5_file[newest]["manifest"].attrs["sha256"]
                 del h5_file[newest]["manifest"]
@@ -2138,10 +2144,10 @@ def test_workspace_save_as_seed_rejects_changes_during_source_inspection(
     source = save_as_seed_source
     target = tmp_path / "prepared.itws"
     previous_stat = source.stat()
-    read_attrs = workspace_arrays._read_workspace_root_attrs_h5py
+    read_generation = workspace_store.WorkspaceStore.read_generation
 
-    def _read_then_change_source(path):
-        attrs = read_attrs(path)
+    def _read_then_change_source(h5_file):
+        generation = read_generation(h5_file)
         if source_change == "mtime":
             os.utime(
                 source,
@@ -2157,10 +2163,12 @@ def test_workspace_save_as_seed_rejects_changes_during_source_inspection(
                 replacement.replace(source)
             except PermissionError:
                 pytest.skip("The filesystem does not allow replacing the open source")
-        return attrs
+        return generation
 
     monkeypatch.setattr(
-        workspace_arrays, "_read_workspace_root_attrs_h5py", _read_then_change_source
+        workspace_store.WorkspaceStore,
+        "read_generation",
+        staticmethod(_read_then_change_source),
     )
     monkeypatch.setattr(
         workspace_storage.workspace_file_copy,
