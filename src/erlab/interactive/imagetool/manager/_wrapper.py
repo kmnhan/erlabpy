@@ -427,6 +427,8 @@ class _ManagedWindowNode(QtCore.QObject):
             typing.Literal["imagetool", "tool"] | None
         ) = None
         self._pending_workspace_payload_attrs: dict[str, typing.Any] | None = None
+        # For remapped sources, map each live UID to the one in the pending file.
+        self.pending_workspace_source_uids: dict[str, str] | None = None
         self._pending_workspace_metadata_cache: (
             tuple[
                 tuple[typing.Literal["imagetool", "tool"], tuple[pathlib.Path, str]],
@@ -1064,6 +1066,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_payload_attrs = (
             None if payload_attrs is None else dict(payload_attrs)
         )
+        self.pending_workspace_source_uids = None
         self._pending_workspace_metadata_cache = None
         self._pending_workspace_preview_cache = None
         self._pending_workspace_curve_cache = None
@@ -1098,6 +1101,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_payload = None
         self._pending_workspace_payload_kind = None
         self._pending_workspace_payload_attrs = None
+        self.pending_workspace_source_uids = None
         self._pending_workspace_metadata_cache = None
         self._pending_workspace_preview_cache = None
         self._pending_workspace_curve_cache = None

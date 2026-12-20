@@ -492,26 +492,6 @@ class _WorkspaceLoader:
             return owner_node._workspace_reference_dataset(key, _open)
         raise RuntimeError("Pending workspace reference data requires an owner")
 
-    def _saved_workspace_reference_source_data(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        *,
-        snapshot_token: str,
-        data_role: ScriptInputDataRole,
-        owner_node: _ImageToolWrapper | _ManagedWindowNode | None,
-        reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] | None,
-    ) -> xr.DataArray | None:
-        if not node.is_imagetool:
-            return None
-        return self._saved_workspace_reference_source_data_for_uid(
-            node.uid,
-            snapshot_token=snapshot_token,
-            data_role=data_role,
-            owner_node=owner_node,
-            reference_datasets=reference_datasets,
-            source_node=node,
-        )
-
     def _saved_workspace_reference_source_data_for_uid(
         self,
         node_uid: str,
@@ -520,33 +500,16 @@ class _WorkspaceLoader:
         data_role: ScriptInputDataRole,
         owner_node: _ImageToolWrapper | _ManagedWindowNode | None,
         reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] | None,
-        source_node: _ImageToolWrapper | _ManagedWindowNode | None = None,
-        workspace_path: str | os.PathLike[str] | None = None,
+        workspace_path: str | os.PathLike[str],
     ) -> xr.DataArray | None:
-        """Read a referenced ImageTool snapshot after its node was removed."""
-        pending_owner = (
-            None if owner_node is None else owner_node.pending_workspace_tool_payload
-        )
-        if workspace_path is None:
-            workspace_path = (
-                pending_owner[0]
-                if pending_owner is not None
-                else self._manager._workspace_state.path
-            )
-        if workspace_path is None:
-            return None
+        """Read the referenced snapshot in the file that owns the saved tool."""
         manifest = self._workspace_manifest_for_path(workspace_path)
         payload = workspace_format._find_workspace_payload(manifest, node_uid)
         if payload is None:
-            # Only older workspaces without a node list use the live tree path.
-            if source_node is None or (manifest and "nodes" in manifest):
-                return None
-            entry = None
-            payload_path = self._controller.saving._workspace_payload_path(node_uid)
-        else:
-            entry, payload_path = payload
-            if entry["kind"] != "imagetool":
-                return None
+            return None
+        entry, payload_path = payload
+        if entry["kind"] != "imagetool":
+            return None
 
         def dataset(path: str) -> xr.Dataset:
             return self._workspace_imagetool_reference_dataset_at(
@@ -559,7 +522,7 @@ class _WorkspaceLoader:
         # A later save can keep the immutable array but change its metadata.
         attrs = (
             workspace_format._restore_workspace_manifest_attrs(entry["payload_attrs"])
-            if entry is not None and "payload_attrs" in entry
+            if "payload_attrs" in entry
             else workspace_format._restore_workspace_serialized_attrs(
                 dataset(payload_path).attrs
             )
@@ -591,19 +554,11 @@ class _WorkspaceLoader:
                 return workspace_revisions.revision_checkpoint_data(
                     workspace_format._restore_workspace_dataset_attrs(checkpoint)
                 )
-        opened = dataset(payload_path)
-        if source_node is not None:
-            return self.pending._workspace_imagetool_source_data(
-                source_node,
-                opened,
-                attrs=attrs,
-                data_role=data_role,
-            )
         saved_name = workspace_format._decode_workspace_attr_text(
             attrs.get("itool_name")
         )
         return self.pending._workspace_imagetool_source_data_from_payload(
-            opened,
+            dataset(payload_path),
             attrs=attrs,
             data_role=data_role,
             name=saved_name or None,
@@ -746,55 +701,48 @@ class _WorkspaceLoader:
             node_uid = payload.get("node_uid")
             if not isinstance(node_uid, str) or not node_uid:
                 return None
-            target: int | str = node_uid
-            if loaded_targets_by_uid is not None:
-                target = loaded_targets_by_uid.get(node_uid, node_uid)
             data_role = payload.get("data_role", "displayed")
             if data_role not in {"source", "displayed"}:
                 return None
+            role = typing.cast("ScriptInputDataRole", data_role)
+            token = payload.get("node_snapshot_token")
+            if token is not None and (not isinstance(token, str) or not token):
+                return None
             try:
-                snapshot_token = payload.get("node_snapshot_token")
-                try:
-                    source_node = self._manager._node_for_target(target)
-                except resolver_error_types:
-                    pending_owner = (
-                        None
-                        if owner_node is None
-                        else owner_node.pending_workspace_tool_payload
-                    )
-                    if pending_owner is None:
+                target: int | str = node_uid
+                if loaded_targets_by_uid is None:
+                    source = self._manager._tool_graph.nodes.get(node_uid)
+                else:
+                    # A window already in the Manager can have the same ID.
+                    if node_uid not in loaded_targets_by_uid:
                         return None
-                    resolved = self._saved_workspace_reference_source_data_for_uid(
-                        node_uid,
-                        snapshot_token=(
-                            snapshot_token
-                            if isinstance(snapshot_token, str) and snapshot_token
-                            else None
-                        ),
-                        data_role=typing.cast("ScriptInputDataRole", data_role),
-                        owner_node=owner_node,
-                        reference_datasets=reference_datasets,
-                        workspace_path=pending_owner[0],
-                    )
-                    if resolved is None:
-                        return None
-                    return resolved
-                if (
-                    isinstance(snapshot_token, str)
-                    and snapshot_token
-                    and snapshot_token != source_node.snapshot_token_for_role(data_role)
+                    target = loaded_targets_by_uid[node_uid]
+                    source = self._manager._node_for_target(target)
+                if source is not None and (
+                    token is None or token == source.snapshot_token_for_role(role)
                 ):
-                    saved_data = self._saved_workspace_reference_source_data(
-                        source_node,
-                        snapshot_token=snapshot_token,
-                        data_role=typing.cast("ScriptInputDataRole", data_role),
-                        owner_node=owner_node,
-                        reference_datasets=reference_datasets,
-                    )
-                    if saved_data is not None:
-                        return saved_data
-                return _source_data_for_target(
-                    target, typing.cast("ScriptInputDataRole", data_role), node_uid
+                    return _source_data_for_target(target, role, node_uid)
+
+                # Never substitute an edited scan for the recorded spectrum.
+                if owner_node is None:
+                    return None
+                pending = owner_node.pending_workspace_tool_payload
+                if pending is not None:
+                    workspace_path = pending[0]
+                    if saved_uids := owner_node.pending_workspace_source_uids:
+                        node_uid = saved_uids.get(node_uid, node_uid)
+                else:
+                    associated = self._manager._workspace_state.path
+                    if source is None or associated is None:
+                        return None
+                    workspace_path = associated
+                return self._saved_workspace_reference_source_data_for_uid(
+                    node_uid,
+                    snapshot_token=token,
+                    data_role=role,
+                    owner_node=owner_node,
+                    reference_datasets=reference_datasets,
+                    workspace_path=workspace_path,
                 )
             except resolver_error_types:
                 if log_resolver_errors:

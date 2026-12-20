@@ -1557,6 +1557,13 @@ class _LineageController:
         references = tool_cls._saved_tool_data_references_from_metadata(attrs)
         remapped = self._rebase_tool_data_reference_node_uids(references, uid_map)
         if remapped != references:
+            # Refresh follows the imported window. The saved data still use
+            # the original IDs until the tool gets a new backing file.
+            node.pending_workspace_source_uids = {
+                remapped[name]["node_uid"]: reference["node_uid"]
+                for name, reference in references.items()
+                if remapped[name] != reference
+            }
             updates[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
                 remapped
             )

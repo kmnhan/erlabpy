@@ -1911,6 +1911,7 @@ def test_manager_workspace_import_does_not_restore_manager_layout(
 
 
 def test_eager_tool_reference_does_not_read_associated_workspace(
+    test_data,
     monkeypatch,
     tmp_path: pathlib.Path,
     manager_context: Callable[
@@ -1920,7 +1921,10 @@ def test_eager_tool_reference_does_not_read_associated_workspace(
     with manager_context() as manager:
         loader = manager._workspace_controller.loading
         manager._workspace_state.path = tmp_path / "associated.itws"
-        reference = {"kind": "manager_node", "node_uid": "missing-source"}
+        manager.add_imagetool(
+            itool(test_data, manager=False, execute=False), uid="same-id", show=False
+        )
+        reference = {"kind": "manager_node", "node_uid": "same-id"}
         ds = xr.Dataset(
             attrs={
                 _persistence_constants.TOOL_DATA_REFERENCES_ATTR: json.dumps(
@@ -1946,21 +1950,42 @@ def test_eager_tool_reference_does_not_read_associated_workspace(
 
 
 def test_pending_tool_reference_reads_owner_workspace(
-    monkeypatch,
-    tmp_path: pathlib.Path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+    tmp_path, manager_context, test_data
+):
+    imported = tmp_path / "imported.itws"
+    associated = tmp_path / "associated.itws"
     with manager_context() as manager:
-        loader = manager._workspace_controller.loading
-        manager._workspace_state.path = tmp_path / "associated.itws"
-        imported_path = tmp_path / "imported.itws"
-        source_spec = full_data(RenameOperation(name="transformed"))
+        manager.add_imagetool(
+            itool(test_data, manager=False, execute=False), show=False
+        )
+        manager.create_figure_from_targets((0,), show=False)
+        manager._workspace_controller.saving._save_workspace_document(imported)
+
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(test_data + 100, manager=False, execute=False), show=False
+        )
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(associated)
+        loader = controller.loading
+        assert loader._load_workspace_file(
+            associated, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert loader._load_workspace_file(
+            imported, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        (figure_uid,) = manager._figure_uids()
+        owner = manager._child_node(figure_uid)
+        source_uid = manager._node_for_target(1).uid
+        manager.remove_imagetool(1)
+
+        # Apply the recorded transform to the scan from the imported file.
         reference = {
             "kind": "manager_node",
-            "node_uid": "removed-source",
-            "source_spec": source_spec.model_dump(mode="json"),
+            "node_uid": source_uid,
+            "source_spec": full_data(RenameOperation(name="transformed")).model_dump(
+                mode="json"
+            ),
         }
         ds = xr.Dataset(
             attrs={
@@ -1969,30 +1994,9 @@ def test_pending_tool_reference_reads_owner_workspace(
                 )
             }
         )
-        resolved = xr.DataArray([1.0], dims=("x",))
-        workspace_paths: list[pathlib.Path] = []
-
-        def _saved_source(*_args, workspace_path, **_kwargs):
-            workspace_paths.append(pathlib.Path(workspace_path))
-            return resolved
-
-        monkeypatch.setattr(
-            loader, "_saved_workspace_reference_source_data_for_uid", _saved_source
+        _, resolver = loader._workspace_tool_restore_references(
+            ds, parent_target=None, owner_node=owner
         )
-        owner_node = typing.cast(
-            "typing.Any",
-            types.SimpleNamespace(
-                pending_workspace_tool_payload=(imported_path, "figures/tool")
-            ),
-        )
-
-        _parent_data, resolver = loader._workspace_tool_restore_references(
-            ds,
-            parent_target=None,
-            loaded_targets_by_uid={},
-            owner_node=owner_node,
-        )
-
         restored = (
             erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(
                 "data",
@@ -2002,8 +2006,7 @@ def test_pending_tool_reference_reads_owner_workspace(
                 reference_resolver=resolver,
             )
         )
-        xr.testing.assert_identical(restored, resolved.rename("transformed"))
-        assert workspace_paths == [imported_path]
+        xr.testing.assert_identical(restored, test_data.rename("transformed"))
 
 
 @pytest.mark.parametrize("damage", ["missing", "mismatch", "tool"])

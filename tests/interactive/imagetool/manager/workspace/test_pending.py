@@ -3448,6 +3448,53 @@ def test_figure_reads_hidden_filtered_input(manager_context, tmp_path, when):
             assert source.imagetool is None
 
 
+@pytest.mark.parametrize("action", ["replace", "remove", "save_before", "save_after"])
+def test_imported_figure_reads_its_saved_filter_before_refresh(
+    tmp_path, manager_context, action
+):
+    original = tmp_path / "original.itws"
+    combined = tmp_path / "combined.itws"
+    with manager_context() as manager:
+        source, expected = _add_filtered_scan(manager)
+        manager.create_figure_from_targets((0,), show=False)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(original)
+
+        # Import a second copy of the same scan, then change only that copy
+        # while its figure is still hidden.
+        assert controller.loading._load_workspace_file(
+            original, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        imported_uid = manager._node_for_target(1).uid
+        assert imported_uid != source.uid
+        _, figure_uid = manager._figure_uids()
+        if action == "save_before":
+            controller.saving._save_workspace_document(combined)
+        replacement = expected + 100
+        if action == "remove":
+            manager.remove_imagetool(1)
+        else:
+            manager.get_imagetool(1).slicer_area.replace_source_data(replacement)
+        assert (
+            manager._child_node(figure_uid).pending_workspace_tool_payload is not None
+        )
+        if action == "save_after":
+            controller.saving._save_workspace_document(combined)
+            assert controller.loading._load_workspace_file(
+                combined, replace=True, associate=True, mark_dirty=False, select=False
+            )
+
+        tool = manager.get_childtool(figure_uid)
+        (state,) = tool.source_states()
+        xr.testing.assert_identical(tool.source_data()[state.name], expected)
+        if action != "remove":
+            assert state.node_uid == imported_uid
+            assert manager._figure_workflows._refresh_figure_source(
+                figure_uid, state.name
+            )
+            xr.testing.assert_identical(tool.source_data()[state.name], replacement)
+
+
 def test_manager_workspace_tool_reference_materializes_without_opening_source(
     qtbot,
     monkeypatch,

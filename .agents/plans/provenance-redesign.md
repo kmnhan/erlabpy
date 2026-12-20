@@ -3463,8 +3463,18 @@ has no executable code, its approval check needs no parent data.
 A visible child can open before its hidden parent joins the graph. The
 [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
 checks the parent's saved ID against the import mapping and reads the
-display checkpoint from the incoming graph. A saved figure reference
-must match its source ID and snapshot. Missing sources stay unavailable.
+display checkpoint from the incoming graph.
+
+Importing a second copy of a workspace can change a scan's ID. Until
+the first save, a hidden figure still reads its recorded spectrum from
+the original file. It retains the original ID for that lookup. If the
+scan changes or closes, the figure reads the saved snapshot, including
+the filter result in the saved graph. If the snapshot is unavailable,
+the figure cannot substitute another scan. Refresh uses the imported
+window. Saving the combined workspace retires the old ID mapping.
+Released files with these references already identify the source in
+the manifest. Looking up the position of a window in the live tree
+cannot recover a missing reference.
 
 A malformed window table can resemble an empty workspace. Recovery
 checks that the table is a list before applying window settings. If the

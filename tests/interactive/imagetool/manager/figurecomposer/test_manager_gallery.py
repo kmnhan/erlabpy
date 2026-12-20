@@ -2068,42 +2068,11 @@ def test_manager_figure_workspace_reference_helper_edges(
             frozenset(manager._tool_graph.nodes)
         )
 
-        assert (
-            loader._saved_workspace_reference_source_data(
-                figure_node,
-                snapshot_token=stale_revision,
-                data_role="displayed",
-                owner_node=None,
-                reference_datasets={},
-            )
-            is None
-        )
-        assert (
-            loader._saved_workspace_reference_source_data(
-                root_node,
-                snapshot_token=stale_revision,
-                data_role="displayed",
-                owner_node=None,
-                reference_datasets={},
-            )
-            is None
-        )
-
         workspace_path = tmp_path / "reference-helper-edges.itws"
         saver._save_workspace_document(workspace_path)
         adopt_workspace_path(manager, workspace_path)
         reference_datasets: dict[tuple[Path, str], xr.Dataset] = {}
         try:
-            assert (
-                loader._saved_workspace_reference_source_data(
-                    root_node,
-                    snapshot_token=stale_revision,
-                    data_role="displayed",
-                    owner_node=figure_node,
-                    reference_datasets=reference_datasets,
-                )
-                is None
-            )
             _parent_data, resolver = loader._workspace_tool_restore_references(
                 xr.Dataset(),
                 parent_target=None,
@@ -2120,15 +2089,11 @@ def test_manager_figure_workspace_reference_helper_edges(
                 ),
                 root_node.data_for_role("displayed"),
             )
-            xr.testing.assert_identical(
-                resolver(
-                    {
-                        **current_reference,
-                        "node_snapshot_token": stale_revision,
-                    }
-                ),
-                root_node.data_for_role("displayed"),
+            assert (
+                resolver({**current_reference, "node_snapshot_token": stale_revision})
+                is None
             )
+            assert resolver({**current_reference, "node_snapshot_token": ""}) is None
         finally:
             loader._close_workspace_reference_datasets(reference_datasets)
 
