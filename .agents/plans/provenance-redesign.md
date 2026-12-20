@@ -3460,6 +3460,14 @@ acts directly on `corrected` or `mesh`. The
 executes both versions and checks the selected values. If a proposed edit
 has no executable code, its approval check needs no parent data.
 
+In MeshTool, **Undo edge correction** updates the input preview. On
+PySide6 the checkbox could also pass its checked state as the flag
+that initializes the four result images. This replaced the accepted
+images with placeholders until the next calculation or reopen. The
+flag now requires a keyword. The [preview test](../../tests/interactive/test_mesh.py)
+checks the four images immediately after the edit and again after
+reopening the tool.
+
 A visible child can open before its hidden parent joins the graph. The
 [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
 checks the parent's saved ID against the import mapping and reads the

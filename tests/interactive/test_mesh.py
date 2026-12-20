@@ -232,9 +232,17 @@ def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
     assert mesh is not None
     assert corrected.dims == ("rep", "alpha", "eV")
     assert mesh.dims == ("alpha", "eV")
+    original_input = win.main_image.image.copy()
+    result_images = {
+        name: getattr(win, name).image.copy()
+        for name in ("corr_image", "mesh_image", "corr_fft_image", "mask_fft_image")
+    }
     win.feather_spin.setValue(0.0)
     win.method_combo.setCurrentText("gaussian")
     win.undo_edge_correction_check.setChecked(not undo_edge_correction)
+    assert not np.array_equal(win.main_image.image, original_input)
+    for name, expected in result_images.items():
+        np.testing.assert_array_equal(getattr(win, name).image, expected, err_msg=name)
     original_fft = win.main_fft_image.image.copy()
     win.n_pad_spin.setValue(4)
     assert not np.array_equal(win.main_fft_image.image, original_fft)
@@ -254,15 +262,9 @@ def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
         assert restored.corr_fft_image.image is None
         restored.show()
         qtbot.wait_until(lambda: restored.corr_fft_image.image is not None)
-        for name in (
-            "corr_image",
-            "mesh_image",
-            "main_fft_image",
-            "corr_fft_image",
-            "mask_fft_image",
-        ):
+        for name in ("main_image", "main_fft_image", *result_images):
             np.testing.assert_array_equal(
-                getattr(restored, name).image, getattr(win, name).image
+                getattr(restored, name).image, getattr(win, name).image, err_msg=name
             )
         restored._corr_itool()
         restored._mesh_itool()
@@ -554,18 +556,6 @@ def test_meshtool_deferred_restore_queues_initial_preview(
     win.cbar_fft.set_colormap("plasma", 0.7, reverse=True)
     win.cbar_fft.setSpanRegion((-1.0, 1.0))
     saved = win.to_dataset()
-    calls: list[tuple[MeshTool, bool]] = []
-    original = MeshTool.set_data_beforecalc
-
-    def _tracked_set_data_beforecalc(self: MeshTool, initial: bool = False) -> None:
-        calls.append((self, initial))
-        original(self, initial=initial)
-
-    monkeypatch.setattr(
-        MeshTool,
-        "set_data_beforecalc",
-        _tracked_set_data_beforecalc,
-    )
     monkeypatch.setattr(
         erlab.interactive.utils.varname,
         "argname",
@@ -580,13 +570,14 @@ def test_meshtool_deferred_restore_queues_initial_preview(
     )
     qtbot.addWidget(restored)
     assert isinstance(restored, MeshTool)
-    assert calls == []
     assert restored.main_fft_image.image is None
     assert restored.tool_status == win.tool_status
 
-    restored.show()
-
-    qtbot.wait_until(lambda: calls == [(restored, True)], timeout=5000)
+    with qtbot.wait_signal(restored.main_fft_image.sigImageChanged):
+        restored.show()
+    np.testing.assert_array_equal(
+        restored.main_fft_image.image, win.main_fft_image.image
+    )
     expected_higher = erlab.analysis.mesh.higher_order_peaks(
         restored.tool_status.first_order_peaks,
         order=restored.tool_status.order,

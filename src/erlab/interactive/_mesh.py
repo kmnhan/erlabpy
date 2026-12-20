@@ -398,8 +398,9 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
                 erlab.analysis.mesh.unpad(self._padded_fft(cut.T, n_pad), n_pad)
             )
 
+    # Keep initial keyword-only so toggled(bool) cannot reset the result images.
     @QtCore.Slot()
-    def set_data_beforecalc(self, initial: bool = False) -> None:
+    def set_data_beforecalc(self, *, initial: bool = False) -> None:
         self._discard_restore_work(self._restore_initial_preview)
         reduced, log_magnitude = self.get_reduced()
         n_pad: int = self.tool_status.n_pad
