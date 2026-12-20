@@ -22,7 +22,9 @@ Use the [workflow evidence](#workflow-coverage), the
 and the [new performance measurements](#measurements-for-the-six-follow-up-phases).
 The [milestones](#milestones) record the changes and checks at each step.
 [Display saves](#60-display-saves) reuse the saved calculation and its
-data when only the window layout changes.
+data when only the window layout changes. [Graph ownership and workspace
+recovery](#61-graph-ownership-and-workspace-recovery) defines when this
+reuse is safe.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -3402,6 +3404,138 @@ storage test with a shared payload, changing one row took 1.37 ms at
 This excludes the GUI. Pages of 32 took 2.05 ms at 8,192 windows in the
 earlier prototype. Defer an index until end-to-end measurements on real
 workspaces justify another storage format.
+
+### 61. Graph ownership and workspace recovery
+
+Save must protect the document that the user selected. A complete save
+must supply the values for each required graph revision. A window edit
+can reuse those values without checking every input again. The graph owns
+accepted filters and decides which checkpoints are necessary. The Manager
+owns edits and document selection. The store owns recovery and publication.
+
+#### Changes and regression cases
+
+The review at `aebaaa891` found seven failures. These tests exercise the
+file or the restored windows after the operation.
+
+| Trigger | Result |
+| --- | --- |
+| [A required checkpoint is lost](../../tests/interactive/imagetool/manager/workspace/test_saving.py) | Open selects the newest complete generation. The store checks for real groups at the paths declared by the graph and windows. A dataset or symbolic link cannot supply a checkpoint. Missing optional extension sources still permit recovery. |
+| [A read fails during cleanup](../../tests/interactive/imagetool/manager/workspace/test_store.py) | An unexpected error stops cleanup before any unlink. A missing checksum and a failed checksum read have different outcomes. With no usable generation, cleanup keeps the objects. |
+| [Open Recent runs during Save](../../tests/interactive/imagetool/manager/workspace/test_saving.py) | Save, Save As and Compact protect the document before status signals, dialogs and queued events. The Manager checks the document, path and store before writing. Later edits stay dirty. |
+| [File synchronization fails after publication](../../tests/interactive/imagetool/manager/workspace/test_store.py) | The error reaches the user. Retry synchronizes the matching commit and resumes pending cleanup. An ordinary unchanged save opens no writer. A failed copy on write leaves the original file intact. |
+| [A window has an accepted display filter](../../tests/interactive/imagetool/manager/workspace/test_pending.py) | Python, dialogs and batches publish the accepted operation to the graph. The saved application supplies its arguments and execution settings. The graph also records its input axis order. Hidden windows, copies, figures and code export use that calculation. Previews remain temporary. |
+| [A reader starts using an intermediate result](../../tests/test_provenance_graph.py) | The graph chooses the checkpoints on save and checks them on restore. Replacing, releasing or rolling back persistent inputs changes the workspace version. A reader change during a full save prevents reuse of its body. Temporary calculations do not change the checkpoint set. |
+| [Migration stops between publication and the header update](../../tests/interactive/imagetool/manager/workspace/test_released.py) | The selected generation determines the schema, including recovery of a released save. Open leaves the file untouched. Save repairs a stale header before a display save can reuse the body. |
+
+The [graph document](../../src/erlab/_provenance/_document.py) contains each
+accepted calculation once. Workspace viewer settings omit the filter. The
+[importer](../../src/erlab/interactive/imagetool/manager/_workspace/_migration.py)
+reads released viewer settings once and captures the source and displayed
+values. Standalone ImageTool files still carry their filters. The prior
+development layout of schema 8 has no compatibility reader.
+
+The [history editor](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+reads the displayed revision even when its input has no recorded producer.
+Replaying a filter on a hidden scan uses the settings from acceptance
+without opening its window. The
+[metadata editor](../../src/erlab/interactive/imagetool/manager/_metadata_editor.py)
+changes the source before the filter. On a
+[watched scan](../../tests/interactive/imagetool/manager/provenance/test_watched_tools.py),
+the next frame keeps assignments made before or after the filter. A
+delayed scan with a filter supplies one frame on first use, including
+when that first use is a metadata edit.
+
+When a linked child reads a native result, its
+[input](../../src/erlab/interactive/imagetool/manager/_wrapper.py)
+names the displayed parent revision. The child keeps its own selection
+and the live link for Refresh. Apply the same Gaussian filter to a scan
+and its linked copy. The
+[batch test](../../tests/interactive/imagetool/manager/test_mainwindow.py)
+checks that the child's history contains the parent's revision and that
+Copy Full Code reproduces both filters from the raw scan, before and
+after reopening.
+
+A visible child can open before its hidden parent joins the graph. The
+[loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)
+checks the parent's saved ID against the import mapping and reads the
+display checkpoint from the incoming graph. A saved figure reference
+must match its source ID and snapshot. Missing sources stay unavailable.
+
+A full save validates the groups required by its manifest. During one
+cleanup pass the [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py)
+checks a shared physical group once. This check verifies the group type
+and presence. It does not read the scientific arrays or test every chunk
+for corruption. Both independent metadata bodies retain their checksums.
+
+#### Save and load measurements
+
+The comparison used offscreen PyQt6 on an M1 Pro with Python 3.14.3.
+Main (`1e1a65303`) wrote each signed schema 7 file. Both PR versions
+opened fresh copies. Two runs reversed the build order. Each run opened
+64 hidden ImageTools, showed and hid one window, then saved eight more
+visibility changes. Every build reopened the saved data with its 64
+programs still signed. Times run from the Manager call to its completion
+callback. They exclude plotting and later cleanup.
+
+| Inputs | File (MiB) | Main median | Section 60 (`aebaaa891`) | Section 61 | Section 61 95th percentile |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1.22 | 244 ms | 2.88 ms | 3.17 ms | 3.67 ms |
+| 384 | 3.49 | 986 ms | 2.69 ms | 2.76 ms | 3.32 ms |
+| 1,536 | 10.38 | 3,641 ms | 3.08 ms | 2.84 ms | 3.38 ms |
+
+Each median uses 16 saves. The small differences between sections 60
+and 61 changed direction with the input count. The repeat save stayed
+near 3 ms on both builds. At 1,536 inputs the GUI returned in 0.54 ms
+here. A separate instrumented save read 9,287 bytes from the small
+manifests, wrote 2,322 bytes of metadata and synchronized the file once.
+It read no body or scientific array, checked no checkpoint or program
+and did no graph capture.
+
+| Operation with 1,536 inputs | Main | Section 60 | Section 61 |
+| --- | ---: | ---: | ---: |
+| Open the released format | 6.04 s | 3.52 s | 3.43 s |
+| First save, including migration on the PR | 3,617 ms | 236 ms | 258 ms |
+| Second save | 3,689 ms | 7.82 ms | 7.70 ms |
+| Reopen the saved file | 6.05 s | 3.32 s | 3.35 s |
+
+These four rows use two observations per build. That is too few to
+resolve a small difference in migration time. A separate trace showed
+that Python garbage collection could add about 46 ms to the first save.
+
+**Changes to more windows.** At 1,536 inputs, saving changes to 1, 8, 32
+and 64 windows took 3.02, 4.62, 7.56 and 10.90 ms here. Section 60 took
+3.25, 4.76, 7.75 and 11.66 ms. Each median uses 20 saves. The worker
+still writes one display table for all windows.
+
+**File size and history.** One window with an uncompressed array took
+2.40, 2.69 and 2.75 ms for files of 0.27, 13.19 and 208.57 MiB.
+One window with 1, 64 and 256 native additions took 2.47, 2.51 and
+2.64 ms. Each median uses ten saves. Reopening checked all the recorded
+steps, both graph checkpoints and the final values.
+
+**Sustained use.** For 1,024 consecutive visibility changes with 64 windows
+and 1,536 inputs, the median was 2.86 ms here and 2.77 ms on section 60.
+The first and last 128 saves took 2.78 and 2.77 ms here. The 95th
+percentile over the whole run was 3.64 ms. The file varied by 2,322
+bytes and never exceeded its size after the first measured save. Both
+bodies kept their original addresses at each check. The two generations
+retained all 1,600 objects. Closing released the readers and leases.
+
+**Restored windows.** A 0.96 GiB file used an earlier development format.
+The comparison converted the metadata of temporary copies for each build.
+After each edit, the test allowed 300 ms for drawing before timing Save.
+Seven of the 12 ImageTools needed a full save when first shown. The median
+of 144 repeat saves was 14.22 ms here and 14.13 ms on section 60. All
+used the display table. Reopening preserved the 12 signal arrays, the
+graph, 327 revision IDs, 340 object references and 17 unapproved code
+entries.
+
+**Full saves.** A note change took 223 ms and an explicit Save without
+edits took 217 ms at 1,536 inputs. An unchanged save checks the document
+without opening a writer. The two visibility changes after a note took
+7.89 and 3.45 ms. Save As took 323 ms and Compact took 979 ms. The first
+four measurements use 12 saves each. Save As and Compact use two each.
 
 ## Review priorities
 

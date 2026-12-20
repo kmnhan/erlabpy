@@ -2767,6 +2767,7 @@ def test_manager_interpolation_promotion_keeps_parent_source_binding(
         xr.testing.assert_identical(
             child.slicer_area.displayed_data, display_filter.apply(updated)
         )
+        assert manager.dependency_status_for_uid(child.uid) == "current"
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(target_index, data)
         qtbot.wait_until(

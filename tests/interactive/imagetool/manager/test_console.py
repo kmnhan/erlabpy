@@ -1546,7 +1546,7 @@ def test_console_replacements_keep_only_required_arrays(console_source, tmp_path
         required = {history[0].revision_id, key}
         assert graph.checkpoint_ids == required
         assert {key for key in graph.revision_ids if store.has_data(key)} == required
-        _, records = workspace.saving._workspace_manifest()
+        _, records, _ = workspace.saving._workspace_manifest()
         assert {r.revision_id for r in records if r.checkpoint is not None} == required
         middle = history[3].revision_id
         xr.testing.assert_identical(store.resolve_data(middle), scan + 3)
@@ -1567,7 +1567,7 @@ def test_console_replacements_keep_only_required_arrays(console_source, tmp_path
     with store.retain((prior,)):
         tools[0].replace(tools[0] + 1)
         xr.testing.assert_identical(store.resolve_data(prior), scan + 8)
-        _, records = workspace.saving._workspace_manifest()
+        _, records, _ = workspace.saving._workspace_manifest()
         assert prior not in {r.revision_id for r in records if r.checkpoint is not None}
     check(9)
 

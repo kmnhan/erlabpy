@@ -5481,6 +5481,42 @@ def test_loader_arguments_are_isolated_from_history_and_reload(file_graph, read_
     xr.testing.assert_identical(graph.data(graph.reload("scan")), xr.DataArray([1, 2]))
 
 
+def test_workspace_tracks_readers_without_retaining_their_owners(graph):
+    import gc
+
+    class Reader:
+        pass
+
+    source = graph.add_source("scan", xr.DataArray([1.0]))
+    step = Recipe.bind(Scale(factor=2), Follow("scan"))
+    first = graph.replace("scan", step)
+    second = graph.replace("scan", step)
+    last = graph.replace("scan", step)
+    baseline = graph.workspace_version
+    with graph.retain(first):
+        assert graph.workspace_version == baseline
+        assert graph.checkpoint_ids == {source, last}
+    owner = Reader()
+    graph.retain_inputs(owner, (first,))
+    retained = graph.workspace_version
+    assert retained != baseline
+    graph.retain_inputs(owner, (first,))
+    assert graph.workspace_version == retained
+    restore = graph.restore_inputs_on_failure(owner)
+    graph.retain_inputs(owner, (second,))
+    replaced = graph.workspace_version
+    assert retained != replaced
+    assert graph.checkpoint_ids == {source, second, last}
+    restore()
+    assert graph.checkpoint_ids == {source, first, last}
+    restored = graph.workspace_version
+    assert restored != replaced
+    del restore, owner
+    gc.collect()
+    assert graph.workspace_version != restored
+    assert graph.checkpoint_ids == {source, last}
+
+
 def test_workspace_document_owns_its_operation_settings(graph):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import AssignAttrsOperation
@@ -5502,7 +5538,8 @@ def test_workspace_document_owns_its_operation_settings(graph):
     )
     document.calculations[document.revisions[key].calculation].operation.attrs.clear()
     document.calculations[document.revisions[shown].calculation].operation.attrs.clear()
-    document.revisions[shown].view.operation.attrs.clear()
+    assert document.revisions[shown].display_layout == ("x",)
+    assert document.display_filter("out").operation.attrs == {}
     for owner in (graph, restored):
         assert owner.revision(key).producer.operation.attrs == {"kind": "raw"}
         assert owner.revision(shown).producer.operation.attrs == {"view": 1}

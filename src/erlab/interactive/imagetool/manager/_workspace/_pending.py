@@ -259,6 +259,9 @@ class _PendingWorkspacePayloads:
             payload = node.pending_workspace_memory_payload
             if payload is None:
                 raise ValueError("Node has no pending ImageTool workspace payload")
+            graph = self._manager._operations.graph
+            if (key_id := graph.filtered_checkpoint_id(node.uid)) is not None:
+                return check(graph.data(key_id))
             attrs = node.pending_workspace_payload_attrs
             key = None
             if attrs is not None and payload[1].startswith(objects):
@@ -285,6 +288,9 @@ class _PendingWorkspacePayloads:
         self, node: _ManagedWindowNode
     ) -> DisplayFilter | ToolProvenanceOperation | None:
         """Read the accepted filter without opening its ImageTool."""
+        graph = self._manager._operations.graph
+        if node.uid in graph:
+            return graph.display_filter(node.uid)
         attrs = node.pending_workspace_payload_attrs
         if attrs is None:
             opened = self._loader._workspace_imagetool_reference_dataset(
@@ -1087,13 +1093,14 @@ class _PendingWorkspacePayloads:
                 if pending_attrs is not None:
                     ds.attrs = dict(pending_attrs)
                 ds.attrs["itool_name"] = "" if name is None else name
-                ds = self._loader._dataset_without_missing_workspace_colormap(
-                    ds, payload_path
-                )
+                ds = self._loader._prepare_workspace_imagetool_state(ds, payload_path)
                 with self._controller._workspace_load_context():
                     if node.imagetool is None:
                         tool = ImageTool.from_dataset(
                             ds,
+                            _display_filter=self._manager._operations.graph.display_filter(
+                                node.uid
+                            ),
                             _in_manager=True,
                             _defer_state_refresh=True,
                             _defer_secondary_plots=True,

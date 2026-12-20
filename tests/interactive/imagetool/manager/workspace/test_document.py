@@ -368,15 +368,14 @@ def test_workspace_backing_uses_persistence_data_for_filtered_file_data(
 
             uid = manager._tool_graph.root_wrappers[0].uid
 
-            def _fail_persistence_data_and_state(_self):
-                raise AssertionError("metadata snapshots must not capture full state")
+            def fail_snapshot(*args, **kwargs):
+                pytest.fail("Metadata lookup captured window data or settings")
 
             with monkeypatch.context() as metadata_patch:
-                metadata_patch.setattr(
-                    imagetool_viewer.ImageSlicerArea,
-                    "persistence_data_and_state",
-                    _fail_persistence_data_and_state,
-                )
+                for method in ("_persistence_data", "_slicer_state"):
+                    metadata_patch.setattr(
+                        imagetool_viewer.ImageSlicerArea, method, fail_snapshot
+                    )
                 entry = next(
                     item
                     for item in (
@@ -442,15 +441,14 @@ def test_workspace_lightweight_backing_metadata_classifies_data_without_state(
             dask_uid = manager._tool_graph.root_wrappers[1].uid
             file_uid = manager._tool_graph.root_wrappers[2].uid
 
-            def _fail_persistence_data_and_state(_self):
-                raise AssertionError("metadata snapshots must not capture full state")
+            def fail_snapshot(*args, **kwargs):
+                pytest.fail("Metadata lookup captured window data or settings")
 
             with monkeypatch.context() as metadata_patch:
-                metadata_patch.setattr(
-                    imagetool_viewer.ImageSlicerArea,
-                    "persistence_data_and_state",
-                    _fail_persistence_data_and_state,
-                )
+                for method in ("_persistence_data", "_slicer_state"):
+                    metadata_patch.setattr(
+                        imagetool_viewer.ImageSlicerArea, method, fail_snapshot
+                    )
                 entries = {
                     entry["uid"]: entry
                     for entry in (
@@ -1031,17 +1029,11 @@ def test_workspace_controller_helper_branch_edges(
         loader = controller.loading
 
         invalid = xr.Dataset(attrs={"itool_state": b"not text"})
-        assert (
-            loader._dataset_without_missing_workspace_colormap(invalid, None) is invalid
-        )
+        assert loader._prepare_workspace_imagetool_state(invalid, None) is invalid
         invalid.attrs["itool_state"] = "{not-json"
-        assert (
-            loader._dataset_without_missing_workspace_colormap(invalid, None) is invalid
-        )
+        assert loader._prepare_workspace_imagetool_state(invalid, None) is invalid
         invalid.attrs["itool_state"] = json.dumps([])
-        assert (
-            loader._dataset_without_missing_workspace_colormap(invalid, None) is invalid
-        )
+        assert loader._prepare_workspace_imagetool_state(invalid, None) is invalid
 
         assert (
             loader._workspace_saved_uid_from_dataset(

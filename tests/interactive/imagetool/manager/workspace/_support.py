@@ -325,7 +325,7 @@ def _current_workspace_payload_attrs(
 
 def _legacy_tree_manifest(manager, version: int = 4) -> dict[str, typing.Any]:
     """Use the tree layout before the Manager wrote revision objects."""
-    manifest, _ = manager._workspace_controller.saving._workspace_manifest()
+    manifest, _, _ = manager._workspace_controller.saving._workspace_manifest()
     graph = manifest.pop("operation_graph")
     assert not graph["revisions"]
     manifest["schema_version"] = version

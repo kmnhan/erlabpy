@@ -2006,39 +2006,33 @@ def test_pending_tool_reference_reads_owner_workspace(
         assert workspace_paths == [imported_path]
 
 
-def test_saved_workspace_reference_rejects_mismatched_payload(
-    monkeypatch,
-    tmp_path: pathlib.Path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+@pytest.mark.parametrize("damage", ["missing", "mismatch"])
+def test_saved_workspace_reference_rejects_wrong_source(
+    tmp_path, manager_context, test_data, damage
+):
+    path = tmp_path / "workspace.itws"
     with manager_context() as manager:
-        loader = manager._workspace_controller.loading
-        monkeypatch.setattr(
-            loader,
-            "_workspace_payload_path_for_uid",
-            lambda *_args, **_kwargs: "payload",
+        manager.add_imagetool(
+            itool(test_data, manager=False, execute=False), show=False
         )
-        monkeypatch.setattr(
-            loader,
-            "_workspace_imagetool_reference_dataset_at",
-            lambda *_args, **_kwargs: xr.Dataset(
-                attrs={
-                    "manager_node_uid": "different-source",
-                    "manager_node_kind": "imagetool",
-                }
-            ),
-        )
+        uid = manager._node_for_target(0).uid
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        manager.remove_imagetool(0)
 
+        if damage == "mismatch":
+            with _edit_current_workspace_payload_attrs(path) as attrs:
+                attrs["manager_node_uid"] = "different-source"
+        else:
+            uid = "missing-source"
         assert (
-            loader._saved_workspace_reference_source_data_for_uid(
-                "expected-source",
+            controller.loading._saved_workspace_reference_source_data_for_uid(
+                uid,
                 snapshot_token=None,
                 data_role="displayed",
                 owner_node=None,
                 reference_datasets=None,
-                workspace_path=tmp_path / "workspace.itws",
+                workspace_path=path,
             )
             is None
         )
@@ -2573,9 +2567,11 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
         assert "manager_node_provenance_spec" not in root_payload
         assert root_payload["manager_node_watched_connected"] is False
         assert root_payload["manager_node_source_input_ndim"] == root_data.ndim
-        assert root_payload["itool_state"]["filter_operation"] == (
-            GaussianFilterOperation(sigma={"x": 0.5}).model_dump(mode="json")
-        )
+        assert "filter_operation" not in root_payload["itool_state"]
+        document = workspace_format._workspace_operation_graph(manifest)
+        assert document.display_filter(
+            "root-watched"
+        ).operation == GaussianFilterOperation(sigma={"x": 0.5})
         assert root_payload["itool_state"]["slice"]["snap_to_data"] is True
         assert root_payload["itool_state"]["slice"]["twin_coord_names"] == [
             "temperature"

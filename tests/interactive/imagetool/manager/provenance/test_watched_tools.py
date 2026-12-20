@@ -235,7 +235,7 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
 
         workspace_link_id = manager._workspace_state.link_id
         tree = manager._workspace_controller.saving._to_datatree()
-        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _, _ = manager._workspace_controller.saving._workspace_manifest()
         tree.attrs["imagetool_workspace_schema_version"] = 4
         tree.attrs[_persistence_constants.WORKSPACE_MANIFEST_ATTR] = json.dumps(
             manifest
@@ -413,7 +413,7 @@ def test_watched_and_file_inputs_after_workspace_transfer(
             )
 
 
-@pytest.mark.parametrize("metadata", [False, True])
+@pytest.mark.parametrize("metadata", [None, "before_filter", "after_filter"])
 def test_watched_update_keeps_display_filter(manager_context, monkeypatch, metadata):
     import dask
     import dask.array as da
@@ -428,15 +428,21 @@ def test_watched_update_keeps_display_filter(manager_context, monkeypatch, metad
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
     with manager_context() as manager:
         manager._data_watched_update("scan", "watch:scan", scan)
-        if metadata:
-            edit = MetadataCellEdit(
-                MetadataField(kind="coordinate", name="angle"), value=1.5
-            )
+        edit = MetadataCellEdit(
+            MetadataField(kind="coordinate", name="angle"), value=1.5
+        )
+        if metadata == "before_filter":
             assert manager._metadata_editor.apply_edits({0: (edit,)})
         root = manager._node_for_target(0)
         root.slicer_area.apply_filter_operation(
             NormalizeOperation(dims=("x",), mode="min")
         )
+        if metadata == "after_filter":
+            assert manager._metadata_editor.apply_edits({0: (edit,)})
+            xr.testing.assert_identical(
+                root.slicer_area.displayed_data,
+                (scan - scan.min("x")).assign_coords(angle=1.5),
+            )
         tools = ToolsNamespace(manager)
         tools.itool(tools[0] * 2, manager=True, execute=False)
         result = manager._node_for_target(1)

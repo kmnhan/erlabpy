@@ -5337,8 +5337,9 @@ def test_batch_kspace_conversion_replaces_scalar_input_coordinates(
         assert len(group_ids) == 2
 
 
+@pytest.mark.parametrize("reopen", [False, True])
 def test_batch_filter_recomputes_child_after_parent_publication(
-    qtbot, manager_context
+    qtbot, manager_context, monkeypatch, tmp_path, reopen
 ) -> None:
     source = _batch_data("scan")
     operation = GaussianFilterOperation(sigma={"x": 1.0})
@@ -5376,12 +5377,35 @@ def test_batch_filter_recomputes_child_after_parent_publication(
         xarray.testing.assert_identical(
             child.slicer_area.displayed_data, child_expected
         )
-        spec = manager._node_for_target(child_uid).displayed_provenance_spec
-        assert spec is not None
-        code = spec.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"data": source.copy(deep=True)})
-        xarray.testing.assert_identical(namespace["derived"], child_expected)
+        if reopen:
+            path = tmp_path / "batch.itws"
+            workspace = manager._workspace_controller
+            workspace.saving._save_workspace_document(path)
+            assert workspace.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            parent = manager.get_imagetool(0)
+            child = manager.get_imagetool(child_uid)
+
+        graph = manager._operations.graph
+        parent_uid = manager._node_for_target(0).uid
+        history = manager._provenance_revisions.recorded_history(
+            {graph.current_revision(child_uid): "derived"}
+        )
+        assert graph.current_revision(parent_uid) in history.revisions
+        inputs = {}
+
+        def checkpoint(revision, _reserved):
+            inputs["scan"] = graph.data(revision)
+            return "scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        code = copy_full_code_for_uid(monkeypatch, manager, child_uid)
+        xarray.testing.assert_identical(inputs["scan"], source)
+        namespace = _exec_generated_code(code, inputs)
+        xarray.testing.assert_identical(
+            namespace[manager._operations.output_name(child_uid)], child_expected
+        )
 
         parent.slicer_area.apply_filter_operation(None, emit_edited=True)
         xarray.testing.assert_identical(child.slicer_area._data, source)
@@ -12661,7 +12685,13 @@ def test_accepted_filter_updates_followers_once_and_preview_keeps_history(
         normalize.restore_filter_operation(operation)
         normalize.accept()
         assert normalize.result() == QtWidgets.QDialog.DialogCode.Accepted
-        check_display(filtered, cleared, 3)
+        restored = check_display(filtered, cleared, 3)
+        area.undo()
+        reset = check_display(raw, restored, 4)
+        area.redo()
+        check_display(filtered, reset, 5)
+        assert graph.source_revision(source.uid) == original
+        assert graph.display_filter(source.uid).operation == operation
 
 
 @pytest.mark.parametrize("layout", ["promoted", "transposed"])

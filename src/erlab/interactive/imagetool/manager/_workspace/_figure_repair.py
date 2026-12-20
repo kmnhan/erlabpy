@@ -18,6 +18,7 @@ import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
+import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab.interactive import _persistence_constants
@@ -192,6 +193,7 @@ class _WorkspaceFigureSource:
     data: xr.DataArray | None = None
     dataset: xr.Dataset | None = None
     pending: tuple[pathlib.Path, str] | None = None
+    is_checkpoint: bool = False
     attrs: Mapping[Any, Any] | None = None
     name: str | None = None
     source_input_ndim: int | None = None
@@ -228,6 +230,10 @@ class _WorkspaceFigureRepair:
                     *source.pending, chunks={}
                 )
                 opened[source.pending] = dataset
+        if source.is_checkpoint:
+            return workspace_revisions.revision_checkpoint_data(
+                workspace_format._restore_workspace_dataset_attrs(dataset)
+            )
         from erlab.interactive.imagetool.manager._workspace._pending import (
             _PendingWorkspacePayloads,
         )

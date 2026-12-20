@@ -31,7 +31,6 @@ from erlab._provenance._model import (
     _ProvenanceOperationBlockRef,
     _ProvenanceReorderSection,
     _ProvenanceStepRef,
-    compose_display_provenance,
     compose_full_provenance,
     full_data,
     require_live_source_spec,
@@ -4094,10 +4093,8 @@ class _ProvenanceEditController:
         )
         if scope == "source" and node.parent_uid is not None:
             parent = self._manager._parent_node(node)
-            displayed_candidate = compose_display_provenance(
-                parent.displayed_provenance_spec,
-                candidate,
-                parent_data=parent.current_source_data(),
+            displayed_candidate = parent.derive_provenance(
+                candidate, parent.current_source_data()
             )
             current_display_entries = self._provenance_code_entries(
                 node.displayed_provenance_spec,
@@ -4170,15 +4167,15 @@ class _ProvenanceEditController:
         authorization: object | None = None,
         retain_active_filter: bool = True,
         active_filter_ref: _ProvenanceStepRef | None = None,
+        filter_operation: ToolProvenanceOperation | None = None,
     ) -> _ValidatedProvenanceEdit:
-        if retain_active_filter:
+        base_candidate = candidate
+        if retain_active_filter and filter_operation is None:
             base_candidate, filter_operation = self._split_active_filter(
                 node,
                 candidate,
                 active_filter_ref=active_filter_ref,
             )
-        else:
-            base_candidate, filter_operation = candidate, None
         try:
             files = FileReads()
             replay_result = self._replay_candidate_result(
@@ -4299,11 +4296,7 @@ class _ProvenanceEditController:
                 raise RuntimeError("Source-bound edits need live source provenance")
             parent = self._manager._parent_node(node)
             parent_data = parent.current_source_data()
-            displayed = compose_display_provenance(
-                parent.displayed_provenance_spec,
-                live_spec,
-                parent_data=parent_data,
-            )
+            displayed = parent.derive_provenance(live_spec, parent_data)
             node.revision_id_for_role("source", rollback=installation)
             with node._suspend_snapshot_updates():
                 node.set_source_binding(

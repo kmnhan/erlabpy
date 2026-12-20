@@ -92,6 +92,31 @@ class DisplayFilter:
             TransposeOperation(dims=dims),
         )
 
+    @classmethod
+    def from_steps(
+        cls,
+        layout: tuple[Hashable, ...] | typing.Literal["transposed"],
+        steps: tuple[Application, ...],
+    ) -> DisplayFilter:
+        """Use the accepted calculation, including its execution settings."""
+        if layout == "transposed":
+            from erlab._provenance._operations import TransposeOperation
+
+            setup, applied, restore = steps
+            if (
+                not isinstance(setup.operation, TransposeOperation)
+                or not isinstance(restore.operation, TransposeOperation)
+                or setup.operation.dims is None
+                or restore.operation.dims is None
+                or set(setup.operation.dims) != set(restore.operation.dims)
+            ):
+                raise ValueError("Invalid display filter axis order")
+            dims = setup.operation.dims
+        else:
+            (applied,) = steps
+            dims = layout
+        return cls(applied.operation, dims, applied.execution)
+
 
 _Payload: typing.TypeAlias = xr.DataArray | Callable[[str], xr.DataArray]
 
@@ -107,34 +132,37 @@ class _StoredRevision:
     checkpoint: _Payload | None
     # Keep exact inputs and earlier steps for as long as this revision is reachable.
     parents: tuple[_StoredRevision, ...]
-    display_filter: DisplayFilter | None = None
+    # The first transpose already records the input order of a three-step view.
+    display_layout: tuple[Hashable, ...] | typing.Literal["transposed"] | None = None
 
-    def display_applications(self, view: DisplayFilter) -> tuple[Application, ...]:
+    def display_applications(self) -> tuple[Application, ...]:
+        if self.display_layout is None:
+            return ()
         current = self
 
-        def parent(key: str) -> Application | None:
+        def application(key: str) -> Application | None:
             nonlocal current
-            stored = next(
-                (p for p in current.parents if p.record.revision_id == key), None
-            )
-            if stored is None or not isinstance(stored.record.producer, Application):
-                return None
-            current = stored
-            return stored.record.producer
+            if key != current.record.revision_id:
+                parent = next(
+                    (p for p in current.parents if p.record.revision_id == key), None
+                )
+                if parent is None:
+                    return None
+                current = parent
+            step = current.record.producer
+            return step if isinstance(step, Application) else None
 
-        result = self.record.producer
-        if not isinstance(result, Application):
-            return ()
-        return recorded_display(result, view, parent)
+        return recorded_display(
+            self.record.revision_id, self.display_layout, application
+        )
 
-    def restore_display(self, previous: _StoredRevision) -> None:
-        """Keep the filter layout when replaying a display consumed by Replace."""
-        view = previous.display_filter
-        if view is not None and (steps := self.display_applications(view)):
-            applied = steps[len(steps) // 2]
-            self.display_filter = DisplayFilter(
-                applied.operation, view.input_dims, applied.execution
-            )
+    @property
+    def display_filter(self) -> DisplayFilter | None:
+        if self.display_layout is None:
+            return None
+        return DisplayFilter.from_steps(
+            self.display_layout, self.display_applications()
+        )
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -570,29 +598,19 @@ def _group_members(
 
 
 def recorded_display(
-    result: Application,
-    view: DisplayFilter,
+    key: str,
+    layout: tuple[Hashable, ...] | typing.Literal["transposed"],
     lookup: Callable[[str], Application | None],
 ) -> tuple[Application, ...]:
-    """Read an accepted filter and any axis changes around it from recorded edges."""
-    if type(result.operation) is type(view.operation):
-        return (result,)
-    from erlab._provenance._operations import TransposeOperation
-
-    restore = result.operation
-    if not isinstance(restore, TransposeOperation) or restore.dims is None:
-        return ()
-    filtered = lookup(result.inputs[0][1])
-    if filtered is None or type(filtered.operation) is not type(view.operation):
-        return ()
-    setup = lookup(filtered.inputs[0][1])
-    if (
-        setup is None
-        or not isinstance(setup.operation, TransposeOperation)
-        or setup.operation.dims != view.input_dims
-    ):
-        return ()
-    return setup, filtered, result
+    """Follow the recorded operands, including any changes of axis order."""
+    steps = []
+    for _ in range(3 if layout == "transposed" else 1):
+        applied = lookup(key)
+        if applied is None or len(applied.inputs) != 1:
+            raise ValueError("Invalid display filter calculation")
+        steps.append(applied)
+        key = applied.inputs[0][1]
+    return tuple(reversed(steps))
 
 
 def recorded_group(
@@ -968,6 +986,7 @@ class ProvenanceGraph:
         self._readers: weakref.WeakKeyDictionary[
             object, dict[str, _VisibleRevision]
         ] = weakref.WeakKeyDictionary()
+        self._reader_version = 0
         self._followers: dict[str, dict[str, set[str]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
@@ -984,9 +1003,11 @@ class ProvenanceGraph:
         self._auto_errors: dict[str, str] = {}
 
     @property
-    def generation(self) -> int:
-        """Sequence of changes published by this graph."""
-        return self._generation
+    def workspace_version(self) -> tuple[int, int, int]:
+        """Identify saved calculations and the readers that need their values."""
+        # Replacing a reader's inputs does not supersede a running calculation.
+        # Weak owner release changes the count without calling retain_inputs.
+        return self._generation, self._reader_version, len(self._readers)
 
     @property
     def entry_ids(self) -> tuple[str, ...]:
@@ -1051,6 +1072,13 @@ class ProvenanceGraph:
             if payload is None:
                 payload = protected_data(self.data(key))
             pending[key] = self._hold_visible(key, payload)
+        self._set_reader_inputs(owner, pending)
+
+    def _set_reader_inputs(
+        self, owner: object, pending: dict[str, _VisibleRevision]
+    ) -> None:
+        if self._readers.get(owner, {}).keys() != pending.keys():
+            self._reader_version += 1
         if pending:
             self._readers[owner] = pending
         else:
@@ -1058,13 +1086,10 @@ class ProvenanceGraph:
 
     def restore_inputs_on_failure(self, owner: object) -> Callable[[], None]:
         """Keep a pending installation's exact inputs available for rollback."""
-        previous = self._readers.get(owner)
+        previous = self._readers.get(owner, {})
 
         def restore() -> None:
-            if previous:
-                self._readers[owner] = previous
-            else:
-                self._readers.pop(owner, None)
+            self._set_reader_inputs(owner, previous)
 
         return restore
 
@@ -1145,7 +1170,7 @@ class ProvenanceGraph:
     def has_display_filter(self, revision_id: str) -> bool:
         """Check the recorded display, even after a later step consumes it."""
         stored = self._revisions.get(revision_id)
-        return stored is not None and stored.display_filter is not None
+        return stored is not None and stored.display_layout is not None
 
     def _history_applications(self, revision_id: str) -> tuple[Application, ...]:
         """Share sealed calls with the revision store, including intermediate steps."""
@@ -1156,8 +1181,8 @@ class ProvenanceGraph:
         if not isinstance(producer, Application):
             return ()
         stored = self._revisions[revision_id]
-        if stored.display_filter is not None:
-            return stored.display_applications(stored.display_filter)
+        if stored.display_layout is not None:
+            return stored.display_applications()
         marker = producer.operation.group
         if marker is None or marker.index != marker.size - 1:
             return (producer,)
@@ -1906,7 +1931,7 @@ class ProvenanceGraph:
             )
             staged.append(base)
             binding = EarlierStep(target)
-        staged[-1].display_filter = copy.deepcopy(view)
+        staged[-1].display_layout = view.input_dims if len(steps) == 1 else "transposed"
         return staged
 
     @staticmethod
@@ -2089,7 +2114,7 @@ class ProvenanceGraph:
         for _, view in self._display_steps(entry):
             stage(view._captured.operation, view._captured.execution)
         if binding is not source:
-            base.display_filter = self._revisions[entry.revision_id].display_filter
+            base.display_layout = self._revisions[entry.revision_id].display_layout
 
         def hold(selected: Binding, key: str) -> None:
             if isinstance(selected, EarlierStep):
@@ -2423,7 +2448,7 @@ class ProvenanceGraph:
         result.entries[entry_id] = _EntryResult(raw, raw)
 
     def display_filter_revision(self, entry_id: str) -> str | None:
-        """Find the accepted filter among the calculations for the displayed view."""
+        """Find the editable operation between any changes of axis order."""
         steps = self._display_steps(self._entries[entry_id])
         return steps[len(steps) // 2][0] if steps else None
 
@@ -2433,8 +2458,20 @@ class ProvenanceGraph:
         """Only the current display uses the live viewer for preview and undo."""
         if revision_id != self.display_filter_revision(entry_id):
             return None
-        view = self._revisions[self.current_revision(entry_id)].display_filter
-        return copy.deepcopy(view)
+        return self.display_filter(entry_id)
+
+    def filtered_checkpoint_id(self, entry_id: str) -> str | None:
+        """Find the separate checkpoint for the current filtered display."""
+        entry = self._entries.get(entry_id)
+        if entry is None or entry.revision_id == entry.source_revision_id:
+            return None
+        return entry.revision_id
+
+    def display_filter(self, entry_id: str) -> DisplayFilter | None:
+        key = self.filtered_checkpoint_id(entry_id)
+        return (
+            None if key is None else copy.deepcopy(self._revisions[key].display_filter)
+        )
 
     @staticmethod
     def _pending_group_input(applied: Application, future: Recipe) -> Binding | None:
@@ -2736,8 +2773,7 @@ class ProvenanceGraph:
             if middle is None or middle.revision_id != revision_id:
                 continue
             stored = self._revisions[last.key.revision_id]
-            view = stored.display_filter
-            if view is None or len(stored.display_applications(view)) != 3:
+            if stored.display_layout != "transposed":
                 continue
             owned = {step.key: step for step in steps}
             filtered = owned[middle]
@@ -2757,7 +2793,7 @@ class ProvenanceGraph:
                 or not isinstance(applied, Application)
                 or len(applied.inputs) != 1
                 or applied.is_source_view
-                or stored.display_filter is not None
+                or stored.display_layout is not None
             ):
                 break
             steps.append(key)
@@ -3854,7 +3890,7 @@ class ProvenanceGraph:
             )
             stored = result.revisions[key]
             result.previous[key] = edited.revision_id
-            stored.restore_display(self._revisions[edited.revision_id])
+            stored.display_layout = self._revisions[edited.revision_id].display_layout
             rebuilt.add(key)
             if isinstance(edit.next, FileLoad):
                 stored.recipe = edit.next
@@ -4256,9 +4292,9 @@ class ProvenanceGraph:
                     # Bind each display step to the newly evaluated input.
                     current = result.revisions[shown[0]]
                     entry = self._entries[binding.entry_id]
-                    current.display_filter = self._revisions[
+                    current.display_layout = self._revisions[
                         entry.revision_id
-                    ].display_filter
+                    ].display_layout
                     while current.record.revision_id != raw[0]:
                         parent_id = typing.cast(
                             "Application", current.record.producer
@@ -4353,7 +4389,7 @@ class ProvenanceGraph:
                 if isinstance(binding, Follow)
                 else result.sources[binding.revision_id]
             )
-            result.revisions[revision_id].restore_display(previous)
+            result.revisions[revision_id].display_layout = previous.display_layout
             result.previous[revision_id] = previous.record.revision_id
         result.values[binding] = (revision_id, data)
 

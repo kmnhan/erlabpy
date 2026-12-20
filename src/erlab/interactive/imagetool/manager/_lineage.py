@@ -24,7 +24,6 @@ from erlab._provenance._model import (
     ScriptInputDataRole,
     ScriptInputDependencyRef,
     ToolProvenanceSpec,
-    compose_display_provenance,
     has_file_load_source,
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
@@ -1893,6 +1892,10 @@ class _LineageController:
                 raw,
                 item.model_copy(
                     update={
+                        # Nested producers retain this binding in their checkpoint.
+                        "node_snapshot_token": owner.snapshot_token_for_role(
+                            item.data_role
+                        ),
                         "revision_id": key,
                         "resolved_revision_id": None,
                         "provenance_spec": None,
@@ -1912,9 +1915,7 @@ class _LineageController:
             data = parent.current_source_data()
             if node.source_binding is not None:
                 node._materialized_source_spec(data)
-            return compose_display_provenance(
-                parent.displayed_provenance_spec, spec, parent_data=data
-            )
+            return parent.derive_provenance(spec, data)
         if spec.kind != "script":
             return spec
         return spec.with_replay_inputs(

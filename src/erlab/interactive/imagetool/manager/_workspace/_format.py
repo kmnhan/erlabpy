@@ -129,8 +129,8 @@ def _iter_workspace_manifest_node_entries(
 
 def _workspace_manifest_payload_entries(
     manifest: Mapping[str, typing.Any] | None,
-) -> list[tuple[str, str, str]]:
-    entries: list[tuple[str, str, str]] = []
+) -> Iterator[tuple[Mapping[str, typing.Any], str]]:
+    """Pair each node's saved attributes with its data location."""
     for entry in _iter_workspace_manifest_node_entries(manifest):
         uid = entry.get("uid")
         kind = entry.get("kind")
@@ -148,18 +148,25 @@ def _workspace_manifest_payload_entries(
             and kind in {"imagetool", "tool"}
             and isinstance(path, str)
         ):
-            entries.append((uid, kind, path))
-    return entries
+            yield entry, path
 
 
-def _workspace_manifest_payload_path(
+def _workspace_manifest_payload_paths(
+    manifest: Mapping[str, typing.Any] | None,
+) -> dict[str, str]:
+    return {
+        entry["uid"]: path
+        for entry, path in _workspace_manifest_payload_entries(manifest)
+    }
+
+
+def _find_workspace_payload(
     manifest: Mapping[str, typing.Any] | None,
     uid: str,
-) -> str | None:
-    """Return the immutable payload path for one manifest node."""
-    for entry_uid, _kind, payload_path in _workspace_manifest_payload_entries(manifest):
-        if entry_uid == uid:
-            return payload_path
+) -> tuple[Mapping[str, typing.Any], str] | None:
+    for entry, path in _workspace_manifest_payload_entries(manifest):
+        if entry["uid"] == uid:
+            return entry, path
     return None
 
 
@@ -394,6 +401,8 @@ def _apply_workspace_display(
             raise ValueError("Invalid workspace splitter state")
     result = dict(manifest)
     saved_layout = manifest.get("manager_layout", {})
+    if not isinstance(saved_layout, dict):
+        raise TypeError("Invalid workspace layout")
     if restoring and saved_layout.keys() & _MANAGER_DISPLAY_FIELDS:
         raise ValueError("Duplicate Manager display state")
     if layout:
@@ -401,6 +410,8 @@ def _apply_workspace_display(
     nodes = list(manifest["nodes"])
     remaining = dict(windows)
     for i, entry in enumerate(nodes):
+        if not isinstance(entry, dict):
+            raise TypeError("Workspace generation node is not an object")
         uid = entry.get("uid")
         if not restoring and uid not in remaining:
             continue
@@ -456,6 +467,11 @@ _IMAGETOOL_UPDATE_ATTRS = (
     "manager_node_live_source_binding",
     "manager_node_source_state",
     "manager_node_source_auto_update",
+)
+
+
+_FILTER_FIELDS = frozenset(
+    {"filter_operation", "filter_input_dims", "filter_execution"}
 )
 
 

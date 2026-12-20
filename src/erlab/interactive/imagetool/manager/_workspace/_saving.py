@@ -82,6 +82,7 @@ class _WorkspaceSaveSnapshot:
     generation_plan: workspace_storage._WorkspaceGenerationPlan
     compression_mode: WorkspaceCompressionMode
     trusted_lineage: bool
+    graph_version: tuple[int, int, int] | None = None
     committed: workspace_store._WorkspaceGeneration | None = field(
         default=None, init=False
     )
@@ -644,10 +645,10 @@ class _WorkspaceSaver:
             ds.attrs["manager_node_note"] = node.note
         else:
             ds.attrs.pop("manager_node_note", None)
-        persistence = node.persistence_view()
-        provenance_spec = persistence.provenance_spec
         if kind == "imagetool":
-            workspace_format._set_imagetool_provenance_attrs(ds.attrs, provenance_spec)
+            workspace_format._set_imagetool_provenance_attrs(
+                ds.attrs, node.persistence_provenance_spec
+            )
         else:
             ds.attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
         if isinstance(node, _ImageToolWrapper) and node.source_input_ndim is not None:
@@ -674,19 +675,17 @@ class _WorkspaceSaver:
             ds.attrs["manager_node_watched_connected"] = bool(
                 watched_metadata.get("connected", False)
             )
-        output_id = persistence.output_id
+        output_id = node.output_id
         if kind == "imagetool" and output_id is not None:
             ds.attrs["manager_node_output_id"] = output_id
-        source_spec = persistence.source_spec
+        source_spec = node.source_spec
         if kind == "imagetool" and source_spec is not None:
             ds.attrs[_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR] = json.dumps(
                 source_spec.model_dump(mode="json")
             )
         if kind == "imagetool" and (source_spec is not None or output_id is not None):
-            ds.attrs["manager_node_source_state"] = persistence.source_state
-            ds.attrs["manager_node_source_auto_update"] = bool(
-                persistence.source_auto_update
-            )
+            ds.attrs["manager_node_source_state"] = node.source_state
+            ds.attrs["manager_node_source_auto_update"] = bool(node.source_auto_update)
         return ds
 
     def _serialize_workspace_node(
@@ -696,6 +695,7 @@ class _WorkspaceSaver:
         path: str,
         *,
         include_children: bool,
+        include_filter: bool = True,
         graph_results: frozenset[str] | None = None,
         capture_pending_image: Callable[[_ManagedWindowNode, str], xr.Dataset | None]
         | None = None,
@@ -710,7 +710,7 @@ class _WorkspaceSaver:
                 node.index if isinstance(node, _ImageToolWrapper) else node.uid
             )
             tool = self._manager.get_imagetool(target)
-            ds = tool._state_dataset(None)
+            ds = tool._state_dataset(None, include_filter=include_filter)
             ds.attrs["itool_title"] = node.name
             constructor[f"{path}/imagetool"] = self._annotate_workspace_dataset(
                 ds,
@@ -768,6 +768,7 @@ class _WorkspaceSaver:
                 child,
                 f"{path}/childtools/{child_uid}",
                 include_children=include_children,
+                include_filter=include_filter,
                 capture_pending_image=capture_pending_image,
             )
 
@@ -945,7 +946,7 @@ class _WorkspaceSaver:
             frozenset[tuple[str, str]],
         ]
         | None = None,
-    ) -> tuple[dict[str, typing.Any], tuple[_ProvenanceRevision, ...]]:
+    ) -> tuple[dict[str, typing.Any], tuple[_ProvenanceRevision, ...], GraphDocument]:
         if script_snapshot is None:
             script_snapshot = self._workspace_script_snapshot()
         requirements, scripts, source_keys = script_snapshot
@@ -970,7 +971,7 @@ class _WorkspaceSaver:
         manifest["provenance_revisions"] = [
             workspace_revisions.revision_manifest_entry(row) for row in revision_records
         ]
-        return manifest, revision_records
+        return manifest, revision_records, document
 
     def _workspace_metadata_snapshot(self) -> dict[str, typing.Any]:
         """Capture the document settings restored by a full workspace load."""
@@ -1157,6 +1158,7 @@ class _WorkspaceSaver:
         self, attrs: Mapping[str, typing.Any], *, capture_data: bool = True
     ) -> dict[str, figure_repair._WorkspaceFigureSource]:
         sources = {}
+        graph = self._manager._operations.graph
         for variable_name, source in figure_source_storage.embedded_workspace_sources(
             attrs
         ).items():
@@ -1167,11 +1169,15 @@ class _WorkspaceSaver:
                 continue
             pending = node.pending_workspace_memory_payload
             try:
-                data = (
-                    None
-                    if pending is not None or not capture_data
-                    else node.data_for_role(source.data_role)
-                )
+                data = None
+                if capture_data and (
+                    pending is None
+                    or (
+                        source.data_role == "displayed"
+                        and graph.filtered_checkpoint_id(node.uid) is not None
+                    )
+                ):
+                    data = node.data_for_role(source.data_role)
             except (KeyError, OSError, RuntimeError, TypeError, ValueError):
                 continue
             source_paths = set(node._workspace_sources)
@@ -1254,7 +1260,8 @@ class _WorkspaceSaver:
     ) -> None:
         if document_access is None:
             _require_itws_workspace_path(fname, _WORKSPACE_SAVE_SUFFIX_ERROR)
-            self._controller._drain_workspace_deferred_events()
+            with self._controller._workspace_save_context():
+                self._controller._drain_workspace_deferred_events()
             with self._controller._workspace_document_access_context(fname) as access:
                 self._save_workspace_document(
                     access.path,
@@ -1272,12 +1279,13 @@ class _WorkspaceSaver:
         target_store: workspace_store.WorkspaceStore | None = None
         owned_store = False
         try:
-            snapshot = self._workspace_generation_save_snapshot(
-                self._manager._workspace_state.dirty_generation,
-                fname=fname,
-                legacy_source_path=legacy_source_path,
-            )
-            self._close_workspace_idle_readers(fname)
+            with self._controller._workspace_save_context():
+                snapshot = self._workspace_generation_save_snapshot(
+                    self._manager._workspace_state.dirty_generation,
+                    fname=fname,
+                    legacy_source_path=legacy_source_path,
+                )
+                self._close_workspace_idle_readers(fname)
             target_store = workspace_store.WorkspaceStore.active(fname)
             if target_store is None:
                 target_store = workspace_store.WorkspaceStore(
@@ -1303,7 +1311,8 @@ class _WorkspaceSaver:
                 trusted_lineage=snapshot.trusted_lineage,
             )
             self._bind_display_base(
-                None if snapshot.repair_embedded_figure_data else committed_generation
+                None if snapshot.repair_embedded_figure_data else committed_generation,
+                graph_version=snapshot.graph_version,
             )
         finally:
             if snapshot is not None:
@@ -1583,14 +1592,17 @@ class _WorkspaceSaver:
             state.code_trust,
             self._manager._tool_graph.structure_generation,
             graph,
-            graph.generation,
+            graph.workspace_version,
             revisions,
             revisions.generation,
             state.binding_generation,
         )
 
     def _bind_display_base(
-        self, saved: workspace_store._WorkspaceGeneration | None
+        self,
+        saved: workspace_store._WorkspaceGeneration | None,
+        *,
+        graph_version: tuple[int, int, int] | None = None,
     ) -> None:
         """Bind the exact saved manifest once, after all full save or load work."""
         self._display_base = None
@@ -1599,6 +1611,10 @@ class _WorkspaceSaver:
         if (
             saved is None
             or saved.root_checksum is None
+            or (
+                graph_version is not None
+                and graph_version != self._manager._operations.graph.workspace_version
+            )
             or store is None
             or store.workspace_id is None
             or state.save_as_only
@@ -1714,7 +1730,8 @@ class _WorkspaceSaver:
             # First show can normalize cursor positions and older writer fields.
             if (
                 attrs.get("erlab_version") != str(erlab.__version__)
-                or attrs.get("itool_state") != json.dumps(node.slicer_area.state)
+                or attrs.get("itool_state")
+                != json.dumps(node.slicer_area._slicer_state(include_filter=False))
                 or attrs.get("itool_title") != node.name
                 or attrs.get("manager_node_note", "") != node.note
             ):
@@ -1753,6 +1770,7 @@ class _WorkspaceSaver:
         migrate_results = set()
         for uid, node in self._manager._tool_graph.nodes.items():
             if node.is_imagetool:
+                self._manager._operations.observe_source(node, capture_delayed=True)
                 continue
             tool = node.tool_window
             if tool is None or not (definitions := tool._result_definitions()):
@@ -1844,15 +1862,16 @@ class _WorkspaceSaver:
                 if isinstance(uid, str):
                     previous_entries[uid] = entry
         legacy_payload_paths = {
-            uid: f"/{payload_path.strip('/')}"
-            for uid, _kind, payload_path in (
+            entry["uid"]: f"/{payload_path.strip('/')}"
+            for entry, payload_path in (
                 workspace_format._workspace_manifest_payload_entries(legacy_manifest)
             )
         }
 
         result_keys, migrate_results = self._prepare_tool_results(previous_entries)
         script_snapshot = self._workspace_script_snapshot()
-        manifest, revision_records = self._workspace_manifest(
+        graph_version = self._manager._operations.graph.workspace_version
+        manifest, revision_records, document = self._workspace_manifest(
             script_snapshot=script_snapshot
         )
         # Capture the same revisions before a pending window can open during
@@ -1935,6 +1954,7 @@ class _WorkspaceSaver:
                 node,
                 self._workspace_node_path(uid),
                 include_children=False,
+                include_filter=False,
                 graph_results=result_keys.get(uid, frozenset()),
             )
             dataset = constructor.get(self._workspace_payload_path(uid))
@@ -1951,21 +1971,20 @@ class _WorkspaceSaver:
                         dataset = repaired
             return dataset
 
-        saved_entries = manifest["operation_graph"]["entries"]
         for entry in base_entries:
             uid = str(entry["uid"])
             node = self._manager._tool_graph.nodes.get(uid)
             if node is None:
                 continue
             kind = typing.cast("typing.Literal['imagetool', 'tool']", entry["kind"])
-            saved = saved_entries.get(uid)
+            saved = document.entries.get(uid)
             # Only the recipe in this save can restore a child's update settings.
             # A checkpoint alone still relies on the original editor callback.
             graph_updates = (
                 kind == "imagetool"
                 and entry["parent_uid"] is not None
                 and saved is not None
-                and saved["recipe"] is not None
+                and saved.recipe is not None
             )
             previous = previous_entries.get(uid)
             previous_object_id = (
@@ -2048,6 +2067,11 @@ class _WorkspaceSaver:
                 or uid in dirty_state
                 or uid in dirty_data
                 or has_saved_input_provenance
+                or (
+                    current_manifest is not None
+                    and current_manifest["schema_version"] < 8
+                    and document.filtered_checkpoint_id(uid) is not None
+                )
             )
             if needs_current_attrs and dataset is None:
                 pending_attrs = (
@@ -2299,7 +2323,19 @@ class _WorkspaceSaver:
                 entry = entries_by_uid.get(source.node_uid)
                 if entry is None:
                     continue
-                item = object_writes.get(str(entry.get("payload_object_id")))
+                # The window payload contains raw values. Compare a filtered
+                # display against the exact checkpoint in this save.
+                filtered = (
+                    document.filtered_checkpoint_id(source.node_uid)
+                    if source.data_role == "displayed"
+                    else None
+                )
+                object_id = (
+                    f"revision-{filtered}"
+                    if filtered is not None
+                    else str(entry.get("payload_object_id"))
+                )
+                item = object_writes.get(object_id)
                 if item is None:
                     continue
                 attrs = workspace_format._restore_workspace_manifest_attrs(
@@ -2323,6 +2359,7 @@ class _WorkspaceSaver:
                     data=None,
                     dataset=item.dataset,
                     pending=pending,
+                    is_checkpoint=filtered is not None,
                     attrs=attrs,
                     source_paths=frozenset(source_paths),
                 )
@@ -2333,6 +2370,7 @@ class _WorkspaceSaver:
                     dataset_source_paths.add(source.pending[0])
         snapshot = _WorkspaceSaveSnapshot(
             generation=generation,
+            graph_version=graph_version,
             generation_plan=workspace_storage._WorkspaceGenerationPlan(
                 manifest=manifest,
                 objects=tuple(object_writes.values()),

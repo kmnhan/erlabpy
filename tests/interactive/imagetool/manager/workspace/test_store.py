@@ -2336,12 +2336,12 @@ def test_workspace_store_requires_manifest_text_and_checksum(tmp_path) -> None:
             workspace_store.WorkspaceStore._read_manifest(group)
 
         group.create_group("manifest")
-        with pytest.raises(TypeError, match="not a dataset"):
+        with pytest.raises(ValueError, match="not a dataset"):
             workspace_store.WorkspaceStore._read_manifest(group)
 
         del group["manifest"]
         group.create_dataset("manifest", data=[b"{}"])
-        with pytest.raises(TypeError, match="not text"):
+        with pytest.raises(ValueError, match="not text"):
             workspace_store.WorkspaceStore._read_manifest(group)
 
         del group["manifest"]
@@ -2352,31 +2352,30 @@ def test_workspace_store_requires_manifest_text_and_checksum(tmp_path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("manifest", "error", "reason"),
+    ("manifest", "reason"),
     [
-        ([], TypeError, "not an object"),
-        ({"schema_version": 4, "nodes": []}, ValueError, "unsupported schema"),
-        ({"schema_version": 5, "nodes": {}}, TypeError, "not a list"),
-        ({"schema_version": 5, "nodes": [None]}, TypeError, "not an object"),
-        ({"schema_version": 5, "nodes": [{}]}, TypeError, "no payload object"),
+        ([], "not an object"),
+        ({"schema_version": 4, "nodes": []}, "unsupported schema"),
+        ({"schema_version": 5, "nodes": {}}, "not a list"),
+        ({"schema_version": 5, "nodes": [None]}, "not an object"),
+        ({"schema_version": 5, "nodes": [{}]}, "no payload object"),
         (
             {
                 "schema_version": 5,
                 "nodes": [{"payload_object_id": "data", "payload_path": "/bad"}],
             },
-            ValueError,
             "not canonical",
         ),
     ],
 )
 def test_workspace_store_manifest_validation_contract(
-    tmp_path, manifest, error, reason
+    tmp_path, manifest, reason
 ) -> None:
     raw = json.dumps(manifest).encode()
     with h5py.File(tmp_path / "invalid.itws", "w") as group:
         dataset = group.create_dataset("manifest", data=raw)
         dataset.attrs["sha256"] = hashlib.sha256(raw).hexdigest().encode()
-        with pytest.raises(error, match=reason):
+        with pytest.raises(ValueError, match=reason):
             workspace_store.WorkspaceStore._read_manifest(group)
 
 
@@ -2390,18 +2389,6 @@ def test_workspace_store_value_validation_and_closed_state(
         with pytest.raises(ValueError, match="one path component"):
             workspace_store.WorkspaceStore.object_path(object_id)
 
-    assert workspace_store.WorkspaceStore.manifest_object_ids({"nodes": {}}) == set()
-    assert workspace_store.WorkspaceStore.manifest_object_ids(
-        {
-            "nodes": [
-                None,
-                {},
-                {"payload_object_id": ""},
-                {"payload_object_id": "\x00"},
-                {"payload_object_id": "ok"},
-            ]
-        }
-    ) == {"ok"}
     assert workspace_store.WorkspaceStore.manifest_extension_object_ids(
         {
             "embedded_extension_sources": [
@@ -3057,33 +3044,43 @@ def test_workspace_store_missing_path_and_recovery_errors(
         assert store.conflicted
 
 
-def test_workspace_store_flush_accepts_tuple_vfd_handle(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    class _Id:
-        @staticmethod
-        def get_vfd_handle():
-            return (123, object())
+@pytest.mark.parametrize("locking", [True, False])
+def test_failed_sync_retries_the_same_generation(tmp_path, monkeypatch, locking):
+    path = tmp_path / "retry.itws"
+    plan = workspace_storage._WorkspaceGenerationPlan(
+        manifest=dict(_manifest(), note="change"), objects=()
+    )
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        store.publish(_manifest())
+        store.publish(_manifest())
+        store._locking_supported = locking
+        sync = os.fsync
+        calls = []
 
-    class _File:
-        id = _Id()
+        def fail_once(fd):
+            calls.append(os.fstat(fd))
+            if len(calls) == 1:
+                raise OSError(errno.EIO, "sync failed")
+            sync(fd)
 
-        @staticmethod
-        def flush() -> None:
-            pass
+        def save():
+            return workspace_storage._write_workspace_generation(
+                store, plan, compression_mode="none"
+            )
 
-    synced: list[int] = []
-    store = workspace_store.WorkspaceStore(tmp_path / "workspace.itws", create=True)
-    store._release_handle()
-    store._h5_file = _File()
-    monkeypatch.setattr(workspace_store.os, "fsync", synced.append)
-    try:
-        store.flush(durable=True)
-    finally:
-        store._h5_file = None
-        store.close()
-    assert synced == [123]
+        monkeypatch.setattr(os, "fsync", fail_once)
+        with pytest.raises(OSError, match="sync failed"):
+            save()
+        assert store.current_generation().sequence == (3 if locking else 2)
+        saved = save()
+        assert saved.sequence == 3
+        assert saved.needs_gc
+        assert any(os.path.samestat(info, path.stat()) for info in calls[1:])
+        assert not store.collect_garbage()
+        calls.clear()
+        assert save() == saved
+        assert not calls
+        assert [item.sequence for item in store.generations()] == [2, 3]
 
 
 def test_workspace_store_rejects_duplicate_owner_and_invalid_switch(
@@ -3363,18 +3360,16 @@ def test_display_metadata_rejects_duplicate_owners():
 
 
 @pytest.mark.parametrize(
-    ("body", "fields", "error"),
+    ("body", "fields"),
     [
-        ([], {}, TypeError),
-        ({}, {"unknown": True}, ValueError),
-        ({"nodes": []}, {"layout": {"metadata_editor": {}}}, ValueError),
-        ({"nodes": []}, {"layout": {"right_splitter": 123}}, ValueError),
-        ({"nodes": [], "manager_layout": {"window_state": {}}}, {}, ValueError),
+        ([], {}),
+        ({}, {"unknown": True}),
+        ({"nodes": []}, {"layout": {"metadata_editor": {}}}),
+        ({"nodes": []}, {"layout": {"right_splitter": 123}}),
+        ({"nodes": [], "manager_layout": {"window_state": {}}}, {}),
     ],
 )
-def test_malformed_display_metadata_cannot_replace_a_commit(
-    tmp_path, body, fields, error
-):
+def test_malformed_display_metadata_cannot_replace_a_commit(tmp_path, body, fields):
     path = tmp_path / "invalid.itws"
     with workspace_store.WorkspaceStore(path, create=True) as store:
         saved = store.publish(_manifest())
@@ -3386,7 +3381,7 @@ def test_malformed_display_metadata_cannot_replace_a_commit(
             "layout": {},
             **fields,
         }
-        with pytest.raises(error):
+        with pytest.raises(workspace_store._InvalidGeneration):
             store.publish(
                 workspace_store._EncodedManifest(json.dumps(root).encode(), raw)
             )
@@ -3429,6 +3424,87 @@ def test_display_save_rejects_changed_base(tmp_path, changed):
         with pytest.raises(workspace_store.WorkspaceStoreConflictError):
             store.publish_display(base, windows={}, layout={"main_splitter": "new"})
         assert path.read_bytes() == before
+
+
+def test_cleanup_preserves_objects_without_a_valid_generation(tmp_path):
+    with workspace_store.WorkspaceStore(
+        tmp_path / "damaged.itws", create=True
+    ) as store:
+        with store.write_session() as file:
+            file.require_group(store.object_path("data"))
+        saved = store.publish(_manifest("data"))
+        with store.write_session() as file:
+            root = file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+            root[f"{saved.sequence:020d}"]["body"][()] = b"{}"
+        assert not store.collect_garbage()
+        with store.read_session() as file:
+            assert store.object_path("data") in file
+            assert len(file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]) == 1
+
+
+@pytest.mark.parametrize(
+    ("unreadable", "error"),
+    [({2}, OSError), ({1, 2}, OSError), ({1}, ValueError), ({2}, KeyError)],
+)
+def test_cleanup_aborts_on_incomplete_reads(tmp_path, monkeypatch, unreadable, error):
+    path = tmp_path / "unreadable.itws"
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        with store.write_session() as file:
+            for key in ("first", "last", "obsolete"):
+                file.require_group(store.object_path(key))
+        first = store.publish(_manifest("first"))
+        last = store.publish(_manifest("last"))
+        read = store._body_bytes
+
+        def fail_read(group, checksum):
+            if int(group.name.rsplit("/", 1)[1]) in unreadable:
+                raise error("temporary read error")
+            return read(group, checksum)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(store), "_body_bytes", staticmethod(fail_read))
+            with pytest.raises(error, match="temporary read error"):
+                store.collect_garbage()
+
+        assert store.generations() == (first, last)
+        with store.read_session() as file:
+            assert set(file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]) == {
+                "first",
+                "last",
+                "obsolete",
+            }
+        assert not store.collect_garbage()
+        with store.read_session() as file:
+            assert set(file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]) == {
+                "first",
+                "last",
+            }
+
+
+def test_cleanup_preserves_both_generations_on_failed_checksum_read(
+    tmp_path, monkeypatch
+):
+    with workspace_store.WorkspaceStore(tmp_path / "read.itws", create=True) as store:
+        with store.write_session() as file:
+            for name in ("first", "last"):
+                file.create_group(store.object_path(name))
+        first = store.publish(_manifest("first"))
+        last = store.publish(_manifest("last"))
+        read = h5py.AttributeManager.__getitem__
+        failed = False
+
+        def fail_once(attrs, name):
+            nonlocal failed
+            if name == "sha256" and not failed:
+                failed = True
+                raise KeyError("temporary read error")
+            return read(attrs, name)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py.AttributeManager, "__getitem__", fail_once)
+            with pytest.raises(KeyError, match="temporary read error"):
+                store.collect_garbage()
+        assert store.generations() == (first, last)
 
 
 @pytest.mark.parametrize("locking", [False, True])
@@ -4463,6 +4539,7 @@ def test_workspace_cleanup_can_defer_contention_and_retry_later(
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
             h5_file.require_group(store.object_path("obsolete"))
+        store.publish(_manifest())
 
         with h5py.File(path, "r", locking="best-effort"):
             with monkeypatch.context() as patch:

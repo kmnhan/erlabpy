@@ -26,6 +26,7 @@ import erlab.interactive.imagetool.manager._workspace._saving as workspace_savin
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.utils as interactive_utils
+from erlab._provenance._operations import BoxcarFilterOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import FigureComposerTool, FigureSourceState
 from erlab.interactive.imagetool import itool
@@ -197,6 +198,47 @@ def test_unchanged_historical_figure_skips_decode_and_compare(
     first = repair_counts.copy()
     assert figure_repair_case.probe() is None
     assert repair_counts == first
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_figure_repair_compares_the_saved_display(figure_repair_case, tmp_path, reopen):
+    case = figure_repair_case
+    manager = case.manager
+    uid = case.node.uid
+    for source, size in zip(case.sources, (3, 1), strict=True):
+        source.slicer_area.replace_source_data(case.captured.copy(deep=True))
+        source.slicer_area.apply_filter_operation(
+            BoxcarFilterOperation(size={"x": size})
+        )
+        assert source.data_for_role("displayed").equals(case.captured) == (size == 1)
+        source.hide()
+    if reopen:
+        case.saver._save_workspace_document(case.path)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            case.path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._node_for_target(0).imagetool is None
+    target = tmp_path / "filtered.itws"
+    snapshot = case.saver._workspace_generation_save_snapshot(
+        manager._workspace_state.dirty_generation,
+        fname=target,
+        defer_figure_repairs=True,
+    )
+    try:
+        workspace_saving._prepare_workspace_figure_repairs(snapshot)
+        entry = next(
+            row
+            for row in snapshot.generation_plan.manifest["nodes"]
+            if row["uid"] == uid
+        )
+        attrs = workspace_format._restore_workspace_manifest_attrs(
+            entry["payload_attrs"]
+        )
+        assert set(
+            json.loads(attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR])
+        ) == {"second"}
+    finally:
+        snapshot.close()
 
 
 @pytest.mark.parametrize("save_as", [False, True])

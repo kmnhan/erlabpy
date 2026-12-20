@@ -360,6 +360,11 @@ def _read_revision_checkpoint(
     else:
         dataset = workspace_arrays.open_workspace_dataset(path, group, chunks={})
         dataset = workspace_format._restore_workspace_dataset_attrs(dataset)
+    return revision_checkpoint_data(dataset)
+
+
+def revision_checkpoint_data(dataset: xr.Dataset) -> xr.DataArray:
+    """Read the recorded array from a checkpoint with restored attributes."""
     if "revision_chunks" in dataset.attrs:
         dataset = _serialization.restore_calculation_chunks(
             dataset, dataset.attrs["revision_chunks"]

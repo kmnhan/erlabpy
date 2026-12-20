@@ -243,15 +243,8 @@ class _ManagedOperations:
     def importing_entries(
         self, document: GraphDocument, reserved_uids: Mapping[str, str]
     ) -> Iterator[None]:
-        """Keep imported recipes from claiming the open graph's checkpoints."""
-        # Until the import reassigns revision IDs, a second copy of a result
-        # can name a virtual filter in the first copy. Its history is a graph
-        # projection, so it must not capture that filter as a legacy input.
-        pending = {
-            uid
-            for old, uid in reserved_uids.items()
-            if old in document.entries and document.entries[old].recipe is not None
-        }
+        """Let the incoming graph bind its own windows after ID remapping."""
+        pending = {uid for old, uid in reserved_uids.items() if old in document.entries}
         pending.difference_update(self._installing)
         self._installing.update(pending)
         try:
@@ -300,15 +293,25 @@ class _ManagedOperations:
             node.bind_displayed_revision(self.graph.current_revision(uid))
         self._tokens[uid] = node.snapshot_token
 
-    def observe_source(self, node: _ManagedWindowNode) -> None:
-        """Adopt a verified file or detached calculation when its window opens."""
-        if self.manager._workspace_state.loading_depth:
+    def observe_source(
+        self, node: _ManagedWindowNode, *, capture_delayed: bool = False
+    ) -> None:
+        """Adopt a file, detached calculation or accepted filter once."""
+        if self.manager._workspace_state.loading_depth or node.uid in self.graph:
             return  # The incoming workspace supplies its own records.
         if node.imagetool is not None:
-            origin = node.slicer_area._file_input
+            area = node.slicer_area
+            origin = area._file_input
             spec = node.imagetool._provenance_spec
-            if (origin is not None and origin.call is not None) or (
-                spec is not None and spec._recording is not None
+            if (
+                (origin is not None and origin.call is not None)
+                or (spec is not None and spec._recording is not None)
+                # Attaching a window must not trigger an acquisition. The first
+                # reader captures the source and filter from a single frame.
+                or (
+                    area._recorded_filter is not None
+                    and (capture_delayed or not area._has_delayed_acquisition)
+                )
             ):
                 self.observe(node)
 
@@ -1081,7 +1084,7 @@ class _ManagedOperations:
 
     @contextmanager
     def display_filters(
-        self,
+        self, *, update: bool = True, emit_edited: bool = True
     ) -> Iterator[
         Callable[[_ManagedWindowNode, DisplayFilter | None, xr.DataArray | None], None]
     ]:
@@ -1110,7 +1113,7 @@ class _ManagedOperations:
             renders.enter_context(
                 self.graph.retain(self.graph.current_revision(node.uid))
             )
-            renders.enter_context(area._stage_display_filter(view, data))
+            renders.enter_context(area._stage_display_filter(view, data, update=update))
             targets[node.uid] = node
             if view is None:
                 changes[node.uid] = None
@@ -1123,7 +1126,6 @@ class _ManagedOperations:
             )
             key = self.revisions.add(
                 values,
-                area._filter_provenance_spec(node.provenance_spec, view),
                 graph_owned=True,
                 source_owner_uid=node.uid,
             )
@@ -1151,7 +1153,9 @@ class _ManagedOperations:
             )
             with node._suspend_snapshot_updates():
                 notify_after_commit(
-                    node.slicer_area._notify_filter_change, accepted=True, edited=True
+                    node.slicer_area._notify_filter_change,
+                    accepted=True,
+                    edited=emit_edited,
                 )
 
     def changed(
@@ -1929,7 +1933,7 @@ class _ManagedOperations:
             node._suspend_snapshot_updates(),
         ):
             if displayed is None:
-                area.apply_filter_operation(None)
+                area._apply_filter_func(None, accept=True)
             else:
                 area._apply_filter_result(
                     displayed.data,
@@ -2105,6 +2109,8 @@ class _ManagedOperations:
                         )
                     ):
                         return False
+                    # Refresh can run before the deferred source notification.
+                    self.sync_checkpoint_state(node)
                     self.graph.refresh(uid)
         except CancelledError:
             return False

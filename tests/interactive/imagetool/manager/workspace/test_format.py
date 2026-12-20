@@ -1300,17 +1300,13 @@ def test_workspace_metadata_helpers_cover_invalid_payloads() -> None:
         )
         == []
     )
-    assert workspace_format._workspace_manifest_payload_entries(
-        {
-            "nodes": [
-                {"uid": "legacy", "kind": "tool", "path": "2"},
-                {"uid": "missing", "kind": "tool"},
-            ]
-        }
-    ) == [("legacy", "tool", "2/tool")]
-    assert (
-        workspace_format._workspace_manifest_payload_path(manifest, "missing") is None
+    legacy = {"uid": "legacy", "kind": "tool", "path": "2"}
+    entries = {"nodes": [legacy, {"uid": "missing", "kind": "tool"}]}
+    assert workspace_format._find_workspace_payload(entries, "legacy") == (
+        legacy,
+        "2/tool",
     )
+    assert workspace_format._find_workspace_payload(entries, "missing") is None
 
 
 def test_workspace_embedded_script_entry_uses_exact_filename_and_hash() -> None:

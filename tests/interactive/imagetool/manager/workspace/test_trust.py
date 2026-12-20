@@ -485,9 +485,11 @@ def test_display_save_checks_actual_code_owners(
     _check_untrusted_reopen(manager_context, path, saved)
 
 
+@pytest.mark.parametrize("filtered", [False, True])
 def test_signed_visibility_save_reuses_unchanged_scripts(
-    qtbot, tmp_path, manager_context, inspected_programs, monkeypatch
+    qtbot, tmp_path, manager_context, inspected_programs, monkeypatch, filtered
 ):
+    from erlab._provenance._operations import BoxcarFilterOperation
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
     from tests.interactive.imagetool.manager.provenance._common import (
         _manager_replay_file_spec,
@@ -518,12 +520,19 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
         tools = ToolsNamespace(manager)
         tools.itool(tools[0] * 2)
         manager.remove_imagetool(0)
-        manager.add_imagetool(
+        index = manager.add_imagetool(
             ImageTool(data + 2, _in_manager=True),
             provenance_spec=_script_source("derived = data + 2"),
             replay_source_data=data,
             show=False,
         )
+        expected = data + 2
+        if filtered:
+            node = manager._node_for_target(index)
+            operation = BoxcarFilterOperation(size={"x": 3})
+            node.slicer_area.apply_filter_operation(operation)
+            expected = operation.apply(expected)
+            node.hide()
         manager._workspace_controller.saving._save_workspace_document(path)
 
     with manager_context() as manager:
@@ -553,6 +562,7 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
             assert manager._workspace_state.code_trust == trust
         assert not inspected_programs
         assert not inspections
+        xr.testing.assert_equal(node.data_for_role("displayed"), expected)
         saved = controller._workspace_store.current_generation().manifest
         assert workspace_code_trust_manifest(saved) == trust.manifest
 

@@ -28,7 +28,6 @@ import erlab.interactive.imagetool.manager._workspace._saving as workspace_savin
 import erlab.interactive.imagetool.manager._workspace._state as workspace_state
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
-import erlab.interactive.imagetool.viewer as imagetool_viewer
 from erlab._provenance import Follow, ProvenanceGraph
 from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import (
@@ -673,7 +672,7 @@ def test_workspace_rejects_an_image_binding_that_conflicts_with_the_graph(
         child.current_revision_id = graph.source_revision(uid)
         saving = manager._workspace_controller.saving
 
-        manifest, _ = saving._workspace_manifest()
+        manifest, _, _ = saving._workspace_manifest()
         assert "current_revision_id" not in manifest["nodes"][0]
         assert manifest["nodes"][1]["current_revision_id"] == graph.source_revision(uid)
 
@@ -760,6 +759,34 @@ def test_retained_display_keeps_the_calculation_without_its_source_checkpoint(
     xr.testing.assert_identical(namespace["result"], normalize.apply(scan.thin(x=2)))
 
 
+def test_workspace_rejects_competing_filter_settings(tmp_path, manager_context):
+    path = tmp_path / "conflict.itws"
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4) + 1, dims=("x", "y"))
+    with manager_context() as manager:
+        tool = itool(scan, manager=False, execute=False)
+        manager.add_imagetool(tool, show=False)
+        tool.slicer_area._accept_display_filter(
+            NormalizeOperation(dims=("y",), mode="min")
+        )
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        manifest = _current_workspace_manifest(path)
+        attrs = _current_workspace_payload_attrs(path)
+        state = json.loads(attrs["itool_state"])
+        state["filter_operation"] = NormalizeOperation(
+            dims=("y",), mode="area"
+        ).model_dump(mode="json")
+        attrs["itool_state"] = json.dumps(state)
+        manifest["nodes"][0]["payload_attrs"] = (
+            workspace_format._workspace_manifest_attrs(attrs)
+        )
+        with pytest.raises(ValueError, match="filter"):
+            controller.loading._from_h5py_workspace_file(
+                path, manifest, replace=False, mark_dirty=True
+            )
+        assert manager.ntools == 1
+
+
 def test_workspace_reimport_keeps_replaced_filter_virtual(
     manager_context, tmp_path, monkeypatch
 ) -> None:
@@ -792,6 +819,11 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         assert not store.has_data(filtered)
         assert store.recorded_spec(filtered).operations == (normalize,)
         assert store.get(filtered).provenance_spec is None
+        assert graph.display_filter(uid) is None
+        xr.testing.assert_identical(graph.data(filtered), normalize.apply(scan))
+        xr.testing.assert_equal(
+            graph.data(graph.current_revision(uid)), normalize.apply(scan).mean("x")
+        )
 
         # Import must leave the original filter under graph ownership.
         manifest = _current_workspace_manifest(path)
@@ -2055,6 +2087,7 @@ def test_workspace_save_snapshot_selects_and_preserves_extension_objects(
         saver._workspace_manifest = lambda **_kwargs: (
             json.loads(json.dumps(manifest)),
             (),
+            GraphDocument.model_validate(manifest["operation_graph"]),
         )
         saver._workspace_stale_reference_rewrite_uids = lambda _uids: frozenset()
         saver._workspace_compression_mode = lambda: "none"
@@ -3316,6 +3349,7 @@ def test_workspace_save_reclaims_repaired_payloads(
             state = workspace_state._ManagerWorkspaceState()
             controller = types.SimpleNamespace(
                 _workspace_store=store,
+                _workspace_save_context=contextlib.nullcontext,
                 _discard_unreachable_provenance_revisions=lambda: None,
                 _adopt_committed_workspace_generation=lambda *_args, **_kwargs: None,
                 _record_saved_workspace_code_trust=lambda *_args, **_kwargs: None,
@@ -3512,6 +3546,7 @@ def test_workspace_gc_worker_defers_another_writer(tmp_path) -> None:
     release = threading.Event()
 
     with workspace_store.WorkspaceStore(path, create=True) as store:
+        store.publish({"schema_version": 7, "nodes": []})
         with store.write_session() as h5_file:
             h5_file.require_group(store.object_path("obsolete"))
 
@@ -7669,6 +7704,230 @@ def visible_workspace(qtbot, manager_context, tmp_path, monkeypatch):
         yield manager, manager._node_for_target(0), path
 
 
+def _thin_in_place(manager, node):
+    manager._operations.submit(
+        ThinOperation(mode="per_dim", factors={"x": 2}),
+        {"data": Follow(node.uid)},
+        placement="replace",
+        destination=node.uid,
+        make_window=lambda data: itool(data, manager=False, execute=False),
+        output_name="thinned",
+    )
+    return manager._operations.graph.current_revision(node.uid)
+
+
+@pytest.mark.parametrize("damage", ["missing", "dataset", "link"])
+def test_recovery_skips_generation_missing_a_graph_input(
+    qtbot, manager_context, tmp_path, damage
+):
+    path = tmp_path / "checkpoint.itws"
+    data = xr.DataArray(np.arange(48.0).reshape(12, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        controller.saving._save_workspace_document(path)
+        index = manager.add_imagetool(
+            itool(data + 1, manager=False, execute=False), show=False
+        )
+        current = _thin_in_place(manager, manager._node_for_target(index))
+        original, _ = manager._operations.graph.recorded_lineage(current)
+        controller.saving._save_workspace_document(path)
+
+    with h5py.File(path, "r+") as file:
+        key = workspace_store.WorkspaceStore.object_path(
+            f"revision-{original.revision_id}"
+        )
+        del file[key]
+        if damage == "dataset":
+            file[key] = 0
+        elif damage == "link":
+            file[key] = h5py.SoftLink(
+                f"/{_persistence_constants.WORKSPACE_OBJECTS_GROUP}"
+            )
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager.ntools == 1
+        manager.resize(manager.width() + 40, manager.height() + 40)
+        manager._mark_workspace_layout_dirty()
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        saved = controller._workspace_store.generations()
+        assert [commit.sequence for commit in saved] == [1, 3]
+        assert all(len(commit.manifest["nodes"]) == 1 for commit in saved)
+        xr.testing.assert_equal(manager._node_for_target(0).current_public_data(), data)
+
+
+@pytest.mark.parametrize("during_save", [False, True])
+def test_display_save_tracks_graph_reader_changes(
+    qtbot, manager_context, tmp_path, monkeypatch, during_save
+):
+    path = tmp_path / "readers.itws"
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        data = xr.DataArray(np.arange(48.0).reshape(12, 4), dims=("x", "y"))
+        index = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=True
+        )
+        node = manager._node_for_target(index)
+        middle = _thin_in_place(manager, node)
+        _thin_in_place(manager, node)
+        graph = manager._operations.graph
+        monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **_: str(path))
+        with monkeypatch.context() as patch:
+            if during_save:
+                start = controller._start_workspace_save_worker
+
+                def after_snapshot(*args, **kwargs):
+                    graph.retain_inputs(manager, [middle])
+                    return start(*args, **kwargs)
+
+                patch.setattr(
+                    controller, "_start_workspace_save_worker", after_snapshot
+                )
+            assert _request_workspace_save_as_and_wait(qtbot, manager, native=False)
+
+        def save_and_check():
+            manager.resize(manager.width() + 25, manager.height() + 25)
+            manager._mark_workspace_layout_dirty()
+            assert _request_workspace_save_and_wait(qtbot, manager)
+            _wait_for_workspace_cleanup(qtbot, controller)
+            manifest = controller._workspace_store.current_generation().manifest
+            assert {
+                row["revision_id"]
+                for row in manifest["provenance_revisions"]
+                if row.get("checkpoint_object_id")
+            } == graph.checkpoint_ids
+
+        if not during_save:
+            assert middle not in graph.checkpoint_ids
+            graph.retain_inputs(manager, [middle])
+        assert middle in graph.checkpoint_ids
+        save_and_check()
+        graph.retain_inputs(manager, ())
+        assert middle not in graph.checkpoint_ids
+        save_and_check()
+
+
+@pytest.mark.parametrize("when", ["snapshot", "dialog"])
+def test_save_aborts_if_document_changes_during_capture(
+    visible_workspace, monkeypatch, when
+):
+    manager, node, path = visible_workspace
+    controller = manager._workspace_controller
+    previous = path.read_bytes()
+    node.hide()
+    if when == "dialog":
+        owner, method = controller, "_workspace_save_dialog"
+        save = controller.save_as
+    else:
+        owner, method = controller.saving, "_workspace_save_snapshot"
+        save = controller.save
+    capture = getattr(owner, method)
+
+    def change_document(*args, **kwargs):
+        result = capture(*args, **kwargs)
+        manager._workspace_state.advance_document_identity()
+        return result
+
+    errors = []
+    monkeypatch.setattr(owner, method, change_document)
+    monkeypatch.setattr(
+        manager, "_show_operation_error", lambda *args: errors.append(args)
+    )
+    finished = []
+    assert not save(on_finished=finished.append)
+    assert finished == [False]
+    assert len(errors) == 1
+    assert not manager._workspace_state.save_in_progress
+    assert controller._background_save_worker is None
+    assert path.read_bytes() == previous
+
+
+@pytest.mark.parametrize("action", ["save", "save_as", "compact", "status"])
+def test_save_blocks_document_switch(
+    qtbot, tmp_path, manager_context, monkeypatch, action
+):
+    first, second = tmp_path / "first.itws", tmp_path / "second.itws"
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    for path, values in ((first, data), (second, data + 50)):
+        with manager_context() as manager:
+            manager.add_imagetool(
+                itool(values, manager=False, execute=False), show=False
+            )
+            manager._workspace_controller.saving._save_workspace_document(path)
+
+    other = second.read_bytes()
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            first, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._node_for_target(0)
+        node.note = "Selected"
+        manager._mark_node_state_dirty(node.uid)
+        opened = []
+
+        def switch_document():
+            opened.append(manager.open_recent_workspace(second))
+
+        if action == "status":
+
+            def on_status(_message):
+                manager._status_bar.messageChanged.disconnect(on_status)
+                switch_document()
+
+            manager._status_bar.messageChanged.connect(on_status)
+            monkeypatch.setattr(
+                controller, "_dirty_workspace_save_choice", lambda *_: "discard"
+            )
+        else:
+            QtCore.QTimer.singleShot(0, switch_document)
+        destination = first
+        if action == "save_as":
+            destination = tmp_path / "copy.itws"
+
+            def save_dialog(**kwargs):
+                QtWidgets.QApplication.processEvents()
+                return str(destination)
+
+            monkeypatch.setattr(controller, "_workspace_save_dialog", save_dialog)
+            assert _request_workspace_save_as_and_wait(qtbot, manager, native=False)
+        elif action == "compact":
+            store = controller._workspace_store
+            workspace_store.WorkspaceStore.pin_serialized_reader(
+                workspace_id=store.workspace_id,
+                path=first,
+                object_id=store.current_generation().manifest["nodes"][0][
+                    "payload_object_id"
+                ],
+                legacy_group_path=None,
+            )
+
+            def confirm(parent):
+                QtWidgets.QApplication.processEvents()
+                return True
+
+            monkeypatch.setattr(
+                controller, "_confirm_compaction_with_exported_readers", confirm
+            )
+            assert controller.compact_workspace()
+        else:
+            assert _request_workspace_save_and_wait(qtbot, manager)
+        assert opened == [False]
+        assert controller._workspace_store.path == destination.resolve()
+        assert not manager._workspace_state.save_in_progress
+    assert second.read_bytes() == other
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            destination, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._node_for_target(0).note == "Selected"
+        xr.testing.assert_equal(manager._node_for_target(0).current_public_data(), data)
+
+
 @pytest.mark.parametrize("field", ["itool_state", "erlab_version"])
 def test_show_saves_normalized_window_attributes(
     qtbot, tmp_path, manager_context, monkeypatch, field
@@ -7917,13 +8176,18 @@ def test_queued_reverted_edit_keeps_cleanup_from_previous_save(
     ]
 
 
-@pytest.mark.parametrize("after_publication", [False, True])
+@pytest.mark.parametrize("failure", ["stage", "flush", "fsync"])
 def test_display_failure_preserves_edits_and_retries_once(
-    qtbot, monkeypatch, visible_workspace, after_publication
+    qtbot, monkeypatch, visible_workspace, failure
 ):
     manager, node, path = visible_workspace
     controller = manager._workspace_controller
     store = controller._workspace_store
+    # The third commit must retire a different body, even on a matching retry.
+    node.note = "Retained"
+    manager._mark_node_state_dirty(node.uid)
+    assert _request_workspace_save_and_wait(qtbot, manager)
+    _wait_for_workspace_cleanup(qtbot, controller)
     initial = store.current_generation()
     trust = manager._workspace_state.code_trust
     errors = []
@@ -7933,10 +8197,21 @@ def test_display_failure_preserves_edits_and_retries_once(
     flush = store.flush
 
     def fail_flush(*, durable=False):
-        if durable == after_publication:
-            raise OSError("injected flush failure")
+        if failure == ("flush" if durable else "stage"):
+            raise OSError(errno.EIO, "injected flush failure")
         flush(durable=durable)
 
+    sync = os.fsync
+    synced = []
+
+    def sync_workspace(fd):
+        if os.path.samestat(os.fstat(fd), path.stat()):
+            if not errors and failure == "fsync":
+                raise OSError(errno.EIO, "injected flush failure")
+            synced.append(fd)
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", sync_workspace)
     with monkeypatch.context() as patch:
         patch.setattr(store, "flush", fail_flush)
         assert not _request_workspace_save_and_wait(qtbot, manager)
@@ -7948,11 +8223,17 @@ def test_display_failure_preserves_edits_and_retries_once(
     with store.read_session() as file:
         assert not len(file[_persistence_constants.WORKSPACE_STAGING_GROUP])
     assert store.current_generation().sequence == initial.sequence + int(
-        after_publication
+        failure != "stage"
     )
+    synced.clear()
     assert _request_workspace_save_and_wait(qtbot, manager)
+    _wait_for_workspace_cleanup(qtbot, controller)
+    assert synced
     assert not manager.is_workspace_modified
-    assert store.current_generation().sequence == initial.sequence + 1
+    assert [item.sequence for item in store.generations()] == [
+        initial.sequence,
+        initial.sequence + 1,
+    ]
     assert not json.loads(_current_workspace_payload_attrs(path)["itool_window_state"])[
         "visible"
     ]
@@ -8085,7 +8366,7 @@ def test_manager_workspace_save_snapshot_uses_compression_override(
             manager._workspace_controller.saving._workspace_compression_mode()
             == "blosclz3"
         )
-        manifest, _ = manager._workspace_controller.saving._workspace_manifest()
+        manifest, _, _ = manager._workspace_controller.saving._workspace_manifest()
         assert "delta_save_count" not in manifest
         assert "estimated_obsolete_bytes" not in manifest
 
@@ -9020,45 +9301,35 @@ def test_manager_workspace_delta_save_splits_state_and_data_writes(
             snapshot.close()
 
 
-def test_manager_workspace_full_save_keeps_full_persistence_for_serialized_nodes(
-    qtbot,
-    monkeypatch,
-    tmp_path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+def test_workspace_save_replaces_filtered_data_with_new_source(
+    tmp_path, manager_context
+):
+    data = xr.DataArray(
+        np.arange(1.0, 26.0).reshape(5, 5),
+        dims=("x", "y"),
+        coords={"x": np.arange(5), "y": np.arange(5)},
+        name="scan",
+    )
     with manager_context() as manager:
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-        data = xr.DataArray(np.arange(25).reshape((5, 5)), dims=["x", "y"])
-
         root = itool(data, manager=False, execute=False)
-        assert isinstance(root, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool(root, show=False)
-        fname = tmp_path / "full-persistence.itws"
-        manager._workspace_controller.saving._save_workspace_document(fname)
-
-        replacement = data.copy(deep=True)
-        replacement.data = np.asarray(replacement.data) + 1
-        root.slicer_area.replace_source_data(replacement)
-
-        original = imagetool_viewer.ImageSlicerArea.persistence_data_and_state
-        calls = 0
-
-        def _persistence_data_and_state_spy(self):
-            nonlocal calls
-            calls += 1
-            return original(self)
-
-        monkeypatch.setattr(
-            imagetool_viewer.ImageSlicerArea,
-            "persistence_data_and_state",
-            _persistence_data_and_state_spy,
+        root.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("y",), mode="min")
         )
+        workspace = manager._workspace_controller
+        path = tmp_path / "replaced.itws"
+        workspace.saving._save_workspace_document(path)
+        replacement = data + 1
+        root.slicer_area.replace_source_data(replacement)
+        xr.testing.assert_identical(root.slicer_area.displayed_data, replacement)
+        workspace.saving._save_workspace_document(path)
 
-        manager._workspace_controller.saving._save_workspace_document(fname)
-
-        assert calls >= 1
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._node_for_target(0)
+        xr.testing.assert_identical(node.data_for_role("source"), replacement)
+        xr.testing.assert_identical(node.data_for_role("displayed"), replacement)
 
 
 def test_manager_workspace_full_save_preserves_in_memory_backing_after_rebind(

@@ -42,6 +42,7 @@ from erlab.interactive._code_trust import (
     external_document_trust,
     issue_execution_capability,
     new_document_trust,
+    untrusted_document_trust,
 )
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._controls_bar import _ControlsBar
@@ -51,6 +52,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from weakref import ReferenceType
 
+    from erlab._provenance._graph import DisplayFilter
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._code_trust._core import CodeTrustManifest
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -87,6 +89,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
         *,
         _saved_window_state: object = None,
         _legacy_window_rect: object = None,
+        _display_filter: DisplayFilter | None = None,
         **kwargs,
     ) -> None:
         super().__init__(parent=parent)
@@ -134,7 +137,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
 
         try:
             if state is not None:
-                self.slicer_area.state = state
+                self.slicer_area._set_state(state, display_filter=_display_filter)
             if transpose:
                 self.slicer_area.transpose_main_image()
         finally:
@@ -306,9 +309,13 @@ class BaseImageTool(QtWidgets.QMainWindow):
         return self._state_dataset(self._portable_provenance(self.provenance_spec))
 
     def _state_dataset(
-        self, spec: ToolProvenanceSpec | RecordedHistory | None
+        self,
+        spec: ToolProvenanceSpec | RecordedHistory | None,
+        *,
+        include_filter: bool = True,
     ) -> xr.Dataset:
-        data, state = self.slicer_area.persistence_data_and_state()
+        data = self.slicer_area._persistence_data()
+        state = self.slicer_area._slicer_state(include_filter=include_filter)
         name = data.name
         if name is None:
             name = ""
@@ -322,7 +329,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
             "itool_window_state": _qt_state.qt_window_state_json(self),
             "erlab_version": erlab.__version__,
         }
-        if state.get("filter_operation") is not None:
+        if self.slicer_area._recorded_filter is not None:
             attrs["itool_filter_chunks"] = _serialization.calculation_chunks(ds)
         if spec is not None:
             attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = json.dumps(
@@ -406,9 +413,9 @@ class BaseImageTool(QtWidgets.QMainWindow):
                     "Ignoring invalid saved ImageTool provenance metadata.",
                 )
         tool.setWindowTitle(ds.attrs["itool_title"])
-        tool._provenance_code_trust = external_document_trust(
-            tool._provenance_code_trust_manifest()
-        )
+        # Standalone files carry no authorization. A Manager supplies its own
+        # authorizer when the window is attached to the workspace.
+        tool._provenance_code_trust = untrusted_document_trust()
         return tool
 
     @classmethod
@@ -441,20 +448,20 @@ class BaseImageTool(QtWidgets.QMainWindow):
             The duplicated ImageTool window.
 
         """
-        data, state = self.slicer_area.persistence_data_and_state()
-        kwargs["state"] = state
+        managed = kwargs.get("_in_manager", False)
+        data = self.slicer_area._persistence_data()
+        kwargs["state"] = self.slicer_area._slicer_state(include_filter=not managed)
         new_tool = self.__class__(data.copy(deep=False), **kwargs)
-        spec = self.provenance_spec
-        if not kwargs.get("_in_manager"):
-            portable = self._portable_provenance(spec)
+        if not managed:
+            portable = self._portable_provenance(self.provenance_spec)
             spec = (
                 portable.as_spec()
                 if isinstance(portable, RecordedHistory)
                 else portable
             )
-        new_tool.set_provenance_spec(
-            spec, _code_trust=self._provenance_code_trust_for_copy()
-        )
+            new_tool.set_provenance_spec(
+                spec, _code_trust=self._provenance_code_trust_for_copy()
+            )
         new_tool.setGeometry(self.geometry())
         return new_tool
 

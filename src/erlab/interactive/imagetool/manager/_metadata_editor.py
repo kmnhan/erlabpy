@@ -1859,9 +1859,11 @@ class _MetadataEditorController(QtCore.QObject):
                 if isinstance(producer, Application):
                     steps.append((key, producer.operation))
             return source, "source", tuple(steps)
-        if (spec := node.displayed_source_spec) is not None:
+        # An accepted filter has its own revision. Assignments on a watched
+        # scan or a script input belong to the unfiltered source.
+        if (spec := node.source_spec) is not None:
             return spec, "source", tuple(iter_operation_refs(spec))
-        spec = node.displayed_provenance_spec
+        spec = node.provenance_spec
         return spec, "display", tuple(iter_operation_refs(spec))
 
     @staticmethod
@@ -1911,6 +1913,8 @@ class _MetadataEditorController(QtCore.QObject):
         edits: Sequence[MetadataCellEdit],
     ) -> HistoryChange | _ValidatedProvenanceEdit | None:
         node = self.manager._node_for_target(target)
+        operations = self.manager._operations
+        operations.observe_source(node, capture_delayed=True)
         current = node.current_public_data()
         spec, scope, operation_refs = self.assignment_history(node)
         matches = self.matching_assignments(
@@ -2043,8 +2047,13 @@ class _MetadataEditorController(QtCore.QObject):
                 metadata_operations=(*patch_operations, *added_operations),
             )
 
+        view = operations.graph.display_filter(node.uid)
         return self.manager._provenance_edit_controller._validated_edit(
-            node, scope, candidate, where="validating the edited metadata"
+            node,
+            scope,
+            candidate,
+            where="validating the edited metadata",
+            filter_operation=None if view is None else view.operation,
         )
 
     def apply_edits(

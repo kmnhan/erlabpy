@@ -25,6 +25,7 @@ from erlab.interactive.imagetool.manager._workspace._format import (
     _split_workspace_display,
     _unique_fields,
     _workspace_schema_uses_immutable_generations,
+    _workspace_schema_version_from_attrs,
     _WorkspaceEmbeddedScriptEntry,
 )
 
@@ -199,6 +200,10 @@ class _SerializedReaderPinSnapshot:
         return not self.object_versions and not self.legacy_group_versions
 
 
+class _InvalidGeneration(ValueError):
+    """Only confirmed damage makes a generation eligible for removal."""
+
+
 class WorkspaceStoreConflictError(RuntimeError):
     """The path no longer identifies the file opened by the store."""
 
@@ -258,6 +263,7 @@ class WorkspaceStore:
         self._workspace_id: str | None = None
         self._path_identity: tuple[int, int] | None = None
         self._verified_pair: int | None = None
+        self._pending_sync = False
         self._recovery_path: pathlib.Path | None = None
         try:
             self._close_pending_reader_caches()
@@ -517,6 +523,16 @@ class WorkspaceStore:
         return None
 
     @staticmethod
+    def format_attrs_match(h5_file: typing.Any, schema_version: int) -> bool:
+        version = h5_file.attrs.get("erlab_version")
+        expected = str(erlab.__version__)
+        return (
+            isinstance(version, str | bytes)
+            and version in (expected, expected.encode())
+            and _workspace_schema_version_from_attrs(h5_file.attrs) == schema_version
+        )
+
+    @staticmethod
     def _update_format_attrs(h5_file: typing.Any, schema_version: int) -> None:
         values = {
             "imagetool_workspace_schema_version": schema_version,
@@ -581,6 +597,7 @@ class WorkspaceStore:
         self._path_identity = (path_stat.st_dev, path_stat.st_ino)
         self._file_state = self._path_state(path_stat)
         self._verified_pair = None
+        self._pending_sync = False
         self._recovery_path = None
         self._state = "open"
 
@@ -905,6 +922,7 @@ class WorkspaceStore:
                 self._path_identity = new_identity
                 self._file_state = self._path_state(new_stat)
                 self._verified_pair = None
+                self._pending_sync = False
                 self._recovery_path = None
                 self._state = "open"
                 self._active[self._key(new_path)] = self
@@ -1223,70 +1241,124 @@ class WorkspaceStore:
             )
 
     @staticmethod
-    def _read_root(
-        group: typing.Any, *, expected_checksum: str | None = None
-    ) -> dict[str, typing.Any]:
-        if "manifest" not in group:
-            raise ValueError("Workspace generation has no manifest")
-        dataset = group["manifest"]
-        if not isinstance(dataset, h5py.Dataset):
-            raise TypeError("Workspace generation manifest is not a dataset")
-        raw = dataset.asstr()[()]
-        if not isinstance(raw, str):
-            raise TypeError("Workspace generation manifest is not text")
-        expected = dataset.attrs.get("sha256")
-        if isinstance(expected, bytes):
-            expected = expected.decode()
-        if expected != hashlib.sha256(raw.encode()).hexdigest():
-            raise ValueError("Workspace generation manifest checksum does not match")
-        if expected_checksum is not None and expected != expected_checksum:
-            raise WorkspaceStoreConflictError("The workspace manifest changed")
-        manifest = json.loads(
-            raw, object_pairs_hook=_unique_fields if "body" in group else None
-        )
-        if not isinstance(manifest, dict):
-            raise TypeError("Workspace generation manifest is not an object")
-        if not _workspace_schema_uses_immutable_generations(
-            int(manifest.get("schema_version", 0))
+    def _generation_item(group: typing.Any, name: str) -> typing.Any:
+        """Distinguish a missing link from a failure to open an existing object."""
+        if (
+            not isinstance(group, h5py.Group)
+            or group.get(name, getclass=True, getlink=True) is not h5py.HardLink
         ):
-            raise ValueError("Workspace generation has an unsupported schema")
-        return manifest
-
-    @staticmethod
-    def _body_bytes(group: typing.Any, checksum: str) -> bytes:
-        raw = group["body"][()]
-        if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != checksum:
-            raise ValueError("Workspace generation body checksum does not match")
-        return raw
+            raise _InvalidGeneration(f"Workspace generation has no {name}")
+        return group[name]
 
     @classmethod
-    def _read_manifest(cls, group: typing.Any) -> dict[str, typing.Any]:
-        manifest = cls._read_root(group)
-        if manifest["schema_version"] >= 8:
-            root = manifest
-            manifest = json.loads(cls._body_bytes(group, root["body_sha256"]))
-            if not isinstance(manifest, dict):
-                raise TypeError("Workspace generation body is not an object")
-            if root.keys() != {"schema_version", "body_sha256", "windows", "layout"}:
-                raise ValueError("Invalid workspace display manifest")
-            manifest["schema_version"] = root["schema_version"]
-            manifest = _apply_workspace_display(
-                manifest, root["windows"], root["layout"], restoring=True
+    def _read_root(
+        cls, group: typing.Any, *, expected_checksum: str | None = None
+    ) -> dict[str, typing.Any]:
+        dataset = cls._generation_item(group, "manifest")
+        if not isinstance(dataset, h5py.Dataset):
+            raise _InvalidGeneration("Workspace generation manifest is not a dataset")
+        raw = dataset[()]
+        if not isinstance(raw, bytes):
+            raise _InvalidGeneration("Workspace generation manifest is not text")
+        attrs = dataset.attrs
+        if "sha256" not in attrs:
+            raise _InvalidGeneration("Workspace generation has no manifest checksum")
+        expected = attrs["sha256"]
+        checksum = hashlib.sha256(raw).hexdigest()
+        if not isinstance(expected, str | bytes) or expected not in (
+            checksum,
+            checksum.encode(),
+        ):
+            raise _InvalidGeneration(
+                "Workspace generation manifest checksum does not match"
             )
-        nodes = manifest.get("nodes")
-        if not isinstance(nodes, list):
-            raise TypeError("Workspace generation nodes are not a list")
-        for entry in nodes:
-            if not isinstance(entry, dict):
-                raise TypeError("Workspace generation node is not an object")
-            object_id = entry.get("payload_object_id")
-            if not isinstance(object_id, str):
-                raise TypeError("Workspace generation node has no payload object")
-            object_path = cls.object_path(object_id)
-            if entry.get("payload_path") != object_path:
-                raise ValueError("Workspace generation payload path is not canonical")
-            if object_path.strip("/") not in group.file:
-                raise ValueError("Workspace generation payload object is missing")
+        if expected_checksum is not None and checksum != expected_checksum:
+            raise WorkspaceStoreConflictError("The workspace manifest changed")
+        check_fields = _unique_fields if "body" in group else None
+        try:
+            manifest = json.loads(raw, object_pairs_hook=check_fields)
+        except ValueError as exc:
+            raise _InvalidGeneration(str(exc)) from exc
+        if not isinstance(manifest, dict):
+            raise _InvalidGeneration("Workspace generation manifest is not an object")
+        version = manifest.get("schema_version")
+        if not isinstance(
+            version, int
+        ) or not _workspace_schema_uses_immutable_generations(version):
+            raise _InvalidGeneration("Workspace generation has an unsupported schema")
+        return manifest
+
+    @classmethod
+    def _body_bytes(cls, group: typing.Any, checksum: str) -> bytes:
+        body = cls._generation_item(group, "body")
+        if not isinstance(body, h5py.Dataset):
+            raise _InvalidGeneration("Workspace generation has no body")
+        raw = body[()]
+        if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != checksum:
+            raise _InvalidGeneration(
+                "Workspace generation body checksum does not match"
+            )
+        return raw
+
+    @staticmethod
+    def _restore_manifest(
+        root: dict[str, typing.Any], body: bytes
+    ) -> dict[str, typing.Any]:
+        manifest = json.loads(body)
+        if not isinstance(manifest, dict):
+            raise TypeError("Workspace generation body is not an object")
+        manifest["schema_version"] = root["schema_version"]
+        return _apply_workspace_display(
+            manifest, root["windows"], root["layout"], restoring=True
+        )
+
+    @classmethod
+    def _read_manifest(
+        cls,
+        group: typing.Any,
+        *,
+        expected_checksum: str | None = None,
+        checked_objects: set[str] | None = None,
+    ) -> dict[str, typing.Any]:
+        root = cls._read_root(group, expected_checksum=expected_checksum)
+        body = None
+        if root["schema_version"] >= 8:
+            if root.keys() != {"schema_version", "body_sha256", "windows", "layout"}:
+                raise _InvalidGeneration("Invalid workspace display manifest")
+            body = cls._body_bytes(group, root["body_sha256"])
+
+        # Keep HDF5 reads outside format validation. Even a KeyError while
+        # reading a dataset must stop cleanup and preserve both generations.
+        try:
+            manifest = root if body is None else cls._restore_manifest(root, body)
+            required = cls.manifest_node_object_ids(
+                manifest
+            ) | cls.manifest_revision_object_ids(manifest)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _InvalidGeneration(str(exc)) from exc
+        if checked_objects is not None:
+            required = required.difference(checked_objects)
+        if required:
+            # A link to a different object is not a physical checkpoint.
+            objects = cls._generation_item(
+                group.file, _persistence_constants.WORKSPACE_OBJECTS_GROUP
+            )
+            if (
+                not isinstance(objects, h5py.Group)
+                or not required.issubset(objects)
+                or any(
+                    h5py.h5g.get_objinfo(
+                        objects.id, key.encode(), follow_link=False
+                    ).type
+                    != h5py.h5g.GROUP
+                    for key in required
+                )
+            ):
+                raise _InvalidGeneration(
+                    "Workspace generation payload object is missing"
+                )
+            if checked_objects is not None:
+                checked_objects.update(required)
         return manifest
 
     @staticmethod
@@ -1307,37 +1379,38 @@ class WorkspaceStore:
         names = self._generation_names(h5_file)
         if not names:
             return None
+        checksum = hashlib.sha256(encoded.root).hexdigest()
         try:
-            group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP][
-                names[-1]
-            ]
-            if group["manifest"][()] == encoded.root:
-                manifest = self._read_manifest(group)
-                # A previous write may have failed after publishing this commit.
-                self._file_state = self._path_state(self._path.stat())
-                return _WorkspaceGeneration(
-                    int(names[-1]),
-                    manifest,
-                    hashlib.sha256(encoded.root).hexdigest(),
-                    needs_gc=False,
-                )
-        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            groups = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+            group = self._generation_item(groups, names[-1])
+            manifest = self._read_manifest(group, expected_checksum=checksum)
+        except (_InvalidGeneration, WorkspaceStoreConflictError):
             # Do not silently reuse an older commit if the latest one is damaged.
-            pass
-        return None
+            return None
+        # A failed in-place save can leave a readable commit after the move.
+        # Only adopt it after the operating system accepts the retry.
+        if self._pending_sync:
+            self.flush(durable=True)
+        self._file_state = self._path_state(self._path.stat())
+        return _WorkspaceGeneration(
+            int(names[-1]),
+            manifest,
+            checksum,
+            needs_gc=len(names) > 2,
+        )
 
     def generations(self) -> tuple[_WorkspaceGeneration, ...]:
         """Return all valid committed generations in ascending order."""
         with self.read_session() as h5_file:
             generations: list[_WorkspaceGeneration] = []
+            # Immutable objects can be shared by every generation in this read.
+            checked: set[str] = set()
             for name in self._generation_names(h5_file):
-                with contextlib.suppress(Exception):
-                    group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP][
-                        name
-                    ]
-                    generations.append(
-                        _WorkspaceGeneration(int(name), self._read_manifest(group))
-                    )
+                with contextlib.suppress(_InvalidGeneration):
+                    root = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+                    group = self._generation_item(root, name)
+                    manifest = self._read_manifest(group, checked_objects=checked)
+                    generations.append(_WorkspaceGeneration(int(name), manifest))
             return tuple(generations)
 
     @classmethod
@@ -1348,11 +1421,15 @@ class WorkspaceStore:
             raise ValueError("Workspace has no committed generation")
         names = cls._generation_names(h5_file)
         for name in reversed(names):
-            with contextlib.suppress(Exception):
-                group = root[name]
+            with contextlib.suppress(_InvalidGeneration):
+                group = cls._generation_item(root, name)
                 manifest = cls._read_manifest(group)
                 checksum = None
-                if name == names[-1] and manifest["schema_version"] >= 8:
+                if (
+                    name == names[-1]
+                    and manifest["schema_version"] >= 8
+                    and cls.format_attrs_match(h5_file, manifest["schema_version"])
+                ):
                     checksum = group["manifest"].attrs["sha256"]
                     if isinstance(checksum, bytes):
                         checksum = checksum.decode()
@@ -1380,6 +1457,8 @@ class WorkspaceStore:
                 staging.name,
                 f"/{_persistence_constants.WORKSPACE_GENERATIONS_GROUP}/{name}",
             )
+            # With copy-on-write the destination is untouched until sync succeeds.
+            self._pending_sync = self._write_target_path is None
         except Exception:
             with contextlib.suppress(Exception):
                 del staging_root[staging_name]
@@ -1442,11 +1521,13 @@ class WorkspaceStore:
         """Use the older independent copy when both checksums match."""
         latest = groups[names[-1]]
         if len(names) >= 2:
-            with contextlib.suppress(KeyError, OSError, TypeError, ValueError):
-                previous = groups[names[-2]]
+            with contextlib.suppress(_InvalidGeneration):
+                previous = self._generation_item(groups, names[-2])
                 if (
-                    previous["body"].id != latest["body"].id
-                    and self._read_root(previous)["body_sha256"] == checksum
+                    isinstance(previous, h5py.Group)
+                    and "body" in previous
+                    and previous["body"].id != latest["body"].id
+                    and self._read_root(previous).get("body_sha256") == checksum
                 ):
                     if body is not None:
                         self._body_bytes(previous, checksum)
@@ -1513,14 +1594,18 @@ class WorkspaceStore:
 
     def flush(self, *, durable: bool = False) -> None:
         """Flush HDF5 buffers and optionally ask the operating system to sync."""
-        self.h5_file.flush()
+        file = self.h5_file
+        file.flush()
         if not durable:
             return
-        with contextlib.suppress(Exception):
-            handle = self.h5_file.id.get_vfd_handle()
-            if isinstance(handle, tuple):
-                handle = handle[0]
-            os.fsync(int(handle))
+        if os.name == "posix" and file.mode != "r":
+            os.fsync(file.id.get_vfd_handle())
+        else:
+            # Windows needs a Python file descriptor. A retry also needs write
+            # access when the HDF5 writer has already closed.
+            with open(file.filename, "r+b") as stream:
+                os.fsync(stream.fileno())
+        self._pending_sync = False
 
     @classmethod
     def manifest_node_object_ids(
@@ -1528,19 +1613,17 @@ class WorkspaceStore:
     ) -> frozenset[str]:
         """Return data object IDs referenced by workspace nodes."""
         object_ids: set[str] = set()
-        nodes = manifest.get("nodes", ())
+        nodes = manifest.get("nodes")
         if not isinstance(nodes, list):
-            return frozenset()
+            raise TypeError("Workspace generation nodes are not a list")
         for entry in nodes:
             if not isinstance(entry, dict):
-                continue
+                raise TypeError("Workspace generation node is not an object")
             object_id = entry.get("payload_object_id")
             if not isinstance(object_id, str):
-                continue
-            try:
-                cls.object_path(object_id)
-            except ValueError:
-                continue
+                raise TypeError("Workspace generation node has no payload object")
+            if entry.get("payload_path") != cls.object_path(object_id):
+                raise ValueError("Workspace generation payload path is not canonical")
             object_ids.add(object_id)
         return frozenset(object_ids)
 
@@ -1575,18 +1658,24 @@ class WorkspaceStore:
     def manifest_revision_object_ids(
         cls, manifest: Mapping[str, typing.Any]
     ) -> frozenset[str]:
-        entries = manifest.get("provenance_revisions", ())
+        entries = manifest.get("provenance_revisions", [])
         if not isinstance(entries, list):
-            return frozenset()
+            raise TypeError("Workspace provenance revisions must be a list")
         ids = set()
         for entry in entries:
             if not isinstance(entry, dict):
-                continue
+                raise TypeError("Workspace provenance revision must be an object")
             object_id = entry.get("checkpoint_object_id")
+            if object_id is None:
+                continue
             revision_id = entry.get("revision_id")
-            if isinstance(revision_id, str) and object_id == f"revision-{revision_id}":
-                cls.object_path(object_id)
-                ids.add(object_id)
+            if (
+                not isinstance(revision_id, str)
+                or object_id != f"revision-{revision_id}"
+            ):
+                raise ValueError("Workspace revision checkpoint ID is not canonical")
+            cls.object_path(object_id)
+            ids.add(object_id)
         return frozenset(ids)
 
     def collect_garbage(
@@ -1602,8 +1691,9 @@ class WorkspaceStore:
         if max_objects < 1:
             raise ValueError("max_objects must be positive")
         with self.write_session(on_contention=on_contention):
-            generations = self.generations()
-            retained = generations[-2:]
+            retained = self.generations()[-2:]
+            if not retained:
+                return False
             retained_names = {
                 f"{generation.sequence:0{_persistence_constants.WORKSPACE_GENERATION_WIDTH}d}"
                 for generation in retained
@@ -1611,11 +1701,7 @@ class WorkspaceStore:
             generation_root = self.h5_file.require_group(
                 _persistence_constants.WORKSPACE_GENERATIONS_GROUP
             )
-            for name in list(generation_root):
-                if name in retained_names:
-                    continue
-                del generation_root[name]
-
+            retired = set(generation_root) - retained_names
             reachable = set(self._object_leases)
             reachable.update(self.serialized_reader_pin_snapshot().object_ids)
             for generation in retained:
@@ -1626,6 +1712,8 @@ class WorkspaceStore:
             )
             obsolete = [name for name in object_root if name not in reachable]
             remove_count = len(obsolete) if not self._locking_supported else max_objects
+            for name in retired:
+                del generation_root[name]
             for name in obsolete[:remove_count]:
                 del object_root[name]
             self.h5_file.flush()

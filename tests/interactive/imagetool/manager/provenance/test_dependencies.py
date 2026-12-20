@@ -109,6 +109,7 @@ from tests.interactive.imagetool.manager.provenance._common import (
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _assert_tool_results_stored_once,
+    _edit_current_workspace_payload_attrs,
     _save_legacy_generation,
 )
 
@@ -863,23 +864,25 @@ def test_manager_childtool_from_filtered_parent_uses_display_provenance(
 
         child_uid = manager._tool_graph.root_wrappers[0]._childtool_indices[0]
         child = manager.get_childtool(child_uid)
-        assert child.script_inputs[0].data_role == "displayed"
-        input_provenance = child.script_inputs[0].parsed_provenance_spec()
+        item = child.script_inputs[0]
+        graph = manager._operations.graph
+        assert item.data_role == "displayed"
+        assert item.revision_id == graph.current_revision(
+            manager._node_for_target(0).uid
+        )
+        assert item.parsed_provenance_spec() is None
+        xr.testing.assert_identical(graph.data(item.revision_id), expected)
+        input_provenance = manager._provenance_revisions.input_history(item)
         assert input_provenance is not None
         display_code = input_provenance.display_code()
         assert display_code is not None
-        assert "gaussian_filter" in display_code
-        namespace = {"data": data.copy(deep=True)}
-        exec(  # noqa: S102
-            display_code,
-            {"np": np, "xr": xr, "erlab": erlab, "era": erlab.analysis},
-            namespace,
-        )
+        namespace = _exec_generated_code(display_code, {"data": data.copy(deep=True)})
         xr.testing.assert_identical(namespace["derived"], expected)
 
 
 def test_manager_filtered_parent_updates_source_bound_child(
     qtbot,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -922,9 +925,17 @@ def test_manager_filtered_parent_updates_source_bound_child(
         )
         xr.testing.assert_identical(fetch(child_uid), expected)
         assert child_node.provenance_spec is not None
-        code = child_node.provenance_spec.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"data": data.copy(deep=True)})
+        (operand,) = child_node.provenance_spec.replay_inputs
+        graph = manager._operations.graph
+        assert operand.revision_id == graph.current_revision(child_node.parent_uid)
+
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(manager, "_prompt_replay_input_name", lambda _: "scan")
+        manager._set_metadata_node(child_node)
+        manager._copy_full_derivation_code()
+        (code,) = copied
+        namespace = _exec_generated_code(code, {"scan": data.copy(deep=True)})
         xr.testing.assert_identical(namespace["derived"], expected)
 
 
@@ -1033,6 +1044,27 @@ def test_manager_filtered_source_bound_child_failed_refresh_keeps_filter(
         )
         xr.testing.assert_identical(fetch(child_uid), expected)
         assert child_tool.slicer_area._accepted_filter_provenance_operation == operation
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_accepted_filter_captures_mutable_arguments(manager_context, managed):
+    data = xr.DataArray(np.arange(25.0).reshape(5, 5), dims=("x", "y"))
+    with manager_context() as manager:
+        tool = itool(data, manager=False, execute=False)
+        if managed:
+            manager.add_imagetool(tool, show=False)
+        operation = BoxcarFilterOperation(size={"y": 3})
+        tool.slicer_area.apply_filter_operation(operation)
+        operation.size["y"] = 5
+        if not managed:
+            manager.add_imagetool(tool, show=False)
+
+        uid = manager._node_for_target(0).uid
+        accepted = manager._operations.graph.display_filter(uid)
+        assert accepted.operation == BoxcarFilterOperation(size={"y": 3})
+        assert (
+            tool.slicer_area._accepted_filter_provenance_operation == accepted.operation
+        )
 
 
 def test_manager_duplicate_filtered_child_records_filter_once(
@@ -7704,18 +7736,28 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         source = manager._node_for_target(0)
-        source.slicer_area.apply_filter_operation(BoxcarFilterOperation(size={"y": 3}))
-        saved = source.slicer_area.displayed_data.isel(x=slice(1, 4), y=slice(0, 2))
+        # Released workspaces saved the viewer setting and a separate
+        # script for the displayed input. Build those records directly.
+        operation = BoxcarFilterOperation(size={"y": 3})
+        filtered = operation.apply(scan)
+        producer = full_data(operation).to_replay_spec()
+        displayed_id = manager._provenance_revisions.add(
+            filtered, producer, source_owner_uid=source.uid
+        )
+        saved = filtered.isel(x=slice(1, 4), y=slice(0, 2))
         assert not saved.equals(raw)
-        for detached in (None, source.uid):
-            item = manager._lineage_controller._script_input_for_node(
-                source,
+        for live in (True, False):
+            item = ScriptInput(
                 name="data",
+                node_uid=source.uid if live else None,
+                node_snapshot_token=source.snapshot_token if live else None,
+                follow_source=live,
+                revision_id=displayed_id,
+                provenance_spec=producer,
                 source_spec=selection(rows),
-                detached_input_uid=detached,
             )
-            if resolved and detached is not None:
-                selected = source.slicer_area.displayed_data.isel(x=slice(1, 4))
+            if resolved and not live:
+                selected = filtered.isel(x=slice(1, 4))
                 selected_id = manager._provenance_revisions.add(selected)
                 item = item.model_copy(update={"resolved_revision_id": selected_id})
             spec = script(
@@ -7742,6 +7784,10 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         controller = manager._workspace_controller
         path = tmp_path / "filtered.itws"
         _save_legacy_generation(manager, path)
+        with _edit_current_workspace_payload_attrs(path) as attrs:
+            state = json.loads(attrs["itool_state"])
+            state["filter_operation"] = operation.model_dump(mode="json")
+            attrs["itool_state"] = json.dumps(state)
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -9419,9 +9465,8 @@ def test_rebuilt_tool_input_captures_follow_adoption(
 
 
 @pytest.mark.parametrize("outcome", ["accept", "abort", "replace", "close"])
-@pytest.mark.parametrize("native", [False, True])
 def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
-    manager_context, tmp_path, outcome: str, native: bool
+    manager_context, tmp_path, outcome: str
 ) -> None:
     from erlab.interactive.imagetool.manager._workspace._revisions import (
         retained_revision_ids,
@@ -9445,8 +9490,6 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
             for _ in range(2)
         ]
         source = manager._node_for_target(source_index)
-        if native:
-            manager._operations.observe(source)
         tool = _DeferredDisplayedInputTool(data, data_role="displayed")
         target_uid = manager.add_childtool(
             tool, script_inputs={"data": source_index}, show=False
@@ -9468,7 +9511,7 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
         )
         assert source.revision_id_for_role("displayed") != captured
         graph = manager._operations.graph
-        assert (captured in graph.checkpoint_ids) is native
+        assert captured in graph.checkpoint_ids
         assert captured in retained_revision_ids(manager)
         manager.remove_imagetool(unrelated)
         assert manager._provenance_revisions.has_data(captured)
@@ -9500,8 +9543,7 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
                 assert tool.close()
             assert captured not in retained_revision_ids(manager)
             assert captured not in graph.checkpoint_ids
-            if native:
-                assert not manager._provenance_revisions.has_data(captured)
+            assert not manager._provenance_revisions.has_data(captured)
             assert tool.script_inputs == accepted_inputs
         assert tool._input_state().pending is None
         assert not tool._source_refresh_deferred

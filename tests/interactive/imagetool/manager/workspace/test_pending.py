@@ -1858,8 +1858,6 @@ def test_wrapper_pending_workspace_branch_helpers(
             wrapper, "materialize_pending_workspace_payload", lambda: False
         )
         with pytest.raises(ValueError, match="saved data"):
-            wrapper.persistence_view()
-        with pytest.raises(ValueError, match="saved data"):
             wrapper.current_source_data()
         wrapper.show()
 
@@ -2238,8 +2236,9 @@ def test_manager_workspace_load_keeps_hidden_memory_payload_pending(
         assert dask_rect is None
 
 
-def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
-    tmp_path, manager_context, monkeypatch
+@pytest.mark.parametrize("accept", ["python", "dialog", "standalone"])
+def test_hidden_filtered_workspace_input_keeps_both_revisions(
+    tmp_path, manager_context, monkeypatch, accept
 ):
     values = xr.DataArray(
         np.arange(12.0).reshape(3, 4),
@@ -2249,8 +2248,20 @@ def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
     )
     with manager_context() as manager:
         tool = itool(values, manager=False, execute=False)
-        manager.add_imagetool(tool, show=False)
-        tool.slicer_area.apply_filter_operation(BoxcarFilterOperation(size={"y": 3}))
+        operation = BoxcarFilterOperation(size={"y": 3})
+        if accept == "standalone":
+            tool.slicer_area.apply_filter_operation(operation)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                imagetool_viewer,
+                "compose_full_provenance",
+                lambda *_: pytest.fail("Projected an accepted filter into a script"),
+            )
+            manager.add_imagetool(tool, show=False)
+            if accept == "python":
+                tool.slicer_area.apply_filter_operation(operation)
+            elif accept == "dialog":
+                tool.slicer_area._accept_display_filter(operation)
         tool.hide()
         expected_display = tool.slicer_area.displayed_data
         assert not expected_display.identical(values)
@@ -2262,21 +2273,20 @@ def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
         )
         node = manager._node_for_target(0)
         assert node.imagetool is None
-        assert node.uid not in manager._operations.graph
+        assert node.uid in manager._operations.graph
+        assert node.derivation_display_rows
+        assert node._derivation_replay_graph() is not None
         manager._lineage_controller._propagate_source_change_from_uid(node.uid)
         assert node.imagetool is None
-        source_id = node.revision_id_for_role("source")
-        manager._operations.observe(node)
         graph = manager._operations.graph
-        assert node.imagetool is None
-        assert graph.source_revision(node.uid) == source_id
+        source_id = graph.source_revision(node.uid)
         displayed_id = graph.current_revision(node.uid)
         assert displayed_id != source_id
         assert node.current_revision_id == source_id
         xr.testing.assert_identical(graph.data(source_id), values)
         xr.testing.assert_identical(graph.data(displayed_id), expected_display)
 
-        # Once observed, the graph can restore both roles without opening the scan.
+        # The graph restores both roles without opening the scan.
         with monkeypatch.context() as patch:
             patch.setattr(
                 _RevisionCheckpointSource,
@@ -2290,6 +2300,13 @@ def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
                 entry = manifest["operation_graph"]["entries"][node.uid]
                 assert entry["source"] == source_id
                 assert entry["displayed"] == displayed_id
+                state = json.loads(
+                    _current_workspace_payload_attrs(target)["itool_state"]
+                )
+                assert (
+                    not {"filter_operation", "filter_input_dims", "filter_execution"}
+                    & state.keys()
+                )
                 assert controller.loading._load_workspace_file(
                     target, replace=True, associate=True, mark_dirty=False, select=False
                 )
@@ -2301,6 +2318,9 @@ def test_observing_a_hidden_filtered_workspace_input_keeps_both_revisions(
         xr.testing.assert_identical(node.data_for_role("source"), values)
         xr.testing.assert_identical(node.data_for_role("displayed"), expected_display)
         assert node.imagetool is None
+        xr.testing.assert_identical(
+            manager.get_imagetool(0).slicer_area.displayed_data, expected_display
+        )
 
 
 def test_legacy_hidden_source_defers_read_until_first_revision_save(
@@ -2918,43 +2938,55 @@ def test_manager_get_imagetool_materializes_hidden_memory_payload(
         np.testing.assert_array_equal(loaded._data.values, data.values)
 
 
-def test_manager_persistence_view_materializes_hidden_memory_payload(
-    qtbot,
-    tmp_path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+def test_duplicate_hidden_filter_keeps_its_own_calculation(
+    tmp_path, manager_context, monkeypatch
+):
+    data = xr.DataArray(
+        np.arange(25.0).reshape(5, 5),
+        dims=("x", "y"),
+        coords={"x": np.arange(5), "y": np.arange(5)},
+        name="saved",
+    )
     with manager_context() as manager:
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-        data = xr.DataArray(
-            np.arange(25, dtype=np.float64).reshape((5, 5)),
-            dims=["x", "y"],
-            coords={"x": np.arange(5), "y": np.arange(5)},
-            name="saved",
-        )
-
         root = itool(data, manager=False, execute=False)
-        assert isinstance(root, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool(root, show=False)
+        operation = BoxcarFilterOperation(size={"y": 3})
+        root.slicer_area.apply_filter_operation(operation)
+        filtered = root.slicer_area.displayed_data
         root.hide()
 
-        fname = tmp_path / "persistence-view-hidden-memory.itws"
-        manager._workspace_controller.saving._save_workspace_document(fname)
-        assert manager._workspace_controller.loading._load_workspace_file(
-            fname, replace=True, associate=True, mark_dirty=False, select=False
+        workspace = manager._workspace_controller
+        path = tmp_path / "hidden.itws"
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
         )
 
-        wrapper = manager._tool_graph.root_wrappers[0]
-        assert wrapper.pending_workspace_memory_payload is not None
+        original = manager._node_for_target(0)
+        assert original.imagetool is None
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                imagetool_viewer,
+                "compose_full_provenance",
+                lambda *_: pytest.fail("Duplicating a graph entry built a script"),
+            )
+            duplicate = manager._node_for_target(manager.duplicate_imagetool(0))
 
-        persistence = wrapper.persistence_view()
+        original.slicer_area.apply_filter_operation(None)
+        graph = manager._operations.graph
+        assert graph.display_filter(original.uid) is None
+        assert graph.display_filter(duplicate.uid).operation == operation
+        xr.testing.assert_identical(duplicate.slicer_area.displayed_data, filtered)
 
-        assert wrapper.pending_workspace_memory_payload is None
-        assert persistence.data is not None
-        assert persistence.state is not None
-        assert persistence.data_backing == "memory"
-        xr.testing.assert_identical(persistence.data, data)
+        copy_path = tmp_path / "copy.itws"
+        workspace.saving._save_workspace_document(copy_path)
+        assert workspace.loading._load_workspace_file(
+            copy_path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        for index, expected in enumerate((data, filtered)):
+            node = manager._node_for_target(index)
+            xr.testing.assert_identical(node.data_for_role("source"), data)
+            xr.testing.assert_identical(node.data_for_role("displayed"), expected)
 
 
 @pytest.mark.parametrize("action", ["data", "snapshot", "replace"])
@@ -3275,6 +3307,138 @@ def test_manager_workspace_child_tool_reference_materializes_only_child_data(
         np.testing.assert_array_equal(loaded_child.tool_data.values, child_data.values)
 
 
+@pytest.mark.parametrize("first_use", ["save", "duplicate", "input", "metadata"])
+def test_hidden_filter_captures_one_frame_on_first_use(
+    manager_context, monkeypatch, tmp_path, first_use
+):
+    import dask.array as da
+    from dask import delayed
+
+    monkeypatch.setenv("ERLAB_INTERACTIVE_OPTIONS_PATH", str(tmp_path / "options.ini"))
+    erlab.interactive.options["io/dask/compute_threshold"] = 0
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(4, 5),
+        coords={"x": np.arange(4.0), "y": np.arange(5.0)},
+        name="scan",
+    )
+    reads = 0
+
+    @delayed
+    def acquire():
+        nonlocal reads
+        reads += 1
+        return scan.values.copy() + 100 * (reads - 1)
+
+    values = da.from_delayed(acquire(), scan.shape, scan.dtype)
+    operation = BoxcarFilterOperation(size={"x": 3})
+    source = scan.assign_coords(angle=1.5) if first_use == "metadata" else scan
+    expected = operation.apply(source)
+    path = tmp_path / "acquisition.itws"
+    with manager_context() as manager:
+        window = erlab.interactive.imagetool.ImageTool(
+            scan.copy(data=values), _in_manager=True
+        )
+        window.slicer_area.apply_filter_operation(operation, update=False)
+        manager.add_imagetool(window, show=False)
+        assert reads == 0
+        node = manager._node_for_target(0)
+        controller = manager._workspace_controller
+        if first_use == "duplicate":
+            copy = manager._node_for_target(manager.duplicate_imagetool(0))
+            xr.testing.assert_identical(copy.data_for_role("displayed"), expected)
+        elif first_use == "input":
+            captured = manager._script_input_for_node(node)
+            assert captured.revision_id == manager._operations.graph.current_revision(
+                node.uid
+            )
+            assert captured.provenance_spec is None
+        elif first_use == "metadata":
+            from erlab.interactive.imagetool.manager._metadata_editor import (
+                MetadataCellEdit,
+                MetadataField,
+            )
+
+            edit = MetadataCellEdit(
+                MetadataField(kind="coordinate", name="angle"), value=1.5
+            )
+            assert manager._metadata_editor.apply_edits({0: (edit,)})
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._node_for_target(0)
+        xr.testing.assert_identical(node.data_for_role("source"), source)
+        xr.testing.assert_identical(node.data_for_role("displayed"), expected)
+        assert reads == 1
+
+
+def _add_filtered_scan(manager):
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(4, 5),
+        coords={"x": np.arange(4.0), "y": np.arange(5.0)},
+        name="scan",
+    )
+    manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+    source = manager._node_for_target(0)
+    source.slicer_area.apply_filter_operation(BoxcarFilterOperation(size={"x": 3}))
+    expected = source.slicer_area.displayed_data.copy(deep=True)
+    assert not expected.identical(scan)
+    return source, expected
+
+
+def test_import_visible_child_of_hidden_filtered_scan(manager_context, tmp_path):
+    path = tmp_path / "child.itws"
+    with manager_context() as manager:
+        source, expected = _add_filtered_scan(manager)
+        child = _WorkspaceSweepChildTool(expected)
+        original = add_source_childtool(manager, child, 0, show=True)
+        source.hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+
+        # The original IDs now refer to a different display in the open document.
+        source.slicer_area.apply_filter_operation(None)
+        assert controller.loading._load_workspace_file(
+            path, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        imported = manager._node_for_target(1)
+        (uid,) = imported._childtool_indices
+        assert uid != original
+        assert manager._child_node(uid).window.isVisible()
+        xr.testing.assert_equal(manager.get_childtool(uid).tool_data, expected)
+        assert imported.imagetool is None
+
+
+@pytest.mark.parametrize("when", ["open", "later", "removed", "import"])
+def test_figure_reads_hidden_filtered_input(manager_context, tmp_path, when):
+    path = tmp_path / "filtered-input.itws"
+    with manager_context() as manager:
+        node, expected = _add_filtered_scan(manager)
+        manager.add_figuretool(
+            _WorkspaceManagerReferenceFigureTool(expected, reference_uid=node.uid),
+            show=when in {"open", "import"},
+        )
+        node.hide()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        importing = when == "import"
+        assert controller.loading._load_workspace_file(
+            path,
+            replace=not importing,
+            associate=not importing,
+            mark_dirty=importing,
+            select=False,
+        )
+        source = manager._node_for_target(int(importing))
+        assert source.imagetool is None
+        if when == "removed":
+            manager.remove_imagetool(0)
+        figure = manager.get_childtool(manager._figure_uids()[-1])
+        xr.testing.assert_equal(figure.tool_data, expected)
+        if when != "removed":
+            assert source.imagetool is None
+
+
 def test_manager_workspace_tool_reference_materializes_without_opening_source(
     qtbot,
     monkeypatch,
@@ -3579,7 +3743,6 @@ def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hi
             )
             expected = tool.slicer_area.displayed_data
         with xr.set_options(use_numbagg=False, keep_attrs=False):
-            manager._operations.observe(node)
             graph = manager._operations.graph
             shown = graph.current_revision(node.uid)
             calculation = graph.revision(shown).producer
@@ -3600,6 +3763,11 @@ def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hi
             assert (node.imagetool is None) is hidden
             graph = manager._operations.graph
             xr.testing.assert_identical(graph.data(shown), expected)
+            replay = manager._provenance_edit_controller._replay_candidate_result(
+                node, "display", node.displayed_provenance_spec
+            )
+            xr.testing.assert_identical(replay.data, expected)
+            assert (node.imagetool is None) is hidden
             area = manager.get_imagetool(0).slicer_area
             xr.testing.assert_identical(area.displayed_data, expected)
 

@@ -8,6 +8,7 @@ import pytest
 import xarray as xr
 
 import erlab
+from erlab._provenance._operations import BoxcarFilterOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive._mesh import MeshTool
 from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
@@ -27,6 +28,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _edit_current_workspace_payload_attrs,
     _released_workspace,
     _request_workspace_save_and_wait,
+    _save_legacy_generation,
 )
 
 
@@ -39,6 +41,48 @@ def _open(manager, path, *, replace=True, associate=True):
 
 def _reject_read(*args, **kwargs):
     pytest.fail("Reading a checkpoint during workspace recovery")
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_upgrade_released_filter_once(manager_context, tmp_path, hidden):
+    path = tmp_path / "filtered.itws"
+    data = xr.DataArray(
+        np.arange(20.0).reshape(4, 5),
+        coords={"x": np.arange(4.0), "y": np.arange(5.0)},
+        name="scan",
+    )
+    operation = BoxcarFilterOperation(size={"x": 3})
+    expected = operation.apply(data)
+    with manager_context() as manager:
+        manager.add_imagetool(
+            erlab.interactive.itool(data, manager=False, execute=False), show=not hidden
+        )
+        if hidden:
+            manager._node_for_target(0).hide()
+        _save_legacy_generation(manager, path)
+    # Schema 7 kept just the operation in the viewer state.
+    with _edit_current_workspace_payload_attrs(path) as attrs:
+        state = json.loads(attrs["itool_state"])
+        state["filter_operation"] = operation.model_dump(mode="json")
+        attrs["itool_state"] = json.dumps(state)
+    with manager_context() as manager:
+        for upgrade in (True, False):
+            graph = _open(manager, path)
+            node = manager._node_for_target(0)
+            assert (node.imagetool is None) is hidden
+            assert graph.display_filter(node.uid).operation == operation
+            xr.testing.assert_identical(node.data_for_role("source"), data)
+            xr.testing.assert_identical(node.data_for_role("displayed"), expected)
+            assert (node.imagetool is None) is hidden
+            if upgrade:
+                manager._workspace_controller.saving._save_workspace_document(path)
+                state = json.loads(
+                    _current_workspace_payload_attrs(path)["itool_state"]
+                )
+                assert "filter_operation" not in state
+        xr.testing.assert_identical(
+            manager.get_imagetool(0).slicer_area.displayed_data, expected
+        )
 
 
 def test_damaged_first_migration_recovers_released_generation(
@@ -72,6 +116,39 @@ def test_damaged_first_migration_recovers_released_generation(
         _open(restored, path)
         assert restored._workspace_state.saved_manifest == repaired.manifest
         assert len(restored._tool_graph.nodes) == len(released["nodes"])
+
+
+def test_layout_save_repairs_interrupted_migration(
+    qtbot, manager_context, tmp_path, monkeypatch
+) -> None:
+    path = _released_workspace(tmp_path, "v3.29.1-slice")
+
+    def interrupt(*_args):
+        raise OSError("header update failed")
+
+    with manager_context() as manager:
+        _open(manager, path)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                WorkspaceStore, "_update_format_attrs", staticmethod(interrupt)
+            )
+            with pytest.raises(OSError, match="header update failed"):
+                manager._workspace_controller.saving._save_workspace_document(path)
+
+    before = path.read_bytes()
+    with manager_context() as manager:
+        _open(manager, path)
+        assert path.read_bytes() == before
+        assert manager._workspace_state.schema_version == 8
+        store = manager._workspace_controller._workspace_store
+        with store.read_session() as file:
+            assert file.attrs["imagetool_workspace_schema_version"] == 7
+        manager.resize(manager.width() + 25, manager.height() + 25)
+        manager._mark_workspace_layout_dirty()
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        with store.read_session() as file:
+            assert file.attrs["imagetool_workspace_schema_version"] == 8
+            assert file.attrs["erlab_version"] == str(erlab.__version__)
 
 
 def test_released_duplicate_follows_its_own_parent(

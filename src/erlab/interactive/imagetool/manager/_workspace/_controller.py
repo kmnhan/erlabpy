@@ -1423,12 +1423,7 @@ class _WorkspaceController:
         *,
         manifest: Mapping[str, typing.Any],
     ) -> None:
-        payload_paths = {
-            uid: payload_path
-            for uid, _kind, payload_path in (
-                workspace_format._workspace_manifest_payload_entries(manifest)
-            )
-        }
+        payload_paths = workspace_format._workspace_manifest_payload_paths(manifest)
         for uid, node in self._manager._tool_graph.nodes.items():
             pending = node.pending_workspace_payload
             kind = node.pending_workspace_payload_kind
@@ -2269,6 +2264,28 @@ class _WorkspaceController:
         self._send_workspace_posted_events(QtCore.QEvent.Type.MetaCall)
         self._send_workspace_posted_events(QtCore.QEvent.Type.DeferredDelete)
 
+    @contextlib.contextmanager
+    def _workspace_save_context(self) -> Iterator[None]:
+        """Keep queued Qt events from replacing the document during capture."""
+        state = self._manager._workspace_state
+        document_id, path, store = state.document_id, state.path, self._workspace_store
+        previous = state.save_in_progress
+        state.save_in_progress = True
+        try:
+            yield
+            if (
+                state is not self._manager._workspace_state
+                or state.document_id != document_id
+                or state.path != path
+                or self._workspace_store is not store
+                or (store is not None and (store.closed or store.path != path))
+            ):
+                raise workspace_store.WorkspaceStoreConflictError(
+                    "The workspace changed during save"
+                )
+        finally:
+            state.save_in_progress = previous
+
     def _drain_workspace_deferred_events(self) -> None:
         self._send_workspace_posted_events(QtCore.QEvent.Type.MetaCall)
         for _ in range(3):
@@ -2440,9 +2457,10 @@ class _WorkspaceController:
         associated_fname = fname
         associated_access: _WorkspaceDocumentAccess | None = None
         if workspace_format._workspace_schema_requires_conversion(schema_version):
-            converted = self._save_legacy_workspace_as_current(
-                fname, native=native, existing_access=workspace_access
-            )
+            with self._workspace_save_context():
+                converted = self._save_legacy_workspace_as_current(
+                    fname, native=native, existing_access=workspace_access
+                )
             if converted is None:
                 self._set_workspace_path(None)
                 self._mark_workspace_structure_dirty(
@@ -2643,6 +2661,7 @@ class _WorkspaceController:
                 target_path, display=isinstance(snapshot, workspace_saving._DisplaySave)
             ),
         )
+        self._manager._workspace_state.save_in_progress = True
         previous_action_states = self._set_workspace_save_actions_enabled(False)
 
         def _finish(
@@ -2686,7 +2705,6 @@ class _WorkspaceController:
         )
         worker.signals.waiting.connect(receiver.wait)
         worker.signals.finished.connect(receiver.finish)
-        self._manager._workspace_state.save_in_progress = True
         self._background_save_worker = worker
         self._background_save_receiver = receiver
         try:
@@ -2802,11 +2820,8 @@ class _WorkspaceController:
     ) -> tuple[workspace_state._WorkspaceDirtyEvent, ...]:
         """Include signals still queued for windows in the captured edit set."""
         state = self._manager._workspace_state
-        state.save_in_progress = True
-        try:
+        with self._workspace_save_context():
             self._drain_workspace_deferred_events()
-        finally:
-            state.save_in_progress = False
         return tuple(
             event for event in state.dirty_events if event.generation > generation
         )
@@ -2847,7 +2862,8 @@ class _WorkspaceController:
             self.saving._bind_display_base(
                 None
                 if still_modified or snapshot.repair_embedded_figure_data
-                else snapshot.committed
+                else snapshot.committed,
+                graph_version=snapshot.graph_version,
             )
 
     def _finish_workspace_save_result(
@@ -3020,17 +3036,19 @@ class _WorkspaceController:
 
         origin = self._active_managed_window()
         document_id = self._manager._workspace_state.document_id
-        self._manager._status_bar.showMessage("Saving workspace...")
+        self._background_save_requested = False
         started_at = time.perf_counter()
         snapshot: workspace_saving._SaveRequest | None = None
         try:
-            snapshot_started_at = time.perf_counter()
-            snapshot = self.saving._workspace_save_snapshot(workspace_path)
-            imported_backing_snapshot = (
-                None
-                if isinstance(snapshot, workspace_saving._DisplaySave)
-                else self._imported_workspace_backing_snapshot()
-            )
+            with self._workspace_save_context():
+                self._manager._status_bar.showMessage("Saving workspace...")
+                snapshot_started_at = time.perf_counter()
+                snapshot = self.saving._workspace_save_snapshot(workspace_path)
+                imported_backing_snapshot = (
+                    None
+                    if isinstance(snapshot, workspace_saving._DisplaySave)
+                    else self._imported_workspace_backing_snapshot()
+                )
             snapshot_elapsed = time.perf_counter() - snapshot_started_at
         except Exception:
             if snapshot is not None:
@@ -3059,7 +3077,6 @@ class _WorkspaceController:
             if on_finished is not None:
                 on_finished(False)
 
-        self._background_save_requested = False
         return self._start_workspace_save_worker(
             workspace_path,
             snapshot,
@@ -3094,7 +3111,16 @@ class _WorkspaceController:
                 on_finished(False)
             return False
         origin = self._active_managed_window()
-        fname = self._workspace_save_dialog(native=native, caption="Save Workspace As")
+        try:
+            with self._workspace_save_context():
+                fname = self._workspace_save_dialog(
+                    native=native, caption="Save Workspace As"
+                )
+        except workspace_store.WorkspaceStoreConflictError as exc:
+            self._manager._show_operation_error(
+                "Error while saving workspace", str(exc)
+            )
+            fname = None
         if fname is None:
             if on_finished is not None:
                 on_finished(False)
@@ -3123,41 +3149,35 @@ class _WorkspaceController:
             )
         old_workspace_path = self._manager._workspace_state.path
         document_id = self._manager._workspace_state.document_id
-        backing_snapshot = self.loading._workspace_data_backing_snapshot()
         access: _WorkspaceDocumentAccess | None = None
         snapshot: workspace_saving._WorkspaceSaveSnapshot | None = None
         target_expected_state: workspace_storage._WorkspacePublicationState | None = (
             None
         )
         worker_path: pathlib.Path | None = None
-        self._manager._status_bar.showMessage("Saving workspace...")
         started_at = time.perf_counter()
         try:
-            access = self._workspace_document_access(fname)
-            target_expected_state = workspace_storage._workspace_publication_state(
-                access.path
-            )
-            worker_path = access.path.with_name(
-                f".{access.path.name}.tmp-{uuid.uuid4().hex}"
-            )
-            self._drain_workspace_deferred_events()
-            self._discard_unreachable_provenance_revisions()
-            generation = self._manager._workspace_state.dirty_generation
-            self._manager._workspace_state.saving_depth += 1
-            try:
+            with self._workspace_save_context():
+                self._manager._status_bar.showMessage("Saving workspace...")
+                backing_snapshot = self.loading._workspace_data_backing_snapshot()
+                access = self._workspace_document_access(fname)
+                target_expected_state = workspace_storage._workspace_publication_state(
+                    access.path
+                )
+                worker_path = access.path.with_name(
+                    f".{access.path.name}.tmp-{uuid.uuid4().hex}"
+                )
                 snapshot_started_at = time.perf_counter()
-                snapshot = self.saving._workspace_generation_save_snapshot(
-                    generation,
-                    fname=worker_path,
-                    defer_figure_repairs=True,
+                # A fresh path cannot reuse this document's display table.
+                snapshot = typing.cast(
+                    "workspace_saving._WorkspaceSaveSnapshot",
+                    self.saving._workspace_save_snapshot(worker_path),
                 )
                 # Successful Save As adopts this directory with the new path.
                 snapshot.generation_plan.manifest["loader_state"][
                     "recent_directory"
                 ] = str(access.path.parent)
                 snapshot_elapsed = time.perf_counter() - snapshot_started_at
-            finally:
-                self._manager._workspace_state.saving_depth -= 1
         except Exception:
             if snapshot is not None:
                 snapshot.close()
@@ -3384,37 +3404,38 @@ class _WorkspaceController:
             )
             return False
         serialized_reader_pins = store.serialized_reader_pin_snapshot()
-        if (
-            not serialized_reader_pins.empty
-            and not self._confirm_compaction_with_exported_readers(
-                origin or self._manager
-            )
-        ):
-            self._restore_focus_after_workspace_save(origin)
-            return False
         try:
-            with erlab.interactive.utils.wait_dialog(
-                origin or self._manager, "Compacting workspace..."
-            ):
-                self.saving._close_workspace_idle_readers(workspace_path)
+            with self._workspace_save_context():
                 if (
-                    self._manager.is_workspace_modified
-                    or self._manager._workspace_state.schema_version
-                    < workspace_format._current_workspace_schema_version()
+                    not serialized_reader_pins.empty
+                    and not self._confirm_compaction_with_exported_readers(
+                        origin or self._manager
+                    )
                 ):
-                    self.saving._save_workspace_document(
-                        workspace_path,
-                        mark_clean=False,
-                    )
-                if store.leased_legacy_group_paths:
-                    workspace_storage._rebind_equivalent_legacy_readers(
+                    self._restore_focus_after_workspace_save(origin)
+                    return False
+                with erlab.interactive.utils.wait_dialog(
+                    origin or self._manager, "Compacting workspace..."
+                ):
+                    self.saving._close_workspace_idle_readers(workspace_path)
+                    if (
+                        self._manager.is_workspace_modified
+                        or self._manager._workspace_state.schema_version
+                        < workspace_format._current_workspace_schema_version()
+                    ):
+                        self.saving._save_workspace_document(
+                            workspace_path,
+                            mark_clean=False,
+                        )
+                    if store.leased_legacy_group_paths:
+                        workspace_storage._rebind_equivalent_legacy_readers(
+                            store,
+                            store.current_generation().manifest,
+                        )
+                    workspace_storage._compact_workspace_store(
                         store,
-                        store.current_generation().manifest,
+                        discard_serialized_reader_pins=serialized_reader_pins,
                     )
-                workspace_storage._compact_workspace_store(
-                    store,
-                    discard_serialized_reader_pins=serialized_reader_pins,
-                )
             store.release_serialized_reader_pins(serialized_reader_pins)
             self.saving._bind_display_base(None)
             self._manager._status_bar.showMessage("Workspace compacted", 5000)

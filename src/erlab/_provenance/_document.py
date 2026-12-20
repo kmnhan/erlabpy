@@ -17,6 +17,7 @@ from erlab._provenance._graph import (
     _Publication,
     _StoredRevision,
     recorded_ancestry,
+    recorded_display,
 )
 from erlab._provenance._model import (
     FileReplayCall,
@@ -93,11 +94,6 @@ class _Recipe(_Record):
     )
 
 
-class _Filter(_Record):
-    operation: _Operation
-    dims: tuple[ProvenanceHashable, ...]
-
-
 class _RecordedRevision(_Record):
     """One accepted result. A repeat of an operand is a distinct input slot."""
 
@@ -146,7 +142,9 @@ class _RecordedRevision(_Record):
 class _Revision(_RecordedRevision):
     producer_id: _Id
     recipe: pydantic.NonNegativeInt | None
-    view: _Filter | None = None
+    display_layout: (
+        tuple[ProvenanceHashable, ...] | typing.Literal["transposed"] | None
+    ) = pydantic.Field(default=None, exclude_if=lambda layout: layout is None)
     # An imported standalone result has values, but its inputs can be
     # historical references without arrays in this workspace.
     checkpointed: bool
@@ -156,8 +154,7 @@ class _Calculations:
     """Share captured settings between results and future recipes."""
 
     def __init__(self) -> None:
-        # A document can be edited after capture. Copy a shared setting once,
-        # including filters that also appear as recorded calculations.
+        # A document can be edited after capture. Copy a shared setting once.
         self.memo: dict[int, typing.Any] = {}
         self.values: list[_Call | _Load] = []
         self.indices: dict[tuple[int, ExecutionSettings | FileSource], int] = {}
@@ -662,11 +659,39 @@ class GraphDocument(_Record):
                 selected is None or index in selected
             ):
                 yield f"calculations/{index}", calculation.operation
-        if selected is not None:
-            return
-        for key, revision in self.revisions.items():
-            if revision.view is not None:
-                yield f"revisions/{key}/filter", revision.view.operation
+
+    def filtered_checkpoint_id(self, uid: str) -> str | None:
+        """Locate the displayed values that differ from the saved window source."""
+        entry = self.entries.get(uid)
+        if entry is None or entry.displayed == entry.source:
+            return None
+        return entry.displayed
+
+    def display_filter(self, uid: str) -> DisplayFilter | None:
+        """Read the accepted display while the Manager is still opening windows."""
+        displayed = self.filtered_checkpoint_id(uid)
+        if displayed is None:
+            return None
+
+        def application(key: str) -> Application | None:
+            row = self.revisions[key]
+            if row.calculation is None or row.recipe is None:
+                return None
+            call = self.calculations[row.calculation]
+            if (
+                not isinstance(call, _Call)
+                or self.recipes[row.recipe].calculation != row.calculation
+            ):
+                return None
+            return row.application(call)
+
+        layout = self.revisions[displayed].display_layout
+        if layout is None:
+            raise ValueError("Missing workspace display filter layout")
+        steps = recorded_display(displayed, layout, application)
+        if steps[0].inputs[0][1] != self.entries[uid].source:
+            raise ValueError("Invalid workspace display filter source")
+        return DisplayFilter.from_steps(layout, steps)
 
     @classmethod
     def capture(cls, graph: ProvenanceGraph) -> typing.Self:
@@ -716,19 +741,13 @@ class GraphDocument(_Record):
         revisions = {}
         for key in sorted(graph.workspace_revision_ids):
             stored = graph._revisions[key]
-            view = stored.display_filter
             revisions[key] = _Revision.capture(
                 stored.record,
                 calls,
                 producer_id=stored.producer_id,
                 recipe=recipe(stored.recipe),
                 checkpointed=stored.record.checkpointed,
-                view=None
-                if view is None
-                else _Filter(
-                    operation=copy.deepcopy(view.operation, calls.memo),
-                    dims=view.input_dims,
-                ),
+                display_layout=stored.display_layout,
             )
         return cls(
             calculations=calls.values,
@@ -871,8 +890,9 @@ class GraphDocument(_Record):
             ):
                 raise ValueError("Workspace file version refers to a different path")
             checkpointed = saved_revision.checkpointed
-            view = saved_revision.view
-            if view is not None and not isinstance(producer, Application):
+            if saved_revision.display_layout is not None and not isinstance(
+                producer, Application
+            ):
                 raise ValueError(
                     "A workspace display filter needs a recorded calculation"
                 )
@@ -882,13 +902,7 @@ class GraphDocument(_Record):
                 stored_recipe,
                 checkpoint if checkpointed else None,
                 (),
-                None
-                if view is None
-                else DisplayFilter(
-                    copy.deepcopy(view.operation, memo),
-                    view.dims,
-                    typing.cast("Application", producer).execution,
-                ),
+                saved_revision.display_layout,
             )
             parents = {revision(v) for _, v in saved_revision.operands}
             if stored_recipe is not None:
@@ -911,14 +925,6 @@ class GraphDocument(_Record):
             records[key].parents = tuple(records[p] for p in dependencies[key])
         staged._revisions.update(records)
 
-        required = {
-            key for key, record in records.items() if record.record.checkpointed
-        }
-        for old in self.entries.keys() & open_entries.keys():
-            required.update(
-                revision(key)
-                for key in (self.entries[old].source, self.entries[old].displayed)
-            )
         for owner, inputs in owners.items():
             pending = {
                 key: staged._hold_visible(key, checkpoint)
@@ -927,11 +933,6 @@ class GraphDocument(_Record):
             }
             if pending:
                 staged._readers[owner] = pending
-                required.update(pending)
-        if missing := required - checkpoint_ids:
-            raise ValueError(
-                f"Workspace is missing graph checkpoints: {sorted(missing)}"
-            )
         for old, roles in self.closed.items():
             if not roles or ("source" in roles) != ("displayed" in roles):
                 raise ValueError("Missing workspace data role for a closed window")
@@ -940,6 +941,7 @@ class GraphDocument(_Record):
             }
         update = _Publication(staged)
         for old, saved_entry in self.entries.items():
+            self.display_filter(old)
             uid = uid_map[old]
             source, shown = (
                 revision(saved_entry.source),
@@ -975,18 +977,11 @@ class GraphDocument(_Record):
             if saved_entry.stale:
                 update.stale.add(uid)
         update.commit()
-        for entry in staged._entries.values():
-            key = entry.revision_id
-            while key != entry.source_revision_id:
-                display = records[key]
-                producer = display.record.producer
-                if (
-                    not isinstance(producer, Application)
-                    or len(producer.inputs) != 1
-                    or not isinstance(display.recipe, Recipe)
-                ):
-                    raise ValueError("Invalid workspace display filter revisions")
-                key = producer.inputs[0][1]
+        # Use the writer's rules for open windows, saved inputs and readers.
+        if missing := set(staged._checkpoint_ids_for(records)) - checkpoint_ids:
+            raise ValueError(
+                f"Workspace is missing graph checkpoints: {sorted(missing)}"
+            )
         # Resolve every selector before pruning the outputs of a closed tool.
         sources = staged._check_recipes(
             {uid: entry.recipe for uid, entry in staged._entries.items()}

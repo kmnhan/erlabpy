@@ -19,7 +19,6 @@ from dataclasses import dataclass
 import numpy as np
 from qtpy import QtCore
 
-import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._file_copy as workspace_file_copy
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
@@ -450,22 +449,20 @@ def _write_workspace_generation(
     encoded = target_store.encode_manifest(plan.manifest)
     with target_store.write_lock, target_store.read_session() as h5_file:
         target_store.require_current_path()
-        saved_version = h5_file.attrs.get("erlab_version")
-        if isinstance(saved_version, bytes):
-            saved_version = saved_version.decode("utf-8")
         if (
             target_store.workspace_id is not None
-            and workspace_format._workspace_schema_version_from_attrs(h5_file.attrs)
-            == plan.manifest.get(
-                "schema_version", workspace_format._current_workspace_schema_version()
+            and target_store.format_attrs_match(
+                h5_file,
+                plan.manifest.get(
+                    "schema_version",
+                    workspace_format._current_workspace_schema_version(),
+                ),
             )
-            and saved_version == str(erlab.__version__)
             and (saved := target_store.matching_generation(h5_file, encoded))
             is not None
-            and all(
-                target_store.object_path(item.object_id) in h5_file
-                for item in plan.objects
-            )
+            and set(
+                h5_file.get(_persistence_constants.WORKSPACE_OBJECTS_GROUP, ())
+            ).issuperset(item.object_id for item in plan.objects)
             and all(item.target_path in h5_file for item in plan.preserved_groups)
         ):
             target_store.rebind_legacy_readers(dict(plan.legacy_reader_rebindings))
@@ -483,6 +480,13 @@ def _write_workspace_generation(
         try:
             with target_store.lock:
                 target_store.require_current_path()
+                # Enumerate the immutable groups once. A path lookup for every
+                # unchanged checkpoint is expensive on large saves.
+                existing = set(
+                    target_store.h5_file.get(
+                        _persistence_constants.WORKSPACE_OBJECTS_GROUP, ()
+                    )
+                )
                 legacy_object_links = {
                     object_id: legacy_path
                     for legacy_path, object_id in plan.legacy_object_links
@@ -503,9 +507,9 @@ def _write_workspace_generation(
                 )
             for item in plan.objects:
                 target_path = target_store.object_path(item.object_id)
-                with target_store.lock:
-                    if target_path.strip("/") in target_store.h5_file:
-                        continue
+                if item.object_id in existing:
+                    continue
+                existing.add(item.object_id)
                 legacy_path = legacy_object_links.get(item.object_id)
                 if legacy_path is not None:
                     if _link_workspace_group(
@@ -578,15 +582,15 @@ def _write_workspace_generation(
             target_store.rebind_legacy_readers(dict(plan.legacy_reader_rebindings))
         except Exception:
             with contextlib.suppress(Exception), target_store.lock:
-                for group_path in created_legacy_links:
-                    workspace_arrays._delete_h5_path(
-                        target_store.h5_file,
-                        group_path,
-                    )
                 referenced_object_ids: set[str] = set()
                 for generation in target_store.generations():
                     referenced_object_ids.update(
                         target_store.manifest_object_ids(generation.manifest)
+                    )
+                for group_path in created_legacy_links:
+                    workspace_arrays._delete_h5_path(
+                        target_store.h5_file,
+                        group_path,
                     )
                 for object_id in created_object_ids:
                     if object_id not in referenced_object_ids:

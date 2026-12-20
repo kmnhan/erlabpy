@@ -21,7 +21,7 @@ import xarray as xr
 from qtpy import QtCore
 
 import erlab
-from erlab._provenance._model import compose_display_provenance, full_data
+from erlab._provenance._model import full_data
 from erlab._provenance._operations import ExtensionRoutineOperation
 from erlab._provenance._settings import ExecutionSettings
 from erlab.extensions import (
@@ -1514,11 +1514,7 @@ class _ExtensionExecutionController(QtCore.QObject):
             parameters=result.job.parameters,
             execution_options=result.job.settings.as_dict(),
         )
-        provenance = compose_display_provenance(
-            node.displayed_provenance_spec,
-            full_data(operation),
-            parent_data=result.job.input_data,
-        )
+        provenance = node.derive_provenance(full_data(operation), result.job.input_data)
         tool = ImageTool(
             result.output,
             options_model=self._manager.effective_interactive_options,

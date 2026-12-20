@@ -338,30 +338,40 @@ def test_manager_figure_source_refresh_after_imagetool_rename(
         original_displayed_record = revisions.get(displayed_revision)
         expected_displayed = original_displayed.rename("renamed")
 
-        manager.rename_imagetool(0, "renamed")
+        # A reader of the old display must see the same values across Refresh.
+        with revisions.retain((source_revision, displayed_revision)):
+            manager.rename_imagetool(0, "renamed")
 
-        assert manager._figure_workflows._refresh_figure_source(
-            figure_uid, figure_source.name
-        )
-        xr.testing.assert_identical(
-            figure_tool.source_data()[figure_source.name], expected_displayed
-        )
-        for role, previous_revision, expected in (
-            ("source", source_revision, data.rename("renamed")),
-            ("displayed", displayed_revision, expected_displayed),
-        ):
-            revision_id = node.revision_id_for_role(role)
-            assert revision_id != previous_revision
-            revisions.bind(revision_id, node.provenance_for_role(role))
-            xr.testing.assert_identical(revisions.resolve_data(revision_id), expected)
-        assert revisions.get(source_revision) == original_source_record
-        assert revisions.get(displayed_revision) == original_displayed_record
-        xr.testing.assert_identical(
-            revisions.resolve_data(source_revision), original_source
-        )
-        xr.testing.assert_identical(
-            revisions.resolve_data(displayed_revision), original_displayed
-        )
+            assert manager._figure_workflows._refresh_figure_source(
+                figure_uid, figure_source.name
+            )
+            xr.testing.assert_identical(
+                figure_tool.source_data()[figure_source.name], expected_displayed
+            )
+            for role, previous_revision, expected in (
+                ("source", source_revision, data.rename("renamed")),
+                ("displayed", displayed_revision, expected_displayed),
+            ):
+                revision_id = node.revision_id_for_role(role)
+                assert revision_id != previous_revision
+                captured = manager._script_input_for_node(node, data_role=role)
+                assert captured.revision_id == revision_id
+                if filtered:
+                    assert captured.provenance_spec is None
+                    xr.testing.assert_identical(
+                        manager._operations.graph.data(revision_id), expected
+                    )
+                xr.testing.assert_identical(
+                    revisions.resolve_data(revision_id), expected
+                )
+            assert revisions.get(source_revision) == original_source_record
+            assert revisions.get(displayed_revision) == original_displayed_record
+            xr.testing.assert_identical(
+                revisions.resolve_data(source_revision), original_source
+            )
+            xr.testing.assert_identical(
+                revisions.resolve_data(displayed_revision), original_displayed
+            )
 
         workspace_path = tmp_path / "renamed.itws"
         manager._workspace_controller.saving._save_workspace_document(workspace_path)

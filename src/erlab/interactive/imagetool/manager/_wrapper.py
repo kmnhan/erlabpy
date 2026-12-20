@@ -76,7 +76,6 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.slicer import ArraySlicer
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
-    from erlab.interactive.imagetool.viewer_state import ImageSlicerState
     from erlab.interactive.utils import ToolWindow, _ToolInputState
 
 
@@ -271,21 +270,6 @@ class _MetadataField:
     monospace: bool = False
     wrap: bool = False
     details: _LoadSourceDetails | None = None
-
-
-@dataclass(frozen=True)
-class _NodePersistenceView:
-    data: xr.DataArray | None
-    state: ImageSlicerState | None
-    provenance_spec: ToolProvenanceSpec | None
-    replay_source_data: xr.DataArray | None
-    source_spec: ToolProvenanceSpec | None
-    source_binding: ImageToolSelectionSourceBinding | None
-    output_id: str | None
-    source_state: typing.Literal["fresh", "stale", "unavailable"]
-    source_auto_update: bool
-    data_backing: typing.Literal["dask", "file_lazy", "memory"] | None
-    source_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1315,7 +1299,7 @@ class _ManagedWindowNode(QtCore.QObject):
             _append_unique_path(paths, self.slicer_area._file_path)
         key = self.manager._operations.current_history(self)
         for path in self.manager._provenance_revisions.file_paths(
-            key or self.displayed_provenance_spec
+            key or self.provenance_spec
         ):
             _append_unique_path(paths, path)
         return tuple(paths)
@@ -2040,18 +2024,36 @@ class _ManagedWindowNode(QtCore.QObject):
     def displayed_provenance_spec(
         self,
     ) -> ToolProvenanceSpec | None:
-        if self.imagetool is not None:
+        if self.is_imagetool:
             operations = self.manager._operations
-            if (
-                (key := operations.current_history(self)) is not None
-                and operations.graph.has_producer(
-                    operations.graph.source_revision(self.uid)
-                )
-                and (spec := operations.revisions.recorded_spec(key)) is not None
-            ):
-                return spec
-            return self.slicer_area.displayed_provenance_spec(self.provenance_spec)
+            if (key := operations.current_history(self)) is not None:
+                return operations.revisions.recorded_spec(key)
+            if self.imagetool is not None:
+                return self.slicer_area.displayed_provenance_spec(self.provenance_spec)
         return self.provenance_spec
+
+    def derive_provenance(
+        self, source: ToolProvenanceSpec, parent_data: xr.DataArray
+    ) -> ToolProvenanceSpec | None:
+        """Bind a child selection to the exact display it read."""
+        operations = self.manager._operations
+        key = operations.current_history(self)
+        if key is None:
+            parent = self.displayed_provenance_spec
+        else:
+            # The child owns the selection. Its live binding controls refresh.
+            name = operations.output_name(self.uid)
+            parent = script(
+                start_label="Start from parent data",
+                active_name=name,
+                root_input=ScriptInput(
+                    name=name,
+                    follow_source=False,
+                    revision_id=key,
+                    resolved_revision_id=key,
+                ),
+            )
+        return compose_display_provenance(parent, source, parent_data=parent_data)
 
     @property
     def passive_displayed_provenance_spec(
@@ -2100,48 +2102,6 @@ class _ManagedWindowNode(QtCore.QObject):
         else:
             data_backing = "memory"
         return data_backing, workspace_arrays.dataarray_source_paths(data)
-
-    def persistence_view(
-        self, *, materialize_pending: bool = True
-    ) -> _NodePersistenceView:
-        """Return the only manager persistence/clone view for this node."""
-        if materialize_pending and not self.materialize_pending_workspace_payload():
-            raise ValueError(
-                "Could not read this node's saved data from the workspace file."
-            )
-        provenance_spec = self.persistence_provenance_spec
-        replay_source_data = (
-            None if provenance_spec is None else self.replay_source_data
-        )
-        if self.imagetool is None:
-            return _NodePersistenceView(
-                data=None,
-                state=None,
-                provenance_spec=provenance_spec,
-                replay_source_data=replay_source_data,
-                source_spec=self.source_spec,
-                source_binding=self.source_binding,
-                output_id=self.output_id,
-                source_state=self.source_state,
-                source_auto_update=self.source_auto_update,
-                data_backing=None,
-            )
-
-        data, state = self.slicer_area.persistence_data_and_state()
-        data_backing, source_paths = self.persistence_data_backing()
-        return _NodePersistenceView(
-            data=data,
-            state=state,
-            provenance_spec=provenance_spec,
-            replay_source_data=replay_source_data,
-            source_spec=self.source_spec,
-            source_binding=self.source_binding,
-            output_id=self.output_id,
-            source_state=self.source_state,
-            source_auto_update=self.source_auto_update,
-            data_backing=data_backing,
-            source_paths=source_paths,
-        )
 
     @property
     def snapshot_token(self) -> str:
@@ -2277,14 +2237,17 @@ class _ManagedWindowNode(QtCore.QObject):
         rollback: contextlib.ExitStack | None = None,
     ) -> str:
         """Capture an exact input independently of this window's lifetime."""
+        if not graph_owned and self.is_imagetool:
+            self.manager._operations.observe_source(self, capture_delayed=True)
         token = self.snapshot_token_for_role(data_role)
         cached = self._revision_ids_by_role.get(data_role)
         if cached is not None and cached[0] == token:
             return cached[1]
+        view = self.recorded_display_filter if data_role == "displayed" else None
         if (
             data_role == "displayed"
             and token == self.source_snapshot_token
-            and self.recorded_display_filter is None
+            and view is None
         ):
             source = self._revision_ids_by_role.get("source")
             if source is not None and source[0] == token:
@@ -2309,7 +2272,12 @@ class _ManagedWindowNode(QtCore.QObject):
                 )
                 if normalized != base_spec:
                     self.set_displayed_provenance(normalized, advance_snapshot=False)
-            spec = self.provenance_for_role(data_role)
+            # The graph will bind this display directly to its source.
+            spec = (
+                None
+                if graph_owned and view is not None
+                else self.provenance_for_role(data_role)
+            )
             area = self.slicer_area if self.imagetool is not None else None
             backing = None
             if (
@@ -2319,12 +2287,7 @@ class _ManagedWindowNode(QtCore.QObject):
             ):
                 backing = area._file_input.backing
             delayed = area is not None and area._has_delayed_acquisition
-            if (
-                delayed
-                and data_role == "displayed"
-                and self.recorded_display_filter is not None
-                and self.current_revision_id is None
-            ):
+            if delayed and view is not None and self.current_revision_id is None:
                 # A filter may already be active when the window first enters
                 # a calculation. Resolve its source before taking the display.
                 self.revision_id_for_role(
@@ -2356,11 +2319,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 )
             # The first capture of an unversioned delayed scan has already
             # evaluated the acquisition. Keep the same frame in the window.
-            if (
-                delayed
-                and area is not None
-                and (data_role == "source" or self.recorded_display_filter is None)
-            ):
+            if delayed and area is not None and view is None:
                 area._adopt_source_checkpoint(
                     self.manager._provenance_revisions._captured_data(revision_id)
                 )
@@ -2400,7 +2359,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if self.imagetool is None:
             return self.current_source_data()
         if data_role == "source":
-            data, _state = self.slicer_area.persistence_data_and_state()
+            data = self.slicer_area._persistence_data()
         else:
             data = self.slicer_area.displayed_data
         return self._finalize_script_input_data(data)
@@ -2441,14 +2400,14 @@ class _ManagedWindowNode(QtCore.QObject):
                 return None
             if self.imagetool is None:
                 return None
-            data, _state = self.slicer_area.persistence_data_and_state()
+            data = self.slicer_area._persistence_data()
             return self._finalize_script_input_data(data)
         if self.displayed_provenance_spec is None:
             return self.current_public_data()
         if self.provenance_spec is None and self.imagetool is not None:
             # An accepted display filter contributes transient displayed provenance,
             # but persistence still retains the unfiltered source needed for replay.
-            data, _state = self.slicer_area.persistence_data_and_state()
+            data = self.slicer_area._persistence_data()
             return self._finalize_script_input_data(data)
         return None
 
@@ -2821,11 +2780,7 @@ class _ManagedWindowNode(QtCore.QObject):
             parent_data = parent.current_source_data()
             source_spec = self._materialized_source_spec(parent_data)
             self.set_displayed_provenance(
-                compose_display_provenance(
-                    parent.displayed_provenance_spec,
-                    source_spec,
-                    parent_data=parent_data,
-                )
+                parent.derive_provenance(source_spec, parent_data)
             )
         self._set_source_state(state if self.has_source_binding else "fresh")
         self.manager._mark_node_state_dirty(self.uid)
@@ -3638,10 +3593,8 @@ class _ManagedWindowNode(QtCore.QObject):
                         parent_data,
                         reason="refresh this ImageTool from its parent",
                     )
-                    provenance_spec = compose_display_provenance(
-                        self.manager._parent_node(self).displayed_provenance_spec,
-                        source_spec,
-                        parent_data=parent_data,
+                    provenance_spec = self.manager._parent_node(self).derive_provenance(
+                        source_spec, parent_data
                     )
                 publication.require_current_for_publication()
                 self._replace_imagetool_data(
@@ -3705,10 +3658,8 @@ class _ManagedWindowNode(QtCore.QObject):
                         parent_data,
                         reason="refresh this ImageTool from its parent",
                     )
-                    provenance_spec = compose_display_provenance(
-                        self.manager._parent_node(self).displayed_provenance_spec,
-                        source_spec,
-                        parent_data=parent_data,
+                    provenance_spec = self.manager._parent_node(self).derive_provenance(
+                        source_spec, parent_data
                     )
             except Exception:
                 self._set_source_state("unavailable")

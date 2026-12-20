@@ -850,6 +850,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     @property
     def state(self) -> ImageSlicerState:
+        return self._slicer_state(include_filter=True)
+
+    @state.setter
+    def state(self, state: ImageSlicerState) -> None:
+        self._set_state(state)
+
+    def _slicer_state(self, *, include_filter: bool) -> ImageSlicerState:
         load_func = self._load_func
         if load_func is not None:
             fn = load_func[0]
@@ -876,7 +883,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             "controls_visible": self.controls_visible,
             "plotitem_states": [p._serializable_state for p in self.axes],
         }
-        if (view := self._recorded_filter) is not None:
+        if include_filter and (view := self._recorded_filter) is not None:
             state["filter_operation"] = view.operation.model_dump(mode="json")
             state["filter_execution"] = view.execution.as_dict()
             state["filter_input_dims"] = TransposeOperation(
@@ -884,10 +891,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
             ).model_dump(mode="json")["dims"]
         return state
 
-    @state.setter
-    def state(self, state: ImageSlicerState) -> None:
+    def _set_state(
+        self, state: ImageSlicerState, *, display_filter: DisplayFilter | None = None
+    ) -> None:
         with self.history_suppressed(), self.link_sync_suppressed():
-            self._restore_state(state)
+            self._restore_state(state, display_filter=display_filter)
 
     @contextlib.contextmanager
     def _workspace_load_stage(self, name: str) -> Iterator[None]:
@@ -906,6 +914,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         state: ImageSlicerState,
         *,
         emit_filter_edited: bool = False,
+        display_filter: DisplayFilter | None = None,
     ) -> None:
         previous_dims = self._rendered_data.dims
         logger.debug("Restoring state...")
@@ -973,12 +982,17 @@ class ImageSlicerArea(QtWidgets.QWidget):
             logger.debug("Restored file path")
 
         with self._workspace_load_stage("imagetool state restore: filter"):
-            self._restore_filter_operation_from_state(
-                state.get("filter_operation", None),
-                input_dims=state.get("filter_input_dims"),
-                options=state.get("filter_execution"),
-                emit_edited=emit_filter_edited,
-            )
+            if display_filter is not None:
+                self._apply_recorded_filter(
+                    display_filter, update=False, emit_edited=False, preview=False
+                )
+            else:
+                self._restore_filter_operation_from_state(
+                    state.get("filter_operation"),
+                    input_dims=state.get("filter_input_dims"),
+                    options=state.get("filter_execution"),
+                    emit_edited=emit_filter_edited,
+                )
             logger.debug("Restored filter operation")
 
         with self._workspace_load_stage("imagetool state restore: color"):
@@ -1452,10 +1466,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._accepted_filter_revision += 1
             self.sigDisplayedProvenanceChanged.emit()
 
+    def _persistence_data(self) -> xr.DataArray:
+        source = self._data_aligned_to_dims(self._data, tuple(self._rendered_data.dims))
+        return self._public_data(self._restore_public_source_layout(source))
+
     def persistence_data_and_state(self) -> tuple[xr.DataArray, ImageSlicerState]:
         """Return public source data in the saved slicer layout and its state."""
-        source = self._data_aligned_to_dims(self._data, tuple(self._rendered_data.dims))
-        return self._public_data(self._restore_public_source_layout(source)), self.state
+        return self._persistence_data(), self.state
 
     def displayed_live_source_spec(
         self,
@@ -1633,7 +1650,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         ):
             return
         if view is None:
-            self.apply_filter_operation(None, update=False, emit_edited=emit_edited)
+            self._apply_filter_func(
+                None, update=False, accept=True, emit_edited=emit_edited
+            )
         else:
             self._apply_recorded_filter(
                 view, update=False, emit_edited=emit_edited, preview=False
@@ -3614,13 +3633,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         base_spec: ToolProvenanceSpec | None = None,
     ) -> ToolProvenanceSpec | None:
         """Return provenance for the currently displayed data values."""
-        return self._filter_provenance_spec(base_spec, self._recorded_filter)
-
-    def _filter_provenance_spec(
-        self, base_spec: ToolProvenanceSpec | None, view: DisplayFilter | None
-    ) -> ToolProvenanceSpec | None:
         if base_spec is None:
             base_spec = self.provenance_spec
+        view = self._recorded_filter
         if view is None:
             return base_spec
         steps = view.steps(self._public_source_dims_for_current_layout())
@@ -3755,8 +3770,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
         operation: ToolProvenanceOperation | DisplayFilter | None,
         *,
         reuse_preview: bool = False,
+        update: bool = True,
+        emit_edited: bool = True,
     ) -> None:
-        """Accept a dialog result or reset the view in a single undo step."""
+        """Accept a filter or reset the view in a single undo step."""
         view = None
         result = None
         if operation is not None:
@@ -3774,7 +3791,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         elif self._recorded_filter is None:
             # Deselecting all axes after a preview leaves the source current.
             if self._applied_func is not None:
-                self._apply_filter_func(None)
+                self._apply_filter_func(None, update=update)
             return
 
         manager = self._manager_instance if self._in_manager else None
@@ -3782,16 +3799,22 @@ class ImageSlicerArea(QtWidgets.QWidget):
             manager is not None
             and (node := manager.node_from_slicer_area(self)) is not None
         ):
-            with manager._operations.display_filters() as install:
+            with manager._operations.display_filters(
+                update=update, emit_edited=emit_edited
+            ) as install:
                 install(node, view, result)
             return
-        with self._stage_display_filter(view, result):
+        with self._stage_display_filter(view, result, update=update):
             pass
-        self._notify_filter_change(accepted=True, edited=True)
+        self._notify_filter_change(accepted=True, edited=emit_edited)
 
     @contextlib.contextmanager
     def _stage_display_filter(
-        self, view: DisplayFilter | None, result: xr.DataArray | None
+        self,
+        view: DisplayFilter | None,
+        result: xr.DataArray | None,
+        *,
+        update: bool = True,
     ) -> Iterator[None]:
         """Stage the rendered filter and undo entry without notifying other windows."""
         if view is not None and result is None:
@@ -3810,9 +3833,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         undo, redo = self._prev_states.copy(), self._next_states.copy()
         try:
             if view is None:
-                self._apply_filter_func(None)
+                self._apply_filter_func(None, update=update)
             elif result is not None:
-                self._apply_filter_result(result, view.apply, view=view)
+                self._apply_filter_result(result, view.apply, view=view, update=update)
             with QtCore.QSignalBlocker(self):
                 self.record_history_mutation(
                     None,
@@ -3843,6 +3866,14 @@ class ImageSlicerArea(QtWidgets.QWidget):
         preview: bool = False,
     ) -> None:
         """Apply an operation-backed reversible display filter."""
+        # Frozen operations can contain caller-owned mappings. The rendered
+        # values and the accepted calculation must use the same arguments.
+        operation = copy.deepcopy(operation)
+        if not preview and self._in_manager:
+            self._accept_display_filter(
+                operation, update=update, emit_edited=emit_edited
+            )
+            return
         if operation is None:
             self._apply_filter_func(
                 None,
@@ -3851,15 +3882,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 emit_edited=emit_edited,
             )
             return
-        if (
-            not preview
-            and self._in_manager
-            and self._has_delayed_acquisition
-            and (manager := self._manager_instance) is not None
-            and (node := manager.node_from_slicer_area(self)) is not None
-        ):
-            # A programmatic filter can render the first frame immediately.
-            manager._operations.observe(node)
         self._apply_recorded_filter(
             DisplayFilter(operation, self._data.dims),
             update=update,
@@ -4551,7 +4573,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             ]:
                 script_input = widget.script_inputs[0]
                 if script_input.data_role == "source":
-                    parent_data, _state = self.persistence_data_and_state()
+                    parent_data = self._persistence_data()
                     parent_provenance = self.provenance_spec
                 else:
                     parent_data = self.displayed_data

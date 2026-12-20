@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import typing
 from collections import Counter
 from graphlib import CycleError, TopologicalSorter
@@ -17,7 +18,7 @@ from erlab.interactive.imagetool._provenance._trust import (
     provenance_requires_code_trust,
 )
 from erlab.interactive.imagetool.manager._revisions import _imported_input_labels
-from erlab.interactive.imagetool.manager._workspace import _revisions
+from erlab.interactive.imagetool.manager._workspace import _format, _revisions
 from erlab.interactive.imagetool.manager._workspace._pending import (
     _PendingWorkspacePayloads,
 )
@@ -139,26 +140,16 @@ def _known_revisions(
 
 
 def _eligible_window(node: _ManagedWindowNode) -> bool:
-    if not node.is_imagetool or node.output_id is not None:
+    if node.output_id is not None:
         return False
     # A stored program keeps its original owner and approval path. A child
     # may also have generated Python describing a separate parent selection.
     spec = node.provenance_spec
-    if (
+    return not (
         node.source_spec is None
         and spec is not None
         and spec.kind == "script"
         and spec.seed_code is not None
-    ):
-        return False
-    if node.pending_workspace_memory_payload is None:
-        return node.recorded_display_filter is None
-    attrs = node.pending_workspace_payload_attrs
-    # Do not open unrelated hidden arrays or decode their filter operations.
-    return (
-        attrs is not None
-        and _PendingWorkspacePayloads._saved_display_filter(attrs.get("itool_state"))[0]
-        is None
     )
 
 
@@ -274,7 +265,28 @@ def recover_legacy_graph(
     payloads: Mapping[str, _revisions.LegacyPayload],
 ) -> None:
     """Recover only calculations whose original inputs can be identified."""
-    nodes = {node.uid: node for node in incoming if _eligible_window(node)}
+    nodes = {}
+    for node in incoming:
+        if not node.is_imagetool:
+            continue
+        if node.pending_workspace_memory_payload is not None:
+            pending = _PendingWorkspacePayloads._pending_workspace_state(node)
+            if pending is None:
+                continue
+            attrs, state = pending
+            if state.get("filter_operation") is not None:
+                # Capture both arrays before discarding the released settings.
+                operations.observe(node)
+                for key in _format._FILTER_FIELDS:
+                    state.pop(key, None)
+                attrs["itool_state"] = json.dumps(state)
+                node.update_pending_workspace_payload_attrs(attrs)
+                continue
+        elif node.recorded_display_filter is not None:
+            operations.observe(node)
+            continue
+        if _eligible_window(node):
+            nodes[node.uid] = node
     graph = LegacyGraph()
     revisions = _WindowRevisions(nodes, operations.revisions, payloads)
 

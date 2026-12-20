@@ -25,7 +25,6 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
-    compose_display_provenance,
     compose_full_provenance,
     full_data,
 )
@@ -413,8 +412,7 @@ class _ActionsController:
         childtools = dict(node._childtools)
         created_time = node.created_time
         recent_geometry = node._recent_geometry
-        persistence = node.persistence_view()
-        provenance_spec = persistence.provenance_spec
+        provenance_spec = node.persistence_provenance_spec
         snapshot_token = node.snapshot_token
         source_snapshot_token = node.source_snapshot_token
         current_revision_id = node.current_revision_id
@@ -891,6 +889,7 @@ class _ActionsController:
             raise _DuplicateMaterializationError(
                 f"Could not materialize {node.display_text!r} for duplication"
             )
+        self._manager._operations.observe_source(node, capture_delayed=True)
         for child_uid in tuple(node._childtool_indices):
             self._materialize_duplicate_subtree(child_uid)
 
@@ -950,22 +949,30 @@ class _ActionsController:
         new_target: int | str | None = None
         try:
             if node.is_imagetool:
-                persistence = node.persistence_view()
+                graph = self._manager._operations.graph
+                provenance_spec = node.persistence_provenance_spec
                 duplicated_window = self._manager.get_imagetool(target).duplicate(
                     _in_manager=True,
-                    auto_compute=node.uid not in self._manager._operations.graph,
+                    _display_filter=graph.display_filter(node.uid),
+                    auto_compute=node.uid not in graph,
                 )
                 if isinstance(node, _ImageToolWrapper):
                     new_target = self._manager.add_imagetool(
                         duplicated_window,
                         show=False,
                         source_input_ndim=node.source_input_ndim,
-                        provenance_spec=node.provenance_spec,
-                        source_spec=persistence.source_spec,
-                        source_binding=persistence.source_binding,
-                        source_auto_update=persistence.source_auto_update,
-                        source_state=persistence.source_state,
-                        replay_source_data=node.resolved_replay_source_data(),
+                        provenance_spec=node.provenance_spec
+                        if node.watched
+                        else provenance_spec,
+                        source_spec=node.source_spec,
+                        source_binding=node.source_binding,
+                        source_auto_update=node.source_auto_update,
+                        source_state=node.source_state,
+                        replay_source_data=(
+                            node.resolved_replay_source_data()
+                            if node.watched or provenance_spec is not None
+                            else None
+                        ),
                         snapshot_token=node.snapshot_token,
                         source_snapshot_token=node.source_snapshot_token,
                         note=node.note,
@@ -980,13 +987,15 @@ class _ActionsController:
                         duplicated_window,
                         parent_target,
                         show=False,
-                        provenance_spec=persistence.provenance_spec,
-                        source_spec=persistence.source_spec,
-                        source_binding=persistence.source_binding,
-                        source_auto_update=persistence.source_auto_update,
-                        source_state=persistence.source_state,
-                        output_id=persistence.output_id,
-                        replay_source_data=persistence.replay_source_data,
+                        provenance_spec=provenance_spec,
+                        source_spec=node.source_spec,
+                        source_binding=node.source_binding,
+                        source_auto_update=node.source_auto_update,
+                        source_state=node.source_state,
+                        output_id=node.output_id,
+                        replay_source_data=(
+                            None if provenance_spec is None else node.replay_source_data
+                        ),
                         snapshot_token=node.snapshot_token,
                         source_snapshot_token=node.source_snapshot_token,
                         note=node.note,
@@ -1801,10 +1810,8 @@ class _ActionsController:
             elif source_spec is not None:
                 source_binding = None
             if provenance_spec is None and source_spec is not None:
-                provenance_spec = compose_display_provenance(
-                    parent_node.displayed_provenance_spec,
-                    source_spec,
-                    parent_data=parent_node.current_source_data(),
+                provenance_spec = parent_node.derive_provenance(
+                    source_spec, parent_node.current_source_data()
                 )
             if provenance_spec is not None:
                 tool.set_provenance_spec(provenance_spec)
