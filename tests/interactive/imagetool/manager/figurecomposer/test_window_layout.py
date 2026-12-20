@@ -6,6 +6,7 @@ import typing
 import warnings
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -9941,6 +9942,17 @@ def test_figure_composer_editor_widget_rebuilds_are_deferred(
     qtbot.waitUntil(lambda: rebuild_calls == [None], timeout=1000)
     assert tool._operation_editor_update_pending is False
 
+    def check_rebuild_waits() -> None:
+        # Run one queued attempt while the guard is active. Keep the original
+        # timer for the update after the interaction ends.
+        assert tool._operation_editor_update_pending
+        with mock.patch.object(
+            tool, "_schedule_queued_operation_editor_update"
+        ) as retry:
+            tool._run_queued_operation_editor_update()
+            retry.assert_called_once_with()
+        assert rebuild_calls == []
+
     active_popup: list[QtWidgets.QWidget | None] = [QtWidgets.QMenu(tool)]
     monkeypatch.setattr(
         QtWidgets.QApplication,
@@ -9956,9 +9968,7 @@ def test_figure_composer_editor_widget_rebuilds_are_deferred(
     values_edit.editingFinished.emit()
 
     assert tool.tool_status.operations[0].slice_values == (1.0,)
-    assert tool._operation_editor_update_pending is True
-    qtbot.wait(100)
-    assert rebuild_calls == []
+    check_rebuild_waits()
 
     active_popup[0] = None
     qtbot.waitUntil(lambda: rebuild_calls == [None], timeout=1000)
@@ -9976,9 +9986,7 @@ def test_figure_composer_editor_widget_rebuilds_are_deferred(
     assert tool.operation_editor.rebuild_must_wait()
     tool.operation_editor.request_update_rebuild(slice_values=(0.0, 1.0))
 
-    assert tool._operation_editor_update_pending is True
-    qtbot.wait(100)
-    assert rebuild_calls == []
+    check_rebuild_waits()
     qtbot.waitUntil(lambda: rebuild_calls == [None], timeout=1000)
     assert tool._operation_editor_update_pending is False
 
