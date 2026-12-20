@@ -22,6 +22,7 @@ from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool.manager._workspace._format import (
     _apply_workspace_display,
     _current_workspace_schema_version,
+    _generation_nodes,
     _split_workspace_display,
     _unique_fields,
     _workspace_schema_uses_immutable_generations,
@@ -1523,15 +1524,14 @@ class WorkspaceStore:
         if len(names) >= 2:
             with contextlib.suppress(_InvalidGeneration):
                 previous = self._generation_item(groups, names[-2])
+                candidate = self._generation_item(previous, "body")
                 if (
-                    isinstance(previous, h5py.Group)
-                    and "body" in previous
-                    and previous["body"].id != latest["body"].id
+                    candidate.id != latest["body"].id
                     and self._read_root(previous).get("body_sha256") == checksum
                 ):
                     if body is not None:
                         self._body_bytes(previous, checksum)
-                    staging["body"] = previous["body"]
+                    staging["body"] = candidate
                     return True
         if body is None:
             body = self._body_bytes(latest, checksum)
@@ -1613,10 +1613,7 @@ class WorkspaceStore:
     ) -> frozenset[str]:
         """Return data object IDs referenced by workspace nodes."""
         object_ids: set[str] = set()
-        nodes = manifest.get("nodes")
-        if not isinstance(nodes, list):
-            raise TypeError("Workspace generation nodes are not a list")
-        for entry in nodes:
+        for entry in _generation_nodes(manifest):
             if not isinstance(entry, dict):
                 raise TypeError("Workspace generation node is not an object")
             object_id = entry.get("payload_object_id")

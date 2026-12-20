@@ -3466,6 +3466,9 @@ checks the parent's saved ID against the import mapping and reads the
 display checkpoint from the incoming graph. A saved figure reference
 must match its source ID and snapshot. Missing sources stay unavailable.
 
+A malformed window table can resemble an empty workspace. Recovery
+checks that the table is a list before applying window settings. If the
+newest save fails this check, the previous complete save stays available.
 A full save validates the groups required by its manifest. During one
 cleanup pass the [store](../../src/erlab/interactive/imagetool/manager/_workspace/_store.py)
 checks a shared physical group once. This check verifies the group type

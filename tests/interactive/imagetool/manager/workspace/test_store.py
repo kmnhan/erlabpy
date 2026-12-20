@@ -3345,7 +3345,10 @@ def test_workspace_store_separates_display_and_validates_ownership(tmp_path) -> 
             assert store.current_generation() == first
 
 
-def test_display_metadata_rejects_duplicate_owners():
+def test_encoding_rejects_invalid_window_tables():
+    with pytest.raises(TypeError, match="nodes"):
+        workspace_store.WorkspaceStore.encode_manifest(dict(_manifest(), nodes={}))
+
     manifest = _manifest("a", "b")
     attrs = workspace_format._workspace_manifest_attrs(
         {"itool_window_state": '{"visible":true}'}
@@ -3364,6 +3367,20 @@ def test_display_metadata_rejects_duplicate_owners():
     [
         ([], {}),
         ({}, {"unknown": True}),
+        ({"nodes": {}}, {}),
+        ({"nodes": [None]}, {}),
+        ({"nodes": [], "manager_layout": []}, {}),
+        ({"nodes": [], "provenance_revisions": {}}, {}),
+        ({"nodes": [], "provenance_revisions": [None]}, {}),
+        (
+            {
+                "nodes": [],
+                "provenance_revisions": [
+                    {"revision_id": "a", "checkpoint_object_id": "revision-b"}
+                ],
+            },
+            {},
+        ),
         ({"nodes": []}, {"layout": {"metadata_editor": {}}}),
         ({"nodes": []}, {"layout": {"right_splitter": 123}}),
         ({"nodes": [], "manager_layout": {"window_state": {}}}, {}),
@@ -3388,6 +3405,39 @@ def test_malformed_display_metadata_cannot_replace_a_commit(tmp_path, body, fiel
         assert store.current_generation() == saved
         with store.read_session() as file:
             assert not len(file[_persistence_constants.WORKSPACE_STAGING_GROUP])
+
+
+@pytest.mark.parametrize("damage", ["window_table", "root_json", "body_group"])
+def test_recovery_skips_invalid_metadata(tmp_path, damage):
+    path = tmp_path / "recovery.itws"
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        with store.write_session() as file:
+            file.require_group(store.object_path("scan"))
+        saved = store.publish(_manifest("scan"))
+        store.publish(_manifest())
+        with store.write_session() as file:
+            groups = file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
+            latest = groups[max(groups)]
+            if damage == "body_group":
+                del latest["body"]
+                latest.create_group("body")
+            elif damage == "root_json":
+                del latest["manifest"]
+                store._write_metadata(latest, "manifest", b"{")
+            else:
+                # Matching checksums cannot make a malformed window table valid.
+                manifest = json.loads(latest["body"][()])
+                manifest["nodes"] = {}
+                body = json.dumps(manifest).encode()
+                root = json.loads(latest["manifest"][()])
+                root["body_sha256"] = hashlib.sha256(body).hexdigest()
+                del latest["body"], latest["manifest"]
+                store._write_metadata(latest, "body", body)
+                store._write_metadata(latest, "manifest", json.dumps(root).encode())
+
+        assert store.current_generation() == saved
+        assert not store.collect_garbage()
+        assert store.generations() == (saved,)
 
 
 @pytest.mark.parametrize(
@@ -3508,7 +3558,7 @@ def test_cleanup_preserves_both_generations_on_failed_checksum_read(
 
 
 @pytest.mark.parametrize("locking", [False, True])
-@pytest.mark.parametrize("damage", ["body", "manifest"])
+@pytest.mark.parametrize("damage", ["body", "manifest", "dangling_link"])
 def test_display_save_recovers_damaged_backup_and_keeps_pins(tmp_path, locking, damage):
     path = tmp_path / "repair.itws"
     manifest = dict(_manifest("live"), manager_layout={"main_splitter": "initial"})
@@ -3539,6 +3589,9 @@ def test_display_save_recovers_damaged_backup_and_keeps_pins(tmp_path, locking, 
                 backup = groups[min(groups)]
                 if damage == "body":
                     backup["body"][()] = b"{}"
+                elif damage == "dangling_link":
+                    del backup["body"]
+                    backup["body"] = h5py.SoftLink("/missing")
                 else:
                     del backup["manifest"]
                     backup.create_group("manifest")

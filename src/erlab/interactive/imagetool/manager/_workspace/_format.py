@@ -336,12 +336,20 @@ def _window_slot(entry: Mapping[str, typing.Any]) -> int | None:
     return slot
 
 
+def _generation_nodes(manifest: Mapping[str, typing.Any]) -> list[typing.Any]:
+    """Reject malformed tables before copying them for a display edit."""
+    nodes = manifest.get("nodes")
+    if not isinstance(nodes, list):
+        raise TypeError("Workspace generation nodes are not a list")
+    return nodes
+
+
 def _split_workspace_display(
     manifest: dict[str, typing.Any],
 ) -> tuple[dict[str, str], dict[str, typing.Any]]:
     """Take display values out of a shallow copy, preserving attribute order."""
     windows: dict[str, str] = {}
-    nodes = list(manifest["nodes"])
+    nodes = _generation_nodes(manifest).copy()
     manifest["nodes"] = nodes
     for i, entry in enumerate(nodes):
         slot = _window_slot(entry)
@@ -407,7 +415,7 @@ def _apply_workspace_display(
         raise ValueError("Duplicate Manager display state")
     if layout:
         result["manager_layout"] = {**saved_layout, **layout}
-    nodes = list(manifest["nodes"])
+    nodes = _generation_nodes(manifest).copy()
     remaining = dict(windows)
     for i, entry in enumerate(nodes):
         if not isinstance(entry, dict):

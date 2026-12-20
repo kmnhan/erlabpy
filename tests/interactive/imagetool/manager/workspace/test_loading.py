@@ -2006,7 +2006,7 @@ def test_pending_tool_reference_reads_owner_workspace(
         assert workspace_paths == [imported_path]
 
 
-@pytest.mark.parametrize("damage", ["missing", "mismatch"])
+@pytest.mark.parametrize("damage", ["missing", "mismatch", "tool"])
 def test_saved_workspace_reference_rejects_wrong_source(
     tmp_path, manager_context, test_data, damage
 ):
@@ -2016,6 +2016,10 @@ def test_saved_workspace_reference_rejects_wrong_source(
             itool(test_data, manager=False, execute=False), show=False
         )
         uid = manager._node_for_target(0).uid
+        if damage == "tool":
+            uid = add_source_childtool(
+                manager, _WorkspaceSweepChildTool(test_data), 0, show=False
+            )
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(path)
         manager.remove_imagetool(0)
@@ -2023,7 +2027,7 @@ def test_saved_workspace_reference_rejects_wrong_source(
         if damage == "mismatch":
             with _edit_current_workspace_payload_attrs(path) as attrs:
                 attrs["manager_node_uid"] = "different-source"
-        else:
+        elif damage == "missing":
             uid = "missing-source"
         assert (
             controller.loading._saved_workspace_reference_source_data_for_uid(

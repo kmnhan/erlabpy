@@ -2286,6 +2286,15 @@ def test_hidden_filtered_workspace_input_keeps_both_revisions(
         xr.testing.assert_identical(graph.data(source_id), values)
         xr.testing.assert_identical(graph.data(displayed_id), expected_display)
 
+        # Interpolation checks the target without materializing its window.
+        assert node.recorded_display_filter.operation == operation
+        checked = []
+        check = controller.loading.pending._pending_coordinate_check(checked.append)
+        assert check(node) is None
+        (target,) = checked
+        xr.testing.assert_identical(target, expected_display)
+        assert node.imagetool is None
+
         # The graph restores both roles without opening the scan.
         with monkeypatch.context() as patch:
             patch.setattr(

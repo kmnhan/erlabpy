@@ -5517,6 +5517,49 @@ def test_workspace_tracks_readers_without_retaining_their_owners(graph):
     assert graph.checkpoint_ids == {source, last}
 
 
+@pytest.mark.parametrize(
+    "damage", ["layout", "recipe", "calculation", "source", "axes"]
+)
+def test_workspace_rejects_inconsistent_display_filter(graph, damage):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._operations import AssignAttrsOperation, TransposeOperation
+
+    data = xr.DataArray([[1, 2], [3, 4]], dims=("x", "y"))
+    graph.add_source("scan", data)
+    other = graph.add_source("other", data + 1)
+    view = DisplayFilter(AssignAttrsOperation(attrs={"view": 1}), data.T.dims)
+    shown = graph.set_display_operation("scan", view)
+    saved = GraphDocument.capture(graph).model_dump(mode="json")
+    row = saved["revisions"][shown]
+    if damage == "layout":
+        del row["display_layout"]
+    elif damage == "recipe":
+        row["recipe"] = None
+    elif damage == "calculation":
+        applied = row["operands"][0][1]
+        row["recipe"] = saved["revisions"][applied]["recipe"]
+    elif damage == "source":
+        saved["entries"]["scan"]["source"] = other
+    else:
+        saved["calculations"][row["calculation"]]["operation"] = TransposeOperation(
+            dims=("x", "z")
+        ).model_dump(mode="json")
+
+    document = GraphDocument.model_validate(saved)
+    restored = ProvenanceGraph()
+    with pytest.raises(ValueError, match="display filter"):
+        document.restore(
+            restored,
+            open_entries={uid: uid for uid in graph.entry_ids},
+            entry_ids={},
+            revision_ids={},
+            checkpoint_ids=graph.checkpoint_ids,
+            checkpoint=graph.data,
+        )
+    assert not restored.entry_ids
+
+
 def test_workspace_document_owns_its_operation_settings(graph):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import AssignAttrsOperation
