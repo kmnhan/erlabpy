@@ -1,7 +1,8 @@
 # Settings
 
-Open {menuselection}`File --> Settings…` on Windows or Linux. On macOS,
-choose {guilabel}`Preferences…` in the application menu.
+In ImageTool or the Manager, open {menuselection}`File --> Settings`
+on Windows or Linux. On macOS, open the preferences from the
+application menu.
 
 A change takes effect immediately. Closing the window keeps it.
 {guilabel}`Revert Changes` restores the settings in both scopes to

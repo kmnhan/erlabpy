@@ -117,23 +117,24 @@ def edctool(data: xr.DataArray, *, execute: bool | None = None) -> EdcTool:
     return window
 ```
 
-Try the window on a simulated cut. Use
-{func}`~erlab.io.exampledata.generate_data` to make a small scan and
-select the plane at $k_y = 0.3$ Å$^{-1}$.
+Try the window on the same simulated scan as in the
+{ref}`ImageTool selection example <how-to-gui-copy-imagetool-code>`.
+Use {func}`~erlab.io.exampledata.generate_data` and select the
+energy–momentum cut at $k_y = 0.30$ Å$^{-1}$.
 
 ```python
 from erlab.io.exampledata import generate_data
 
 from edc_tool import edctool
 
-scan = generate_data(shape=(101, 5, 181), krange=0.6, noise=False)
+scan = generate_data(shape=(101, 101, 181), krange=0.6, noise=False)
 cut = scan.sel(ky=0.3, method="nearest")
 window = edctool(cut)
 ```
 
 Set the spin box to 90. The title should show `kx = 0.480 Å⁻¹` and
-the peak should be near $-0.105$ eV. Pause, then set the index to 92.
-The peak moves toward the Fermi level, to about $-0.042$ eV. Choose
+the EDC should peak near $-0.108$ eV. Pause, then set the index to 92.
+The peak moves toward the Fermi level, to about $-0.051$ eV. Choose
 {menuselection}`Edit --> Undo`. The title and the peak should return
 to their first values. The pause matters because the window groups
 rapid changes into one edit.

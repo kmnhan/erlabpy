@@ -1,20 +1,23 @@
 # Python integration
 
-You can use ImageTool to find a cut through a band and keep the selection
-in your notebook. Decide what you need from the window. You can copy the
-selection as code, retrieve the array once or keep a notebook variable
-synchronized with the Manager.
+You can use ImageTool to locate a peak and reproduce the selection
+in a notebook. If the scan is already in the Manager, you can also
+{ref}`retrieve the array <how-to-gui-copy-manager-data-to-python>` or
+{ref}`keep a variable synchronized <how-to-gui-watch-notebook-variables>`.
 
 (how-to-gui-open-data-in-imagetool)=
 
 ## Opening a scan
 
-Suppose `scan` is an {class}`xarray.DataArray` with dimensions `kx`, `ky`
-and `eV`. Open it with {func}`erlab.interactive.itool`.
+Start with an {class}`xarray.DataArray` with dimensions `kx`, `ky` and
+`eV`. Here we use {func}`~erlab.io.exampledata.generate_data` to simulate
+a scan and open it with {func}`erlab.interactive.itool`.
 
 ```python
 import erlab.interactive as eri
+from erlab.io.exampledata import generate_data
 
+scan = generate_data(shape=(101, 101, 181), krange=0.6, noise=False)
 eri.itool(scan)
 ```
 
@@ -29,20 +32,32 @@ To continue working with the window open, start the Manager and use
 
 ## Repeating the selection in Python
 
-Display the $k_x$–$k_y$ map and move the cursor to the Fermi level.
-Right-click the map and choose {guilabel}`Copy selection code`. If the
-text starts with a dot, paste it after the variable name. For a single
-energy channel at $E-E_F=0$, the result can look like this.
+Display the $k_x$–$k_y$ map and set the energy cursor to $E-E_F=0$.
+Right-click the map and choose {guilabel}`Copy selection code`. Paste
+the text starting with the dot after `scan` to select the same energy
+channel with {meth}`~xarray.DataArray.qsel`.
 
 ```python
 fermi_map = scan.qsel(eV=0.0)
 ```
 
-Now widen the energy bin and copy the selection again. Check which
-energy interval the expression averages. Hold {kbd}`Alt` when you copy
-to include a crop to the visible range.
+Set $k_y$ to $0.30$ Å$^{-1}$ and find the two peaks in the $k_x$ profile.
+Move the energy cursor to $-0.108$ eV. The peaks move closer together.
+Right-click the profile and copy the selection again. This time you get
+a momentum distribution curve (MDC).
 
-This expression assumes that `scan` already contains the data shown in
+```python
+mdc = scan.qsel(ky=0.3, eV=-0.108)
+```
+
+The peaks are now near $k_x = \pm 0.48$ Å$^{-1}$. To follow one peak
+over a range of energies, {doc}`fit a series of MDCs <curve-fitting>`.
+
+Try widening the energy bin to five channels. The copied selection now
+includes `eV_width=0.015` because the channels are 3 meV apart. Hold
+{kbd}`Alt` when you copy to include a crop to the visible range.
+
+These expressions assume that `scan` already contains the data shown in
 the window. If you first converted emission angles to momentum, choose
 {guilabel}`Copy Full Code` on the converted result in the Manager to get
 the preceding steps. Check the input names and paths before you run them.
