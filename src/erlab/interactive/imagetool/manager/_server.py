@@ -1249,10 +1249,9 @@ def replace_data(
     """Replace data in existing ImageTool windows.
 
     .. versionchanged:: 3.31.0
-       Replacing a scan opened from a file removes its link to that file.
-       Use :guilabel:`Reload` in the Manager to read an updated file and keep
-       the link. If the Manager reapplies metadata edits to a delayed scan,
-       the displayed result and its history now use the same read.
+       Replacing a scan removes the link to its original file. To read
+       an updated file and keep the link, use :guilabel:`Reload Data`
+       in the Manager.
 
     Parameters
     ----------

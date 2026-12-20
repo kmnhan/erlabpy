@@ -4,10 +4,11 @@
 
 # Fermi edge correction
 
-Use a measured reference spectrum with known temperature and energy units. The
-reference and the data to correct must use the same analyzer settings and the same
-detector-coordinate definition. Restrict the correction to the detector-coordinate
-range covered by the reference fit.
+A curved Fermi edge in a gold reference indicates that the energy zero
+varies along the analyzer slit. Measure the edge position at each emission
+angle and subtract the fitted offset from the sample spectra. Use the
+same analyzer settings and angular calibration for both scans. Only
+apply the correction over the angular range covered by the fit.
 
 For the corresponding Manager workflow, see
 {doc}`../gui/fermi-edge-correction`.
@@ -16,16 +17,22 @@ For the corresponding Manager workflow, see
 
 ## Curved Fermi edge correction
 
-Fit the edge over verified angle and energy ranges:
+Inspect the gold reference and choose a range that covers the edge
+at every angle. In this example the reference was at 100 K and the
+initial Gaussian full width at half maximum is 20 meV. Substitute your
+measured temperature and resolution estimate.
 
 ```python
 import erlab.analysis as era
 
+reference_temperature = 100.0  # K
+energy_resolution = 0.020  # eV
 edge_fit = era.gold.poly(
     gold_reference,
     angle_range=(-15, 15),
     eV_range=(-0.2, 0.2),
-    temp=sample_temperature,
+    temp=reference_temperature,
+    resolution=energy_resolution,
     vary_temp=False,
     bkg_slope=False,
     degree=2,
@@ -33,11 +40,13 @@ edge_fit = era.gold.poly(
 )
 ```
 
-Inspect the fitted edge centers, their uncertainties, and the polynomial before you
-apply the correction. Correct the reference or compatible sample data without
-overwriting the original array:
+Check whether the polynomial follows the fitted edge positions within
+their uncertainties. Apply it to the reference first. The corrected
+edge should lie at $E-E_F=0$ across the slit. Then use the same fit
+on the sample array, `data`.
 
 ```python
+corrected_gold = era.gold.correct_with_edge(gold_reference, edge_fit)
 corrected = era.gold.correct_with_edge(data, edge_fit)
 ```
 
@@ -55,31 +64,39 @@ boundaries.
 
 To reuse the fit on another detector grid, save the numerical model from
 {func}`erlab.analysis.gold.edge_model_data`. It retains the polynomial coefficients
-or the spline coefficients and knots. Inspect the edge positions on the sample grid
-with {func}`erlab.analysis.gold.evaluate_edge` before you apply the correction.
+or the spline coefficients and knots.
 
 ```python
 edge_model = era.gold.edge_model_data(edge_fit)
 edge_model.to_netcdf("edge_model.nc")
-edge_positions = era.gold.evaluate_edge(data, edge_model)
-corrected = era.gold.correct_with_edge(data, edge_model)
 ```
 
-Use `use_step_edge=True` and a unit-checked resolution estimate when the reference
-temperature is missing or unreliable. Do not derive an angle-dependent correction from
-sample-band positions.
+On the sample grid, use {func}`erlab.analysis.gold.evaluate_edge` to
+check the magnitude and sign of the shift. A fitted edge at $+8$ meV
+requires a shift of $-8$ meV. The correction subtracts this fitted edge
+position for you.
+
+```python
+import xarray as xr
+
+edge_model = xr.load_dataarray("edge_model.nc")
+edge_positions = era.gold.evaluate_edge(data, edge_model)
+edge_positions.plot()
+corrected = era.gold.correct_with_edge(data, edge_model)
+```
 
 See {func}`erlab.analysis.gold.poly` and
 {func}`erlab.analysis.gold.correct_with_edge` for accepted inputs and fit output.
 
 (how-to-python-fit-fermi-edge-separate-ranges)=
 
-## Separate EDC fit ranges
+## Separate fit ranges for energy distribution curves
 
-Use a separate fit range for each EDC when the edge position changes substantially
-across a measured reference or when other spectral features make one fixed range
-unreliable. Set one outer energy range that contains the edge and usable background for
-every EDC:
+When the edge position varies strongly with angle, one fixed interval
+can include an unwanted feature in some energy distribution curves
+(EDCs). Set an outer interval that contains the edge and background at
+every angle. With `adaptive=True`, each fit uses a narrower interval
+inside these bounds when the estimator finds a falling edge.
 
 ```python
 import erlab.analysis as era
@@ -90,7 +107,7 @@ edge_fit = era.gold.poly(
     angle_range=(-15, 15),
     eV_range=edge_energy_range,
     adaptive=True,
-    temp=sample_temperature,
+    temp=reference_temperature,
     resolution=energy_resolution,
     vary_temp=False,
     degree=2,
@@ -98,7 +115,7 @@ edge_fit = era.gold.poly(
 )
 ```
 
-Inspect a difficult EDC and its estimated range when you need to check the selection:
+To check a difficult EDC, plot the points inside the estimated interval.
 
 ```python
 selected_angle = 0.0
@@ -110,7 +127,7 @@ selected_edc = selected_edc.where(
 )
 estimated_range = era.gold.guess_edge_fit_range(
     selected_edc,
-    temp=sample_temperature,
+    temp=reference_temperature,
     resolution=energy_resolution,
 )
 estimated_edc = selected_edc.where(
@@ -126,14 +143,10 @@ estimated_edc.plot()
    :alt: Three Fermi edge EDCs with independently estimated fit ranges
 ```
 
-Supply the measured temperature and an energy-resolution estimate in electronvolts.
-Use `use_step_edge=True` when the temperature is missing or unreliable. Adaptive range
-selection detects a falling edge. Do not use it to derive a reference correction from
-sample-band positions.
-
-The outer `eV_range` limits the data available to every fit. With `adaptive=True`,
-ERLabPy estimates a separate interval inside that limit for each EDC. The estimate uses
-the expected thermal and instrumental edge width. It changes the fit region, not the
-edge model.
+The interval depends on the expected thermal and instrumental broadening.
+If the reference temperature is unknown, use `use_step_edge=True` for
+a broadened step. Use a reference spectrum for this correction.
+Fitting a dispersing sample band as a reference could remove its
+dispersion.
 
 See {func}`erlab.analysis.gold.guess_edge_fit_range` for the estimator requirements.

@@ -1,6 +1,6 @@
 # How-to Guides
 
-A curated list of code examples for common tasks.
+Choose a plotting example, a Python workflow or a task in ImageTool.
 
 For the complete catalog of Python APIs and GUI applications, see {doc}`../reference`.
 

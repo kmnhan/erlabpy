@@ -2,21 +2,21 @@
 
 # restool
 
-Interactive tool for fitting a single resolution-broadened Fermi-Dirac distribution to an energy distribution curve (EDC). The momentum range to be integrated over can be adjusted interactively. This is useful for quickly determining the energy resolution of the current experiment.
+Use {func}`erlab.interactive.restool` to estimate the energy resolution
+from the Fermi edge of a metallic reference. Right-click a two-dimensional
+image with an `eV` axis in ImageTool and choose {guilabel}`restool`.
 
-The GUI can be invoked with {func}`erlab.interactive.restool`:
+The tool averages the spectra over the selected angle or momentum range
+to form one energy distribution curve (EDC). Check that the edge position
+is constant across the range. Averaging over a curved edge broadens the
+EDC. For an angle-dependent correction, see {ref}`guide-goldtool`.
 
-```python
-import erlab.interactive as eri
+{class}`FermiEdgeModel <erlab.analysis.fit.models.FermiEdgeModel>`
+includes both thermal broadening and a Gaussian instrumental response.
+If you know the reference temperature, enter it in kelvin and select
+{guilabel}`Fix` beside it. Fit the Gaussian width, given as the full
+width at half maximum in eV. Check the stability of the estimate as you
+vary the fit interval.
 
-eri.restool(data)
-```
-
-It can also be opened from the ImageTool image-plot context menu when the data contains an energy axis.
-
-The `%restool` magic (see {ref}`interactive-misc-magics`) provides a quick way to launch it from IPython.
-
-When `restool` is launched from an ImageTool in the manager, it remembers the selected
-EDC that opened it. If that ImageTool is replaced with compatible data, the manager can
-update the tool and optionally rerun the fit when {guilabel}`Refit after update` is
-enabled.
+{guilabel}`Refit after update` repeats the fit when the Manager updates
+the input image.

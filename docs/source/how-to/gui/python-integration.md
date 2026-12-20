@@ -1,245 +1,175 @@
 # Python integration
 
-Use these guides to open Python data in ImageTool and move data or operations between
-Python, ImageTool, and Manager.
-Read {doc}`Python and GUI workflows <../../explanation/python-and-gui-workflows>` to
-understand when to move an operation between the two environments.
+You can use ImageTool to find a cut through a band and keep the selection
+in your notebook. Decide what you need from the window. You can copy the
+selection as code, retrieve the array once or keep a notebook variable
+synchronized with the Manager.
 
 (how-to-gui-open-data-in-imagetool)=
 
-## Opening Python data in ImageTool
+## Opening a scan
 
-Call ImageTool with the {class}`DataArray <xarray.DataArray>` from the current Python
-session:
+Suppose `scan` is an {class}`xarray.DataArray` with dimensions `kx`, `ky`
+and `eV`. Open it with {func}`erlab.interactive.itool`.
 
 ```python
 import erlab.interactive as eri
 
-eri.itool(data)
+eri.itool(scan)
 ```
 
-Pass a list and set `link=True` when several arrays must open with synchronized cursors
-and bins. If the input has more than four effective dimensions, select or aggregate
-dimensions in {guilabel}`Reduce Dimensions to Open` before opening the result.
-
-See {ref}`imagetool-entry-points` for all Python, IPython, and VS Code entry points. Use
-{ref}`how-to-gui-watch-notebook-variables` when changes must stay synchronized in both
-directions.
-
-(how-to-gui-load-imagetool-magic)=
-
-(imagetool-ipython)=
-
-## Loading ImageTool commands when a VS Code notebook starts
-
-Use this task for notebooks that run in VS Code with the Jupyter extension.
-
-1. Open the VS Code user or workspace `settings.json` file.
-2. Add this setting:
-
-   ```json
-   "jupyter.runStartupCommands": [
-       "%load_ext erlab.interactive"
-   ]
-   ```
-
-3. Restart the notebook kernel.
-4. Run `%itool --help` to confirm that the extension loaded.
-
-This setting applies only to notebooks that VS Code starts. In another notebook
-frontend, run `%load_ext erlab.interactive` in the notebook unless that frontend has an
-equivalent startup-command setting.
+In a standalone window, the cell can wait until you close the window.
+To continue working with the window open, start the Manager and use
+`eri.itool(scan, manager=True)`. If several Managers are running,
+{ref}`select one <how-to-gui-select-manager-instance>` first.
 
 (how-to-gui-copy-imagetool-code)=
 
 (imagetool-round-trip)=
 
-## Continuing an ImageTool operation in Python
+## Repeating the selection in Python
 
-1. Open Python data with {meth}`xarray.DataArray.qshow`,
-   {func}`erlab.interactive.imagetool.itool`, or `%itool`.
-2. Make the required selection or transformation in ImageTool.
-3. Choose {guilabel}`Copy selection code` from a plot or {guilabel}`Copy Code` from the
-   operation dialog.
-4. Paste and run the copied expression in the notebook.
+Display the $k_x$–$k_y$ map and move the cursor to the Fermi level.
+Right-click the map and choose {guilabel}`Copy selection code`. If the
+text starts with a dot, paste it after the variable name. For a single
+energy channel at $E-E_F=0$, the result can look like this.
 
-When ImageTool is managed, select the result row and use {guilabel}`Copy Full Code` to
-include the recorded input and preceding operations. Inspect file paths, variable names,
-and parameter values before running copied code.
+```python
+fermi_map = scan.qsel(eV=0.0)
+```
 
-Use {ref}`how-to-gui-watch-notebook-variables` instead when the ImageTool result must
-update a live notebook variable. See {ref}`workflow-bridge-operations` for the
-corresponding Python operations.
+Now widen the energy bin and copy the selection again. Check which
+energy interval the expression averages. Hold {kbd}`Alt` when you copy
+to include a crop to the visible range.
+
+This expression assumes that `scan` already contains the data shown in
+the window. If you first converted emission angles to momentum, choose
+{guilabel}`Copy Full Code` on the converted result in the Manager to get
+the preceding steps. Check the input names and paths before you run them.
+See {ref}`workflow-bridge-operations` for the corresponding Python calls.
+
+(how-to-gui-copy-manager-data-to-python)=
+
+(imagetool-manager-fetch)=
+
+## Retrieving the array once
+
+If the scan is already open in the Manager, use
+{func}`fetch <erlab.interactive.imagetool.manager.fetch>` with its row
+index. For row `0`, run the following in a notebook or script.
+
+```python
+from erlab.interactive.imagetool.manager import fetch
+
+scan = fetch(0)
+```
+
+This retrieves the array with its accepted filters. It includes the other
+energies even if the window shows only one map. If the result is `None`,
+check the row index and the selected Manager.
 
 (how-to-gui-watch-notebook-variables)=
 
 (working-with-notebooks)=
 (imagetool-manager-watching)=
 
-## Synchronizing a notebook variable with ImageTool
+## Following changes in a notebook
 
-Load the IPython extension and start a watch:
+If you are still refining the momentum conversion, start a watch on the
+converted array. In IPython or Jupyter, run these commands.
 
-```python
+```ipython
 %load_ext erlab.interactive
-%watch my_data
+%watch scan
 ```
 
-The Manager creates or reconnects an ImageTool row labeled `my_data`. Reassigning a
-{class}`DataArray <xarray.DataArray>` to `my_data` updates the row after the notebook
-cell finishes. Compatible ImageTool edits update the notebook variable.
+After you assign a new {class}`xarray.DataArray` to `scan`, the Manager
+updates the row when the cell finishes. Compatible edits in ImageTool
+also update `scan`. Keep the raw data in a separate variable.
 
-Run `%watch my_data` again to force a refresh. To stop synchronization but keep the
-ImageTool row, run:
-
-```python
-%watch -d my_data
-```
-
-Use `%watch -x my_data` when the row must also close. See
-{ref}`imagetool-manager-notebook-synchronization` for all `%watch` forms.
-
-If the variable is deleted or replaced by an object that is not a
-{class}`DataArray <xarray.DataArray>`, the Manager breaks the watch and keeps a regular
-ImageTool row.
+Run `%watch -d scan` to stop synchronization and keep the row. If you
+delete `scan` or assign a different type of object to it, the row also
+becomes independent.
 
 (imagetool-manager-reconnect-watches)=
 
-### Reconnecting variables after restarting
+### After a kernel restart
 
-1. Open the saved Manager workspace.
-2. Run the notebook cells that recreate the watched
-   {class}`DataArray <xarray.DataArray>` variables.
-3. Reconnect all matching names:
+Open the saved workspace and run the cells that recreate `scan`. Load
+the extension again, then run `%watch --restore`. The Manager matches
+rows by variable name. A missing array stays disconnected. Resolve
+duplicate names before reconnecting.
 
-   ```python
-   %watch --restore
-   ```
-
-Rows with missing variables or variables that are not
-{class}`DataArray <xarray.DataArray>` objects remain disconnected. If several rows use
-the same variable name, remove the unwanted watch before reconnecting so the Manager
-does not have to guess.
-
-When sharing the workflow, send both the notebook and `.itws` workspace. The files do
-not need to be in the same directory, but the notebook must recreate the variable names
-stored in the workspace.
-
-### Using a non-IPython environment
-
-Call the Python API with the namespace that contains the variable:
+In a script without IPython, use
+{func}`watch <erlab.interactive.imagetool.manager.watch>` with the
+namespace that contains the variable.
 
 ```python
 from erlab.interactive.imagetool.manager import watch
 
-watch("my_data", namespace=globals(), poll_interval_s=0.5)
+watch("scan", namespace=globals(), poll_interval_s=0.5)
 ```
 
-Use {func}`watch <erlab.interactive.imagetool.manager.watch>` as
-`watch("my_data", stop=True)` to stop one watch. Use `watch(stop_all=True)` to stop all
-watches. Use `watch(restore=True)` to reconnect rows from the open workspace.
-
-Provide `namespace=` when caller scope is not obvious, such as inside a helper or
-callback. Use {func}`shutdown <erlab.interactive.imagetool.manager.shutdown>` before the
-host application exits.
-
-Use {ref}`how-to-gui-load-imagetool-magic` to load `%watch` automatically in notebooks.
-
-(how-to-gui-copy-manager-data-to-python)=
-
-(imagetool-manager-fetch)=
-
-## Copying Manager data into Python
-
-Use {func}`fetch <erlab.interactive.imagetool.manager.fetch>` inside a notebook or script to copy data out of the manager:
-
-```python
-from erlab.interactive.imagetool.manager import fetch
-
-data = fetch(0)  # returns an xarray.DataArray copy
-```
-
-Because `fetch` returns a copy, you can safely modify it without touching the live window.
-
-Use the row index shown by the Manager. When several Manager windows are running,
-select the target Manager first as described in
-{ref}`how-to-gui-select-manager-instance`.
+Call {func}`shutdown <erlab.interactive.imagetool.manager.shutdown>`
+before the application exits.
 
 (how-to-gui-transfer-data-between-notebooks)=
 
-## Transferring Manager data between notebooks
+## Moving a result to another notebook
 
-Use IPython `%store` when data in one Manager session must be available to another
-notebook kernel. The Manager console and the receiving kernel must use the same IPython
-profile. They must also run as the same operating-system user.
+To keep a copy after the Manager closes, select the rows and choose
+{menuselection}`File --> Store with IPython`. In a notebook running under
+the same user account and IPython profile, restore the name you chose.
 
-1. Select the required ImageTool rows in the Manager.
-2. Choose {menuselection}`File --> Store with IPython` or the matching row context-menu
-   action.
-3. Record the variable names used by the Manager.
-4. In the receiving notebook, restore each variable:
+```ipython
+%store -r scan
+```
 
-   ```python
-   %store -r my_data
-   ```
-
-5. Confirm that the restored object is a {class}`DataArray <xarray.DataArray>`:
-
-   ```python
-   import xarray as xr
-
-   isinstance(my_data, xr.DataArray)
-   ```
-
-   The result must be `True` before you continue the analysis.
-
-The restored {class}`DataArray <xarray.DataArray>` is independent of the live Manager
-row. Use
-{ref}`how-to-gui-watch-notebook-variables` instead when changes must remain synchronized
-in both directions.
-
-If `%store` cannot find the variable or the restored object is not a
-{class}`DataArray <xarray.DataArray>`, use a file instead. Different IPython profiles
-can cause this problem. Save the ImageTool data as NetCDF or HDF5 with
-{ref}`how-to-gui-export-data-from-imagetool`. Then load the file in the receiving
-notebook:
+If the notebooks use different profiles, {ref}`save an HDF5 file
+<how-to-gui-export-data-from-imagetool>` and open it with
+{func}`xarray.load_dataarray`.
 
 ```python
 import xarray as xr
 
-my_data = xr.load_dataarray("my-data.h5", engine="h5netcdf")
+scan = xr.load_dataarray("scan.h5", engine="h5netcdf")
 ```
-
-Use the saved `.nc` path instead when you selected NetCDF. Inspect the restored
-dimensions, coordinates, and attributes before you continue.
 
 (how-to-gui-select-manager-instance)=
 
 (imagetool-manager-multiple-instances)=
 
-## Sending data to a specific Manager window
+## Choosing a Manager
 
-Multiple ImageTool Manager windows can run at the same time. The first live window has
-index `0`. Later windows receive 0-based indexes in their start order.
+Check the {class}`Manager registry
+<erlab.interactive.imagetool.manager.ImageToolManagerRegistry>` for
+the index of the window that holds your analysis.
 
-1. Start the required Manager windows.
-2. Inspect the live windows from the Python process that contains the data:
+```python
+import erlab.interactive.imagetool.manager as itm
 
-   ```python
-   import erlab.interactive.imagetool.manager as itm
+itm.managers
+```
 
-   itm.managers
-   ```
+For example, to send `scan` to Manager `1`, use
+`itm.managers[1].show(scan)`. To retrieve row `0` from that window, use
+`itm.managers[1].fetch(0)`. See {ref}`imagetool-manager-selection` for
+setting a default.
 
-3. Send the data with the index shown for the target Manager:
+(how-to-gui-load-imagetool-magic)=
 
-   ```python
-   itm.managers[1].show(data)
-   ```
+(imagetool-ipython)=
 
-4. Confirm that the new ImageTool row appears in the target Manager.
+## Loading the commands in VS Code
 
-If more than one manager is running and no default has been selected, calls that use
-`manager=True` raise an error instead of guessing. See
-{ref}`imagetool-manager-selection` for default selection, explicit target arguments, and
-IPython magic forms.
+To make `%itool` and `%watch` available when the VS Code Jupyter extension
+starts a kernel, add `jupyter.runStartupCommands` to `settings.json`.
+If you already have startup commands, append this one to the list.
+
+```json
+{
+    "jupyter.runStartupCommands": ["%load_ext erlab.interactive"]
+}
+```
+
+Restart the kernel and check that `%itool --help` lists the options.

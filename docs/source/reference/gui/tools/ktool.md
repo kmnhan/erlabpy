@@ -2,46 +2,21 @@
 
 # ktool
 
-Interactive conversion from angles to momentum space. `ktool` supports constant-energy
-`alpha`/`beta` maps, angle-energy `alpha`/`eV` cuts with a fixed `beta` coordinate,
-and 3D angle volumes.
+{func}`erlab.interactive.ktool` converts emission angles to crystal
+momentum. Open it from {menuselection}`View --> Open ktool` in ImageTool
+or use {meth}`xarray.DataArray.kspace.interactive` in Python.
 
-There are four ways to start `ktool`.
+The tool accepts constant-energy maps (`alpha`, `beta`), energy–angle
+cuts (`alpha`, `eV` with a fixed `beta`) and three-dimensional scans
+such as a series of cuts at different photon energies. Check the
+{doc}`experimental geometry <../../../explanation/momentum-conversion>`
+and the energy zero before conversion.
 
-1. {meth}`xarray.DataArray.kspace.interactive`
-
-   ```python
-   data.kspace.interactive()
-   ```
-
-2. {func}`erlab.interactive.ktool`
-
-   This option is recommended because the name of the input data will be automatically detected and applied to the generated code that is copied to the clipboard.
-
-   ```python
-   import erlab.interactive as eri
-
-   eri.ktool(data)
-   ```
-
-3. From the ImageTool View menu
-
-   Click {menuselection}`View --> Open ktool`.
-
-   The button will be disabled if the data is not compatible with {func}`ktool <erlab.interactive.ktool>`.
-
-   When the ImageTool data contains both `alpha` and `beta` dimensions, the normal emission values are set from the active cursor position.
-
-   If a rotation guideline is visible on the main image, the guideline's angle and center will be applied instead.
-
-4. From IPython using the `%ktool` magic described in {ref}`interactive-misc-magics`.
-
-The GUI has three tabs: {guilabel}`Parameters`, {guilabel}`Visualization`, and
-{guilabel}`Overlays`.
+## Geometry and momentum grid
 
 ```{image} ../../../images/ktool_1_light.png
 :align: center
-:alt: KspaceTool 1
+:alt: Emission angles and momentum conversion parameters beside the preview
 :class: only-light
 ```
 
@@ -49,37 +24,35 @@ The GUI has three tabs: {guilabel}`Parameters`, {guilabel}`Visualization`, and
 
 ```{image} ../../../images/ktool_1_dark.png
 :align: center
-:alt: KspaceTool 1
+:alt: Emission angles and momentum conversion parameters beside the preview
 :class: only-dark
 ```
 
 :::
 
-The first tab is for setting the experimental geometry and momentum conversion
-parameters. The image is updated in real time as you change the parameters. For
-angle-energy cuts, the preview keeps the full energy axis and displays the converted
-`k`/`eV` cut.
+{guilabel}`Normal Emission` specifies the measured angles for emission
+along the sample surface normal. On an angular map, ImageTool uses the
+cursor position as a starting point. A visible rotation guideline
+supplies its center and orientation instead.
 
-Clicking {guilabel}`Copy to clipboard` will copy the code for conversion to the
-clipboard, including any selected configuration change and momentum-conversion
-settings.
+Check this position against the experimental alignment and known
+features in several unsymmetrized constant-energy maps. Photoemission
+matrix elements can shift the intensity maximum away from normal
+emission. A single cut may give too little information to determine both
+angles.
 
-Enable {guilabel}`Jacobian correction` to convert intensity per recorded angle to
-intensity per momentum interval or area. See {ref}`explanation-kspace-jacobian`.
+{guilabel}`Bounds` and {guilabel}`Resolution` set the range and spacing
+of the output grid. A finer grid increases the size of the array without
+improving the experimental momentum resolution.
+{guilabel}`Jacobian correction` rescales intensity from an angular
+interval or area to a momentum interval or area. For photon energy
+scans, see {ref}`explanation-kspace-jacobian` for the treatment of $k_z$.
 
-{guilabel}`Open in ImageTool` converts the full input with the same settings as the
-copied code. Outside the manager, the result opens in a standalone ImageTool window.
-
-In the Manager, the result appears as a child row under `ktool`. With {guilabel}`Auto`
-off, changing the normal emission angles or grid resolution marks the result as
-stale. The child keeps its previous data and copied code. Select its row and use
-{guilabel}`Refresh` to apply the new settings, or enable {guilabel}`Auto` for automatic
-updates. Changes to the preview energy, slice width, symmetry, or overlays leave the
-full conversion unchanged.
+## Preview and full conversion
 
 ```{image} ../../../images/ktool_2_light.png
 :align: center
-:alt: KspaceTool 2
+:alt: Momentum map and Brillouin zone overlay in the Visualization tab
 :class: only-light
 ```
 
@@ -87,57 +60,33 @@ full conversion unchanged.
 
 ```{image} ../../../images/ktool_2_dark.png
 :align: center
-:alt: KspaceTool 2
+:alt: Momentum map and Brillouin zone overlay in the Visualization tab
 :class: only-dark
 ```
 
 :::
 
-The second tab provides visualization options. You can overlay Brillouin zones and
-high symmetry points on momentum-momentum or momentum-`kz` previews, adjust colors,
-and optionally preview n-fold symmetrized constant energy contours for maps.
-Brillouin-zone and symmetry previews are disabled for angle-energy cuts.
+On an energy–angle cut the preview keeps the full energy axis. On a map
+you can change the energy interval and preview rotational symmetrization
+with {func}`erlab.analysis.transform.symmetrize_nfold`. This averaging
+only changes the preview. {guilabel}`Open in ImageTool` and
+{guilabel}`Copy to clipboard` use the full, unsymmetrized input.
 
-:::{note}
-
-The symmetrization preview uses the same rotational averaging as
-{func}`erlab.analysis.transform.symmetrize_nfold`, but it only affects the displayed
-image in `ktool`. {guilabel}`Open in ImageTool` and {guilabel}`Copy to clipboard` still use
-the unsymmetrized momentum-converted data.
-
-:::
+In the Manager, changing the geometry or grid can make an existing
+result stale. {guilabel}`Refresh` converts the scan with those new
+settings. Changing an overlay or preview energy leaves the result current.
 
 (ktool-overlays)=
 
 ## Overlays
 
-You can add ellipses in momentum coordinates and overlay reference images to the
-converted data. The controls are available for $k_x$–$k_y$ previews. Enable
-{guilabel}`Show angle plot` to see the overlays projected onto the recorded angles.
-Overlays stay fixed in physical $k_x$ and $k_y$ coordinates while you adjust the
-conversion parameters.
+The {guilabel}`Visualization` tab can show Brillouin zone boundaries
+and high-symmetry points on $k_x$–$k_y$ and $k_\parallel$–$k_z$ maps.
+Use the lattice vectors and orientation for your sample.
 
-### Pockets
-
-Select {guilabel}`Add` to add a pocket, then drag its center, radius, or rotation
-handles to adjust its size. See {ref}`angle-calculator-pockets` for detailed controls
-and copying between windows.
-
-### Reference image
-
-Open a PNG or JPEG image that shows band contours in momentum space and set its center,
-{guilabel}`Image width` in Å⁻¹, and rotation in momentum space. Scaling preserves the
-aspect ratio. Reduce {guilabel}`Opacity` to see the data underneath. After alignment,
-enable {guilabel}`Lock image` to prevent accidental dragging.
-
-## Python options
-
-You can pass some parameters to customize the GUI. For example, you can set the Brillouin zone size/orientation and the colormap like this:
-
-```python
-data.kspace.interactive(
-    avec=np.array([[-3.485, 6.03], [6.97, 0.0]]), rotate_bz=30.0, cmap="viridis"
-)
-```
-
-For all available parameters, see the documentation for {func}`erlab.interactive.ktool`.
+On a $k_x$–$k_y$ map, the {guilabel}`Overlays` tab also accepts
+{ref}`elliptical pockets <angle-calculator-pockets>` and a PNG or JPEG
+reference image. Set {guilabel}`Image width` in Å⁻¹. The image keeps
+its aspect ratio. The overlays stay fixed in momentum space as you
+adjust the angles. {guilabel}`Show angle plot` projects the same
+contours onto the measured angular coordinates.

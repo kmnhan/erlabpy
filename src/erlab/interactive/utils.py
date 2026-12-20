@@ -1920,11 +1920,9 @@ def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset 
 def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None:
     """Load a fit result from a file.
 
-    Select a file saved with :func:`xarray_lmfit.save_fit`.
-
-    .. versionchanged:: 3.31.0
-       The dialog asks for approval before loading a fit that contains stored
-       Python code. Approve the file only if you trust its source.
+    Select a file saved with :func:`xarray_lmfit.save_fit`. If the fit
+    contains Python code, the dialog asks for approval before loading it.
+    Approve the file only if you trust its source.
 
     Parameters
     ----------
@@ -3562,9 +3560,6 @@ class ToolImageOutputDefinition:
     must return that array without recalculating it, or `None` before acceptance.
     Set `additional_result` for other arrays from the same calculation. Leave
     `result_key` unset for a view or a calculation performed on demand.
-
-    .. versionchanged:: 3.31.0
-       Added `result_key` and `additional_result` for accepted arrays.
     """
 
     data_method: str

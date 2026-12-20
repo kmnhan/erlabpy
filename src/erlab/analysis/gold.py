@@ -899,10 +899,7 @@ def correct_with_edge(
     plot_kw: dict | None = None,
     **shift_kwargs,
 ) -> xr.DataArray:
-    """Corrects the given data array `darr` with the given values or fit result.
-
-    .. versionchanged:: 3.31.0
-        Accepts numerical edge models from :func:`edge_model_data`.
+    """Shift the spectra so the fitted Fermi edge lies at zero energy.
 
     .. versionchanged:: 3.28.0
         Non-index coordinates on the evaluated edge array are ignored.

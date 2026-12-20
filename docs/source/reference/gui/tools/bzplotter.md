@@ -1,8 +1,7 @@
 # BZPlotter
 
-This tool is not an analysis tool, but rather a utility for creating plots of three-dimensional Brillouin zones and exporting them as vector graphics.
-
-The GUI can be invoked with {class}`erlab.interactive.bzplot.BZPlotter`:
+{class}`erlab.interactive.bzplot.BZPlotter` draws a three-dimensional
+Brillouin zone from the lattice parameters.
 
 ```python
 import erlab.interactive as eri
@@ -10,4 +9,6 @@ import erlab.interactive as eri
 eri.bzplot.BZPlotter()
 ```
 
-Once opened, a matplotlib figure window will appear alongside a control panel for adjusting the lattice parameters. The figure can be rotated interactively using the mouse, and the plot can be exported as any of the formats supported by matplotlib via the standard matplotlib save button.
+Rotate the zone in the Matplotlib window to choose the viewing
+direction. To keep lines sharp at any size, save the figure in a vector
+format such as PDF or SVG.

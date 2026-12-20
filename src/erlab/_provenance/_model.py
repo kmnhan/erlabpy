@@ -3022,10 +3022,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     calculation to a tool. Its steps can describe only the last operation
     or group. Follow the inputs to inspect earlier calculations.
 
-    .. versionchanged:: 3.31.0
-       A standalone result can retain its recorded input graph. Deserialize
-       saved data with :func:`parse_tool_provenance_spec`. This preserves
-       shared inputs and the settings of each operation.
+    Use :func:`parse_tool_provenance_spec` to restore a standalone result
+    with its shared inputs and the settings of each operation.
     """
 
     schema_version: typing.Literal[3] = 3

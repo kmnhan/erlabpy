@@ -2,47 +2,55 @@
 
 # Fermi edge correction
 
-Use these procedures to derive a straight slit correction from a measured metal
-reference and apply it in ImageTool Manager. Use the correction only for measurements
-for which the same detector correction is valid. This normally requires the same
-analyzer configuration, lens mode, pass energy, and detector coordinate definition.
+A gold reference can show a curved Fermi edge across the analyzer slit. If you use
+one energy offset for the whole image, part of that curvature will appear in the
+sample's band dispersion. Fit the edge as a function of emission angle on the
+reference, then subtract the fitted energy from each spectrum at the same angle.
 
-Fermi edge correction in the GUI is performed with {ref}`guide-goldtool`.
+Use a reference measured with the same lens mode, pass energy and slit as the
+sample. Check that the detector angles match in the two scans.
 
-For the corresponding Python workflow, see {doc}`../python/fermi-edge-correction`.
+## Fitting the reference
 
-## Fitting a Fermi edge from a reference measurement
+Open the gold scan in ImageTool Manager. In the image of intensity versus energy
+and emission angle, right-click and choose {guilabel}`goldtool`. Drag the rectangle
+around the Fermi edge. Include enough of the occupied states and the background
+above the Fermi level to see both sides of the intensity drop.
 
-1. Open the reference spectrum in Manager. Double-click its row to show its ImageTool
-   window.
-2. Right-click the main image and select {guilabel}`goldtool`.
-3. Resize the ROI to choose a suitable angle and energy window around the Fermi edge.
-4. Enter the measured temperature in {guilabel}`T (K)` and the energy-resolution FWHM in
-   {guilabel}`Resolution`. Different toggles control the input parameters to
-   {func}`erlab.analysis.gold.edge`.
-5. Select {guilabel}`Go` to start the fitting procedure. Badly conditioned fits are
-   automatically excluded from the results.
-6. Select {guilabel}`Polynomial` or {guilabel}`Spline` and inspect the fitted edge.
-7. You can view the fitted edge using {guilabel}`Open edge in ImageTool`. To use this
-   edge to correct another measurement, see
-   {ref}`how-to-gui-fit-fermi-edge-reuse`.
+Enter the reference temperature in {guilabel}`T (K)`. For {guilabel}`Resolution`,
+use the full width at half maximum of the instrumental broadening in eV. For
+example, enter `0.020` for 20 meV. Select {guilabel}`Go` to fit the energy
+distribution curve (EDC) at each angle.
+
+## Checking the correction
+
+Start with a low degree on the {guilabel}`Polynomial` tab. The curve should follow
+the trend in the fitted edge positions. Turn on {guilabel}`Residuals`. A smooth
+arc in the residuals means that some curvature remains. If only a few points
+deviate, inspect those EDCs and the fit range before increasing the degree.
+
+Use {guilabel}`Corrected` to check the gold spectrum. The edge should now lie at
+$E-E_F=0$ across the angular range you plan to use. If the reference has little
+intensity near one end of the slit, restrict the correction to the range where
+you can determine the edge.
 
 (how-to-gui-fit-fermi-edge-reuse)=
 
-## Correction of another measurement
+## Applying the correction to the sample
 
-1. In goldtool, select the {guilabel}`Polynomial` or {guilabel}`Spline` tab that contains
-   the accepted edge model.
-2. Select {guilabel}`Open edge in ImageTool`. Manager adds the evaluated edge below
-   goldtool.
-3. In the ImageTool of the measurement you wish to correct, select {menuselection}`Edit --> Shift…`.
-4. Set {guilabel}`Dimension` to `eV`.
-5. Set {guilabel}`Shift Source` to {guilabel}`Existing ImageTool` and select the edge
-   ImageTool created by goldtool.
-6. Keep {guilabel}`Negate shift` selected. Select {guilabel}`Shift coordinates` to
-   retain the complete shifted energy range.
-7. Set {guilabel}`Result Placement` to {guilabel}`Open Child Window` and select
-   {guilabel}`OK`.
+Choose {guilabel}`Open edge in ImageTool` on the tab with the fit you want.
+The new window contains one edge energy per angle. Keep it open and switch to
+the sample.
 
-The corrected child records both the measured data and the fitted edge as inputs. If
-either input changes, Manager marks the result as stale.
+1. Choose {menuselection}`Edit --> Shift…` and set {guilabel}`Dimension` to `eV`.
+2. Under {guilabel}`Shift Source`, choose {guilabel}`Existing ImageTool` and
+   select the edge you just opened. Keep {guilabel}`Negate shift` on. For
+   example, a reference edge at $+8$ meV requires a shift of $-8$ meV.
+3. Turn on {guilabel}`Shift coordinates` to retain the full energy range.
+   Choose {guilabel}`Open Child Window` so you can compare the result with the
+   original spectrum.
+
+The corrected spectrum depends on both the sample and the fitted edge. If you
+refit the reference, update the edge first, then refresh the corrected spectrum.
+For a different angular grid within the fitted range, use the
+{doc}`numerical edge model in Python <../python/fermi-edge-correction>`.

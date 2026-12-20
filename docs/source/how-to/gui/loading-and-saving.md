@@ -1,106 +1,82 @@
 # Data loading and saving
 
-Use these guides to load data, correct its metadata, and save data from ImageTool. See
-{ref}`ARPES data conventions <data-conventions>` for the coordinate and metadata names
-required by ARPES-specific tools.
+Suppose the beamline log lists a photon energy of 75 eV, but the file
+header still says 70 eV. For spectra with energy measured relative to
+the Fermi level, that difference changes the photoelectron momentum you
+calculate from the emission angle. Check one scan before converting the
+whole series.
 
 (how-to-gui-manager-open)=
 
-## Loading data files into Manager
-
 (imagetool-manager-start)=
-
-### Starting the Manager
-
-Run `itool-manager` in an environment that contains ERLabPy, or open the standalone
-application. See {ref}`imagetool-manager-standalone` for standalone installation.
-
-:::{note}
-Changing bin widths for the first time after installation can take several minutes
-while the application builds caches. Later launches are faster.
-:::
 
 (imagetool-manager-open)=
 
-### Loading the files
+## Inspecting the first scan
 
-1. Choose {menuselection}`File --> Add Data Files…`, or drag the files into the Manager.
-2. Select the loader that matches the acquisition format.
-3. If required, expand {guilabel}`Loader Extensions` and enter temporary load options.
-4. Open the files and inspect the resulting dimensions, coordinates, and attributes in
-   ImageTool.
+Start `itool-manager` from your ERLabPy environment or open the
+{ref}`standalone application <imagetool-manager-standalone>`. Drag a scan
+into the Manager and choose the loader for your instrument. If you need
+to identify the scan first, preview it in
+{menuselection}`File --> Data Explorer`.
 
-To add or replace coordinates and attributes while loading files, use
-{ref}`Acquisition Context <imagetool-manager-acquisition-context>`.
+For a scan split across files, a loader that recognizes the series can
+assemble it from any member. Choose the entry ending in
+{guilabel}`Single File` to inspect one file in isolation.
+If {guilabel}`Reduce Dimensions to Open` appears, select a value or
+average over a range until the preview has two to four dimensions.
 
-Use {guilabel}`Spreadsheet Metadata` when values must come from an Excel workbook or
-public Google Sheet. See {ref}`io-spreadsheet-metadata` for matching rules.
-
-:::{note}
-For a scan recorded across several files, opening any member loads and concatenates the
-complete scan when the selected loader supports it. Choose the loader suffixed with
-{guilabel}`Single File` when only the selected file is required.
-:::
-
-Use {menuselection}`File --> Data Explorer` or {kbd}`Ctrl+E` when files must be previewed
-before loading. Use {ref}`how-to-gui-open-data-in-imagetool` for data already present in
-Python.
-
-When loaded data has more than four effective dimensions, select or aggregate
-dimensions in {guilabel}`Reduce Dimensions to Open` until the preview is a non-empty 2D,
-3D, or 4D array.
-
-(how-to-gui-export-data-from-imagetool)=
-
-(imagetool-export)=
-
-## Saving ImageTool data to a file
-
-1. Activate the ImageTool that contains the data to save.
-2. Choose {menuselection}`File --> Save As…`.
-3. Select NetCDF, HDF5, or Igor Binary Wave (`.ibw`) from the file-type list.
-4. Choose the output path and save the file.
-
-Open the saved file with xarray or ImageTool and confirm that its dimensions,
-coordinates, and attributes are present. Igor Binary Wave supports fewer dimensions and
-metadata structures than HDF5 or NetCDF.
-
-(how-to-gui-correct-manager-metadata)=
-
-(imagetool-manager-acquisition-context)=
-
-## Applying acquisition metadata while loading
-
-Use Acquisition Context to add missing acquisition coordinates or attributes, or to
-replace incorrect values from the data files. Some endstations store incomplete or
-incorrect metadata.
-
-Open {menuselection}`File --> Acquisition Context…` and enter the current values. You
-can enter fields directly or use {guilabel}`Add from Selected ImageTool…` to copy them
-from a selected ImageTool.
-
-When the current context must be applied as you load new files, turn on
-{guilabel}`Apply automatically when loading data from files` and save. Update the
-context whenever acquisition conditions change.
-
-Load one file and inspect its coordinates and attributes before applying the context to
-the rest of the acquisition. To change data that is already open, use
-{ref}`how-to-gui-correct-loaded-metadata`.
+Compare the coordinates in ImageTool with the log. Look for `hv`, the
+photon energy in eV. Check whether it is a single value or a scan axis.
+See {ref}`data-conventions` for the other coordinates used in momentum
+conversion.
 
 (how-to-gui-correct-loaded-metadata)=
 
 (imagetool-manager-metadata-editor)=
 
-## Correcting metadata after loading
+## Correcting an open scan
 
-Select one or more ImageTools and choose {menuselection}`Edit --> Metadata Editor…`.
-Each row represents one ImageTool. Use {guilabel}`Fields` to choose which coordinates
-and attributes appear as columns, then edit or paste values as you would in a logbook.
+For a cut taken at a fixed photon energy, select its row in the Manager
+and open {menuselection}`Edit --> Metadata Editor…`. Use {guilabel}`Fields`
+to show the `hv` coordinate. Enter `75` in the row for that cut.
 
-A marker in the upper-right corner shows that a value was assigned in ImageTool after
-loading either from an acquisition context or manual assignment, rather than from the
-file metadata. Use {guilabel}`Revert Assignment` to restore its earlier value.
+A mark in the upper right corner of the cell identifies an assigned value.
+{guilabel}`Revert Assignment` restores the earlier value. Check the result in
+ImageTool. The raw file still has its original header.
 
-Inspect the edited coordinates and attributes before momentum conversion or fitting.
-Use {ref}`how-to-gui-correct-manager-metadata` when the same correction must be applied
-while later files are loaded.
+(how-to-gui-correct-manager-metadata)=
+
+(imagetool-manager-acquisition-context)=
+
+## Loading the rest of the series
+
+If the photon energy stayed at 75 eV, open
+{menuselection}`File --> Acquisition Context…`. Choose
+{menuselection}`Add --> Add from Selected ImageTool…` and copy `hv` from
+the corrected cut. Choose {guilabel}`Edit…` and set {guilabel}`If Present`
+to {guilabel}`Replace Existing` to override the header. The default,
+{guilabel}`Keep Existing`, only fills in missing values.
+
+Enable {guilabel}`Apply automatically when loading data from files` and
+check one more cut. Turn this off when the acquisition conditions change.
+A photon energy scan needs its full `hv` axis.
+
+If the value changes from file to file, use {guilabel}`Spreadsheet Metadata`
+in the file dialog to match each scan to a row in the log.
+See {ref}`io-spreadsheet-metadata` for the matching rules.
+
+(how-to-gui-export-data-from-imagetool)=
+
+(imagetool-export)=
+
+## Sharing the corrected data
+
+In ImageTool, choose {menuselection}`File --> Save As…` and give the file
+a new name. This saves the array with any accepted filters, including
+dimensions outside the current view. Reopen the file and check `hv`.
+
+Use NetCDF or HDF5 to keep coordinates such as `hv`. An Igor Binary Wave
+(`.ibw`) omits auxiliary coordinates and replaces nonuniform scales with
+indices. See {func}`erlab.io.igor.save_wave`. To keep the analysis history
+and open windows together, {ref}`save a workspace <how-to-gui-save-manager-workspace>`.

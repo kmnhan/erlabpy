@@ -2,23 +2,14 @@
 
 # meshtool
 
-Interactive tool for removing grid-like mesh artifacts from fixed mode ARPES data.
-
-The GUI can be invoked with {func}`erlab.interactive.meshtool`:
-
-```python
-import erlab.interactive as eri
-
-eri.meshtool(data)
-```
-
-It can also be opened from the ImageTool View menu with {menuselection}`View --> Open meshtool`.
-
-The `%meshtool` magic (see {ref}`interactive-misc-magics`) provides a quick way to launch it from IPython.
+In fixed mode, the detector mesh can leave a periodic pattern on an
+angle–energy image. {func}`erlab.interactive.meshtool` uses peaks in
+the Fourier transform to estimate this pattern. Open it with
+{menuselection}`View --> Open meshtool` in ImageTool.
 
 ```{image} ../../../images/meshtool_light.png
 :align: center
-:alt: meshtool
+:alt: Mesh removal controls and the Fourier transform of an angle–energy image
 :class: only-light
 ```
 
@@ -26,36 +17,31 @@ The `%meshtool` magic (see {ref}`interactive-misc-magics`) provides a quick way 
 
 ```{image} ../../../images/meshtool_dark.png
 :align: center
-:alt: meshtool
+:alt: Mesh removal controls and the Fourier transform of an angle–energy image
 :class: only-dark
 ```
 
 :::
 
-This tool accepts any DataArray with `eV` and `alpha` dimensions. When additional dimensions are present, the data will be averaged over those dimensions to detect the mesh pattern. `meshtool` then applies the detected mesh parameters to the full input DataArray.
+The input needs `alpha` and `eV` dimensions. For a scan with additional
+dimensions, the tool averages over them to locate the mesh peaks. The
+correction assumes that the same pattern applies to the whole scan.
 
-- The first checkbox enables/disables undoing of software edge correction for straight analyzer slits that some analyzers apply automatically (currently only tested with Scienta DA30L).
+If the analyzer software has already straightened the Fermi edge, it
+may have distorted the mesh. {guilabel}`Undo edge correction` compensates
+for this before detection. This option has only been tested on a Scienta
+DA30L.
 
-- In the next section, you must specify the location of the first order mesh peaks in the FFT of the data.
+Use {guilabel}`Find` under {guilabel}`Auto locate peaks` and check the two
+yellow markers. They should sit on first-order mesh peaks along two
+different directions. Drag them into place if necessary.
+{guilabel}`Go!` runs {func}`erlab.analysis.mesh.remove_mesh`.
 
-  - Drag the two yellow targets on the FFT plot over the two first order mesh peaks by dragging them with the mouse.
-  - Alternatively, an automatic search can be performed by clicking {guilabel}`Find` under {guilabel}`Auto locate peaks`.
+Inspect both outputs. The corrected scan keeps all dimensions. The
+extracted mesh has only `alpha` and `eV`. If a dispersing band appears
+in the extracted mesh or new fringes appear in the corrected image,
+recheck the peak positions and mask widths. Mesh removal is experimental.
 
-- In the final section, several parameters for mesh removal are provided. For more information on these parameters, see the documentation for {func}`erlab.analysis.mesh.remove_mesh`. You may have to experiment with these parameters to achieve optimal results for your dataset.
-
-- Once you are satisfied with the parameters, click {guilabel}`Go!` to perform mesh removal.
-
-You can open the corrected scan and the extracted mesh in separate ImageTool
-windows. The corrected scan keeps all input dimensions. The mesh has only the
-`alpha` and `eV` dimensions.
-
-Changing the controls leaves both results and their copied code unchanged until
-you select {guilabel}`Go!` again. In the Manager, select {guilabel}`Refresh` on
-either output or enable {guilabel}`Auto` to use the new result. Opening the
-outputs or reopening a saved workspace does not repeat mesh removal.
-A standalone tool file includes the input and both results. You can reopen
-it without the original workspace.
-
-:::{note}
-Mesh removal is currently experimental and may not work well for all datasets, and may introduce unwanted artifacts. Please use with caution and verify the results carefully.
-:::
+The outputs and copied code keep the last completed calculation until
+you run it again. A saved workspace or standalone tool file includes
+both arrays.

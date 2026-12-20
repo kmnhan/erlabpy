@@ -2,27 +2,27 @@
 
 # Interactive tools
 
-These applications provide specialized analysis, plotting, and data-browsing
-interfaces. Most can be opened from ImageTool or from Python.
+Right-click a cut or profile in ImageTool to see which analysis tools
+apply to it. For momentum conversion and mesh removal, open the
+{guilabel}`View` menu.
 
 | Tool | Purpose |
 | --- | --- |
-| {doc}`ktool` | Configure, preview, and apply momentum conversion to ARPES data |
-| {doc}`dtool` | Visualize dispersive data with derivative-based methods |
-| {doc}`dntool` | ML-based denoising |
-| {doc}`goldtool` | Fit Fermi edges in reference spectra and create energy and angle corrections |
-| {doc}`ftool` | Fit one- and two-dimensional data interactively with lmfit models |
-| {doc}`restool` | Fit a resolution-broadened Fermi–Dirac EDC to estimate energy resolution |
-| {doc}`meshtool` | Detect and remove grid-like mesh artifacts from fixed-mode ARPES data |
+| {doc}`ktool` | Convert emission angles to momentum |
+| {doc}`dtool` | Inspect band dispersion with derivatives or curvature |
+| {doc}`dntool` | Denoise an angle–energy cut with a pretrained model |
+| {doc}`goldtool` | Measure the Fermi edge as a function of emission angle and correct the energy scale |
+| {doc}`ftool` | Fit one curve or follow a peak across a series of curves |
+| {doc}`restool` | Estimate energy resolution from an averaged Fermi edge |
+| {doc}`meshtool` | Inspect and remove the detector mesh pattern in fixed mode |
 | {doc}`data-explorer` | Browse files, preview data and metadata, and open supported datasets |
 | {doc}`periodic-table` | Inspect element data, absorption edges, masses, and photoionization cross sections |
 | {doc}`angle-calculator` | Plan experiments by visualizing angular and momentum coverage |
 | {doc}`bzplotter` | Create and export three-dimensional Brillouin-zone plots |
 | {doc}`notebook-shortcuts` | Launch interactive tools with IPython and Jupyter line magics |
 
-When a tool is opened from a managed ImageTool, ImageTool Manager can record the source
-relationship and place its results below the tool. See
-{ref}`imagetool-manager-nested-results` and {ref}`imagetool-manager-refresh`.
+For a result opened from a managed tool, see
+{ref}`imagetool-manager-refresh` to check which inputs it uses.
 
 ```{toctree}
 :hidden: true
