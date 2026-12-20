@@ -25,7 +25,6 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     _ProvenanceDisplayRow,
     _ProvenanceStepRef,
-    compose_display_provenance,
     full_data,
     public_data,
     recipe,
@@ -5592,9 +5591,11 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
     parent_data = xr.DataArray(
         np.arange(6, dtype=float).reshape((2, 3)), dims=("x", "y")
     )
+    spec = selection(IselOperation(kwargs={"x": 1}))
+    displayed = full_data(*spec.operations)
     parent = types.SimpleNamespace(
-        displayed_provenance_spec=full_data(),
         current_source_data=lambda: parent_data,
+        derive_provenance=Mock(return_value=displayed),
     )
     node = _fake_edit_node(
         full_data(),
@@ -5604,7 +5605,6 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
     node._replace_imagetool_data = Mock()
     node.set_source_binding = Mock()
     controller = _fake_edit_controller(node, parent=parent)
-    spec = selection(IselOperation(kwargs={"x": 1}))
 
     result = controller._replay_candidate_result(
         typing.cast("typing.Any", node),
@@ -5626,9 +5626,7 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
     with contextlib.ExitStack() as installation:
         controller._apply_validated_edit(edit, installation=installation)
 
-    displayed = compose_display_provenance(
-        parent.displayed_provenance_spec, spec, parent_data=parent_data
-    )
+    parent.derive_provenance.assert_called_once_with(spec, parent_data)
     node.set_source_binding.assert_called_once_with(
         spec, auto_update=True, state="fresh", provenance_spec=displayed
     )
@@ -5641,13 +5639,36 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
         installation=installation,
     )
 
+
+def test_code_free_edit_does_not_read_parent_for_approval() -> None:
+    node = _fake_edit_node(
+        full_data(), parent_uid="hidden", source_display_spec=full_data()
+    )
+    controller = _fake_edit_controller(node)
+    candidate = selection(IselOperation(kwargs={"x": 1}))
+    assert controller._provenance_local_edit_entries(node, "source", candidate) == (
+        (),
+        (),
+    )
+
+
+def test_edit_rejects_replay_without_a_source() -> None:
+    node = _fake_edit_node(full_data())
+    controller = _fake_edit_controller(node)
+    spec = selection(IselOperation(kwargs={"x": 1}))
     with pytest.raises(RuntimeError, match="Live provenance"):
         controller._replay_candidate_result(
             typing.cast("typing.Any", node),
             "display",
             spec,
         )
-    node.parent_uid = None
+    edit = provenance_edit_controller._ValidatedProvenanceEdit(
+        node=node,
+        scope="source",
+        data=xr.DataArray([1.0], dims="x"),
+        spec=spec,
+        filter_operation=None,
+    )
     with (
         contextlib.ExitStack() as installation,
         pytest.raises(RuntimeError, match="Source-bound edits"),

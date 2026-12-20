@@ -4068,6 +4068,9 @@ class _ProvenanceEditController:
         scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
     ) -> tuple[tuple[typing.Any, ...], tuple[typing.Any, ...]]:
+        entries = self._provenance_code_entries(candidate, node=node, scope=scope)
+        if not entries:
+            return (), ()
         current = (
             node.displayed_source_spec
             if scope == "source"
@@ -4081,17 +4084,12 @@ class _ProvenanceEditController:
                 scope=scope,
             )
         }
-        entries = self._provenance_code_entries(
-            candidate,
-            node=node,
-            scope=scope,
-        )
         edited_entries = tuple(
             entry
             for entry in entries
             if entry.document_identity() not in current_identities
         )
-        if scope == "source" and node.parent_uid is not None:
+        if edited_entries and scope == "source" and node.parent_uid is not None:
             parent = self._manager._parent_node(node)
             displayed_candidate = parent.derive_provenance(
                 candidate, parent.current_source_data()

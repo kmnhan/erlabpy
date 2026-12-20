@@ -160,8 +160,12 @@ def _compile_recorded_history(
     allow_unresolved_inputs: bool,
 ) -> str:
     """Share a recorded revision across slots within its document."""
+    # A view used by another calculation is an intermediate, even if it is
+    # the root of the recorded input. Only a standalone view needs a copy.
+    output = None
     if root is None:
         (root,) = history.roots
+        output = root
     keys = replay._recorded.setdefault(id(history), {})
     if root in keys:
         return keys[root]
@@ -173,7 +177,7 @@ def _compile_recorded_history(
         _add_recorded_steps(
             replay,
             lineage,
-            roots=roots,
+            output=output,
             names=history.source_names(lineage),
             scripts=history.scripts,
             external_inputs=external_inputs,
@@ -187,7 +191,7 @@ def _add_recorded_steps(
     replay: ReplayGraph,
     lineage: tuple[DataRevision, ...],
     *,
-    roots: Collection[str],
+    output: str | None,
     names: Mapping[str, str],
     scripts: Mapping[str, ToolProvenanceSpec] | None = None,
     watched_sources: Mapping[str, ToolProvenanceSpec] | None = None,
@@ -202,7 +206,7 @@ def _add_recorded_steps(
         key = keys[revision] = prefix + revision
         producer = row.producer
         if isinstance(producer, Application):
-            _add_application(replay, key, producer, final=revision in roots, keys=keys)
+            _add_application(replay, key, producer, final=revision == output, keys=keys)
         elif revision in names:
             name = _notebook_name(names[revision])
             if external_inputs is not None and name in external_inputs:
@@ -285,7 +289,7 @@ def _emit_recorded_lineage(
     keys = _add_recorded_steps(
         replay,
         lineage,
-        roots={revision_id},
+        output=revision_id,
         names=names,
         scripts=scripts,
         watched_sources=watched_sources,

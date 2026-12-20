@@ -39,6 +39,7 @@ from erlab._provenance._operations import (
     CoarsenOperation,
     ConcatOperation,
     DivideByCoordOperation,
+    ExtensionRoutineOperation,
     GaussianFilterOperation,
     InterpolationFromInputOperation,
     IselOperation,
@@ -1105,7 +1106,7 @@ def test_manager_derivation_context_menu_ignores_empty_space(
     assert len(exec_positions) == 1
 
 
-def test_manager_paste_steps_validation_error_branches(
+def test_manager_paste_steps_without_a_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     controller = _fake_edit_controller(None, metadata_uid=None)
@@ -1120,25 +1121,37 @@ def test_manager_paste_steps_validation_error_branches(
     )
     assert unavailable
 
-    node = _fake_edit_node(
-        full_data(),
-        parent_uid="parent",
-        source_display_spec=full_data(),
-    )
-    parent = _fake_edit_node(full_data(), uid="parent")
-    parent.current_source_data = lambda: xr.DataArray([1.0], dims=("x",))
-    controller = _fake_edit_controller(node, parent=parent)
-    monkeypatch.setattr(
-        controller,
-        "_replay_candidate_result",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("bad replay")),
-    )
-    with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure) as exc_info:
-        controller._paste_structured_steps(
-            node,
-            (QSelAggregationOperation(dims=("x",)),),
+
+def test_failed_paste_preserves_child_source(manager_context) -> None:
+    data = _provenance_paste_test_data()
+    with manager_context() as manager:
+        parent = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
         )
-    assert "pasted provenance steps" in exc_info.value.where
+        uid = manager.add_imagetool_child(
+            itool(data, manager=False, execute=False),
+            parent,
+            show=False,
+            source_spec=full_data(),
+            source_auto_update=True,
+        )
+        child = manager._child_node(uid)
+        original = child.source_spec
+        bad_step = ExtensionRoutineOperation(
+            script_name="missing.py",
+            source_hash="a" * 64,
+            routine_id="scale",
+            routine_name="Scale",
+            parameters={},
+        )
+        with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure) as exc:
+            manager._provenance_edit_controller._paste_structured_steps(
+                child, (bad_step,)
+            )
+        assert isinstance(exc.value.cause, erlab.extensions.ExtensionExecutionError)
+        assert child.has_source_binding
+        assert child.source_spec == original
+        xr.testing.assert_identical(child.current_public_data(), data)
 
 
 def test_manager_paste_steps_targets_editable_imagetools_only() -> None:

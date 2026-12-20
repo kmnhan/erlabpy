@@ -3454,7 +3454,11 @@ and its linked copy. The
 [batch test](../../tests/interactive/imagetool/manager/test_mainwindow.py)
 checks that the child's history contains the parent's revision and that
 Copy Full Code reproduces both filters from the raw scan, before and
-after reopening.
+after reopening. For a cut from a mesh correction, the generated selection
+acts directly on `corrected` or `mesh`. The
+[output test](../../tests/interactive/imagetool/manager/provenance/test_dependencies.py)
+executes both versions and checks the selected values. If a proposed edit
+has no executable code, its approval check needs no parent data.
 
 A visible child can open before its hidden parent joins the graph. The
 [loader](../../src/erlab/interactive/imagetool/manager/_workspace/_loading.py)

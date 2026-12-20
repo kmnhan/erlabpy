@@ -30,7 +30,6 @@ from erlab._provenance._model import (
     FileLoadSource,
     FileReplayCall,
     ScriptInput,
-    ToolProvenanceSpec,
     compose_full_provenance,
     file_load,
     full_data,
@@ -7976,21 +7975,61 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     assert node.imagetool is None
 
 
-def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
-    parent_data = xr.DataArray(np.arange(4.0), dims=("x",), name="parent")
+def test_managed_imagetool_materializes_selection_before_display(
+    manager_context,
+) -> None:
+    data = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"), name="scan")
+    binding = ImageToolSelectionSourceBinding(
+        selection_mode="isel", selection_indexers={"x": slice(0, 2)}
+    )
+    with manager_context() as manager:
+        index = manager.add_imagetool(ImageTool(data), show=False)
+        parent = manager._node_for_target(index)
+        node = _ManagedWindowNode(
+            manager,
+            "selection",
+            parent.uid,
+            None,
+            window_kind="imagetool",
+            source_binding=binding,
+        )
+        manager._register_child_node(node)
+        assert node.source_binding is None
+        assert node.source_spec == binding.materialize(data)
+        expected = data.isel(x=slice(0, 2))
+        xr.testing.assert_identical(node.source_spec.apply(data), expected)
+        history = node.displayed_provenance_spec
+        assert history is not None
+        result = _exec_generated_code(history.display_code(), {"data": data})
+        xr.testing.assert_identical(result["derived"], expected)
 
-    class _FakeTreeView:
-        def __init__(self) -> None:
-            self.refreshed: list[str] = []
+        with pytest.raises(TypeError, match="provenance_spec must be"):
+            node.set_source_binding(full_data(), provenance_spec={"kind": "full_data"})
+        with pytest.raises(TypeError, match="provenance_spec must be"):
+            node.set_detached_provenance({"kind": "script"}, replay_source_data=None)
 
-        def refresh(self, uid: str) -> None:
-            self.refreshed.append(uid)
+        spec = script(
+            ScriptCodeOperation(label="Use output", code="result = data + 1"),
+            start_label="Start from data",
+            active_name="result",
+        )
+        node.set_detached_provenance(spec, replay_source_data=None)
+        assert node.provenance_spec == spec
+        _, step = node.derivation_display_rows
+        assert step.entry.code is not None
+        result = _exec_generated_code(step.entry.code, {"data": data})
+        xr.testing.assert_identical(result["result"], data + 1)
+        assert not node.has_source_binding
+        with pytest.raises(RuntimeError, match="not bound"):
+            node._materialized_source_spec(data)
+        assert node._resolved_output_payload() is None
+        assert not node._update_from_parent_source()
+        assert not node.handle_parent_source_replaced(data)
 
+
+def test_managed_imagetool_defers_output_without_a_window(manager_context) -> None:
     class _OutputTool(_PersistentTool):
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__(data)
-            self.output_data: xr.DataArray | None = None
-            self.output_provenance: ToolProvenanceSpec | None = None
+        output_data: xr.DataArray | None = None
 
         def output_imagetool_data(
             self, output_id: str | enum.Enum
@@ -7999,259 +8038,52 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
             return self.output_data
 
         def output_imagetool_provenance(
-            self,
-            output_id: str | enum.Enum,
-            data: xr.DataArray,
-        ) -> ToolProvenanceSpec | None:
+            self, output_id: str | enum.Enum, data: xr.DataArray
+        ) -> None:
             assert output_id == "out"
             assert data is self.output_data
-            return self.output_provenance
 
-    class _FakeManager(QtWidgets.QWidget):
-        def __init__(self, parent_tool: _OutputTool) -> None:
-            super().__init__()
-            self._workspace_state = _ManagerWorkspaceState()
-            self._operations = _ManagedOperations(self)
-            self._provenance_revisions = self._operations.revisions
-            self.tree_view = _FakeTreeView()
-            self.updated: list[str] = []
-            self.marked: list[tuple[str, str]] = []
-            self.unavailable: list[str] = []
-            self.removed: list[str] = []
-            self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
-            self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
-            self.retired_windows: list[QtWidgets.QWidget] = []
-            self._tool_graph = _ManagerToolGraph()
-            self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(
-                self._tool_graph, operation_graph=lambda: self._operations.graph
-            )
-            self._extensions = types.SimpleNamespace(
-                execution=types.SimpleNamespace(
-                    run_operation=lambda *_args, **_kwargs: pytest.fail(
-                        "built-in provenance must not use extension execution"
-                    ),
-                    capture_replay_sources=lambda: contextlib.nullcontext(
-                        types.SimpleNamespace(
-                            require_current_for_publication=lambda: None,
-                            publish=lambda: None,
-                        )
-                    ),
-                )
-            )
-            self._workspace_controller = types.SimpleNamespace(
-                local_provenance_change=lambda **_kwargs: contextlib.nullcontext(),
-                _configure_tool_code_trust=lambda _tool, **_kwargs: None,
-                _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
-            )
-            self._lineage_controller = types.SimpleNamespace(
-                _parent_source_data_for_uid=self._parent_source_data_for_uid,
-                _has_recorded_script_input=lambda item: (
-                    item.revision_id is not None
-                    and self._provenance_revisions.has_data(item.revision_id)
-                ),
-                _propagate_source_state_from_uid=(
-                    self._propagate_source_state_from_uid
-                ),
-                _refresh_source_chain_to_uid=self._refresh_source_chain_to_uid,
-                _resume_pending_source_refreshes=(
-                    self._resume_pending_source_refreshes
-                ),
-            )
-            self.parent_node = types.SimpleNamespace(
-                tool_window=parent_tool,
-                provenance_spec=None,
-                displayed_provenance_spec=None,
-                current_source_data=lambda: parent_tool.tool_data,
-            )
-
-        def _update_info(self, *, uid: str) -> None:
-            self.updated.append(uid)
-
-        def _parent_node(self, _node: _ManagedWindowNode) -> object:
-            return self.parent_node
-
-        def _parent_source_data_for_uid(self, uid: str) -> xr.DataArray:
-            assert uid == "child"
-            return typing.cast("_OutputTool", self.parent_node.tool_window).tool_data
-
-        def _propagate_source_state_from_uid(self, uid: str, state: str) -> None:
-            self.marked.append((uid, state))
-            node = self._tool_graph.nodes.get(uid)
-            if node is not None:
-                node._set_source_state(state)
-            if state == "unavailable":
-                self.unavailable.append(uid)
-
-        def _resume_pending_source_refreshes(self, uid: str) -> None:
-            self.updated.append(f"resumed:{uid}")
-
-        def _refresh_source_chain_to_uid(self, uid: str) -> bool:
-            self.updated.append(f"refresh:{uid}")
-            return True
-
-        def _remove_childtool(self, uid: str) -> None:
-            self.removed.append(uid)
-            self._tool_graph.nodes.pop(uid, None)
-
-        def _install_workspace_save_shortcut(self, _widget: QtWidgets.QWidget) -> None:
-            return
-
-        def _register_interaction_window(
-            self, widget: QtWidgets.QWidget | None
-        ) -> None:
-            self.registered_interaction_windows.append(widget)
-
-        def _unregister_interaction_window(
-            self, widget: QtWidgets.QWidget | None
-        ) -> None:
-            self.unregistered_interaction_windows.append(widget)
-
-        def _retain_window_until_destroyed(self, widget: QtWidgets.QWidget) -> None:
-            self.retired_windows.append(widget)
-
-        def _release_retired_window(self, widget: QtWidgets.QWidget) -> None:
-            with contextlib.suppress(ValueError):
-                self.retired_windows.remove(widget)
-
-        def _queue_idle_work(
-            self,
-            _key: typing.Hashable,
-            callback: typing.Callable[[], None],
-            *,
-            require_idle: bool = True,
-        ) -> None:
-            _ = require_idle
-            callback()
-
-        def _mark_node_state_dirty(self, _uid: str) -> None:
-            return
-
-        def _mark_tool_info_dirty(self, uid: str) -> None:
-            self._mark_node_state_dirty(uid)
-
-        def _schedule_details_refresh(self, uid: str) -> None:
-            self._update_info(uid=uid)
-
-        def _mark_node_data_dirty(self, _uid: str) -> None:
-            return
-
-        def _refresh_dependency_dependents(self, _uid: str) -> None:
-            return
-
-    parent_tool = _OutputTool(parent_data)
-    qtbot.addWidget(parent_tool)
-    parent_tool.set_script_inputs(
-        (ScriptInput(name="data"),),
-        primary_input="data",
-    )
-    manager = _FakeManager(parent_tool)
-    qtbot.addWidget(manager)
-    node = _ManagedWindowNode(
-        manager,
-        "child",
-        "parent",
-        None,
-        window_kind="imagetool",
-    )
-    manager._tool_graph.nodes["child"] = node
-    with pytest.raises(RuntimeError, match="not bound"):
-        node._materialized_source_spec(parent_data)
-
-    source_binding = ImageToolSelectionSourceBinding(
-        selection_mode="isel",
-        selection_indexers={"x": slice(0, 2)},
-    )
-    bound_node = _ManagedWindowNode(
-        manager,
-        "bound",
-        "parent",
-        None,
-        window_kind="imagetool",
-        source_binding=source_binding,
-    )
-    manager._tool_graph.nodes["bound"] = bound_node
-    assert bound_node._source_binding is None
-    assert bound_node._source_spec == source_binding.materialize(parent_data)
-
-    with pytest.raises(TypeError, match="provenance_spec must be"):
-        node.set_source_binding(
-            full_data(),
-            provenance_spec=typing.cast("object", {"kind": "full_data"}),
+    data = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        index = manager.add_imagetool(ImageTool(data), show=False)
+        tool = _OutputTool(data)
+        tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        parent_uid = manager.add_childtool(
+            tool, script_inputs={"data": index}, show=False
         )
-    with pytest.raises(TypeError, match="provenance_spec must be"):
-        node.set_detached_provenance(
-            typing.cast("object", {"kind": "script"}),
-            replay_source_data=None,
+        node = _ManagedWindowNode(
+            manager, "child", parent_uid, None, window_kind="imagetool", output_id="out"
         )
+        manager._register_child_node(node)
+        node.show()
+        assert node.window is None
+        assert node._resolved_output_payload() is None
+        tool.output_data = data + 1
+        payload = node._resolved_output_payload()
+        assert payload is not None
+        xr.testing.assert_identical(payload[0], data + 1)
 
-    display_spec = script(
-        ScriptCodeOperation(label="Use output", code="result = data + 1"),
-        start_label="Start from data",
-        active_name="result",
-    )
-    node.set_detached_provenance(display_spec, replay_source_data=None)
-    assert node._provenance_spec == display_spec
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
+        assert not node._update_from_parent_source()
+        assert node.source_state == "stale"
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="fresh")
+        tool.output_data = None
+        assert not node._update_from_parent_source()
+        assert node.source_state == "unavailable"
 
-    assert node._resolved_output_payload() is None
-    node.set_output_binding("out", state="fresh")
-    manager.parent_node.tool_window = None
-    assert node._resolved_output_payload() is None
-    manager.parent_node.tool_window = parent_tool
-    assert node._resolved_output_payload() is None
+        tool.output_data = data + 2
+        node.set_output_binding("out", auto_update=True)
+        assert not node._update_from_parent_source()
+        assert node.source_state == "unavailable"
 
-    parent_tool.output_data = xr.DataArray(np.arange(4.0) + 1.0, dims=("x",))
-    payload = node._resolved_output_payload()
-    assert payload is not None
-    xr.testing.assert_identical(payload[0], parent_tool.output_data)
+        for auto_update in (False, True):
+            node.set_output_binding("out", auto_update=auto_update)
+            assert not node.handle_parent_source_replaced(data)
+            assert node.source_state == "stale"
+            assert node.window is None
 
-    node.window = None
-    node.set_detached_provenance(display_spec, replay_source_data=None)
-    assert [row.entry.label for row in node.derivation_display_rows] == [
-        "Start from data",
-        "Use output",
-    ]
-    node._handle_tool_data_changed()
-    node.show()
-
-    node.set_output_binding("out", state="fresh")
-    parent_tool.set_script_inputs(
-        parent_tool.script_inputs,
-        primary_input="data",
-        state="stale",
-    )
-    assert not node._update_from_parent_source()
-    assert node.source_state == "stale"
-    assert manager.marked[-1] == ("child", "stale")
-
-    parent_tool.set_script_inputs(
-        parent_tool.script_inputs,
-        primary_input="data",
-        state="fresh",
-    )
-    parent_tool.output_data = None
-    assert not node._update_from_parent_source()
-    assert node.source_state == "unavailable"
-
-    node.set_detached_provenance(None, replay_source_data=None)
-    assert not node._update_from_parent_source()
-
-    parent_tool.output_data = xr.DataArray(np.arange(4.0) + 2.0, dims=("x",))
-    node.set_output_binding("out", auto_update=True, state="fresh")
-    assert not node._update_from_parent_source()
-    assert manager.unavailable[-1] == "child"
-
-    node.set_output_binding("out", auto_update=False, state="fresh")
-    assert not node.handle_parent_source_replaced(parent_data)
-    assert node.source_state == "stale"
-
-    node.set_output_binding("out", auto_update=True, state="fresh")
-    parent_tool.output_data = None
-    assert not node.handle_parent_source_replaced(parent_data)
-    assert node.source_state == "stale"
-
-    node.set_detached_provenance(None, replay_source_data=None)
-    assert not node.handle_parent_source_replaced(parent_data)
+        manager._child_node(parent_uid).window = None
+        assert node._resolved_output_payload() is None
 
 
 def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) -> None:
