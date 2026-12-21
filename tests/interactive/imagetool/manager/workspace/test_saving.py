@@ -190,7 +190,7 @@ def test_first_output_from_released_editor(
         expected = editor.output_imagetool_data(editor.Output.CONVERTED)
         # The released workspace stored the editor without a native input.
         with monkeypatch.context() as patch:
-            patch.setattr(editor, "_graph_preview", lambda: None)
+            patch.setattr(manager._operations, "attach_tool", lambda _node: None)
             uid = add_source_childtool(manager, editor, source, show=visible)
             _save_legacy_generation(manager, path)
         controller = manager._workspace_controller
@@ -350,7 +350,10 @@ def test_tool_result_checkpoint_before_first_output(
             show=False,
         )
         tool = DenoiseTool(data, data_name="spectrum")
-        uid = add_source_childtool(manager, tool, index, show=visible)
+        with monkeypatch.context() as patch:
+            if embedded:
+                patch.setattr(manager._operations, "attach_tool", lambda _node: None)
+            uid = add_source_childtool(manager, tool, index, show=visible)
         tool.tta_check.setChecked(False)
         tool.energy_spin.setValue(8)
         tool.angle_spin.setValue(10)

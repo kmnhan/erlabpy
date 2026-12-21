@@ -617,6 +617,9 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             return
         deferred_refresh = task.update_input and self._source_refresh_deferred
         self._invalidate_denoise(abort_refresh=False)
+        if deferred_refresh and not self._pending_inputs_current():
+            self.abort_source_refresh()
+            return
         if error is not None or result is None:
             if deferred_refresh:
                 self.abort_source_refresh()

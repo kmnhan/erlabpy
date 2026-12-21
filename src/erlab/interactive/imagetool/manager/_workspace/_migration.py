@@ -109,34 +109,37 @@ def _ordered_nodes(
             dependencies.done(uid)
 
 
-def _known_revisions(
+def _bind_consumer_revisions(
     nodes: Mapping[str, _ManagedWindowNode],
     store: _ProvenanceRevisionStore,
-) -> dict[str, str]:
-    keys: dict[str, str] = {}
-
-    # Older documents may keep the only reference to a shared revision on
-    # its consumers. A window can have moved since they read that value.
+) -> None:
+    """Recover a released input ID only for the same window, role and snapshot."""
     for node in nodes.values():
-        if node.current_revision_id is not None and store.has_data(
-            node.current_revision_id
-        ):
-            keys[node.uid] = node.current_revision_id
-        spec = node.provenance_spec
-        if spec is None:
-            continue
-        for item in spec.replay_inputs:
+        if node.is_imagetool:
+            spec = node.provenance_spec
+            inputs = () if spec is None else spec.replay_inputs
+        else:
+            inputs = node.tool_script_inputs
+        for item in inputs:
+            parent = nodes.get(item.node_uid or "")
             if (
-                item.node_uid is not None
-                and item.node_uid in nodes
-                and item.revision_id is not None
-                and store.has_data(item.revision_id)
-                and item.node_snapshot_token
-                == nodes[item.node_uid].snapshot_token_for_role(item.data_role)
+                parent is None
+                or not parent.is_imagetool
+                or parent.current_revision_id is not None
+                or not item.follow_source
+                or item.revision_id is None
+                or not store.has_data(item.revision_id)
+                or item.node_snapshot_token != parent.source_snapshot_token
             ):
-                keys.setdefault(item.node_uid, item.revision_id)
-
-    return keys
+                continue
+            # A released display filter can share the source token and
+            # still have its own signed script. Observe that filter below.
+            if item.data_role == "displayed" and (
+                parent.snapshot_token != parent.source_snapshot_token
+                or parent.recorded_display_filter is not None
+            ):
+                continue
+            parent.restore_current_revision_id(item.revision_id)
 
 
 def _eligible_window(node: _ManagedWindowNode) -> bool:
@@ -165,7 +168,11 @@ class _WindowRevisions:
         self._nodes = nodes
         self._store = store
         self._payloads = payloads
-        self._keys = _known_revisions(nodes, store)
+        self._keys = {
+            uid: key
+            for uid, node in nodes.items()
+            if (key := node.current_revision_id) is not None and store.has_data(key)
+        }
         self._copies: dict[str, str] = {}
         counts = Counter(self._keys.values())
         self._shared = {key for key, count in counts.items() if count > 1}
@@ -265,8 +272,10 @@ def recover_legacy_graph(
     payloads: Mapping[str, _revisions.LegacyPayload],
 ) -> None:
     """Recover only calculations whose original inputs can be identified."""
+    rows = {node.uid: node for node in incoming}
+    _bind_consumer_revisions(rows, operations.revisions)
     nodes = {}
-    for node in incoming:
+    for node in rows.values():
         if not node.is_imagetool:
             continue
         if node.pending_workspace_memory_payload is not None:

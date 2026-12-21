@@ -11,7 +11,7 @@ from graphlib import CycleError, TopologicalSorter
 from erlab._provenance._checkpoint import _immutable_values
 from erlab._provenance._code import _validate_active_name
 from erlab._provenance._migration import parse_legacy_history
-from erlab._provenance._model import parse_tool_provenance_spec
+from erlab._provenance._model import parse_script_inputs, parse_tool_provenance_spec
 from erlab._provenance._trust import provenance_requires_code_trust
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
@@ -469,9 +469,32 @@ def _validate_window_histories(
     """Reject competing bindings before any imported records enter the store."""
     for node in workspace_format._iter_workspace_manifest_node_entries(manifest):
         uid = node.get("uid")
-        if node.get("kind") != "imagetool" or uid not in document.entries:
+        if uid not in document.entries:
             continue
         saved = document.entries[uid]
+        if node.get("kind") == "tool":
+            # The portable tool metadata also names the inputs for a rerun.
+            # It cannot redirect a graph edge when the editor materializes.
+            key = _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
+            attrs = workspace_format._restore_workspace_manifest_attrs(
+                node.get("payload_attrs"), keys=frozenset({key})
+            )
+            bindings = tuple(
+                (item.name, item.node_uid, item.data_role, item.revision_id)
+                for item in parse_script_inputs(attrs.get(key))
+                if item.follow_source
+                and item.revision_id is not None
+                and item.node_uid is not None
+                and (
+                    item.node_uid in document.entries
+                    or item.node_uid in document.closed
+                )
+            )
+            if bindings != saved.tracked_inputs:
+                raise ValueError("Conflicting tool inputs in workspace")
+            continue
+        if node.get("kind") != "imagetool":
+            continue
         if "current_revision_id" in node:
             raise ValueError("Conflicting ImageTool source revision")
         for key in {saved.source, saved.displayed}:

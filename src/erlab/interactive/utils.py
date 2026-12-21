@@ -3512,12 +3512,24 @@ class _ToolPreview:
 
 
 @dataclass(frozen=True)
+class _AcceptedFit:
+    """Inputs and reports still in use while the editor prepares a new fit."""
+
+    inputs: Mapping[str, xr.DataArray]
+    status: pydantic.BaseModel
+    append_report: Callable[[xr.Dataset], xr.Dataset]
+    restore: Callable[[], None]
+
+
+@dataclass(frozen=True)
 class _ToolInputTransaction:
     script_inputs: tuple[ScriptInput, ...]
     commit: Callable[[], None] | None = None
     publication_context: Callable[[], contextlib.AbstractContextManager[None]] = (
         contextlib.nullcontext
     )
+    is_current: Callable[[], bool] | None = None
+    prior_fit: _AcceptedFit | None = None
 
 
 @dataclass(frozen=True)
@@ -4770,9 +4782,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     @typing.final
     def _notify_data_changed(self) -> None:
-        """Report an accepted calculation or a change to its input arrays."""
+        """Report new input data or a completed or discarded calculation."""
         if not (
             self._source_refreshing
+            or self._source_refresh_deferred
             or self._restoring_from_dataset
             or self._flushing_restore_work
         ):
@@ -4987,9 +5000,45 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return accepted inputs and inputs held by an active refresh."""
         return self._input_state().active_script_inputs
 
-    def _discard_input_transaction(self) -> None:
+    def _pending_inputs_current(self) -> bool:
+        pending = self._pending_input_transaction
+        return pending is None or pending.is_current is None or pending.is_current()
+
+    def _retain_before_refit(
+        self,
+        status: M,
+        append_report: Callable[[xr.Dataset], xr.Dataset],
+        rollback: Callable[[], None],
+    ) -> None:
+        """Keep the last accepted scan while the editor shows a fit in progress."""
+        pending = self._pending_input_transaction
+        if pending is None:
+            return
+        self._flush_pending_history_changes()
+        previous, following = self._prev_states.copy(), self._next_states.copy()
+
+        def restore() -> None:
+            restoring = self._restoring_from_dataset
+            self._restoring_from_dataset = True
+            try:
+                rollback()
+                self._prev_states, self._next_states = previous, following
+                self._update_history_actions()
+            finally:
+                self._restoring_from_dataset = restoring
+
+        # Retain arrays by reference. Serialize them only if a save occurs.
+        fit = _AcceptedFit(
+            self._persistence_data_items(), status, append_report, restore
+        )
+        self._pending_input_transaction = replace(pending, prior_fit=fit)
+
+    def _discard_input_transaction(self, *, accepted: bool = False) -> None:
+        previous = self._pending_input_transaction
         self._pending_input_transaction = None
         self._source_refresh_deferred = False
+        if not accepted and previous is not None and previous.prior_fit is not None:
+            previous.prior_fit.restore()
 
     @property
     def primary_input(self) -> str | None:
@@ -5060,6 +5109,21 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 raise ValueError("primary_input must name a script input")
         elif primary_input is not None:
             raise ValueError("primary_input requires at least one script input")
+
+        if (
+            self._managed_result_callback is not None
+            and normalized != self._script_inputs
+        ):
+            manager, uid = self._managed_output_imagetool_parent()
+            if (
+                manager is not None
+                and uid is not None
+                and uid in manager._operations.graph
+                and not manager._operations.installing(uid)
+            ):
+                raise ValueError(
+                    "A managed tool must accept new inputs with its result"
+                )
 
         # Restoring the accepted inputs can still discard a pending result.
         changed = (
@@ -5207,6 +5271,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def finalize_source_refresh(self) -> None:
         """Record that the current source refresh has been applied to the tool."""
+        if self._source_refresh_deferred and not self._pending_inputs_current():
+            self.abort_source_refresh()
+            return
         rerun_requested = self._source_refresh_rerun_requested
         self._source_refresh_rerun_requested = False
         transaction = self._pending_input_transaction
@@ -5230,7 +5297,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     changed=transaction.script_inputs != self._script_inputs
                 ):
                     self._script_inputs = transaction.script_inputs
-            self._discard_input_transaction()
+            self._discard_input_transaction(accepted=True)
             self._set_source_state(
                 "stale" if rerun_requested and not self._source_auto_update else "fresh"
             )
@@ -5405,6 +5472,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         refreshed_script_inputs: Sequence[ScriptInput],
         *,
         on_commit: Callable[[], None] | None = None,
+        is_current: Callable[[], bool] | None = None,
         publication_context: Callable[[], contextlib.AbstractContextManager[None]] = (
             contextlib.nullcontext
         ),
@@ -5430,7 +5498,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._discard_input_transaction()
             self._source_refreshing = True
             self._pending_input_transaction = _ToolInputTransaction(
-                refreshed_inputs, on_commit, publication_context
+                refreshed_inputs, on_commit, publication_context, is_current
             )
             try:
                 return self.update_inputs(validated)
@@ -5549,14 +5617,18 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Get the full qualified name of the class."""
         return f"{cls.__module__}:{cls.__qualname__}"
 
-    @property
-    def _saved_tool_attrs(self) -> dict:
+    @staticmethod
+    def _tool_state_json(status: pydantic.BaseModel) -> str:
+        return _model_dump_json(status)
+
+    def _saved_tool_attrs(
+        self, data_name: Hashable | None, status: pydantic.BaseModel
+    ) -> dict:
         self._flush_pending_history_write()
-        data_name = self.tool_data.name
         if data_name is None:
             data_name = _persistence_constants.NONE_TOOL_DATA_NAME
         attrs: dict[str, typing.Any] = {
-            "tool_state": _model_dump_json(self._saved_tool_status()),
+            "tool_state": self._tool_state_json(status),
             "tool_data_name": str(data_name),
             "tool_title": self.windowTitle(),
             "tool_cls_qualname": self._qual_name(),
@@ -5902,7 +5974,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return payload
 
     def _saved_tool_data_dataset(self) -> xr.Dataset:
-        data_items = self._all_persistence_data_items()
+        pending = self._pending_input_transaction
+        fit = None if pending is None else pending.prior_fit
+        data_items = self._all_persistence_data_items() if fit is None else fit.inputs
         required_items = {_persistence_constants.SAVED_TOOL_DATA_NAME}
         required_items.update(self._persistence_input_item_keys().values())
         missing_items = required_items.difference(data_items)
@@ -5937,12 +6011,18 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             else:
                 variables[variable_name] = _tool_data_to_blob(data, variable_name)
 
-        ds = xr.Dataset(variables).assign_attrs(self._saved_tool_attrs)
+        data_name = data_items[_persistence_constants.SAVED_TOOL_DATA_NAME].name
+        status = self._saved_tool_status() if fit is None else fit.status
+        ds = xr.Dataset(variables, attrs=self._saved_tool_attrs(data_name, status))
         if references:
             ds.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
                 references
             )
-        return ds
+        return (
+            self._append_persistence_payload(ds)
+            if fit is None
+            else fit.append_report(ds)
+        )
 
     def to_dataset(self) -> xr.Dataset:
         """Get the :class:`xarray.Dataset` representation of the tool window.
@@ -5964,7 +6044,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self._normalize_approved_provenance()
         self._flush_pending_history_write()
         ds = self._saved_tool_data_dataset()
-        ds = self._append_persistence_payload(ds)
         store_code_payload_entries(
             ds.attrs,
             self._code_trust_payload_entries_from_dataset(ds),

@@ -1755,9 +1755,13 @@ class Fit2DTool(Fit1DTool):
 
         self._do_transpose()
 
-    @_rebuild_ui(mark_fresh=False)
     def _do_transpose(self) -> None:
         """Transpose the full 2D data (swap axes)."""
+        self._transpose_full_data()
+        self._notify_data_changed()
+
+    @_rebuild_ui(mark_fresh=False)
+    def _transpose_full_data(self) -> None:
         self._init_full_data_state(
             self._data_full.transpose(),
             uncertainty=(
@@ -2167,10 +2171,13 @@ class Fit2DTool(Fit1DTool):
             else "value",
         )
 
-    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
+    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
         from erlab.analysis.fit._parameter import _parameter_table
 
         self._flush_restore_work()
+        # An empty part of a fitted scan still has a table with missing rows.
+        if not any(result is not None for result in self._result_ds_full):
+            return None
         selected = self._y_range_slice()
         results = self._result_ds_full[selected]
         rows = self._fit_result_params_list(results)
@@ -2645,8 +2652,15 @@ class Fit2DTool(Fit1DTool):
 
     @QtCore.Slot()
     def _y_range_edited(self) -> None:
-        self._y_minmax_changed()
         self._notify_data_changed()
+        self._y_minmax_changed()
+
+    def _restore_history_state(self, state: Fit1DTool.StateModel) -> None:
+        previous = self._y_range_slice()
+        dims = self._data_full.dims
+        self.tool_status = state
+        if self._data_full.dims != dims or self._y_range_slice() != previous:
+            self._notify_data_changed()
 
     def _y_minmax_changed(self) -> None:
         y_vals = self._y_values()
@@ -2961,6 +2975,7 @@ class Fit2DTool(Fit1DTool):
         """Reject an outcome if its configuration or target slice changed."""
         return (
             super()._fit_job_is_current(job)
+            and self._pending_inputs_current()
             and job.target_index == self._current_idx
             and (
                 job.figure_metadata is None
@@ -3260,27 +3275,52 @@ class Fit2DTool(Fit1DTool):
         direct_weights = (
             None if explicit_uncertainty is not None else self._direct_weights_full
         )
-        self._rebuild_ui_for_full_data(
-            data,
-            self._params.copy(),
-            uncertainty=(
-                explicit_uncertainty
-                if explicit_uncertainty is not None
-                else self._uncertainty_full
-                if direct_weights is None
-                else None
-            ),
-            direct_weights=direct_weights,
-        )
-        with self._history_suppressed():
-            self.tool_status = status
-        self._refresh_main_image()
+        params = self._params
+
+        def install(
+            scan: xr.DataArray,
+            uncertainty: xr.DataArray | None,
+            weights: xr.DataArray | None,
+        ) -> None:
+            self._rebuild_ui_for_full_data(
+                scan, params.copy(), uncertainty=uncertainty, direct_weights=weights
+            )
+            with self._history_suppressed():
+                self.tool_status = status
+            self._refresh_main_image()
+            self._write_history = True
+            self._reset_history_stack()
+            self.restoreGeometry(old_geom)
+
+        if (
+            self._source_refreshing
+            and had_fit
+            and self.refit_on_source_update_check.isChecked()
+        ):
+            prior = self._data_full, self._uncertainty_full, self._direct_weights_full
+            rows = self._result_ds_full
+            if self._serialized_fit_result_blob is None:
+                self._cache_fit_result_payload()
+            blob, fresh = self._serialized_fit_result_blob, self._fit_is_current
+
+            def append_report(ds: xr.Dataset) -> xr.Dataset:
+                return self._append_fit_report(
+                    ds, None if blob is None else blob.copy(), current=fresh
+                )
+
+            def restore() -> None:
+                install(*prior)
+                self._result_ds_full = rows
+                self._serialized_fit_result_blob = blob
+                self._refresh_contents_from_index(mark_fit_stale=not fresh)
+                self._update_param_plot_options()
+                self._update_param_plot()
+
+            self._retain_before_refit(status, append_report, restore)
+        install(data, inputs.get("uncertainty", self._uncertainty_full), direct_weights)
         self._refresh_contents_from_index()
         self._update_param_plot()
-        self._write_history = True
-        self._reset_history_stack()
         self._mark_fit_stale()
-        self.restoreGeometry(old_geom)
         self._notify_data_changed()
 
         if had_fit and self.refit_on_source_update_check.isChecked():
@@ -4166,7 +4206,9 @@ class Fit2DTool(Fit1DTool):
             use_graph = True
         else:
             use_graph = self._uses_parameter_graph()
-            preview = self._graph_preview()
+            preview = typing.cast(
+                "erlab.interactive.utils._ToolPreview", self._graph_preview()
+            )
             table = preview.data
             spec = (
                 self._model_fit_provenance(preview.operations)

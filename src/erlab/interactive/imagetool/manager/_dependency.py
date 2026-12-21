@@ -81,7 +81,7 @@ class _ManagerDependencyTracker:
     def refs_for_uid(self, uid: str) -> tuple[ScriptInputDependencyRef, ...]:
         """Index named script inputs only while the host owns their bindings."""
         node = self._graph.nodes.get(uid)
-        if node is None or self._operation_graph().has_recipe(uid):
+        if node is None or self._operation_graph().owns_inputs(uid):
             # A row can have been indexed before its first graph publication.
             # The graph already owns both directions of the live edges.
             self._clear_refs(uid)
@@ -117,7 +117,7 @@ class _ManagerDependencyTracker:
     def source_uids(self, uid: str, *, include_parent: bool = False) -> tuple[str, ...]:
         """Return the live input IDs, including a legacy parent for cycle checks."""
         graph = self._operation_graph()
-        if graph.has_recipe(uid):
+        if graph.owns_inputs(uid):
             return graph.live_sources(uid)
         sources = dict.fromkeys(ref.node_uid for ref in self.refs_for_uid(uid))
         if include_parent:
@@ -133,7 +133,7 @@ class _ManagerDependencyTracker:
 
     def status_for_uid(self, uid: str) -> _DependencyStatus | None:
         graph = self._operation_graph()
-        if graph.has_recipe(uid):
+        if graph.owns_inputs(uid):
             sources = graph.live_sources(uid)
             if not sources:
                 return None
@@ -175,7 +175,7 @@ class _ManagerDependencyTracker:
         if not dependents:
             return list(graph.followers(uid))
         return [
-            *(key for key in dependents if not graph.has_recipe(key)),
+            *(key for key in dependents if not graph.owns_inputs(key)),
             *graph.followers(uid),
         ]
 

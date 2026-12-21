@@ -353,13 +353,16 @@ class _LineageController:
         )
 
     def _refresh_dependency_dependents(self, uid: str) -> None:
+        graph = self._manager._operations.graph
         refresh_figures = False
         tree_uids: list[str] = []
         for dependent_uid in self._manager._dependency_tracker.dependent_uids(uid):
             dependent = self._manager._tool_graph.nodes.get(dependent_uid)
             if dependent is not None and dependent.is_imagetool:
                 self._manager._operations.sync_checkpoint_state(dependent)
-            if dependent is not None and dependent.tool_script_inputs:
+            elif dependent is not None and (
+                graph.owns_inputs(dependent_uid) or dependent.tool_script_inputs
+            ):
                 state = self._tool_input_source_state(dependent)
                 status = self._manager._dependency_tracker.status_for_uid(dependent_uid)
                 tool = dependent.tool_window
@@ -1110,8 +1113,6 @@ class _LineageController:
                     if force_live_reload:
                         operations.graph.reload(target_uid, reloaded_uids=reloaded_uids)
                     else:
-                        # Auto can run before the editor shows the stale state.
-                        operations.graph.set_checkpoint_stale(target_uid, stale=True)
                         operations.graph.refresh(target_uid)
                     updated = True
                 else:
@@ -1128,6 +1129,16 @@ class _LineageController:
                         updated = tool._apply_inputs(
                             resolved,
                             refreshed_inputs,
+                            is_current=functools.partial(
+                                operations.graph.tool_inputs_current,
+                                target_uid,
+                                {
+                                    item.name: item.revision_id
+                                    for item in refreshed_inputs
+                                },
+                            )
+                            if operations.graph.owns_inputs(target_uid)
+                            else None,
                             on_commit=lambda: self._manager._provenance_revisions.merge(
                                 revisions
                             ),
@@ -2089,7 +2100,7 @@ class _LineageController:
         state: _ManagedWindowNode._source_state_type,
     ) -> None:
         graph = self._manager._operations.graph
-        if state == "fresh" and (not graph.has_recipe(uid) or graph.is_stale(uid)):
+        if state == "fresh" and (not graph.owns_inputs(uid) or graph.is_stale(uid)):
             raise ValueError("A fresh source needs a current calculation")
         source = self._manager._tool_graph.nodes.get(uid)
         if source is not None:
@@ -2117,7 +2128,11 @@ class _LineageController:
                 source_uid
             ):
                 dependent = self._manager._tool_graph.nodes.get(dependent_uid)
-                if dependent is not None and dependent.tool_script_inputs:
+                if (
+                    dependent is not None
+                    and not graph.owns_inputs(dependent_uid)
+                    and dependent.tool_script_inputs
+                ):
                     target_uids.append(dependent_uid)
                 elif dependent is not None and dependent.is_imagetool:
                     # A stale calculation has not advanced its snapshot yet.

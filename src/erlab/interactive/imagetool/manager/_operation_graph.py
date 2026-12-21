@@ -53,6 +53,7 @@ from erlab._provenance._operations import (
     RenameOperation,
     TransposeOperation,
 )
+from erlab._provenance._records import ToolInput
 from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import provenance_operation_requires_code_trust
 from erlab.interactive.imagetool.manager._revision_history import (
@@ -372,6 +373,8 @@ class _ManagedOperations:
             and tool._uses_graph_outputs()
         ):
             self.accept_tool_result(node, tool._graph_preview())
+            if self.graph.owns_inputs(node.uid) and self.graph.is_stale(node.uid):
+                node._set_source_state("stale")
 
     def accept_tool_result(
         self,
@@ -382,16 +385,45 @@ class _ManagedOperations:
         tool = node.tool_window
         if tool is None or node.uid in self._installing:
             return
-        if preview is None:
-            if node.uid in self.graph:
-                # Clearing a fit must not redirect its views to the raw input.
-                self.graph.clear_tool_preview(node.uid)
-            return
-        operations = preview.operations
         inputs: dict[str, PreviewInput] = {}
         outputs = {}
         labels: _InputLabels = ()
         with ExitStack() as rollback, ExitStack() as views:
+            tracked = []
+            for item in tool.script_inputs:
+                if (
+                    not item.follow_source
+                    or item.node_uid is None
+                    or item.revision_id is None
+                    or not (
+                        self.graph.has_revision(item.revision_id)
+                        or self.revisions.has_data(item.revision_id)
+                    )
+                ):
+                    continue
+                parent = self.manager._tool_graph.nodes.get(item.node_uid)
+                if parent is not None and item.node_uid not in self.graph:
+                    self._observe_source(parent, rollback)
+                if self.graph.has_source(item.node_uid):
+                    tracked.append(
+                        ToolInput(
+                            item.name,
+                            Follow(item.node_uid, item.data_role),
+                            item.revision_id,
+                        )
+                    )
+            captured = {
+                item.revision_id: self.revisions._captured_data(item.revision_id)
+                for item in tracked
+                if not self.graph.has_revision(item.revision_id)
+            }
+            if preview is None:
+                self.graph.clear_tool_preview(
+                    node.uid, tracked_inputs=tuple(tracked), captured_inputs=captured
+                )
+                rollback.pop_all()
+                return
+            operations = preview.operations
             if operations:
                 # A released tool can have only the already selected primary input.
                 # A missing secondary operand makes the entire run a checkpoint.
@@ -468,6 +500,8 @@ class _ManagedOperations:
                 retain=preview.retain,
                 outputs=outputs,
                 targets=targets,
+                tracked_inputs=tuple(tracked),
+                captured_inputs=captured,
                 stale=tool.source_state != "fresh",
             )
             rollback.pop_all()
@@ -691,7 +725,7 @@ class _ManagedOperations:
     def sync_checkpoint_state(self, node: _ManagedWindowNode) -> None:
         """Block a graph update until an older named input is current."""
         uid = node.uid
-        if uid not in self.graph or self.graph.has_recipe(uid):
+        if uid not in self.graph or self.graph.owns_inputs(uid):
             return
         stale = node.source_state != "fresh"
         if node.is_imagetool and not node.has_source_binding:
@@ -727,11 +761,11 @@ class _ManagedOperations:
                         "Update the analysis tool before refreshing this result."
                     )
                 return None
-            item = tool.script_inputs[0]
-            if item.follow_source and item.node_uid in self.manager._tool_graph.nodes:
-                bindings = (Follow(item.node_uid, item.data_role),)
-            else:
-                bindings = ()
+            bindings = tuple(
+                item.source
+                for item in self.graph.entry(uid).tracked_inputs
+                if item.source.entry_id in self.graph
+            )
         elif node.output_id is not None:
             return None
         elif node.has_source_binding:

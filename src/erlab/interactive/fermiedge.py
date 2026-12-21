@@ -1015,18 +1015,21 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             ),
         )
 
-    @property
-    def _saved_tool_attrs(self) -> dict:
-        attrs = super()._saved_tool_attrs
-        attrs["tool_state"] = erlab.interactive.utils._model_dump_json(
-            self.tool_status, exclude={"fit_snapshot"}
+    @staticmethod
+    def _tool_state_json(status: pydantic.BaseModel) -> str:
+        return erlab.interactive.utils._model_dump_json(
+            status, exclude={"fit_snapshot"}
         )
-        return attrs
 
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
         snapshot = self._fit_snapshot()
         if snapshot is None:
             snapshot = self._pending_persisted_fit_snapshot
+        return self._append_fit_snapshot(ds, snapshot)
+
+    def _append_fit_snapshot(
+        self, ds: xr.Dataset, snapshot: _GoldFitSnapshot | None
+    ) -> xr.Dataset:
         if snapshot is None:
             return ds
 
@@ -1198,6 +1201,21 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         return True
 
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+        request = self._make_update_request(inputs["data"])
+        if self._source_refreshing and request.had_fit and request.refit:
+            previous = dataclasses.replace(request, data=self.tool_data, refit=False)
+            target, status = self.data_corr, self.tool_status
+
+            def restore() -> None:
+                self.data_corr = target
+                self._apply_update_request(previous)
+                self.tool_status = status
+
+            self._retain_before_refit(
+                status,
+                lambda ds: self._append_fit_snapshot(ds, status.fit_snapshot),
+                restore,
+            )
         if "data_corr" in inputs:
             self.data_corr = inputs["data_corr"]
             self._argnames["data_corr"] = "data_corr"
@@ -1205,7 +1223,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 # The constructor already received the primary array. Replacing
                 # it here would discard the restored fit settings.
                 return True
-        return self._apply_update_request(self._make_update_request(inputs["data"]))
+        return self._apply_update_request(request)
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]
@@ -1327,7 +1345,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             or not erlab.interactive.utils.qt_is_valid(self)
         ):
             return False
-        if task.source is not self.data or task.inputs != self.active_script_inputs:
+        if (
+            task.source is not self.data
+            or task.inputs != self.active_script_inputs
+            or not self._pending_inputs_current()
+        ):
             self._abort_fit_task()
             return False
         return True

@@ -2525,8 +2525,11 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def source_state(self) -> _source_state_type:
         graph = self.manager._operations.graph
-        if graph.has_recipe(self.uid):
-            if graph.auto_error(self.uid) is not None:
+        if graph.owns_inputs(self.uid):
+            if graph.auto_error(self.uid) is not None or (
+                self.tool_window is not None
+                and self.tool_window.source_state == "unavailable"
+            ):
                 return "unavailable"
             return "stale" if graph.is_stale(self.uid) else "fresh"
         if self.tool_window is not None:

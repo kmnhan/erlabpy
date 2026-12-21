@@ -4401,9 +4401,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._sync_fit_result_state()
         self._cache_fit_result_payload()
         self._mark_fit_fresh()
-        self.sigFitFinished.emit(self._params.copy())
         if self._source_refresh_deferred:
             self.finalize_source_refresh()
+        self.sigFitFinished.emit(self._params.copy())
 
         viewport = self.param_view.viewport()
         if viewport:  # pragma: no branch
@@ -4539,7 +4539,17 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         return np.array(self._serialized_fit_result_blob, copy=True)
 
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
-        blob = self._fit_result_blob_for_persistence()
+        return self._append_fit_report(
+            ds,
+            self._fit_result_blob_for_persistence(),
+            current=self._pending_persisted_fit_is_current
+            if self._pending_persisted_fit_is_current is not None
+            else self._fit_is_current,
+        )
+
+    def _append_fit_report(
+        self, ds: xr.Dataset, blob: np.ndarray | None, *, current: bool
+    ) -> xr.Dataset:
         if blob is None:
             return ds
         ds = ds.copy()
@@ -4547,11 +4557,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             blob,
             dims=(self._PERSISTED_FIT_RESULT_DIM,),
         )
-        ds.attrs[self._PERSISTED_FIT_CURRENT_ATTR] = bool(
-            self._pending_persisted_fit_is_current
-            if self._pending_persisted_fit_is_current is not None
-            else self._fit_is_current
-        )
+        ds.attrs[self._PERSISTED_FIT_CURRENT_ATTR] = bool(current)
         return ds
 
     def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:

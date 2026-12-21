@@ -323,6 +323,7 @@ def test_reverting_filter_preserves_accepted_run(calculation, monkeypatch, tmp_p
     manager, editor, results = calculation
     controller = manager._workspace_controller
     source = manager._node_for_target(0)
+    source_uid = source.uid
     scan = source.current_public_data().copy(deep=True)
     graph = manager._operations.graph
     tool = manager.get_childtool(editor)
@@ -348,6 +349,7 @@ def test_reverting_filter_preserves_accepted_run(calculation, monkeypatch, tmp_p
 
     def check():
         current = manager._operations.graph
+        assert current.followed_entries(editor) == {source_uid}
         assert (
             manager.get_childtool(editor).script_inputs[0].revision_id
             == item.revision_id
@@ -371,6 +373,167 @@ def test_reverting_filter_preserves_accepted_run(calculation, monkeypatch, tmp_p
     check()
 
 
+@pytest.mark.parametrize("calculation", [KspaceTool], indirect=True)
+def test_reverting_filter_preserves_an_independent_invalidation(calculation, tmp_path):
+    manager, editor, results = calculation
+    tool = manager.get_childtool(editor)
+    tool.set_script_inputs(
+        tool.script_inputs, primary_input=tool.primary_input, state="stale"
+    )
+    controller = manager._workspace_controller
+    path = tmp_path / "invalidated.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    source = manager._node_for_target(0).slicer_area
+    assert graph.is_stale(editor)
+    source.apply_filter_operation(
+        BoxcarFilterOperation(size={"alpha": 3}), emit_edited=True
+    )
+    source.undo()
+    controller._drain_workspace_deferred_events()
+    assert graph.is_stale(editor)
+    assert all(graph.is_stale(uid) for uid in results)
+    assert manager._node_for_target(editor)._update_from_parent_source()
+    assert not graph.is_stale(editor)
+
+
+@pytest.mark.parametrize("calculation", [GoldTool, Fit2DTool], indirect=True)
+def test_completed_refit_publishes_inputs_once(calculation, qtbot, monkeypatch):
+    manager, editor, _ = calculation
+    tool = manager.get_childtool(editor)
+    tool._set_source_auto_update(False)
+    tool.refit_on_source_update_check.setChecked(True)
+    graph = manager._operations.graph
+    source = manager._node_for_target(0)
+    before = graph.current_revision(editor)
+    published = []
+
+    def inspect():
+        (used,) = graph.entry(editor).tracked_inputs
+        published.append((graph.current_revision(editor), used.revision_id))
+
+    monkeypatch.setattr(
+        tool,
+        "_append_persistence_payload",
+        lambda ds: pytest.fail("Refitting should not serialize the previous report"),
+    )
+    tool.sigDataChanged.connect(inspect)
+    source.slicer_area.apply_filter_operation(
+        BoxcarFilterOperation(size={tool.tool_data.dims[0]: 3}), emit_edited=True
+    )
+    manager._workspace_controller._drain_workspace_deferred_events()
+    assert not manager._node_for_target(editor)._update_from_parent_source()
+    qtbot.wait_until(lambda: not tool._source_refresh_deferred, timeout=20000)
+    assert graph.current_revision(editor) != before
+    assert published == [
+        (graph.current_revision(editor), graph.current_revision(source.uid))
+    ]
+    assert not graph.is_stale(editor)
+
+
+@pytest.mark.parametrize("calculation", [GoldTool, Fit2DTool], indirect=True)
+def test_reverted_refit_restores_the_accepted_scan(calculation, monkeypatch, tmp_path):
+    manager, editor, results = calculation
+    tool = manager.get_childtool(editor)
+    tool._set_source_auto_update(False)
+    tool.refit_on_source_update_check.setChecked(True)
+    graph = manager._operations.graph
+    source = manager._node_for_target(0).slicer_area
+    scan = tool.tool_data.copy(deep=True)
+    before = {uid: graph.current_revision(uid) for uid in (editor, *results)}
+    if isinstance(tool, GoldTool):
+        monkeypatch.setattr(tool._threadpool, "start", lambda task: None)
+    else:
+        monkeypatch.setattr(tool, "_start_fit_worker", lambda *a, **kw: True)
+    source.apply_filter_operation(
+        BoxcarFilterOperation(size={scan.dims[0]: 3}), emit_edited=True
+    )
+    controller = manager._workspace_controller
+    controller._drain_workspace_deferred_events()
+    assert not manager._node_for_target(editor)._update_from_parent_source()
+    assert tool._source_refresh_deferred
+    pending = tmp_path / "pending.itws"
+    controller.saving._save_workspace_document(pending)
+    source.undo()
+    controller._drain_workspace_deferred_events()
+
+    def check(*, stale):
+        current = manager._operations.graph
+        accepted = manager.get_childtool(editor)
+        xr.testing.assert_identical(accepted.tool_data, scan)
+        for uid, revision in before.items():
+            assert current.current_revision(uid) == revision
+            assert current.is_stale(uid) == stale
+        for uid, expected in results.items():
+            output = manager._node_for_target(uid).output_id
+            xr.testing.assert_allclose(accepted.output_imagetool_data(output), expected)
+
+    check(stale=False)
+    path = tmp_path / "cancelled.itws"
+    controller.saving._save_workspace_document(path)
+    for saved in (pending, path):
+        assert controller.loading._load_workspace_file(
+            saved, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        check(stale=saved == pending)
+
+
+@pytest.mark.parametrize("calculation", [DenoiseTool], indirect=True)
+@pytest.mark.parametrize("action", ["undo", "new", "stop"])
+def test_superseded_denoising_keeps_the_accepted_scan(
+    calculation, monkeypatch, qtbot, action
+):
+    from erlab.interactive._dntool import _denoise_coordinator
+
+    manager, editor, results = calculation
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    tool._set_source_auto_update(True)
+    source = manager._node_for_target(0).slicer_area
+    accepted = tool.result.copy(deep=True)
+    scan = tool.tool_data.copy(deep=True)
+    before = {uid: graph.current_revision(uid) for uid in (editor, *results)}
+    changes = []
+    tool.sigDataChanged.connect(lambda: changes.append(graph.current_revision(editor)))
+    jobs = []
+    monkeypatch.setattr(_denoise_coordinator(), "start", jobs.append)
+    source.apply_filter_operation(
+        BoxcarFilterOperation(size={"beta": 3}), emit_edited=True
+    )
+    qtbot.wait_until(lambda: len(jobs) == 1)
+    assert tool._source_refresh_deferred
+    if action == "undo":
+        source.undo()
+    else:
+        source.replace_source_data(scan * 3)
+    manager._workspace_controller._drain_workspace_deferred_events()
+    if action == "stop":
+        tool._set_source_auto_update(False)
+
+    def finish(job):
+        job.signals.finished.connect(tool._finish_denoise)
+        job.run()
+
+    finish(jobs[0])
+    manager._workspace_controller._drain_workspace_deferred_events()
+    assert not changes
+    xr.testing.assert_identical(tool.tool_data, scan)
+    xr.testing.assert_identical(tool.result, accepted)
+    for uid, key in before.items():
+        assert graph.current_revision(uid) == key
+        assert graph.is_stale(uid) == (action != "undo")
+    if action == "new":
+        qtbot.wait_until(lambda: len(jobs) == 2)
+        finish(jobs[1])
+        assert changes == [graph.current_revision(editor)]
+        assert not graph.is_stale(editor)
+        xr.testing.assert_identical(tool.tool_data, jobs[1].data)
+    assert not tool._source_refresh_deferred
+
+
 @pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
 @pytest.mark.parametrize("auto", [False, True])
 def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
@@ -390,12 +553,13 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
                 graph.data(graph.current_revision(uid)), expected.isel(y=selection)
             )
 
-    tool.param_plot_combo.setCurrentText("c1")
     qtbot.wait_until(lambda: not tool._history_write_pending)
     tool.y_min_spin.setValue(1)
     check(slice(1, None))
     tool.undo()
     assert tool.y_min_spin.value() == 0
+    tool.param_plot_combo.setCurrentText("c1")
+    assert tool.param_plot_combo.currentText() == "c1"
     monkeypatch.setattr(tool, "_prompt_existing_output_imagetool", lambda: "new")
     tool.param_plot._show_parameter_values()
     new = manager._child_node(editor)._childtool_indices[-1]
@@ -419,17 +583,160 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
         _check_export(manager, monkeypatch, uid, expected)
 
 
-@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
-def test_transpose_discards_accepted_fit(calculation):
+def test_attach_before_first_run_retains_the_original_input(manager_context, tmp_path):
+    scan = xr.DataArray(
+        np.arange(30.0).reshape(5, 6),
+        coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        captured = manager._lineage_controller._script_input_for_node(
+            parent, name="data"
+        )
+        tool = DenoiseTool(scan)
+        tool.set_script_inputs((captured,), primary_input="data")
+        parent.slicer_area.replace_source_data(scan * 2)
+        editor = manager._actions_controller._register_childtool(tool, 0, show=False)
+        controller = manager._workspace_controller
+
+        def check():
+            graph = manager._operations.graph
+            assert not graph.tool_result_revisions(editor)
+            assert graph.is_stale(editor)
+            assert manager.get_childtool(editor).source_state == "stale"
+            xr.testing.assert_identical(graph.data(captured.revision_id), scan)
+
+        check()
+        path = tmp_path / "pending-input.itws"
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        check()
+
+
+@pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
+def test_tool_cannot_redirect_an_accepted_input(calculation):
+    manager, editor, _ = calculation
+    tool = manager.get_childtool(editor)
+    (item,) = tool.script_inputs
+    detached = item.model_copy(update={"node_uid": None, "follow_source": False})
+    with pytest.raises(ValueError, match="input"):
+        tool.set_script_inputs((detached,), primary_input=tool.primary_input)
+    assert tool.script_inputs == (item,)
+    assert manager._operations.graph.followed_entries(editor) == {item.node_uid}
+
+
+@pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
+def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path):
+    manager, editor, _ = calculation
+    controller = manager._workspace_controller
+    path = tmp_path / "conflict.itws"
+    controller.saving._save_workspace_document(path)
+    with WorkspaceStore(path) as store:
+        manifest = store.current_generation().manifest
+    saved = next(node for node in manifest["nodes"] if node["uid"] == editor)
+    attrs = workspace_format._restore_workspace_manifest_attrs(saved["payload_attrs"])
+    key = _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
+    (operand,) = json.loads(attrs[key])
+    assert operand.get("data_role", "displayed") == "displayed"
+    attrs[key] = json.dumps([operand | {"data_role": "source"}])
+    saved["payload_attrs"] = workspace_format._workspace_manifest_attrs(attrs)
+    before = manager._operations.graph.entry_ids
+    with pytest.raises(ValueError, match="input"):
+        controller.loading._from_h5py_workspace_file(
+            path, manifest, replace=False, mark_dirty=True
+        )
+    assert manager._operations.graph.entry_ids == before
+
+
+@pytest.mark.parametrize("calculation", [MeshTool, GoldTool, Fit2DTool], indirect=True)
+def test_new_input_without_a_result_survives_reopen(calculation, qtbot, tmp_path):
     manager, editor, results = calculation
+    tool = manager.get_childtool(editor)
+    if isinstance(tool, GoldTool | Fit2DTool):
+        tool.refit_on_source_update_check.setChecked(False)
+    controller = manager._workspace_controller
+    source = manager._node_for_target(0)
+    source_uid = source.uid
+    source.slicer_area.replace_source_data(source.current_public_data() * 2)
+    controller._drain_workspace_deferred_events()
+    assert manager._lineage_controller._refresh_tool_inputs(
+        editor, allow_recorded=False
+    )
+
+    def check():
+        graph = manager._operations.graph
+        assert not graph.tool_result_revisions(editor)
+        assert not graph.is_stale(editor)
+        assert manager._node_for_target(editor).source_state == "fresh"
+        (used,) = graph.entry(editor).tracked_inputs
+        assert used.revision_id == graph.current_revision(source_uid)
+        for uid, expected in results.items():
+            assert graph.is_stale(uid)
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(uid)), expected
+            )
+
+    check()
+    path = tmp_path / "new-input.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    check()
+    tool = manager.get_childtool(editor)
+    if isinstance(tool, MeshTool):
+        tool.update()
+    elif isinstance(tool, GoldTool):
+        tool.perform_edge_fit()
+        qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
+    else:
+        assert tool._run_fit()
+        qtbot.wait_until(lambda: tool._fit_thread is None)
     graph = manager._operations.graph
+    assert len(graph.tool_result_revisions(editor)) == (
+        2 if isinstance(tool, MeshTool) else 1
+    )
+    for uid in results:
+        assert manager._operations.update(uid)
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(uid)),
+            tool.output_imagetool_data(manager._node_for_target(uid).output_id),
+        )
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
+def test_transpose_discards_accepted_fit(calculation, tmp_path):
+    manager, editor, results = calculation
     tool = manager.get_childtool(editor)
     tool._do_transpose()
-    assert not any(ds is not None for ds in tool._result_ds_full)
-    assert not graph.tool_result_revisions(editor)
-    for uid, expected in results.items():
-        assert graph.is_stale(uid)
-        xr.testing.assert_identical(graph.data(graph.current_revision(uid)), expected)
+
+    def check():
+        graph = manager._operations.graph
+        assert all(ds is None for ds in tool._result_ds_full)
+        assert not graph.tool_result_revisions(editor)
+        for uid, expected in results.items():
+            assert graph.is_stale(uid)
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(uid)), expected
+            )
+
+    check()
+    path = tmp_path / "transposed.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    tool = manager.get_childtool(editor)
+    check()
+    tool.y_min_spin.setValue(1)
+    check()
+    tool.undo()
+    check()
 
 
 @pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
