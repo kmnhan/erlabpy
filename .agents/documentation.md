@@ -9,6 +9,37 @@ a new section. Keep general instructions in shared guides and API details in
 docstrings. During the final diff review, remove additions that repeat existing
 coverage.
 
+## GUI documentation
+
+Keep the answer where readers expect it. Edit the existing section first. Preserve
+page paths, headings, section order, labels, and useful links unless the current
+location causes a specific problem. If a topic moves, check how a reader who knows
+the old location will find it.
+
+- **How-to guides.** Start with the task on the reader's own data. Number steps when
+  order matters. Group related actions. Keep prerequisites, choices, and checks that
+  affect the result. Cut routine clicks and generic advice to inspect the result.
+- **Reference.** Organize by tool and feature. Describe what a setting controls,
+  when it applies, and how it interacts with other settings. Use a table for choices
+  or shortcuts and prose for a connected explanation. State shared conventions once,
+  such as the macOS modifier keys. Put exceptions next to the affected command.
+- **Contributor guides.** Give the required interface and a minimal runnable
+  implementation. Keep optional features under their own headings. Explain when to
+  call each method or signal and what the framework handles. Link to real tools for
+  more involved cases.
+
+Readers may be new to ARPES. Use standard terminology and briefly explain the
+physics needed to choose a setting or interpret a result. State units directly.
+Keep a short example only if it resolves an ambiguity. Reserve worked datasets and
+extended scenarios for tutorials.
+
+Check the controls, tooltips, and warnings against the implementation. Use the
+visible labels and name gestures that are hard to discover. Omit details the
+interface already makes clear. Before finishing, check that a reader can complete
+each task without following an unrelated example and can still look up the
+original topics. Verify code samples and any behavior that changed since the
+previous guide.
+
 ## Writing explanations
 
 Build an explanation around a concrete user question or physical situation. Explain
