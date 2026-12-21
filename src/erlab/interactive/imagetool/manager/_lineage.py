@@ -371,16 +371,13 @@ class _LineageController:
                         dependent.uid,
                         "unavailable",
                     )
-                elif state == "stale" or (
-                    status == "changed"
-                    and (tool is None or not tool.source_auto_update)
+                elif (
+                    state == "fresh"
+                    and status == "changed"
+                    and tool is not None
+                    and tool.source_auto_update
                 ):
-                    self._propagate_source_state_from_uid(
-                        dependent.uid,
-                        "stale",
-                    )
-                elif status == "changed":
-                    if tool is not None and tool._source_refresh_deferred:
+                    if tool._source_refresh_deferred:
                         self._manager._dependency_tracker.queue_source_refresh(
                             dependent_uid,
                             dependent_uid,
@@ -391,6 +388,12 @@ class _LineageController:
                             dependent_uid,
                             allow_recorded=False,
                         )
+                elif not graph.owns_inputs(dependent_uid) and (
+                    state == "stale" or status == "changed"
+                ):
+                    # The graph already notified native tools. A delayed
+                    # snapshot event must not overwrite their current status.
+                    self._propagate_source_state_from_uid(dependent_uid, "stale")
             self._manager._schedule_details_refresh(dependent_uid)
             if self._manager._is_figure_uid(dependent_uid):
                 refresh_figures = True

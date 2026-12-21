@@ -1548,7 +1548,10 @@ def test_reverting_a_recipe_preserves_other_reasons_to_refresh(graph):
     assert not graph.is_stale("result")
 
 
-def test_accepted_tool_inputs_survive_copy_reopen_and_partial_reversal(graph):
+@pytest.mark.parametrize("invalidate_copy", [False, True])
+def test_accepted_tool_inputs_survive_copy_reopen_and_partial_reversal(
+    graph, invalidate_copy
+):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch
     from erlab._provenance._operations import RenameOperation
@@ -1579,6 +1582,8 @@ def test_accepted_tool_inputs_survive_copy_reopen_and_partial_reversal(graph):
     assert not graph.is_stale("copy")
     graph.set_display_operation("error", RenameOperation(name="two"))
     assert graph.is_stale("copy")
+    if invalidate_copy:
+        graph.set_checkpoint_stale("copy", stale=True)
     document = GraphDocument.capture(graph)
     restored = ProvenanceGraph()
     GraphDocument.model_validate_json(document.model_dump_json()).restore(
@@ -1591,7 +1596,7 @@ def test_accepted_tool_inputs_survive_copy_reopen_and_partial_reversal(graph):
     )
     assert restored.followed_entries("new-copy") == {"new-other", "new-error"}
     restored.set_display_operation("new-error", None)
-    assert not restored.is_stale("new-copy")
+    assert restored.is_stale("new-copy") == invalidate_copy
     assert restored.is_stale("new-fit")
     assert restored.is_stale("new-view")
     restored.set_display_operation("new-scan", None)

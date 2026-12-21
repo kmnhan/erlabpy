@@ -3444,7 +3444,10 @@ class _ManagedWindowNode(QtCore.QObject):
             self._source_state = state
             if tool is not None and tool.source_state != state:
                 tool._set_source_state(state)
-            if not operations.installing(self.uid):
+            # Reflecting a graph notification is not a new tool invalidation.
+            if not operations.installing(self.uid) and not operations.graph.owns_inputs(
+                self.uid
+            ):
                 operations.graph.set_checkpoint_stale(self.uid, stale=state != "fresh")
         self._notify_change(_ManagedNodeChange.ROW)
         self.manager._mark_node_state_dirty(self.uid)

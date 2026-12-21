@@ -400,6 +400,33 @@ def test_reverting_filter_preserves_an_independent_invalidation(calculation, tmp
     assert not graph.is_stale(editor)
 
 
+@pytest.mark.parametrize("calculation", [KspaceTool], indirect=True)
+@pytest.mark.parametrize("state", ["fresh", "stale", "unavailable"])
+def test_setting_input_state_while_a_filter_is_active(calculation, state):
+    manager, editor, results = calculation
+    controller = manager._workspace_controller
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    source = manager._node_for_target(0).slicer_area
+    source.apply_filter_operation(
+        BoxcarFilterOperation(size={"alpha": 3}), emit_edited=True
+    )
+    controller._drain_workspace_deferred_events()
+    assert tool.source_state == "stale"
+
+    tool.set_script_inputs(
+        tool.script_inputs, primary_input=tool.primary_input, state=state
+    )
+    assert graph.is_stale(editor)
+    assert tool.source_state == manager._node_for_target(editor).source_state
+
+    source.undo()
+    controller._drain_workspace_deferred_events()
+    assert tool.source_state == state
+    for uid in (editor, *results):
+        assert graph.is_stale(uid) == (state != "fresh")
+
+
 @pytest.mark.parametrize("calculation", [GoldTool, Fit2DTool], indirect=True)
 def test_completed_refit_publishes_inputs_once(calculation, qtbot, monkeypatch):
     manager, editor, _ = calculation

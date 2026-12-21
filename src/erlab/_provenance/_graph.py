@@ -3591,22 +3591,24 @@ class ProvenanceGraph:
         )
 
     def set_checkpoint_stale(self, entry_id: str, *, stale: bool) -> None:
-        """Update followers when a host-managed source needs a refresh."""
+        """Record a host invalidation independently of a change to a live input."""
         self._write_generation()
         entry = self._entries.get(entry_id)
-        if (
-            entry is None
-            or entry.recipe is not None
-            or (entry.tracked_inputs and not stale)
-            or stale == (entry_id in self._stale)
-        ):
+        if entry is None or entry.recipe is not None:
+            return
+        if entry.tracked_inputs:
+            # Only accepting the next run clears the tool's own invalidation.
+            if not stale or entry.tool_invalidated:
+                return
+        elif stale == (entry_id in self._stale):
             return
         update = _Publication(self)
         if stale:
             if entry.tracked_inputs:
                 update.entries[entry_id] = replace(entry, tool_invalidated=True)
-            update.stale.add(entry_id)
-            update.invalidate((entry_id,))
+            if entry_id not in self._stale:
+                update.stale.add(entry_id)
+                update.invalidate((entry_id,))
         else:
             update.fresh.add(entry_id)
         update.commit()

@@ -5110,10 +5110,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         elif primary_input is not None:
             raise ValueError("primary_input requires at least one script input")
 
-        if (
-            self._managed_result_callback is not None
-            and normalized != self._script_inputs
-        ):
+        if self._managed_result_callback is not None:
             manager, uid = self._managed_output_imagetool_parent()
             if (
                 manager is not None
@@ -5121,9 +5118,16 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 and uid in manager._operations.graph
                 and not manager._operations.installing(uid)
             ):
-                raise ValueError(
-                    "A managed tool must accept new inputs with its result"
-                )
+                if normalized != self._script_inputs:
+                    raise ValueError(
+                        "A managed tool must accept new inputs with its result"
+                    )
+                graph = manager._operations.graph
+                if graph.owns_inputs(uid):
+                    if state != "fresh":
+                        graph.set_checkpoint_stale(uid, stale=True)
+                    elif graph.is_stale(uid):
+                        state = "stale"
 
         # Restoring the accepted inputs can still discard a pending result.
         changed = (
