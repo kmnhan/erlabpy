@@ -2175,12 +2175,16 @@ class Fit2DTool(Fit1DTool):
         from erlab.analysis.fit._parameter import _parameter_table
 
         self._flush_restore_work()
-        # An empty part of a fitted scan still has a table with missing rows.
-        if not any(result is not None for result in self._result_ds_full):
-            return None
         selected = self._y_range_slice()
         results = self._result_ds_full[selected]
         rows = self._fit_result_params_list(results)
+        # An empty part of a fitted scan still has a table with missing rows.
+        if all(row is None for row in rows) and not any(
+            self._fit_result_params(ds) is not None
+            for i, ds in enumerate(self._result_ds_full)
+            if not selected.start <= i < selected.stop
+        ):
+            return None
         names = list(
             dict.fromkeys(
                 name

@@ -6402,6 +6402,7 @@ def test_fit2d_param_plot_rejects_unfitted_model_results(qtbot) -> None:
     ]
     win._update_param_plot_options()
 
+    assert win._graph_preview() is None
     assert win._param_plot_names() == []
     assert win.param_plot_combo.count() == 0
     assert not win.param_plot_combo.isEnabled()

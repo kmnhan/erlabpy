@@ -6206,11 +6206,9 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
         np.testing.assert_allclose(fetch(values_uid), [2.0, 3.0])
         np.testing.assert_allclose(fetch(errors_uid), [0.2, 0.3])
 
+        # Only the row outside the selection has a completed fit.
+        child._result_ds_full[1:] = [None, None]
         child.set_model(erlab.analysis.fit.models.PolynomialModel(degree=2))
-        child._result_ds_full = [None for _ in child._result_ds_full]
-        child._last_result_ds = None
-        child._update_param_plot_options()
-        child._notify_data_changed()
         for node, output_id in zip((values_node, errors_node), output_ids, strict=True):
             output = child.output_imagetool_data(output_id)
             assert output is not None
