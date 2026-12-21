@@ -3613,6 +3613,134 @@ Keep the released workspace readers and standalone exports. Schema 8
 is still in development. It needs no reader for an earlier development
 layout.
 
+#### Boundaries and regression cases
+
+The [graph](../../src/erlab/_provenance/_graph.py) accepts data, operations
+and ordered revision IDs. It can run without a window. The
+[Manager adapter](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+captures the inputs of a completed run and installs the results. A Python
+step or a released callback can still supply a checkpoint. Neither can
+supply a second recipe for a native result.
+
+For an edit to both a native calculation and a Python step, the host gives
+the graph the protected checkpoints and a review function. The graph
+makes the proposed records available during review. If review fails, it
+restores its records before the host undoes the window changes. After
+approval, the graph publishes both results together. Only then do the
+windows and Auto receive notifications. The graph keeps its transaction
+private.
+
+| Workflow | Guarantee |
+| --- | --- |
+| [Record a tool run](../../tests/interactive/test_mesh.py) | A filter distinguishes the source scan from the displayed scan. Both results of mesh removal use the chosen input. Opening a result or saving the workspace needs no generated script. |
+| [Edit a tool output](../../tests/test_provenance_graph.py) | A binding identifies a view of a shared result or a second array. The graph changes the specified step or complete group. It keeps later steps, pinned operands, filters and the settings used by each step. A deleted step cannot transfer control of the next operation to the editor. |
+| [Move and restore a corrected spectrum](../../tests/interactive/imagetool/manager/workspace/test_saving.py) | Opening the fit again leaves the accepted correction intact. **Shift coords** changes the correction alone. With Auto off, **Copy Full Code** reproduces the displayed values before and after Refresh. This works for both nested and promoted windows. |
+| [Recover a damaged save](../../tests/interactive/imagetool/manager/workspace/test_store.py) | Check the physical arrays, dimensions, coordinate names and chunk layout of each required revision. A missing item disqualifies the generation. A read error stops cleanup. An unrestricted writer invalidates previous checks, including for operations nested in that writer. |
+| [Save a display change](../../tests/interactive/test_mesh.py) | A completed tool can use the display table when the saved references point to its accepted results. A new calculation, a changed reader or an unrepaired document still requires a full check. |
+| [Retire old checkpoints](../../tests/interactive/imagetool/manager/workspace/test_store.py) | With file locking, each worker unlinks at most 64 objects. It reuses the remaining candidates only for the same file and generations. It checks active readers again before deletion and yields to a queued Save. Without locking, cleanup uses one file copy for all removals. |
+
+[Import tests](../../tests/interactive/imagetool/test_module_split.py)
+load every native module. The [workflow test](../../tests/test_provenance_graph.py)
+blocks imports of Qt and `erlab.interactive` in a fresh interpreter.
+It exercises selection, fitting, approval checks, file loading, edits,
+Auto, copy, restore and Python export. The application still owns the
+approval prompt and decides which document can authorize execution.
+
+A [released output](../../tests/interactive/imagetool/manager/workspace/test_released.py)
+without a graph recipe can still use its original callback. Once it has
+a graph binding, only the graph controls updates. Replacing that result
+with unrelated values detaches it. Reopening the workspace cannot
+reactivate the old callback.
+
+If the label `sample angle` belongs to the second axis of a square
+image, the first axis has the same length. The reader checks the saved
+dimension names against the attached scales before restoring the label.
+For byte strings, NetCDF adds a character axis. It chooses the disk
+layout. The saved calculation still specifies the Dask chunks for
+each original axis.
+
+#### Save and recovery measurements
+
+On an M1 Pro with Python 3.14.3 and offscreen PyQt6, main
+(`1e1a65303`) saved 64 hidden ImageTools. Each window had a signed
+Python step that added 1, 6 or 24 separate 12 × 12 float32 arrays.
+This workload uses different files from section 61. Use the main and
+PR measurements from the same table for comparison.
+
+Each run opened a fresh copy, showed and hid one window, then saved
+14 more visibility changes (four on main). Five note edits forced full
+document saves. Each run reopened the file and checked the sum in the
+first window, the note, the retained revisions and all 64 signatures.
+The table shows the time from Save to its completion callback. It
+excludes drawing and subsequent cleanup.
+
+| Inputs | File (MiB) | Main | Before section 62 (`29a89a744`) | Section 62 |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.77 | 101 ms | 3.68–5.64 ms | 3.80–10.19 ms |
+| 384 | 1.71 | 156 ms | 3.70–4.36 ms | 4.23–7.85 ms |
+| 1,536 | 4.51 | 448 ms | 3.94–5.23 ms | 3.99–5.71 ms |
+
+The ranges give the median repeat save in each of two processes with
+the build order reversed. Main ran once. Background load varied. These
+times cannot resolve small differences between the PR builds.
+
+Both PR builds converted the document on the first save. A note edit
+also required a full save. Showing a window for the first time can
+change its cursor positions. The individual open and migration times
+varied too much to identify small regressions.
+
+| Operation with 1,536 inputs | Main | Before section 62 | Section 62 |
+| --- | ---: | ---: | ---: |
+| Open the schema 7 file | 9.51 s | 9.17–14.54 s | 9.98–19.03 s |
+| First save | 395 ms | 111–193 ms | 84–213 ms |
+| Second save | 395 ms | 5.25–13.27 ms | 5.80–8.60 ms |
+| Median note edit | 446 ms | 108–157 ms | 69–78 ms |
+| Reopen the saved file | 9.02 s | 8.68–14.85 s | 9.94–12.24 s |
+
+**Cost of recovery checks.** Four reads per file isolated the cost of
+opening the newest valid generation, without building windows. At
+64, 384 and 1,536 inputs, the median rose from 19, 20 and 29 ms to
+39, 131 and 482 ms. The reader now checks the physical array headers
+and dimensions once. It still has to visit every required checkpoint.
+
+A separate trace of the final build checked all 1,536 headers at open,
+none during 16 visibility saves and five note edits, and all 1,536
+again at reopen. The median repeat save took 7.57 ms. The first save
+in this trace took 1.23 s. Python garbage collection accounted for
+1.07 s of it. A display save still writes a table for all windows.
+Neither the file size nor the number of steps alone predicts latency.
+
+**Completed tool.** Run MeshTool on a scan. Show or hide another
+ImageTool, first with no history and then with 256 scalar additions.
+Reopen and check the final array. The two runs for each build used ten
+saves after four warmups.
+
+| Median visibility save | Before section 62 | Section 62 |
+| --- | ---: | ---: |
+| No extra steps | 5.81–5.97 ms | 3.10–3.42 ms |
+| 256 additions | 31.65–34.15 ms | 3.26–3.64 ms |
+
+With 256 additions, the GUI returned in 0.63–0.74 ms compared with
+16.81–18.08 ms before the change.
+
+**Cleanup.** Each trial published three generations with local
+32 × 32 float32 arrays and dimension scales. The last two generations
+shared the same inputs. The oldest also held an equal number of
+unreferenced inputs. On a volume with file locking, the test timed
+the store calls through the last deletion. It checked the two remaining
+generations and the number of retained objects.
+
+| Objects removed | Main | Before section 62 | Section 62 |
+| ---: | ---: | ---: | ---: |
+| 128 | 123 ms | 251 ms | 8.7 ms |
+| 512 | 1,106 ms | 2,990 ms | 34.0 ms |
+
+Each value is the median of three trials. Removing 512 objects used
+eight batches here. The first batch checked the retained manifests and
+took 13.8–14.8 ms. No later batch took more than 3.9 ms. These trials
+used recently published, verified checkpoints. They exclude worker
+scheduling and the cost of opening a file for the first time.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
