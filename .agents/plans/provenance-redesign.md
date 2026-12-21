@@ -26,6 +26,8 @@ data when only the window layout changes. [Graph ownership and workspace
 recovery](#61-graph-ownership-and-workspace-recovery) defines when this
 reuse is safe. [Tool calculations and workspace integrity](#62-tool-calculations-and-workspace-integrity)
 covers the interactions found in the review at `29a89a744`.
+[Editing and recovering calculations](#63-editing-and-recovering-calculations)
+defines which actions can change a tool result and how to test that boundary.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -3740,6 +3742,63 @@ eight batches here. The first batch checked the retained manifests and
 took 13.8–14.8 ms. No later batch took more than 3.9 ms. These trials
 used recently published, verified checkpoints. They exclude worker
 scheduling and the cost of opening a file for the first time.
+
+### 63. Editing and recovering calculations
+
+KspaceTool shows a work function of 4.7 eV. Select one converted
+spectrum in the Manager and change the work function to 4.1 eV in
+**Provenance**. Saving and reopening the workspace must preserve the
+momentum coordinates calculated at 4.1 eV. Changing the resolution in
+the editor must preserve the work function in each linked conversion.
+An explicit work function edit applies to the linked conversions.
+
+The native graph owns both the accepted calculation and the next recipe.
+The Manager installs results and schedules work. The same rules apply to
+nested and promoted windows, including while an editor is closed or its
+controls are waiting to be restored.
+
+| Action | Effect on the calculation |
+| --- | --- |
+| Open, hide, show or redraw a window | None |
+| Restore controls or change the preview | None |
+| Inspect recorded steps, copy code or save a workspace | None |
+| Create an output | Record the operations and bind the inputs once. |
+| Edit a calculation setting | Change only that setting in each linked output's pending recipe. |
+| Accept a result | Record the arrays, inputs and settings of that run. Keep independent edits to the outputs. |
+| Refresh or Auto | Evaluate the pending recipe in the graph. |
+| Edit a recorded step | Change the selected calculation through the graph. |
+| Undo or Redo | Apply the specific calculation or display change. |
+
+An editor that enters the Manager with a completed run can supply it once.
+This also applies to embedded results in released workspaces that have no
+graph record. A saved graph entry takes precedence on every later read.
+A background result is valid only for the job and input revisions that
+started it.
+
+#### Implementation sequence
+
+1. Reproduce the six failures on `222d7ce0c`. Save before and after
+   processing events. Edit a linked calculation in the tool and in
+   **Provenance**, with Auto on and off. Revert changes in a chain of followers.
+   Reload an unchanged Dask scan shared by two results. Damage a coordinate
+   association and a separate ImageTool payload in temporary workspaces.
+2. Submit setting edits when they occur. Defer expensive computation and
+   drawing. A completion supplies the inputs and settings of that run.
+   Discard superseded jobs. Restore and redraw cannot submit edits.
+3. Use the graph's existing bindings for each output. Preserve unrelated
+   settings, later operations, input roles, pins and filters. Save and
+   export recorded results without polling the editor. Keep initial
+   adoption for standalone tools and migration of released workspaces.
+4. Reconcile freshness in dependency order on affected branches. Compare
+   the applied operation and its inputs with the next recipe. Reverting
+   one edit must preserve any other reason to refresh.
+5. Check that the reader can reconstruct the recorded coordinates. Use
+   the same interpretation of attributes for lazy access and comparison.
+   Preserve scalars and one-element arrays as distinct metadata.
+6. Validate required window payloads as well as graph checkpoints before
+   publication, recovery and cleanup. Fall back to a complete generation.
+   A partial recovery must leave the original file available for salvage.
+   Stop deletion on an unexpected read error.
 
 ## Review priorities
 
