@@ -146,7 +146,7 @@ Use the narrowest notification that describes the change.
 | An undoable control changes | Call {meth}`_write_state() <erlab.interactive.utils.ToolWindow._write_state>`. |
 | A saved setting changes without an undo step | Emit {attr}`sigStateChanged <erlab.interactive.utils.ToolWindow.sigStateChanged>`. |
 | Only {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>` or {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` changes | Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>`. |
-| The tool accepts new data or a completed calculation | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
+| The tool accepts new data, completes a calculation or discards a result | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
 | A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, edit)` when the control changes. |
 
 {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
@@ -190,16 +190,18 @@ For a tool with background work, override
 <erlab.interactive.utils.ToolWindow._cancel_background_work>` so an update cannot
 replace data while an old worker still uses it.
 
-If an update finishes asynchronously, use this sequence:
+For an asynchronous update, keep the last accepted data available for Save
+until the new calculation succeeds.
 
 1. Call {meth}`_defer_source_refresh()
    <erlab.interactive.utils.ToolWindow._defer_source_refresh>` before
    `update_inputs()` returns `False`.
-2. Apply the result only if it still belongs to the current request.
-3. After publishing the result, call {meth}`finalize_source_refresh()
-   <erlab.interactive.utils.ToolWindow.finalize_source_refresh>`. If the work
-   stops before publication, call {meth}`abort_source_refresh()
-   <erlab.interactive.utils.ToolWindow.abort_source_refresh>` instead.
+2. Before changing the editor, check that the worker still belongs to the
+   current request and that `_pending_inputs_current()` returns `True`.
+3. Call {meth}`finalize_source_refresh()
+   <erlab.interactive.utils.ToolWindow.finalize_source_refresh>` to publish
+   the result and its inputs together. If the job stops early, call
+   {meth}`abort_source_refresh() <erlab.interactive.utils.ToolWindow.abort_source_refresh>`.
 
 See {class}`GoldTool <erlab.interactive.fermiedge.GoldTool>` for an asynchronous
 implementation.
@@ -346,7 +348,7 @@ when its editor is closed.
 | Accept a result | Record the arrays, inputs and settings of that run. Keep independent edits to the outputs. |
 | Refresh or Auto | Evaluate the pending recipe in the graph. |
 | Edit a recorded step | Change the selected calculation through the graph. |
-| Undo or Redo | Apply the specific calculation or display change. |
+| Undo or Redo | Restore the settings that changed in each affected output. Keep independent edits. |
 
 Send edits immediately. You can delay drawing the preview and running
 Auto. For a background job, capture its inputs and settings when it
@@ -380,7 +382,8 @@ mask. Reusing a result key there causes an error.
 
 When several outputs select part of one array, return a `_ToolPreview`
 from `_graph_preview()`. Include the original input, accepted array, input
-bindings, operations and settings of the run. Set `retain=True`
+bindings, operations and settings of the run. Return `None` before the first
+calculation or after discarding the result. Set `retain=True`
 to keep the result after the editor closes. Leave `result_key` unset on
 the views. For example, {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>`
 keeps one table of fit parameters. Its `_graph_output_step()` selects a
@@ -391,7 +394,12 @@ arrays. For several steps, return the initial operations from
 `_graph_output_operations()`. For an editable
 output, declare the allowed edit in `tool_edit_type()` on the last native
 operation. The graph rejects other edits. The edit's `apply()` method
-receives the current operation or group for each linked output.
+receives the current operation or group for each linked output. Its
+`history(before, after)` method yields the setting key, the edit that
+restores the old value and the edit that applies the new value. Derive the
+tool's state model from `_OutputEditState` so Undo can restore each output's
+previous value.
+
 For example, `GoldShiftEdit` applies {guilabel}`Shift coords` to the
 corrected spectrum. The fitted edge stays the same.
 
