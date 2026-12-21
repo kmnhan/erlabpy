@@ -2456,7 +2456,10 @@ class _WorkspaceController:
     ) -> None:
         associated_fname = fname
         associated_access: _WorkspaceDocumentAccess | None = None
-        if workspace_format._workspace_schema_requires_conversion(schema_version):
+        if (
+            workspace_format._workspace_schema_requires_conversion(schema_version)
+            and not self._manager._workspace_state.save_as_only
+        ):
             with self._workspace_save_context():
                 converted = self._save_legacy_workspace_as_current(
                     fname, native=native, existing_access=workspace_access
@@ -3137,8 +3140,8 @@ class _WorkspaceController:
             if self._manager._workspace_state.save_as_only:
                 self._manager._show_operation_error(
                     "Select a different workspace file",
-                    "This workspace cannot overwrite the original file because "
-                    "some extension content is unavailable.",
+                    "Some workspace content is unavailable. Save the open windows "
+                    "to a different file to preserve the original.",
                 )
                 if on_finished is not None:
                     on_finished(False)

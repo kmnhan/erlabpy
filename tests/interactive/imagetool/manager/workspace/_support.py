@@ -24,6 +24,35 @@ from erlab._provenance._model import (
 )
 from erlab.interactive import _persistence_constants
 
+_IMAGE_ATTRS = {"itool_state": "{}", "itool_name": "", "itool_title": "Scan"}
+
+
+def image_manifest_entry(object_id: str, *, uid: str, path: str) -> dict:
+    return {
+        "uid": uid,
+        "kind": "imagetool",
+        "path": path,
+        "payload_object_id": object_id,
+        "payload_path": workspace_store.WorkspaceStore.object_path(object_id),
+        "payload_attrs": workspace_format._workspace_manifest_attrs(_IMAGE_ATTRS),
+    }
+
+
+def write_image(group: h5py.Group, data=((0.0,),), **kwargs) -> h5py.Dataset:
+    """Create an unencoded ImageTool array with local netCDF dimensions."""
+    group.attrs.update(_IMAGE_ATTRS)
+    array = group.create_dataset(
+        _persistence_constants.ITOOL_DATA_NAME, data=data, **kwargs
+    )
+    array.attrs["_Netcdf4Coordinates"] = np.arange(array.ndim, dtype=np.int32)
+    for axis, size in enumerate(array.shape):
+        name = f"dim_{axis}"
+        scale = group.create_dataset(name, shape=(size,), dtype=float)
+        scale.make_scale(name)
+        scale.attrs["_Netcdf4Dimid"] = np.int32(axis)
+        array.dims[axis].attach_scale(scale)
+    return array
+
 
 def _released_workspace(tmp_path: pathlib.Path, name: str) -> pathlib.Path:
     """Unpack a private copy of a workspace from a released writer."""

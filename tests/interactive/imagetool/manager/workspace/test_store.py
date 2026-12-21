@@ -59,9 +59,22 @@ from erlab.interactive.imagetool.manager._workspace._trust import (
     workspace_code_trust_manifest,
 )
 from erlab.utils import _netcdf
+from tests.interactive.imagetool.manager.workspace._support import (
+    image_manifest_entry,
+    write_image,
+)
 
 if typing.TYPE_CHECKING:
     import pathlib
+
+
+_IMAGE = _persistence_constants.ITOOL_DATA_NAME
+
+
+def _add_image(file, object_id):
+    write_image(
+        file.create_group(workspace_store.WorkspaceStore.object_path(object_id))
+    )
 
 
 def _manifest(*object_ids: str) -> dict[str, object]:
@@ -71,13 +84,7 @@ def _manifest(*object_ids: str) -> dict[str, object]:
             mode="json"
         ),
         "nodes": [
-            {
-                "uid": f"node-{index}",
-                "kind": "imagetool",
-                "path": str(index),
-                "payload_object_id": object_id,
-                "payload_path": workspace_store.WorkspaceStore.object_path(object_id),
-            }
+            image_manifest_entry(object_id, uid=f"node-{index}", path=str(index))
             for index, object_id in enumerate(object_ids)
         ],
         "root_order": list(range(len(object_ids))),
@@ -2730,10 +2737,10 @@ def test_workspace_pending_reader_owns_historical_payload_before_gc(
             workspace_arrays._write_workspace_dataset_group_to_file(
                 h5_file,
                 historical_path,
-                xr.Dataset({"data": ("x", values)}),
+                xr.Dataset({_IMAGE: ("x", values)}),
                 compression_mode="none",
             )
-            h5_file.require_group(workspace_store.WorkspaceStore.object_path("current"))
+            _add_image(h5_file, "current")
         previous.publish(_manifest("historical"))
         previous.publish(_manifest("current"))
         previous.publish(_manifest("current"))
@@ -2824,7 +2831,7 @@ def test_workspace_pending_reader_owns_historical_payload_before_gc(
             actual = (
                 h5_file.groups[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
                 .groups["historical"]
-                .variables["data"][:]
+                .variables[_IMAGE][:]
             )
         np.testing.assert_array_equal(actual, values)
     finally:
@@ -3258,8 +3265,8 @@ def test_workspace_store_publishes_valid_generations(
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
             objects = h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
-            objects.create_group("first")
-            objects.create_group("second")
+            _add_image(objects.file, "first")
+            _add_image(objects.file, "second")
         first = store.publish(_manifest("first"))
         second = store.publish(_manifest("second"))
 
@@ -3304,11 +3311,17 @@ def test_workspace_store_separates_display_and_validates_ownership(tmp_path) -> 
     node = manifest["nodes"][0]
     window = json.dumps({"visible": False, "rect": [10, 20, 300, 400]})
     node["payload_attrs"] = workspace_format._workspace_manifest_attrs(
-        {"itool_window_state": window, "manager_node_note": "sample"}
+        {
+            "itool_window_state": window,
+            "manager_node_note": "sample",
+            "itool_state": "{}",
+            "itool_name": "",
+            "itool_title": "Scan",
+        }
     )
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file.require_group(store.object_path("scan"))
+            _add_image(h5_file, "scan")
         first = store.publish(manifest)
         assert first.manifest == manifest
         assert layout["window_state"] == {"visible": True}
@@ -3413,7 +3426,7 @@ def test_recovery_skips_invalid_metadata(tmp_path, damage):
     path = tmp_path / "recovery.itws"
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as file:
-            file.require_group(store.object_path("scan"))
+            _add_image(file, "scan")
         saved = store.publish(_manifest("scan"))
         store.publish(_manifest())
         with store.write_session() as file:
@@ -3690,12 +3703,15 @@ def test_raw_writer_cannot_reuse_invalidated_checkpoints(tmp_path, action):
         "_Netcdf4Dimid",
         "_Netcdf4Coordinates",
         "_erlab_imagetool_private_coords",
+        "coordinates",
     ],
 )
 def test_checkpoint_checks_read_only_metadata_and_propagate_io_errors(
     tmp_path, monkeypatch, attribute
 ):
-    plan = _checkpoint_plan()
+    plan = _checkpoint_plan(
+        xr.DataArray([1.0, 2.0], coords={"hv": 21.2, "sample temperature": 14.0})
+    )
     with workspace_store.WorkspaceStore(tmp_path / "read.itws", create=True) as store:
         first = store.publish(_manifest())
         saved = workspace_storage._write_workspace_generation(
@@ -3731,7 +3747,7 @@ def test_cleanup_preserves_objects_without_a_valid_generation(tmp_path):
         tmp_path / "damaged.itws", create=True
     ) as store:
         with store.write_session() as file:
-            file.require_group(store.object_path("data"))
+            _add_image(file, "data")
         saved = store.publish(_manifest("data"))
         with store.write_session() as file:
             root = file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
@@ -3751,7 +3767,7 @@ def test_cleanup_aborts_on_incomplete_reads(tmp_path, monkeypatch, unreadable, e
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as file:
             for key in ("first", "last", "obsolete"):
-                file.require_group(store.object_path(key))
+                _add_image(file, key)
         first = store.publish(_manifest("first"))
         last = store.publish(_manifest("last"))
         read = store._body_bytes
@@ -3787,7 +3803,7 @@ def test_cleanup_preserves_both_generations_on_failed_checksum_read(
     with workspace_store.WorkspaceStore(tmp_path / "read.itws", create=True) as store:
         with store.write_session() as file:
             for name in ("first", "last"):
-                file.create_group(store.object_path(name))
+                _add_image(file, name)
         first = store.publish(_manifest("first"))
         last = store.publish(_manifest("last"))
         read = h5py.AttributeManager.__getitem__
@@ -3816,7 +3832,7 @@ def test_display_save_recovers_damaged_backup_and_keeps_pins(tmp_path, locking, 
         store._locking_supported = locking
         with store.write_session() as h5_file:
             for obj in ("live", "leased", "exported", "obsolete"):
-                h5_file.require_group(store.object_path(obj))
+                _add_image(h5_file, obj)
         store.acquire_object("leased")
         store.pin_serialized_reader(
             workspace_id=store.workspace_id,
@@ -3970,9 +3986,9 @@ def test_workspace_store_reuses_collected_payload_space(tmp_path) -> None:
         for index in range(16):
             object_id = f"payload-{index}"
             with store.write_session() as h5_file:
-                dataset = h5_file.require_group(
-                    store.object_path(object_id)
-                ).create_dataset("data", data=payload)
+                dataset = write_image(
+                    h5_file.require_group(store.object_path(object_id)), payload
+                )
                 offset = dataset.id.get_offset()
                 assert offset is not None
                 offsets.append(offset)
@@ -4174,7 +4190,7 @@ def test_workspace_store_gc_retains_two_generations_and_leases(
         with store.write_session() as h5_file:
             objects = h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
             for object_id in ("first", "second", "third"):
-                objects.create_group(object_id)
+                _add_image(objects.file, object_id)
         store.publish(_manifest("first"))
         store.publish(_manifest("second"))
         store.acquire_object("first")
@@ -4203,7 +4219,7 @@ def test_workspace_store_gc_respects_changes_between_batches(
         objects = _persistence_constants.WORKSPACE_OBJECTS_GROUP
         with store.write_session() as h5_file:
             for index in range(16):
-                h5_file[objects].create_group(str(index))
+                _add_image(h5_file, str(index))
         store.publish(_manifest("0"))
         store.publish(_manifest("1"))
         if not store.locking_supported:
@@ -4253,7 +4269,7 @@ def test_workspace_store_gc_preserves_serialized_reader_objects(
         with store.write_session() as h5_file:
             objects = h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
             for object_id in ("first", "second", "third"):
-                objects.create_group(object_id)
+                _add_image(objects.file, object_id)
         first_generation = store.publish(_manifest("first"))
         workspace_store.WorkspaceStore.pin_serialized_reader(
             workspace_id=None,
@@ -4368,9 +4384,7 @@ def test_workspace_store_gc_removes_malformed_generation_names(
     path = tmp_path / "workspace.itws"
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "current"
-            )
+            _add_image(h5_file, "current")
         store.publish(_manifest("current"))
         with store.write_session() as h5_file:
             h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP].create_group(
@@ -4408,7 +4422,7 @@ def test_workspace_generation_write_blocks_concurrent_gc(
         )
 
         def _delayed_write(h5_file, group_path, _ds, **_kwargs) -> None:
-            h5_file.require_group(group_path)
+            write_image(h5_file.require_group(group_path))
             object_written.set()
             if not release_write.wait(2):
                 raise TimeoutError("generation write was not released")
@@ -4496,9 +4510,7 @@ def test_workspace_generation_removes_partial_object_after_copy_error(
     target_path = tmp_path / "target.itws"
     with workspace_store.WorkspaceStore(source_path, create=True) as source_store:
         with source_store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "source"
-            )
+            _add_image(h5_file, "source")
         source_store.publish(_manifest("source"))
 
     def _copy_partial_then_fail(
@@ -4646,7 +4658,7 @@ def test_workspace_generation_keeps_objects_referenced_by_committed_generation(
         manifest=_manifest("committed"),
         objects=(
             workspace_storage._WorkspaceObjectWrite(
-                "committed", dataset=xr.Dataset({"data": ("x", np.arange(3))})
+                "committed", dataset=xr.Dataset({_IMAGE: ("x", np.arange(3))})
             ),
         ),
     )
@@ -4675,7 +4687,7 @@ def test_workspace_store_shares_lazy_reader_and_generation_writer(
 ) -> None:
     path = tmp_path / "workspace.itws"
     dataset = xr.Dataset(
-        {"data": (("x", "y"), np.arange(30, dtype=np.float64).reshape(5, 6))}
+        {_IMAGE: (("x", "y"), np.arange(30, dtype=np.float64).reshape(5, 6))}
     )
     object_id = "payload"
     plan = workspace_storage._WorkspaceGenerationPlan(
@@ -4695,8 +4707,8 @@ def test_workspace_store_shares_lazy_reader_and_generation_writer(
             chunks={},
         )
         try:
-            assert opened["data"].chunks is not None
-            assert float(opened["data"].sum().compute()) == 435.0
+            assert opened[_IMAGE].chunks is not None
+            assert float(opened[_IMAGE].sum().compute()) == 435.0
             derived_id = "derived"
             derived = opened + 1
             import dask
@@ -4721,10 +4733,10 @@ def test_workspace_store_shares_lazy_reader_and_generation_writer(
                 chunks={},
             )
             try:
-                assert float(saved["data"].sum().compute()) == 465.0
+                assert float(saved[_IMAGE].sum().compute()) == 465.0
                 workspace_storage._compact_workspace_store(store)
-                assert float(opened["data"].sum().compute()) == 435.0
-                assert float(saved["data"].sum().compute()) == 465.0
+                assert float(opened[_IMAGE].sum().compute()) == 435.0
+                assert float(saved[_IMAGE].sum().compute()) == 465.0
             finally:
                 saved.close()
             assert store.h5_file.id.valid
@@ -4737,7 +4749,7 @@ def test_standalone_lazy_reader_attaches_when_workspace_store_opens(
 ) -> None:
     path = tmp_path / "workspace.itws"
     object_id = "payload"
-    dataset = xr.Dataset({"data": ("x", np.arange(5, dtype=np.float64))})
+    dataset = xr.Dataset({_IMAGE: ("x", np.arange(5, dtype=np.float64))})
     plan = workspace_storage._WorkspaceGenerationPlan(
         manifest=_manifest(object_id),
         objects=(workspace_storage._WorkspaceObjectWrite(object_id, dataset=dataset),),
@@ -4753,12 +4765,12 @@ def test_standalone_lazy_reader_attaches_when_workspace_store_opens(
         chunks={},
     )
     try:
-        assert float(opened["data"].sum().compute()) == 10.0
+        assert float(opened[_IMAGE].sum().compute()) == 10.0
         with workspace_store.WorkspaceStore(path) as store:
             assert object_id in store.leased_object_ids
             with store.write_session() as h5_file:
                 h5_file.attrs["attached_reader"] = True
-            assert float(opened["data"].sum().compute()) == 10.0
+            assert float(opened[_IMAGE].sum().compute()) == 10.0
     finally:
         opened.close()
 
@@ -4770,7 +4782,7 @@ def test_workspace_lazy_array_uses_bounded_process_reads(
 
     path = tmp_path / "workspace.itws"
     dataset = xr.Dataset(
-        {"data": (("x", "y"), np.arange(30, dtype=np.float64).reshape(5, 6))}
+        {_IMAGE: (("x", "y"), np.arange(30, dtype=np.float64).reshape(5, 6))}
     )
     object_id = "payload"
     plan = workspace_storage._WorkspaceGenerationPlan(
@@ -4787,7 +4799,7 @@ def test_workspace_lazy_array_uses_bounded_process_reads(
         )
         try:
             with dask.config.set(scheduler="processes"):
-                result = opened["data"].sum().compute()
+                result = opened[_IMAGE].sum().compute()
             assert float(result) == 435.0
             assert store.h5_file.mode == "r"
         finally:
@@ -4801,7 +4813,7 @@ def test_workspace_lazy_array_uses_process_localcluster_without_copy(
 
     path = tmp_path / "workspace.itws"
     dataset = xr.Dataset(
-        {"data": (("x", "y"), np.arange(30, dtype=np.float64).reshape(5, 6))}
+        {_IMAGE: (("x", "y"), np.arange(30, dtype=np.float64).reshape(5, 6))}
     )
     object_id = "payload"
     plan = workspace_storage._WorkspaceGenerationPlan(
@@ -4826,7 +4838,7 @@ def test_workspace_lazy_array_uses_process_localcluster_without_copy(
                 ) as cluster,
                 distributed.Client(cluster, set_as_default=False) as client,
             ):
-                result = client.compute(opened["data"].sum()).result()
+                result = client.compute(opened[_IMAGE].sum()).result()
             assert float(result) == 435.0
             pins = store.serialized_reader_pin_snapshot()
             assert pins.object_ids == {object_id}
@@ -4944,7 +4956,7 @@ def test_workspace_metadata_retains_handle_until_operation_finishes(
     path = tmp_path / "workspace.itws"
     object_id = "payload"
     dataset = xr.Dataset(
-        {"data": (("x", "y"), np.arange(6.0).reshape(2, 3))},
+        {_IMAGE: (("x", "y"), np.arange(6.0).reshape(2, 3))},
         coords={"x": np.arange(2), "y": np.arange(3)},
         attrs={"description": "metadata read"},
     )
@@ -5261,11 +5273,9 @@ def test_workspace_compaction_keeps_current_state_and_reopens_store(
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
             objects = h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
-            objects.create_group("obsolete").create_dataset(
-                "data", data=np.ones(2_000_000, dtype=np.float64)
-            )
-            objects.create_group("current").create_dataset(
-                "data", data=np.arange(10, dtype=np.float64)
+            write_image(objects.create_group("obsolete"), np.ones(2_000_000))
+            write_image(
+                objects.create_group("current"), np.arange(10, dtype=np.float64)
             )
         store.publish(_manifest("obsolete"))
         current = _manifest("current")
@@ -5299,16 +5309,12 @@ def test_workspace_store_active_waits_for_file_replacement(
     prepared_path = tmp_path / "prepared.itws"
     with workspace_store.WorkspaceStore(prepared_path, create=True) as prepared_store:
         with prepared_store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "prepared"
-            )
+            _add_image(h5_file, "prepared")
         prepared_store.publish(_manifest("prepared"))
 
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "current"
-            )
+            _add_image(h5_file, "current")
         store.publish(_manifest("current"))
         replacement_started = threading.Event()
         allow_replacement = threading.Event()
@@ -5378,9 +5384,7 @@ def test_workspace_store_uses_prepared_recovery_if_original_cannot_reopen(
     prepared_path = tmp_path / "prepared.itws"
     with workspace_store.WorkspaceStore(prepared_path, create=True) as prepared_store:
         with prepared_store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "prepared"
-            )
+            _add_image(h5_file, "prepared")
         prepared_store.publish(_manifest("prepared"))
 
     with workspace_store.WorkspaceStore(path, create=True) as store:
@@ -5414,9 +5418,7 @@ def test_workspace_store_retries_reopen_after_successful_replacement(
     prepared_path = tmp_path / "prepared.itws"
     with workspace_store.WorkspaceStore(prepared_path, create=True) as prepared_store:
         with prepared_store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "prepared"
-            )
+            _add_image(h5_file, "prepared")
         prepared_store.publish(_manifest("prepared"))
 
     with workspace_store.WorkspaceStore(path, create=True) as store:
@@ -5457,9 +5459,7 @@ def test_workspace_compaction_retains_prepared_recovery_file(
     recovery_path: pathlib.Path | None = None
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "current"
-            )
+            _add_image(h5_file, "current")
         store.publish(_manifest("current"))
 
         def _deny_reopen(*, create: bool, workspace_id: str | None = None) -> None:
@@ -5496,16 +5496,12 @@ def test_workspace_compaction_does_not_overwrite_external_replacement(
     external_path = tmp_path / "external.itws"
     with workspace_store.WorkspaceStore(external_path, create=True) as external_store:
         with external_store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "external"
-            )
+            _add_image(h5_file, "external")
         external_store.publish(_manifest("external"))
 
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "current"
-            )
+            _add_image(h5_file, "current")
         store.publish(_manifest("current"))
         original_release = store._release_handle
         replacement_installed = False
@@ -5540,16 +5536,12 @@ def test_workspace_compaction_rejects_replacement_after_identity_check(
     external_path = tmp_path / "external.itws"
     with workspace_store.WorkspaceStore(external_path, create=True) as external_store:
         with external_store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "external"
-            )
+            _add_image(h5_file, "external")
         external_store.publish(_manifest("external"))
 
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "current"
-            )
+            _add_image(h5_file, "current")
         store.publish(_manifest("current"))
         original_require_identity = store._require_path_identity
 
@@ -5580,9 +5572,9 @@ def test_workspace_compaction_preserves_leased_and_serialized_payloads(
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
             objects = h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP]
-            objects.create_group("leased")
-            objects.create_group("serialized")
-            objects.create_group("current")
+            _add_image(objects.file, "leased")
+            _add_image(objects.file, "serialized")
+            _add_image(objects.file, "current")
         store.publish(_manifest("leased"))
         store.publish(_manifest("current"))
         store.acquire_object("leased")
@@ -5650,7 +5642,7 @@ def test_workspace_legacy_reader_candidates_do_not_open_file(
             )
             h5_file.require_group("empty")
             h5_file.create_dataset("not-a-group", data=np.arange(2.0))
-            h5_file.require_group(store.object_path("current"))
+            _add_image(h5_file, "current")
 
         readers = [
             workspace_arrays.WorkspaceFileManager(path, group_path=group_path)
@@ -5694,7 +5686,7 @@ def test_workspace_empty_legacy_reader_leases_do_not_open_file(
     path = tmp_path / "workspace.itws"
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file.require_group(store.object_path("current"))
+            _add_image(h5_file, "current")
         reader = workspace_arrays.WorkspaceFileManager(
             path, object_id="current", group_path=store.object_path("current")
         )
@@ -5720,9 +5712,7 @@ def test_workspace_compaction_preserves_serialized_legacy_group(
             workspace_arrays._write_workspace_dataset_group_to_file(
                 h5_file, "legacy/imagetool", dataset, compression_mode="none"
             )
-            h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP].create_group(
-                "current"
-            )
+            _add_image(h5_file, "current")
         store.publish(_manifest("current"))
         manager = workspace_arrays.WorkspaceFileManager(
             path,
@@ -5750,7 +5740,7 @@ def test_workspace_store_switch_keeps_preserved_lazy_readers(
 ) -> None:
     source_path = tmp_path / "source.itws"
     target_path = tmp_path / "target.itws"
-    dataset = xr.Dataset({"data": ("x", np.arange(5, dtype=np.float64))})
+    dataset = xr.Dataset({_IMAGE: ("x", np.arange(5, dtype=np.float64))})
     with workspace_store.WorkspaceStore(source_path, create=True) as source_store:
         with source_store.write_session() as h5_file:
             for group_path in (
@@ -5807,8 +5797,8 @@ def test_workspace_store_switch_keeps_preserved_lazy_readers(
             import dask
 
             with dask.config.set(scheduler="processes"):
-                assert float(old_reader["data"].sum().compute()) == 10.0
-                assert float(legacy_reader["data"].sum().compute()) == 10.0
+                assert float(old_reader[_IMAGE].sum().compute()) == 10.0
+                assert float(legacy_reader[_IMAGE].sum().compute()) == 10.0
         finally:
             old_reader.close()
             legacy_reader.close()
@@ -5852,7 +5842,7 @@ def test_workspace_store_conflict_keeps_lazy_data_for_save_as(
     path = tmp_path / "workspace.itws"
     replacement = tmp_path / "replacement.itws"
     recovered = tmp_path / "recovered.itws"
-    dataset = xr.Dataset({"data": ("x", np.arange(5, dtype=np.float64))})
+    dataset = xr.Dataset({_IMAGE: ("x", np.arange(5, dtype=np.float64))})
 
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
@@ -5869,9 +5859,7 @@ def test_workspace_store_conflict_keeps_lazy_data_for_save_as(
         try:
             with workspace_store.WorkspaceStore(replacement, create=True) as other:
                 with other.write_session() as h5_file:
-                    h5_file[
-                        _persistence_constants.WORKSPACE_OBJECTS_GROUP
-                    ].create_group("external")
+                    _add_image(h5_file, "external")
                 other.publish(_manifest("external"))
             if replace_open_file:
                 replacement.replace(path)
@@ -5888,7 +5876,7 @@ def test_workspace_store_conflict_keeps_lazy_data_for_save_as(
                 store.publish(_manifest("current"))
 
             assert store.conflicted
-            assert float(opened["data"].sum().compute()) == 10.0
+            assert float(opened[_IMAGE].sum().compute()) == 10.0
             plan = workspace_storage._WorkspaceGenerationPlan(
                 manifest=_manifest("current"),
                 objects=(
@@ -5906,7 +5894,7 @@ def test_workspace_store_conflict_keeps_lazy_data_for_save_as(
 
             store.switch_path(recovered)
             assert not store.conflicted
-            assert float(opened["data"].sum().compute()) == 10.0
+            assert float(opened[_IMAGE].sum().compute()) == 10.0
         finally:
             opened.close()
 

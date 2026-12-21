@@ -3257,6 +3257,28 @@ def test_workspace_save_worker_closes_readers_only_after_contention(
     assert waiting == ([None] if contended else [])
 
 
+def _figure_manifest(object_id: str) -> dict:
+    return {
+        "schema_version": 7,
+        "nodes": [
+            {
+                "uid": "figure",
+                "kind": "tool",
+                "payload_attrs": workspace_format._workspace_manifest_attrs(
+                    {
+                        "tool_state": "{}",
+                        "tool_title": "Figure",
+                        "tool_cls_qualname": FigureComposerTool._qual_name(),
+                    }
+                ),
+                "path": "figures/figure",
+                "payload_object_id": object_id,
+                "payload_path": workspace_store.WorkspaceStore.object_path(object_id),
+            }
+        ],
+    }
+
+
 @pytest.mark.parametrize("background_worker", [False, True])
 @pytest.mark.parametrize(
     ("repair", "fail_compact", "pin_old_payload"),
@@ -3275,31 +3297,16 @@ def test_workspace_save_reclaims_repaired_payloads(
     fail_compact: bool,
     pin_old_payload: bool,
 ) -> None:
+    name = _persistence_constants.SAVED_TOOL_DATA_NAME
     path = tmp_path / "repaired.itws"
 
-    def manifest(object_id: str) -> dict:
-        return {
-            "schema_version": 7,
-            "nodes": [
-                {
-                    "uid": "figure",
-                    "kind": "tool",
-                    "path": "figures/figure",
-                    "payload_object_id": object_id,
-                    "payload_path": workspace_store.WorkspaceStore.object_path(
-                        object_id
-                    ),
-                }
-            ],
-        }
-
     source_closed: list[bool] = []
-    repaired = xr.Dataset({"values": xr.DataArray([1.0, 2.0], dims="x")})
+    repaired = xr.Dataset({name: xr.DataArray([1.0, 2.0], dims="x")})
     repaired.set_close(lambda: source_closed.append(True))
     snapshot = workspace_saving._WorkspaceSaveSnapshot(
         generation=0,
         generation_plan=workspace_storage._WorkspaceGenerationPlan(
-            manifest=manifest("repaired"),
+            manifest=_figure_manifest("repaired"),
             objects=(
                 workspace_storage._WorkspaceObjectWrite("repaired", dataset=repaired),
             ),
@@ -3323,12 +3330,12 @@ def test_workspace_save_reclaims_repaired_payloads(
         workspace_storage._write_workspace_generation(
             store,
             workspace_storage._WorkspaceGenerationPlan(
-                manifest=manifest("old"),
+                manifest=_figure_manifest("old"),
                 objects=(
                     workspace_storage._WorkspaceObjectWrite(
                         "old",
                         dataset=xr.Dataset(
-                            {"values": xr.DataArray(np.zeros(256_000, dtype=np.uint8))}
+                            {name: xr.DataArray(np.zeros(256_000, dtype=np.uint8))}
                         ),
                     ),
                 ),
@@ -3405,7 +3412,7 @@ def test_workspace_save_reclaims_repaired_payloads(
         )
         with store.read_session() as h5_file:
             np.testing.assert_array_equal(
-                h5_file[f"{store.object_path('repaired')}/values"][()], [1.0, 2.0]
+                h5_file[f"{store.object_path('repaired')}/{name}"][()], [1.0, 2.0]
             )
             assert (store.object_path("old") in h5_file) == (
                 not repair or fail_compact or pin_old_payload
@@ -3425,32 +3432,17 @@ def test_workspace_save_reclaims_repaired_payloads(
 def test_workspace_repair_releases_only_snapshot_owned_readers(
     monkeypatch, tmp_path, external_reader: bool
 ) -> None:
+    name = _persistence_constants.SAVED_TOOL_DATA_NAME
     path = tmp_path / "snapshot-readers.itws"
-
-    def manifest(object_id: str) -> dict:
-        return {
-            "schema_version": 7,
-            "nodes": [
-                {
-                    "uid": "figure",
-                    "kind": "tool",
-                    "path": "figures/figure",
-                    "payload_object_id": object_id,
-                    "payload_path": workspace_store.WorkspaceStore.object_path(
-                        object_id
-                    ),
-                }
-            ],
-        }
 
     with workspace_store.WorkspaceStore(path, create=True) as store:
         workspace_storage._write_workspace_generation(
             store,
             workspace_storage._WorkspaceGenerationPlan(
-                manifest=manifest("old"),
+                manifest=_figure_manifest("old"),
                 objects=(
                     workspace_storage._WorkspaceObjectWrite(
-                        "old", dataset=xr.Dataset({"values": ("x", np.arange(32.0))})
+                        "old", dataset=xr.Dataset({name: ("x", np.arange(32.0))})
                     ),
                 ),
             ),
@@ -3463,7 +3455,7 @@ def test_workspace_repair_releases_only_snapshot_owned_readers(
         snapshot = workspace_saving._WorkspaceSaveSnapshot(
             generation=0,
             generation_plan=workspace_storage._WorkspaceGenerationPlan(
-                manifest=manifest("repaired"),
+                manifest=_figure_manifest("repaired"),
                 objects=(
                     workspace_storage._WorkspaceObjectWrite(
                         "repaired", dataset=captured
@@ -3507,10 +3499,10 @@ def test_workspace_repair_releases_only_snapshot_owned_readers(
         with store.read_session() as h5_file:
             assert (old_path in h5_file) == external_reader
             np.testing.assert_array_equal(
-                h5_file[f"{store.object_path('repaired')}/values"][()], [0.0, 1.0]
+                h5_file[f"{store.object_path('repaired')}/{name}"][()], [0.0, 1.0]
             )
         if held is not None:
-            np.testing.assert_array_equal(held["values"].values, np.arange(32.0))
+            np.testing.assert_array_equal(held[name].values, np.arange(32.0))
             held.close()
         snapshot.close()
 
@@ -7859,6 +7851,227 @@ def test_gold_output_keeps_pasted_steps_across_restore(
         assert graph.current_revision(editor) == fit
         assert not graph.is_stale(edge)
         assert not graph.is_stale(corrected)
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_salvage_requires_consent_and_a_new_file(
+    qtbot, manager_context, tmp_path, monkeypatch, accept
+):
+    original = tmp_path / "damaged.itws"
+    recovered = tmp_path / "recovered.itws"
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(4, 5),
+        dims=("x", "y"),
+        coords={"hv": 21.2, "sample temperature": ("y", np.arange(5.0))},
+        name="scan",
+    )
+    with manager_context() as manager:
+        for data in (scan, scan + 1):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        manager._workspace_controller.saving._save_workspace_document(original)
+    missing = _current_workspace_payload_path(original, "1")
+    with h5py.File(original, "r+") as file:
+        del file[missing][_persistence_constants.ITOOL_DATA_NAME]
+    before = original.read_bytes()
+    with pytest.raises(ValueError, match="no valid committed generation"):
+        workspace_arrays._read_workspace_header(original)
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        loader = controller.loading
+        manager.add_imagetool(itool(scan + 2, manager=False, execute=False), show=False)
+        prompts = []
+
+        def confirm(*args):
+            prompts.append(args)
+            return (
+                QtWidgets.QMessageBox.StandardButton.Yes
+                if accept
+                else QtWidgets.QMessageBox.StandardButton.Cancel
+            )
+
+        monkeypatch.setattr(QtWidgets.QMessageBox, "question", confirm)
+        assert (
+            loader._load_workspace_file(
+                original, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            == accept
+        )
+        assert len(prompts) == 1
+        assert manager.ntools == 1
+        (root,) = manager._tool_graph.root_wrappers.values()
+        xr.testing.assert_identical(
+            root.current_source_data(), scan if accept else scan + 2
+        )
+        if accept:
+            assert manager._workspace_state.save_as_only
+            with pytest.raises(ValueError, match="different file"):
+                controller.saving._save_workspace_document(original)
+            monkeypatch.setattr(
+                controller, "_workspace_save_dialog", lambda **kwargs: str(recovered)
+            )
+            assert _request_workspace_save_and_wait(qtbot, manager)
+            assert loader._load_workspace_file(
+                recovered, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            assert not manager._workspace_state.save_as_only
+            (root,) = manager._tool_graph.root_wrappers.values()
+            xr.testing.assert_identical(root.current_source_data(), scan)
+        else:
+            assert manager.workspace_path is None
+    assert original.read_bytes() == before
+
+
+def test_partial_load_preserves_original_for_recovery(
+    qtbot, manager_context, tmp_path, monkeypatch
+):
+    original = tmp_path / "complete.itws"
+    copy = tmp_path / "partial.itws"
+    data = xr.DataArray(np.arange(20.0).reshape(5, 4))
+    with manager_context() as manager:
+        for offset in (0, 1):
+            manager.add_imagetool(
+                itool(data + offset, manager=False, execute=False), show=False
+            )
+        manager._workspace_controller.saving._save_workspace_document(original)
+    before = original.read_bytes()
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        loader = controller.loading
+        load = loader._load_workspace_imagetool_dataset
+
+        def unavailable(ds, **kwargs):
+            if kwargs["node_path"] == "1":
+                raise ValueError("Unable to restore this window")
+            return load(ds, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loader, "_load_workspace_imagetool_dataset", unavailable)
+            patch.setattr(loader, "_show_skipped_workspace_node_warning", lambda: None)
+            assert loader._load_workspace_file(
+                original, replace=True, associate=True, mark_dirty=False, select=False
+            )
+        assert manager.ntools == 1
+        assert manager._workspace_state.save_as_only
+        with pytest.raises(ValueError, match="different file"):
+            controller.saving._save_workspace_document(original)
+        monkeypatch.setattr(
+            controller, "_workspace_save_dialog", lambda **kwargs: str(copy)
+        )
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        assert not manager._workspace_state.save_as_only
+        assert len(_current_workspace_manifest(copy)["nodes"]) == 1
+    assert original.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "coordinate-link",
+        "window-array",
+        "window-coordinate-link",
+        "window-axis",
+        "window-private-axis",
+    ],
+)
+def test_recovery_keeps_complete_windows_after_cleanup(
+    qtbot, manager_context, tmp_path, monkeypatch, damage
+):
+    path = tmp_path / "recover.itws"
+    scan = xr.DataArray(
+        np.arange(48.0).reshape(12, 4),
+        dims=("x", "y"),
+        coords={"hv": 21.2, "temperature": ("y", [25.0, 30.0, 35.0, 40.0])},
+    )
+    if damage == "window-private-axis":
+        # Both axes have the same length, so a misplaced coordinate can look valid.
+        scan = scan.isel(x=slice(4)).rename(temperature="sample temperature")
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        for data in (scan + 1, scan):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        controller.saving._save_workspace_document(path)
+        node = manager._node_for_target(1)
+        node.slicer_area.replace_source_data(scan + 2)
+        if damage == "coordinate-link":
+            result = _thin_in_place(manager, node)
+            original, _ = manager._operations.graph.recorded_lineage(result)
+        controller.saving._save_workspace_document(path)
+
+    payload = _current_workspace_payload_path(path, "1")
+    with h5py.File(path, "r+") as file:
+        key = _persistence_constants.ITOOL_DATA_NAME
+        if damage == "coordinate-link":
+            checkpoint = workspace_store.WorkspaceStore.object_path(
+                f"revision-{original.revision_id}"
+            )
+            del file[checkpoint][key].attrs["coordinates"]
+        elif damage == "window-coordinate-link":
+            del file[payload][key].attrs["coordinates"]
+        elif damage == "window-axis":
+            del file[payload]["x"]
+        elif damage == "window-private-axis":
+            from erlab.utils import _netcdf
+
+            attrs = file[payload][key].attrs
+            coords = json.loads(attrs[_netcdf.PRIVATE_COORDS_ATTR])
+            coords[0]["dims"] = ["x"]
+            attrs[_netcdf.PRIVATE_COORDS_ATTR] = json.dumps(coords)
+        else:
+            del file[payload][key]
+
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        monkeypatch.setattr(
+            controller.loading,
+            "_record_skipped_workspace_node",
+            lambda path, exc: pytest.fail(f"Skipped {path} during recovery: {exc}"),
+        )
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        manager._mark_workspace_layout_dirty()
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        assert [g.sequence for g in controller._workspace_store.generations()] == [1, 3]
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager.ntools == 2
+        xr.testing.assert_equal(manager._node_for_target(1).current_public_data(), scan)
+
+
+def test_recovery_keeps_embedded_tool_coordinates(qtbot, manager_context, tmp_path):
+    path = tmp_path / "tool.itws"
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(6, 4),
+        dims=("x", "y"),
+        coords={"hv": 21.2, "temperature": ("y", [25.0, 30.0, 35.0, 40.0])},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = _AddedTimeChildTool(scan)
+        editor = add_source_childtool(manager, tool, 0, show=False)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        # A stale tool needs its own copy of the scan it received.
+        manager._node_for_target(0).slicer_area.replace_source_data(scan + 2)
+        qtbot.wait_until(lambda: tool.source_state == "stale")
+        controller.saving._save_workspace_document(path)
+
+    payload = _current_workspace_payload_path(path, f"0/childtools/{editor}")
+    with h5py.File(path, "r+") as file:
+        del file[payload][_persistence_constants.SAVED_TOOL_DATA_NAME].attrs[
+            "coordinates"
+        ]
+        assert workspace_store.WorkspaceStore.read_generation(file).sequence == 1
+
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager.get_childtool(editor)
+        xr.testing.assert_identical(restored.tool_data, scan)
 
 
 @pytest.mark.parametrize("damage", ["missing", "dataset", "link", "array", "metadata"])

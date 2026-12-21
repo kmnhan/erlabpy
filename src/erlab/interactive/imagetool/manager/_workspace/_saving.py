@@ -1518,7 +1518,7 @@ class _WorkspaceSaver:
     def _pending_workspace_tool_references(
         attrs: Mapping[str, typing.Any] | None,
     ) -> dict[str, typing.Any] | None:
-        """Decode pending ToolWindow references, or return ``None`` if invalid."""
+        """Inspect each link even when another reference is malformed."""
         if attrs is None:
             return {}
         payload = workspace_format._decode_workspace_attr_text(
@@ -1827,6 +1827,8 @@ class _WorkspaceSaver:
         legacy_manifest: dict[str, typing.Any] | None = None
         legacy_schema_version: int | None = None
         state = self._manager._workspace_state
+        if state.save_as_only and pathlib.Path(fname).resolve() == state.path:
+            raise ValueError("Save the recovered workspace to a different file")
         metadata_path = explicit_legacy_source_path or state.path
         cached_metadata = (
             state.saved_manifest is not None
@@ -2112,6 +2114,14 @@ class _WorkspaceSaver:
                     )
                 entry["payload_attrs"] = attrs_payload
 
+            if can_reuse_object and dataset is not None and kind == "tool":
+                # An editor can switch between an embedded array and
+                # a reference without changing the array values.
+                tool_cls = erlab.interactive.utils.ToolWindow
+                references = tool_cls._saved_tool_data_references(dataset)
+                if references.keys() != node._workspace_tool_data_references.keys():
+                    dirty_data.add(uid)
+                    can_reuse_object = False
             if can_reuse_object:
                 object_id = typing.cast("str", previous_object_id)
                 previous_entry = typing.cast("Mapping[str, typing.Any]", previous)

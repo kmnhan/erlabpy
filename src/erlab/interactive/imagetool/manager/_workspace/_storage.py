@@ -791,11 +791,11 @@ def _compact_workspace_store(
             baseline_manifest.pop("estimated_obsolete_bytes", None)
             baseline_manifest.pop("replacement_delta_count", None)
             baseline_manifest.pop("repack_estimate_known", None)
-            object_ids = set(store.manifest_object_ids(baseline_manifest))
-            node_object_ids = set(store.manifest_node_object_ids(baseline_manifest))
-            extension_object_ids = set(
-                store.manifest_extension_object_ids(baseline_manifest)
+            data_object_ids = store.manifest_data_object_ids(baseline_manifest)
+            extension_object_ids = store.manifest_extension_object_ids(
+                baseline_manifest
             )
+            object_ids = set(data_object_ids | extension_object_ids)
             object_ids.update(store.leased_object_ids)
             serialized_pins = store.serialized_reader_pin_snapshot()
             discarded_pins = (
@@ -809,7 +809,7 @@ def _compact_workspace_store(
             )
             optional_missing_script_source_ids = (
                 extension_object_ids
-                - node_object_ids
+                - data_object_ids
                 - set(serialized_pins.object_versions)
             )
             legacy_group_paths = store.leased_legacy_group_paths | {

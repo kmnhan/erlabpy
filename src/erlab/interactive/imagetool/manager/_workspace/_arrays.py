@@ -40,6 +40,7 @@ else:
 from erlab.interactive.imagetool.manager._workspace._format import (
     _NETCDF_ENCODING_ATTRS,
     _has_workspace_marker,
+    _independent_item_dimension,
     _restore_unlabeled_dims,
     _restore_workspace_dataset_attrs,
     _restore_workspace_serialized_attrs,
@@ -1528,13 +1529,6 @@ def _workspace_h5py_create_dataset(
     return dataset
 
 
-def _workspace_h5py_tool_data_blob_dim(variable_name: str) -> str:
-    return (
-        f"{_persistence_constants.SAVED_TOOL_DATA_BLOB_DIM_PREFIX}"
-        f"{variable_name.encode().hex()}>"
-    )
-
-
 def _workspace_h5py_dataarray_is_tool_reference(data_array: xr.DataArray) -> bool:
     return (
         data_array.ndim == 1
@@ -1565,13 +1559,11 @@ def _workspace_h5py_dataset_independent_tool_variable(
 ) -> xr.Variable | None:
     if not _workspace_h5py_dataset_storage_supported(dataset):
         return None
-    attrs = _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs)
-    if _persistence_constants.TOOL_DATA_BLOB_NAME_ATTR in attrs:
-        dims = (_workspace_h5py_tool_data_blob_dim(variable_name),)
-    elif dataset.ndim == 1 and dataset.size == 0:
-        dims = (_persistence_constants.SAVED_TOOL_DATA_REFERENCE_DIM,)
-    else:
+    dim = _independent_item_dimension(variable_name, dataset)
+    if dim is None:
         return None
+    dims = (dim,)
+    attrs = _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs)
     if data_variable is not None and (
         data_variable.shape != dataset.shape or data_variable.dtype != dataset.dtype
     ):

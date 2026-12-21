@@ -1298,13 +1298,6 @@ def _tool_data_placeholder() -> xr.DataArray:
     )
 
 
-def _tool_data_blob_dim(variable_name: str) -> str:
-    return (
-        f"{_persistence_constants.SAVED_TOOL_DATA_BLOB_DIM_PREFIX}"
-        f"{variable_name.encode().hex()}>"
-    )
-
-
 def _tool_data_to_blob(data: xr.DataArray, variable_name: str) -> xr.DataArray:
     from erlab.interactive.imagetool import _serialization
 
@@ -1328,7 +1321,7 @@ def _tool_data_to_blob(data: xr.DataArray, variable_name: str) -> xr.DataArray:
     )
     return xr.DataArray(
         np.frombuffer(blob, dtype=np.uint8).copy(),
-        dims=(_tool_data_blob_dim(variable_name),),
+        dims=(_serialization.tool_data_blob_dim(variable_name),),
         attrs={_persistence_constants.TOOL_DATA_BLOB_NAME_ATTR: data_name},
     )
 
@@ -5989,24 +5982,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _saved_tool_data_references_from_metadata(
         attrs: Mapping[str, typing.Any],
     ) -> dict[str, dict[str, typing.Any]]:
-        payload = attrs.get(_persistence_constants.TOOL_DATA_REFERENCES_ATTR)
-        if payload is None:
-            return {}
-        if not isinstance(payload, str):
-            raise TypeError("Saved tool data references must be JSON text")
-        decoded = json.loads(payload)
-        if not isinstance(decoded, dict):
-            raise TypeError("Saved tool data references must be a JSON object")
-        references: dict[str, dict[str, typing.Any]] = {}
-        for variable_name, reference in decoded.items():
-            if not isinstance(variable_name, str) or not variable_name:
-                raise TypeError("Saved tool data reference names must be strings")
-            if not isinstance(reference, dict):
-                raise TypeError(
-                    f"Saved tool data reference {variable_name!r} must be an object"
-                )
-            references[variable_name] = reference
-        return references
+        from erlab.interactive.imagetool import _serialization
+
+        return _serialization.decode_tool_data_references(
+            attrs.get(_persistence_constants.TOOL_DATA_REFERENCES_ATTR)
+        )
 
     @staticmethod
     def _saved_script_input_metadata(

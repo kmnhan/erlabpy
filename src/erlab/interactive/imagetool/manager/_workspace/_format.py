@@ -28,6 +28,7 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 
+    import h5py
     import xarray as xr
 
     from erlab._provenance._model import ToolProvenanceSpec
@@ -733,6 +734,24 @@ def _restore_workspace_serialized_attrs(
         if isinstance(key, str) and key:
             restored[key] = value
     return restored
+
+
+def _independent_item_dimension(name: str, dataset: h5py.Dataset) -> str | None:
+    """Identify a stored reference or an encoded array alongside a window's data."""
+    if dataset.ndim != 1 or name == _persistence_constants.ITOOL_DATA_NAME:
+        return None
+    if _persistence_constants.TOOL_DATA_BLOB_NAME_ATTR in dataset.attrs:
+        return _serialization.tool_data_blob_dim(name)
+    if not dataset.size:
+        # Fast writes omit the scale. A netCDF write preserves the dimension
+        # and distinguishes a reference from an empty Figure Composer array.
+        dim = _persistence_constants.SAVED_TOOL_DATA_REFERENCE_DIM
+        axis = dataset.dims[0]
+        if not len(axis) or (
+            len(axis) == 1 and dim in dataset.parent and axis[0] == dataset.parent[dim]
+        ):
+            return dim
+    return None
 
 
 def _revision_metadata(

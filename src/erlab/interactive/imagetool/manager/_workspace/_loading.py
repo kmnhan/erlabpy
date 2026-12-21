@@ -39,6 +39,7 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import ImageToolSelectionSourceBinding
 from erlab.extensions._models import _script_name_key
 from erlab.interactive import _persistence_constants, _qt_state
+from erlab.interactive._code_trust import untrusted_document_trust
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._dialogs import (
     _ChooseFromDataTreeDialog,
@@ -3054,6 +3055,86 @@ class _WorkspaceLoader:
                 node._set_name(name, manual=False)
                 self._controller._sync_node_workspace_sources(node)
 
+    def _salvage_workspace_images(
+        self,
+        access: _WorkspaceDocumentAccess,
+        profiler: _WorkspaceLoadProfiler,
+        images: list[dict[str, typing.Any]],
+    ) -> bool:
+        """Open only independent source arrays from a damaged document."""
+        answer = QtWidgets.QMessageBox.question(
+            self._manager,
+            "Recover ImageTool data?",
+            "No complete save was found. Open the available ImageTool data "
+            "without calculation history, display filters or attached tools? "
+            "Use Save As to keep the recovered data in a separate file.",
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return False
+
+        def load() -> bool:
+            read_image = self.pending._workspace_imagetool_source_data_from_payload
+            with (
+                self._controller._workspace_load_context(),
+                self._workspace_node_load(
+                    replace=True,
+                    workspace_path=access.path,
+                    manifest=None,
+                    profiler=profiler,
+                ),
+            ):
+                self._install_extension_scripts(_WorkspaceScriptState(), replace=True)
+                for entry in images:
+                    try:
+                        with workspace_arrays.open_workspace_dataset(
+                            access.path, entry["payload_path"], chunks={}
+                        ) as ds:
+                            attrs = (
+                                workspace_format._restore_workspace_manifest_attrs(
+                                    entry["payload_attrs"]
+                                )
+                                if "payload_attrs" in entry
+                                else ds.attrs
+                            )
+                            data = read_image(
+                                ds,
+                                attrs=attrs,
+                                data_role="source",
+                                name=workspace_format._decode_workspace_attr_text(
+                                    attrs.get("itool_name")
+                                ),
+                                source_input_ndim=attrs.get(
+                                    "manager_node_source_input_ndim"
+                                ),
+                            )
+                            self._manager.add_imagetool(
+                                ImageTool(data, _in_manager=True, auto_compute=False),
+                                show=False,
+                            )
+                    except Exception as exc:
+                        self._record_skipped_workspace_node(entry["path"], exc)
+                if not self._manager.ntools:
+                    self._raise_no_workspace_windows_loaded()
+                self._restore_workspace_metadata(None)
+            return True
+
+        self._controller._load_with_code_trust(
+            untrusted_document_trust(), replace=True, load=load
+        )
+        state = self._manager._workspace_state
+        state.save_as_only = True
+        state.degraded_reasons = ("Recovered ImageTool source arrays",)
+        self._controller._associate_loaded_workspace_file(
+            access.path,
+            workspace_format._current_workspace_schema_version(),
+            workspace_access=access,
+            rebind_data=False,
+        )
+        return self._finish_workspace_file_load(True)
+
     def _load_workspace_file(
         self,
         fname: str | os.PathLike[str],
@@ -3107,9 +3188,22 @@ class _WorkspaceLoader:
                 with profiler.stage("metadata read"):
                     workspace_storage._recover_workspace_transactions(access.path)
                     before_read = access.path.stat()
-                    attrs, generation = workspace_arrays._read_workspace_header(
-                        access.path
-                    )
+                    try:
+                        attrs, generation = workspace_arrays._read_workspace_header(
+                            access.path
+                        )
+                    except workspace_store.NoValidGenerationError:
+                        if not replace or not associate or select:
+                            raise
+                        with workspace_arrays._open_workspace_h5_file_for_read(
+                            access.path
+                        ) as file:
+                            images = workspace_store.WorkspaceStore.recoverable_images(
+                                file
+                            )
+                        if not images:
+                            raise
+                        return self._salvage_workspace_images(access, profiler, images)
                     # Recovery can select a released save after a failed migration.
                     schema_version = (
                         workspace_format._workspace_schema_version_from_attrs(attrs)
@@ -3126,7 +3220,7 @@ class _WorkspaceLoader:
                 ):
                     owned_store = workspace_store.WorkspaceStore(access.path)
                     if generation is not None:
-                        owned_store.remember_checkpoints(generation, before_read)
+                        owned_store.remember_objects(generation, before_read)
                 manifest: dict[str, typing.Any] | None
                 try:
                     if generation is not None:
@@ -3194,6 +3288,14 @@ class _WorkspaceLoader:
                             self._manager._workspace_state.save_as_only = False
                             self._manager._workspace_state.degraded_reasons = ()
                     if loaded and associate:
+                        if self._skipped_workspace_nodes:
+                            # A reader failure can leave useful data in a window
+                            # that this installation could not restore.
+                            state = self._manager._workspace_state
+                            state.save_as_only = True
+                            state.degraded_reasons += (
+                                "Some windows could not be loaded",
+                            )
                         self._controller._associate_loaded_workspace_file(
                             access.path,
                             schema_version,

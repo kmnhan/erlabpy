@@ -2352,6 +2352,36 @@ def test_manager_save_as_rebinds_new_external_lazy_figure_data(
         external.close()
 
 
+def test_resaving_tool_switches_between_references_and_embedded_data(
+    manager_context, tmp_path
+):
+    path = tmp_path / "references.itws"
+    data = xr.DataArray(np.arange(25.0).reshape(5, 5), dims=("x", "y"), name="source")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source = manager._tool_graph.root_wrappers[0].uid
+        uid = manager.add_figuretool(
+            _WorkspaceManagerReferenceFigureTool(data.copy(), reference_uid=source),
+            show=False,
+        )
+        controller = manager._workspace_controller
+        for reference in (source, None, source):
+            # A metadata edit can change how the same values are stored.
+            tool = manager.get_childtool(uid)
+            tool._reference_uid = reference
+            controller._mark_node_state_dirty(uid)
+            controller.saving._save_workspace_document(path)
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            restored = manager.get_childtool(uid)
+            xr.testing.assert_equal(restored.tool_data, data)
+            refs = manager._node_for_target(uid)._workspace_tool_data_references
+            assert (_persistence_constants.SAVED_TOOL_DATA_NAME in refs) == (
+                reference is not None
+            )
+
+
 def test_manager_save_as_rebind_failure_keeps_old_live_references(
     qtbot,
     monkeypatch,

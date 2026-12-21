@@ -36,6 +36,51 @@ _STALE_BACKEND_ENCODING_KEYS = frozenset(
 )
 
 
+def tool_data_blob_dim(variable_name: str) -> str:
+    return (
+        f"{_persistence_constants.SAVED_TOOL_DATA_BLOB_DIM_PREFIX}"
+        f"{variable_name.encode().hex()}>"
+    )
+
+
+def decode_tool_data_references(
+    payload: object,
+) -> dict[str, dict[str, typing.Any]]:
+    """Decode the input and result references of a tool without opening it."""
+    if payload is None:
+        return {}
+    if not isinstance(payload, str | bytes):
+        raise TypeError("Saved tool data references must be JSON text")
+    decoded = json.loads(payload)
+    if not isinstance(decoded, dict):
+        raise TypeError("Saved tool data references must be a JSON object")
+    references: dict[str, dict[str, typing.Any]] = {}
+    for variable_name, reference in decoded.items():
+        if not isinstance(variable_name, str) or not variable_name:
+            raise TypeError("Saved tool data reference names must be strings")
+        if not isinstance(reference, dict):
+            raise TypeError(
+                f"Saved tool data reference {variable_name!r} must be an object"
+            )
+        kind = reference.get("kind")
+        if kind == "manager_node":
+            uid = reference.get("node_uid")
+            if not isinstance(uid, str) or not uid:
+                raise ValueError("Saved tool data reference needs a node ID")
+            if reference.get("data_role", "displayed") not in ("source", "displayed"):
+                raise ValueError("Invalid saved tool data reference role")
+            token = reference.get("node_snapshot_token")
+            if token is not None and (not isinstance(token, str) or not token):
+                raise ValueError("Invalid saved tool data reference token")
+        elif kind == "graph_result":
+            if variable_name == _persistence_constants.SAVED_TOOL_DATA_NAME:
+                raise ValueError("A tool input cannot be a graph result")
+        elif kind != "parent_source":
+            raise ValueError(f"Unsupported saved tool data reference kind: {kind!r}")
+        references[variable_name] = reference
+    return references
+
+
 def calculation_chunks(dataset: xr.Dataset) -> str:
     """Record each calculation array's chunks independently of HDF5 storage."""
     return json.dumps(

@@ -26,6 +26,8 @@ from erlab.interactive.imagetool.manager._workspace._format import (
     _apply_workspace_display,
     _current_workspace_schema_version,
     _generation_nodes,
+    _independent_item_dimension,
+    _restore_workspace_manifest_attrs,
     _revision_metadata,
     _split_workspace_display,
     _unique_fields,
@@ -44,6 +46,12 @@ else:
 
     h5py = _lazy.load("h5py")
 
+
+_IMAGE_FIELDS = ("itool_state", "itool_title", "itool_name")
+_TOOL_FIELDS = ("tool_state", "tool_title", "tool_cls_qualname")
+_WINDOW_FIELDS = frozenset(
+    (*_IMAGE_FIELDS, *_TOOL_FIELDS, _persistence_constants.TOOL_DATA_REFERENCES_ATTR)
+)
 
 _FILE_ACCESS_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
 _HDF5_CONTENTION_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
@@ -206,8 +214,19 @@ class _SerializedReaderPinSnapshot:
         return not self.object_versions and not self.legacy_group_versions
 
 
+class _PayloadCheck(typing.NamedTuple):
+    """A cached array check is valid only for the same kind and reference keys."""
+
+    kind: str
+    references: frozenset[str] | None = None
+
+
 class _InvalidGeneration(ValueError):
     """Only confirmed damage makes a generation eligible for removal."""
+
+
+class NoValidGenerationError(ValueError):
+    """No committed generation can be opened as a complete document."""
 
 
 class WorkspaceStoreConflictError(RuntimeError):
@@ -271,7 +290,7 @@ class WorkspaceStore:
         self._verified_pair: int | None = None
         # None disables reuse for the full lifetime of an arbitrary writer,
         # including nested reads, publication and cleanup.
-        self._verified_revisions: set[str] | None = None
+        self._verified_objects: dict[str, _PayloadCheck] | None = None
         self._gc_pending: tuple[set[str], list[str]] | None = None
         self._pending_sync = False
         self._recovery_path: pathlib.Path | None = None
@@ -607,7 +626,7 @@ class WorkspaceStore:
         self._path_identity = (path_stat.st_dev, path_stat.st_ino)
         self._file_state = self._path_state(path_stat)
         self._verified_pair = None
-        self._verified_revisions = None
+        self._verified_objects = None
         self._gc_pending = None
         self._pending_sync = False
         self._recovery_path = None
@@ -707,12 +726,12 @@ class WorkspaceStore:
                 self.require_current_path()
                 outermost = self._write_depth == 0
                 if not preserve_checkpoints:
-                    self._verified_revisions = None
+                    self._verified_objects = None
                 elif outermost and (
-                    self._verified_revisions is None
+                    self._verified_objects is None
                     or self._path_state(self._path.stat()) != self._file_state
                 ):
-                    self._verified_revisions = set()
+                    self._verified_objects = {}
                 if outermost:
                     self._verified_pair = None
                     self._gc_pending = None
@@ -785,7 +804,7 @@ class WorkspaceStore:
                 succeeded = True
             finally:
                 if not succeeded:
-                    self._verified_revisions = None
+                    self._verified_objects = None
                 if not outermost:
                     with self._lock:
                         self._write_depth -= 1
@@ -823,7 +842,7 @@ class WorkspaceStore:
                         if succeeded:
                             self._file_state = self._path_state(self._path.stat())
                     except BaseException:
-                        self._verified_revisions = None
+                        self._verified_objects = None
                         raise
                     finally:
                         with self._access_condition:
@@ -952,7 +971,7 @@ class WorkspaceStore:
                 self._path_identity = new_identity
                 self._file_state = self._path_state(new_stat)
                 self._verified_pair = None
-                self._verified_revisions = None
+                self._verified_objects = None
                 self._gc_pending = None
                 self._pending_sync = False
                 self._recovery_path = None
@@ -1352,7 +1371,9 @@ class WorkspaceStore:
         return attrs[key]
 
     @classmethod
-    def _revision_arrays(cls, group: h5py.Group) -> dict[str, h5py.Dataset]:
+    def _payload_arrays(
+        cls, group: h5py.Group, *, window: bool = False
+    ) -> dict[str, h5py.Dataset]:
         """Check local variables and the netCDF dimensions they actually use."""
         arrays = {}
         scales = {}
@@ -1362,9 +1383,9 @@ class WorkspaceStore:
             if isinstance(array, h5py.Datatype):
                 continue
             if not isinstance(array, h5py.Dataset) or array.shape is None:
-                raise _InvalidGeneration("Workspace revision variable is missing")
+                raise _InvalidGeneration("Workspace variable is missing")
             if array.is_virtual or array.external:
-                raise _InvalidGeneration("A workspace revision needs local data")
+                raise _InvalidGeneration("A workspace array needs local data")
             arrays[name] = array
             if array.is_scale:
                 dim = cls._checkpoint_attribute(array.attrs, "_Netcdf4Dimid")
@@ -1372,8 +1393,12 @@ class WorkspaceStore:
                     raise _InvalidGeneration("Invalid workspace dimension ID")
                 scales[dim] = array
 
-        for array in arrays.values():
-            if not array.ndim or array.is_scale:
+        for name, array in arrays.items():
+            if (
+                not array.ndim
+                or array.is_scale
+                or (window and _independent_item_dimension(name, array) is not None)
+            ):
                 continue
             # A missing dimension can leave a reference behind. Match the
             # declared dimension to its attached scale, even on a square image.
@@ -1393,11 +1418,130 @@ class WorkspaceStore:
                     raise _InvalidGeneration("Invalid workspace dimension")
         return arrays
 
+    @staticmethod
+    def _variable_shape(array: h5py.Dataset, rank: int) -> tuple[int, ...]:
+        # A netCDF character array stores string width on its last axis.
+        if array.dtype == np.dtype("S1") and array.ndim == rank + 1:
+            return array.shape[:-1]
+        return array.shape
+
+    @classmethod
+    def _private_coordinates(
+        cls, arrays: Mapping[str, h5py.Dataset], key: str
+    ) -> dict[str, str]:
+        """Check the dimensions used to restore each encoded coordinate name."""
+        records = _netcdf.private_coord_records_from_attrs(arrays[key].attrs)
+        if records is None:
+            return {}
+        if not records:
+            raise _InvalidGeneration("Invalid workspace coordinate mapping")
+        aliases = {}
+        for record in records:
+            public = record["coord_name"]
+            stored = record["variable_name"]
+            dims = record["dims"]
+            array = arrays.get(stored)
+            # Equally long axes can hide a move to the wrong dimension.
+            if (
+                public in aliases
+                or stored == key
+                or array is None
+                or array.is_scale
+                or len(cls._variable_shape(array, len(dims))) != len(dims)
+                or any(
+                    len(array.dims[axis]) != 1 or arrays.get(dim) != array.dims[axis][0]
+                    for axis, dim in enumerate(dims)
+                )
+            ):
+                raise _InvalidGeneration("Invalid workspace coordinate dimensions")
+            aliases[public] = stored
+        return aliases
+
+    @staticmethod
+    def _check_coordinate_links(array: h5py.Dataset, auxiliary: set[str]) -> None:
+        # A dataset alone cannot restore an auxiliary coordinate. The data
+        # variable must name it, or the reader treats it as a separate array.
+        attrs = array.attrs
+        # AttributeManager.get hides KeyError on an existing attribute.
+        links = ""
+        if "coordinates" in attrs:
+            links = attrs["coordinates"]
+        if isinstance(links, bytes):
+            links = links.decode(errors="replace")
+        if not isinstance(links, str) or set(links.split()) != auxiliary:
+            raise _InvalidGeneration("Invalid workspace coordinate associations")
+
+    @classmethod
+    def _check_window(cls, group: h5py.Group, *, tool: bool) -> set[str]:
+        key = (
+            _persistence_constants.SAVED_TOOL_DATA_NAME
+            if tool
+            else _persistence_constants.ITOOL_DATA_NAME
+        )
+        arrays = cls._payload_arrays(group, window=True)
+        if key not in arrays or arrays[key].is_scale:
+            raise _InvalidGeneration("Workspace window has no data array")
+        # An embedded scan needs the same associations in an editor and in
+        # an ImageTool. Other tool items have independent dimensions.
+        coords = set()
+        placeholders = set()
+        for name, item in arrays.items():
+            if item.is_scale:
+                continue
+            dim = _independent_item_dimension(name, item)
+            if dim == _persistence_constants.SAVED_TOOL_DATA_REFERENCE_DIM:
+                placeholders.add(name)
+            elif name != key and dim is None:
+                coords.add(name)
+        for name in cls._private_coordinates(arrays, key).values():
+            if name not in coords:
+                raise _InvalidGeneration("Missing private workspace coordinate")
+            coords.remove(name)
+        if key in placeholders:
+            # The referenced array supplies its own coordinates. This group
+            # can still contain a separate fit report.
+            coords.clear()
+        elif tool and coords:
+            # Separate reports (e.g. a serialized fit) use dimensions that
+            # are absent from the primary data and cannot be its coordinates.
+            def axes(item: h5py.Dataset) -> set[int]:
+                if not item.ndim:
+                    return set()
+                return set(np.asarray(item.attrs["_Netcdf4Coordinates"]).flat)
+
+            dims = axes(arrays[key])
+            coords = {name for name in coords if axes(arrays[name]) <= dims}
+        cls._check_coordinate_links(arrays[key], coords)
+        return placeholders
+
+    @staticmethod
+    def _window_references(
+        attrs: Mapping[typing.Any, typing.Any], *, tool: bool
+    ) -> frozenset[str]:
+        """Check the metadata used by from_dataset without importing a tool."""
+        keys = _TOOL_FIELDS if tool else _IMAGE_FIELDS
+        for key in keys:
+            if key not in attrs:
+                raise _InvalidGeneration(f"Missing workspace {key}")
+        state = attrs[keys[0]]
+        try:
+            json.loads(state)
+        except (TypeError, ValueError) as exc:
+            raise _InvalidGeneration("Invalid workspace window state") from exc
+        key = _persistence_constants.TOOL_DATA_REFERENCES_ATTR
+        if not tool or key not in attrs:
+            return frozenset()
+        raw = attrs[key]
+        try:
+            return frozenset(_serialization.decode_tool_data_references(raw))
+        except (TypeError, ValueError) as exc:
+            raise _InvalidGeneration("Invalid tool references") from exc
+
     @classmethod
     def _check_revision(cls, group: h5py.Group) -> None:
         """Check the checkpoint reader's inputs without reading scientific values."""
         key = _persistence_constants.ITOOL_DATA_NAME
-        arrays = cls._revision_arrays(group)
+        arrays = cls._payload_arrays(group)
         if key not in arrays:
             raise _InvalidGeneration("Workspace revision has no data array")
         attrs = group.attrs
@@ -1407,7 +1551,6 @@ class WorkspaceStore:
         chunks = None
         if "revision_chunks" in attrs:
             chunks = attrs["revision_chunks"]
-        private = _netcdf.private_coord_records_from_attrs(arrays[key].attrs)
         try:
             _, names = _revision_metadata(name, coords)
             layouts = (
@@ -1423,36 +1566,27 @@ class WorkspaceStore:
             raise _InvalidGeneration(
                 "Workspace revision variables do not match the calculation"
             )
-        aliases = {item["coord_name"]: item for item in private or ()}
+        aliases = cls._private_coordinates(arrays, key)
+        if not aliases.keys() <= names:
+            raise _InvalidGeneration("Unexpected private workspace coordinate")
+        auxiliary = {
+            name
+            for name in names
+            if name not in aliases and name in arrays and not arrays[name].is_scale
+        }
+        cls._check_coordinate_links(arrays[key], auxiliary)
         for variable in variables:
-            alias = aliases.get(variable)
-            stored = variable if alias is None else alias["variable_name"]
+            stored = (
+                aliases.get(variable, variable)
+                if isinstance(variable, str)
+                else variable
+            )
             if stored not in arrays:
-                raise _InvalidGeneration("Workspace revision variable is missing")
-            array = arrays[stored]
+                raise _InvalidGeneration("Workspace variable is missing")
             layout = layouts.get(variable)
-            if alias is not None:
-                rank = len(alias["dims"])
-            elif layout is not None:
-                rank = len(layout)
-            else:
-                continue
-            shape = array.shape
-            # A netCDF character array stores string width on its last axis.
-            if array.dtype == np.dtype("S1") and array.ndim == rank + 1:
-                shape = shape[:-1]
-            # Restoring a spaced name also restores the recorded dimension names.
-            # An equally long axis can silently move the coordinate to another axis.
-            if alias is not None and (
-                len(shape) != rank
-                or array.is_scale
-                or any(
-                    arrays.get(dim) != array.dims[axis][0]
-                    for axis, dim in enumerate(alias["dims"])
-                )
+            if layout is not None and tuple(map(sum, layout)) != cls._variable_shape(
+                arrays[stored], len(layout)
             ):
-                raise _InvalidGeneration("Invalid workspace coordinate dimensions")
-            if layout is not None and tuple(map(sum, layout)) != shape:
                 raise _InvalidGeneration(
                     "Workspace revision chunks do not match the array"
                 )
@@ -1463,7 +1597,15 @@ class WorkspaceStore:
         group: typing.Any,
         *,
         expected_checksum: str | None = None,
-        checked_objects: set[str] | None = None,
+        checked_objects: dict[str, _PayloadCheck] | None = None,
+    ) -> dict[str, typing.Any]:
+        manifest = cls._read_metadata(group, expected_checksum=expected_checksum)
+        cls._check_objects(group.file, manifest, checked_objects)
+        return manifest
+
+    @classmethod
+    def _read_metadata(
+        cls, group: typing.Any, *, expected_checksum: str | None = None
     ) -> dict[str, typing.Any]:
         root = cls._read_root(group, expected_checksum=expected_checksum)
         body = None
@@ -1478,7 +1620,6 @@ class WorkspaceStore:
             manifest = root if body is None else cls._restore_manifest(root, body)
         except (KeyError, TypeError, ValueError) as exc:
             raise _InvalidGeneration(str(exc)) from exc
-        cls._check_objects(group.file, manifest, checked_objects)
         return manifest
 
     @classmethod
@@ -1486,41 +1627,44 @@ class WorkspaceStore:
         cls,
         file: typing.Any,
         manifest: dict[str, typing.Any],
-        checked_objects: set[str] | None = None,
+        checked_objects: dict[str, _PayloadCheck] | None = None,
     ) -> None:
         """Verify the physical data needed to reopen a committed manifest."""
         try:
-            revisions = cls.manifest_revision_object_ids(manifest)
-            required = cls.manifest_node_object_ids(manifest) | revisions
+            required = cls._required_objects(manifest)
         except (KeyError, TypeError, ValueError) as exc:
             raise _InvalidGeneration(str(exc)) from exc
         if checked_objects is not None:
-            required = required.difference(checked_objects)
-        if required:
-            # A link to a different object is not a physical checkpoint.
-            objects = cls._generation_item(
-                file, _persistence_constants.WORKSPACE_OBJECTS_GROUP
-            )
-            if (
-                not isinstance(objects, h5py.Group)
-                or not required.issubset(objects)
-                or any(
-                    h5py.h5g.get_objinfo(
-                        objects.id, key.encode(), follow_link=False
-                    ).type
-                    != h5py.h5g.GROUP
-                    for key in required
-                )
-            ):
-                raise _InvalidGeneration(
-                    "Workspace generation payload object is missing"
-                )
-            # Only a complete revision can satisfy a later checkpoint reference.
-            verified = revisions & required
-            for key in verified:
-                cls._check_revision(objects[key])
-            if checked_objects is not None:
-                checked_objects.update(verified)
+            required = {
+                key: kind
+                for key, kind in required.items()
+                if checked_objects.get(key) != kind
+            }
+        if not required:
+            return
+        objects = cls._generation_item(
+            file, _persistence_constants.WORKSPACE_OBJECTS_GROUP
+        )
+        for key, (kind, references) in required.items():
+            group = cls._payload_group(objects, key)
+            if kind == "revision":
+                cls._check_revision(group)
+                continue
+            tool = kind == "tool"
+            if references is None:
+                references = cls._window_references(group.attrs, tool=tool)
+            if references != cls._check_window(group, tool=tool):
+                raise _InvalidGeneration("Missing tool data or reference")
+        if checked_objects is not None:
+            checked_objects.update(required)
+
+    @classmethod
+    def _payload_group(cls, objects: h5py.Group, key: str) -> h5py.Group:
+        if key in objects and isinstance(
+            group := cls._generation_item(objects, key), h5py.Group
+        ):
+            return group
+        raise _InvalidGeneration("Workspace generation payload object is missing")
 
     @staticmethod
     def _generation_names(h5_file: typing.Any) -> list[str]:
@@ -1533,14 +1677,12 @@ class WorkspaceStore:
             and name.isdigit()
         )
 
-    def remember_checkpoints(
+    def remember_objects(
         self, generation: _WorkspaceGeneration, before_read: os.stat_result
     ) -> None:
         """Carry the header reader's checks into the newly associated store."""
         if not self._write_depth and self._path_state(before_read) == self._file_state:
-            self._verified_revisions = set(
-                self.manifest_revision_object_ids(generation.manifest)
-            )
+            self._verified_objects = self._required_objects(generation.manifest)
 
     def matching_generation(
         self, h5_file: typing.Any, encoded: _EncodedManifest
@@ -1554,11 +1696,11 @@ class WorkspaceStore:
             groups = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
             group = self._generation_item(groups, names[-1])
             if self._path_state(self._path.stat()) != self._file_state:
-                self._verified_revisions = None
+                self._verified_objects = None
             manifest = self._read_manifest(
                 group,
                 expected_checksum=checksum,
-                checked_objects=self._verified_revisions,
+                checked_objects=self._verified_objects,
             )
         except (_InvalidGeneration, WorkspaceStoreConflictError):
             # Do not silently reuse an older commit if the latest one is damaged.
@@ -1582,9 +1724,9 @@ class WorkspaceStore:
             generations: list[_WorkspaceGeneration] = []
             # Immutable objects can be shared by every generation in this read.
             checked = (
-                self._verified_revisions
-                if self._write_depth and self._verified_revisions is not None
-                else set()
+                self._verified_objects
+                if self._write_depth and self._verified_objects is not None
+                else {}
             )
             for name in self._generation_names(h5_file):
                 with contextlib.suppress(_InvalidGeneration):
@@ -1615,7 +1757,45 @@ class WorkspaceStore:
                     if isinstance(checksum, bytes):
                         checksum = checksum.decode()
                 return _WorkspaceGeneration(int(name), manifest, checksum)
-        raise ValueError("Workspace has no valid committed generation")
+        raise NoValidGenerationError("Workspace has no valid committed generation")
+
+    @classmethod
+    def recoverable_images(cls, file: h5py.File) -> list[dict[str, typing.Any]]:
+        """Find local image arrays from a single verified window list for salvage."""
+        root = cls._generation_item(
+            file, _persistence_constants.WORKSPACE_GENERATIONS_GROUP
+        )
+        for name in reversed(cls._generation_names(file)):
+            try:
+                manifest = cls._read_metadata(cls._generation_item(root, name))
+            except _InvalidGeneration:
+                continue
+            nodes = manifest.get("nodes")
+            if not isinstance(nodes, list):
+                continue
+            images = []
+            for entry in nodes:
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("kind") != "imagetool"
+                    or not isinstance(entry.get("path"), str)
+                ):
+                    continue
+                try:
+                    key = cls._node_object_id(entry)
+                except ValueError:
+                    continue
+                try:
+                    objects = cls._generation_item(
+                        file, _persistence_constants.WORKSPACE_OBJECTS_GROUP
+                    )
+                    cls._check_window(cls._payload_group(objects, key), tool=False)
+                except _InvalidGeneration:
+                    continue
+                images.append(entry)
+            if images:
+                return images
+        return []
 
     def current_generation(self) -> _WorkspaceGeneration:
         """Return the newest valid committed generation."""
@@ -1668,7 +1848,7 @@ class WorkspaceStore:
                     self._write_metadata(staging, "body", encoded.body)
                 self._write_metadata(staging, "manifest", encoded.root)
                 generation_manifest = self._read_manifest(
-                    staging, checked_objects=self._verified_revisions
+                    staging, checked_objects=self._verified_objects
                 )
             self._update_format_attrs(
                 self.h5_file, generation_manifest["schema_version"]
@@ -1738,12 +1918,12 @@ class WorkspaceStore:
                 body = None
                 if (
                     self._verified_pair != base.sequence
-                    or self._verified_revisions is None
+                    or self._verified_objects is None
                 ):
                     groups = reader[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
                     latest = groups[names[-1]]
                     body = self._body_bytes(latest, root["body_sha256"])
-                    if self._verified_revisions is None:
+                    if self._verified_objects is None:
                         self._check_objects(reader, base.manifest)
             if (
                 not windows.keys() <= root["windows"].keys()
@@ -1798,21 +1978,45 @@ class WorkspaceStore:
         self._pending_sync = False
 
     @classmethod
-    def manifest_node_object_ids(
+    def _node_object_id(cls, entry: Mapping[str, typing.Any]) -> str:
+        if not isinstance(entry, dict):
+            raise TypeError("Workspace generation node is not an object")
+        object_id = entry.get("payload_object_id")
+        if not isinstance(object_id, str):
+            raise _InvalidGeneration("Workspace generation node has no payload object")
+        if entry.get("payload_path") != cls.object_path(object_id):
+            raise _InvalidGeneration(
+                "Workspace generation payload path is not canonical"
+            )
+        return object_id
+
+    @classmethod
+    def _required_objects(
         cls, manifest: Mapping[str, typing.Any]
-    ) -> frozenset[str]:
-        """Return data object IDs referenced by workspace nodes."""
-        object_ids: set[str] = set()
+    ) -> dict[str, _PayloadCheck]:
+        """Check each generation's metadata even when it reuses the same arrays."""
+        objects: dict[str, _PayloadCheck] = {}
         for entry in _generation_nodes(manifest):
-            if not isinstance(entry, dict):
-                raise TypeError("Workspace generation node is not an object")
-            object_id = entry.get("payload_object_id")
-            if not isinstance(object_id, str):
-                raise TypeError("Workspace generation node has no payload object")
-            if entry.get("payload_path") != cls.object_path(object_id):
-                raise ValueError("Workspace generation payload path is not canonical")
-            object_ids.add(object_id)
-        return frozenset(object_ids)
+            object_id = cls._node_object_id(entry)
+            kind = entry["kind"]
+            if kind not in ("imagetool", "tool"):
+                raise ValueError("Invalid workspace window payload kind")
+            refs = None
+            if entry.get("payload_attrs") is not None:
+                attrs = _restore_workspace_manifest_attrs(
+                    entry["payload_attrs"], keys=_WINDOW_FIELDS
+                )
+                refs = cls._window_references(attrs, tool=kind == "tool")
+            check = _PayloadCheck(kind, refs)
+            if objects.setdefault(object_id, check) != check:
+                raise ValueError("Conflicting workspace window requirements")
+        for key in cls.manifest_revision_object_ids(manifest):
+            if key in objects:
+                raise ValueError(
+                    "A window payload cannot also be a revision checkpoint"
+                )
+            objects[key] = _PayloadCheck("revision")
+        return objects
 
     @classmethod
     def manifest_extension_object_ids(
@@ -1833,13 +2037,20 @@ class WorkspaceStore:
         return frozenset(object_ids)
 
     @classmethod
+    def manifest_data_object_ids(
+        cls, manifest: Mapping[str, typing.Any]
+    ) -> frozenset[str]:
+        """Collect window and revision IDs after validation without decoding state."""
+        return frozenset(
+            cls._node_object_id(entry) for entry in _generation_nodes(manifest)
+        ) | cls.manifest_revision_object_ids(manifest)
+
+    @classmethod
     def manifest_object_ids(cls, manifest: Mapping[str, typing.Any]) -> frozenset[str]:
         """Return all immutable object IDs referenced by a manifest."""
-        return (
-            cls.manifest_node_object_ids(manifest)
-            | cls.manifest_extension_object_ids(manifest)
-            | cls.manifest_revision_object_ids(manifest)
-        )
+        return cls.manifest_data_object_ids(
+            manifest
+        ) | cls.manifest_extension_object_ids(manifest)
 
     @classmethod
     def manifest_revision_object_ids(
@@ -1926,8 +2137,8 @@ class WorkspaceStore:
                             if not remaining:
                                 break
                             del objects[name]
-                            if self._verified_revisions is not None:
-                                self._verified_revisions.discard(name)
+                            if self._verified_objects is not None:
+                                self._verified_objects.pop(name, None)
                             remaining -= 1
                         obsolete.pop()
                 file.flush()

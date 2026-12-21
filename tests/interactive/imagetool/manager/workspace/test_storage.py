@@ -28,6 +28,8 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _transaction_test_dataset,
     _transaction_test_root_attrs,
     _write_transaction_test_workspace,
+    image_manifest_entry,
+    write_image,
 )
 
 
@@ -1267,17 +1269,14 @@ def test_rebind_equivalent_legacy_readers_ignores_unmapped_reader(tmp_path) -> N
         assert rebound == [{}]
 
 
+_IMAGE = _persistence_constants.ITOOL_DATA_NAME
+
+
 def _save_as_seed_manifest(*object_ids: str) -> dict[str, typing.Any]:
     return {
         "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
         "nodes": [
-            {
-                "uid": f"n{index}",
-                "path": str(index),
-                "kind": "imagetool",
-                "payload_object_id": object_id,
-                "payload_path": workspace_store.WorkspaceStore.object_path(object_id),
-            }
+            image_manifest_entry(object_id, uid=f"n{index}", path=str(index))
             for index, object_id in enumerate(object_ids)
         ],
         "root_order": [f"n{index}" for index in range(len(object_ids))],
@@ -1298,7 +1297,7 @@ def _save_as_seed_dataset() -> xr.Dataset:
     )
     return xr.Dataset(
         {
-            "data": (
+            _IMAGE: (
                 ("x", "y"),
                 bits.view(np.float64).reshape(2, 3),
                 {"units": "counts"},
@@ -1319,7 +1318,7 @@ def save_as_seed_source(tmp_path) -> pathlib.Path:
                 store.object_path("kept"),
                 _save_as_seed_dataset(),
                 encoding={
-                    "data": {
+                    _IMAGE: {
                         "compression": "gzip",
                         "compression_opts": 1,
                         "chunksizes": (1, 3),
@@ -1327,7 +1326,7 @@ def save_as_seed_source(tmp_path) -> pathlib.Path:
                 },
             )
             obsolete = h5_file.require_group(store.object_path("obsolete"))
-            obsolete.create_dataset("data", data=[9.0])
+            write_image(obsolete, [9.0])
         store.publish(_save_as_seed_manifest("kept", "obsolete"))
         store.publish(_save_as_seed_manifest("kept"))
         with store.write_session() as h5_file:
@@ -1412,7 +1411,7 @@ def test_workspace_unchanged_generation_reuses_legacy_manifest_storage(
     text = workspace_store.WorkspaceStore._manifest_text(manifest)
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file.require_group(store.object_path("kept"))
+            write_image(h5_file.require_group(store.object_path("kept")), [[1.0]])
             group = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
             h5_file.attrs["imagetool_workspace_schema_version"] = 7
             committed = group.create_group("00000000000000000001")
@@ -1461,7 +1460,7 @@ def test_workspace_unchanged_generation_does_not_skip_required_writes(
     manifest = _save_as_seed_manifest("kept")
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file.require_group(store.object_path("kept"))
+            write_image(h5_file.require_group(store.object_path("kept")), [[1.0]])
         store.publish(manifest)
         store.publish(manifest)
         plan = _save_as_seed_plan(path)
@@ -1529,7 +1528,7 @@ def test_workspace_unchanged_generation_keeps_existing_legacy_links(tmp_path) ->
     manifest = _save_as_seed_manifest("kept")
     with workspace_store.WorkspaceStore(path, create=True) as store:
         with store.write_session() as h5_file:
-            h5_file.require_group(store.object_path("kept"))
+            write_image(h5_file.require_group(store.object_path("kept")), [[1.0]])
             h5_file["legacy"] = h5_file[store.object_path("kept")]
         first = store.publish(manifest)
         plan = replace(
@@ -1550,7 +1549,7 @@ def test_workspace_unchanged_generation_keeps_existing_legacy_links(tmp_path) ->
 
 def test_workspace_missing_legacy_link_candidate_writes_snapshot_data(tmp_path) -> None:
     path = tmp_path / "missing-legacy-link.itws"
-    dataset = xr.Dataset({"data": (("x", "y"), np.arange(6.0).reshape(2, 3))})
+    dataset = xr.Dataset({_IMAGE: (("x", "y"), np.arange(6.0).reshape(2, 3))})
     plan = workspace_storage._WorkspaceGenerationPlan(
         manifest=_save_as_seed_manifest("new"),
         objects=(workspace_storage._WorkspaceObjectWrite("new", dataset=dataset),),
@@ -1563,8 +1562,8 @@ def test_workspace_missing_legacy_link_candidate_writes_snapshot_data(tmp_path) 
         )
         with store.read_session() as h5_file:
             np.testing.assert_array_equal(
-                h5_file[store.object_path("new")]["data"][()],
-                dataset["data"].values,
+                h5_file[store.object_path("new")][_IMAGE][()],
+                dataset[_IMAGE].values,
             )
 
 
@@ -1623,10 +1622,10 @@ def test_workspace_save_as_seed_preserves_payload_and_resets_document(
         assert set(new[_persistence_constants.WORKSPACE_OBJECTS_GROUP]) == {"kept"}
         assert len(new[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]) == 0
         assert len(new[_persistence_constants.WORKSPACE_STAGING_GROUP]) == 0
-        data = new[workspace_store.WorkspaceStore.object_path("kept")]["data"]
+        data = new[workspace_store.WorkspaceStore.object_path("kept")][_IMAGE]
         assert data.chunks == (1, 3)
         assert data.compression == "gzip"
-        assert data[()].tobytes() == _save_as_seed_dataset()["data"].values.tobytes()
+        assert data[()].tobytes() == _save_as_seed_dataset()[_IMAGE].values.tobytes()
     opened = workspace_arrays.open_workspace_dataset(
         target,
         workspace_store.WorkspaceStore.object_path("kept"),
@@ -1646,10 +1645,10 @@ def test_workspace_save_as_seed_publishes_new_arrays_and_blobs(
     target = tmp_path / "prepared.itws"
     plan = _save_as_seed_plan(source)
     changed = _save_as_seed_dataset().copy(deep=True)
-    changed["data"].values[1, 0] = 17.0
+    changed[_IMAGE].values[1, 0] = 17.0
     plan = replace(
         plan,
-        manifest=_save_as_seed_manifest("kept", "changed", "source-code"),
+        manifest=_save_as_seed_manifest("kept", "changed"),
         objects=(
             *plan.objects,
             workspace_storage._WorkspaceObjectWrite("changed", dataset=changed),
@@ -1681,14 +1680,14 @@ def test_workspace_save_as_seed_publishes_new_arrays_and_blobs(
             "changed",
             "source-code",
         }
-        assert store.h5_file[store.object_path("changed")]["data"][1, 0] == 17.0
+        assert store.h5_file[store.object_path("changed")][_IMAGE][1, 0] == 17.0
     assert workspace_storage._read_workspace_blob(target, "source-code") == (
         b"stored source",
         "extension",
     )
     with h5py.File(source, "r") as original:
         assert (
-            original[workspace_store.WorkspaceStore.object_path("kept")]["data"][1, 0]
+            original[workspace_store.WorkspaceStore.object_path("kept")][_IMAGE][1, 0]
             == -1.0
         )
 
@@ -1898,7 +1897,7 @@ def test_workspace_save_as_seed_replaces_old_objects_with_new_payloads(
     target = tmp_path / "prepared.itws"
     plan = _save_as_seed_plan(source)
     changed = _save_as_seed_dataset()
-    changed["data"].values[1, 0] = 17.0
+    changed[_IMAGE].values[1, 0] = 17.0
     replacement = (
         workspace_storage._WorkspaceObjectWrite("obsolete", dataset=changed)
         if new_object_kind == "dataset"
@@ -1908,7 +1907,9 @@ def test_workspace_save_as_seed_replaces_old_objects_with_new_payloads(
     )
     plan = replace(
         plan,
-        manifest=_save_as_seed_manifest("kept", "obsolete"),
+        manifest=_save_as_seed_manifest("kept", "obsolete")
+        if new_object_kind == "dataset"
+        else _save_as_seed_manifest("kept"),
         objects=(*plan.objects, replacement),
     )
     monkeypatch.setattr(
@@ -1924,7 +1925,7 @@ def test_workspace_save_as_seed_replaces_old_objects_with_new_payloads(
             store, plan, compression_mode="none"
         )
         if new_object_kind == "dataset":
-            assert store.h5_file[store.object_path("obsolete")]["data"][1, 0] == 17.0
+            assert store.h5_file[store.object_path("obsolete")][_IMAGE][1, 0] == 17.0
     if new_object_kind == "blob":
         assert workspace_storage._read_workspace_blob(target, "obsolete") == (
             b"new source",
@@ -1932,7 +1933,7 @@ def test_workspace_save_as_seed_replaces_old_objects_with_new_payloads(
         )
     with h5py.File(source, "r") as original:
         assert (
-            original[workspace_store.WorkspaceStore.object_path("obsolete")]["data"][0]
+            original[workspace_store.WorkspaceStore.object_path("obsolete")][_IMAGE][0]
             == 9.0
         )
 
@@ -2007,7 +2008,7 @@ def test_workspace_save_as_seed_allows_source_reads_during_file_copy(
 
         def _read_source() -> float:
             with store.read_session() as h5_file:
-                data = h5_file[store.object_path("kept")]["data"]
+                data = h5_file[store.object_path("kept")][_IMAGE]
                 return float(data[0, 2])
 
         def _copy_while_reading(src, dst, *, allow_byte_copy=True) -> bool:
@@ -2250,7 +2251,7 @@ def test_workspace_save_as_seed_rechecks_ownership_after_source_state_capture(
             shutil.copyfile(source, replacement)
             with h5py.File(replacement, "r+") as h5_file:
                 data = h5_file[workspace_store.WorkspaceStore.object_path("kept")][
-                    "data"
+                    _IMAGE
                 ]
                 data[0, 2] = 999.0
             try:
@@ -2288,7 +2289,7 @@ def test_workspace_save_as_seed_rechecks_ownership_after_source_state_capture(
     assert not target.exists()
     with h5py.File(source, "r") as external_source:
         assert (
-            external_source[workspace_store.WorkspaceStore.object_path("kept")]["data"][
+            external_source[workspace_store.WorkspaceStore.object_path("kept")][_IMAGE][
                 0, 2
             ]
             == 999.0
@@ -2300,15 +2301,15 @@ def _save_as_tiny_reuse_source(tmp_path):
     with workspace_store.WorkspaceStore(source, create=True) as store:
         with store.write_session() as h5_file:
             old = h5_file.require_group(store.object_path("old-large"))
-            old.create_dataset("data", data=np.arange(1 << 18, dtype=np.float64))
+            write_image(old, np.arange(1 << 18, dtype=np.float64))
             tiny = h5_file.require_group(store.object_path("tiny"))
-            tiny.create_dataset("data", data=np.array([11.0, 12.0]))
+            write_image(tiny, [11.0, 12.0])
         store.publish(_save_as_seed_manifest("old-large", "tiny"))
     plan = workspace_storage._WorkspaceGenerationPlan(
         manifest=_save_as_seed_manifest("new-small", "tiny"),
         objects=(
             workspace_storage._WorkspaceObjectWrite(
-                "new-small", dataset=xr.Dataset({"data": ("x", [31.0, 32.0])})
+                "new-small", dataset=xr.Dataset({_IMAGE: ("x", [31.0, 32.0])})
             ),
             workspace_storage._WorkspaceObjectWrite(
                 "tiny",
@@ -2350,10 +2351,10 @@ def test_workspace_save_as_tiny_reuse_declines_full_copy_and_writes_generation(
             "tiny",
         }
         np.testing.assert_array_equal(
-            store.h5_file[store.object_path("tiny")]["data"], [11.0, 12.0]
+            store.h5_file[store.object_path("tiny")][_IMAGE], [11.0, 12.0]
         )
         np.testing.assert_array_equal(
-            store.h5_file[store.object_path("new-small")]["data"], [31.0, 32.0]
+            store.h5_file[store.object_path("new-small")][_IMAGE], [31.0, 32.0]
         )
     assert target.stat().st_size < source.stat().st_size / 10
     assert source.read_bytes() == original_bytes
@@ -2384,10 +2385,10 @@ def test_workspace_save_as_tiny_reuse_still_tries_native_clone(monkeypatch, tmp_
             store, plan, compression_mode="none"
         )
         np.testing.assert_array_equal(
-            store.h5_file[store.object_path("tiny")]["data"], [11.0, 12.0]
+            store.h5_file[store.object_path("tiny")][_IMAGE], [11.0, 12.0]
         )
         np.testing.assert_array_equal(
-            store.h5_file[store.object_path("new-small")]["data"], [31.0, 32.0]
+            store.h5_file[store.object_path("new-small")][_IMAGE], [31.0, 32.0]
         )
     assert source.read_bytes() == original_bytes
 
@@ -2402,10 +2403,10 @@ def test_workspace_save_as_reuse_cost_uses_compressed_physical_storage(
         store.write_session() as h5_file,
     ):
         group = h5_file[store.object_path("tiny")]
-        del group["data"]
-        data = group.create_dataset(
-            "data",
-            data=np.zeros(1 << 20, dtype=np.float64),
+        del group[_IMAGE], group["dim_0"]
+        data = write_image(
+            group,
+            np.zeros(1 << 20, dtype=np.float64),
             compression="gzip",
             compression_opts=9,
             chunks=(8192,),
@@ -2429,54 +2430,27 @@ def test_workspace_save_as_reuse_cost_uses_compressed_physical_storage(
 
 @pytest.mark.parametrize("link_kind", ["group", "dataset", "cycle"])
 def test_workspace_save_as_reuse_cost_counts_hardlinked_storage_once(
-    monkeypatch, tmp_path, link_kind
+    tmp_path, link_kind
 ):
-    source, plan = _save_as_tiny_reuse_source(tmp_path)
-    target = tmp_path / "hardlinked-reuse.itws"
-    linked_ids = []
-    with workspace_store.WorkspaceStore(source) as store:
-        with store.write_session() as h5_file:
-            group = h5_file[store.object_path("tiny")]
-            del group["data"]
-            group.create_dataset("data", data=np.arange(1 << 17, dtype=np.float64))
-            for index in range(8):
-                if link_kind == "group":
-                    object_id = f"tiny-link-{index}"
-                    h5_file[store.object_path(object_id)] = group
-                    linked_ids.append(object_id)
-                elif link_kind == "dataset":
-                    group[f"data-link-{index}"] = group["data"]
-                else:
-                    group[f"self-link-{index}"] = group
-        store.publish(_save_as_seed_manifest("old-large", "tiny", *linked_ids))
-    plan = replace(
-        plan,
-        manifest=_save_as_seed_manifest("new-small", "tiny", *linked_ids),
-        objects=(
-            *plan.objects,
-            *(
-                workspace_storage._WorkspaceObjectWrite(
-                    object_id,
-                    source_file=str(source),
-                    source_path=workspace_store.WorkspaceStore.object_path(object_id),
-                )
-                for object_id in linked_ids
-            ),
-        ),
-    )
-    allow_byte_copy_calls = []
+    # Exercise the size estimate directly. Extra links and cycles do not
+    # describe an ImageTool payload and cannot form a committed generation.
+    with h5py.File(tmp_path / "links.itws", "w") as file:
+        objects = file.create_group(_persistence_constants.WORKSPACE_OBJECTS_GROUP)
+        group = objects.create_group("scan")
+        data = group.create_dataset(_IMAGE, data=np.arange(1 << 17, dtype=np.float64))
+        ids = ["scan"]
+        for index in range(8):
+            if link_kind == "group":
+                ids.append(f"link-{index}")
+                objects[ids[-1]] = group
+            elif link_kind == "dataset":
+                group[f"link-{index}"] = data
+            else:
+                group[f"link-{index}"] = group
 
-    def decline_clone(_source, _target, *, allow_byte_copy):
-        allow_byte_copy_calls.append(allow_byte_copy)
-        return False
-
-    monkeypatch.setattr(
-        workspace_storage.workspace_file_copy, "copy_workspace_file", decline_clone
-    )
-    assert not workspace_storage._seed_workspace_save_as(target, plan)
-    assert allow_byte_copy_calls
-    assert not any(allow_byte_copy_calls)
-    assert not target.exists()
+        cost = workspace_storage._workspace_reused_payload_allows_byte_copy
+        assert cost(file, ids, 2 * data.nbytes)
+        assert not cost(file, ids, 3 * data.nbytes)
 
 
 @pytest.mark.parametrize(
@@ -2532,8 +2506,8 @@ def test_workspace_save_as_copy_error_cleans_partial_copy_and_falls_back(
             "kept"
         }
         assert (
-            store.h5_file[store.object_path("kept")]["data"][()].tobytes()
-            == _save_as_seed_dataset()["data"].values.tobytes()
+            store.h5_file[store.object_path("kept")][_IMAGE][()].tobytes()
+            == _save_as_seed_dataset()[_IMAGE].values.tobytes()
         )
     assert source.read_bytes() == original_bytes
 
@@ -2800,10 +2774,10 @@ def test_workspace_save_as_unreadable_path_uses_retained_source_handle(
                     target_store, plan, compression_mode="none"
                 )
                 assert (
-                    target_store.h5_file[target_store.object_path("kept")]["data"][
+                    target_store.h5_file[target_store.object_path("kept")][_IMAGE][
                         ()
                     ].tobytes()
-                    == _save_as_seed_dataset()["data"].values.tobytes()
+                    == _save_as_seed_dataset()[_IMAGE].values.tobytes()
                 )
         finally:
             source.chmod(mode)

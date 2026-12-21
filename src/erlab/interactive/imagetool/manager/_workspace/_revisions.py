@@ -373,6 +373,8 @@ def revision_checkpoint_data(dataset: xr.Dataset) -> xr.DataArray:
         dataset.attrs["revision_data_name"],
         dataset.attrs[_persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR],
     )
+    if not coordinate_names.issubset(data.coords):
+        raise ValueError("Workspace revision is missing recorded coordinates")
     data = data.drop_vars(
         [name for name in data.coords if name not in coordinate_names]
     )
