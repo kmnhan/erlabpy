@@ -294,7 +294,9 @@ def _workspace_chunksizes_for_dataarray(
 ) -> tuple[int, ...] | None:
     """Return a valid fixed HDF5 chunk shape for dask-backed workspace data."""
     chunks = data_array.chunks
-    if chunks is None or data_array.ndim == 0:
+    # NetCDF adds a character axis for byte strings. Let the writer choose
+    # their storage layout. The checkpoint records the Dask chunks separately.
+    if chunks is None or data_array.ndim == 0 or data_array.dtype.kind == "S":
         return None
 
     chunksizes: list[int] = []

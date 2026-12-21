@@ -748,19 +748,10 @@ def test_workspace_dataset_encoding_persists_dask_chunksizes() -> None:
     }
 
 
-def test_workspace_chunksizes_rejects_invalid_chunk_shapes() -> None:
-    assert (
-        workspace_arrays._workspace_chunksizes_for_dataarray(
-            types.SimpleNamespace(chunks=((1,),), ndim=1, shape=(0,))
-        )
-        is None
-    )
-    assert (
-        workspace_arrays._workspace_chunksizes_for_dataarray(
-            types.SimpleNamespace(chunks=((0,),), ndim=1, shape=(5,))
-        )
-        is None
-    )
+@pytest.mark.parametrize("chunks", [(0,), (0, 5)])
+def test_workspace_encoding_skips_empty_first_chunk(chunks) -> None:
+    ds = xr.Dataset({"data": ("x", np.arange(sum(chunks)))}).chunk({"x": chunks})
+    assert workspace_arrays.workspace_dataset_encoding(ds, compress=False) == {}
 
 
 def test_workspace_xarray_path_helpers_cover_fallbacks(monkeypatch, tmp_path) -> None:

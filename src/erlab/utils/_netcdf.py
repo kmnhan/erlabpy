@@ -38,7 +38,10 @@ def _decode_attr(value: object) -> object:
 def private_coord_records_from_attrs(
     attrs: Mapping[Hashable, object],
 ) -> tuple[dict[str, typing.Any], ...] | None:
-    raw = _decode_attr(attrs.get(PRIVATE_COORDS_ATTR))
+    # A backend can raise KeyError while reading an existing HDF5 attribute.
+    if PRIVATE_COORDS_ATTR not in attrs:
+        return None
+    raw = _decode_attr(attrs[PRIVATE_COORDS_ATTR])
     if raw is None:
         return None
     if not isinstance(raw, str):

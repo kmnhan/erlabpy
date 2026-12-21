@@ -58,6 +58,7 @@ from erlab.interactive.imagetool.manager._workspace import _store as workspace_s
 from erlab.interactive.imagetool.manager._workspace._trust import (
     workspace_code_trust_manifest,
 )
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     import pathlib
@@ -3476,13 +3477,15 @@ def test_display_save_rejects_changed_base(tmp_path, changed):
         assert path.read_bytes() == before
 
 
-def _checkpoint_plan():
-    data = xr.DataArray(
-        np.arange(6.0).reshape(2, 3),
-        dims=("x", "y"),
-        coords={"x": [1, 2], "sample angle": ("y", [3, 4, 5])},
-        name="spectrum",
-    ).chunk({"x": 1})
+def _checkpoint_plan(data=None):
+    if data is None:
+        # Equal lengths make an incorrect attachment indistinguishable by shape.
+        data = xr.DataArray(
+            np.arange(9.0).reshape(3, 3),
+            dims=("x", "y"),
+            coords={"x": [1, 2, 3], "sample angle": ("y", [3, 4, 5])},
+            name="spectrum",
+        ).chunk({"x": 1})
     revisions = _ProvenanceRevisionStore()
     key = revisions.add(data)
     records = revisions.reachable((key,))
@@ -3501,8 +3504,12 @@ def _checkpoint_plan():
         "soft-link",
         "coordinate",
         "private",
+        "private-axis",
         "dimensions",
         "coordinate-dimensions",
+        "orphan-axis",
+        "wrong-axis",
+        "external-data",
         "name",
         "coordinates",
         "chunks",
@@ -3529,11 +3536,36 @@ def test_incomplete_checkpoint_cannot_replace_recoverable_generation(tmp_path, d
                 del group["x"]
             elif damage == "private":
                 del group[next(iter(set(group) - {key, "x", "y"}))]
+            elif damage == "private-axis":
+                attrs = group[key].attrs
+                coords = json.loads(attrs[_netcdf.PRIVATE_COORDS_ATTR])
+                coords[0]["dims"] = ["x"]
+                attrs[_netcdf.PRIVATE_COORDS_ATTR] = json.dumps(coords)
             elif damage == "dimensions":
                 del group[key].attrs["DIMENSION_LIST"]
             elif damage == "coordinate-dimensions":
                 private = next(iter(set(group) - {key, "x", "y"}))
                 del group[private].attrs["DIMENSION_LIST"]
+            elif damage == "orphan-axis":
+                # A dimension without coordinate values still has a scale.
+                del group["y"]
+            elif damage == "wrong-axis":
+                group[key].dims[1].detach_scale(group["y"])
+                group[key].dims[1].attach_scale(group["x"])
+            elif damage == "external-data":
+                original = group[key]
+                attrs = dict(original.attrs)
+                del attrs["DIMENSION_LIST"]
+                del group[key]
+                array = group.create_dataset(
+                    key,
+                    shape=original.shape,
+                    dtype=original.dtype,
+                    external=[("missing", 0, original.nbytes)],
+                )
+                array.attrs.update(attrs)
+                array.dims[0].attach_scale(group["x"])
+                array.dims[1].attach_scale(group["y"])
             elif damage == "name":
                 group.attrs["revision_data_name"] = "{}"
             elif damage == "coordinates":
@@ -3546,7 +3578,7 @@ def test_incomplete_checkpoint_cannot_replace_recoverable_generation(tmp_path, d
                 layouts = json.loads(group.attrs["revision_chunks"])
                 for variable, layout in layouts:
                     if variable["value"] == key:
-                        layout[0] = [3]
+                        layout[0] = [4]
                 group.attrs["revision_chunks"] = json.dumps(layouts)
         assert store.current_generation() == first
         assert store.generations() == (first,)
@@ -3557,6 +3589,27 @@ def test_incomplete_checkpoint_cannot_replace_recoverable_generation(tmp_path, d
         assert store.generations() == (first,)
         with store.read_session() as file:
             assert store.object_path(plan.objects[0].object_id) not in file
+
+
+@pytest.mark.parametrize("label", ["polarization", "light polarization"])
+def test_checkpoint_preserves_complex_values_and_fixed_width_labels(tmp_path, label):
+    path = tmp_path / "dimensions.itws"
+    data = xr.DataArray(
+        np.arange(6.0).reshape(2, 3) * (1 + 2j),
+        dims=("scan", "eV"),
+        coords={label: ("scan", [b"left", b"right"])},
+    ).chunk({"eV": 2, "scan": 1})
+    plan = _checkpoint_plan(data)
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        saved = workspace_storage._write_workspace_generation(
+            store, plan, compression_mode="none"
+        )
+        assert store.current_generation() == saved
+        group = store.object_path(plan.objects[0].object_id)
+    restored = workspace_revisions._read_revision_checkpoint(str(path), group, True)
+    xr.testing.assert_identical(restored, data)
+    assert restored.chunks == data.chunks
+    assert restored[label].chunks == data[label].chunks
 
 
 def test_checkpoint_checks_reused_only_for_unchanged_objects(tmp_path, monkeypatch):
@@ -3601,11 +3654,50 @@ def test_checkpoint_checks_reused_only_for_unchanged_objects(tmp_path, monkeypat
             assert len(file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]) == 2
 
 
+@pytest.mark.parametrize("action", ["save", "display", "cleanup"])
+def test_raw_writer_cannot_reuse_invalidated_checkpoints(tmp_path, action):
+    plan = _checkpoint_plan()
+    plan.manifest["manager_layout"] = {"main_splitter": "before"}
+    with workspace_store.WorkspaceStore(
+        tmp_path / "changed.itws", create=True
+    ) as store:
+        first = store.publish(_manifest())
+        second = store.publish(dict(_manifest(), note="second"))
+        latest = workspace_storage._write_workspace_generation(
+            store, plan, compression_mode="none"
+        )
+        with store.write_session() as file:
+            assert store.generations() == (first, second, latest)
+            group = file[store.object_path(plan.objects[0].object_id)]
+            del group[_persistence_constants.ITOOL_DATA_NAME]
+            if action == "save":
+                with pytest.raises(workspace_store._InvalidGeneration):
+                    store.publish(plan.manifest)
+            elif action == "cleanup":
+                assert not store.collect_garbage()
+        if action == "display":
+            with pytest.raises(workspace_store._InvalidGeneration):
+                store.publish_display(
+                    latest, windows={}, layout={"main_splitter": "after"}
+                )
+        assert store.generations() == (first, second)
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        "revision_data_name",
+        "_Netcdf4Dimid",
+        "_Netcdf4Coordinates",
+        "_erlab_imagetool_private_coords",
+    ],
+)
 def test_checkpoint_checks_read_only_metadata_and_propagate_io_errors(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, attribute
 ):
     plan = _checkpoint_plan()
     with workspace_store.WorkspaceStore(tmp_path / "read.itws", create=True) as store:
+        first = store.publish(_manifest())
         saved = workspace_storage._write_workspace_generation(
             store, plan, compression_mode="none"
         )
@@ -3619,7 +3711,7 @@ def test_checkpoint_checks_read_only_metadata_and_propagate_io_errors(
             return read(dataset, *args, **kwargs)
 
         def unavailable(attrs, name):
-            if name == "revision_data_name":
+            if name == attribute:
                 raise KeyError("temporary read error")
             return read_attr(attrs, name)
 
@@ -3629,7 +3721,7 @@ def test_checkpoint_checks_read_only_metadata_and_propagate_io_errors(
             patch.setattr(h5py.AttributeManager, "__getitem__", unavailable)
             with pytest.raises(KeyError, match="temporary read error"):
                 store.collect_garbage()
-        assert store.generations() == (saved,)
+        assert store.generations() == (first, saved)
         with store.read_session() as file:
             assert store.object_path("unused") in file
 

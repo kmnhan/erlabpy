@@ -604,6 +604,13 @@ def test_workspace_file_lock_error_detects_nested_blocking_io() -> None:
     )
 
 
+def _write_workspace_header(path: pathlib.Path) -> None:
+    with h5py.File(path, "w") as file:
+        file.attrs["imagetool_workspace_schema_version"] = (
+            _persistence_constants.WORKSPACE_SCHEMA_VERSION
+        )
+
+
 @pytest.mark.parametrize("route", ["open", "import", "ingress"])
 def test_locked_workspace_shows_specific_error(
     route,
@@ -616,6 +623,7 @@ def test_locked_workspace_shows_specific_error(
     lock_calls: list[pathlib.Path] = []
     generic_calls: list[tuple[typing.Any, ...]] = []
     fname = tmp_path / "locked.itws"
+    _write_workspace_header(fname)
 
     def _raise_locked(*args, **kwargs):
         raise BlockingIOError(35, "unable to lock file")
@@ -912,10 +920,7 @@ def test_dropped_workspace_without_a_generation_shows_one_alert(
     tmp_path, monkeypatch, manager_context
 ) -> None:
     source = tmp_path / "interrupted.itws"
-    with h5py.File(source, "w") as file:
-        file.attrs["imagetool_workspace_schema_version"] = (
-            _persistence_constants.WORKSPACE_SCHEMA_VERSION
-        )
+    _write_workspace_header(source)
     errors = []
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog,
@@ -1159,6 +1164,7 @@ def test_workspace_consistency_error_shows_recovery_steps_once(
     monkeypatch, tmp_path, manager_context, route
 ) -> None:
     source = tmp_path / "interrupted.itws"
+    _write_workspace_header(source)
     critical_calls: list[tuple[typing.Any, ...]] = []
 
     def _raise_consistency_error(*args, **kwargs):
