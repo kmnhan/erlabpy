@@ -9,7 +9,8 @@ import numpy.typing as npt
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool import _kspace_conversion
+from erlab._provenance import _kspace_conversion
+from erlab.interactive.imagetool import _kspace_ui
 
 __all__ = [
     "CoordinateEditorWidget",
@@ -209,7 +210,7 @@ class KspaceInputCoordinatesDialog(QtWidgets.QDialog):
             self.configuration_combo.addItem("Select configuration…", None)
             for configuration in erlab.constants.AxesConfiguration:
                 self.configuration_combo.addItem(
-                    _kspace_conversion.configuration_text(configuration),
+                    _kspace_ui.configuration_text(configuration),
                     int(configuration),
                 )
             self.configuration_combo.currentIndexChanged.connect(

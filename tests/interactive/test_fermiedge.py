@@ -933,7 +933,8 @@ def test_goldtool_ignores_worker_after_input_rebinding(
         (ScriptInput(name="data", revision_id="changed"),), primary_input="data"
     )
     center = win.data.mean("eV")
-    task.signals.sigFinished.emit(center, xr.ones_like(center))
+    with qtbot.assertNotEmitted(win.sigDataChanged):
+        task.signals.sigFinished.emit(center, xr.ones_like(center))
     assert win._fit_task is None
     assert win._graph_preview() is None
 

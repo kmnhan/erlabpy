@@ -15,7 +15,7 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
-from erlab._provenance import Application, FileLoad, Follow, Pin
+from erlab._provenance import Application, FileLoad, Follow, Pin, _kspace_conversion
 from erlab._provenance._model import (
     DerivationEntry,
     OperationGroupMarker,
@@ -70,7 +70,7 @@ from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive._mesh import MeshTool
 from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool, ResolutionTool
-from erlab.interactive.imagetool import _kspace_conversion, itool
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.dialogs import SelectionDialog
 from erlab.interactive.imagetool.manager import fetch, replace_data
 from erlab.interactive.imagetool.manager._io import _MultiFileHandler
@@ -108,6 +108,193 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _set_aggregate,
     _set_provenance_steps_clipboard,
 )
+
+
+@pytest.fixture
+def linked_conversion(manager_context, anglemap):
+    scan = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3)).rename("scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        parent.slicer_area.open_in_ktool()
+        (editor,) = parent._childtool_indices
+        tool = manager.get_childtool(editor)
+        tool._offset_spins["wf"].setValue(4.7)
+        tool.show_converted()
+        (output,) = manager._child_node(editor)._childtool_indices
+        yield manager, editor, output
+
+
+def _edit_linked_conversion(manager, output, monkeypatch, edit):
+    node = manager._child_node(output)
+    graph = manager._operations.graph
+    manager._set_metadata_node(node)
+    row = next(
+        row
+        for row in node.derivation_display_rows
+        if row.application_id is not None
+        and isinstance(
+            graph.revision(row.application_id).producer.operation,
+            KspaceWorkFunctionOperation,
+        )
+    )
+    monkeypatch.setattr(imagetool_dialogs.KspaceConversionDialog, "exec", edit)
+    manager._provenance_edit_controller.edit_row(row)
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_linked_conversion_preserves_history_on_reopen(
+    linked_conversion, monkeypatch, qtbot, tmp_path, auto
+):
+    manager, editor, output = linked_conversion
+    node = manager._child_node(output)
+    graph = manager._operations.graph
+
+    def edit(dialog):
+        dialog._offset_spins["wf"].setValue(4.1)
+        dialog.accept()
+        return dialog.result()
+
+    _edit_linked_conversion(manager, output, monkeypatch, edit)
+    node._set_source_auto_update(auto)
+    if auto:
+        manager.promote_child_imagetool(output)
+    expected = graph.data(graph.current_revision(output)).copy(deep=True)
+    assert expected.kspace.analyzer_work_function == 4.1
+    assert manager.get_childtool(editor)._work_function == 4.7
+    path = tmp_path / "history.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    manager._child_node(editor).show()
+    restored = manager._operations.graph
+    revision = restored.current_revision(output)
+    # Allow the restored preview and queued Auto work to run.
+    qtbot.wait(500)
+    assert restored.current_revision(output) == revision
+    assert not restored.is_stale(output)
+    restored.refresh(output)
+    xr.testing.assert_identical(
+        manager._node_for_target(output).current_source_data(), expected
+    )
+
+    tool = manager.get_childtool(editor)
+    tool.resolution_supergroup.setChecked(True)
+    tool._resolution_spins["kx"].setValue(0.03)
+    if auto:
+        qtbot.wait_until(lambda: not restored.is_stale(output))
+    else:
+        assert restored.is_stale(output)
+        restored.refresh(output)
+    converted = restored.data(restored.current_revision(output))
+    assert converted.kspace.analyzer_work_function == 4.1
+    assert converted.sizes["kx"] != expected.sizes["kx"]
+    tool._offset_spins["wf"].setValue(4.3)
+    xr.testing.assert_identical(
+        restored.data(restored.refresh(output)), tool._converted_output()
+    )
+
+
+def test_linked_conversion_undo_preserves_independent_axis_settings(
+    linked_conversion, monkeypatch, qtbot
+):
+    manager, editor, output = linked_conversion
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    tool.resolution_supergroup.setChecked(True)
+    tool._resolution_spins["kx"].setValue(0.02)
+    tool._resolution_spins["ky"].setValue(0.03)
+    graph.refresh(output)
+    sibling = manager._operations.submit_tool_output(
+        editor, tool.Output.CONVERTED, None
+    )
+
+    def edit(dialog):
+        dialog._resolution_spins["ky"].setValue(0.04)
+        dialog.accept()
+        return dialog.result()
+
+    _edit_linked_conversion(manager, output, monkeypatch, edit)
+    # Wait for the editor to record its initial grid as a separate undo step.
+    qtbot.wait_until(lambda: not tool._history_write_pending)
+    original = {
+        key: graph.data(graph.current_revision(key)) for key in (output, sibling)
+    }
+    assert original[output].sizes["ky"] != original[sibling].sizes["ky"]
+
+    def check_edit():
+        for key in original:
+            result = graph.data(graph.refresh(key))
+            xr.testing.assert_equal(result.ky, original[key].ky)
+            assert result.sizes["kx"] != original[key].sizes["kx"]
+
+    tool._resolution_spins["kx"].setValue(0.05)
+    check_edit()
+    tool.undo()
+    for key, expected in original.items():
+        xr.testing.assert_identical(graph.data(graph.refresh(key)), expected)
+    tool.redo()
+    check_edit()
+
+
+def test_linked_scale_keeps_independent_calibration(
+    linked_conversion, monkeypatch, qtbot
+):
+    manager, editor, output = linked_conversion
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    sibling = manager._operations.submit_tool_output(
+        editor, tool.Output.CONVERTED, None
+    )
+
+    def edit(dialog):
+        dialog._normal_emission_spins["alpha"].setValue(1.5)
+        dialog.accept()
+        return dialog.result()
+
+    _edit_linked_conversion(manager, output, monkeypatch, edit)
+    qtbot.wait_until(lambda: not tool._history_write_pending)
+    before = graph.data(graph.current_revision(output))
+    assert before.attrs["xi_offset"] == pytest.approx(-1.5)
+
+    def check_calibration():
+        updated = graph.data(graph.refresh(output))
+        assert updated.attrs["alpha_scale"] == 1.19
+        assert updated.attrs["xi_offset"] == pytest.approx(-1.5)
+        xr.testing.assert_identical(
+            graph.data(graph.refresh(sibling)), tool._converted_output()
+        )
+
+    tool._angle_scale_spins["alpha"].setValue(1.19)
+    check_calibration()
+    tool.undo()
+    xr.testing.assert_identical(graph.data(graph.refresh(output)), before)
+    tool.redo()
+    check_calibration()
+
+
+def test_linked_conversion_immediate_save_preserves_pending_edit(
+    linked_conversion, tmp_path
+):
+    manager, editor, output = linked_conversion
+    tool = manager.get_childtool(editor)
+    original = manager._child_node(output).current_source_data().copy(deep=True)
+    tool._offset_spins["delta"].setValue(5.0)
+    tool.hide()
+    path = tmp_path / "pending.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    expected = tool._converted_output()
+    assert not expected.identical(original)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    assert graph.is_stale(output)
+    xr.testing.assert_identical(graph.data(graph.current_revision(output)), original)
+    xr.testing.assert_identical(graph.data(graph.refresh(output)), expected)
 
 
 @pytest.mark.parametrize("watched", [False, True])

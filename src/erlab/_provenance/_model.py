@@ -1126,6 +1126,14 @@ def _assignment_code(
     )
 
 
+class ToolOutputEdit(typing.Protocol):
+    """Change only the specified settings of a recorded operation or group."""
+
+    def apply(
+        self, group: tuple[ToolProvenanceOperation, ...]
+    ) -> tuple[ToolProvenanceOperation, ...]: ...
+
+
 class ToolProvenanceOperation(pydantic.BaseModel):
     """Base class for typed operations stored in :class:`ToolProvenanceSpec`.
 
@@ -1164,6 +1172,17 @@ class ToolProvenanceOperation(pydantic.BaseModel):
         extra="forbid",
         ser_json_inf_nan="constants",
     )
+
+    def preview_setup(
+        self, data: xr.DataArray, steps: tuple[ToolProvenanceOperation, ...]
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        """Keep the recorded input operations unless the new data require a change."""
+        return steps
+
+    @classmethod
+    def tool_edit_type(cls) -> type[ToolOutputEdit] | None:
+        """Allow only the native edit declared by the last step of a tool output."""
+        return None
 
     @classmethod
     def __pydantic_on_complete__(cls) -> None:

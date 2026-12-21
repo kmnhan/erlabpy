@@ -615,16 +615,7 @@ class _WorkspaceLoader:
         else:
             # Import can reassign both IDs before a hidden tool opens.
             graph = self._manager._operations.graph
-            if owner.uid not in graph:
-                return None
-            entry = graph.entry(owner.uid)
-            if entry.preview_unavailable:
-                return None
-            key = (
-                entry.revision_id
-                if output_id is None
-                else dict(entry.outputs).get(output_id)
-            )
+            key = graph.tool_result_revisions(owner.uid).get(output_id)
         store = self._manager._provenance_revisions
         if key is None or not store.has_data(key):
             return None
@@ -2137,6 +2128,8 @@ class _WorkspaceLoader:
         }
         if document is None:
             recover_legacy_graph(operations, nodes.values(), legacy_payloads or {})
+            for node in nodes.values():
+                operations.attach_tool(node)
             return
         # Some virtual graph revisions have no legacy metadata to rebase.
         ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}

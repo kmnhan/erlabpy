@@ -15,7 +15,7 @@ import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab._provenance import Follow, Recipe
+from erlab._provenance import Follow, Recipe, _kspace_conversion
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -56,7 +56,7 @@ from erlab._provenance._operations import (
     ThinOperation,
     TransposeOperation,
 )
-from erlab.interactive.imagetool import _kspace_conversion, itool
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import (
     replay_file_provenance,
     replay_script_provenance,

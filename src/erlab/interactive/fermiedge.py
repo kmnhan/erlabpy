@@ -26,6 +26,7 @@ from erlab._provenance._operations import (
     GoldEdgeOperation,
     GoldFitOperation,
 )
+from erlab._provenance._operations._analysis import GoldShiftEdit
 from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive._options.runtime import initialize_plot_defaults
 
@@ -670,14 +671,14 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._itool: QtWidgets.QWidget | None = None
 
         # Initialize fit result
-        self.result: scipy.interpolate.BSpline | xr.Dataset | None = None
+        self._result: scipy.interpolate.BSpline | xr.Dataset | None = None
         self._accepted_fit: GoldFitOperation | None = None
         self._fit_settings = ExecutionSettings()
         self._model_data: xr.DataArray | None = None
         self._last_shift_coords: bool | None = None
         self._pending_persisted_fit_snapshot: _GoldFitSnapshot | None = None
-        self.params_poly.sigParameterChanged.connect(self.perform_fit)
-        self.params_spl.sigParameterChanged.connect(self.perform_fit)
+        self.params_poly.sigParameterChanged.connect(self._model_controls_changed)
+        self.params_spl.sigParameterChanged.connect(self._model_controls_changed)
         self.params_roi.sigParameterChanged.connect(self._emit_info_changed)
         self.params_roi.roi.sigRegionChanged.connect(self._emit_info_changed)
         self.params_edge.sigParameterChanged.connect(self._emit_info_changed)
@@ -737,7 +738,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     @tool_status.setter
     def tool_status(self, status: StateModel) -> None:
         self.data_name = status.data_name
-        self._clear_edge_fit_results()
+        same_fit = (
+            self._model_data is not None
+            and status.fit_operation == self._accepted_fit
+            and status.fit_snapshot == self._fit_snapshot()
+        )
+        if not same_fit:
+            self._clear_edge_fit_results()
 
         with (
             QtCore.QSignalBlocker(self.params_edge),
@@ -765,9 +772,27 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
         self._accepted_fit = status.fit_operation
         self._fit_settings = ExecutionSettings.from_options(status.fit_options)
-        if status.fit_snapshot is not None:
+        if same_fit:
+            self._draw_fit(refit=False, publish=False)
+        elif status.fit_snapshot is not None:
             self._restore_or_defer_fit_snapshot(
                 status.fit_snapshot, key=self._PERSISTED_FIT_SNAPSHOT_KEY
+            )
+
+    @property
+    def _history_state(self) -> StateModel:
+        return self.tool_status
+
+    @_history_state.setter
+    def _history_state(self, state: StateModel) -> None:
+        model = self._model_data
+        shift = self._last_shift_coords
+        self.tool_status = state
+        if self._model_data is not model:
+            self._notify_data_changed()
+        if shift is not None and self._last_shift_coords not in (None, shift):
+            self._notify_output_settings_changed(
+                self.Output.CORRECTED, GoldShiftEdit(self._last_shift_coords)
             )
 
     @property
@@ -901,7 +926,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.result = None
         self._accepted_fit = None
         self._fit_settings = ExecutionSettings()
-        self._model_data = None
         self._last_shift_coords = None
         self.progress.reset()
         self.params_poly.setDisabled(True)
@@ -1351,7 +1375,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._discard_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
         self.progress.reset()
         self.result = None
-        self._model_data = None
+        if restoring and (self._flushing_restore_work or self._restoring_from_dataset):
+            self._model_data = self._recorded_preview_data()
         self.edge_center, self.edge_stderr = edge_center, edge_stderr
         self._fit_task = None
 
@@ -1406,14 +1431,32 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self.finalize_source_refresh()
 
     @property
-    def edge_func(self) -> "Callable":
-        """Returns the edge function."""
-        if self.result is None:
-            raise ValueError("Perform an edge fit first.")
-        if isinstance(self.result, xr.Dataset):
-            model = self.result.modelfit_results.values.item()
-            return lambda x: model.eval(x=x)
-        return self.result
+    def result(self) -> "scipy.interpolate.BSpline | xr.Dataset | None":
+        """Return the full fit report, rebuilding it on request after a restore."""
+        if (
+            self._result is None
+            and self._model_data is not None
+            and self._accepted_fit is not None
+        ):
+            if self._accepted_fit.mode == "spl":
+                self._result = erlab.analysis.gold._spline_from_model(self._model_data)
+            else:
+                with self._fit_settings.scope():
+                    self._result = self._fit_model(self._accepted_fit)
+        return self._result
+
+    @result.setter
+    def result(self, value: "scipy.interpolate.BSpline | xr.Dataset | None") -> None:
+        self._result = value
+        self._model_data = None
+
+    @property
+    def edge_func(self) -> Callable:
+        """Return the fitted edge as a function of angle."""
+        model = self._accepted_model()
+        if model.attrs["gold_edge_model"] == "spline":
+            return erlab.analysis.gold._spline_from_model(model)
+        return np.polynomial.Polynomial(model.values)
 
     @property
     def edge_params(self) -> dict[str, typing.Any]:
@@ -1448,34 +1491,51 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             }
         )
 
+    def _fit_model(
+        self, operation: GoldFitOperation
+    ) -> "scipy.interpolate.BSpline | xr.Dataset":
+        if operation.mode == "poly":
+            return erlab.analysis.gold.poly_from_edge(
+                center=self.edge_center,
+                weights=1 / self.edge_stderr,
+                degree=operation.degree,
+                method=operation.method,
+                scale_covar=operation.scale_covar,
+                along=operation.along,
+            )
+        return erlab.analysis.gold.spline_from_edge(
+            center=self.edge_center,
+            weights=np.asarray(1 / self.edge_stderr),
+            lam=operation.lam,
+            along=operation.along,
+        )
+
+    def _model_controls_changed(self, changes: Mapping[str, typing.Any]) -> None:
+        if changes.keys() <= {"Corrected", "Residuals", "Shift coords"}:
+            if self._model_data is not None:
+                self._draw_fit(refit=False, publish=True)
+            return
+        self.perform_fit()
+
     def perform_fit(self, *, publish: bool = True) -> None:
         if not hasattr(self, "edge_center"):
             return
         operation = self._fit_operation(self._current_fit_mode())
-        refit = self.result is None or operation != self._accepted_fit
+        refit = self._model_data is None or (
+            publish and operation != self._accepted_fit
+        )
         if refit:
-            if operation.mode == "poly":
-                self.result = erlab.analysis.gold.poly_from_edge(
-                    center=self.edge_center,
-                    weights=1 / self.edge_stderr,
-                    degree=operation.degree,
-                    method=operation.method,
-                    scale_covar=operation.scale_covar,
-                    along=operation.along,
-                )
-            else:
-                self.result = erlab.analysis.gold.spline_from_edge(
-                    center=self.edge_center,
-                    weights=np.asarray(1 / self.edge_stderr),
-                    lam=operation.lam,
-                    along=operation.along,
-                )
-            self._model_data = erlab.analysis.gold.edge_model_data(self.result)
+            result = self._fit_model(operation)
+            self._model_data = erlab.analysis.gold.edge_model_data(result)
+            self._result = result
             if self._accepted_fit is not None:
                 self._accepted_fit = operation
+        self._draw_fit(refit=refit, publish=publish)
+
+    def _draw_fit(self, *, refit: bool, publish: bool) -> None:
         edgefunc = self.edge_func
         params = self.edge_params
-        changed = refit or self._last_shift_coords != params["Shift coords"]
+        shift_changed = self._last_shift_coords not in (None, params["Shift coords"])
         self._last_shift_coords = params["Shift coords"]
 
         for i in range(2):
@@ -1496,7 +1556,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
         self.aw.axes[1].setVisible(True)
 
-        if params["Corrected"] and (changed or not self.aw.axes[2].isVisible()):
+        if params["Corrected"] and (
+            refit or shift_changed or not self.aw.axes[2].isVisible()
+        ):
             corrected = self.corrected
             if corrected.ndim > 2:
                 corrected = corrected.mean(
@@ -1505,38 +1567,37 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self.aw.images[-1].setDataArray(corrected.transpose(*self.data.dims))
         self.aw.axes[2].setVisible(params["Corrected"])
         self.aw.hists[2].setVisible(params["Corrected"])
+        # Restoring saved centers only rebuilds the plot of the accepted fit.
+        if publish:
+            if self._source_refresh_deferred:
+                self.finalize_source_refresh()
+            elif refit:
+                self._notify_data_changed()
+            if shift_changed:
+                self._notify_output_settings_changed(
+                    self.Output.CORRECTED, GoldShiftEdit(params["Shift coords"])
+                )
         self.sigUpdated.emit()
-        # Restoring saved centers rebuilds the plot for an already accepted fit.
-        if not publish:
-            return
-        if self._source_refresh_deferred:
-            self.finalize_source_refresh()
-        elif refit:
-            self._notify_data_changed()
-        elif changed:
-            self._notify_output_settings_changed(
-                self.Output.CORRECTED,
-                self._graph_output_operations(self.Output.CORRECTED),
-            )
 
     def _accepted_model(self) -> xr.DataArray:
         self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
-        if self.result is None:
-            raise ValueError("Perform an edge fit first.")
         if self._model_data is None:
-            self._model_data = erlab.analysis.gold.edge_model_data(self.result)
+            if self._result is None:
+                raise ValueError("Perform an edge fit first.")
+            self._model_data = erlab.analysis.gold.edge_model_data(self._result)
         return self._model_data
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
         self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
-        if self.result is None:
+        if self._model_data is None and self._result is None:
             return None
         # A released snapshot may contain only the fitted centers.
         return erlab.interactive.utils._ToolPreview(
-            self._accepted_model(),
-            self._fit_settings,
-            () if self._accepted_fit is None else (self._accepted_fit,),
-            self._preview_inputs(),
+            input_data=self.tool_data,
+            data=self._accepted_model(),
+            settings=self._fit_settings,
+            operations=() if self._accepted_fit is None else (self._accepted_fit,),
+            inputs=self._preview_inputs(),
             retain=True,
         )
 

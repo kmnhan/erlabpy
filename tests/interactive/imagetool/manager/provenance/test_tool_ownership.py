@@ -1,0 +1,526 @@
+"""Every named ImageTool result must work from its recorded calculation."""
+
+import dataclasses
+import json
+import shutil
+
+import h5py
+import numpy as np
+import pytest
+import xarray as xr
+
+import erlab
+from erlab._provenance import Follow
+from erlab._provenance._operations import RenameOperation
+from erlab.interactive import _persistence_constants, _saved_tools
+from erlab.interactive._dntool import DenoiseTool
+from erlab.interactive._fit2d import Fit2DTool
+from erlab.interactive._mesh import MeshTool
+from erlab.interactive.derivative import DerivativeTool
+from erlab.interactive.fermiedge import GoldTool
+from erlab.interactive.imagetool import itool
+from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
+from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
+from erlab.interactive.kspace import KspaceTool
+from tests.interactive.imagetool.manager.helpers import _exec_generated_code
+from tests.interactive.imagetool.manager.workspace._support import (
+    _current_workspace_payload_path,
+    add_source_childtool,
+)
+
+_OUTPUTS = {
+    DerivativeTool: (DerivativeTool.Output.RESULT,),
+    DenoiseTool: (DenoiseTool.Output.RESULT,),
+    MeshTool: (MeshTool.Output.CORRECTED, MeshTool.Output.MESH),
+    KspaceTool: (KspaceTool.Output.CONVERTED,),
+    GoldTool: (GoldTool.Output.CORRECTED, GoldTool.Output.EDGE),
+    Fit2DTool: (
+        Fit2DTool.Output.PARAMETER_VALUES,
+        Fit2DTool.Output.PARAMETER_STDERR,
+        Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT,
+    ),
+}
+
+
+def test_all_builtin_outputs_have_a_workflow():
+    declared = set()
+    for key in _saved_tools._BUILTIN_TOOL_MODULES:
+        cls = _saved_tools.resolve_saved_tool_class(key)
+        declared.update((cls, output) for output in cls._image_output_definitions())
+    assert declared == {
+        (cls, output) for cls, outputs in _OUTPUTS.items() for output in outputs
+    }
+
+
+@pytest.fixture(params=list(_OUTPUTS), ids=lambda cls: cls.__name__)
+def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
+    cls = request.param
+    if cls is KspaceTool:
+        data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
+    elif cls is GoldTool:
+        data = gold
+    elif cls is Fit2DTool:
+        x = np.linspace(-1, 1, 21)
+        data = xr.DataArray(
+            [1 + x + 0.01 * x**2, 2 - x + 0.01 * x**2, x**2 + x],
+            coords={"y": [1, 2, 3], "x": x},
+        )
+    elif cls is MeshTool:
+        x = np.arange(32)
+        envelope = np.exp(-((x[:, None] - 16) ** 2 + (x - 16) ** 2) / 200)
+        data = xr.DataArray(
+            envelope * (1 + 0.1 * np.cos(2 * np.pi * x / 8)),
+            coords={"alpha": x, "eV": x},
+        )
+    else:
+        data = xr.DataArray(
+            np.arange(1.0, 31.0).reshape(5, 6) ** 2,
+            coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
+        )
+    data = data.rename("scan")
+    with manager_context() as manager:
+        source = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        outputs = _OUTPUTS[cls]
+        if cls is Fit2DTool:
+            tool = erlab.interactive.ftool(
+                data,
+                model=erlab.analysis.fit.models.PolynomialModel(degree=1),
+                execute=False,
+            )
+            outputs = tuple(tool._parameter_output_id(key, "c1") for key in outputs)
+        else:
+            tool = cls(data.copy(deep=True), data_name="scan")
+        editor = add_source_childtool(manager, tool, source, show=False)
+        if cls is Fit2DTool:
+            for i in range(3):
+                tool._set_current_index(i)
+                assert tool._run_fit()
+                qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        elif cls is GoldTool:
+            tool.params_poly.widgets["Degree"].setValue(2)
+            tool.params_edge.widgets["# CPU"].setValue(1)
+            tool.params_poly.widgets["Shift coords"].setChecked(False)
+            tool.params_roi.modify_roi(x0=-13.5, x1=13.5, y0=-0.204, y1=0.276)
+            tool.perform_edge_fit()
+            qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
+        elif cls is DenoiseTool:
+            from erlab.analysis.image.ml import _denoise
+
+            monkeypatch.setattr(
+                _denoise, "_load_session", lambda *a, **kw: (None, None)
+            )
+
+            def predict(_, image, tta, **kwargs):
+                assert image.shape == (8, 10)
+                assert not tta
+                return 2 * image
+
+            monkeypatch.setattr(_denoise, "_predict", predict)
+            tool.tta_check.setChecked(False)
+            tool.energy_spin.setValue(8)
+            tool.angle_spin.setValue(10)
+            tool.denoise()
+            qtbot.wait_until(tool.open_btn.isEnabled)
+            # Unapplied controls must not change the accepted run or its code.
+            tool.angle_spin.setValue(12)
+        elif cls is MeshTool:
+            tool.order_spin.setValue(1)
+            tool.n_pad_spin.setValue(0)
+            tool.roi_hw_spin.setValue(8)
+            tool.p0_spin0.setValue(16)
+            tool.p0_spin1.setValue(20)
+            tool.p1_spin0.setValue(16)
+            tool.p1_spin1.setValue(12)
+            tool.method_combo.setCurrentText("constant")
+            tool.update()
+        results = {}
+        for key in outputs:
+            expected = tool.output_imagetool_data(key)
+            window = tool._launch_output_imagetool(output_id=key)
+            uid = manager._node_uid_from_window(window)
+            assert uid is not None
+            assert manager._operations.graph.has_recipe(uid)
+            results[uid] = expected.copy(deep=True)
+        assert len(results) == len(outputs)
+        yield manager, editor, results
+
+
+def _check_export(manager, monkeypatch, uid, expected):
+    inputs = {}
+
+    def checkpoint(key, _reserved):
+        name = f"scan_{len(inputs)}"
+        inputs[name] = manager._operations.graph.data(key)
+        return name
+
+    copied = []
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+    monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+    manager._set_metadata_node(manager._node_for_target(uid))
+    manager._metadata_copy_full_action.trigger()
+    replay = _exec_generated_code(copied.pop(), inputs)
+    xr.testing.assert_allclose(replay[manager._operations.output_name(uid)], expected)
+
+
+@pytest.mark.parametrize("promote", [False, True])
+@pytest.mark.parametrize("auto", [False, True])
+def test_recorded_output_owns_calculation(
+    calculation, promote, auto, monkeypatch, tmp_path
+):
+    manager, editor, results = calculation
+    graph = manager._operations.graph
+    for uid, expected in results.items():
+        if promote:
+            manager.promote_child_imagetool(uid)
+        manager._node_for_target(uid)._set_source_auto_update(auto)
+        xr.testing.assert_identical(graph.data(graph.current_revision(uid)), expected)
+        others = {other: graph.entry(other) for other in results if other != uid}
+        manager._operations.append_operations(
+            uid, (RenameOperation(name="first"),), input_role="source"
+        )
+        change = graph.operation_change(
+            uid, graph.source_revision(uid), (RenameOperation(name="edited"),)
+        )
+        assert change is not None
+        graph.change_history([change])
+        results[uid] = expected.rename("edited")
+        assert {other: graph.entry(other) for other in others} == others
+
+    def state():
+        current = manager._operations.graph
+        return {
+            uid: (
+                current.entry(uid),
+                tuple(current.input_bindings(uid)),
+                current.is_stale(uid),
+            )
+            for uid in (editor, *results)
+        }
+
+    before = state()
+    controller = manager._workspace_controller
+    path = tmp_path / "recorded.itws"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail(
+            "A passive action asked the editor to publish or supply a calculation"
+        )
+
+    cls = type(manager.get_childtool(editor))
+    for method in (
+        "_graph_preview",
+        "current_provenance_spec",
+        "_accepted_result_items",
+        "_graph_output_operations",
+        "_graph_output_step",
+        "_graph_output_inputs",
+        "output_imagetool_data",
+        "output_imagetool_provenance",
+    ):
+        monkeypatch.setattr(cls, method, unexpected)
+    for method in ("adopt_tool_preview", "clear_tool_preview", "update_tool_output"):
+        monkeypatch.setattr(type(graph), method, unexpected)
+
+    # Display notifications and snapshot changes cannot submit a result.
+    manager.get_childtool(editor).sigDataChanged.emit()
+    owner = manager._child_node(editor)
+    owner._advance_snapshot_token(defer_refresh=True)
+    assert manager._operations.current_history(owner) == graph.current_revision(editor)
+    manager._set_metadata_node(owner)
+    assert state() == before
+    with monkeypatch.context() as redraw:
+        if cls is GoldTool:
+            redraw.setattr(erlab.analysis.gold, "poly_from_edge", unexpected)
+            redraw.setattr(erlab.analysis.gold, "spline_from_edge", unexpected)
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        tool = manager.get_childtool(editor)
+        monkeypatch.setattr(tool, "_prompt_existing_output_imagetool", lambda: "update")
+        for uid in results:
+            output_id = manager._node_for_target(uid).output_id
+            with pytest.raises(ValueError, match="output_id"):
+                tool._launch_output_imagetool(results[uid], output_id=output_id)
+            reopened = tool._launch_output_imagetool(output_id=output_id)
+            assert manager._node_uid_from_window(reopened) == uid
+        manager._child_node(editor).show()
+        tool.repaint()
+        if isinstance(tool, Fit2DTool):
+            tool.param_plot_combo.setCurrentText("c0")
+            tool._update_param_plot()
+        if isinstance(tool, GoldTool):
+            tool.params_poly.widgets["Residuals"].click()
+        if isinstance(tool, KspaceTool):
+            tool.width_spin.setValue(tool.width_spin.maximum())
+            tool.update()
+        controller._drain_workspace_deferred_events()
+        manager._flush_idle_work(force=True)
+        manager.get_childtool(editor).hide()
+        controller.saving._save_workspace_document(path)
+    assert state() == before
+    for uid, expected in results.items():
+        _check_export(manager, monkeypatch, uid, expected)
+    assert state() == before
+    if promote:
+        manager._remove_childtool(editor, preflight=False)
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert editor not in manager._tool_graph.nodes
+    restored = manager._operations.graph
+    for uid, expected in results.items():
+        if promote:
+            _check_export(manager, monkeypatch, uid, expected)
+        previous = restored.current_revision(uid)
+        assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+        refreshed = restored.current_revision(uid)
+        assert refreshed != previous
+        xr.testing.assert_identical(restored.data(refreshed), expected)
+        xr.testing.assert_identical(
+            manager._node_for_target(uid).current_source_data(), expected
+        )
+
+
+@pytest.mark.parametrize(
+    "calculation", [KspaceTool, GoldTool, DerivativeTool], indirect=True
+)
+def test_edit_is_visible_to_listeners_before_the_next_event(calculation):
+    manager, editor, results = calculation
+    uid = next(iter(results))
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    observed = []
+
+    def inspect():
+        observed.append(graph.is_stale(uid))
+
+    assert not graph.is_stale(uid)
+    if isinstance(tool, GoldTool):
+        tool.sigUpdated.connect(inspect)
+        tool.params_poly.widgets["Shift coords"].click()
+    elif isinstance(tool, KspaceTool):
+        tool.sigProvenanceChanged.connect(inspect)
+        tool._offset_spins["delta"].setValue(5.0)
+    else:
+        tool.sigProvenanceChanged.connect(inspect)
+        tool.tab_widget.setCurrentIndex(1)
+
+    assert observed
+    assert all(observed)
+    xr.testing.assert_allclose(
+        graph.data(graph.refresh(uid)),
+        tool.output_imagetool_data(manager._node_for_target(uid).output_id),
+    )
+
+
+@pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
+def test_reverting_gold_shift_keeps_followers_current(calculation, tmp_path):
+    manager, editor, results = calculation
+    corrected, edge = results
+    tool = manager.get_childtool(editor)
+    follower = manager._operations.submit(
+        RenameOperation(name="dependent"),
+        {"data": Follow(corrected)},
+        placement="nest",
+        destination=corrected,
+        make_window=lambda data: itool(data, manager=False, execute=False),
+        output_name="dependent",
+    )
+    manager._node_for_target(corrected)._set_source_auto_update(True)
+    manager._node_for_target(follower)._set_source_auto_update(True)
+    graph = manager._operations.graph
+    recorded = {
+        key: graph.current_revision(key) for key in (editor, corrected, edge, follower)
+    }
+
+    shift = tool.params_poly.widgets["Shift coords"]
+    shift.click()
+    assert graph.is_stale(corrected)
+    assert graph.is_stale(follower)
+    assert not graph.is_stale(edge)
+    tool.undo()
+    assert not shift.isChecked()
+    assert not graph.is_stale(follower)
+    tool.redo()
+    assert shift.isChecked()
+    assert graph.is_stale(follower)
+    shift.click()
+
+    def check_current():
+        current = manager._operations.graph
+        for key, revision in recorded.items():
+            assert not current.is_stale(key)
+            assert current.current_revision(key) == revision
+            assert manager._node_for_target(key).source_state == "fresh"
+        xr.testing.assert_identical(
+            current.data(recorded[follower]), results[corrected].rename("dependent")
+        )
+
+    check_current()
+    path = tmp_path / "reverted.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    manager._node_for_target(follower).show()
+    controller._drain_workspace_deferred_events()
+    check_current()
+
+
+@pytest.mark.parametrize("calculation", [MeshTool], indirect=True)
+@pytest.mark.parametrize("damage", ["editor", "second-result"])
+def test_recover_both_arrays_from_one_accepted_run(calculation, tmp_path, damage):
+    manager, editor, results = calculation
+    path = tmp_path / "mesh.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    tool = manager.get_childtool(editor)
+    tool.roi_hw_spin.setValue(7)
+    tool.update()
+    graph = manager._operations.graph
+    second = graph.tool_result_revisions(editor)[MeshTool.Output.MESH]
+    controller.saving._save_workspace_document(path)
+    path = shutil.copyfile(path, tmp_path / "damaged.itws")
+    payload = _current_workspace_payload_path(path, f"0/childtools/{editor}")
+    with h5py.File(path, "r+") as file:
+        if damage == "editor":
+            del file[payload][_persistence_constants.SAVED_TOOL_DATA_NAME]
+        else:
+            group = WorkspaceStore.object_path(f"revision-{second}")
+            del file[group][_persistence_constants.ITOOL_DATA_NAME]
+        assert WorkspaceStore.read_generation(file).sequence == 1
+
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    restored = manager._operations.graph
+    keys = restored.tool_result_revisions(editor)
+    for name, data in zip((None, MeshTool.Output.MESH), results.values(), strict=True):
+        xr.testing.assert_identical(restored.data(keys[name]), data)
+
+
+@pytest.mark.parametrize("calculation", [MeshTool], indirect=True)
+def test_reused_payload_requires_the_references_the_reader_uses(calculation, tmp_path):
+    manager, editor, results = calculation
+    controller = manager._workspace_controller
+    original = tmp_path / "mesh.itws"
+    controller.saving._save_workspace_document(original)
+    path = shutil.copyfile(original, tmp_path / "same-arrays.itws")
+    ref_key = _persistence_constants.TOOL_DATA_REFERENCES_ATTR
+    with WorkspaceStore(path) as store:
+        generation = store.current_generation()
+        manifest = generation.manifest
+        owner = next(row for row in manifest["nodes"] if row["uid"] == editor)
+        image = next(row for row in manifest["nodes"] if row["kind"] == "imagetool")
+        for row, key in ((owner, "tool_state"), (image, "itool_state")):
+            saved = row["payload_attrs"]
+            metadata = workspace_format._restore_workspace_manifest_attrs(saved)
+            del metadata[key]
+            row["payload_attrs"] = workspace_format._workspace_manifest_attrs(metadata)
+            with pytest.raises(ValueError, match="state"):
+                store.publish(manifest)
+            row["payload_attrs"] = saved
+        payload = owner["payload_path"]
+        attrs = workspace_format._restore_workspace_manifest_attrs(
+            owner["payload_attrs"]
+        )
+        references = json.loads(attrs[ref_key])
+        for broken in (
+            {k: v for k, v in references.items() if k != "mesh"},
+            dict(references, mesh={"kind": "invalid"}),
+            dict(references, mesh={"kind": "manager_node"}),
+            {},
+        ):
+            owner["payload_attrs"] = workspace_format._workspace_manifest_attrs(
+                attrs | {ref_key: json.dumps(broken)}
+            )
+            with pytest.raises(ValueError, match="reference"):
+                store.publish(manifest)
+        assert store.current_generation().sequence == generation.sequence
+
+    # A reused object's original attributes can differ from the current manifest.
+    with h5py.File(path, "r+") as file:
+        del file[payload].attrs[ref_key]
+        assert WorkspaceStore.read_generation(file).sequence == generation.sequence
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    tool = manager.get_childtool(editor)
+    corrected, mesh = results.values()
+    xr.testing.assert_identical(tool._corrected, corrected)
+    xr.testing.assert_identical(tool._mesh, mesh)
+
+
+@pytest.mark.parametrize("calculation", [MeshTool], indirect=True)
+def test_update_existing_rechecks_the_binding_after_the_prompt(
+    calculation, monkeypatch
+):
+    manager, editor, results = calculation
+    corrected, mesh = results
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    previous = graph.entry(mesh)
+    replacement = results[corrected] + 10
+    window = manager.get_imagetool(corrected)
+
+    def replace_while_prompt_is_open():
+        window.slicer_area.replace_source_data(replacement)
+        assert not graph.has_recipe(corrected)
+        return "update"
+
+    monkeypatch.setattr(
+        tool, "_prompt_existing_output_imagetool", replace_while_prompt_is_open
+    )
+    errors = []
+    monkeypatch.setattr(tool, "_show_output_error", errors.append)
+    assert tool._launch_output_imagetool(output_id=tool.Output.CORRECTED) is None
+    assert len(errors) == 1
+    xr.testing.assert_identical(window.slicer_area.data, replacement)
+    assert not graph.has_recipe(corrected)
+    assert graph.entry(mesh) == previous
+
+
+@pytest.mark.parametrize("calculation", [KspaceTool], indirect=True)
+def test_update_existing_conversion_checks_the_recorded_grid(calculation, monkeypatch):
+    manager, editor, results = calculation
+    (uid,) = results
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    tool._offset_spins["wf"].setValue(4.1)
+    assert graph.is_stale(uid)
+
+    # The grid in History may be smaller than the one in the editor.
+    from erlab._provenance import _kspace_memory
+
+    estimate = tool._output_conversion_estimate()
+    low = dataclasses.replace(estimate.memory, available_bytes=1)
+    monkeypatch.setattr(
+        tool,
+        "_output_conversion_estimate",
+        lambda: dataclasses.replace(estimate, memory=low),
+    )
+    monkeypatch.setattr(tool, "_prompt_existing_output_imagetool", lambda: "update")
+    errors = []
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *args, **kwargs: errors.append(args),
+    )
+    tool.show_converted()
+    assert not errors
+    assert not graph.is_stale(uid)
+    revision = graph.current_revision(uid)
+    assert graph.data(revision).kspace.analyzer_work_function == 4.1
+
+    # The actual conversion must still check available memory.
+    tool._offset_spins["wf"].setValue(4.2)
+    monkeypatch.setattr(_kspace_memory, "system_memory_budget", lambda: low)
+    tool.show_converted()
+    assert len(errors) == 1
+    assert graph.is_stale(uid)
+    assert graph.current_revision(uid) == revision

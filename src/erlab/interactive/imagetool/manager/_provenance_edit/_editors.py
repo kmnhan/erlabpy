@@ -20,7 +20,7 @@ from erlab._provenance._operations import (
     ScriptCodeOperation,
     SortByOperation,
 )
-from erlab.interactive.imagetool import _kspace_conversion, dialogs
+from erlab.interactive.imagetool import _kspace_ui, dialogs
 from erlab.interactive.imagetool.manager._dialogs import _ConcatDialog
 
 if typing.TYPE_CHECKING:
@@ -494,4 +494,4 @@ def _dialog_match_for_operation_ref(
 def _uneditable_operation_reason(
     operation: ToolProvenanceOperation,
 ) -> str | None:
-    return _kspace_conversion.incomplete_kspace_conversion_edit_reason(operation)
+    return _kspace_ui.incomplete_kspace_conversion_edit_reason(operation)

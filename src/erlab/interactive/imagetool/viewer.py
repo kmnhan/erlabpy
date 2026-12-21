@@ -77,7 +77,7 @@ from erlab.interactive._options.runtime import (
     effective_cursor_colors,
     initialize_plot_defaults,
 )
-from erlab.interactive.imagetool import _history, _kspace_conversion
+from erlab.interactive.imagetool import _history, _kspace_ui
 from erlab.interactive.imagetool._provenance._execution import (
     can_reload_with_trusted_code,
     can_reload_without_trust,
@@ -4678,7 +4678,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             gamma = 0.5
 
         initial_normal_emission, initial_delta = (
-            _kspace_conversion.initial_normal_emission_from_slicer_area(self)
+            _kspace_ui.initial_normal_emission_from_slicer_area(self)
         )
         manager = self._manager_instance if self._in_manager else None
 

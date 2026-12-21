@@ -63,13 +63,10 @@ class _ManagerDependencyTracker:
         self._source_uids_by_dependent: dict[str, set[str]] = {}
         self._dependents_by_source_uid: dict[str, dict[str, None]] = {}
         self._unindexed_uids: dict[str, None] = {}
-        self._status_cache: dict[str, _DependencyStatus | None] = {}
         self._pending_source_refresh_targets: dict[str, dict[str, bool]] = {}
 
     def note_uid(self, uid: str) -> None:
         self._unindexed_uids[uid] = None
-        for dependent_uid in self._dependents_by_source_uid.get(uid, ()):
-            self._status_cache.pop(dependent_uid, None)
 
     def invalidate_uid(self, uid: str) -> None:
         self._clear_refs(uid)
@@ -79,7 +76,6 @@ class _ManagerDependencyTracker:
     def _clear_refs(self, uid: str) -> None:
         self._remove_reverse_refs(uid)
         self._ref_cache.pop(uid, None)
-        self._status_cache.pop(uid, None)
         self._unindexed_uids.pop(uid, None)
 
     def refs_for_uid(self, uid: str) -> tuple[ScriptInputDependencyRef, ...]:
@@ -90,18 +86,6 @@ class _ManagerDependencyTracker:
             # The graph already owns both directions of the live edges.
             self._clear_refs(uid)
             return ()
-        if node.is_imagetool:
-            spec = node.provenance_spec
-            script_inputs = () if spec is None else spec.replay_inputs
-        else:
-            script_inputs = node.tool_script_inputs
-            spec = None if script_inputs else node.provenance_spec
-            if spec is not None:
-                script_inputs = spec.replay_inputs
-        if not script_inputs:
-            self._clear_refs(uid)
-            self._status_cache[uid] = None
-            return ()
         cached = self._ref_cache.get(uid)
         if (
             cached is not None
@@ -110,6 +94,10 @@ class _ManagerDependencyTracker:
         ):
             self._unindexed_uids.pop(uid, None)
             return cached[2]
+        script_inputs = node.dependency_inputs
+        if not script_inputs:
+            self._clear_refs(uid)
+            return ()
         refs = script_inputs_dependency_refs(
             script_inputs, input_provenance_resolver=self._input_provenance_resolver
         )
@@ -124,7 +112,6 @@ class _ManagerDependencyTracker:
             refs,
         )
         self._unindexed_uids.pop(uid, None)
-        self._status_cache.pop(uid, None)
         return refs
 
     def source_uids(self, uid: str, *, include_parent: bool = False) -> tuple[str, ...]:
@@ -154,18 +141,16 @@ class _ManagerDependencyTracker:
                 if source not in graph:
                     return "missing"
             return "changed" if graph.is_stale(uid) else "current"
+        # Bindings stay valid until the recipe changes. Their input tokens
+        # can change before the next queued update of the window list.
         refs = self.refs_for_uid(uid)
-        if uid in self._status_cache:
-            return self._status_cache[uid]
         if not refs:
-            self._status_cache[uid] = None
             return None
 
         changed = False
         for ref in refs:
             parent = self._graph.nodes.get(ref.node_uid)
             if parent is None:
-                self._status_cache[uid] = "missing"
                 return "missing"
             if (ref.node_uid in graph and graph.is_stale(ref.node_uid)) or (
                 ref.node_snapshot_token is not None
@@ -173,9 +158,7 @@ class _ManagerDependencyTracker:
                 != ref.node_snapshot_token
             ):
                 changed = True
-        status: _DependencyStatus = "changed" if changed else "current"
-        self._status_cache[uid] = status
-        return status
+        return "changed" if changed else "current"
 
     def dependent_uids(self, uid: str) -> list[str]:
         # Registration and provenance signals defer index work so that repeated
@@ -191,8 +174,6 @@ class _ManagerDependencyTracker:
         dependents = self._dependents_by_source_uid.get(uid)
         if not dependents:
             return list(graph.followers(uid))
-        for dependent_uid in dependents:
-            self._status_cache.pop(dependent_uid, None)
         return [
             *(key for key in dependents if not graph.has_recipe(key)),
             *graph.followers(uid),

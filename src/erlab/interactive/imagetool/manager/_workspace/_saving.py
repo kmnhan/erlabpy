@@ -1775,8 +1775,7 @@ class _WorkspaceSaver:
         self, previous_entries: Mapping[str, Mapping[str, typing.Any]]
     ) -> tuple[dict[str, frozenset[str]], set[str]]:
         """Find editors with retained results and older payloads to rewrite."""
-        # A completed tool may never have opened an ImageTool. Capture its
-        # results before the manifest freezes the graph and checkpoint list.
+        # Even a result with no open ImageTool was published when accepted.
         result_keys = {}
         migrate_results = set()
         for uid, node in self._manager._tool_graph.nodes.items():
@@ -1786,17 +1785,11 @@ class _WorkspaceSaver:
             tool = node.tool_window
             if tool is None or not (definitions := tool._result_definitions()):
                 continue
-            tool._flush_restore_work_for_save()
-            if not self._manager._operations.observe_preview(node):
+            graph = self._manager._operations.graph
+            outputs = graph.tool_result_revisions(uid)
+            if not outputs:
                 continue
-            entry = self._manager._operations.graph.entry(uid)
-            if entry.preview_unavailable or not tool._accepted_result_items():
-                continue
-            outputs = dict(entry.outputs)
-            if any(
-                name is not None and name not in outputs
-                for name, _ in definitions.values()
-            ):
+            if any(name not in outputs for name, _ in definitions.values()):
                 raise ValueError("The workspace is missing a named tool result")
             result_keys[uid] = frozenset(definitions)
             if uid in previous_entries and any(

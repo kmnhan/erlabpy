@@ -74,7 +74,10 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import GraphDocument
     from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevision
+    from erlab.interactive.imagetool.manager._revisions import (
+        _ProvenanceRevision,
+        _ProvenanceRevisionStore,
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -207,9 +210,10 @@ class _LineageController:
         operations = self._manager._operations
         if operations.graph.has_recipe(uid):
             return "\n".join(operations.input_labels(uid, summary=True)) or None
-        script_inputs = self._dependency_script_inputs(
-            self._manager._tool_graph.nodes.get(uid)
-        )
+        node = self._manager._tool_graph.nodes.get(uid)
+        if node is None:
+            return None
+        script_inputs = node.dependency_inputs
         source_label = functools.partial(
             script_input_source_label,
             self._manager,
@@ -327,15 +331,6 @@ class _LineageController:
             )
         return None
 
-    @staticmethod
-    def _dependency_script_inputs(
-        node: _ImageToolWrapper | _ManagedWindowNode | None,
-    ) -> tuple[ScriptInput, ...]:
-        if node is None or node.tool_script_inputs:
-            return () if node is None else node.tool_script_inputs
-        spec = node.provenance_spec
-        return () if spec is None else spec.replay_inputs
-
     def _missing_dependencies_have_recorded_file(self, uid: str) -> bool:
         missing = {
             (ref.name, ref.node_uid, ref.node_snapshot_token, ref.data_role)
@@ -344,9 +339,7 @@ class _LineageController:
         }
         if not missing:
             return False
-        inputs = self._dependency_script_inputs(
-            self._manager._tool_graph.nodes.get(uid)
-        )
+        inputs = self._manager._tool_graph.nodes[uid].dependency_inputs
         revisions = self._manager._provenance_revisions
         matching_inputs = (
             item
@@ -1024,6 +1017,36 @@ class _LineageController:
             plan if plan.unavailable_reason is None and not plan.actions else "failed"
         )
 
+    def _rebuild_tool_inputs(
+        self,
+        inputs: Sequence[ScriptInput],
+        uid: str,
+        resolve_live: LiveInputResolver,
+        *,
+        allow_recorded: bool,
+        files: FileReads | None = None,
+    ) -> tuple[
+        dict[str, xr.DataArray], tuple[ScriptInput, ...], _ProvenanceRevisionStore
+    ]:
+        store = self._manager._provenance_revisions
+        revisions = store.stage()
+        values, refreshed = rebuild_script_inputs(
+            inputs,
+            input_store=store,
+            live_input_resolver=resolve_live,
+            files=files,
+            extension_executor=self._manager._extensions.execution.run_operation,
+            extension_loader_executor=self._manager._extensions.replay_loader,
+            authorize=self._provenance_execution_authorizer(
+                reason="reload this tool input"
+            ),
+            allow_recorded=allow_recorded,
+            _capture_input_revision=functools.partial(
+                store.capture_rebuilt_input, revisions, source_owner_uid=uid
+            ),
+        )
+        return values, refreshed, revisions
+
     def _refresh_tool_inputs(
         self,
         target_uid: str,
@@ -1081,42 +1104,37 @@ class _LineageController:
                 return defer_refresh()
             if plan == "failed":
                 return fail_refresh()
-            resolve_live = self._live_input_resolver(
-                target_node_uid=plan.target_uid,
-                live_uids=plan.live_uids,
-            )
-
-            revisions = self._manager._provenance_revisions.stage()
+            operations = self._manager._operations
             try:
-                resolved, refreshed_inputs = rebuild_script_inputs(
-                    plan.script_inputs,
-                    input_store=self._manager._provenance_revisions,
-                    live_input_resolver=resolve_live,
-                    extension_executor=(
-                        self._manager._extensions.execution.run_operation
-                    ),
-                    extension_loader_executor=self._manager._extensions.replay_loader,
-                    authorize=self._provenance_execution_authorizer(
-                        reason="reload this tool input"
-                    ),
-                    allow_recorded=allow_recorded,
-                    _capture_input_revision=functools.partial(
-                        self._manager._provenance_revisions.capture_rebuilt_input,
-                        revisions,
-                        source_owner_uid=target_uid,
-                    ),
-                )
-                with node._suspend_descendant_propagation():
-                    updated = tool._apply_inputs(
-                        resolved,
-                        refreshed_inputs,
-                        on_commit=lambda: self._manager._provenance_revisions.merge(
-                            revisions
+                if operations.can_refresh_preview(target_uid, tool):
+                    if force_live_reload:
+                        operations.graph.reload(target_uid, reloaded_uids=reloaded_uids)
+                    else:
+                        # Auto can run before the editor shows the stale state.
+                        operations.graph.set_checkpoint_stale(target_uid, stale=True)
+                        operations.graph.refresh(target_uid)
+                    updated = True
+                else:
+                    resolved, refreshed_inputs, revisions = self._rebuild_tool_inputs(
+                        plan.script_inputs,
+                        target_uid,
+                        self._live_input_resolver(
+                            target_node_uid=plan.target_uid,
+                            live_uids=plan.live_uids,
                         ),
-                        publication_context=(
-                            self._manager._workspace_controller.local_provenance_change
-                        ),
+                        allow_recorded=allow_recorded,
                     )
+                    with node._suspend_descendant_propagation():
+                        updated = tool._apply_inputs(
+                            resolved,
+                            refreshed_inputs,
+                            on_commit=lambda: self._manager._provenance_revisions.merge(
+                                revisions
+                            ),
+                            publication_context=(
+                                self._manager._workspace_controller.local_provenance_change
+                            ),
+                        )
             except _TrustedProvenanceReplayCancelled:
                 return fail_refresh()
             except Exception as exc:
@@ -1364,9 +1382,7 @@ class _LineageController:
                 )
                 if recipe is not None:
                     sources.update(recipe._source_node_uids())
-            pending.extend(node.tool_script_inputs)
-            if node.provenance_spec is not None:
-                pending.extend(node.provenance_spec.replay_inputs)
+            pending.extend(node.dependency_inputs)
         for item in self._manager._provenance_revisions.script_inputs(pending):
             if item.node_uid is not None:
                 sources.add(item.node_uid)
@@ -1459,12 +1475,7 @@ class _LineageController:
             compact = {
                 item.producer_revision_id
                 for item in store.script_inputs(
-                    itertools.chain(
-                        node.tool_script_inputs,
-                        ()
-                        if node.provenance_spec is None
-                        else node.provenance_spec.replay_inputs,
-                    ),
+                    node.dependency_inputs,
                     inline_only=True,
                 )
                 if item.producer_revision_id is not None
@@ -1531,14 +1542,10 @@ class _LineageController:
                     node._set_workspace_tool_data_references(rebased_references)
             elif node.pending_workspace_payload_kind == "tool":
                 self._rebase_pending_tool(node, uid_map)
-            if node.provenance_spec is None:
-                continue
-            rebased = rebase_script_input_node_uids(
-                node.provenance_spec,
-                uid_map,
-            )
-            if rebased != node.provenance_spec:
-                node.set_displayed_provenance(rebased, advance_snapshot=False)
+            elif (spec := node.persistence_provenance_spec) is not None:
+                rebased = rebase_script_input_node_uids(spec, uid_map)
+                if rebased != spec:
+                    node.set_displayed_provenance(rebased, advance_snapshot=False)
 
     def _rebase_pending_tool(
         self, node: _ManagedWindowNode, uid_map: Mapping[str, str]
@@ -2081,15 +2088,15 @@ class _LineageController:
         uid: str,
         state: _ManagedWindowNode._source_state_type,
     ) -> None:
-        if state == "fresh":
-            raise ValueError("fresh source state requires a completed data update")
+        graph = self._manager._operations.graph
+        if state == "fresh" and (not graph.has_recipe(uid) or graph.is_stale(uid)):
+            raise ValueError("A fresh source needs a current calculation")
         source = self._manager._tool_graph.nodes.get(uid)
         if source is not None:
             source._set_source_state(state)
         pending = [uid]
         seen = {uid}
         propagated_states = {uid: state}
-        graph = self._manager._operations.graph
         while pending:
             source_uid = pending.pop()
             source = self._manager._tool_graph.nodes.get(source_uid)
@@ -2129,8 +2136,15 @@ class _LineageController:
                         target,
                         state_overrides=propagated_states,
                     )
-                    if target_state == "fresh":
-                        continue
+                if target_state == "fresh" and (
+                    state != "fresh"
+                    or target.source_state != "stale"
+                    or self._manager._dependency_tracker.status_for_uid(target_uid)
+                    != "current"
+                ):
+                    # A reverted graph edit unblocks only readers of that same
+                    # snapshot. Other inputs can still need an actual refresh.
+                    continue
                 target._set_source_state(target_state)
                 propagated_states[target_uid] = target_state
                 pending.append(target_uid)

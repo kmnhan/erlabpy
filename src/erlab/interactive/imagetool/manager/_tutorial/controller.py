@@ -1745,8 +1745,8 @@ class _TutorialController(TourController):
         ]
         | None
     ):
+        from erlab._provenance import _kspace_conversion
         from erlab._provenance._operations import AffineCoordOperation
-        from erlab.interactive.imagetool import _kspace_conversion
         from erlab.interactive.imagetool.manager._widgets import (
             _METADATA_DERIVATION_ROW_ROLE,
         )

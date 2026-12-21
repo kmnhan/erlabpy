@@ -1415,7 +1415,10 @@ class ImageToolManager(_ImageToolManagerBase):
             self._invalidate_workspace_link_color_cache()
 
     def _register_child_node(self, node: _ManagedWindowNode) -> None:
-        self._operations.observe_source(node)
+        if node.is_imagetool:
+            self._operations.observe_source(node)
+        elif not self._workspace_state.loading_depth:
+            self._operations.attach_tool(node)
         self._tool_graph.register_child(node)
         node._sync_input_readers()
         self._dependency_tracker.note_uid(node.uid)
@@ -1425,8 +1428,6 @@ class ImageToolManager(_ImageToolManagerBase):
         )
         if node.workspace_link_key is not None:
             self._invalidate_workspace_link_color_cache()
-        if node.tool_window is not None:
-            node.tool_window._refresh_reload_data_action()
 
     def _register_figure_node(self, node: _ManagedWindowNode) -> None:
         self._tool_graph.register_figure(node)
@@ -1437,8 +1438,6 @@ class ImageToolManager(_ImageToolManagerBase):
         )
         if node.workspace_link_key is not None:
             self._invalidate_workspace_link_color_cache()
-        if node.tool_window is not None:
-            node.tool_window._refresh_reload_data_action()
 
     def _ensure_accepting_windows(self) -> None:
         """Reject new manager-owned windows after manager close starts."""

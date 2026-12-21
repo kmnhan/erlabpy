@@ -29,7 +29,7 @@ import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._window_layout as window_layout
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.utils
-from erlab._provenance import Follow, _kspace_memory
+from erlab._provenance import Follow, _kspace_conversion, _kspace_memory
 from erlab._provenance import _model as provenance_model
 from erlab._provenance._code import _FIT_DATASET_MARKER
 from erlab._provenance._files import _LoadSourceDetails
@@ -84,7 +84,7 @@ from erlab.interactive._figurecomposer._model._document import FigureSourceAddRe
 from erlab.interactive._widgets import _CenteredIconToolButton
 from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool
-from erlab.interactive.imagetool import _kspace_conversion, itool
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import replay_file_provenance
 from erlab.interactive.imagetool.manager import fetch, replace_data
 from erlab.interactive.imagetool.manager._acquisition_context import (
@@ -12060,7 +12060,6 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
         assert output_node.source_auto_update is False
 
         select_child_tool(manager, child_uid)
-        qtbot.wait(child._MANAGER_NOTIFY_DELAY_MS + 50)
         manager._flush_idle_work(force=True)
         manager._flush_idle_work(force=True)
         qtbot.wait_until(lambda: not manager._details_refresh_queue._pending_uids)
@@ -12097,19 +12096,14 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
         converted_revision = graph.current_revision(output_uid)
         delta_spin = child._offset_spins["delta"]
         original_delta = delta_spin.value()
-        with QtCore.QSignalBlocker(delta_spin):
-            delta_spin.setValue(delta_spin.value() + 0.01)
-        child.update()
-        child.update()
-        child.update()
-
+        delta_spin.setValue(original_delta + 0.01)
         assert child_uid in manager._workspace_state.dirty_state
         assert metadata_updates == []
-        assert not notifications
-        qtbot.wait(child._MANAGER_NOTIFY_DELAY_MS + 50)
-        manager._flush_idle_work(force=True)
+        assert output_node.source_state == "stale"
+        child.update()
+        child.update()
         assert notifications == [child.Output.CONVERTED]
-        qtbot.wait_until(lambda: output_node.source_state == "stale", timeout=5000)
+        manager._flush_idle_work(force=True)
         qtbot.wait(wait_ms)
 
         assert call_count == 0
@@ -12134,12 +12128,10 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
         assert graph.current_revision(child_uid) == angle_revision
         assert graph.current_revision(output_uid) == converted_revision
         delta_spin.setValue(original_delta)
-        child._flush_debounced_manager_notification()
         assert output_node.source_state == "fresh"
         assert graph.current_revision(output_uid) == converted_revision
 
         child._offset_spins["wf"].setValue(4.85)
-        child._flush_debounced_manager_notification()
         assert output_node.source_state == "stale"
         graph.refresh(output_uid)
         assert output_node.source_state == "fresh"
@@ -12192,6 +12184,7 @@ def test_manager_reused_output_child_keeps_stale_state(
             auto_update=False,
             state="stale",
         )
+        assert output_node.source_state == "stale"
         output_node._set_source_auto_update(False)
         delta = child._offset_spins["delta"]
         delta.setValue(delta.value() + 0.1)

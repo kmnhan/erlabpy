@@ -70,7 +70,6 @@ if typing.TYPE_CHECKING:
         FigureFitParameterSourceSnapshot,
         FigureFitSourceSnapshot,
     )
-    from erlab.interactive.imagetool.manager import ImageToolManager
 
 else:
     import lazy_loader as _lazy
@@ -1086,7 +1085,9 @@ class Fit2DTool(Fit1DTool):
             self._fit_2d_param_plot_refresh_pending = True
             return
         self._update_param_plot_options()
-        self._update_param_plot(notify=notify)
+        self._update_param_plot()
+        if notify:
+            self._notify_data_changed()
 
     def _sync_active_multi_fit_result_state(self) -> None:
         """Sync the newest Fit ×20 result at an explicit persistence boundary."""
@@ -1176,7 +1177,9 @@ class Fit2DTool(Fit1DTool):
             return
         self._fit_2d_param_plot_refresh_pending = False
         self._update_param_plot_options()
-        self._update_param_plot(notify=notify)
+        self._update_param_plot()
+        if notify:
+            self._notify_data_changed()
 
     def _defer_next_fit_step(self, callback: Callable[[], None]) -> None:
         if not self._fit_2d_sequence_active():
@@ -1332,8 +1335,8 @@ class Fit2DTool(Fit1DTool):
         self.y_next_button.clicked.connect(self._next_index)
         self.y_prev_button.clicked.connect(self._prev_index)
         self.y_index_spin.valueChanged.connect(self._y_index_changed)
-        self.y_min_spin.valueChanged.connect(self._y_minmax_changed)
-        self.y_max_spin.valueChanged.connect(self._y_minmax_changed)
+        self.y_min_spin.valueChanged.connect(self._y_range_edited)
+        self.y_max_spin.valueChanged.connect(self._y_range_edited)
         index_layout_line.addWidget(QtWidgets.QLabel("Index"))
         index_layout_line.addWidget(self.y_index_spin)
         index_layout_line.addWidget(self.y_value_spin)
@@ -1938,12 +1941,10 @@ class Fit2DTool(Fit1DTool):
         super()._finish_model_change(refresh_fit=refresh_fit)
         self._update_param_plot_options()
         self._update_param_plot()
+        self._notify_data_changed()
 
     @QtCore.Slot()
-    @QtCore.Slot(int)
-    def _update_param_plot(
-        self, _index: int | None = None, *, notify: bool = True
-    ) -> None:
+    def _update_param_plot(self) -> None:
         param_name = self.param_plot_combo.currentText()
         self.param_plot.setLabel("bottom", param_name)
         plot_y, param_values, param_errors = self._param_plot_data(param_name)
@@ -1951,9 +1952,6 @@ class Fit2DTool(Fit1DTool):
         self.param_plot_scatter.setData(x=param_values, y=plot_y)
         self._sync_param_plot_overlay_check()
         self._update_param_plot_overlays()
-        # Selecting a parameter changes the plot, not the accepted fit.
-        if notify and _index is None:
-            self._notify_data_changed()
 
     def _on_image_legend_sample_clicked(self, sample, event=None) -> None:
         """Mirror legend-driven visibility changes to error bars and state."""
@@ -2213,10 +2211,11 @@ class Fit2DTool(Fit1DTool):
         # An output can outlive the editor. Keep the small table so that a
         # later Refresh never needs to run a numerical fit to read a column.
         return erlab.interactive.utils._ToolPreview(
-            table,
-            settings,
-            operations,
-            self._preview_inputs(self._fit_script_inputs, **extra),
+            input_data=self.tool_data,
+            data=table,
+            settings=settings,
+            operations=operations,
+            inputs=self._preview_inputs(self._fit_script_inputs, **extra),
             retain=True,
         )
 
@@ -2288,13 +2287,8 @@ class Fit2DTool(Fit1DTool):
                 data,
                 provenance_spec=self.detached_output_imagetool_provenance(data),
             )
-        elif self._uses_parameter_graph():
-            tool = self._launch_output_imagetool(output_id=output_id)
         else:
-            output_data = self.output_imagetool_data(output_id)
-            if output_data is None:
-                return
-            tool = self._launch_output_imagetool(output_data, output_id=output_id)
+            tool = self._launch_output_imagetool(output_id=output_id)
         if tool is not None:
             self._itool = tool
 
@@ -2302,53 +2296,13 @@ class Fit2DTool(Fit1DTool):
         self,
         param_name: str,
         output: Output,
-        data: xr.DataArray,
     ) -> str | None:
         output_id = self._parameter_output_id(output, param_name)
-        output_data = None
-        if not self._uses_parameter_graph():
-            output_data = self.output_imagetool_data(output_id)
-            if output_data is None:
-                return None
-        tool = self._open_output_imagetool(
-            output_data,
-            output_id=output_id,
-            provenance_spec=None
-            if output_data is None
-            else self.output_imagetool_provenance(output_id, output_data),
-            prompt_on_reuse=False,
-        )
+        tool = self._launch_output_imagetool(output_id=output_id, prompt_on_reuse=False)
         if tool is None:
             return None
         target = self._output_imagetool_target(output_id)
         return target if isinstance(target, str) else None
-
-    def _parameter_output_targets(
-        self,
-        manager: ImageToolManager,
-        param_name: str,
-        values: xr.DataArray,
-        stderr: xr.DataArray,
-        *,
-        values_output: Output = Output.PARAMETER_VALUES,
-    ) -> tuple[str, str] | None:
-        values_output_id = self._parameter_output_id(values_output, param_name)
-        previous_values_target = self._output_imagetool_target(values_output_id)
-        values_target = self._parameter_output_target(param_name, values_output, values)
-        if values_target is not None:
-            stderr_target = self._parameter_output_target(
-                param_name, self.Output.PARAMETER_STDERR, stderr
-            )
-            if stderr_target is not None:
-                return values_target, stderr_target
-            if previous_values_target is None:
-                manager._remove_childtool(values_target)
-        self._show_warning(
-            "Could not open parameter data",
-            "Could not open the selected parameter values and standard errors "
-            "in ImageTool Manager.",
-        )
-        return None
 
     def _open_parameter_values_in_ftool(self) -> None:
         manager, parent_uid = self._managed_output_imagetool_parent()
@@ -2363,30 +2317,32 @@ class Fit2DTool(Fit1DTool):
         if current is None:
             return
 
-        param_name, values, stderr = current
-        values_output = self.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
-        output_ids = (
-            self._parameter_output_id(values_output, param_name),
-            self._parameter_output_id(self.Output.PARAMETER_STDERR, param_name),
-        )
-        previous_targets = tuple(
-            self._output_imagetool_target(output_id) for output_id in output_ids
-        )
-        targets = self._parameter_output_targets(
-            manager,
-            param_name,
-            values,
-            stderr,
-            values_output=values_output,
-        )
-        if targets is None:
-            return
-
-        if manager.open_weighted_ftool(*targets) is not None:
-            return
-        for previous_target, target in zip(previous_targets, targets, strict=True):
-            if previous_target is None:
-                manager._remove_childtool(target)
+        param_name, _, _ = current
+        targets = []
+        created = []
+        for output in (
+            self.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT,
+            self.Output.PARAMETER_STDERR,
+        ):
+            existing = self._output_imagetool_target(
+                self._parameter_output_id(output, param_name)
+            )
+            target = self._parameter_output_target(param_name, output)
+            if target is None:
+                self._show_warning(
+                    "Could not open parameter data",
+                    "Could not open the selected parameter values and standard errors "
+                    "in ImageTool Manager.",
+                )
+                break
+            targets.append(target)
+            if existing is None:
+                created.append(target)
+        else:
+            if manager.open_weighted_ftool(*targets) is not None:
+                return
+        for target in created:
+            manager._remove_childtool(target)
 
     def _add_parameter_plot_to_figure(self) -> None:
         current = self.param_plot._current_param_dataarrays()
@@ -2688,6 +2644,10 @@ class Fit2DTool(Fit1DTool):
         self._update_param_plot()
 
     @QtCore.Slot()
+    def _y_range_edited(self) -> None:
+        self._y_minmax_changed()
+        self._notify_data_changed()
+
     def _y_minmax_changed(self) -> None:
         y_vals = self._y_values()
         min_idx = self.y_min_spin.value()
@@ -2918,6 +2878,7 @@ class Fit2DTool(Fit1DTool):
             self._refresh_contents_from_index()
             self._update_param_plot_options()
             self._update_param_plot()
+            self._notify_data_changed()
             self._mark_fit_stale()
 
         self._apply_local_code_inventory_change(
@@ -4199,11 +4160,12 @@ class Fit2DTool(Fit1DTool):
         self._flush_restore_work()
         if not self.has_figure_parameter_source():
             raise ValueError("Completed fits are required to plot fit parameters")
-        use_graph = self._uses_parameter_graph()
         manager, uid = self._managed_output_imagetool_parent()
-        if use_graph and manager is not None and uid is not None:
+        if manager is not None and uid is not None:
             table, spec = manager._operations.preview_snapshot(manager._child_node(uid))
+            use_graph = True
         else:
+            use_graph = self._uses_parameter_graph()
             preview = self._graph_preview()
             table = preview.data
             spec = (

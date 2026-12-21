@@ -1090,9 +1090,6 @@ class _ExtensionController(QtCore.QObject):
             typing.cast("_TabbedExplorer", explorer).refresh_loader_choices()
         self._manager._update_actions()
         self._manager._update_info()
-        for node in self._manager._tool_graph.nodes.values():
-            if node.tool_window is not None:
-                node.tool_window._refresh_reload_data_action()
 
     @QtCore.Slot()
     def _session_validation_changed(self) -> None:

@@ -51,6 +51,7 @@ def index(size):
             nodes[uid] = SimpleNamespace(
                 is_imagetool=True,
                 provenance_spec=history,
+                dependency_inputs=() if history is None else history.replay_inputs,
                 parent_uid=parent,
                 has_source_binding=False,
                 provenance_revision=0,

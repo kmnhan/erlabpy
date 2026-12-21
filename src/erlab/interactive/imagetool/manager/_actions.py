@@ -31,7 +31,7 @@ from erlab._provenance._model import (
 from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
-from erlab.interactive.imagetool import _kspace_conversion
+from erlab.interactive.imagetool import _kspace_ui
 from erlab.interactive.imagetool._colorlevels import image_display_dtype
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._dependency import _combine_source_states
@@ -718,9 +718,7 @@ class _ActionsController:
         error: BaseException | None = None,
     ) -> None:
         if isinstance(error, _kspace_memory.KspaceConversionMemoryError):
-            details = _kspace_conversion.kspace_conversion_memory_dialog_details(
-                error.estimate
-            )
+            details = _kspace_ui.kspace_conversion_memory_dialog_details(error.estimate)
             if target is not None:
                 details = (
                     f"Target: {html.escape(self._target_display_text(target))}<br>"
@@ -728,12 +726,10 @@ class _ActionsController:
                 )
             erlab.interactive.utils.MessageDialog.critical(
                 self._manager,
-                _kspace_conversion.kspace_conversion_memory_dialog_title(),
-                _kspace_conversion.kspace_conversion_memory_dialog_text(),
+                _kspace_ui.kspace_conversion_memory_dialog_title(),
+                _kspace_ui.kspace_conversion_memory_dialog_text(),
                 informative_text=(
-                    _kspace_conversion.kspace_conversion_memory_dialog_info(
-                        error.estimate
-                    )
+                    _kspace_ui.kspace_conversion_memory_dialog_info(error.estimate)
                 ),
                 detailed_text=details,
                 buttons=QtWidgets.QDialogButtonBox.StandardButton.Ok,

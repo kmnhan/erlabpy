@@ -800,16 +800,21 @@ def test_released_mesh_outputs_keep_independent_graph_update_settings(
         save_and_reopen(mesh_stale=False)
 
 
-@pytest.mark.parametrize("reopen", [False, True])
-def test_replacing_graph_output_detaches_the_released_callback(
-    manager_context, monkeypatch, tmp_path, reopen
+@pytest.mark.parametrize("mode", ["released", "updated", "reopened"])
+def test_replacing_tool_output_detaches_the_released_callback(
+    manager_context, monkeypatch, tmp_path, mode
 ):
     original = _released_workspace(tmp_path, "v3.30.1-tool-output")
     saved = tmp_path / "graph.itws"
     with manager_context() as manager:
         graph = _open(manager, original, associate=False)
-        editor, corr_uid, mesh_uid = _replace_mesh_outputs(manager, monkeypatch)
-        if reopen:
+        if mode == "released":
+            (editor,) = manager._node_for_target(0)._childtool_indices
+            corr_uid, mesh_uid = manager._child_node(editor)._childtool_indices
+            manager._child_node(corr_uid)._set_source_auto_update(True)
+        else:
+            editor, corr_uid, mesh_uid = _replace_mesh_outputs(manager, monkeypatch)
+        if mode == "reopened":
             manager._workspace_controller.saving._save_workspace_document(saved)
             graph = _open(manager, saved)
         child = manager._child_node(corr_uid)

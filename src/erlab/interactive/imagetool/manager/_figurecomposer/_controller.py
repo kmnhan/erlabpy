@@ -59,7 +59,6 @@ class _FigureComposerWorkflowController(QtCore.QObject):
     ) -> None:
         from erlab.interactive._figurecomposer import FigureComposerTool
 
-        tool._refresh_reload_data_action()
         if isinstance(tool, FigureComposerTool):
             tool.set_options_getter(lambda: self._host.effective_interactive_options)
             tool.set_settings_opener(self._host.open_settings)

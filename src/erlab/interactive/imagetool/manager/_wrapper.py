@@ -70,7 +70,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from erlab._provenance._graph import DisplayFilter
-    from erlab._provenance._model import ToolProvenanceOperation
+    from erlab._provenance._model import ToolOutputEdit, ToolProvenanceOperation
     from erlab._provenance._replay import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
@@ -588,14 +588,19 @@ class _ManagedWindowNode(QtCore.QObject):
             old.sigInfoChanged.disconnect(self._handle_tool_info_changed)
         with contextlib.suppress(Exception):
             old.sigStateChanged.disconnect(self._handle_tool_state_changed)
-        with contextlib.suppress(Exception):
-            old.sigDataChanged.disconnect(self._handle_tool_data_changed)
+        if old._uses_graph_outputs():
+            old._managed_result_callback = None
+        else:
+            with contextlib.suppress(Exception):
+                old.sigDataChanged.disconnect(self._handle_tool_data_changed)
         with contextlib.suppress(Exception):
             old._sigOutputSettingsChanged.disconnect(
                 self._handle_output_settings_changed
             )
         with contextlib.suppress(Exception):
             old.sigProvenanceChanged.disconnect(self._handle_tool_provenance_changed)
+        with contextlib.suppress(Exception):
+            old._sigInputStateChanged.disconnect(self._set_source_state)
         with contextlib.suppress(Exception):
             old._sigSourceRefreshAborted.disconnect(
                 self._handle_tool_source_refresh_aborted
@@ -743,10 +748,14 @@ class _ManagedWindowNode(QtCore.QObject):
         tool.installEventFilter(self)
         tool.sigInfoChanged.connect(self._handle_tool_info_changed)
         tool.sigStateChanged.connect(self._handle_tool_state_changed)
-        tool.sigDataChanged.connect(self._handle_tool_data_changed)
+        if tool._uses_graph_outputs():
+            tool._managed_result_callback = self._handle_tool_data_changed
+        else:
+            tool.sigDataChanged.connect(self._handle_tool_data_changed)
         tool._sigOutputSettingsChanged.connect(self._handle_output_settings_changed)
         tool.sigProvenanceChanged.connect(self._handle_tool_provenance_changed)
         tool._sigSourceRefreshAborted.connect(self._handle_tool_source_refresh_aborted)
+        tool._sigInputStateChanged.connect(self._set_source_state)
         self._tool_window_destroyed_callback = functools.partial(
             self._handle_tool_window_destroyed,
             tool,
@@ -1026,6 +1035,46 @@ class _ManagedWindowNode(QtCore.QObject):
     def tool_script_inputs(self) -> tuple[ScriptInput, ...]:
         """Return live or deferred canonical inputs for a ToolWindow node."""
         return self._tool_input_metadata()[0]
+
+    @property
+    def dependency_inputs(self) -> tuple[ScriptInput, ...]:
+        """Return the input bindings that the native graph does not supply."""
+        if self.is_imagetool:
+            spec = self.persistence_provenance_spec
+            return () if spec is None else spec.replay_inputs
+        if not self.manager._tool_graph.is_figure_uid(self.uid):
+            return self.tool_script_inputs
+
+        # Figures select sources through enabled plotting operations. Read the
+        # recipe even when the figure window has not yet been opened.
+        if (tool := self.tool_window) is not None:
+            from erlab.interactive._figurecomposer import FigureComposerTool
+
+            if not isinstance(tool, FigureComposerTool):
+                return self.tool_script_inputs
+            document = tool._document
+        else:
+            from erlab.interactive._figurecomposer._model._document import (
+                FigureDocument,
+            )
+            from erlab.interactive._figurecomposer._source_storage import (
+                workspace_figure_recipe,
+            )
+
+            recipe = workspace_figure_recipe(self.pending_workspace_payload_attrs or {})
+            if recipe is None:
+                return self.tool_script_inputs
+            document = FigureDocument(recipe)
+        used = document.direct_sources_used_by_recipe(
+            enabled_only=True, executable_only=True
+        )
+        required = set(document.source_dependency_names(used))
+        return tuple(
+            item
+            for source in document.recipe.sources
+            if source.name in required
+            and (item := source.to_script_input()) is not None
+        )
 
     @property
     def active_tool_script_inputs(self) -> tuple[ScriptInput, ...]:
@@ -1443,10 +1492,8 @@ class _ManagedWindowNode(QtCore.QObject):
                     self.slicer_area._load_func,
                     source_input_dtype=self._load_source_input_dtype(),
                 )
-        provenance_spec = (
-            self.provenance_spec
-            if flush_deferred_restore
-            else self.passive_displayed_provenance_spec
+        provenance_spec = self.manager._operations.history_spec(
+            self, passive=not flush_deferred_restore
         )
         if provenance_spec is not None and provenance_spec.file_load_source is not None:
             return _load_source_details_from_provenance(
@@ -2532,6 +2579,47 @@ class _ManagedWindowNode(QtCore.QObject):
         """Only host-managed outputs need a separate window binding."""
         return self._output_id
 
+    def open_callback_output(
+        self,
+        output_id: str,
+        existing: str | None,
+        data: xr.DataArray,
+        spec: ToolProvenanceSpec | None,
+    ) -> str:
+        """Install an extension result when the tool only supplies a callback."""
+        tool = self.tool_window
+        if tool is None or tool._uses_graph_outputs():
+            raise ValueError("This tool does not accept output data from a callback.")
+        state = tool.source_state if tool.script_inputs else "fresh"
+        if existing is not None:
+            node = self.manager._node_for_target(existing)
+            node.require_callback_output(self.uid, output_id)
+            node._replace_imagetool_data(
+                data, spec, state=state, propagate_descendants=True
+            )
+            return existing
+        window = erlab.interactive.itool(data, manager=False, execute=False)
+        if not isinstance(window, ImageTool):
+            raise TypeError("Could not create the ImageTool output.")
+        return self.manager.add_imagetool_child(
+            window,
+            self.uid,
+            show=True,
+            activate=True,
+            provenance_spec=spec,
+            source_state=state,
+            output_id=output_id,
+        )
+
+    def require_callback_output(self, parent_uid: str, output_id: str) -> None:
+        """Recheck an output binding after a modal prompt has processed events."""
+        if (
+            self.parent_uid != parent_uid
+            or self._output_id != output_id
+            or self.manager._operations.graph.has_recipe(self.uid)
+        ):
+            raise ValueError("The selected window no longer follows this output.")
+
     def input_revision_ids(self) -> set[str]:
         """Return the inputs owned by this window, including a pending tool update."""
         ids = set(_spec_revision_ids(self._source_spec))
@@ -2596,19 +2684,16 @@ class _ManagedWindowNode(QtCore.QObject):
             ),
         )
         key = operations.current_history(self)
-        if (
-            self.is_imagetool
-            and key is not None
-            and (
-                operations.graph.history_output_name(key) is not None
-                or operations.graph.has_recipe(self.uid)
-            )
+        if key is not None and (
+            not self.is_imagetool
+            or operations.graph.history_output_name(key) is not None
+            or operations.graph.has_recipe(self.uid)
         ):
             rows = history_rows(operations, self.uid, key, source_label_resolver)
         elif self.parent_uid is not None and source_spec is not None:
             rows = []
             parent = self.manager._parent_node(self)
-            parent_provenance = parent.passive_displayed_provenance_spec
+            parent_provenance = operations.history_spec(parent)
             if parent_provenance is not None:
                 rows.extend(
                     parent_provenance.display_rows(
@@ -2692,23 +2777,14 @@ class _ManagedWindowNode(QtCore.QObject):
             value for generation in reversed(generations) for value in generation
         )
 
-    @property
-    def _derivation_provenance_spec(self) -> ToolProvenanceSpec | None:
-        if self.tool_window is not None:
-            return self._tool_provenance_spec(
-                flush_deferred_restore=True,
-                refresh=True,
-            )
-        return self.displayed_provenance_spec
-
     def _derivation_replay_graph(self) -> tuple[ReplayGraph, str] | None:
-        operations = self.manager._operations
-        if self.is_imagetool and (key := operations.current_history(self)) is not None:
-            history = operations.revisions.recorded_history(
-                {key: operations.output_name(self.uid)}
+        """Compile a custom tool export or a calculation supplied as a script."""
+        if self.tool_window is None:
+            provenance_spec = self.displayed_provenance_spec
+        else:
+            provenance_spec = self._tool_provenance_spec(
+                flush_deferred_restore=True, refresh=True
             )
-            return history.as_spec()._generated_replay_graph()
-        provenance_spec = self._derivation_provenance_spec
         if provenance_spec is None:
             return None
         if self.manager._is_figure_uid(self.uid) and provenance_spec.replay_inputs:
@@ -3226,13 +3302,13 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot(str, object)
     def _handle_output_settings_changed(
-        self, output_id: str, operations: tuple[ToolProvenanceOperation, ...]
+        self, output_id: str, edit: ToolOutputEdit
     ) -> None:
         if self._suspend_descendant_signal_propagation:
             return
         graph = self.manager._operations.graph
         if self.uid in graph:
-            graph.update_tool_output(graph.tool_output(self.uid, output_id), operations)
+            graph.update_tool_output(graph.tool_output(self.uid, output_id), edit)
         # Only a released output still bound to this callback needs host work.
         nodes = self.manager._tool_graph.nodes
         if any(
@@ -3243,7 +3319,9 @@ class _ManagedWindowNode(QtCore.QObject):
                 functools.partial(self._flush_tool_data_changed, self.uid, output_id),
             )
 
-    def _handle_tool_data_changed(self) -> None:
+    def _handle_tool_data_changed(
+        self, preview: erlab.interactive.utils._ToolPreview | None = None
+    ) -> None:
         manager = self.manager
         if (
             not self._suspend_descendant_signal_propagation
@@ -3251,12 +3329,19 @@ class _ManagedWindowNode(QtCore.QObject):
         ):
             manager._queue_idle_work(
                 ("tool-source-rerun", self.uid),
-                functools.partial(self._resume_tool_source_refresh, self.uid),
+                functools.partial(self._resume_tool_source_refresh, self.uid, preview),
             )
             return
         self._sync_tool_provenance_revision()
         manager._mark_node_data_dirty(self.uid)
-        self._advance_snapshot_token(defer_refresh=True)
+        tool = self.tool_window
+        if tool is not None and tool._uses_graph_outputs():
+            if not self._suspend_snapshot_token_updates:
+                self._stage_snapshot_token()
+                manager._operations.accept_tool_result(self, preview)
+                self._schedule_snapshot_token_refresh(defer_refresh=True)
+        else:
+            self._advance_snapshot_token(defer_refresh=True)
         if not self._suspend_descendant_signal_propagation:
             self._queue_tool_data_refresh()
 
@@ -3266,7 +3351,9 @@ class _ManagedWindowNode(QtCore.QObject):
             functools.partial(self._flush_tool_data_changed, self.uid),
         )
 
-    def _resume_tool_source_refresh(self, uid: str) -> None:
+    def _resume_tool_source_refresh(
+        self, uid: str, preview: erlab.interactive.utils._ToolPreview | None
+    ) -> None:
         """Resume a queued self-refresh after its prior callback has returned."""
         if uid != self.uid:
             return
@@ -3277,7 +3364,7 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         if manager._lineage_controller._resume_pending_source_refreshes(self.uid):
             return
-        self._handle_tool_data_changed()
+        self._handle_tool_data_changed(preview)
 
     def _flush_tool_data_changed(self, uid: str, output_id: str | None = None) -> None:
         if uid != self.uid:
@@ -3589,6 +3676,11 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot()
     def _handle_imagetool_source_data_changed(self) -> None:
+        if self._output_id is not None and not self._suspend_snapshot_token_updates:
+            # An external replacement is independent of the old callback.
+            # A managed Refresh installs its data with these updates suspended.
+            with self._suspend_snapshot_updates():
+                self.set_detached_provenance(None, replay_source_data=None)
         self._advance_source_snapshot_token(defer_refresh=True)
         if (
             not self._suspend_snapshot_token_updates

@@ -147,11 +147,12 @@ Use the narrowest notification that describes the change.
 | A saved setting changes without an undo step | Emit {attr}`sigStateChanged <erlab.interactive.utils.ToolWindow.sigStateChanged>`. |
 | Only {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>` or {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` changes | Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>`. |
 | The tool accepts new data or a completed calculation | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
-| A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, operations)` with the new steps for that output. |
+| A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, edit)` when the control changes. |
 
 {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
 updates Manager information and output data. During a source refresh, the base class
-delays the data-change signal until the complete input update succeeds.
+publishes the calculation only after the complete input update succeeds.
+Emitting `sigDataChanged` alone cannot replace a recorded calculation.
 When restoring a saved calculation, redraw the results without reporting a new
 calculation.
 
@@ -310,9 +311,15 @@ IMAGE_TOOL_OUTPUTS = {
 
 Connect a button or menu action to a method that calls
 {meth}`_launch_output_imagetool()
-<erlab.interactive.utils.ToolWindow._launch_output_imagetool>` with the
-output ID. Use the same ID for the declaration and the launch. MeshTool
-defines its IDs in a `StrEnum`.
+<erlab.interactive.utils.ToolWindow._launch_output_imagetool>` with
+`output_id=` set to the declared ID. MeshTool defines its IDs in a
+`StrEnum`. The Manager opens the recorded result. A standalone tool
+calls the declared data method.
+
+An extension that supplies only a data callback can still call
+`_launch_output_imagetool(data, output_id=...)`. Refresh calls its
+data method again. Once a tool supplies a native calculation, open
+the output by ID alone.
 
 For an independent ImageTool window, use
 {meth}`_launch_detached_output_imagetool()
@@ -321,6 +328,29 @@ needs generated code, pass the result of
 {meth}`detached_output_imagetool_provenance()
 <erlab.interactive.utils.ToolWindow.detached_output_imagetool_provenance>` explicitly.
 The launch helper does not call the provenance hook.
+
+### Calculation ownership
+
+The graph keeps the result of the last accepted run and the recipe for
+the next refresh. In the Manager's {guilabel}`Provenance` tab, a user can
+edit one output independently of the others. Each output must remain usable
+when its editor is closed.
+
+| Action | Effect on the calculation |
+| --- | --- |
+| Open, hide, show or redraw a window | None |
+| Restore controls or change the preview | None |
+| Inspect recorded steps, copy code or save a workspace | None |
+| Create an output | Record the operations and bind the inputs once. |
+| Edit a calculation setting | Change only that setting in each linked output's pending recipe. |
+| Accept a result | Record the arrays, inputs and settings of that run. Keep independent edits to the outputs. |
+| Refresh or Auto | Evaluate the pending recipe in the graph. |
+| Edit a recorded step | Change the selected calculation through the graph. |
+| Undo or Redo | Apply the specific calculation or display change. |
+
+Send edits immediately. You can delay drawing the preview and running
+Auto. For a background job, capture its inputs and settings when it
+starts. Discard its result if the job or its input revisions have changed.
 
 (interactive-tool-accepted-results)=
 
@@ -348,22 +378,26 @@ mask. Reusing a result key there causes an error.
 
 ### Opening a view of a result
 
-When several outputs select part of one array, return the array, operations,
-inputs, and settings from `_graph_preview()`. Set `retain=True` on `_ToolPreview`
+When several outputs select part of one array, return a `_ToolPreview`
+from `_graph_preview()`. Include the original input, accepted array, input
+bindings, operations and settings of the run. Set `retain=True`
 to keep the result after the editor closes. Leave `result_key` unset on
 the views. For example, {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>`
 keeps one table of fit parameters. Its `_graph_output_step()` selects a
 parameter or its standard error without repeating the fit.
 
-If a setting changes the calculation for one output, return the steps from
-`_graph_output_operations()` and call `_notify_output_settings_changed()`
-when the setting changes. For example, {guilabel}`Shift coords` in goldtool
-changes the energy axis of the corrected spectrum. The fitted edge stays
-the same.
+A view needs an explicit operation even if the tool also declares stored
+arrays. For several steps, return the initial operations from
+`_graph_output_operations()`. For an editable
+output, declare the allowed edit in `tool_edit_type()` on the last native
+operation. The graph rejects other edits. The edit's `apply()` method
+receives the current operation or group for each linked output.
+For example, `GoldShiftEdit` applies {guilabel}`Shift coords` to the
+corrected spectrum. The fitted edge stays the same.
 
 For a calculation performed only when the output opens, see
 {class}`KspaceTool <erlab.interactive.kspace.KspaceTool>`. It returns the
-original input from `_graph_input_data()` and the conversion steps from
+original angle scan from `_graph_preview()` and the conversion steps from
 `_graph_output_operations()`.
 
 ## Public integration
@@ -423,7 +457,7 @@ Add only the tests that match the features that the tool implements:
 | Background work | Cover cancellation, stale results, failure, and close behavior. Test both Qt bindings for lifetime-sensitive code. |
 | Extra persisted values | Round-trip each persistence hook. |
 | Generated code | Execute the code in an explicit namespace and compare the result with the tool output. |
-| Declared ImageTool outputs | Cover opening, refreshing, persistence, and matching generated code. |
+| Declared ImageTool outputs | Add each output to `test_tool_ownership.py`. Check that Refresh and copied code reproduce the saved result without the editor. |
 | Dialogs | Cover accepted and cancelled paths. |
 
 If you add a top-level test module, update `scripts/_ci_test_groups.py`. See

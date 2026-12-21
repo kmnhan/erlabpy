@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import threading
 import types
 import typing
 import warnings
@@ -2076,7 +2075,7 @@ def test_fit2d_active_fit_locks_inputs_and_rejects_slice_change(
     win = erlab.interactive.ftool(_make_2d_data(), execute=False)
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
-    monkeypatch.setattr(threading.Thread, "start", lambda _thread: None)
+    monkeypatch.setattr(fit1d_module._FitWorker, "start", lambda _thread: None)
     start_index = win._current_idx
     target_index = 0 if start_index != 0 else 1
 
@@ -2123,7 +2122,7 @@ def test_fit2d_rejects_result_after_input_rebinding(
         ScriptInput(name=name, revision_id=name) for name in ("data", "uncertainty")
     )
     tool.set_script_inputs(inputs, primary_input="data")
-    monkeypatch.setattr(threading.Thread, "start", lambda _thread: None)
+    monkeypatch.setattr(fit1d_module._FitWorker, "start", lambda _thread: None)
     assert tool._run_fit()
     thread = tool._fit_thread
     submitted = tool._fit_worker_callbacks[thread].job
@@ -2313,10 +2312,8 @@ def test_fit2d_next_step_requests_paint_before_deferred_next_step(
         win, "_refresh_slider_from_model", lambda: events.append("slider")
     )
 
-    def _update_param_plot(*, notify: bool = True) -> None:
-        events.append(f"plot-{notify}")
-
-    monkeypatch.setattr(win, "_update_param_plot", _update_param_plot)
+    monkeypatch.setattr(win, "_update_param_plot", lambda: events.append("plot"))
+    win.sigDataChanged.connect(lambda: events.append("accepted"))
     monkeypatch.setattr(win, "_fit_2d_live_refresh_due", lambda: True)
     monkeypatch.setattr(win, "_request_fit_step_paint", lambda: events.append("paint"))
     monkeypatch.setattr(win, "_fill_params_from", lambda *args, **kwargs: None)
@@ -2348,7 +2345,7 @@ def test_fit2d_next_step_requests_paint_before_deferred_next_step(
     events.clear()
     win._run_fit_2d("up")
 
-    assert events == ["start-1", "curve", "slider", "plot-False", "paint"]
+    assert events == ["start-1", "curve", "slider", "plot", "paint"]
     qtbot.waitUntil(lambda: "start-2" in events, timeout=1000)
     paint_after_first_start = events.index("paint", events.index("start-1"))
     assert paint_after_first_start < events.index("start-2")
@@ -2415,10 +2412,8 @@ def test_fit2d_sequence_throttles_expensive_live_refreshes(qtbot, monkeypatch) -
         win, "_update_param_plot_options", lambda: events.append("options")
     )
 
-    def _update_param_plot(*, notify: bool = True) -> None:
-        events.append(f"plot-{notify}")
-
-    monkeypatch.setattr(win, "_update_param_plot", _update_param_plot)
+    monkeypatch.setattr(win, "_update_param_plot", lambda: events.append("plot"))
+    win.sigDataChanged.connect(lambda: events.append("accepted"))
     monkeypatch.setattr(win, "_request_fit_step_paint", lambda: events.append("paint"))
     monkeypatch.setattr(win, "_fill_params_from", lambda *args, **kwargs: None)
     monkeypatch.setattr(win, "_show_warning", lambda *args, **kwargs: None)
@@ -2455,11 +2450,12 @@ def test_fit2d_sequence_throttles_expensive_live_refreshes(qtbot, monkeypatch) -
         "start-1",
         "start-2",
         "options",
-        "plot-False",
+        "plot",
         "paint",
         "start-3",
         "options",
-        "plot-True",
+        "plot",
+        "accepted",
     ]
 
 
@@ -2558,9 +2554,7 @@ def test_fit2d_set_fit_ds_updates_slice_state_before_fit_finished(
     events: list[str] = []
     win.param_model.sigParamsChanged.connect(lambda: param_changed.append(None))
     win.sigFitFinished.connect(lambda params: events.append("finished"))
-    monkeypatch.setattr(
-        win, "_update_param_plot", lambda *, notify=True: events.append("plot")
-    )
+    monkeypatch.setattr(win, "_update_param_plot", lambda: events.append("plot"))
 
     win._set_fit_ds(result_ds, 0.0)
 
@@ -2628,14 +2622,14 @@ def test_fit2d_sequence_state_and_history_edges(qtbot, monkeypatch) -> None:
     monkeypatch.setattr(
         win,
         "_update_param_plot",
-        lambda *, notify=True: events.append(f"plot-{notify}"),
+        lambda: events.append("plot"),
     )
 
     win._fit_2d_param_plot_refresh_pending = False
     win._flush_fit_2d_sequence_param_plot()
     assert events == []
     win._flush_fit_2d_sequence_param_plot(force=True, notify=False)
-    assert events == ["options", "plot-False"]
+    assert events == ["options", "plot"]
 
 
 def test_fit2d_sequence_view_live_refresh_edges(qtbot, monkeypatch) -> None:
@@ -3877,7 +3871,7 @@ def test_fit2d_worker_inputs_exclude_fit_range_coordinates(
         original_init(worker, fit_data, *args, **kwargs)
 
     monkeypatch.setattr(fit1d_module._FitWorker, "__init__", tracked_init)
-    monkeypatch.setattr(threading.Thread, "start", lambda _thread: None)
+    monkeypatch.setattr(fit1d_module._FitWorker, "start", lambda _thread: None)
 
     if operation == "fit":
         assert win._run_fit()
@@ -5976,23 +5970,13 @@ def test_fit2d_parameter_child_launches_match_named_output_data(
     monkeypatch.setattr(
         erlab.interactive.imagetool.manager, "_manager_instance", manager
     )
-    return_widget = QtWidgets.QWidget()
-    qtbot.addWidget(return_widget)
-    shown: dict[str, xr.DataArray] = {}
-    opened: dict[str, xr.DataArray] = {}
+    opened = []
 
-    def launch(data: xr.DataArray, *, output_id: str) -> QtWidgets.QWidget:
-        shown[output_id] = data.copy(deep=True)
-        return return_widget
+    def open_output(*, output_id, prompt_on_reuse=True):
+        opened.append((output_id, prompt_on_reuse))
+        return win
 
-    def open_output(
-        data: xr.DataArray, *, output_id: str, **_kwargs
-    ) -> QtWidgets.QWidget:
-        opened[output_id] = data.copy(deep=True)
-        return return_widget
-
-    monkeypatch.setattr(win, "_launch_output_imagetool", launch)
-    monkeypatch.setattr(win, "_open_output_imagetool", open_output)
+    monkeypatch.setattr(win, "_launch_output_imagetool", open_output)
     stderr_id = win._parameter_output_id(win.Output.PARAMETER_STDERR, param_name)
     monkeypatch.setattr(
         win,
@@ -6010,39 +5994,19 @@ def test_fit2d_parameter_child_launches_match_named_output_data(
     weighted_id = win._parameter_output_id(
         win.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT, param_name
     )
-    assert set(shown) == {values_id, stderr_id}
-    assert set(opened) == {weighted_id, stderr_id}
-    for output_id, payload in (*shown.items(), *opened.items()):
-        expected = win.output_imagetool_data(output_id)
-        assert expected is not None
-        xr.testing.assert_identical(payload, expected)
+    assert opened == [
+        (values_id, True),
+        (stderr_id, True),
+        (weighted_id, False),
+        (stderr_id, False),
+    ]
+    for output_id, _ in opened:
+        payload = win.output_imagetool_data(output_id)
+        assert payload is not None
         np.testing.assert_array_equal(payload.y, [0.0, 1.0, 2.0])
         assert np.isnan(payload.sel(y=1.0))
     assert manager.weighted_ftool_calls == [("values_target", "stderr_target")]
     xr.testing.assert_identical(win._param_plot_dataarray(param_name), sparse)
-
-
-def test_fit2d_parameter_child_launches_skip_unavailable_named_output(
-    qtbot, monkeypatch
-) -> None:
-    win = erlab.interactive.ftool(_make_2d_data(), execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-    calls = []
-    monkeypatch.setattr(
-        win, "_launch_output_imagetool", lambda *args, **kwargs: calls.append(args)
-    )
-    monkeypatch.setattr(
-        win, "_open_output_imagetool", lambda *args, **kwargs: calls.append(args)
-    )
-    data = xr.DataArray([1.0, 2.0], dims="y")
-    output_id = win._parameter_output_id(win.Output.PARAMETER_VALUES, "missing")
-    win._show_dataarray_in_itool(data, output_id=output_id)
-    assert (
-        win._parameter_output_target("missing", win.Output.PARAMETER_VALUES, data)
-        is None
-    )
-    assert not calls
 
 
 def test_fit2d_param_plot_open_parameter_values_uses_managed_outputs(
@@ -6059,40 +6023,28 @@ def test_fit2d_param_plot_open_parameter_values_uses_managed_outputs(
     monkeypatch.setattr(
         erlab.interactive.imagetool.manager, "_manager_instance", manager
     )
-    output_calls: list[tuple[str, Fit2DTool.Output, xr.DataArray]] = []
+    output_calls = []
 
-    def _target_stub(param: str, output: Fit2DTool.Output, da: xr.DataArray) -> str:
-        output_calls.append((param, output, da.copy(deep=True)))
+    def target(param, output):
+        output_calls.append((param, output))
         return (
-            "values_target"
-            if output == Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
-            else "stderr_target"
+            "stderr_target"
+            if output == Fit2DTool.Output.PARAMETER_STDERR
+            else "values_target"
         )
 
-    param_data_calls = 0
-    param_plot_data = win._param_plot_data
-
-    def _param_plot_data(param: str, *, include_missing: bool = False):
-        nonlocal param_data_calls
-        param_data_calls += 1
-        return param_plot_data(param, include_missing=include_missing)
-
-    monkeypatch.setattr(win, "_param_plot_data", _param_plot_data)
-    monkeypatch.setattr(win, "_parameter_output_target", _target_stub)
-
+    monkeypatch.setattr(win, "_parameter_output_target", target)
     win.param_plot._open_parameter_values_in_ftool()
-
-    assert [(param, output, da.name) for param, output, da in output_calls] == [
-        (
-            param_name,
-            Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT,
-            f"{param_name}_values",
-        ),
-        (param_name, Fit2DTool.Output.PARAMETER_STDERR, f"{param_name}_stderr"),
+    assert output_calls == [
+        (param_name, Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT),
+        (param_name, Fit2DTool.Output.PARAMETER_STDERR),
     ]
-    np.testing.assert_allclose(output_calls[0][2].values, [0.1, np.nan, 0.3])
-    np.testing.assert_allclose(output_calls[1][2].values, [0.01, np.nan, 0.03])
-    assert param_data_calls == 1
+    weighted_id = win._parameter_output_id(
+        win.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT, param_name
+    )
+    np.testing.assert_allclose(
+        win.output_imagetool_data(weighted_id).values, [0.1, np.nan, 0.3]
+    )
     np.testing.assert_allclose(
         win._param_plot_dataarray(param_name).values, [0.1, 0.2, 0.3]
     )
@@ -6178,14 +6130,14 @@ def test_fit2d_parameter_output_target_uses_managed_output_state(
     win = erlab.interactive.ftool(data, execute=False)
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
-    opened: list[tuple[xr.DataArray, dict[str, object]]] = []
+    opened = []
     state: dict[str, object | None] = {"tool": None, "target": None}
 
-    def open_output(output_data: xr.DataArray, **kwargs: object) -> object | None:
-        opened.append((output_data, kwargs))
+    def open_output(*, output_id, prompt_on_reuse=True):
+        opened.append((output_id, prompt_on_reuse))
         return state["tool"]
 
-    monkeypatch.setattr(win, "_open_output_imagetool", open_output)
+    monkeypatch.setattr(win, "_launch_output_imagetool", open_output)
     monkeypatch.setattr(
         win,
         "_output_imagetool_target",
@@ -6193,29 +6145,23 @@ def test_fit2d_parameter_output_target_uses_managed_output_state(
     )
 
     assert (
-        win._parameter_output_target(
-            "p0_center", Fit2DTool.Output.PARAMETER_VALUES, data
-        )
+        win._parameter_output_target("p0_center", Fit2DTool.Output.PARAMETER_VALUES)
         is None
     )
 
     state.update(tool=object(), target="values_target")
     assert (
-        win._parameter_output_target(
-            "p0_center", Fit2DTool.Output.PARAMETER_VALUES, data
-        )
+        win._parameter_output_target("p0_center", Fit2DTool.Output.PARAMETER_VALUES)
         == "values_target"
     )
 
     state["target"] = object()
     assert (
-        win._parameter_output_target(
-            "p0_center", Fit2DTool.Output.PARAMETER_VALUES, data
-        )
+        win._parameter_output_target("p0_center", Fit2DTool.Output.PARAMETER_VALUES)
         is None
     )
-    assert len(opened) == 3
-    assert all(call[1]["prompt_on_reuse"] is False for call in opened)
+    output = win._parameter_output_id(win.Output.PARAMETER_VALUES, "p0_center")
+    assert opened == [(output, False)] * 3
 
 
 @pytest.mark.parametrize(
@@ -6245,9 +6191,7 @@ def test_fit2d_param_plot_open_parameter_values_does_not_launch_on_output_failur
     )
     output_calls: list[Fit2DTool.Output] = []
 
-    def _target_stub(
-        _param: str, output: Fit2DTool.Output, _data: xr.DataArray
-    ) -> str | None:
+    def _target_stub(_param: str, output: Fit2DTool.Output) -> str | None:
         output_calls.append(output)
         if output == failed_output:
             return None
@@ -6317,7 +6261,7 @@ def test_fit2d_param_plot_open_parameter_values_cleans_up_failed_launch(
     monkeypatch.setattr(
         win,
         "_parameter_output_target",
-        lambda _param, output, _data: (
+        lambda _param, output: (
             "values_target"
             if output == Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
             else "stderr_target"

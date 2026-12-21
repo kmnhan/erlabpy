@@ -43,6 +43,8 @@ import erlab
 
 if typing.TYPE_CHECKING:
     import varname
+
+    from erlab._provenance._graph import EvaluatedPreview
 else:
     import lazy_loader as _lazy
 
@@ -474,11 +476,12 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     def _update_result_now(self) -> None:
         restoring = self._dataset_restore_in_progress or self._flushing_restore_work
         settings = self._result_settings if restoring else ExecutionSettings()
-        with settings.scope():
+        with settings.scope(), self._coalesce_provenance_changes():
             preview = self._calculate_preview(
                 self.data, self.data_has_nan, preprocess=self._preprocess_changed
             )
             self._show_preview(preview, preprocess=self._preprocess_changed)
+            self._notify_data_changed()
 
     def _calculate_preview(
         self,
@@ -524,10 +527,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             if first_preview:
                 self.plots[0].autoRange()
         self.result = preview.result
-        # Showing a restored preview does not change its saved calculation.
-        if not self._flushing_restore_work:
-            self._notify_data_changed()
-        self._write_state()
 
     @QtCore.Slot()
     def open_itool(self) -> None:
@@ -537,6 +536,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._replace_preview(self._calculate_preview(inputs["data"]))
+        self._notify_data_changed()
 
     def _replace_preview(self, preview: _DerivativePreview) -> None:
         with self._history_suppressed():
@@ -545,21 +545,25 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self._show_preview(preview, preprocess=True)
         self._reset_history_stack()
 
-    def _stage_graph_preview(
-        self, inputs: Mapping[str, xr.DataArray]
-    ) -> erlab.interactive.utils._StagedToolPreview:
-        data = self.validate_update_inputs(inputs)["data"]
-        if data.chunks is not None:
-            data = data.compute()
-        preview = self._calculate_preview(data)
-
-        def install(undo: contextlib.ExitStack) -> None:
-            undo.callback(self._undo_preview_installation())
-            self._replace_preview(preview)
-
-        return erlab.interactive.utils._StagedToolPreview(
-            preview.result, preview.operations, preview.settings, install
+    def _install_graph_preview(
+        self,
+        data: xr.DataArray,
+        preview: "EvaluatedPreview",
+        undo: contextlib.ExitStack,
+    ) -> None:
+        undo.callback(self._undo_preview_installation())
+        self._replace_preview(
+            _DerivativePreview(
+                data,
+                isinstance(preview.operations[0], FillNaOperation),
+                preview.processed,
+                preview.data,
+                preview.execution,
+                preview.operations,
+            )
         )
+        self.sigDataChanged.emit()
+        self.sigInfoChanged.emit()
 
     def _undo_preview_installation(self) -> Callable[[], None]:
         # Reading the public properties would compute a deferred preview.
@@ -697,10 +701,11 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
         return erlab.interactive.utils._ToolPreview(
-            self.result,
-            self._result_settings,
-            self._result_operations,
-            self._preview_inputs(),
+            input_data=self.tool_data,
+            data=self.result,
+            settings=self._result_settings,
+            operations=self._result_operations,
+            inputs=self._preview_inputs(),
         )
 
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:

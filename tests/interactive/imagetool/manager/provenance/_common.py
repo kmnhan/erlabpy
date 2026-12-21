@@ -293,6 +293,7 @@ def _seed_fit2d_param_results(
     child._fit_is_current = True
     child._update_full_fit_saveable()
     child._update_param_plot_options()
+    child._notify_data_changed()
 
 
 def _fake_edit_controller(

@@ -1987,7 +1987,7 @@ def test_manager_dependency_summary_coalesces_matching_input_name_and_label() ->
     manager = types.SimpleNamespace(
         _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
         _tool_graph=types.SimpleNamespace(
-            nodes={"derived": types.SimpleNamespace(tool_script_inputs=(source,))}
+            nodes={"derived": types.SimpleNamespace(dependency_inputs=(source,))}
         ),
     )
     controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))

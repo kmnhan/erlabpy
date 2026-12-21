@@ -253,6 +253,7 @@ def test_tutorial_sequence_has_stable_forward_only_ids(monkeypatch, qtbot) -> No
 
 
 def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -> None:
+    from erlab._provenance import _kspace_conversion
     from erlab._provenance._model import ReplayStep, stamp_operation_group
     from erlab._provenance._operations import (
         AffineCoordOperation,
@@ -260,7 +261,6 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
         KspaceSetNormalOperation,
         QSelAggregationOperation,
     )
-    from erlab.interactive.imagetool import _kspace_conversion
     from erlab.interactive.imagetool.manager import _details_panel
 
     manager = _Manager()

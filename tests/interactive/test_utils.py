@@ -3329,12 +3329,17 @@ def test_tool_window_reload_unavailable_reason_falls_back_after_callback_error(
         lambda _parent, reason: unavailable_reasons.append(reason),
     )
 
-    tool._set_managed_source_reload(
-        lambda: True,
-        lambda: False,
-        lambda: "custom reason",
-    )
-    assert tool._source_reload_unavailable_reason() == "custom reason"
+    checked = []
+
+    def unavailable():
+        checked.append(True)
+        return False
+
+    tool._set_managed_source_reload(lambda: True, unavailable, lambda: "custom reason")
+    assert not checked
+    tool._tool_file_menu.aboutToShow.emit()
+    assert checked == [True]
+    assert tool.reload_data_action.toolTip() == "custom reason"
     assert tool.reload_data_action.isVisible()
     assert tool.reload_data_action.isEnabled()
     tool._set_managed_source_reload(lambda: True, lambda: False)
@@ -4758,8 +4763,6 @@ def test_tool_results_require_one_complete_calculation(qtbot) -> None:
     with pytest.raises(TypeError, match="DataArray"):
         tool._graph_preview()
     tool.deviation = data.std("y")
-    with pytest.raises(ValueError, match="output_id"):
-        tool._launch_output_imagetool(data, output_id="pair.std")
     with (
         tool._save_tool_data_reference_context(graph_results=frozenset({"mean"})),
         pytest.raises(ValueError, match="workspace checkpoints"),
@@ -8295,167 +8298,64 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
     assert _ImageToolWrapperItemModel._decode_mime(QtCore.QMimeData()) is None
 
 
-def test_tool_window_launch_paths_keep_declared_outputs_and_unbound_windows_separate(
-    qtbot, monkeypatch
-) -> None:
-
-    class _DummyState(pydantic.BaseModel):
-        value: int = 0
-
-    class _DummyTool(erlab.interactive.utils.ToolWindow[_DummyState]):
-        StateModel = _DummyState
-        tool_name = "dummy"
-        COPY_PROVENANCE: typing.ClassVar = (
-            erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                start_label="Start from current dummy input data",
-                label_method="_result_output_label",
-                expression_method="_result_output_expression",
-                assign="result",
-            )
-        )
-
-        class Output(enum.StrEnum):
-            RESULT = "dummy.result"
-
+def test_tool_window_reuses_only_declared_standalone_outputs(qtbot) -> None:
+    class _Tool(_PersistentTool):
         IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
-            Output.RESULT: erlab.interactive.utils.ToolImageOutputDefinition(
-                data_method="_result_output_data",
+            "tool.result": erlab.interactive.utils.ToolImageOutputDefinition(
+                data_method="_result",
                 provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                    start_label="Start from current dummy input data",
-                    label_method="_result_output_label",
-                    expression_method="_result_output_expression",
+                    start_label="Start with data",
+                    label_method="_label",
+                    expression_method="_expression",
                     assign="result",
                 ),
             )
         }
 
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__()
-            self._data = data
+        def _result(self):
+            return self.tool_data + 1
 
-        @property
-        def tool_status(self) -> _DummyState:
-            return _DummyState()
+        def _label(self, **kwargs):
+            return "Increment"
 
-        @tool_status.setter
-        def tool_status(self, status: _DummyState) -> None:
-            del status
+        def _expression(self, **kwargs):
+            return "data + 1"
 
-        @property
-        def tool_data(self) -> xr.DataArray:
-            return self._data
-
-        def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-            self._data = inputs["data"]
-
-        def _result_output_data(self) -> xr.DataArray:
-            return self._data + 1
-
-        def _result_output_label(
-            self,
-            *,
-            primary_input: str | None = None,
-            data: xr.DataArray | None = None,
-        ) -> str:
-            return "Compute dummy output"
-
-        def _result_output_expression(
-            self,
-            *,
-            primary_input: str | None = None,
-            data: xr.DataArray | None = None,
-        ) -> str:
-            del data
-            return f"{primary_input or 'data'} + 1"
-
-    tool = _DummyTool(xr.DataArray(np.arange(4.0), dims=("x",), name="data"))
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"), name="data")
+    tool = _Tool(data)
     qtbot.addWidget(tool)
+    live = tool._launch_output_imagetool(output_id="tool.result")
+    qtbot.addWidget(live)
+    xr.testing.assert_identical(live.slicer_area._data, data + 1)
+    assert live.provenance_spec == tool.output_imagetool_provenance(
+        "tool.result", data + 1
+    )
 
-    calls: list[dict[str, object]] = []
-
-    def _open_stub(
-        data: xr.DataArray,
-        *,
-        output_id: str | None,
-        provenance_spec: object,
-        prompt_on_reuse: bool,
-    ) -> None:
-        calls.append(
-            {
-                "data": data.copy(deep=True),
-                "output_id": output_id,
-                "provenance_spec": provenance_spec,
-                "prompt_on_reuse": prompt_on_reuse,
-            }
-        )
-
-    monkeypatch.setattr(tool, "_open_output_imagetool", _open_stub)
-
-    live_data = tool.output_imagetool_data(_DummyTool.Output.RESULT)
-    assert live_data is not None
-    tool._launch_output_imagetool(live_data, output_id=_DummyTool.Output.RESULT)
-
-    detached_data = tool.tool_data * 2
     detached_spec = script(
-        ScriptCodeOperation(
-            label="Compute detached dummy output",
-            code="result = data * 2",
-        ),
-        start_label="Start from current dummy input data",
+        ScriptCodeOperation(label="Double", code="result = data * 2"),
+        start_label="Start with data",
         active_name="result",
     )
-    tool._launch_detached_output_imagetool(
-        detached_data,
-        provenance_spec=detached_spec,
+    detached = tool._launch_detached_output_imagetool(
+        data * 2, provenance_spec=detached_spec
     )
-
-    assert len(calls) == 2
-    xr.testing.assert_identical(
-        typing.cast("xr.DataArray", calls[0]["data"]),
-        live_data,
+    qtbot.addWidget(detached)
+    tool.update_inputs({"data": data + 2})
+    assert (
+        tool._launch_output_imagetool(tool._result(), output_id="tool.result") is live
     )
-    assert calls[0]["output_id"] == _DummyTool.Output.RESULT.value
-    assert calls[0]["prompt_on_reuse"] is True
-    assert calls[0]["provenance_spec"] is not None
-
-    xr.testing.assert_identical(
-        typing.cast("xr.DataArray", calls[1]["data"]),
-        detached_data,
-    )
-    assert calls[1]["output_id"] is None
-    assert calls[1]["prompt_on_reuse"] is False
-    assert calls[1]["provenance_spec"] is detached_spec
+    xr.testing.assert_identical(live.slicer_area._data, data + 3)
+    xr.testing.assert_identical(detached.slicer_area._data, data * 2)
+    assert detached.provenance_spec == detached_spec
+    second = tool._launch_detached_output_imagetool(data)
+    qtbot.addWidget(second)
+    assert second is not detached
+    assert second.provenance_spec is None
 
 
 def test_tool_window_managed_detached_output_preserves_provenance(
     qtbot, manager_context
 ) -> None:
-    class _DummyState(pydantic.BaseModel):
-        value: int = 0
-
-    class _DummyTool(erlab.interactive.utils.ToolWindow[_DummyState]):
-        StateModel = _DummyState
-        tool_name = "dummy"
-
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__()
-            self._data = data
-
-        @property
-        def tool_status(self) -> _DummyState:
-            return _DummyState()
-
-        @tool_status.setter
-        def tool_status(self, status: _DummyState) -> None:
-            del status
-
-        @property
-        def tool_data(self) -> xr.DataArray:
-            return self._data
-
-        def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-            self._data = inputs["data"]
-
     root_data = xr.DataArray(np.arange(4.0).reshape(2, 2), dims=("x", "y"))
     output_data = xr.DataArray(np.arange(3.0), dims=("x",), name="detached")
     detached_spec = script(
@@ -8474,7 +8374,7 @@ def test_tool_window_managed_detached_output_preserves_provenance(
         erlab.interactive.itool(root_data, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
-        tool = _DummyTool(root_data)
+        tool = _PersistentTool(root_data)
         tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
         child_uid = manager.add_childtool(
             tool,
@@ -8498,49 +8398,6 @@ def test_tool_window_managed_detached_output_preserves_provenance(
         xr.testing.assert_identical(
             manager.get_imagetool(1).slicer_area._data, output_data
         )
-
-
-def test_tool_window_unbound_launches_open_distinct_windows(qtbot) -> None:
-    class _DummyState(pydantic.BaseModel):
-        value: int = 0
-
-    class _DummyTool(erlab.interactive.utils.ToolWindow[_DummyState]):
-        StateModel = _DummyState
-        tool_name = "dummy"
-
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__()
-            self._data = data
-
-        @property
-        def tool_status(self) -> _DummyState:
-            return _DummyState()
-
-        @tool_status.setter
-        def tool_status(self, status: _DummyState) -> None:
-            del status
-
-        @property
-        def tool_data(self) -> xr.DataArray:
-            return self._data
-
-        def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-            self._data = inputs["data"]
-
-    tool = _DummyTool(xr.DataArray(np.arange(4.0), dims=("x",), name="data"))
-    qtbot.addWidget(tool)
-
-    first = tool._launch_detached_output_imagetool(tool.tool_data)
-    second = tool._launch_detached_output_imagetool(tool.tool_data + 10)
-
-    assert isinstance(first, erlab.interactive.imagetool.ImageTool)
-    assert isinstance(second, erlab.interactive.imagetool.ImageTool)
-    assert first is not second
-    xr.testing.assert_identical(first.slicer_area._data, tool.tool_data)
-    xr.testing.assert_identical(second.slicer_area._data, tool.tool_data + 10)
-
-    first.close()
-    second.close()
 
 
 class _StateOnlyWindow(

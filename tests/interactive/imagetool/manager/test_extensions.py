@@ -7545,21 +7545,12 @@ def test_catalog_change_refreshes_visible_extension_consumers(
         test_patch.setattr(controller, "_populate_menu", lambda: calls.append("menu"))
         explorer = Explorer(manager)
         manager._standalone_app_windows["explorer"] = explorer
-        tool = types.SimpleNamespace(
-            _refresh_reload_data_action=lambda: calls.append("tool")
-        )
-        manager._tool_graph.nodes["extension-test-tool"] = types.SimpleNamespace(
-            tool_window=tool
-        )
         test_patch.setattr(manager, "_update_actions", lambda: calls.append("actions"))
         test_patch.setattr(manager, "_update_info", lambda: calls.append("details"))
 
-        try:
-            controller._catalog_changed(controller.catalog.model)
-        finally:
-            manager._tool_graph.nodes.pop("extension-test-tool")
+        controller._catalog_changed(controller.catalog.model)
 
-    assert calls == ["menu", "explorer", "actions", "details", "tool"]
+    assert calls == ["menu", "explorer", "actions", "details"]
 
 
 def test_workspace_resolution_distinguishes_missing_exact_sources(

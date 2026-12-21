@@ -51,6 +51,7 @@ from erlab.interactive.imagetool.manager._revisions import (
 )
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
+    copy_full_code_for_uid,
     select_child_tool,
     select_tools,
     trigger_menu_action,
@@ -92,7 +93,6 @@ def test_workspace_dependency_rebase_updates_tool_data_references() -> None:
     class _PendingNode:
         tool_window = None
         pending_workspace_payload_kind = "tool"
-        provenance_spec = None
 
         def __init__(self) -> None:
             self.attrs = {
@@ -109,7 +109,7 @@ def test_workspace_dependency_rebase_updates_tool_data_references() -> None:
             return dict(self.attrs)
 
         @property
-        def tool_script_inputs(self) -> tuple[ScriptInput, ...]:
+        def dependency_inputs(self) -> tuple[ScriptInput, ...]:
             return tuple(
                 ScriptInput.model_validate(item)
                 for item in json.loads(
@@ -137,14 +137,13 @@ def test_workspace_dependency_rebase_updates_tool_data_references() -> None:
 
     class _LiveNode:
         pending_workspace_payload_kind = None
-        provenance_spec = None
 
         def __init__(self) -> None:
             self.tool_window = _LiveTool()
             self._workspace_tool_data_references = references
 
         @property
-        def tool_script_inputs(self):
+        def dependency_inputs(self):
             return self.tool_window.script_inputs
 
         def _set_workspace_tool_data_references(self, updated) -> None:
@@ -161,7 +160,7 @@ def test_workspace_dependency_rebase_updates_tool_data_references() -> None:
 
     controller._rebase_node_dependency_refs(nodes, {saved_uid: actual_uid})
 
-    assert pending_node.tool_script_inputs[0].node_uid == actual_uid
+    assert pending_node.dependency_inputs[0].node_uid == actual_uid
     assert pending_node.attrs[_persistence_constants.TOOL_PRIMARY_INPUT_ATTR] == "data"
     pending_references = json.loads(
         pending_node.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR]
@@ -2275,7 +2274,14 @@ def test_hidden_filtered_workspace_input_keeps_both_revisions(
         assert node.imagetool is None
         assert node.uid in manager._operations.graph
         assert node.derivation_display_rows
-        assert node._derivation_replay_graph() is not None
+        monkeypatch.setattr(
+            manager._details_panel, "_checkpoint_name", lambda *_: "raw_scan"
+        )
+        code = copy_full_code_for_uid(monkeypatch, manager, node.uid)
+        replay = _exec_generated_code(code, {"raw_scan": values})
+        xr.testing.assert_identical(
+            replay[manager._operations.output_name(node.uid)], expected_display
+        )
         manager._lineage_controller._propagate_source_change_from_uid(node.uid)
         assert node.imagetool is None
         graph = manager._operations.graph

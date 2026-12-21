@@ -4525,8 +4525,12 @@ def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tm
             assert graph.is_stale(uid)
             xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
             _assert_transform_copy(manager, output, "result", expected, monkeypatch)
-        graph.refresh(uid)
+        with xr.set_options(keep_attrs=True):
+            graph.refresh(uid)
         preview = graph.current_revision(editor_id)
+        assert (
+            graph.revision(preview).producer.execution.as_dict()["keep_attrs"] is False
+        )
         assert manager._provenance_revisions.get(preview).provenance_spec is None
         assert output.source_state == "fresh"
         expected = editor.result.T.copy(deep=True)
@@ -4545,6 +4549,95 @@ def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tm
         restored = manager.get_childtool(editor_id)
         xr.testing.assert_identical(restored.result.T, expected)
         assert manager._child_node(uid).source_state == "fresh"
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_derivative_editor_refresh_uses_recorded_calculation(
+    manager_context, auto, qtbot, monkeypatch
+):
+    scan = xr.DataArray(
+        np.arange(80.0).reshape(8, 10) ** 3,
+        dims=("x", "y"),
+        attrs={"sample": "A"},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        parent.slicer_area.main_image.open_in_dtool()
+        (editor_id,) = parent._childtool_indices
+        editor = manager.get_childtool(editor_id)
+        with xr.set_options(keep_attrs=False):
+            editor.tab_widget.setCurrentIndex(4)
+        editor._set_source_auto_update(auto)
+        graph = manager._operations.graph
+        previous = graph.current_revision(editor_id)
+        accepted = graph.revision(previous).producer
+        expected = editor.processed_data.copy(deep=True) * 2
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Refresh read the derivative calculation from the controls")
+
+        monkeypatch.setattr(editor, "_derivative_operation", unexpected)
+        monkeypatch.setattr(editor, "_preprocess_operations", unexpected)
+        monkeypatch.setattr(editor, "_graph_preview", unexpected)
+        with xr.set_options(keep_attrs=True):
+            parent.slicer_area.replace_source_data(scan * 2)
+            if not auto:
+                qtbot.waitUntil(lambda: editor.source_state == "stale")
+                assert manager._lineage_controller._refresh_source_chain_to_uid(
+                    editor_id
+                )
+            qtbot.waitUntil(lambda: graph.current_revision(editor_id) != previous)
+        refreshed = graph.revision(graph.current_revision(editor_id)).producer
+        assert refreshed.execution == accepted.execution
+        assert refreshed.operation == accepted.operation
+        assert refreshed.inputs != accepted.inputs
+        assert editor.source_state == "fresh"
+        with accepted.execution.scope():
+            expected = accepted.operation.apply(expected)
+        xr.testing.assert_identical(editor.result, expected)
+
+
+def test_derivative_editor_reload_from_recorded_file(manager_context, tmp_path):
+    from erlab.interactive.derivative import DerivativeTool
+
+    scan = xr.DataArray(
+        np.arange(80.0).reshape(8, 10) ** 3, dims=("x", "y"), name="scan"
+    )
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = _manager_replay_file_spec(path)
+        key = manager._provenance_revisions.add(scan, source, source_owner_uid="closed")
+        editor = DerivativeTool(scan)
+        editor.set_script_inputs(
+            [
+                ScriptInput(
+                    name="data",
+                    node_uid="closed",
+                    revision_id=key,
+                    provenance_spec=source,
+                )
+            ],
+            primary_input="data",
+        )
+        uid = manager._actions_controller._register_childtool(editor, 0, show=False)
+        with xr.set_options(keep_attrs=False):
+            editor.tab_widget.setCurrentIndex(4)
+        graph = manager._operations.graph
+        accepted = graph.revision(graph.current_revision(uid)).producer
+        (scan * 2).to_netcdf(path, engine="h5netcdf")
+        graph.set_checkpoint_stale(uid, stale=True)
+        graph.refresh(uid)
+        xr.testing.assert_identical(editor.data, scan)
+        with xr.set_options(keep_attrs=True):
+            assert manager._child_node(uid).reload_source_data()
+        refreshed = graph.revision(graph.current_revision(uid)).producer
+        assert refreshed.execution == accepted.execution
+        assert refreshed.inputs != accepted.inputs
+        xr.testing.assert_identical(editor.data, scan * 2)
 
 
 @pytest.mark.parametrize("failure", ["evaluate", "install"])
@@ -4604,6 +4697,12 @@ def test_derivative_preview_survives_downstream_refresh_failure(
         manager._flush_idle_work(force=True)
         assert all(graph.is_stale(row.uid) for row in rows)
         before = state()
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Refresh read the derivative calculation from the controls")
+
+        monkeypatch.setattr(editor, "_derivative_operation", unexpected)
+        monkeypatch.setattr(editor, "_preprocess_operations", unexpected)
         if failure == "install":
             install = selected.replace_with_detached_data
 

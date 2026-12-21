@@ -2409,8 +2409,11 @@ def test_manager_generation_save_preserves_pending_figure_snapshot(
         assert source_node.imagetool is not None
         assert figure_node.pending_workspace_tool_payload is not None
 
+        assert manager.dependency_status_for_uid(figure_uid) == "current"
         source_node.slicer_area.transpose_main_image()
         assert source_node.data_for_role("displayed").dims == ("eV", "kx")
+        assert manager.dependency_status_for_uid(figure_uid) == "changed"
+        assert figure_node.tool_window is None
 
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
         rewritten_figure = workspace_arrays._read_workspace_dataset_group_h5py(

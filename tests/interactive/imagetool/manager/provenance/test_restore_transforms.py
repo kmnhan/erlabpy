@@ -37,6 +37,7 @@ from erlab.interactive.imagetool.manager import fetch, replace_data
 from erlab.interactive.imagetool.manager._console import ToolNamespace, ToolsNamespace
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
+    copy_full_code_for_uid,
     metadata_derivation_texts,
     metadata_detail_map,
     metadata_items,
@@ -2320,10 +2321,9 @@ def _add_script_with_shared_file(qtbot, manager, path, scan):
 
 @pytest.mark.parametrize("export", ["manager", "standalone", "clipboard"])
 def test_script_reads_shared_recorded_file_once(
-    qtbot, manager_context, tmp_path, export
+    qtbot, manager_context, tmp_path, monkeypatch, export
 ):
     from erlab._provenance._model import parse_tool_provenance_spec
-    from erlab._provenance._replay import emit_replay_code
 
     scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
     path = tmp_path / "scan.nc"
@@ -2331,8 +2331,8 @@ def test_script_reads_shared_recorded_file_once(
         node, spec = _add_script_with_shared_file(qtbot, manager, path, scan)
         assert all(item.provenance_spec is None for item in spec.script_inputs)
         if export == "manager":
-            graph, output = node._derivation_replay_graph()
-            code = emit_replay_code(graph, output_name=output)
+            code = copy_full_code_for_uid(monkeypatch, manager, node.uid)
+            output = spec.active_name
         else:
             if export == "clipboard":
                 select_tools(manager, [node.index])
@@ -2435,10 +2435,9 @@ def test_copy_script_after_file_changes(
 
 
 def test_pasted_script_keeps_both_managers_recorded_files(
-    qtbot, manager_context, tmp_path
+    qtbot, manager_context, tmp_path, monkeypatch
 ):
     from erlab._provenance._model import parse_tool_provenance_spec
-    from erlab._provenance._replay import emit_replay_code
 
     scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
     with manager_context() as sender:
@@ -2462,8 +2461,8 @@ def test_pasted_script_keeps_both_managers_recorded_files(
         )
         expected = target + scan * 2
         xr.testing.assert_equal(node.current_public_data(), expected)
-        graph, output = node._derivation_replay_graph()
-        code = emit_replay_code(graph, output_name=output)
+        code = copy_full_code_for_uid(monkeypatch, receiver, node.uid)
+        output = receiver._operations.output_name(node.uid)
         assert code.count("read_file_version(") == 2
         xr.testing.assert_equal(_exec_generated_code(code, {})[output], expected)
         exported = node.imagetool._portable_provenance(node.provenance_spec)

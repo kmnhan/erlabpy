@@ -1875,8 +1875,6 @@ class _DetailsPanelController:
         native = self._manager._operations.graph
         # A tool may export more than the preview shared by its outputs.
         tool = node.tool_window
-        if tool is not None and tool._COPY_GRAPH_PREVIEW and node.uid not in native:
-            self._manager._operations.observe_preview(node)
         if (
             tool is None or tool._COPY_GRAPH_PREVIEW
         ) and native.has_recorded_derivation(node.uid):

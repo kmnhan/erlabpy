@@ -852,6 +852,7 @@ def rebuild_script_inputs(
     input_store: ReplayStore | None = None,
     cache: dict[str, xr.DataArray] | None = None,
     allow_recorded: bool = True,
+    files: FileReads | None = None,
     extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
     | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
@@ -893,6 +894,7 @@ def rebuild_script_inputs(
         authorize=authorize,
         capture=_capture_input_revision,
         collect_resolved=True,
+        files=files,
         input_store=input_store,
     )
     return (

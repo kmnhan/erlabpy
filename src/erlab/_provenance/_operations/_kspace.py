@@ -29,6 +29,8 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._kspace_conversion import KspaceConversionEdit
+
 
 class KspaceConfigurationOperation(CallOperation):
     op: typing.Literal["kspace_configuration"] = "kspace_configuration"
@@ -141,6 +143,12 @@ class KspaceConvertOperation(CallOperation):
     method: str = "linear"
     silent: bool = True
     jacobian: bool = False
+
+    @classmethod
+    def tool_edit_type(cls) -> type[KspaceConversionEdit]:
+        from erlab._provenance._kspace_conversion import KspaceConversionEdit
+
+        return KspaceConversionEdit
 
     @property
     def kwargs(self) -> dict[str, typing.Any]:

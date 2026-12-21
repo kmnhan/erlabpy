@@ -49,7 +49,7 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive.utils
-from erlab.interactive.imagetool import _kspace_conversion
+from erlab._provenance import _kspace_conversion
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable

@@ -4845,17 +4845,14 @@ def test_manager_metadata_uses_streamlined_child_derivation(
         assert len(displayed_spec.script_inputs) == 1
         assert displayed_spec.script_inputs[0].node_uid == parent_node.uid
 
-        start_item, input_item = metadata_items(manager.metadata_derivation_list)[:2]
-        start_row = start_item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE)
-        input_row = input_item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE)
-        assert isinstance(start_row, _ProvenanceDisplayRow)
-        assert isinstance(input_row, _ProvenanceDisplayRow)
-        assert start_row.replay_ref is not None
-        assert start_row.replay_ref.kind == "start"
-        assert input_row.replay_ref is not None
-        assert input_row.replay_ref.kind == "script_input"
-        assert input_row.replay_ref.script_input_index == 0
-        assert input_row.script_input_path == ()
+        rows = [
+            item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE)
+            for item in metadata_items(manager.metadata_derivation_list)
+        ]
+        graph = manager._operations.graph
+        assert rows[0].replay_ref.kind == "start"
+        assert rows[-1].block_revision == graph.source_revision(child_uid)
+        assert all(row.replay_ref.kind == "operation" for row in rows[1:])
 
         monkeypatch.setattr(
             type(parent_node),
@@ -6042,19 +6039,22 @@ def test_manager_fit2d_output_itools_use_distinct_output_ids(
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-        itool(fit_input, manager=True)
+        from erlab._provenance._operations import ArithmeticOperation
+
+        itool(fit_input - 1, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-        parent_tool = manager.get_imagetool(0)
-        parent_tool.set_provenance_spec(
-            script(
-                ScriptCodeOperation(
-                    label="Prepare parent data",
-                    code="prepared_parent = decay_data + 1",
-                ),
-                start_label="Start from test data",
-                active_name="prepared_parent",
-            )
+        parent = manager._node_for_target(0)
+        manager._operations.append_operations(
+            parent.uid, (ArithmeticOperation.from_scalar("+", 1),), input_role="source"
         )
+
+        def checkpoint(key, _reserved):
+            xr.testing.assert_identical(
+                manager._operations.graph.data(key), fit_input - 1
+            )
+            return "decay_data"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
 
         model = erlab.analysis.fit.models.PolynomialModel(degree=1)
         child_uid, child = make_fit2d_child(manager, 0, model)
@@ -6065,15 +6065,9 @@ def test_manager_fit2d_output_itools_use_distinct_output_ids(
         )
 
         first_param_name, second_param_name = list(child._params.keys())[:2]
-        params_full = []
-        for index in range(len(child._params_full)):
-            params = child._params.copy()
-            params[first_param_name].set(value=1.0 + index)
-            params[first_param_name].stderr = 0.01 + index
-            params[second_param_name].set(value=10.0 + index)
-            params[second_param_name].stderr = 0.1 + index
-            params_full.append(params)
-        _seed_fit2d_param_results(child, params_full)
+        child.y_index_spin.setValue(child.y_min_spin.value())
+        child._run_fit_2d("up")
+        qtbot.wait_until(lambda: not child._fit_2d_sequence_active(), timeout=10000)
 
         first_param_index = child.param_plot_combo.findText(first_param_name)
         second_param_index = child.param_plot_combo.findText(second_param_name)
@@ -6133,7 +6127,7 @@ def test_manager_fit2d_output_itools_use_distinct_output_ids(
             child._param_plot_dataarray(first_param_name, stderr=True),
         )
         child.param_plot_combo.setCurrentIndex(second_param_index)
-        assert first_values_node._update_from_parent_source()
+        assert manager._operations.update(first_values_uid)
         xr.testing.assert_identical(fetch(first_values_uid), first_values)
         assert not fetch(first_values_uid).identical(second_values)
 
@@ -6158,26 +6152,14 @@ def test_manager_fit2d_output_itools_use_distinct_output_ids(
         assert includes_parent_offset(second_values_code)
         assert includes_parent_offset(stderr_code)
 
-        # The saved parent expression adds one to each sample before fitting.
-        fitted = (fit_input + 1).xlm.modelfit(
-            "t", model=model, params=model.make_params()
-        )
-        for code, name, suffix, values in (
-            (values_code, first_param_name, "values", fitted.modelfit_coefficients),
-            (
-                second_values_code,
-                second_param_name,
-                "values",
-                fitted.modelfit_coefficients,
-            ),
-            (stderr_code, first_param_name, "stderr", fitted.modelfit_stderr),
+        for code, uid in (
+            (values_code, first_values_uid),
+            (second_values_code, second_values_uid),
+            (stderr_code, stderr_uid),
         ):
-            namespace = _exec_generated_code(
-                code, {"decay_data": fit_input.copy(deep=True)}
-            )
-            generated = namespace[f"parameter_{suffix}"]
-            assert generated.name == f"{name}_{suffix}"
-            xr.testing.assert_allclose(generated, values.sel(param=name, drop=True))
+            namespace = _exec_generated_code(code, {"decay_data": fit_input - 1})
+            generated = namespace[manager._operations.output_name(uid)]
+            xr.testing.assert_allclose(generated, fetch(uid))
 
 
 def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
@@ -6218,7 +6200,7 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
         child.param_plot_combo.setCurrentText("c0")
         child.y_min_spin.setValue(1)
         for node in (values_node, errors_node):
-            assert node._update_from_parent_source()
+            assert manager._operations.update(node.uid)
             assert node.source_state == "fresh"
         np.testing.assert_array_equal(fetch(values_uid).y, [1, 2])
         np.testing.assert_allclose(fetch(values_uid), [2.0, 3.0])
@@ -6228,23 +6210,24 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
         child._result_ds_full = [None for _ in child._result_ds_full]
         child._last_result_ds = None
         child._update_param_plot_options()
-        child._update_param_plot()
+        child._notify_data_changed()
         for node, output_id in zip((values_node, errors_node), output_ids, strict=True):
             output = child.output_imagetool_data(output_id)
             assert output is not None
             np.testing.assert_array_equal(output.y, [1, 2])
             assert np.isnan(output).all()
-            assert node._update_from_parent_source()
+            assert manager._operations.update(node.uid)
             assert node.source_state == "fresh"
             assert np.isnan(fetch(node.uid)).all()
 
         child.set_model(erlab.analysis.fit.models.PolynomialModel(degree=0))
         for node in (values_node, errors_node):
-            assert not node._update_from_parent_source()
-            assert node.source_state == "unavailable"
+            with pytest.raises(ValueError, match="no parameter"):
+                manager._operations.graph.refresh(node.uid)
+            assert manager._operations.graph.is_stale(node.uid)
         child.set_model(erlab.analysis.fit.models.PolynomialModel(degree=2))
         for node in (values_node, errors_node):
-            assert node._update_from_parent_source()
+            assert manager._operations.update(node.uid)
             assert node.source_state == "fresh"
             assert np.isnan(fetch(node.uid)).all()
 
@@ -6256,9 +6239,8 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
             parameters.append(params)
         _seed_fit2d_param_results(child, parameters)
         child.param_plot_combo.setCurrentText("c0")
-        child._notify_data_changed()
         for node in (values_node, errors_node):
-            assert node._update_from_parent_source()
+            assert manager._operations.update(node.uid)
             assert node.source_state == "fresh"
         np.testing.assert_array_equal(fetch(values_uid).y, [1, 2])
         np.testing.assert_allclose(fetch(values_uid), [6.0, 7.0])
@@ -6457,61 +6439,31 @@ def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
 
 
 def test_manager_output_refresh_updates_stale_parent_source(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
+    qtbot, manager_context, monkeypatch
 ) -> None:
-
-    class _OutputToolState(pydantic.BaseModel):
-        value: int = 0
-
-    class _OutputTool(erlab.interactive.utils.ToolWindow[_OutputToolState]):
-        StateModel = _OutputToolState
-        tool_name = "output-dummy"
-
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__()
-            self._data = data
-            self._status = _OutputToolState()
-            self.refreshed_inputs: list[xr.DataArray] = []
-            self.set_script_inputs(
-                (ScriptInput(name="data", data_role="source"),),
-                primary_input="data",
+    # The 3.30 contributor guide passes the array to the launcher. This
+    # extension supplies a Python expression and has no native calculation.
+    class _OutputTool(_ManagedUnaryTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "out": erlab.interactive.utils.ToolImageOutputDefinition(
+                data_method="_output",
+                provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
+                    start_label="Start from parent",
+                    label="Use output",
+                    expression_method="_expression",
+                    assign="result",
+                ),
             )
+        }
 
-        @property
-        def tool_status(self) -> _OutputToolState:
-            return self._status
+        def _expression(self, *, primary_input, data):
+            return f"{primary_input} + 10"
 
-        @tool_status.setter
-        def tool_status(self, status: _OutputToolState) -> None:
-            self._status = status
+        def _output(self):
+            return self.tool_data + 10.0
 
-        @property
-        def tool_data(self) -> xr.DataArray:
-            return self._data
-
-        def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
-            self.refreshed_inputs.append(inputs["data"])
-            self._data = inputs["data"]
-            return True
-
-        def output_imagetool_data(
-            self, output_id: str | enum.Enum
-        ) -> xr.DataArray | None:
-            assert output_id == "out"
-            return self._data + 10.0
-
-        def output_imagetool_provenance(
-            self, output_id: str | enum.Enum, data: xr.DataArray
-        ) -> ToolProvenanceSpec | None:
-            assert output_id == "out"
-            return script(
-                ScriptCodeOperation(label="Use output", code="result = data + 10"),
-                start_label="Start from parent",
-                active_name="result",
-            )
+        def open_output(self):
+            return self._launch_output_imagetool(self._output(), output_id="out")
 
     data = xr.DataArray(
         np.arange(12, dtype=float).reshape((3, 4)),
@@ -6535,17 +6487,14 @@ def test_manager_output_refresh_updates_stale_parent_source(
             show=False,
         )
 
-        initial_output = typing.cast("xr.DataArray", child.output_imagetool_data("out"))
-        output_tool = itool(initial_output, manager=False, execute=False)
-        assert isinstance(output_tool, erlab.interactive.imagetool.ImageTool)
-        output_uid = manager.add_imagetool_child(
-            output_tool,
-            child_uid,
-            show=False,
-            provenance_spec=child.output_imagetool_provenance("out", initial_output),
-            source_state="fresh",
-            output_id="out",
+        initial_output = child._output()
+        output_tool = child.open_output()
+        output_uid = manager._node_uid_from_window(output_tool)
+        assert output_uid is not None
+        monkeypatch.setattr(
+            child, "_prompt_existing_output_imagetool", lambda: "update"
         )
+        assert child.open_output() is output_tool
 
         child_node = manager._child_node(child_uid)
         output_node = manager._child_node(output_uid)
@@ -6561,10 +6510,31 @@ def test_manager_output_refresh_updates_stale_parent_source(
         assert (
             manager._lineage_controller._refresh_source_chain_to_uid(output_uid) is True
         )
-        assert child.refreshed_inputs
+        assert child.update_calls == 1
         assert child.source_state == "fresh"
         assert output_node.source_state == "fresh"
         xr.testing.assert_identical(fetch(output_uid), updated + 10.0)
+
+        def edit_during_prompt():
+            manager._operations.submit(
+                TransposeOperation(),
+                {"data": Follow(manager._node_for_target(0).uid)},
+                placement="replace",
+                destination=output_uid,
+                make_window=lambda data: itool(data, manager=False, execute=False),
+                output_name="transposed",
+            )
+            return "update"
+
+        errors = []
+        monkeypatch.setattr(
+            child, "_prompt_existing_output_imagetool", edit_during_prompt
+        )
+        monkeypatch.setattr(child, "_show_output_error", errors.append)
+        assert child.open_output() is None
+        assert len(errors) == 1
+        assert manager._operations.graph.has_recipe(output_uid)
+        xr.testing.assert_identical(fetch(output_uid), updated.T)
 
 
 def test_manager_fit2d_unbound_output_itool_creates_independent_top_level_windows(
@@ -7592,9 +7562,8 @@ def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatc
         )
     # The matching live edge comes after a pinned edge to the same producer.
     node = types.SimpleNamespace(
-        is_imagetool=False,
         provenance_revision=0,
-        tool_script_inputs=(
+        dependency_inputs=(
             link("pinned", revision, follow_source=False),
             link("data", revision, node_uid="closed"),
         ),
@@ -7708,12 +7677,19 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
 
 
 def _replay_node_history(node, inputs):
-    from erlab._provenance._replay import emit_replay_code
-
-    graph, output_name = node._derivation_replay_graph()
-    return _exec_generated_code(
-        emit_replay_code(graph, output_name=output_name), inputs
-    )
+    manager = node.manager
+    names = iter(inputs)
+    copied = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        patch.setattr(manager, "_prompt_replay_input_name", lambda _: next(names, None))
+        patch.setattr(
+            manager._details_panel, "_checkpoint_name", lambda *_: next(names, None)
+        )
+        manager._set_metadata_node(node)
+        manager._metadata_copy_full_action.trigger()
+    (code,) = copied
+    return _exec_generated_code(code, inputs)
 
 
 @pytest.mark.parametrize("resolved", [False, True])
@@ -9281,13 +9257,34 @@ def test_managed_submission_uses_shift_source_roles_and_explicit_destination(
         xr.testing.assert_identical(graph.data(graph.refresh(uid)), expected)
 
 
-@pytest.mark.parametrize("is_imagetool", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
+def test_dependency_index_reads_editor_inputs_without_generating_code(
+    manager_context, monkeypatch, bound
+):
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        tool = _ManagedUnaryTool(data)
+        if bound:
+            uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        else:
+            uid = manager._actions_controller._register_childtool(tool, 0, show=False)
+
+        monkeypatch.setattr(
+            tool,
+            "current_provenance_spec",
+            lambda **_: pytest.fail("The input index asked the editor for code"),
+        )
+        tracker = manager._dependency_tracker
+        tracker.invalidate_uid(uid)
+        expected = (manager._node_for_target(0).uid,) if bound else ()
+        assert tracker.source_uids(uid) == expected
+
+
 @pytest.mark.parametrize(
     "binding", ["live", "revision", "fallback", "following_revision"]
 )
-def test_dependency_tracker_uses_one_input_resolution_path(
-    is_imagetool: bool, binding: str
-) -> None:
+def test_dependency_tracker_uses_one_input_resolution_path(binding: str) -> None:
     recorded_revision = "old"
     nested = ScriptInput(
         name="nested", node_uid="fallback", node_snapshot_token=recorded_revision
@@ -9309,10 +9306,7 @@ def test_dependency_tracker_uses_one_input_resolution_path(
         start_label="Use input", active_name="result", script_inputs=(source,)
     )
     node = types.SimpleNamespace(
-        is_imagetool=is_imagetool,
-        provenance_spec=spec,
-        tool_script_inputs=() if is_imagetool else (source,),
-        provenance_revision=0,
+        dependency_inputs=spec.replay_inputs, provenance_revision=0
     )
     graph = types.SimpleNamespace(nodes={"owner": node})
     native = ProvenanceGraph()

@@ -695,6 +695,7 @@ def _check_graph_workflows(tmp_path):
     test_coordinate_selection_and_fit_storage_without_a_window()
     test_recorded_code_preserves_each_steps_settings()
     _check_saved_operations()
+    _check_tool_operations()
     _check_saved_file_call(tmp_path)
 
 
@@ -1517,6 +1518,284 @@ def test_unrelated_publication_during_calculation_is_allowed(graph):
     )
 
 
+def test_reverting_a_recipe_preserves_other_reasons_to_refresh(graph):
+    from erlab._provenance import Pin
+
+    graph.add_source("scan", xr.DataArray(2))
+    other = graph.add_source("other", xr.DataArray(2))
+    with xr.set_options(keep_attrs=True):
+        original = Recipe.bind(Scale(2), Follow("scan"))
+        source_role = Recipe.bind(Scale(2), Follow("scan", "source"))
+        different_input = Recipe.bind(Scale(2), Pin(other))
+    with xr.set_options(keep_attrs=False):
+        different_execution = Recipe.bind(Scale(2), Follow("scan"))
+    graph.derive("cut", original)
+    result = graph.derive("result", Recipe.bind(Scale(3), Follow("cut")))
+
+    for changed in (source_role, different_input, different_execution):
+        graph.set_recipe("cut", changed)
+        assert graph.is_stale("cut")
+        assert graph.is_stale("result")
+        graph.set_recipe("cut", original)
+        assert not graph.is_stale("cut")
+        assert not graph.is_stale("result")
+        assert graph.current_revision("result") == result
+
+    graph.set_checkpoint_stale("scan", stale=True)
+    graph.set_recipe("cut", original)
+    assert graph.is_stale("result")
+    graph.set_checkpoint_stale("scan", stale=False)
+    assert not graph.is_stale("result")
+
+
+@pytest.mark.parametrize("action", ["clear_filter", "delete_filter", "revert_step"])
+def test_reverting_an_input_reconciles_only_affected_followers(graph, action):
+    from erlab._provenance import HistoryChange
+
+    graph.add_source("raw", xr.DataArray(1))
+    scan = graph.derive("scan", Recipe.bind(Scale(3), Follow("raw")))
+    graph.add_source("grid", xr.DataArray(2))
+    first = graph.derive("cut", Recipe.bind(Scale(2), Follow("scan")))
+    last = graph.derive("result", Recipe.bind(Scale(3), Follow("cut")))
+    graph.derive("other", Recipe.bind(Add(), Follow("cut"), other=Follow("grid")))
+
+    if action == "revert_step":
+        graph.replace("scan", Recipe.bind(Scale(4), Follow("scan")))
+    else:
+        graph.set_display_operation("scan", Scale(4))
+    assert all(graph.is_stale(uid) for uid in ("cut", "result", "other"))
+    graph.set_display_operation("grid", Scale(5))
+    if action == "revert_step":
+        graph.change_history([HistoryChange("scan", scan, "revert")])
+    elif action == "delete_filter":
+        key = graph.display_filter_revision("scan")
+        graph.change_history([HistoryChange("scan", key, "delete")])
+    else:
+        graph.set_display_operation("scan", None)
+    assert graph.current_revision("scan") == scan
+    assert not graph.is_stale("cut")
+    assert not graph.is_stale("result")
+    assert graph.is_stale("other")
+    assert graph.current_revision("cut") == first
+    assert graph.current_revision("result") == last
+    graph.set_display_operation("grid", None)
+    assert not graph.is_stale("other")
+
+
+def _angle_scan():
+    return xr.DataArray(
+        np.arange(1.0, 65.0).reshape(8, 8),
+        dims=("alpha", "eV"),
+        coords={
+            "alpha": np.linspace(-4, 4, 8),
+            "eV": np.linspace(-0.3, 0.3, 8),
+            "beta": 0.0,
+            "hv": 21.2,
+            "xi": 0.0,
+        },
+        attrs={"configuration": 1, "analyzer_work_function": 4.7},
+    )
+
+
+def _conversion(scan, work_function=4.7, *, hv=None, dx=0.02):
+    from erlab._provenance._kspace_conversion import kspace_conversion_operations
+
+    return kspace_conversion_operations(
+        scan,
+        target_configuration=1,
+        work_function=work_function,
+        inner_potential=None,
+        normal_emission=(0.0, 0.0),
+        delta=0.0,
+        bounds={"kx": (-0.08, 0.08)},
+        resolution={"kx": dx},
+        input_coordinates=None if hv is None else {"hv": hv},
+        force_scalars=False,
+    )
+
+
+def _converted(scan, steps):
+    for step in steps:
+        scan = step.apply(scan)
+    return scan
+
+
+def _change_conversion(steps):
+    from erlab._provenance._kspace_conversion import KspaceConversionEdit
+
+    return KspaceConversionEdit.capture(
+        steps, fields=("kspace_work_function", "coord:hv")
+    )
+
+
+@pytest.mark.parametrize("action", ["edit", "submit", "publish", "clear"])
+def test_tool_edits_cannot_replace_operations(graph, action):
+    from erlab._provenance._graph import ToolOutput
+    from erlab._provenance._operations import FillNaOperation, RenameOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    class Replacement:
+        def apply(self, group):
+            return (RenameOperation(name="overwritten"),)
+
+    graph.add_source("editor", xr.DataArray([np.nan, 2.0]))
+    binding = graph.tool_output("editor", "cleaned")
+    graph.derive("result", Recipe.bind(FillNaOperation(value=0.0), binding))
+    before = graph.entry("result")
+    if action == "edit":
+        with pytest.raises(TypeError, match="edit"):
+            graph.update_tool_output(binding, Replacement())
+    elif action == "submit":
+        with pytest.raises(ValueError, match="calculation"):
+            graph.submit_tool_output(
+                "result",
+                binding,
+                ToolOutput((RenameOperation(name="wrong"),)),
+                replace_existing=True,
+            )
+    elif action == "publish":
+        with pytest.raises(ValueError, match="calculation"):
+            graph.adopt_tool_preview(
+                "result",
+                inputs={},
+                operations=(),
+                execution=ExecutionSettings(),
+                preview=("unrelated", xr.DataArray([5.0])),
+                stale=False,
+            )
+    else:
+        with pytest.raises(ValueError, match="calculation"):
+            graph.clear_tool_preview("result")
+    assert graph.entry("result") == before
+    assert not graph.is_stale("result")
+
+
+def test_grid_edit_keeps_the_recorded_order_of_angle_calibration(graph):
+    from erlab._provenance._graph import ToolOutput
+    from erlab._provenance._kspace_conversion import (
+        KspaceConversionEdit,
+        stamp_kspace_conversion_groups,
+    )
+    from erlab._provenance._model import strip_operation_groups
+    from erlab._provenance._operations import AssignScalarCoordOperation
+
+    scan = _angle_scan()
+    normal, convert = strip_operation_groups(_conversion(scan))
+    # A console calculation can change xi after establishing the offsets.
+    xi = AssignScalarCoordOperation(coord_name="xi", value=1.0)
+    steps = stamp_kspace_conversion_groups((normal, xi, convert))
+    graph.add_source("editor", scan)
+    binding = graph.tool_output("editor", "converted")
+    graph.submit_tool_output("view", binding, ToolOutput(steps))
+    edited = _conversion(scan, dx=0.03)
+    graph.update_tool_output(
+        binding, KspaceConversionEdit.capture(edited, fields=("resolution",))
+    )
+    expected = _converted(scan, (normal, xi, edited[-1]))
+    xr.testing.assert_identical(graph.data(graph.refresh("view")), expected)
+
+
+def test_edit_one_momentum_axis_preserves_automatic_sampling():
+    from erlab._provenance._kspace_conversion import KspaceConversionEdit
+
+    # History uses automatic bounds and sampling. The editor has custom values
+    # for both axes and submits only the kx edits.
+    steps = _conversion(_angle_scan())
+    first, final = steps[:-1], steps[-1]
+    original = (*first, final.model_copy(update={"bounds": None, "resolution": None}))
+    editor = (
+        *first,
+        final.model_copy(
+            update={
+                "bounds": {"kx": (-0.09, 0.08), "ky": (-0.12, 0.12)},
+                "resolution": {"kx": 0.04, "ky": 0.01},
+            }
+        ),
+    )
+    bound = KspaceConversionEdit.capture(editor, fields=("bounds",), axis="kx", limit=0)
+    resolution = KspaceConversionEdit.capture(editor, fields=("resolution",), axis="kx")
+    updated = resolution.apply(bound.apply(original))[-1]
+    assert updated.bounds == {"kx": (-0.09, 0.08)}
+    assert updated.resolution == {"kx": 0.04}
+
+
+def test_conversion_edit_cannot_inject_an_unrelated_step(graph):
+    from erlab._provenance._graph import ToolOutput
+    from erlab._provenance._kspace_conversion import KspaceConversionEdit
+    from erlab._provenance._operations import RenameOperation
+
+    scan = _angle_scan()
+    graph.add_source("editor", scan)
+    binding = graph.tool_output("editor", "converted")
+    graph.submit_tool_output("result", binding, ToolOutput(_conversion(scan)))
+    before = graph.entry("result")
+    edit = KspaceConversionEdit({"kspace_work_function": RenameOperation(name="wrong")})
+    with pytest.raises(ValueError, match="conversion"):
+        graph.update_tool_output(binding, edit)
+    assert graph.entry("result") == before
+    assert not graph.is_stale("result")
+
+
+def test_reverting_output_edit_preserves_pending_execution_settings(graph):
+    from erlab._provenance._operations import GoldCorrectionOperation
+    from erlab._provenance._operations._analysis import GoldShiftEdit
+
+    graph.add_source("scan", _angle_scan())
+    graph.add_source(
+        "model",
+        xr.DataArray(
+            [0.05, 0.01],
+            coords={"param": ["c0", "c1"]},
+            attrs={"gold_edge_model": "polynomial"},
+        ),
+    )
+    binding = graph.tool_output("model", "corrected")
+    with xr.set_options(keep_attrs=True):
+        initial = Recipe.bind(GoldCorrectionOperation(), binding, target=Follow("scan"))
+    graph.derive("corrected", initial)
+    with xr.set_options(keep_attrs=False):
+        pending = Recipe.bind(GoldCorrectionOperation(), binding, target=Follow("scan"))
+    graph.set_recipe("corrected", pending)
+    assert graph.is_stale("corrected")
+
+    graph.update_tool_output(binding, GoldShiftEdit(False))
+    graph.update_tool_output(binding, GoldShiftEdit(True))
+    assert graph.entry("corrected").recipe == pending
+    assert graph.is_stale("corrected")
+
+
+def test_reverting_a_tool_edit_cancels_only_obsolete_auto_work():
+    from erlab._provenance._graph import ToolOutput
+
+    callbacks = []
+    graph = ProvenanceGraph(schedule_auto=callbacks.append)
+    raw = _angle_scan()
+    graph.add_source("editor", raw)
+    binding = graph.tool_output("editor", "converted")
+    original = _conversion(raw)
+    changed = _change_conversion(_conversion(raw, 4.1))
+    for name in ("left", "right"):
+        graph.submit_tool_output(name, binding, ToolOutput(original))
+    key = graph.derive(
+        "sum", Recipe.bind(Add(), Follow("left"), other=Follow("right")), auto=True
+    )
+    graph.update_tool_output(binding, changed)
+    assert graph.is_stale("sum")
+    graph.update_tool_output(binding, _change_conversion(original))
+    assert not graph.is_stale("sum")
+    callbacks.pop()()
+    assert graph.current_revision("sum") == key
+    assert not callbacks
+
+    graph.set_checkpoint_stale("editor", stale=True)
+    graph.update_tool_output(binding, changed)
+    graph.set_checkpoint_stale("editor", stale=False)
+    assert graph.is_stale("left")
+    assert graph.is_stale("sum")
+    graph.update_tool_output(binding, _change_conversion(original))
+    assert not graph.is_stale("sum")
+
+
 def test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites():
     callbacks = []
     calls = []
@@ -1691,7 +1970,8 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
         assert not graph.is_stale(uid)
 
 
-def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs():
+@pytest.mark.parametrize("changed", [False, True])
+def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs(changed):
     callbacks = []
     graph = ProvenanceGraph(schedule_auto=callbacks.append)
     graph.add_source("A", xr.DataArray(1))
@@ -1699,7 +1979,8 @@ def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs():
     b = graph.derive("B", Recipe.bind(Scale(2), Follow("A")))
     c = graph.derive("C", Recipe.bind(Add(), Follow("B"), other=Follow("D")), auto=True)
     graph.replace("A", Recipe.bind(Scale(2), Follow("A")))
-    d = graph.replace("D", Recipe.bind(Scale(2), Follow("D")))
+    if changed:
+        d = graph.replace("D", Recipe.bind(Scale(2), Follow("D")))
     callbacks.pop()()
     assert graph.current_revision("C") == c
     assert graph.auto_blockers("C") == {"B"}
@@ -1707,6 +1988,11 @@ def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs():
 
     graph.remove_entry("B")
     assert not graph.auto_blockers("C")
+    if not changed:
+        assert not graph.is_stale("C")
+        assert not callbacks
+        assert graph.current_revision("C") == c
+        return
     callbacks.pop()()
     updated = graph.current_revision("C")
     assert graph.revision(updated).producer.inputs == (("data", b), ("other", d))
@@ -2168,36 +2454,27 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
     check(updated, "updated", ())
 
 
-@pytest.mark.parametrize(("accepted", "pending"), [(3, 2), (2, 3), (1, 3), (3, 1)])
+@pytest.mark.parametrize(("accepted", "pending"), [(3, 2), (2, 3), (2, 4), (4, 2)])
 def test_pending_tool_setup_keeps_displayed_group_and_next_input(
     graph, accepted, pending
 ):
-    from erlab._provenance._model import stamp_operation_group
-    from erlab._provenance._operations import (
-        IselOperation,
-        RenameOperation,
-        ThinOperation,
-    )
+    from erlab._provenance._graph import ToolOutput
 
-    def group(size):
-        steps = (
-            ThinOperation(mode="global", factor=2),
-            IselOperation(kwargs={"x": slice(1, None)}),
-            RenameOperation(name="cut"),
-        )
-        return stamp_operation_group(steps[-size:], kind="selection")
-
-    scan = xr.DataArray(np.arange(12), dims="x")
+    scan = _angle_scan()
+    groups = {
+        2: _conversion(scan),
+        3: _conversion(scan, 4.1),
+        4: _conversion(scan, 4.1, hv=23.0),
+    }
     graph.add_source("editor", scan)
-    binding = graph.tool_output("editor", "cut")
-    first, *rest = group(accepted)
-    graph.submit({"cut": Recipe.bind(first, binding)}, then=_following("cut", *rest))
+    binding = graph.tool_output("editor", "converted")
+    graph.submit_tool_output("cut", binding, ToolOutput(groups[accepted]))
     result = graph.current_revision("cut")
     ids = graph.operation_group("cut", result)
     assert len(ids) == accepted
 
     graph.adopt_checkpoint("editor", "next", scan + 100)
-    graph.update_tool_output(binding, group(pending))
+    graph.update_tool_output(binding, _change_conversion(groups[pending]))
     assert graph.is_stale("cut")
     applications, _ = graph.history_block(result)
     assert set(graph.editable_history("cut")) == set(ids)
@@ -2205,11 +2482,15 @@ def test_pending_tool_setup_keeps_displayed_group_and_next_input(
         assert graph.operation_group("cut", key) == ids
         assert graph.editable_applications("cut", key) == applications
 
-    graph.change_history([graph.operation_change("cut", ids[0], group(2))])
-    expected = scan[1:].rename("cut")
-    xr.testing.assert_identical(graph.data(graph.current_revision("cut")), expected)
+    edited = _conversion(scan, 4.3)
+    graph.change_history([graph.operation_change("cut", ids[0], edited)])
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("cut")), _converted(scan, edited)
+    )
     assert graph.primary_tool_input("cut") == binding
-    xr.testing.assert_identical(graph.data(graph.refresh("cut")), expected + 100)
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("cut")), _converted(scan + 100, edited)
+    )
 
 
 def test_group_membership_follows_recorded_steps_on_each_branch(graph):
@@ -3292,6 +3573,92 @@ def test_file_backed_checkpoint_releases_source_after_last_owner(tmp_path):
         }
 
 
+def _check_tool_operations():
+    """Run the named selections and both forms of setting edit without Qt."""
+    import erlab
+    from erlab._provenance._graph import ToolOutput
+    from erlab._provenance._kspace_conversion import KspaceConversionEdit
+    from erlab._provenance._operations import (
+        DenoiseOperation,
+        FitParameterSelectionOperation,
+        GoldCorrectionOperation,
+        GoldEdgeOperation,
+        ImageDerivativeOperation,
+    )
+    from erlab._provenance._operations._analysis import GoldShiftEdit
+    from erlab.analysis.fit._parameter import _parameter_table
+    from erlab.analysis.image.ml import _denoise
+
+    graph = ProvenanceGraph()
+    scan = _angle_scan()
+    graph.add_source("scan", scan)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+        # Change the values so returning the original scan cannot pass.
+        patch.setattr(_denoise, "_predict", lambda _, image, *a, **kw: 2 * image)
+        denoise = DenoiseOperation(resize=8, tta=False)
+        graph.derive("clean", Recipe.bind(denoise, Follow("scan")))
+        xr.testing.assert_allclose(graph.data(graph.refresh("clean")), 2 * scan)
+    derivative = ImageDerivativeOperation(
+        method="diffn", kwargs={"coord": "eV", "order": 2}
+    )
+    graph.derive("result", Recipe.bind(derivative, Follow("scan")))
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("result")),
+        erlab.analysis.image.diffn(scan, "eV", order=2),
+    )
+
+    values = xr.DataArray([[2.0], [4.0]], coords={"y": [0, 1], "param": ["c1"]})
+    errors = values.copy(data=np.array([[0.1], [np.nan]]))
+    graph.add_source("table", _parameter_table(values, errors))
+    for output, expected in (
+        ("value", values),
+        ("stderr", errors),
+        ("value_valid_stderr", values.where(errors.notnull())),
+    ):
+        selection = FitParameterSelectionOperation(parameter="c1", output=output)
+        graph.derive(output, Recipe.bind(selection, graph.tool_output("table", output)))
+        xr.testing.assert_equal(
+            graph.data(graph.refresh(output)), expected.sel(param="c1", drop=True)
+        )
+
+    model = xr.DataArray(
+        [0.05, 0.01],
+        coords={"param": ["c0", "c1"]},
+        attrs={"gold_edge_model": "polynomial"},
+    )
+    graph.add_source("model", model)
+    for name, operation in (
+        ("edge", GoldEdgeOperation()),
+        ("corrected", GoldCorrectionOperation()),
+    ):
+        graph.derive(
+            name,
+            Recipe.bind(
+                operation, graph.tool_output("model", name), target=Follow("scan")
+            ),
+        )
+    graph.update_tool_output(
+        graph.tool_output("model", "corrected"), GoldShiftEdit(False)
+    )
+    assert not graph.is_stale("edge")
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("corrected")),
+        erlab.analysis.gold.correct_with_edge(scan, model, shift_coords=False),
+    )
+
+    binding = graph.tool_output("scan", "converted")
+    graph.submit_tool_output("converted", binding, ToolOutput(_conversion(scan, 4.1)))
+    graph.update_tool_output(
+        binding,
+        KspaceConversionEdit.capture(
+            _conversion(scan, 4.7, dx=0.03), fields=("resolution",)
+        ),
+    )
+    expected = _converted(scan, _conversion(scan, 4.1, dx=0.03))
+    xr.testing.assert_identical(graph.data(graph.refresh("converted")), expected)
+
+
 def _check_saved_operations():
     import erlab
     from erlab._provenance import Application
@@ -3971,26 +4338,22 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
 
 def test_pending_tool_steps_survive_restore_and_revert(graph):
     from erlab._provenance._document import GraphDocument
-    from erlab._provenance._operations import FillNaOperation, TransposeOperation
+    from erlab._provenance._graph import ToolOutput
 
-    raw = xr.DataArray([[np.nan, 1.0]], dims=("x", "y"))
+    raw = _angle_scan()
     graph.add_source("tool", raw)
-    from erlab._provenance._model import stamp_operation_group
-
-    binding = graph.tool_output("tool", "cleaned")
-    original = stamp_operation_group((FillNaOperation(value=1.0),), kind="cleanup")
-    output = graph.derive("result", Recipe.bind(original[0], binding))
-    transpose = TransposeOperation(dims=("y", "x"))
-    steps = stamp_operation_group(
-        (FillNaOperation(value=2.0), transpose), kind="cleanup"
-    )
-    graph.update_tool_output(binding, steps)
+    binding = graph.tool_output("tool", "converted")
+    original = _conversion(raw)
+    graph.submit_tool_output("result", binding, ToolOutput(original))
+    output = graph.current_revision("result")
+    steps = _conversion(raw, 4.1)
+    graph.update_tool_output(binding, _change_conversion(steps))
     assert graph.is_stale("result")
     assert graph.current_revision("result") == output
-    graph.update_tool_output(binding, original)
+    graph.update_tool_output(binding, _change_conversion(original))
     assert not graph.is_stale("result")
     assert graph.current_revision("result") == output
-    graph.update_tool_output(binding, steps)
+    graph.update_tool_output(binding, _change_conversion(steps))
 
     restored = ProvenanceGraph()
     document = GraphDocument.capture(graph)
@@ -4003,20 +4366,20 @@ def test_pending_tool_steps_survive_restore_and_revert(graph):
         checkpoint=graph.data,
     )
     assert restored.is_stale("result")
-    xr.testing.assert_identical(restored.data(output), raw.fillna(1))
+    xr.testing.assert_identical(restored.data(output), _converted(raw, original))
     refreshed = restored.refresh("result")
-    xr.testing.assert_identical(restored.data(refreshed), raw.fillna(2).T)
+    xr.testing.assert_identical(restored.data(refreshed), _converted(raw, steps))
     assert not restored.is_stale("result")
-    restored.update_tool_output(binding, original)
-    restored.update_tool_output(binding, steps)
+    restored.update_tool_output(binding, _change_conversion(original))
+    restored.update_tool_output(binding, _change_conversion(steps))
     assert not restored.is_stale("result")
     assert restored.current_revision("result") == refreshed
-    restored.update_tool_output(binding, original)
+    restored.update_tool_output(binding, _change_conversion(original))
     restored.adopt_checkpoint("tool", "changed", raw + 4)
-    restored.update_tool_output(binding, steps)
+    restored.update_tool_output(binding, _change_conversion(steps))
     assert restored.is_stale("result")
     xr.testing.assert_identical(
-        restored.data(restored.refresh("result")), (raw + 4).fillna(2).T
+        restored.data(restored.refresh("result")), _converted(raw + 4, steps)
     )
 
 
@@ -4024,28 +4387,19 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
     from erlab._provenance import Pin
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch
-    from erlab._provenance._model import stamp_operation_group
-    from erlab._provenance._operations import (
-        ConcatOperation,
-        FillNaOperation,
-        IselOperation,
-        RenameOperation,
-    )
+    from erlab._provenance._graph import ToolOutput
+    from erlab._provenance._operations import ConcatOperation, IselOperation
 
-    def group(value, *, rename):
-        steps = (FillNaOperation(value=value),)
-        if rename:
-            steps += (RenameOperation(name="clean"),)
-        return stamp_operation_group(steps, kind="clean")
-
-    raw = xr.DataArray([np.nan, 1.0, 2.0], dims="x", name="raw")
+    raw = _angle_scan()
+    original = _conversion(raw, 4.1)
+    steps = _conversion(raw)
+    reference = _converted(raw, original) + 4
     graph.add_source("editor", raw)
-    pin = graph.add_source("reference", raw + 4)
-    view = graph.tool_output("editor", "clean")
-    first, *rest = group(1, rename=True)
-    graph.submit({"result": Recipe.bind(first, view)}, then=_following("result", *rest))
+    pin = graph.add_source("reference", reference)
+    view = graph.tool_output("editor", "converted")
     with pytest.raises(ValueError, match="complete group"):
-        graph.update_tool_output(view, (first,))
+        ToolOutput(original[:1])
+    graph.submit_tool_output("result", view, ToolOutput(original))
     assert not graph.is_stale("result")
     with xr.set_options(keep_attrs=True):
         graph.replace(
@@ -4057,13 +4411,13 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
                 other_1=Follow("result"),
             ),
         )
-    crop = IselOperation(kwargs={"x": slice(0, 2)})
+    crop = IselOperation(kwargs={"kx": slice(0, 2)})
     displayed = graph.set_display_operation("result", crop)
     graph.adopt_checkpoint("reference", "replacement", raw + 10)
     before = graph.workspace_version
-    graph.update_tool_output(view, group(1, rename=True))
+    graph.update_tool_output(view, _change_conversion(original))
     assert graph.workspace_version == before
-    graph.update_tool_output(view, group(5, rename=False))
+    graph.update_tool_output(view, _change_conversion(steps))
     assert graph.is_stale("result")
     assert graph.current_revision("result") == displayed
     EntryBranch(graph, {"editor": "copy", "result": "copy-result"}).attach({})
@@ -4078,15 +4432,16 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
         checkpoint_ids=graph.checkpoint_ids,
         checkpoint=graph.data,
     )
-    assert restored.tool_views("copy") == ("clean",)
-    assert restored.tool_views("editor") == ("clean",)
-    restored.update_tool_output(view, group(1, rename=True))
+    assert restored.tool_views("copy") == ("converted",)
+    assert restored.tool_views("editor") == ("converted",)
+    restored.update_tool_output(view, _change_conversion(original))
     assert not restored.is_stale("result")
     assert restored.is_stale("copy-result")
     with xr.set_options(keep_attrs=False):
         revision = restored.refresh("copy-result")
-    expected = xr.concat([raw.fillna(5), raw + 4, raw.fillna(5)], dim="scan")
-    xr.testing.assert_identical(restored.data(revision), expected.isel(x=slice(0, 2)))
+    converted = _converted(raw, steps)
+    expected = xr.concat([converted, reference, converted], dim="scan")
+    xr.testing.assert_identical(restored.data(revision), expected.isel(kx=slice(0, 2)))
     joined = restored.revision(restored.source_revision("copy-result")).producer
     assert joined.inputs[0][1] == joined.inputs[2][1]
     assert joined.inputs[1] == ("other_0", pin)
@@ -4117,7 +4472,7 @@ def test_deleting_tool_step_does_not_transfer_ownership_to_next_step(graph, grou
     graph.change_history([HistoryChange("cut", key, "delete")])
     assert graph.primary_tool_input("cut") is None
     assert graph.tool_views("editor") == ()
-    graph.update_tool_output(view, steps)
+    graph.update_tool_output(view, _change_conversion(_conversion(_angle_scan())))
     assert not graph.is_stale("cut")
     graph.adopt_checkpoint("editor", "new", raw + 100)
     xr.testing.assert_identical(graph.data(graph.refresh("cut")), raw[:3] + 100)
@@ -4150,8 +4505,13 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
         "result",
         Recipe.bind(IselOperation(kwargs={"x": slice(1, 4)}), Follow("result")),
     )
+    # Changing the concatenation belongs to History. Reapplying the output
+    # and accepting another run must preserve that independent change.
+    edit = graph.operation_change(
+        "result", result, (ConcatOperation(dim="run", input_count=3),)
+    )
+    graph.change_history([edit])
     graph.set_checkpoint_stale("editor", stale=True)
-    graph.update_tool_output(view, (ConcatOperation(dim="run", input_count=3),))
     displayed = graph.reapply("result")
     expected = xr.concat([data, data + 1, data + 2], dim="run").isel(x=slice(1, 4))
     xr.testing.assert_identical(graph.data(displayed), expected)
@@ -4166,14 +4526,10 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
         operations=(),
         execution=joined.execution,
         preview=("next", data + 10),
-        views={
-            "compare": ToolOutput(
-                (operation,), {**targets, "other_0": PreviewInput("new", data + 20)}
-            )
-        },
+        targets={"compare": {**targets, "other_0": PreviewInput("new", data + 20)}},
         stale=False,
     )
-    expected = xr.concat([data + 10, data + 20, data + 2], dim="scan")
+    expected = xr.concat([data + 10, data + 20, data + 2], dim="run")
     xr.testing.assert_identical(
         graph.data(graph.refresh("result")), expected.isel(x=slice(1, 4))
     )
@@ -4190,20 +4546,20 @@ def test_tool_result_and_changed_targets_publish_together():
     def observe(uid):
         observed[uid] = (graph.current_revision("editor"), graph.next_inputs(uid))
 
-    graph = ProvenanceGraph(source_became_stale=observe)
+    graph = ProvenanceGraph(source_state_changed=observe)
     data = xr.DataArray([np.nan, 1.0], dims="x")
     compare = ConcatOperation(dim="run", input_count=2)
     # Both views compare the accepted result with the very same raw operand.
     output = ToolOutput((compare,), {"other_0": None})
 
-    def accept(key, raw, views):
+    def accept(key, raw, targets):
         graph.adopt_tool_preview(
             "editor",
             inputs={"data": PreviewInput(key + "-raw", raw, role="source")},
             operations=(FillNaOperation(value=0),),
             execution=ExecutionSettings.capture(),
             preview=(key, raw.fillna(0)),
-            views=views,
+            targets=targets,
             stale=False,
         )
 
@@ -4213,14 +4569,14 @@ def test_tool_result_and_changed_targets_publish_together():
     before = graph.workspace_version
     revisions = graph.revision_ids
     with pytest.raises(ValueError, match="slots"):
-        accept("invalid", data + 10, {"one": output, "two": ToolOutput((compare,))})
+        accept("invalid", data + 10, {"one": output.targets, "two": {}})
     assert not observed
     assert graph.revision_ids == revisions
     assert graph.workspace_version == before
     assert graph.current_revision("editor") == "first"
     assert graph.next_inputs("one") == (("data", "first"), ("other_0", "first-raw"))
 
-    accept("next", data + 10, {"one": output, "two": output})
+    accept("next", data + 10, {"one": output.targets, "two": output.targets})
     assert graph.workspace_version[0] == before[0] + 1
     for name in ("one", "two"):
         assert observed[name] == ("next", (("data", "next"), ("other_0", "next-raw")))
@@ -4822,7 +5178,7 @@ def test_failed_install_preserves_bindings_and_never_notifies():
     stale = []
     callbacks = []
     graph = ProvenanceGraph(
-        source_became_stale=stale.append,
+        source_state_changed=stale.append,
         schedule_auto=callbacks.append,
         install=install,
     )
@@ -4861,7 +5217,9 @@ def test_observer_failure_keeps_the_commit_and_auto(action, caplog):
         if len(seen) == 1:
             raise RuntimeError("broken observer")
 
-    graph = ProvenanceGraph(schedule_auto=callbacks.append, source_became_stale=observe)
+    graph = ProvenanceGraph(
+        schedule_auto=callbacks.append, source_state_changed=observe
+    )
     graph.add_source("input", xr.DataArray(2))
     graph.derive("a", Recipe.bind(Scale(3), Follow("input")), auto=True)
     graph.derive("b", Recipe.bind(Scale(5), Follow("a")), auto=True)
@@ -4891,7 +5249,7 @@ def test_display_batch_publishes_before_invalidating_selected_followers():
         observed.append((uid, graph.current_revision("A"), graph.current_revision("B")))
 
     graph = ProvenanceGraph(
-        schedule_auto=callbacks.append, source_became_stale=record_display
+        schedule_auto=callbacks.append, source_state_changed=record_display
     )
     a = graph.add_source("A", xr.DataArray(2))
     b = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), auto=True)
@@ -5355,7 +5713,7 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     from erlab._provenance._graph import CapturedCheckpoint, HistoryInstallation
 
     stale = []
-    graph = ProvenanceGraph(source_became_stale=stale.append)
+    graph = ProvenanceGraph(source_state_changed=stale.append)
     graph.add_source("source", xr.DataArray(2))
     initial = graph.derive("native", Recipe.bind(Scale(2), Follow("source")))
     original = graph.add_source("external", xr.DataArray(5))

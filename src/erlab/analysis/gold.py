@@ -767,6 +767,16 @@ def edge_model_data(
     )
 
 
+def _spline_from_model(model: xr.DataArray) -> scipy.interpolate.BSpline:
+    """Restore the accepted spline directly from its saved knots and coefficients."""
+    return scipy.interpolate.BSpline(
+        model.coords["knot"].values,
+        model.values,
+        model.attrs["degree"],
+        extrapolate=model.attrs["extrapolate"],
+    )
+
+
 def evaluate_edge(
     darr: xr.DataArray,
     modelresult: lmfit.model.ModelResult
@@ -802,12 +812,7 @@ def evaluate_edge(
     if isinstance(modelresult, xr.DataArray):
         kind = modelresult.attrs.get("gold_edge_model")
         if kind == "spline":
-            modelresult = scipy.interpolate.BSpline(
-                modelresult.coords["knot"].values,
-                modelresult.values,
-                modelresult.attrs["degree"],
-                extrapolate=modelresult.attrs["extrapolate"],
-            )
+            modelresult = _spline_from_model(modelresult)
         elif kind == "polynomial":
             core_dims = ["param"]
             results = modelresult.copy(deep=False).rename("modelfit_results")

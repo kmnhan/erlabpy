@@ -1,11 +1,11 @@
-"""Shared momentum-conversion helpers for ImageTool and ktool."""
+"""Build and edit momentum conversion operations without a window."""
 
 from __future__ import annotations
 
 import contextlib
-import html
 import typing
 import warnings
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -14,6 +14,7 @@ from erlab._provenance._model import (
     ToolProvenanceOperation,
     operation_group_range,
     stamp_operation_group,
+    strip_operation_groups,
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
@@ -31,18 +32,9 @@ if typing.TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Mapping, Sequence
 
     import xarray as xr
-    from qtpy import QtWidgets
-
-    from erlab._provenance._kspace_memory import KspaceConversionEstimate
-    from erlab.interactive.imagetool.viewer import ImageSlicerArea
 
 _MISSING_WORK_FUNCTION_WARNING_RE = (
     r"^Analyzer work function not found in data attributes, assuming 4\.5 eV$"
-)
-JACOBIAN_CORRECTION_TOOLTIP = (
-    "Convert intensity per recorded angle to intensity per momentum interval. "
-    "For photon-energy scans, apply the angular correction at each photon energy. "
-    "This assumes density values and does not correct detector acceptance or flux."
 )
 _MISSING_INNER_POTENTIAL_WARNING_RE = (
     r"^Inner potential not found in data attributes, assuming 10 eV$"
@@ -91,16 +83,7 @@ def _is_kspace_conversion_operation(
         return _is_kspace_configuration_assignment(operation)
     if isinstance(operation, AssignScalarCoordOperation):
         return operation.coord_name in _KSPACE_INPUT_COORDINATE_NAMES
-    return isinstance(
-        operation,
-        (
-            KspaceConfigurationOperation,
-            KspaceWorkFunctionOperation,
-            KspaceInnerPotentialOperation,
-            KspaceSetNormalOperation,
-            KspaceConvertOperation,
-        ),
-    )
+    return isinstance(operation, _KSPACE_CONVERSION_TYPES)
 
 
 @contextlib.contextmanager
@@ -119,11 +102,6 @@ def ignore_missing_kspace_parameter_warnings() -> Iterator[None]:
         yield
 
 
-def configuration_text(configuration: AxesConfiguration | int) -> str:
-    configuration = AxesConfiguration(int(configuration))
-    return f"Configuration {int(configuration)} ({configuration.name})"
-
-
 def kspace_configuration(data: xr.DataArray) -> AxesConfiguration | None:
     """Return the configured axes, or ``None`` when the attribute is absent."""
     try:
@@ -140,80 +118,6 @@ def assign_kspace_configuration(
     return data.assign_attrs(configuration=int(AxesConfiguration(int(configuration))))
 
 
-def initial_normal_emission_from_slicer_area(
-    slicer_area: ImageSlicerArea,
-    *,
-    configuration: AxesConfiguration | int | None = None,
-) -> tuple[tuple[float, float] | None, float | None]:
-    """Return ktool-compatible normal-emission seed values from an ImageTool."""
-    data = slicer_area.displayed_data
-    dim_values = {
-        str(dim): float(value)
-        for dim, value in zip(
-            slicer_area.array_slicer.physical_dims,
-            slicer_area.current_values,
-            strict=True,
-        )
-    }
-    beta_value = dim_values.get("beta")
-    if beta_value is None and "beta" in data.coords:
-        beta_coord = data["beta"]
-        if beta_coord.size == 1:
-            beta_value = float(beta_coord.values)
-    if "alpha" not in dim_values or beta_value is None:
-        return None, None
-
-    initial_normal_emission: tuple[float, float] = (dim_values["alpha"], beta_value)
-    initial_delta: float | None = None
-    guideline_dims = tuple(
-        str(slicer_area.array_slicer.physical_dims[axis])
-        for axis in slicer_area.main_image.display_axis
-    )
-    if slicer_area.main_image.is_guidelines_visible and set(guideline_dims) == {
-        "alpha",
-        "beta",
-    }:
-        guideline_values: dict[str, float] = {}
-        for axis, value in zip(
-            slicer_area.main_image.display_axis,
-            slicer_area.main_image._guideline_offset,
-            strict=True,
-        ):
-            dim = str(slicer_area.array_slicer.physical_dims[axis])
-            if axis in slicer_area.array_slicer._nonuniform_axes_set:
-                uniform_value = float(value)
-                uniform_coord = np.asarray(
-                    slicer_area.array_slicer.coords_uniform[axis], dtype=float
-                )
-                physical_coord = np.asarray(
-                    slicer_area.array_slicer.coords[axis], dtype=float
-                )
-                value = float(
-                    np.interp(
-                        uniform_value,
-                        uniform_coord,
-                        physical_coord,
-                    )
-                )
-            guideline_values[dim] = float(value)
-        initial_normal_emission = (
-            guideline_values["alpha"],
-            guideline_values["beta"],
-        )
-        if configuration is None:
-            configuration = kspace_configuration(data)
-        elif not isinstance(configuration, AxesConfiguration):
-            configuration = AxesConfiguration(int(configuration))
-        delta_sign = -1.0
-        if configuration == AxesConfiguration.Type2:
-            delta_sign *= -1
-        if guideline_dims == ("beta", "alpha"):
-            delta_sign *= -1
-        initial_delta = delta_sign * slicer_area.main_image._guideline_angle
-
-    return initial_normal_emission, initial_delta
-
-
 def kspace_work_function(data: xr.DataArray) -> float:
     with ignore_missing_kspace_parameter_warnings():
         return float(data.kspace.analyzer_work_function)
@@ -222,10 +126,6 @@ def kspace_work_function(data: xr.DataArray) -> float:
 def kspace_inner_potential(data: xr.DataArray) -> float:
     with ignore_missing_kspace_parameter_warnings():
         return float(data.kspace.inner_potential)
-
-
-def rounded_spin_value(spin: QtWidgets.QDoubleSpinBox) -> float:
-    return float(np.round(spin.value(), spin.decimals()))
 
 
 def kspace_input_coordinate_names(
@@ -307,82 +207,6 @@ def assign_kspace_input_coordinates(
     return data.assign_coords(typing.cast("dict[str, float]", coordinate_values))
 
 
-def _format_bytes(value: int) -> str:
-    return erlab.utils.formatting.format_nbytes(value)
-
-
-def _format_sizes(sizes: Mapping[str, int]) -> str:
-    if not sizes:
-        return "scalar"
-    return " × ".join(f"{axis}={size}" for axis, size in sizes.items())
-
-
-def _format_numeric_mapping(
-    mapping: Mapping[str, float | tuple[float, float]],
-) -> str:
-    parts: list[str] = []
-    for axis, value in mapping.items():
-        if isinstance(value, tuple):
-            parts.append(f"{axis}=({value[0]:.6g}, {value[1]:.6g})")
-        else:
-            parts.append(f"{axis}={value:.6g}")
-    return ", ".join(parts) if parts else "automatic"
-
-
-def kspace_conversion_estimate_text(
-    estimate: KspaceConversionEstimate,
-    *,
-    preview: bool = False,
-) -> str:
-    """Return concise inline feedback for a conversion estimate."""
-    estimate_summary = (
-        f"Output: {_format_sizes(estimate.output_sizes)}\n"
-        f"Final array: {_format_bytes(estimate.final_bytes)}"
-    )
-    if estimate.is_safe:
-        return estimate_summary
-    if preview:
-        return (
-            "Preview unavailable.\n"
-            f"{estimate_summary}\n"
-            "Increase resolution or reduce bounds."
-        )
-    return (
-        "Open in ImageTool unavailable.\n"
-        f"{estimate_summary}\n"
-        "Increase resolution or reduce bounds."
-    )
-
-
-def kspace_conversion_memory_dialog_title() -> str:
-    return "Momentum Conversion Is Too Large"
-
-
-def kspace_conversion_memory_dialog_text() -> str:
-    return "The full converted volume would not fit in available memory."
-
-
-def kspace_conversion_memory_dialog_info(
-    estimate: KspaceConversionEstimate,
-) -> str:
-    return (
-        f"Final array estimate: {_format_bytes(estimate.final_bytes)}. "
-        "Increase the resolution value, reduce the bounds, or convert a smaller "
-        "source volume."
-    )
-
-
-def kspace_conversion_memory_dialog_details(
-    estimate: KspaceConversionEstimate,
-) -> str:
-    lines = [
-        f"Output grid: {_format_sizes(estimate.output_sizes)}",
-        f"Bounds: {_format_numeric_mapping(estimate.bounds)}",
-        f"Resolution: {_format_numeric_mapping(estimate.resolution)}",
-    ]
-    return "<br>".join(html.escape(line) for line in lines)
-
-
 def normal_emission_angles(
     data: xr.DataArray,
     offsets: Mapping[str, float],
@@ -408,9 +232,11 @@ def normal_emission_angles(
     alpha, beta = erlab.analysis.kspace._normal_emission_from_angle_params(
         data.kspace.configuration, angle_params
     )
+    # Round the calibrated angles once. Rounding after division shifts the
+    # offsets when set_normal multiplies the raw angles by their scales.
     return (
-        float(np.round(alpha / data.kspace.alpha_scale, 5)),
-        float(np.round(beta / data.kspace.beta_scale, 5)),
+        float(np.round(alpha, 5)) / data.kspace.alpha_scale,
+        float(np.round(beta, 5)) / data.kspace.beta_scale,
     )
 
 
@@ -590,6 +416,146 @@ def kspace_conversion_operations(
     )
 
 
+def _conversion_step_key(step: ToolProvenanceOperation) -> str:
+    if isinstance(step, AssignScalarCoordOperation):
+        return f"coord:{step.coord_name}"
+    if isinstance(step, _KSPACE_CONVERSION_TYPES):
+        return step.op
+    raise TypeError("Unexpected momentum conversion step")
+
+
+def _conversion_settings(
+    steps: tuple[ToolProvenanceOperation, ...],
+) -> dict[str, typing.Any]:
+    """Index optional setup steps and independently editable conversion fields."""
+    settings: dict[str, typing.Any] = {}
+    for step in strip_operation_groups(steps):
+        if isinstance(step, KspaceSetNormalOperation | KspaceConvertOperation):
+            settings.update(
+                (name, getattr(step, name))
+                for name in type(step).model_fields
+                if name not in {"op", "group"}
+            )
+        else:
+            settings[_conversion_step_key(step)] = step
+    return settings
+
+
+@dataclass(frozen=True)
+class KspaceConversionEdit:
+    """Values of the controls that changed during one explicit edit."""
+
+    changes: Mapping[str, typing.Any]
+    # A resolution has one value per axis. Bounds have a lower and upper limit.
+    grid_edits: tuple[tuple[str, int | None], ...] = ()
+
+    @classmethod
+    def capture(
+        cls,
+        steps: tuple[ToolProvenanceOperation, ...],
+        *,
+        fields: Collection[str] = (),
+        previous: tuple[ToolProvenanceOperation, ...] = (),
+        axis: str | None = None,
+        limit: int | None = None,
+        keep_offsets: bool = False,
+    ) -> KspaceConversionEdit:
+        current = _conversion_settings(steps)
+        grid = [] if axis is None else [(axis, limit)]
+        if previous:
+            old = _conversion_settings(previous)
+            fields = {
+                k for k in old.keys() | current.keys() if old.get(k) != current.get(k)
+            }
+            # Undoing a scale edit also changes the raw angles in the GUI.
+            # Only a change to the alignment can replace those of a linked scan.
+            if keep_offsets:
+                for name in ("alpha", "beta"):
+                    if f"{name}_scale" in fields:
+                        fields.discard(name)
+            # Undo can combine edits to several controls. A group toggle or
+            # a change of axes replaces that grid in full.
+            for key in ("bounds", "resolution"):
+                before, after = old.get(key), current.get(key)
+                if not before or not after or before.keys() != after.keys():
+                    continue
+                for name, value in after.items():
+                    if key == "bounds":
+                        grid.extend(
+                            (name, i) for i in (0, 1) if before[name][i] != value[i]
+                        )
+                    elif before[name] != value:
+                        grid.append((name, None))
+        return cls({key: current.get(key) for key in fields}, tuple(grid))
+
+    def apply(
+        self, group: tuple[ToolProvenanceOperation, ...]
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        if not _complete_kspace_conversion_group(group):
+            raise ValueError("The output has no editable momentum conversion")
+        values = _conversion_settings(group)
+        grid: dict[str, dict[str, typing.Any]] = {}
+        for axis, limit in self.grid_edits:
+            key = "resolution" if limit is None else "bounds"
+            edited = grid.setdefault(key, dict(values[key] or {}))
+            value = self.changes[key][axis]
+            if limit is not None and axis in edited:
+                pair = list(edited[axis])
+                pair[limit] = value[limit]
+                value = tuple(pair)
+            edited[axis] = value
+        values.update(self.changes)
+        values.update(grid)
+        # Moving a coordinate assignment past set_normal changes the offsets.
+        # Only a newly explicit setting needs a position in the recorded order.
+        order = [_conversion_step_key(step) for step in group]
+        setup = (
+            "assign_attrs",
+            "kspace_configuration",
+            *(f"coord:{name}" for name in _KSPACE_INPUT_COORDINATE_NAMES),
+            "kspace_inner_potential",
+            "kspace_work_function",
+        )
+        for i, key in enumerate(setup):
+            if key not in self.changes or (value := values[key]) is None:
+                continue
+            if (
+                not isinstance(value, _KSPACE_SETUP_TYPES)
+                or _conversion_step_key(value) != key
+            ):
+                raise ValueError("Invalid momentum conversion edit")
+            if key not in order:
+                index = next(j for j, name in enumerate(order) if name not in setup[:i])
+                order.insert(index, key)
+
+        for step in group:
+            if isinstance(step, KspaceSetNormalOperation | KspaceConvertOperation):
+                updates = {
+                    key: values[key]
+                    for key in self.changes
+                    if key in type(step).model_fields and key not in {"group", "op"}
+                }
+                if isinstance(step, KspaceSetNormalOperation):
+                    # KspaceTool holds offsets fixed when changing the scale.
+                    # Express each output's normal emission in its new raw angles.
+                    for name in ("alpha", "beta"):
+                        scale = f"{name}_scale"
+                        if scale in updates and name not in updates:
+                            angle = getattr(step, name) * (getattr(step, scale) or 1.0)
+                            # Remove floating point error in the product before
+                            # dividing again, including when Undo restores 1.
+                            updates[name] = round(angle, 12) / (updates[scale] or 1.0)
+                values[step.op] = type(step).model_validate(step.model_dump() | updates)
+        operations = [values[key] for key in order if values[key] is not None]
+        if not _complete_kspace_conversion_group(operations):
+            raise ValueError("Invalid momentum conversion edit")
+        return stamp_operation_group(
+            operations,
+            kind=KSPACE_CONVERSION_GROUP_KIND,
+            focuses=tuple(_focus_for_operation(op) for op in operations),
+        )
+
+
 def _focus_for_operation(
     operation: ToolProvenanceOperation,
 ) -> str | None:
@@ -630,60 +596,15 @@ def _focus_for_operation(
 def _complete_kspace_conversion_group(
     operations: Sequence[ToolProvenanceOperation],
 ) -> bool:
-    if not operations or not isinstance(
-        operations[-1],
-        KspaceConvertOperation,
-    ):
+    if not operations or not isinstance(operations[-1], KspaceConvertOperation):
         return False
-    setup_operations = operations[:-1]
-    if not all(
-        isinstance(operation, _KSPACE_SETUP_TYPES) for operation in setup_operations
-    ):
+    if not all(_is_kspace_conversion_operation(step) for step in operations):
         return False
-    if (
-        sum(
-            isinstance(
-                operation,
-                KspaceSetNormalOperation,
-            )
-            for operation in setup_operations
-        )
-        != 1
-    ):
-        return False
-    for operation_type in (
-        AssignAttrsOperation,
-        KspaceConfigurationOperation,
-        KspaceWorkFunctionOperation,
-        KspaceInnerPotentialOperation,
-        KspaceSetNormalOperation,
-    ):
-        if (
-            sum(isinstance(operation, operation_type) for operation in setup_operations)
-            > 1
-        ):
-            return False
-    input_coordinates = [
-        operation.coord_name
-        for operation in setup_operations
-        if isinstance(operation, AssignScalarCoordOperation)
-    ]
-    if any(
-        name not in _KSPACE_INPUT_COORDINATE_NAMES for name in input_coordinates
-    ) or len(input_coordinates) != len(set(input_coordinates)):
-        return False
-    configuration_assignments = [
-        operation
-        for operation in setup_operations
-        if isinstance(operation, AssignAttrsOperation)
-    ]
-    if configuration_assignments and (
-        setup_operations[0] is not configuration_assignments[0]
-        or not _is_kspace_configuration_assignment(configuration_assignments[0])
-    ):
-        return False
-    return all(
-        isinstance(operation, _KSPACE_CONVERSION_TYPES) for operation in operations
+    keys = [_conversion_step_key(step) for step in operations]
+    return (
+        "kspace_set_normal" in keys
+        and len(keys) == len(set(keys))
+        and ("assign_attrs" not in keys or keys[0] == "assign_attrs")
     )
 
 
@@ -744,18 +665,3 @@ def stamp_kspace_conversion_groups(
         else:
             index = max(stop, start + 1)
     return tuple(output)
-
-
-def incomplete_kspace_conversion_edit_reason(
-    operation: ToolProvenanceOperation,
-) -> str | None:
-    """Return the edit tooltip/message for standalone primitive kspace rows."""
-    if not _is_kspace_conversion_operation(operation):
-        return None
-    return (
-        "This kspace step is structured and replayable, but it is not part of a "
-        "complete editable momentum-conversion group. To edit it in the conversion "
-        "dialog, include the full operation set: `Set normal emission` and "
-        "`Convert to momentum`. Configuration, work-function, and inner-potential "
-        "steps and scalar input-coordinate assignments are optional setup rows."
-    )

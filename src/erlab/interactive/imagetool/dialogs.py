@@ -20,7 +20,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab._provenance import Follow, _kspace_memory
+from erlab._provenance import Follow, _kspace_conversion, _kspace_memory
 from erlab._provenance._code import (
     _REPLAY_FRAMEWORK_IMPORTS,
     _CodeAnalyzer,
@@ -79,7 +79,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
 )
 from erlab._provenance._trust import provenance_operation_requires_code_trust
-from erlab.interactive.imagetool import _kspace_conversion
+from erlab.interactive.imagetool import _kspace_ui
 from erlab.interactive.imagetool._dialog_widgets import (
     CoordinateEditorWidget,
     CoordinateGridWidget,
@@ -1418,6 +1418,12 @@ class KspaceConversionDialog(DataTransformDialog):
 
     def setup_widgets(self) -> None:
         self.setObjectName("kspaceConversionDialog")
+        self._editing: (
+            tuple[
+                tuple[ToolProvenanceOperation, ...], tuple[ToolProvenanceOperation, ...]
+            ]
+            | None
+        ) = None
         self._source_data = self.data
         self._compatible = bool(self._source_data.kspace._interactive_compatible)
         self._coordinate_preflight_cancelled = False
@@ -1452,7 +1458,7 @@ class KspaceConversionDialog(DataTransformDialog):
         self.configuration_combo = QtWidgets.QComboBox()
         for configuration in erlab.constants.AxesConfiguration:
             self.configuration_combo.addItem(
-                _kspace_conversion.configuration_text(configuration),
+                _kspace_ui.configuration_text(configuration),
                 int(configuration),
             )
         self.configuration_combo.currentIndexChanged.connect(
@@ -1477,7 +1483,7 @@ class KspaceConversionDialog(DataTransformDialog):
 
         self.jacobian_check = QtWidgets.QCheckBox("Jacobian correction")
         self.jacobian_check.setObjectName("jacobian_check")
-        self.jacobian_check.setToolTip(_kspace_conversion.JACOBIAN_CORRECTION_TOOLTIP)
+        self.jacobian_check.setToolTip(_kspace_ui.JACOBIAN_CORRECTION_TOOLTIP)
         self.jacobian_check.toggled.connect(self._update_memory_estimate)
         self.layout_.addRow(self.jacobian_check)
 
@@ -1616,27 +1622,15 @@ class KspaceConversionDialog(DataTransformDialog):
             self.normal_emission if hasattr(self, "_normal_emission_spins") else None
         )
         delta = self._normal_delta
-        mapped_control_data = self._control_data.kspace.as_configuration(
-            self.current_configuration
+        change = _kspace_ui.remap_input_coordinates(
+            self.configuration_combo,
+            self._control_data,
+            self._source_configured_data,
+            self._input_coordinates_widget.edited_names,
         )
-        mapped_input_values = _kspace_conversion.kspace_input_coordinate_values(
-            mapped_control_data
-        )
-        target_base_values = _kspace_conversion.kspace_input_coordinate_values(
-            self._source_data_for_configuration(self.current_configuration)
-        )
-        edited_names = {
-            name
-            for name, value in mapped_input_values.items()
-            if name in self._input_coordinates_widget.edited_names
-            or (
-                value is not None
-                and (
-                    (base_value := target_base_values[name]) is None
-                    or not np.isclose(value, base_value)
-                )
-            )
-        }
+        if change is None:
+            return
+        _, mapped_input_values, edited_names = change
         if not self._set_control_configuration(
             int(self.current_configuration),
             input_values=mapped_input_values,
@@ -1794,7 +1788,7 @@ class KspaceConversionDialog(DataTransformDialog):
 
     def _seed_from_current_view(self) -> None:
         initial_normal_emission, initial_delta = (
-            _kspace_conversion.initial_normal_emission_from_slicer_area(
+            _kspace_ui.initial_normal_emission_from_slicer_area(
                 self.slicer_area,
                 configuration=self._control_data.kspace.configuration,
             )
@@ -1870,19 +1864,19 @@ class KspaceConversionDialog(DataTransformDialog):
 
     @property
     def _work_function(self) -> float:
-        return _kspace_conversion.rounded_spin_value(self._offset_spins["wf"])
+        return _kspace_ui.rounded_spin_value(self._offset_spins["wf"])
 
     @property
     def _inner_potential(self) -> float | None:
         if "V0" not in self._offset_spins:
             return None
-        return _kspace_conversion.rounded_spin_value(self._offset_spins["V0"])
+        return _kspace_ui.rounded_spin_value(self._offset_spins["V0"])
 
     @property
     def normal_emission(self) -> tuple[float, float]:
         return (
-            _kspace_conversion.rounded_spin_value(self._normal_emission_spins["alpha"]),
-            _kspace_conversion.rounded_spin_value(self._normal_emission_spins["beta"]),
+            _kspace_ui.rounded_spin_value(self._normal_emission_spins["alpha"]),
+            _kspace_ui.rounded_spin_value(self._normal_emission_spins["beta"]),
         )
 
     @property
@@ -1975,7 +1969,7 @@ class KspaceConversionDialog(DataTransformDialog):
         if not hasattr(self, "_memory_estimate_label"):
             return
         self._memory_estimate_label.setText(
-            _kspace_conversion.kspace_conversion_estimate_text(estimate)
+            _kspace_ui.kspace_conversion_estimate_text(estimate)
         )
         self._memory_estimate_label.updateGeometry()
         self._memory_estimate_label.setProperty(
@@ -2014,12 +2008,12 @@ class KspaceConversionDialog(DataTransformDialog):
             return False
         erlab.interactive.utils.MessageDialog.critical(
             self,
-            _kspace_conversion.kspace_conversion_memory_dialog_title(),
-            _kspace_conversion.kspace_conversion_memory_dialog_text(),
-            informative_text=_kspace_conversion.kspace_conversion_memory_dialog_info(
+            _kspace_ui.kspace_conversion_memory_dialog_title(),
+            _kspace_ui.kspace_conversion_memory_dialog_text(),
+            informative_text=_kspace_ui.kspace_conversion_memory_dialog_info(
                 exc.estimate
             ),
-            detailed_text=_kspace_conversion.kspace_conversion_memory_dialog_details(
+            detailed_text=_kspace_ui.kspace_conversion_memory_dialog_details(
                 exc.estimate
             ),
             buttons=QtWidgets.QDialogButtonBox.StandardButton.Ok,
@@ -2066,7 +2060,7 @@ class KspaceConversionDialog(DataTransformDialog):
             source_configuration = erlab.constants.AxesConfiguration(
                 self._source_configuration
             )
-        return _kspace_conversion.kspace_conversion_operations(
+        operations = _kspace_conversion.kspace_conversion_operations(
             source_data,
             target_configuration=self.current_configuration,
             source_configuration=source_configuration,
@@ -2083,6 +2077,15 @@ class KspaceConversionDialog(DataTransformDialog):
             edited_coordinates=self._input_coordinates_widget.edited_names,
             jacobian=self.jacobian_check.isChecked(),
         )
+        if self._editing is None:
+            return operations
+        # Compare controls with their initial values. Rounding a spin box or
+        # displaying an automatic grid must not change a recorded parameter.
+        recorded, initial = self._editing
+        edit = _kspace_conversion.KspaceConversionEdit.capture(
+            operations, previous=initial
+        )
+        return edit.apply(recorded) if edit.changes else recorded
 
     def source_operations(
         self,
@@ -2132,6 +2135,7 @@ class KspaceConversionDialog(DataTransformDialog):
         if group != (0, len(operations)):
             raise ValueError("Expected a complete kspace conversion operation group")
 
+        self._editing = None
         normal: tuple[float, float] | None = None
         delta: float | None = None
         bounds: dict[str, tuple[float, float]] | None = None
@@ -2230,6 +2234,8 @@ class KspaceConversionDialog(DataTransformDialog):
             for axis, value in resolution.items():
                 if axis in self._resolution_spins:
                     self._resolution_spins[axis].setValue(value)
+        self._editing = tuple(operations), self._operations_for_data(self._source_data)
+        self._update_memory_estimate()
 
     def restore_transform_operation(
         self,

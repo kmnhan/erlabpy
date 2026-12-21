@@ -39,6 +39,7 @@ from erlab._provenance._model import (
     stamp_operation_group,
 )
 from erlab._provenance._operations import (
+    ArithmeticOperation,
     AssignAttrsOperation,
     GaussianFilterOperation,
     ImageToolSelectionSourceBinding,
@@ -175,6 +176,38 @@ def test_workspace_figure_preserves_shift_nan_provenance(
         )
 
 
+@pytest.mark.parametrize("visible", [False, True])
+def test_first_output_from_released_editor(
+    manager_context, monkeypatch, tmp_path, anglemap, visible
+):
+    data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
+    path = tmp_path / "editor.itws"
+    with manager_context() as manager:
+        source = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        editor = KspaceTool(data, data_name="scan")
+        expected = editor.output_imagetool_data(editor.Output.CONVERTED)
+        # The released workspace stored the editor without a native input.
+        with monkeypatch.context() as patch:
+            patch.setattr(editor, "_graph_preview", lambda: None)
+            uid = add_source_childtool(manager, editor, source, show=visible)
+            _save_legacy_generation(manager, path)
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager.get_childtool(uid)
+        assert uid in manager._operations.graph
+        monkeypatch.setattr(
+            restored,
+            "_graph_preview",
+            lambda: pytest.fail("Opening a view read the tool input again"),
+        )
+        result = restored._launch_output_imagetool(output_id=restored.Output.CONVERTED)
+        xr.testing.assert_allclose(result.slicer_area._data, expected)
+
+
 def test_declared_result_saved_without_recipe_or_output_window(
     qtbot, tmp_path, manager_context, test_data
 ) -> None:
@@ -202,7 +235,12 @@ def test_declared_result_saved_without_recipe_or_output_window(
 
         def _plot_data(self):
             self.plot_calls += 1
-            return self.tool_data + 1
+            return None if self.result is None else self.result + 1
+
+        def _graph_output_step(self, output_id):
+            if output_id == "calibration.plot":
+                return ArithmeticOperation(symbol="+", scalar=1)
+            return super()._graph_output_step(output_id)
 
         def _restore_persistence_data_items(self, data_items, ds):
             self.result = data_items.get("calibrated")
@@ -224,19 +262,34 @@ def test_declared_result_saved_without_recipe_or_output_window(
         controller.saving._save_workspace_document(workspace)
         assert "calibrated" not in tool.to_dataset()
         assert tool._launch_output_imagetool(output_id="calibration.result") is None
+        graph = manager._operations.graph
         tool.result = expected.copy(deep=True)
         tool.error = error.copy(deep=True)
+        # A listener can inspect the accepted calculation as soon as it is shown.
+        observed = []
+        tool.sigInfoChanged.connect(
+            lambda: observed.append(graph.tool_result_revisions(uid))
+        )
         tool._notify_data_changed()
+        assert observed[0] == graph.tool_result_revisions(uid)
         controller.saving._save_workspace_document(workspace)
         assert not manager._child_node(uid)._childtool_indices
         assert tool.plot_calls == 0
-        graph = manager._operations.graph
         revision = graph.current_revision(uid)
         assert revision in graph.checkpoint_ids
         xr.testing.assert_identical(graph.data(revision), expected)
         extra = dict(graph.entry(uid).outputs)["calibration.error"]
         assert graph.revision(extra).checkpointed
         xr.testing.assert_identical(graph.data(extra), error)
+
+        # Closing the last view must leave both accepted arrays in the graph.
+        view = tool._launch_output_imagetool(output_id="calibration.error")
+        manager._remove_childtool(manager._node_uid_from_window(view), preflight=False)
+        assert graph.tool_result_revisions(uid) == {
+            None: revision,
+            "calibration.error": extra,
+        }
+        controller.saving._save_workspace_document(workspace)
         _assert_tool_results_stored_once(
             workspace, uid, calibrated=expected, error=error
         )
@@ -247,14 +300,20 @@ def test_declared_result_saved_without_recipe_or_output_window(
         xr.testing.assert_identical(restored.result, expected)
         xr.testing.assert_identical(restored.error, error)
         restored.to_file(standalone)
+        plot = restored._launch_output_imagetool(output_id="calibration.plot")
+        graph = manager._operations.graph
+        plot_uid = manager._node_uid_from_window(plot)
+        assert graph.has_recipe(plot_uid)
+        assert graph.followed_entries(plot_uid) == {uid}
+        xr.testing.assert_identical(plot.slicer_area.data, expected + 1)
+        assert restored.plot_calls == 0
         restored.result = restored.error = None
         restored._notify_data_changed()
         controller.saving._save_workspace_document(workspace)
         assert manager._operations.graph.entry(uid).preview_unavailable
         assert restored.plot_calls == 0
-        plot = restored._launch_output_imagetool(output_id="calibration.plot")
-        xr.testing.assert_identical(plot.slicer_area.data, test_data + 1)
-        assert restored.plot_calls == 1
+        assert restored._launch_output_imagetool(output_id="calibration.plot") is None
+        xr.testing.assert_identical(plot.slicer_area.data, expected + 1)
 
     workspace.unlink()
     exported = ToolWindow.from_file(standalone)
@@ -262,6 +321,10 @@ def test_declared_result_saved_without_recipe_or_output_window(
     xr.testing.assert_identical(exported.tool_data, test_data)
     xr.testing.assert_identical(exported.result, expected)
     xr.testing.assert_identical(exported.error, error)
+    standalone_plot = exported._launch_output_imagetool(output_id="calibration.plot")
+    qtbot.addWidget(standalone_plot)
+    xr.testing.assert_identical(standalone_plot.slicer_area.data, expected + 1)
+    assert exported.plot_calls == 1
 
 
 @pytest.mark.parametrize("visible", [False, True])
@@ -291,8 +354,12 @@ def test_tool_result_checkpoint_before_first_output(
         tool.tta_check.setChecked(False)
         tool.energy_spin.setValue(8)
         tool.angle_spin.setValue(10)
-        tool.denoise()
-        qtbot.wait_until(tool.open_btn.isEnabled)
+        with monkeypatch.context() as patch:
+            if embedded:
+                # The released editor did not publish the result to the graph.
+                patch.setattr(tool, "_notify_data_changed", lambda: None)
+            tool.denoise()
+            qtbot.wait_until(tool.open_btn.isEnabled)
         expected = tool.result.copy(deep=True)
         assert not manager._child_node(uid)._childtool_indices
 
@@ -305,10 +372,13 @@ def test_tool_result_checkpoint_before_first_output(
         monkeypatch.setattr(_denoise, "_predict", unexpected)
         if embedded:
             # v3.30.1 stored the completed result in the editor payload.
-            saved = tool.to_dataset()
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    tool, "_managed_output_imagetool_parent", lambda: (None, None)
+                )
+                saved = tool.to_dataset()
             assert saved["denoised"].size
             with monkeypatch.context() as patch:
-                patch.setattr(manager._operations, "observe_preview", lambda _: False)
                 patch.setattr(tool, "to_dataset", lambda: saved)
                 _save_legacy_generation(manager, path)
             assert controller.loading._load_workspace_file(
@@ -330,16 +400,16 @@ def test_tool_result_checkpoint_before_first_output(
         assert (node.pending_workspace_tool_payload is None) == visible
         manager._node_for_target(index).show()
         qtbot.wait_until(lambda: manager.is_workspace_modified)
+
+        def no_rebuild(*args, **kwargs):
+            raise AssertionError("Showing a scan revisited stored calculations")
+
         with monkeypatch.context() as patch:
-            patch.setattr(
-                controller.saving,
-                "_workspace_generation_save_snapshot",
-                lambda *a, **kw: pytest.fail(
-                    "Showing a scan rebuilt a saved tool result"
-                ),
-            )
+            patch.setattr(GraphDocument, "capture", no_rebuild)
+            patch.setattr(workspace_store.WorkspaceStore, "_check_revision", no_rebuild)
+            patch.setattr(workspace_store.WorkspaceStore, "_check_window", no_rebuild)
             assert _request_workspace_save_and_wait(qtbot, manager)
-        _wait_for_workspace_cleanup(qtbot, controller)
+            _wait_for_workspace_cleanup(qtbot, controller)
         controller.saving._save_workspace_document(copy)
         assert (node.pending_workspace_tool_payload is None) == visible
         _assert_tool_results_stored_once(copy, uid, denoised=expected)
@@ -928,10 +998,16 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         check_shared_history(result)
         controller.saving._save_workspace_document(path)
 
-        # Import compares the original descriptions before assigning new IDs.
-        assert controller.loading._load_workspace_file(
-            path, replace=False, associate=False, mark_dirty=True, select=False
-        )
+        # The graph already knows every live and closed input to rebind.
+        with monkeypatch.context() as guard:
+            guard.setattr(
+                manager._provenance_revisions,
+                "recorded_spec",
+                lambda key: pytest.fail(f"Rendered a script for {key} during import"),
+            )
+            assert controller.loading._load_workspace_file(
+                path, replace=False, associate=False, mark_dirty=True, select=False
+            )
         imported = manager._node_for_target(3)
         check_shared_history(imported.uid)
         manager.get_imagetool(2).slicer_area.replace_source_data(scan + 100)
@@ -1097,9 +1173,17 @@ def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
             sum(call.get("operation") == serialized for call in calls) == applications
         )
 
+        # Replacing the document must not publish freshness changes from the
+        # outgoing graph into a new one with the very same window IDs.
+        retired = []
+        monkeypatch.setattr(graph, "_source_state_changed", retired.append)
         assert manager._workspace_controller.loading._load_workspace_file(
             workspace, replace=True, associate=True, mark_dirty=False, select=False
         )
+        assert not retired
+        assert not graph.entry_ids
+        restored_graph = manager._operations.graph
+        assert all(restored_graph.is_stale(uid) for uid in uids[2:])
         restored = manager._node_for_target(uids[-1])
         xr.testing.assert_identical(restored.data_for_role("source"), expected[-1])
         manager._set_metadata_node(restored)

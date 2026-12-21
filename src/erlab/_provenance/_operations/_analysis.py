@@ -6,6 +6,7 @@ import contextlib
 import os
 import typing
 from collections.abc import Hashable, Mapping, Sequence
+from dataclasses import dataclass
 from numbers import Integral
 
 import numpy as np
@@ -1036,6 +1037,16 @@ class ImageDerivativeOperation(CallOperation):
     ]
     kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
 
+    def preview_setup(
+        self, data: xr.DataArray, steps: tuple[ToolProvenanceOperation, ...]
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        # The derivative tool fills missing values only when present.
+        if steps and isinstance(steps[0], FillNaOperation):
+            steps = steps[1:]
+        if bool(data.isnull().any()):
+            return (FillNaOperation(value=0.0), *steps)
+        return steps
+
     @pydantic.model_validator(mode="after")
     def _validate_derivative(self) -> typing.Self:
         if any(not isinstance(key, str) for key in self.kwargs):
@@ -1691,6 +1702,10 @@ class GoldCorrectionOperation(CallOperation):
     along: str = pydantic.Field(default="alpha", min_length=1)
     shift_coords: bool = True
 
+    @classmethod
+    def tool_edit_type(cls) -> type[GoldShiftEdit]:
+        return GoldShiftEdit
+
     def input_slots(self) -> tuple[str, ...]:
         return ("target",)
 
@@ -1709,6 +1724,20 @@ class GoldCorrectionOperation(CallOperation):
             f"Correct with fitted edge(along={self.along!r}, "
             f"shift_coords={self.shift_coords})"
         )
+
+
+@dataclass(frozen=True)
+class GoldShiftEdit:
+    """Change the output grid without changing the accepted edge model."""
+
+    shift_coords: bool
+
+    def apply(
+        self, group: tuple[ToolProvenanceOperation, ...]
+    ) -> tuple[GoldCorrectionOperation]:
+        if len(group) != 1 or not isinstance(group[0], GoldCorrectionOperation):
+            raise ValueError("The output is not a gold correction")
+        return (group[0].model_copy(update={"shift_coords": self.shift_coords}),)
 
 
 class CorrectWithEdgeOperation(_FitOperation):

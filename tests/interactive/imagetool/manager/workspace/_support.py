@@ -361,7 +361,9 @@ def _legacy_tree_manifest(manager, version: int = 4) -> dict[str, typing.Any]:
     """Use the tree layout before the Manager wrote revision objects."""
     manifest, _, _ = manager._workspace_controller.saving._workspace_manifest()
     graph = manifest.pop("operation_graph")
-    assert not graph["revisions"]
+    # The tool dataset embeds its accepted arrays, even if a current build
+    # records them as checkpoints. No saved recipe may depend on the graph.
+    assert not graph["recipes"]
     manifest["schema_version"] = version
     del manifest["provenance_revisions"]
     for entry in manifest["nodes"]:

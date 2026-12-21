@@ -98,81 +98,12 @@ def _dependency_tracker(graph: types.SimpleNamespace) -> _ManagerDependencyTrack
     )
 
 
-def test_dependency_tracker_uses_tool_script_inputs() -> None:
-    source = script(
-        start_label="Source",
-        seed_code="source = data",
-        active_name="source",
-    )
-    dependent = script(
-        start_label="Dependent",
-        seed_code="derived = source",
-        active_name="derived",
-        script_inputs=(
-            ScriptInput(
-                name="source",
-                label="Source",
-                node_uid="source-uid",
-                provenance_spec=source,
-            ),
-        ),
-    )
-
-    class _PassiveNode:
-        is_imagetool = False
-        has_replay_source = False
-        provenance_revision = 0
-        tool_script_inputs = dependent.script_inputs
-
-        @property
-        def tool_window(self):
-            pytest.fail("dependency tracking must not inspect the ToolWindow")
-
-    graph = types.SimpleNamespace(nodes={"dependent-uid": _PassiveNode()})
-    tracker = _dependency_tracker(graph)
-
-    refs = tracker.refs_for_uid("dependent-uid")
-
-    assert len(refs) == 1
-    assert refs[0].node_uid == "source-uid"
-
-
-def test_dependency_tracker_uses_model_owned_provenance_inputs() -> None:
-    dependent = script(
-        start_label="Dependent",
-        seed_code="derived = source",
-        active_name="derived",
-        script_inputs=(
-            ScriptInput(
-                name="source",
-                label="Source",
-                node_uid="source-uid",
-            ),
-        ),
-    )
-    node = types.SimpleNamespace(
-        is_imagetool=False,
-        has_replay_source=False,
-        provenance_revision=0,
-        tool_script_inputs=(),
-        provenance_spec=dependent,
-    )
-    graph = types.SimpleNamespace(nodes={"dependent-uid": node})
-    tracker = _dependency_tracker(graph)
-
-    refs = tracker.refs_for_uid("dependent-uid")
-
-    assert len(refs) == 1
-    assert refs[0].node_uid == "source-uid"
-
-
 def test_dependency_tracker_handles_cycles_and_missing_nodes() -> None:
     def node(*inputs: ScriptInput):
         return types.SimpleNamespace(
             is_imagetool=False,
-            has_replay_source=False,
             provenance_revision=0,
-            tool_script_inputs=inputs,
+            dependency_inputs=inputs,
         )
 
     graph = types.SimpleNamespace(
@@ -189,48 +120,21 @@ def test_dependency_tracker_handles_cycles_and_missing_nodes() -> None:
     assert not tracker.transitively_depends_on("first", "absent")
 
 
-def test_dependency_tracker_indexes_dependents_and_caches_status() -> None:
+def test_dependency_tracker_reads_current_source_tokens() -> None:
     initial_snapshot = "snapshot-1"
-    source_spec = script(
-        start_label="Source",
-        seed_code="source = data",
-        active_name="source",
-    )
-    dependent_spec = script(
-        start_label="Dependent",
-        seed_code="derived = source",
-        active_name="derived",
-        script_inputs=(
-            ScriptInput(
-                name="source",
-                label="Source",
-                node_uid="source-uid",
-                node_snapshot_token=initial_snapshot,
-                provenance_spec=source_spec,
-            ),
-        ),
-    )
-    snapshot = [initial_snapshot]
-    snapshot_calls: list[str] = []
-
-    def _snapshot_token_for_role(role: str) -> str:
-        snapshot_calls.append(role)
-        return snapshot[0]
-
     source_node = types.SimpleNamespace(
-        is_imagetool=True,
-        tool_window=None,
-        tool_script_inputs=(),
-        provenance_spec=None,
+        dependency_inputs=(),
         provenance_revision=0,
-        snapshot_token_for_role=_snapshot_token_for_role,
+        snapshot_token_for_role=lambda role: initial_snapshot,
     )
     dependent_node = types.SimpleNamespace(
-        is_imagetool=True,
-        has_replay_source=False,
-        tool_window=None,
-        tool_script_inputs=(),
-        provenance_spec=dependent_spec,
+        dependency_inputs=(
+            ScriptInput(
+                name="source",
+                node_uid="source-uid",
+                node_snapshot_token=initial_snapshot,
+            ),
+        ),
         provenance_revision=0,
     )
     graph = types.SimpleNamespace(
@@ -244,20 +148,16 @@ def test_dependency_tracker_indexes_dependents_and_caches_status() -> None:
     tracker.note_uid("dependent-uid")
 
     assert tracker.status_for_uid("dependent-uid") == "current"
-    assert tracker.status_for_uid("dependent-uid") == "current"
-    assert snapshot_calls == ["displayed"]
-
-    snapshot[0] = "snapshot-2"
-    assert tracker.dependent_uids("source-uid") == ["dependent-uid"]
+    source_node.snapshot_token_for_role = lambda role: "snapshot-2"
     assert tracker.status_for_uid("dependent-uid") == "changed"
-    assert snapshot_calls == ["displayed", "displayed"]
+    assert tracker.dependent_uids("source-uid") == ["dependent-uid"]
 
     graph.nodes.pop("source-uid")
     tracker.clear_uid("source-uid")
     assert tracker.dependent_uids("source-uid") == ["dependent-uid"]
     assert tracker.status_for_uid("dependent-uid") == "missing"
 
-    snapshot[0] = initial_snapshot
+    source_node.snapshot_token_for_role = lambda role: initial_snapshot
     graph.nodes["source-uid"] = source_node
     tracker.note_uid("source-uid")
     assert tracker.status_for_uid("dependent-uid") == "current"
@@ -308,27 +208,11 @@ def test_dependency_tracker_drops_missing_uid_from_pending_index() -> None:
 def test_dependency_tracker_cache_follows_node_identity_and_revision(
     monkeypatch,
 ) -> None:
-    def _dependent_spec(source_uid: str) -> ToolProvenanceSpec:
-        return script(
-            start_label="Dependent",
-            seed_code="derived = source",
-            active_name="derived",
-            script_inputs=(
-                ScriptInput(
-                    name="source",
-                    label="Source",
-                    node_uid=source_uid,
-                ),
-            ),
-        )
+    def inputs(uid):
+        return (ScriptInput(name="source", node_uid=uid),)
 
     node = types.SimpleNamespace(
-        is_imagetool=True,
-        has_replay_source=False,
-        tool_window=None,
-        tool_script_inputs=(),
-        provenance_spec=_dependent_spec("source-a"),
-        provenance_revision=0,
+        dependency_inputs=inputs("source-a"), provenance_revision=0
     )
     graph = types.SimpleNamespace(nodes={"dependent": node})
     tracker = _dependency_tracker(graph)
@@ -350,17 +234,13 @@ def test_dependency_tracker_cache_follows_node_identity_and_revision(
     assert tracker.refs_for_uid("dependent")[0].node_uid == "source-a"
     assert ref_scans == 1
 
-    node.provenance_spec = _dependent_spec("source-b")
+    node.dependency_inputs = inputs("source-b")
     node.provenance_revision += 1
     assert tracker.refs_for_uid("dependent")[0].node_uid == "source-b"
     assert ref_scans == 2
 
     replacement = types.SimpleNamespace(
-        is_imagetool=True,
-        has_replay_source=False,
-        tool_window=None,
-        tool_script_inputs=(),
-        provenance_spec=_dependent_spec("source-c"),
+        dependency_inputs=inputs("source-c"),
         provenance_revision=node.provenance_revision,
     )
     graph.nodes["dependent"] = replacement
@@ -373,58 +253,16 @@ def test_dependency_tracker_does_not_scan_all_nodes_for_dependents() -> None:
         def __iter__(self):
             pytest.fail("dependent lookup must not scan all manager nodes")
 
-    source_spec = script(
-        start_label="Source",
-        seed_code="source = data",
-        active_name="source",
-    )
-    dependent_spec = script(
-        start_label="Dependent",
-        seed_code="derived = source",
-        active_name="derived",
-        script_inputs=(
-            ScriptInput(
-                name="source",
-                label="Source",
-                node_uid="source-uid",
-                provenance_spec=source_spec,
-            ),
-        ),
-    )
+    def node(*inputs):
+        return types.SimpleNamespace(dependency_inputs=inputs, provenance_revision=0)
+
+    source = ScriptInput(name="source", node_uid="source-uid")
     nodes = _NoIterationDict(
         {
-            "source-uid": types.SimpleNamespace(
-                is_imagetool=True,
-                has_replay_source=False,
-                tool_window=None,
-                tool_script_inputs=(),
-                provenance_spec=source_spec,
-                provenance_revision=0,
-            ),
-            "dependent-b": types.SimpleNamespace(
-                is_imagetool=True,
-                has_replay_source=False,
-                tool_window=None,
-                tool_script_inputs=(),
-                provenance_spec=dependent_spec,
-                provenance_revision=0,
-            ),
-            "unrelated": types.SimpleNamespace(
-                is_imagetool=True,
-                has_replay_source=False,
-                tool_window=None,
-                tool_script_inputs=(),
-                provenance_spec=None,
-                provenance_revision=0,
-            ),
-            "dependent-a": types.SimpleNamespace(
-                is_imagetool=True,
-                has_replay_source=False,
-                tool_window=None,
-                tool_script_inputs=(),
-                provenance_spec=dependent_spec,
-                provenance_revision=0,
-            ),
+            "source-uid": node(),
+            "dependent-b": node(source),
+            "unrelated": node(),
+            "dependent-a": node(source),
         }
     )
     graph = types.SimpleNamespace(nodes=nodes)
