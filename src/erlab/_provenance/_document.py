@@ -977,7 +977,7 @@ class GraphDocument(_Record):
                 update.stale.add(uid)
         update.commit()
         # Use the writer's rules for open windows, saved inputs and readers.
-        if missing := set(staged._checkpoint_ids_for(records)) - checkpoint_ids:
+        if missing := staged.checkpoint_ids_for(records) - checkpoint_ids:
             raise ValueError(
                 f"Workspace is missing graph checkpoints: {sorted(missing)}"
             )

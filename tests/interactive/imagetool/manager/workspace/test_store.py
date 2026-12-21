@@ -348,7 +348,7 @@ def test_graph_checkpoint_save_shares_buffers_and_keeps_lazy_data(lazy):
     else:
         assert np.shares_memory(serialized.data, captured.data)
         assert not serialized.data.flags.writeable
-    saved = graph._checkpoint_data_for_save("original")
+    saved = graph.checkpoint_snapshot("original")
     saved.attrs["nested"]["value"] = 10
     saved.offset.encoding["nested"]["value"] = 20
     assert captured.offset.encoding["nested"]["value"] == 2

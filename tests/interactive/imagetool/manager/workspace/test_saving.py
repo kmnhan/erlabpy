@@ -73,6 +73,7 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     action_map_by_object_name,
     adopt_workspace_path,
+    copy_full_code_for_uid,
     select_child_tool,
     select_tools,
 )
@@ -7754,10 +7755,15 @@ def _thin_in_place(manager, node):
 
 @pytest.mark.parametrize(
     ("promote", "auto", "reopen"),
-    [(False, True, True), (True, False, True), (True, False, False)],
+    [
+        (False, True, True),
+        (False, False, True),
+        (True, False, True),
+        (True, False, False),
+    ],
 )
 def test_gold_output_keeps_pasted_steps_across_restore(
-    qtbot, manager_context, gold, tmp_path, promote, auto, reopen
+    qtbot, manager_context, gold, tmp_path, monkeypatch, promote, auto, reopen
 ):
     from erlab.interactive.fermiedge import GoldTool
 
@@ -7800,20 +7806,35 @@ def test_gold_output_keeps_pasted_steps_across_restore(
         fit = graph.current_revision(editor)
         if promote:
             manager.promote_child_imagetool(corrected)
-        controller = manager._workspace_controller
-        if reopen:
+
+        def reopen_result():
+            controller = manager._workspace_controller
             controller.saving._save_workspace_document(path)
             assert controller.loading._load_workspace_file(
                 path, replace=True, associate=True, mark_dirty=False, select=False
             )
-        graph = manager._operations.graph
-        node = manager._node_for_target(corrected)
-        node.show()
-        if reopen:
+            result = manager._node_for_target(corrected)
+            result.show()
             manager._child_node(editor).show()
-        tool = manager.get_childtool(editor)
-        qtbot.wait_until(lambda: tool.result is not None)
-        controller._drain_workspace_deferred_events()
+            restored = manager.get_childtool(editor)
+            qtbot.wait_until(lambda: restored.result is not None)
+            controller._drain_workspace_deferred_events()
+            return manager._operations.graph, result, restored
+
+        monkeypatch.setattr(
+            QtWidgets.QInputDialog, "getText", lambda *a, **kw: ("reference", True)
+        )
+
+        def check_export(data):
+            code = copy_full_code_for_uid(monkeypatch, manager, corrected)
+            actual = _exec_generated_code(code, {"reference": gold.copy(deep=True)})
+            xr.testing.assert_identical(actual["corrected"], data)
+
+        if reopen:
+            graph, node, tool = reopen_result()
+        else:
+            node = manager._node_for_target(corrected)
+            node.show()
         assert graph.current_revision(corrected) == revision
         assert not graph.is_stale(corrected)
         assert graph.entry(corrected).auto == auto
@@ -7826,10 +7847,15 @@ def test_gold_output_keeps_pasted_steps_across_restore(
         if auto:
             qtbot.wait_until(lambda: graph.current_revision(corrected) != revision)
         else:
+            if reopen:
+                graph, node, _ = reopen_result()
             assert graph.is_stale(corrected)
-            xr.testing.assert_identical(graph.data(revision), expected)
+            assert graph.current_revision(corrected) == revision
+            xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+            check_export(expected)
             graph.refresh(corrected)
         xr.testing.assert_identical(node.slicer_area.displayed_data, updated)
+        check_export(updated)
         assert graph.current_revision(editor) == fit
         assert not graph.is_stale(edge)
         assert not graph.is_stale(corrected)

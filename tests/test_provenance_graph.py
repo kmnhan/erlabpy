@@ -289,7 +289,7 @@ def test_replacing_a_derived_entry_reapplies_its_previous_step(graph) -> None:
         assert crop != b0
         assert graph.is_virtual(crop)
         with pytest.raises(ValueError, match="no data checkpoint"):
-            graph._checkpoint_data_for_save(crop)
+            graph.checkpoint_snapshot(crop)
         assert graph.revision(crop).producer.inputs == (("data", a1),)
         assert graph.revision(b0).producer.inputs == (("data", a0),)
         xr.testing.assert_identical(graph.data(b0), xr.DataArray([2, 3], dims="x"))
@@ -659,8 +659,10 @@ def test_coordinate_selection_and_fit_storage_without_a_window():
         expression.apply(data)
 
 
-def test_acceptance_path_imports_no_qt_or_manager() -> None:
+def test_graph_workflows_without_qt_or_manager(tmp_path):
+    # A fresh interpreter catches lazy imports, even when pytest has loaded Qt.
     code = textwrap.dedent("""
+        import pathlib
         import runpy
         import sys
 
@@ -674,18 +676,26 @@ def test_acceptance_path_imports_no_qt_or_manager() -> None:
 
         sys.meta_path.insert(0, BlockHost())
         suite = runpy.run_path(sys.argv[1])
-        suite["test_replace_preserves_recorded_input_until_refresh"](suite["ProvenanceGraph"]())
-        suite["test_reload_from_memory_keeps_the_source_checkpoint"](suite["ProvenanceGraph"]())
-        suite["test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites"]()
-        suite["test_fit_refresh_keeps_the_recorded_uncertainty_until_requested"](suite["ProvenanceGraph"]())
-        suite["test_tool_view_owns_only_its_group_across_copy_and_restore"](suite["ProvenanceGraph"]())
-        suite["test_accepted_tool_uses_one_selection_for_all_results"](suite["ProvenanceGraph"]())
-        suite["test_tool_output_reapplies_accepted_inputs_without_refresh"]()
-        suite["test_coordinate_selection_and_fit_storage_without_a_window"]()
-        suite["test_recorded_code_preserves_each_steps_settings"]()
+        suite["_check_graph_workflows"](pathlib.Path(sys.argv[2]))
         assert "erlab.interactive" not in sys.modules
     """)
-    subprocess.run([sys.executable, "-c", code, __file__], check=True)
+    subprocess.run([sys.executable, "-c", code, __file__, str(tmp_path)], check=True)
+
+
+def _check_graph_workflows(tmp_path):
+    test_replace_preserves_recorded_input_until_refresh(ProvenanceGraph())
+    test_reload_from_memory_keeps_the_source_checkpoint(ProvenanceGraph())
+    test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites()
+    test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(ProvenanceGraph())
+    test_tool_view_owns_only_its_group_across_copy_and_restore(ProvenanceGraph())
+    test_accepted_tool_uses_one_selection_for_all_results(ProvenanceGraph())
+    test_tool_output_reapplies_accepted_inputs_without_refresh()
+    test_tool_result_and_changed_targets_publish_together()
+    test_mixed_history_is_reviewed_and_published_by_the_graph()
+    test_coordinate_selection_and_fit_storage_without_a_window()
+    test_recorded_code_preserves_each_steps_settings()
+    _check_saved_operations()
+    _check_saved_file_call(tmp_path)
 
 
 def test_status_and_provenance_queries_preserve_lazy_data(graph) -> None:
@@ -3282,28 +3292,6 @@ def test_file_backed_checkpoint_releases_source_after_last_owner(tmp_path):
         }
 
 
-def test_saved_operations_without_qt(tmp_path):
-    # Import the actual catalog only after installing the Qt import check.
-    code = textwrap.dedent("""
-        import pathlib
-        import runpy
-        import sys
-
-        class BlockQt:
-            def find_spec(self, fullname, path, target=None):
-                blocked = {"qtpy", "PyQt6", "PySide6", "pyqtgraph"}
-                if fullname.partition(".")[0] in blocked:
-                    raise AssertionError(f"Unexpected Qt import: {fullname}")
-                return None
-
-        sys.meta_path.insert(0, BlockQt())
-        suite = runpy.run_path(sys.argv[1])
-        suite["_check_saved_operations"]()
-        suite["_check_saved_file_call"](pathlib.Path(sys.argv[2]))
-    """)
-    subprocess.run([sys.executable, "-c", code, __file__, str(tmp_path)], check=True)
-
-
 def _check_saved_operations():
     import erlab
     from erlab._provenance import Application
@@ -4056,6 +4044,9 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
     view = graph.tool_output("editor", "clean")
     first, *rest = group(1, rename=True)
     graph.submit({"result": Recipe.bind(first, view)}, then=_following("result", *rest))
+    with pytest.raises(ValueError, match="complete group"):
+        graph.update_tool_output(view, (first,))
+    assert not graph.is_stale("result")
     with xr.set_options(keep_attrs=True):
         graph.replace(
             "result",
@@ -5355,6 +5346,63 @@ def test_edit_repeated_recorded_input_preserves_distinct_pending_recipes(graph):
     assert graph.followed_entries("total") == {"a", "b"}
     assert graph.is_stale("total")
     xr.testing.assert_identical(graph.data(graph.refresh("total")), xr.DataArray(40))
+
+
+def test_mixed_history_is_reviewed_and_published_by_the_graph():
+    from contextlib import contextmanager
+
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._graph import CapturedCheckpoint, HistoryInstallation
+
+    stale = []
+    graph = ProvenanceGraph(source_became_stale=stale.append)
+    graph.add_source("source", xr.DataArray(2))
+    initial = graph.derive("native", Recipe.bind(Scale(2), Follow("source")))
+    original = graph.add_source("external", xr.DataArray(5))
+    graph.derive("dependent", Recipe.bind(Scale(3), Follow("external")))
+    before = graph.workspace_version
+    revisions = graph.revision_ids
+    events = []
+
+    @contextmanager
+    def install(accept):
+        def review():
+            events.append("review")
+            assert graph.current_revision("native") != initial
+            assert graph.current_revision("external") == "new"
+            assert not graph.is_stale("dependent")
+            with pytest.raises(RuntimeError, match="review"):
+                graph.remove_entry("source")
+            if not accept:
+                raise ValueError("rejected")
+
+        def published():
+            events.append(("published", graph.is_stale("dependent")))
+
+        peer = CapturedCheckpoint("external", "new", xr.DataArray(8))
+        try:
+            yield HistoryInstallation((peer,), review, published)
+        except ValueError:
+            assert graph.current_revision("external") == original
+            assert graph.current_revision("native") == initial
+            events.append("undo")
+            raise
+
+    change = HistoryChange("native", initial, "edit", Scale(4))
+    with pytest.raises(ValueError, match="rejected"):
+        graph.change_history([change], install_peers=install(False))
+    assert events == ["review", "undo"]
+    assert not stale
+    assert graph.workspace_version == before
+    assert graph.revision_ids == revisions
+    assert not graph.is_stale("dependent")
+
+    graph.change_history([change], install_peers=install(True))
+    assert events == ["review", "undo", "review", ("published", True)]
+    assert stale == ["dependent"]
+    assert graph.workspace_version[0] == before[0] + 1
+    assert graph.data(graph.current_revision("native")).item() == 8
+    assert graph.data(graph.refresh("dependent")).item() == 24
 
 
 def test_history_batch_evaluates_all_windows_before_publication(graph):

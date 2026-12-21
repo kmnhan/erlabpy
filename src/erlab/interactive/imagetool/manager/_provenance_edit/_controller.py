@@ -20,7 +20,11 @@ from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._document import detached_script_input
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import DisplayFilter, notify_after_commit
+from erlab._provenance._graph import (
+    DisplayFilter,
+    HistoryInstallation,
+    notify_after_commit,
+)
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -110,7 +114,6 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
-    from erlab._provenance._graph import _Publication
     from erlab._provenance._settings import ExecutionSettings
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive.imagetool.manager._extensions._execution import (
@@ -2305,9 +2308,7 @@ class _ProvenanceEditController:
             self._manager._operations.graph.change_history(
                 changes,
                 files=files,
-                install_peers=functools.partial(
-                    self._install_history_peers, edits, approval, publication
-                ),
+                install_peers=self._install_history_peers(edits, approval, publication),
             )
             publication.publish()
 
@@ -2317,12 +2318,16 @@ class _ProvenanceEditController:
         edits: Sequence[_ValidatedProvenanceEdit],
         approval: contextlib.ExitStack,
         publication: _ReplaySourceCapture,
-        update: _Publication,
-    ) -> typing.Iterator[Callable[[], None]]:
+    ) -> typing.Iterator[HistoryInstallation]:
         """Keep every window reversible through workspace and extension review."""
         installed: dict[str, str] = {}
+        checkpoints = []
         bindings: list[Callable[[], None]] = []
         operations = self._manager._operations
+
+        def review() -> None:
+            publication.require_current_for_publication()
+            approval.close()
 
         def publish() -> None:
             for bind in bindings:
@@ -2354,16 +2359,13 @@ class _ProvenanceEditController:
                 rollback.callback(edit.node._undo_data_installation())
                 self._apply_validated_edit(edit, installation=revisions)
                 if edit.node.uid in operations.graph:
-                    bindings.append(
-                        operations.stage_history_checkpoint(
-                            edit.node, update, revisions
-                        )
+                    checkpoint, bind = operations.history_checkpoint(
+                        edit.node, revisions
                     )
+                    checkpoints.append(checkpoint)
+                    bindings.append(bind)
                 installed[edit.node.uid] = edit.node.snapshot_token
-            yield publish
-            publication.require_current_for_publication()
-            with update.review_history():
-                approval.close()
+            yield HistoryInstallation(tuple(checkpoints), review, publish)
             rollback.pop_all()
 
     def _approved_recorded_revision_entries(

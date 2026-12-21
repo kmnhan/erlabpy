@@ -186,7 +186,7 @@ def workspace_records(
         manager, include_retained_roots=False, legacy_only=True
     )
     existing = manager._provenance_revisions._reachable_records(roots.union(graph_ids))
-    required = set(graph._checkpoint_ids_for(graph_ids))
+    required = graph.checkpoint_ids_for(graph_ids)
     for key in sorted(graph_ids):
         record = existing.get(key)
         if key in required:
@@ -279,7 +279,7 @@ def revision_object_writes(
             )
             continue
         data = (
-            graph._checkpoint_data_for_save(record.revision_id)
+            graph.checkpoint_snapshot(record.revision_id)
             if graph is not None and not store.has_data(record.revision_id)
             else store._checkpoint_data_for_save(record.revision_id)
         )

@@ -418,7 +418,7 @@ class _ProvenanceRevisionStore:
                 and not self.has_data(key)
                 and graph.has_revision(key)
             ):
-                self.attach_checkpoint(key, graph._checkpoint_data_for_save(key))
+                self.attach_checkpoint(key, graph.checkpoint_snapshot(key))
 
     def release_graph_result(self, revision_id: str) -> None:
         if revision_id in self._graph_owned:

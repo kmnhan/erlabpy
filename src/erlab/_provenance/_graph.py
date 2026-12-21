@@ -80,7 +80,9 @@ class ToolOutput:
     targets: Mapping[str, PreviewInput | None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if len(self.operations) != 1 and not is_unary_group(self.operations):
+        if len(self.operations) == 1 and self.operations[0].group is None:
+            return
+        if not is_unary_group(self.operations):
             raise ValueError("An output needs one operation or a complete group")
 
 
@@ -555,6 +557,29 @@ class _RetainedCalculation:
 
     revision_id: str
     recipe: Recipe | FileLoad | None
+
+
+@dataclass(frozen=True)
+class CapturedCheckpoint:
+    """A protected source and its optional filtered display, supplied by a host."""
+
+    entry_id: str
+    revision_id: str
+    data: xr.DataArray
+    file_load: FileLoad | None = None
+    display: (
+        tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray] | None
+    ) = None
+    backing: FileVersion | None = None
+
+
+@dataclass(frozen=True)
+class HistoryInstallation:
+    """Host contributions to a history edit, reversible until review succeeds."""
+
+    checkpoints: tuple[CapturedCheckpoint, ...]
+    review: Callable[[], None]
+    after_commit: Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -1058,13 +1083,14 @@ class ProvenanceGraph:
     @property
     def checkpoint_ids(self) -> frozenset[str]:
         """Return payloads the workspace must store for sources and open windows."""
-        return frozenset(self._checkpoint_ids_for(self.workspace_revision_ids))
+        return self.checkpoint_ids_for(self.workspace_revision_ids)
 
-    def _checkpoint_ids_for(self, revisions: Iterable[str]) -> Iterator[str]:
+    def checkpoint_ids_for(self, revisions: Iterable[str]) -> frozenset[str]:
+        """Select the physical checkpoints from an already captured revision set."""
         required = {key for inputs in self._readers.values() for key in inputs}
         for entry in self._entries.values():
             required.update((entry.source_revision_id, entry.revision_id))
-        return (
+        return frozenset(
             key
             for key in revisions
             if key in required or self._revisions[key].record.checkpointed
@@ -1386,7 +1412,7 @@ class ProvenanceGraph:
             payload is not None and not has_deferred_variables(payload)
         )
 
-    def _checkpoint_data_for_save(self, revision_id: str) -> xr.DataArray:
+    def checkpoint_snapshot(self, revision_id: str) -> xr.DataArray:
         """Share immutable buffers with the writer without replaying virtual steps."""
         payload = self._checkpoint_payload(revision_id)
         if payload is None:
@@ -1455,10 +1481,20 @@ class ProvenanceGraph:
         backing: FileVersion | None = None,
         display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
         | None = None,
-        publication: _Publication | None = None,
     ) -> None:
         """Bind an already protected checkpoint from the host revision store."""
         self._write_generation()
+        self._bind_checkpoint(
+            CapturedCheckpoint(
+                entry_id, revision_id, owned, file_load, display, backing
+            )
+        )
+
+    def _bind_checkpoint(
+        self, checkpoint: CapturedCheckpoint, publication: _Publication | None = None
+    ) -> None:
+        entry_id, revision_id = checkpoint.entry_id, checkpoint.revision_id
+        owned, display = checkpoint.data, checkpoint.display
         check_id(entry_id)
         check_id(revision_id)
         if not isinstance(owned, xr.DataArray):
@@ -1473,9 +1509,11 @@ class ProvenanceGraph:
         self._publish_adopted(
             entry_id,
             _StoredRevision(
-                DataRevision(revision_id, file_load, True, backing),
+                DataRevision(
+                    revision_id, checkpoint.file_load, True, checkpoint.backing
+                ),
                 revision_id,
-                file_load,
+                checkpoint.file_load,
                 owned,
                 (),
             ),
@@ -3216,10 +3254,7 @@ class ProvenanceGraph:
         changes: Sequence[HistoryChange],
         *,
         files: FileReads | None = None,
-        install_peers: Callable[
-            [_Publication], AbstractContextManager[Callable[[], None]]
-        ]
-        | None = None,
+        install_peers: AbstractContextManager[HistoryInstallation] | None = None,
     ) -> None:
         """Evaluate the whole selection, then install all of its results together."""
         generation = self._write_generation()
@@ -4017,10 +4052,7 @@ class ProvenanceGraph:
         recipes: dict[str, Recipe | FileLoad | None],
         historical: set[str],
         check_current: Callable[[], None],
-        install_peers: Callable[
-            [_Publication], AbstractContextManager[Callable[[], None]]
-        ]
-        | None = None,
+        install_peers: AbstractContextManager[HistoryInstallation] | None = None,
         auto: Mapping[str, bool] | None = None,
     ) -> None:
         sources = {
@@ -4094,9 +4126,16 @@ class ProvenanceGraph:
                     )
                 update.bind(entry, source_data, data, sources.get(target))
 
-            after_peers = None
+            installed = None
             if install_peers is not None:
-                after_peers = peers.enter_context(install_peers(update))
+                installed = peers.enter_context(install_peers)
+                for checkpoint in installed.checkpoints:
+                    uid = checkpoint.entry_id
+                    if uid not in self._entries or uid in update.entries:
+                        raise ValueError(
+                            "A history edit needs distinct existing entries"
+                        )
+                    self._bind_checkpoint(checkpoint, update)
                 source_changes.update(update.entries.keys() - result.entries.keys())
                 check_current()
             update.invalidate(source_changes)
@@ -4119,7 +4158,12 @@ class ProvenanceGraph:
                     update.stale.add(uid)
                     update.auto.add(uid)
             result.files.verify()
-        update.commit(after_commit, after_peers)
+            if installed is not None:
+                with update.review_history():
+                    installed.review()
+        update.commit(
+            after_commit, installed.after_commit if installed is not None else None
+        )
 
     def _restore_edit_bindings(
         self,

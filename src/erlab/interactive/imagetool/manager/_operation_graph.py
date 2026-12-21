@@ -37,6 +37,7 @@ from erlab._provenance._files import (
 )
 from erlab._provenance._graph import (
     BatchCalculationError,
+    CapturedCheckpoint,
     CheckpointStep,
     EvaluatedPreview,
     PreviewInput,
@@ -71,7 +72,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument, RecordedHistory
-    from erlab._provenance._graph import DisplayFilter, _Publication
+    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import (
         ScriptInputDataRole,
         ToolProvenanceOperation,
@@ -603,18 +604,17 @@ class _ManagedOperations:
             display = (revision, operation, shown)
         return source_key, source_data, display
 
-    def stage_history_checkpoint(
-        self, node: _ManagedWindowNode, publication: _Publication, rollback: ExitStack
-    ) -> Callable[[], None]:
-        """Move an input of a native calculation with its edited window."""
+    def history_checkpoint(
+        self, node: _ManagedWindowNode, rollback: ExitStack
+    ) -> tuple[CapturedCheckpoint, Callable[[], None]]:
+        """Capture a host input. Only bind the window after the graph commits."""
         source, values, display = self._checkpoint_values(node, rollback=rollback)
-        self.graph.adopt_checkpoint(
+        checkpoint = CapturedCheckpoint(
             node.uid,
             source,
             values,
             file_load=self._legacy_file_load(node),
             display=display,
-            publication=publication,
         )
 
         def bind() -> None:
@@ -624,7 +624,7 @@ class _ManagedOperations:
                 self._retain_host_revision(display[0], node.uid)
             self._tokens[node.uid] = node.snapshot_token
 
-        return bind
+        return checkpoint, bind
 
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None

@@ -1164,7 +1164,7 @@ def test_goldtool_update_inputs_invalidates_fit_and_can_refit(
 
 
 def test_goldtool_apply_inputs_ignores_late_results_from_aborted_task(
-    qtbot, gold, monkeypatch
+    qtbot, gold
 ) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
@@ -1180,9 +1180,6 @@ def test_goldtool_apply_inputs_ignores_late_results_from_aborted_task(
     stale_task = _DummyTask()
     win._fit_task = stale_task
 
-    perform_called: list[bool] = []
-    monkeypatch.setattr(win, "perform_fit", lambda: perform_called.append(True))
-
     new_gold = gold.copy(deep=True)
     new_gold.data = np.asarray(new_gold.data) * 1.01
     script_input = ScriptInput(name="data")
@@ -1192,14 +1189,14 @@ def test_goldtool_apply_inputs_ignores_late_results_from_aborted_task(
     assert stale_task.aborted is True
     assert win._fit_task is None
     assert not hasattr(win, "edge_center")
-    assert not perform_called
+    assert win.result is None
 
     stale_center = gold.mean("eV")
     stale_stderr = xr.ones_like(stale_center)
     win.post_fit(stale_center, stale_stderr, task=stale_task)
 
     assert not hasattr(win, "edge_center")
-    assert not perform_called
+    assert win.result is None
 
     win.progress.setMaximum(5)
     win.progress.setValue(0)
@@ -1547,24 +1544,23 @@ def test_goldtool_post_fit_accepts_current_task_and_disconnects(
     win._fit_task = task
 
     disconnected: list[EdgeFitTask] = []
-    perform_called: list[bool] = []
-    replace_called: list[bool] = []
+    results = []
+    win.sigDataChanged.connect(lambda: results.append(win.result))
     monkeypatch.setattr(
         GoldTool,
         "_disconnect_fit_task_signals",
         staticmethod(lambda fit_task: disconnected.append(fit_task)),
     )
-    monkeypatch.setattr(win, "perform_fit", lambda: perform_called.append(True))
-    monkeypatch.setattr(win, "_replace_last_state", lambda: replace_called.append(True))
 
-    edge_center = gold.mean("eV")
-    edge_stderr = xr.ones_like(edge_center)
+    edge_center = 0.0001 * gold[win._along_dim] ** 2
+    edge_stderr = xr.full_like(edge_center, 0.001)
     win.post_fit(edge_center, edge_stderr, task=task)
 
     assert disconnected == [task]
     assert win._fit_task is None
-    assert perform_called == [True]
-    assert replace_called == [True]
+    assert win.result is not None
+    assert len(results) == 1
+    assert results[0] is win.result
     xr.testing.assert_identical(win.edge_center, edge_center)
     xr.testing.assert_identical(win.edge_stderr, edge_stderr)
 
@@ -1572,8 +1568,8 @@ def test_goldtool_post_fit_accepts_current_task_and_disconnects(
     rejected_center = edge_center + 1.0
     win.post_fit(rejected_center, edge_stderr)
 
-    assert perform_called == [True]
-    assert replace_called == [True]
+    assert len(results) == 1
+    assert results[0] is win.result
     xr.testing.assert_identical(win.edge_center, edge_center)
 
 
