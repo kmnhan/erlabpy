@@ -1,79 +1,75 @@
 # Figure creation and reuse
 
-Suppose you have energy–momentum cuts through the same band at two
-temperatures. You want the same momentum range, energy range and color
-scale in both panels. Start with one cut and check the scale before you
-add the second.
+In {doc}`Figure Composer <../../reference/gui/figure-composer>`, a recipe
+stores the plotting steps for a figure. For worked examples, see the
+{ref}`plotting gallery <how-to-plotting>`.
 
 (how-to-gui-figure-composer)=
 
-## Comparing two cuts
+## Creating and exporting a reusable figure
 
-In the Manager, right-click the first cut and choose
-{guilabel}`Add to Figure…`. Choose {guilabel}`New Figure` if you already
-have a figure open. In Figure Composer, set {guilabel}`Layout` to one row
-of two panels. In {guilabel}`Recipe`, check that the image uses the first
-panel.
-
-Now choose {guilabel}`Add to Figure…` on the second cut. Choose
-{guilabel}`Add New Step` and select the second panel. The
-{guilabel}`Sources` tab should list both cuts. The small diagrams in
-{guilabel}`Recipe` show which panel each step affects.
-
-Compare the axes and the energy of the Fermi level. Check the color limits
-on both images. A common color scale lets you compare intensities only
-if the scans have comparable normalization. For example, check the
-acquisition times before interpreting a change in spectral weight.
+1. In the Manager, select the ImageTool rows to plot. Right-click the
+   selection and choose {guilabel}`Add to Figure…`.
+2. If another figure is open, set {guilabel}`Action` to {guilabel}`New Figure`.
+3. In Figure Composer, arrange the panels in {guilabel}`Layout`. In
+   {guilabel}`Recipe`, assign each plotting step to its axes and source.
 
 (how-to-gui-export-figure)=
 
-### Exporting the comparison
+### Exporting the figure
 
-Use the {guilabel}`Export` tab to set the resolution and margins. Check
-the saved figure at its final size. Make sure both temperature labels
-are legible and the colorbar fits inside the page.
+Set the output DPI, transparency, bounding box, and padding in the {guilabel}`Export`
+tab. Choose {guilabel}`Export` to save the rendered figure.
 
 (how-to-gui-preserve-figure-recipe)=
 
-### Keeping the figure editable
+### Preserving the figure recipe
 
-{ref}`Save the workspace <how-to-gui-save-manager-workspace>` to keep the
-figure, its sources and the plotting steps together. For a notebook,
-choose {guilabel}`Copy Code` if you already have both arrays. Choose
-{guilabel}`Copy Full Code` in the Manager to include the recorded analysis
-that produced them. See the {ref}`plotting gallery <how-to-plotting>` for
-more examples.
+Save the Manager workspace to preserve the figure, recipe, and sources together. Use
+{guilabel}`Copy Code` when the source data already exists as Python variables. Use
+{guilabel}`Copy Full Code` in the Manager when the copied code must also recreate the
+recorded analysis inputs and operations.
+
+Use {ref}`how-to-gui-reuse-figure-recipe` when the same layout and plotting operations
+must be applied to another dataset. Use {ref}`how-to-plotting-figure-styles` for a
+custom Matplotlib stylesheet.
+
+(how-to-gui-start-empty-figure)=
+
+## Creating a figure before all source data is available
+
+1. In the Manager, choose {menuselection}`File --> New Empty Figure`.
+2. Set up the panels in {guilabel}`Layout`.
+3. Drag rows from the Manager to {guilabel}`Sources` or choose
+   {guilabel}`Add…`. Assign each source to its steps in {guilabel}`Recipe`.
+
+To add a completed fit, select its ftool row and add a {guilabel}`Fit plot`
+step. See {ref}`how-to-gui-plot-fit`.
 
 (how-to-gui-reuse-figure-recipe)=
 
 (how-to-gui-replace-figure-sources)=
 
-## Substituting a third temperature
+## Reusing a figure recipe with other data
 
-Save a copy of the workspace first if you want to keep the original
-comparison. Right-click the new cut in the Manager, choose
-{guilabel}`Add to Figure…` and set {guilabel}`Action` to
-{guilabel}`Replace Source`. Select the source for the second temperature.
+1. Open the figure and the replacement data in the same Manager.
+2. Right-click the replacement ImageTool row and choose
+   {guilabel}`Add to Figure…`.
+3. Set {guilabel}`Action` to {guilabel}`Replace Source`. If several figures
+   are open, choose the target figure. Select the source to replace.
 
-Every step using that source now uses the new cut. Check the temperature
-label and look for cropped bands if the new scan spans a wider range.
-
-(how-to-gui-start-empty-figure)=
-
-## Starting with a layout
-
-If you are waiting for the next scan, choose
-{menuselection}`File --> New Empty Figure` in the Manager. Set up the
-panels, then drag the available rows into the {guilabel}`Sources` tab.
-A completed ftool fit can supply a {guilabel}`Fit plot` step. See
-{ref}`how-to-gui-plot-fit`.
+Every step that uses that source now uses the new data. If the coordinate
+range changed, check any fixed axis limits in the recipe.
 
 (how-to-gui-install-figure-style)=
 
-## Using a lab stylesheet
+## Installing a custom stylesheet
 
-In Settings, open {guilabel}`Figure Composer` and choose
-{guilabel}`Open Folder` under {guilabel}`Stylesheets`. Copy the
-`.mplstyle` file there. Choose {guilabel}`Reload` and add the style by
-name, without the suffix. Refresh the figure. If a setting still differs
-from the file, check the {ref}`style overrides <figure-composer-styles>`.
+1. In Settings, select {guilabel}`Figure Composer`. Under
+   {guilabel}`Stylesheets`, choose {guilabel}`Open Folder`.
+2. Copy the `.mplstyle` file into that folder and choose {guilabel}`Reload`.
+3. Select the style name without the `.mplstyle` suffix and choose
+   {guilabel}`Add`.
+
+If a setting differs from the file, check the
+{ref}`style overrides <figure-composer-styles>`.

@@ -17,10 +17,9 @@ For the corresponding Manager workflow, see
 
 ## Curved Fermi edge correction
 
-Inspect the gold reference and choose a range that covers the edge
-at every angle. In this example the reference was at 100 K and the
-initial Gaussian full width at half maximum is 20 meV. Substitute your
-measured temperature and resolution estimate.
+Choose a range that covers the edge at every angle. Supply the reference
+temperature in K and an initial estimate of the Gaussian energy resolution
+(full width at half maximum) in eV.
 
 ```python
 import erlab.analysis as era
@@ -72,9 +71,8 @@ edge_model.to_netcdf("edge_model.nc")
 ```
 
 On the sample grid, use {func}`erlab.analysis.gold.evaluate_edge` to
-check the magnitude and sign of the shift. A fitted edge at $+8$ meV
-requires a shift of $-8$ meV. The correction subtracts this fitted edge
-position for you.
+check the fitted edge positions. The correction subtracts the edge
+energy at each angle.
 
 ```python
 import xarray as xr
@@ -90,7 +88,7 @@ See {func}`erlab.analysis.gold.poly` and
 
 (how-to-python-fit-fermi-edge-separate-ranges)=
 
-## Separate fit ranges for energy distribution curves
+## Separate EDC fit ranges
 
 When the edge position varies strongly with angle, one fixed interval
 can include an unwanted feature in some energy distribution curves

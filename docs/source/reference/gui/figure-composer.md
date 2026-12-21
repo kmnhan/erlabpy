@@ -2,25 +2,29 @@
 
 # Figure Composer
 
+A Figure Composer *recipe* combines a layout with an ordered sequence of
+Matplotlib plotting steps. A *source* supplies data to a step. A *target*
+is the panel or figure that the step changes.
+
 (figure-composer-open)=
 
-A Figure Composer recipe pairs a layout with an ordered sequence of
-Matplotlib plotting steps. A **source** supplies data to a step. A
-**target** is the panel or figure that the step changes. For an example,
-see {ref}`how-to-gui-figure-composer`.
+For creating a figure and managing sources, see {ref}`how-to-gui-figure-composer`.
+For complete Python and Figure Composer examples, see the
+{ref}`plotting gallery <how-to-plotting>`.
 
 (figure-composer-sources)=
 
 ## Sources
 
-The {guilabel}`Sources` tab lists the scans, fit results and fit parameters
-used by the figure. {guilabel}`Reveal in Manager` selects the original
-row. {guilabel}`Refresh` reads the latest data from the open tool.
+The {guilabel}`Sources` tab lists the arrays, fit results, and fit
+parameters stored with the figure. Drag rows from the Manager or choose
+{guilabel}`Add…` to add sources. {guilabel}`Reveal in Manager` selects
+the original row.
 
-For example, if you fit a second energy range in ftool, the figure keeps
-the earlier peak positions until you refresh the source. Refresh reads
-the completed fits without repeating them. Gaps in a parameter plot
-can indicate curves with no fit result.
+The figure keeps its saved values until you use {guilabel}`Refresh` to
+read new data from the selected tools. For a parameter plot, this reads
+the completed fits and their standard errors without repeating the fits.
+Curves without results appear as gaps.
 
 | {guilabel}`Add to Figure…` action | What changes in an existing figure |
 | --- | --- |
@@ -32,21 +36,26 @@ can indicate curves with no fit result.
 
 ## Layout
 
-Use {guilabel}`Subplots` for a regular grid of panels. Use
-{guilabel}`GridSpec` if a panel spans several cells or contains a nested
-grid. Drag across the cells to set the extent of a panel.
+The {guilabel}`Layout` tab sets the figure size, resolution, and panel
+arrangement. Use {guilabel}`Subplots` for a regular grid of panels
+({func}`matplotlib.pyplot.subplots`). Use {guilabel}`GridSpec` if a
+panel spans several cells or contains a nested grid
+({class}`matplotlib.gridspec.GridSpec`).
+
+Drag across cells to create a panel or nested grid. Open a nested grid
+to edit it and use the path above the grid to return to its parent.
 {guilabel}`Share axes` links the horizontal or vertical scale of selected
-panels. See {func}`matplotlib.pyplot.subplots` and
-{class}`matplotlib.gridspec.GridSpec`.
+panels.
 
 (figure-composer-recipe)=
 
 ## Recipe steps
 
-The steps run from top to bottom. For example, put a palette before
-the lines that use it. {guilabel}`Target` highlights the affected panels.
-If a step fails, point to its {guilabel}`Status` to see which input,
-panel or plotting call needs attention.
+The steps in {guilabel}`Recipe` run from top to bottom. Place
+{guilabel}`Set Palette` before the lines that use its color cycle.
+{guilabel}`Target` highlights the affected panels. If a step fails,
+point to its {guilabel}`Status` to see which input, panel, or plotting
+call needs attention.
 
 | Plot | Step and corresponding Python call |
 | --- | --- |
@@ -59,42 +68,51 @@ panel or plotting call needs attention.
 | Contours of constant photon energy on a $k_\parallel$–$k_z$ map | {guilabel}`Photon Energy Overlay` uses {meth}`xarray.DataArray.kspace.hv_to_kz`. |
 
 {guilabel}`ERLab Method` includes annotations and colorbars from
-{mod}`erlab.plotting`. {guilabel}`Axes Method` and
+{mod}`erlab.plotting` and {func}`erlab.plotting.plot_core_levels` for
+core-level energies. {guilabel}`Axes Method` and
 {guilabel}`Figure Method` apply Matplotlib methods to a panel or the
 whole figure. A {guilabel}`Python` step runs user code and can require
 {ref}`workspace approval <imagetool-manager-code-trust>`.
 
-Select several steps to edit a shared setting. Copied steps also carry
-their sources when both figures are open in the same application process.
+### Editing steps
+
+Select a step to edit its arguments or several steps to change a shared
+setting. Drag rows to reorder them. Clear the box beside a step to skip
+it without deleting it.
+
+You can copy or cut steps and paste them into a different figure.
+If both figures are open in the same application process, the steps
+bring their data sources with them.
 
 (figure-composer-toolbar)=
 
-## Adjusting a panel
+## Toolbar controls
 
-The subplot tool in the figure toolbar controls spacing and the layout
-engine. The axes tool edits the selected panel. For repeated changes
-across figures, use a stylesheet.
-
-(figure-composer-styles)=
-
-(figure-composer-options)=
-
-## Styles and export settings
-
-The stylesheets selected in Settings supply the defaults.
-{guilabel}`Override stylesheet` gives an individual setting priority.
-If a style file is missing, both the preview and copied code skip it.
-Restore the file and reload the list to use it again. See
-{ref}`how-to-gui-install-figure-style`.
-
-The {guilabel}`Export` tab sets the resolution, transparency, bounding box
-and padding of one figure. {guilabel}`Use Defaults` inherits the workspace
-or user setting. See {ref}`how-to-gui-export-figure`.
+Use the toolbar in the figure window to change the plot. The subplot configuration
+button edits subplot spacing and the layout engine. The axes customization button edits
+the selected axes.
 
 (figure-composer-reproducibility)=
 
-## Reusing a figure
+For preserving a figure recipe, see {ref}`how-to-gui-preserve-figure-recipe`.
 
-{ref}`Save the recipe <how-to-gui-preserve-figure-recipe>` with its
-sources to edit the figure later. For complete examples, see the
-{ref}`plotting gallery <how-to-plotting>`.
+(figure-composer-options)=
+
+For export procedures, see {ref}`how-to-gui-export-figure`.
+
+(figure-composer-styles)=
+
+## Styles and export settings
+
+Figure Composer applies the Matplotlib stylesheets selected in the shared Settings
+window. These styles control new figure defaults and the appearance of figure elements.
+An enabled {guilabel}`Override stylesheet` setting takes precedence over the stylesheet
+value for the corresponding option.
+
+The {guilabel}`Export` tab controls DPI, transparency, bounding box, and padding for one
+figure. {guilabel}`Use Defaults` inherits the current workspace or user setting.
+
+Custom `*.mplstyle` files are discovered from the Figure Composer stylesheet folder.
+If a style file is missing, the preview and copied code skip it. The style
+name stays in Settings. Restore the file and reload the list to use it
+again. See {ref}`how-to-gui-install-figure-style`.

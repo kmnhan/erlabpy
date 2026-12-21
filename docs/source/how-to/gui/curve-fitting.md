@@ -1,115 +1,124 @@
 # Curve fitting
 
-To trace a dispersing band, take a series of momentum distribution curves
-(MDCs) through an energy–momentum cut. Each MDC gives the photoemission
-intensity as a function of momentum at one energy. Fitting the peak centers
-gives an estimate of the band dispersion over the range where the peaks
-are resolved.
-
-If you want the line shape as a function of energy at fixed momentum, fit
-energy distribution curves (EDCs) instead. Near the Fermi level the occupation
-cutoff can affect an EDC. For a metallic reference, use
-{doc}`fermi-edge-correction`.
+Use {ref}`guide-ftool` to fit a single curve or a series of curves with
+[lmfit](https://lmfit.github.io/lmfit-py/). For Fermi edge measurements
+on a metallic reference, see {doc}`fermi-edge-correction`.
 
 (how-to-gui-fit-data)=
 
-## Starting with one peak
+## Fitting one curve
 
-In ImageTool, right-click the energy–momentum image and choose
-{guilabel}`ftool`. Check the axis labels. For an MDC, momentum must run
-horizontally. Use {guilabel}`Transpose` if necessary. Move the yellow line
-to an energy where the band gives a well separated peak. The fit panel
-shows the curve at that energy.
+1. Right-click a line plot in ImageTool and choose {guilabel}`ftool`.
+2. Choose a model on the {guilabel}`Setup` tab. Set {guilabel}`X range` or
+   drag the dashed lines to define the fit interval.
+3. On the {guilabel}`Fit` tab, set the initial parameter values and bounds.
+   Use {guilabel}`Guess` if the model can estimate them from the data.
+4. Select {guilabel}`Fit`. Compare the fitted curve with the data. A peak
+   in the residuals can indicate a feature the model misses.
 
-On the {guilabel}`Setup` tab, try a single Voigt peak in
-{class}`MultiPeakModel <erlab.analysis.fit.models.MultiPeakModel>` with a
-constant background. Leave {guilabel}`Fermi-Dirac` off for an MDC. Drag
-the dashed bounds to include both flanks of the peak and enough background
-to constrain the baseline.
+If the fit reaches {guilabel}`Max nfev`, check the model and initial values
+before increasing the limit on function evaluations.
 
-On the {guilabel}`Fit` tab, use {guilabel}`Guess` if the model supports it.
-Check the initial peak position and width against the data, then select
-{guilabel}`Fit`. Inspect the residuals. A shoulder on the same side of the
-peak in several adjacent curves can indicate an unresolved second band.
-Check the original image before adding a peak.
-
-(how-to-gui-fit-stack-with-ftool)=
-
-## Following the band in energy
-
-Set {guilabel}`Y range` to an energy interval where you can follow the band.
-{guilabel}`X range` sets the momentum interval for each fit. Start from the
-curve you just checked and choose a {guilabel}`Fill mode`.
-
-| How the peak changes | Starting values for the next curve |
-| --- | --- |
-| The peak moves slowly. | {guilabel}`Previous` uses the preceding fit. |
-| The center shifts steadily between curves. | {guilabel}`Extrapolate` estimates the next parameters from the last two. |
-| You have set initial values for individual curves. | {guilabel}`None` keeps those values. |
-
-Run {guilabel}`Fit ⤒` or {guilabel}`Fit ⤓` toward one end of the interval.
-Return to the starting curve to fit in the other direction.
-
-Select the peak center in the parameter plot. If it jumps, select that energy
-with the yellow line and compare the fit with the neighboring curves.
-Two peaks may have exchanged labels. When the peak disappears into the
-background, stop the trace there even if the optimizer still converges.
-
-The fitted MDC centers give momentum as a function of energy, $k(E)$.
-To fit this curve, right-click the parameter plot and choose
-{guilabel}`Open parameter values in ftool`. This fit uses the standard errors
-of the fitted parameters. Points with missing, zero or negative standard
-errors are omitted. Check which energies remain.
-
-(how-to-gui-plot-fit)=
-
-## Plotting the peak and its dispersion
-
-Right-click the fit plot and choose {guilabel}`Add Fit to Figure` to show
-a representative MDC with the fitted line. In Figure Composer, the
-{guilabel}`Fit plot` step controls the markers, components, error bars and
-confidence bands.
-
-To show how the peak moves, right-click the parameter plot and choose
-{guilabel}`Add parameter plot to Figure…`. After refitting a range, refresh
-the source in the figure's {guilabel}`Sources` tab. Check the selected
-parameter and the energy interval before exporting the figure.
-
-(how-to-gui-weighted-fit)=
-
-## Using measured uncertainties
-
-If you have an absolute standard uncertainty for each intensity, open the
-intensities and uncertainties as separate rows in the Manager. Select both,
-right-click and choose {guilabel}`Open in ftool…`. Check which row is
-{guilabel}`Data` and which is {guilabel}`Standard uncertainty`.
-
-Supply one standard deviation in intensity units. ftool uses its reciprocal
-as the weight. The uncertainty must be finite and positive wherever the
-intensity is finite. Shared coordinates must match. For example, one
-uncertainty per momentum point can apply to every energy if the momentum
-coordinates agree.
+Use {guilabel}`Copy code` to reproduce the fit in Python. Use {guilabel}`Save fit` to
+store the result with {func}`xarray_lmfit.save_fit`.
 
 (how-to-gui-reuse-fit-setup)=
 
-## Fitting a second scan
+## Reusing a fit setup on new data
 
-Open the next scan in another ftool in the same Manager. In the first
-window, select a representative curve. In the new window, choose
-{menuselection}`File --> Import fit setup…` and select the first window.
+1. Open the source and destination in the same Manager. For a two-dimensional
+   source, select the curve whose settings you want to reuse.
+2. In the destination ftool, choose {menuselection}`File --> Import fit setup…`
+   and select the source ftool.
 
-The new scan keeps its own fit range and weighting. The model, parameters,
-bounds and constraints apply to all its curves. Parameters tied to a
-coordinate take their values from the new scan. Check one fit before
-starting the sequence. Later changes in the first window leave the copy
-unchanged.
+The import copies the model, parameter values, bounds, fixed or free settings,
+expressions, and coordinate bindings. You can import a setup before fitting.
+A source restored from a workspace can stay closed.
+
+In a two-dimensional destination, the setup applies to all curves.
+Parameters tied to a coordinate take their values from each destination
+curve. The destination keeps its own fit range and weighting. Later edits
+in the source leave the copy unchanged. Use {menuselection}`Edit --> Undo`
+to reverse the import.
+
+(how-to-gui-plot-fit)=
+
+## Adding a completed fit to a figure
+
+1. Right-click the main fit plot and choose {guilabel}`Add Fit to Figure`.
+2. In the Manager, choose a new figure or select an existing figure and target axes.
+3. Select the {guilabel}`Fit plot` step in Figure Composer to set the data markers,
+   fit line, measurement error bars, and confidence band.
+
+In {guilabel}`Components`, select a component to set its line style,
+confidence band, and legend label. Use {guilabel}`Line kwargs` or
+{guilabel}`Extra kwargs` for other Matplotlib properties.
+
+(how-to-gui-weighted-fit)=
+
+## Fitting with standard uncertainties
+
+Use absolute standard uncertainties in the same units as the measured
+intensities. ftool uses these values for the error bars and their
+reciprocals for the fit weights.
+
+1. Select the data and uncertainty rows in the Manager. Right-click
+   either row and choose {guilabel}`Open in ftool…`.
+2. Check the {guilabel}`Data` and {guilabel}`Standard uncertainty` assignments.
+   Choose {guilabel}`Swap` if they are reversed.
+3. Select {guilabel}`OK`. Set up the model and fit the data as in
+   {ref}`how-to-gui-fit-data`.
+
+The uncertainty array can omit dimensions that share the same uncertainties.
+Coordinates on the remaining dimensions must match the data. Uncertainties
+must be finite and positive wherever the data are finite.
+
+(how-to-gui-fit-stack-with-ftool)=
+
+## Fitting a stack of curves
+
+ftool fits along the horizontal axis. For an energy–momentum cut, use
+{guilabel}`Transpose` to choose which curves to fit.
+
+| To fit | Horizontal axis | Each curve is taken at |
+| --- | --- | --- |
+| Energy distribution curves (EDCs) | Energy | Fixed momentum |
+| Momentum distribution curves (MDCs) | Momentum | Fixed energy |
+
+1. Right-click the image in ImageTool and choose {guilabel}`ftool`.
+   Orient the image as shown in the table.
+2. Set {guilabel}`X range` to the fit interval within each curve.
+   {guilabel}`Y range` selects the curves to fit.
+3. Use {guilabel}`Index` or the yellow cursor to select a representative
+   curve. Set up the model and {ref}`fit that curve <how-to-gui-fit-data>`
+   first.
+4. Choose a {guilabel}`Fill mode`. Use {guilabel}`Previous` when the
+   parameters change slowly, {guilabel}`Extrapolate` when they follow
+   a steady trend, or {guilabel}`None` to keep individual starting values.
+5. Select {guilabel}`Fit ⤒` to fit toward the upper bound of the Y range
+   or {guilabel}`Fit ⤓` for the lower bound. Return to your starting
+   curve to fit in the other direction.
+
+If a fitted parameter jumps, select that curve and compare the fit with
+its neighbors. In a fit with several peaks, two peaks can exchange labels.
+
+In the Manager, right-click the parameter plot to use the results.
+
+- {guilabel}`Open parameter values in ftool` fits the values using their
+  standard errors. It omits points without a finite, positive standard error.
+- {guilabel}`Add parameter plot to Figure…` adds the selected parameter
+  and its standard errors to Figure Composer. Use {guilabel}`Refresh`
+  in {guilabel}`Sources` to capture new fits in the current scan range.
+
+For a single curve, add the {guilabel}`Fit parameters` source from the
+composer's {guilabel}`Sources` tab and select the parameter in a
+{guilabel}`Fit parameters` step.
 
 (how-to-gui-reopen-saved-fit)=
 
-## Returning to a fit
+## Reopening a saved fit
 
-Choose {guilabel}`Save fit` to keep the model and fitted data over the fit
-range. To reopen the result in Python, pass the dataset from
+Open a result saved with {guilabel}`Save fit` by passing the dataset from
 {func}`xarray_lmfit.load_fit` to {func}`erlab.interactive.ftool`.
 
 ```python
@@ -120,6 +129,7 @@ fit_result = load_fit("fit-result.h5")
 eri.ftool(fit_result)
 ```
 
-For a sequence, all saved curves must have the same model definition. To keep
-the full scan, fit settings, outputs and figures together,
-{ref}`save a Manager workspace <how-to-gui-save-manager-workspace>`.
+For a series, all saved curves must use the same model definition.
+The saved data cover only the fit range. To keep the full data, fit
+settings, and child windows together, {ref}`save a Manager workspace
+<how-to-gui-save-manager-workspace>`.

@@ -1,117 +1,102 @@
 # Adding an ImageTool transform
 
-Suppose a user chooses {menuselection}`Edit --> Thin` to keep every
-second energy channel. They open the result in a child window, turn
-off {guilabel}`Auto` and replace the original scan. Which scan should
-{guilabel}`Copy Full Code` use?
+Use this guide for a built-in calculation that takes one displayed array and
+returns one array. For a separate analysis window with its own results, see
+{doc}`interactive-tools`.
 
-The child still shows the first scan. Copied code must reproduce that
-result. {guilabel}`Refresh` must apply the same selection to the replacement.
-Follow Thin through the calculation, dialog and Manager to see where each
-decision belongs. For an analysis window with its own controls and
-results, see {doc}`interactive-tools`.
+Define the calculation once so that ImageTool can run it, edit it, and show
+the corresponding Python code. The built-in {menuselection}`Edit --> Thin`
+command illustrates the interface.
 
-## Starting with the calculation
+## Defining the calculation
 
-The public operation is {meth}`xarray.DataArray.thin`. Thinning keeps
-selected samples without averaging adjacent channels. Try this check
-from the repository root before opening a window.
+Start with `ThinOperation` in `src/erlab/_provenance/_operations/_analysis.py`.
 
-```python
-import xarray as xr
+1. Subclass `CallOperation`. Give the operation a unique, stable `op` string
+   and typed fields for the settings. Validate combinations when creating
+   the record. Thin stores either one factor or a mapping from dimension names
+   to factors. Keep Qt objects and input arrays out of these fields.
+2. Return the public calculation from `invocation()`. The same call runs on
+   the input array and produces the Python expression. Thin uses
+   {meth}`xarray.DataArray.thin` in both modes.
 
-from erlab._provenance._model import parse_tool_provenance_operation
-from erlab._provenance._operations import ThinOperation
+   ```python
+   def invocation(self) -> Call:
+       if self.mode == "global":
+           return Call.method("thin", args=(self.factor,))
+       return Call.indexed_method("thin", self.factors)
+   ```
 
-scan = xr.DataArray(
-    [[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]],
-    dims=("kx", "eV"),
-    coords={"kx": [-0.1, 0.1], "eV": [-0.04, -0.03, -0.02, -0.01, 0.0]},
-    name="intensity",
-)
-step = ThinOperation(mode="per_dim", factors={"eV": 2})
-restored = parse_tool_provenance_operation(step.model_dump(mode="json"))
-expected = scan.isel(eV=slice(None, None, 2))
-xr.testing.assert_identical(restored.apply(scan), expected)
-
-namespace = {"scan": scan}
-exec(f"thinned = {restored.expression_code('scan')}", namespace)
-xr.testing.assert_identical(namespace["thinned"], expected)
-```
-
-Both results have energies of −40, −20 and 0 meV. The strided slice gives
-an independent check on both the operation and its Python expression,
-`scan.thin(eV=2)`.
-
-Open `ThinOperation` in `src/erlab/_provenance/_operations/_analysis.py`.
-The operation records the settings needed to repeat the calculation.
-Its `invocation()` describes one call that `CallOperation` can execute or
-render as Python.
-
-```python
-def invocation(self) -> Call:
-    if self.mode == "global":
-        return Call.method("thin", args=(self.factor,))
-    return Call.indexed_method("thin", self.factors)
-```
-
-`Call.indexed_method` can pass a mapping if a dimension name would bind
-a method argument. For a public function, use `Call.function` with
-`InputRef("data")` where the input array belongs.
-
-For your own operation, give `op` a stable, unique value. Type and validate
-the settings so an incomplete record fails before execution. Keep input
-arrays and Qt objects out of the settings. Use `derivation_label()` for
-the history label and `history_output_name` for the result variable.
-
-Export the class from `_operations/__init__.py`. A workspace can then
-resolve `op` before the dialog has ever opened. Add the public call to
-`tests/interactive/imagetool/provenance_ports.csv`.
+   Use `Call.indexed_method` for methods that accept a dimension mapping.
+   It can emit `scan.thin(eV=2)` or pass a mapping when a name such as
+   `indexers` would bind a method argument. For a public function, use
+   `Call.function` with `InputRef("data")` in the argument list.
+3. Supply a short description in `derivation_label()` and a Python result
+   name in `history_output_name`. Thin uses `"thinned"`. The default dialog
+   uses this name to submit a single operation to the Manager.
+4. Export the class from `_operations/__init__.py`. Loading this catalog
+   registers the class by its `op` value so a workspace can reopen before
+   anyone opens the dialog. Add the public call to
+   `tests/interactive/imagetool/provenance_ports.csv`.
 
 ## Connecting the dialog
 
-Open `ThinDialog` in `src/erlab/interactive/imagetool/dialogs.py`.
-Select just `eV` and set the factor to two. Trace that value in both
-directions.
+Follow `ThinDialog` in `src/erlab/interactive/imagetool/dialogs.py`. Define
+the subclass of `DataTransformDialog` in this module so the history editor
+can find it. Declare `operation_types = (ThinOperation,)` for Thin.
 
-- On acceptance, `source_transform_operation()` reads the controls
-  created in `setup_widgets()`. It returns the same `ThinOperation` you
-  used above.
-- When the user edits the step, `operation_types = (ThinOperation,)`
-  identifies the dialog. `restore_transform_operation()` selects `eV`
-  and restores the factor. If the dimension is missing, report the
-  problem before applying the edit.
+- Create the controls in `setup_widgets()`. Return the operation from
+  `source_transform_operation()`. Set `enable_copy = True` to offer
+  {guilabel}`Copy Code`.
+- Restore the same controls in `restore_transform_operation()`. Report a
+  missing dimension instead of silently choosing another axis.
+- Add the menu action in `_mainwindow.py` and open the dialog with
+  `execute_dialog()`. For {guilabel}`Batch Operation`, set
+  `batch_available = True` on the operation and add the dialog to
+  `_BATCH_OPERATION_CATEGORIES` in `manager/_dialogs.py`.
 
-Define your `DataTransformDialog` subclass in the same module. Set
-`enable_copy = True` and open it with `execute_dialog()` from
-`_mainwindow.py`. The base class runs the operation in standalone
-ImageTool. In the Manager it submits the displayed input and the chosen
-{ref}`result placement <imagetool-manager-result-placement>`. A separate
-calculation in `process_data()` would bypass this path on refresh.
+The base dialog applies the operation in standalone ImageTool. In a managed
+window it submits the displayed input and the selected
+{ref}`result placement <imagetool-manager-result-placement>`. The Manager
+checks the batch, records the inputs and restores the calculation on reopen.
+Keep execution and Python generation in the operation. Overriding only
+`process_data()` would change the standalone path without changing Refresh.
 
-For {guilabel}`Batch Operation` support, set `batch_available = True` on
-the operation and add the dialog to `_BATCH_OPERATION_CATEGORIES` in
-`manager/_dialogs.py`.
+## Recording the result
 
-## Checking the result after replacement
+Submit the operation and its inputs once. The native graph records two
+pieces of information that can differ after a source window changes.
 
-Open a filtered scan and thin it into a child window. Disable automatic
-updates, replace the scan, then save and reopen the workspace. Check both
-sides of the original question.
+| Action | Input |
+| --- | --- |
+| {guilabel}`Copy Full Code` | The `Application` records the input revisions and xarray options used to produce the displayed result. |
+| {guilabel}`Refresh` | Each input binding in the `Recipe` follows a window or selects a fixed revision. |
 
-| Action | Expected result | Where the Manager gets the input |
-| --- | --- | --- |
-| {guilabel}`Copy Full Code` before refresh | Every second channel of the first displayed scan | The `Application` records the input revision and xarray options used for the calculation. |
-| {guilabel}`Refresh` | Every second channel of the replacement | The `Recipe` follows the current window or a fixed revision, according to its input binding. |
+The graph retains the arrays needed for recovery. The dialog does not
+need a separate history script or a saved copy of each input.
 
-The Manager graph owns these records and retains the arrays needed for
-recovery. The dialog submits the operation once. It needs neither a
-history script nor its own saved copy of the scan.
+When a Python step consumes a graph result, put the accepted revision ID
+in its `ScriptInput`. If the step selects part of the input, keep the raw
+revision ID and record the selected result in `resolved_revision_id`.
+Two arguments can refer to the same revision. Keep both argument names.
+At export, `RecordedHistory` collects the required calculations once,
+including those on either side of a Python step.
 
-Add your case to `test_transform_submits_displayed_input_once` in
-`tests/interactive/imagetool/manager/provenance/test_derivation_ui.py`.
-For a batch, include an incompatible window and check that every target
-keeps its old values. For an edit followed by another operation, see
-`test_reopened_replacement_edits_the_recorded_thin_input` in
-`test_operation_editing.py`. It changes the factor before aggregation
-and checks the input to each step.
+## Checking the result
+
+Use the cases in `tests/interactive/imagetool/` as examples.
+
+- In `test_provenance.py`, serialize and parse the operation. Execute its
+  copied Python in a fresh namespace. Compare both results with an
+  independent calculation. For Thin, use a strided slice and check the
+  coordinates, name, attributes, dtype and chunk layout.
+- Add the dialog and expected calculation to
+  `test_transform_submits_displayed_input_once` in
+  `manager/provenance/test_derivation_ui.py`. Exercise each supported placement
+  with an accepted filter. Check that an incompatible target leaves the
+  whole batch unchanged.
+- Save and reopen a stale result. Check the copied Python before Refresh and
+  the new values afterwards. For an edit followed by another step, see
+  `test_reopened_replacement_edits_the_recorded_thin_input` in
+  `manager/provenance/test_operation_editing.py`. It changes the factor
+  before Aggregate and checks which scan each calculation uses.

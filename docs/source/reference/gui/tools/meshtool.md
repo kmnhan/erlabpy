@@ -7,6 +7,15 @@ angle–energy image. {func}`erlab.interactive.meshtool` uses peaks in
 the Fourier transform to estimate this pattern. Open it with
 {menuselection}`View --> Open meshtool` in ImageTool.
 
+In Python, use the function below or the
+{ref}`%meshtool magic <interactive-misc-magics>` in IPython.
+
+```python
+import erlab.interactive as eri
+
+eri.meshtool(data)
+```
+
 ```{image} ../../../images/meshtool_light.png
 :align: center
 :alt: Mesh removal controls and the Fourier transform of an angle–energy image
@@ -32,16 +41,18 @@ may have distorted the mesh. {guilabel}`Undo edge correction` compensates
 for this before detection. This option has only been tested on a Scienta
 DA30L.
 
-Use {guilabel}`Find` under {guilabel}`Auto locate peaks` and check the two
-yellow markers. They should sit on first-order mesh peaks along two
-different directions. Drag them into place if necessary.
-{guilabel}`Go!` runs {func}`erlab.analysis.mesh.remove_mesh`.
+1. Choose {guilabel}`Find` under {guilabel}`Auto locate peaks`.
+2. Position the two yellow markers on first-order mesh peaks along
+   two different directions in the Fourier transform.
+3. Choose {guilabel}`Go!` to run {func}`erlab.analysis.mesh.remove_mesh`
+   on the full array.
 
-Inspect both outputs. The corrected scan keeps all dimensions. The
-extracted mesh has only `alpha` and `eV`. If a dispersing band appears
-in the extracted mesh or new fringes appear in the corrected image,
-recheck the peak positions and mask widths. Mesh removal is experimental.
+The corrected scan keeps all dimensions. The extracted mesh has only
+`alpha` and `eV`. Mesh removal is experimental. If a dispersing band
+appears in the extracted mesh or new fringes appear in the corrected
+image, recheck the peak positions and mask widths.
 
-The outputs and copied code keep the last completed calculation until
-you run it again. A saved workspace or standalone tool file includes
-both arrays.
+Both outputs and their copied code keep the last completed calculation
+until you select {guilabel}`Go!` again. In the Manager, use
+{guilabel}`Refresh` or enable {guilabel}`Auto` to update an open output.
+A workspace or standalone tool file saves both results.

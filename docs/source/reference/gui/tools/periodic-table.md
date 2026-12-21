@@ -2,14 +2,9 @@
 
 # Periodic table
 
-Open {menuselection}`Apps --> Periodic Table` in the Manager to check
-which elements could contribute to a core-level spectrum. Enter several
-symbols separated by spaces, for example `Ti Se`, and select the combined
-entry to compare the elements.
-
 ```{image} ../../../images/ptable_light.png
 :align: center
-:alt: Periodic table window in light mode
+:alt: Selected elements with their absorption edges and photoionization cross sections
 :class: only-light
 ```
 
@@ -17,11 +12,19 @@ entry to compare the elements.
 
 ```{image} ../../../images/ptable_dark.png
 :align: center
-:alt: Periodic table window in dark mode
+:alt: Selected elements with their absorption edges and photoionization cross sections
 :class: only-dark
 ```
 
 :::
+
+Open {menuselection}`Apps --> Periodic Table` in the Manager
+({kbd}`Ctrl+Shift+P`) to look up electron configurations, atomic masses,
+X-ray absorption edges, and photoionization cross sections.
+
+Enter several element symbols separated by spaces or commas and select
+the combined entry to compare them. You can also hold {kbd}`Ctrl`
+({kbd}`⌘` on macOS) and click elements to add or remove them.
 
 The table lists X-ray absorption edge energies. These give approximate
 positions for core levels. Chemical shifts and sample charging can move
@@ -34,3 +37,9 @@ peaks would appear.
 
 To open the table independently, use {func}`erlab.interactive.ptable`
 or `python -m erlab.interactive.ptable`.
+
+```python
+import erlab.interactive as eri
+
+eri.ptable()
+```

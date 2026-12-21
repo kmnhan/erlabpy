@@ -12,8 +12,8 @@ data loaders, and interactive tools. Ask general questions in
 | Change code or tests | {doc}`contributing/development` covers environment setup, branches, local checks, pull requests, and code standards. |
 | Improve the documentation | {doc}`contributing/documentation` covers documentation types, docstrings, and local builds. |
 | Add support for an endstation | {doc}`contributing/loaders` covers loader implementation, metadata, multiple-file scans, summaries, and tests. |
-| Add an interactive analysis tool | {doc}`contributing/interactive-tools` builds an EDC viewer and tests undo, reopening and copied Python. |
-| Add a transform to ImageTool | {doc}`contributing/imagetool-transforms` follows Thin from a dialog to an editable calculation and copied Python. |
+| Add an interactive analysis tool | {doc}`contributing/interactive-tools` covers the required tool interface, optional Manager integration, and tests. |
+| Add a transform to ImageTool | {doc}`contributing/imagetool-transforms` covers calculations, dialog controls, history, and copied Python. |
 
 ```{toctree}
 :hidden: true

@@ -2,23 +2,37 @@
 
 # Authoring interactive tools
 
-An energy distribution curve (EDC) shows the photoemission intensity as a
-function of energy at fixed momentum. Here you will build a window that
-shows one EDC from an energy–momentum cut. After a user finds a peak of
-interest, they should be able to undo a change and recover the same
-spectrum when they reopen the workspace.
+Use this guide to add an interactive analysis tool to {mod}`erlab.interactive`. It
+assumes that you can write Qt widgets and work with {class}`xarray.DataArray` objects.
+See {doc}`development` for repository setup and contribution checks.
 
-Use {class}`ToolWindow <erlab.interactive.utils.ToolWindow>` for a tool
-that needs its own state and history. If you only need to transform an
-array, see {doc}`imagetool-transforms` or
-{doc}`../how-to/gui/extensions`.
+Use {class}`ToolWindow <erlab.interactive.utils.ToolWindow>` when a window analyzes a
+{class}`~xarray.DataArray` and must support save and restore, undo and redo, or
+ImageTool Manager integration. A plain Qt window is sufficient for an internal utility
+that does not need these features.
 
-## A window for one cut
+See the {ref}`Interactive-tool authoring API <interactive-tool-authoring-api>` for the
+protected extension-point signatures.
 
-Save this class in `edc_tool.py`. The cut has two coordinates, `kx` in
-inverse ångströms and `eV` in eV relative to the Fermi level. The spin
-box selects a momentum **index**. The plot title shows the corresponding
-momentum.
+## Required tool interface
+
+A {class}`ToolWindow <erlab.interactive.utils.ToolWindow>` subclass must provide these
+members.
+
+| Member | Requirement |
+| --- | --- |
+| Constructor | Accept the primary array, `data`, as the first positional argument. Make all other arguments optional. |
+| {attr}`tool_name <erlab.interactive.utils.ToolWindow.tool_name>` | Use a stable, short name. |
+| {attr}`StateModel <erlab.interactive.utils.ToolWindow.StateModel>` | Store the settings needed to restore the controls. |
+| {attr}`tool_data <erlab.interactive.utils.ToolWindow.tool_data>` | Return the primary input array. |
+| {attr}`tool_status <erlab.interactive.utils.ToolWindow.tool_status>` | Return a complete `StateModel` in the getter. Restore the controls and display in the setter. |
+
+Define the class at module scope. Saved tools store its module and qualified name.
+
+## Minimal implementation
+
+The following tool displays a scaled two-dimensional array. It has persistent state and
+undo history, but no optional Manager features.
 
 ```python
 from __future__ import annotations
@@ -28,40 +42,43 @@ import pyqtgraph as pg
 import xarray as xr
 from qtpy import QtCore, QtWidgets
 
-from erlab.interactive import utils
+import erlab
 
 
-class EdcTool(utils.ToolWindow):
-    tool_name = "edctool"
+class ScaleTool(erlab.interactive.utils.ToolWindow):
+    tool_name = "scaletool"
 
     class StateModel(pydantic.BaseModel):
-        index: int
+        scale: float = 1.0
 
     def __init__(self, data: xr.DataArray) -> None:
         super().__init__()
-        self._data = self._validate_cut(data)
-        panel = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(panel)
-        self.setCentralWidget(panel)
+        self._data = self._validate_data(data)
+
+        root = QtWidgets.QWidget(self)
+        layout = QtWidgets.QVBoxLayout(root)
+        self.setCentralWidget(root)
 
         self.plot = pg.PlotWidget()
-        self.plot.setLabel("bottom", "Energy relative to the Fermi level", units="eV")
-        self.plot.setLabel("left", "Intensity")
-        self.index = QtWidgets.QSpinBox()
-        self.index.setRange(0, data.sizes["kx"] - 1)
+        self.image = erlab.interactive.utils.xImageItem(axisOrder="row-major")
+        self.scale_spin = QtWidgets.QDoubleSpinBox()
+        self.scale_spin.setRange(0.1, 100.0)
+        self.scale_spin.setValue(1.0)
+
+        self.plot.addItem(self.image)
         layout.addWidget(self.plot)
-        layout.addWidget(self.index)
-        self.index.valueChanged.connect(self._select)
-        self._draw()
+        layout.addWidget(self.scale_spin)
+
+        self.scale_spin.valueChanged.connect(self._scale_changed)
+        self._refresh()
         self._reset_history_stack()
 
     @staticmethod
-    def _validate_cut(data: xr.DataArray) -> xr.DataArray:
-        if set(data.dims) != {"kx", "eV"} or not data.size:
-            raise ValueError("Select a nonempty energy–momentum cut")
-        if not {"kx", "eV"} <= set(data.coords):
-            raise ValueError("The cut needs momentum and energy coordinates")
-        return data
+    def _validate_data(data: xr.DataArray) -> xr.DataArray:
+        parsed = erlab.interactive.utils.parse_data(data)
+        if parsed.ndim != 2:
+            raise ValueError("`data` must be two-dimensional")
+        return parsed
 
     @property
     def tool_data(self) -> xr.DataArray:
@@ -69,303 +86,346 @@ class EdcTool(utils.ToolWindow):
 
     @property
     def tool_status(self) -> StateModel:
-        return self.StateModel(index=self.index.value())
+        return self.StateModel(scale=float(self.scale_spin.value()))
 
     @tool_status.setter
-    def tool_status(self, state: StateModel) -> None:
-        with QtCore.QSignalBlocker(self.index):
-            self.index.setValue(state.index)
-        self._draw()
+    def tool_status(self, status: StateModel) -> None:
+        with QtCore.QSignalBlocker(self.scale_spin):
+            self.scale_spin.setValue(status.scale)
+        self._refresh()
 
-    def _select(self, _index: int) -> None:
+    def _scale_changed(self, _value: float) -> None:
+        self._refresh()
         self._write_state()
-        self._draw()
 
-    def edc(self) -> xr.DataArray:
-        return self.tool_data.isel(kx=self.index.value())
-
-    def _draw(self) -> None:
-        curve = self.edc()
-        self.plot.setTitle(f"kx = {curve.kx.item():.3f} Å⁻¹")
-        self.plot.plot(curve.eV.values, curve.values, clear=True)
-        self._notify_data_changed()
+    def _refresh(self) -> None:
+        self.image.setDataArray(self.tool_data * self.scale_spin.value())
 ```
 
-The window has two kinds of state. {attr}`tool_data
-<erlab.interactive.utils.ToolWindow.tool_data>` returns the original cut.
-The {attr}`StateModel <erlab.interactive.utils.ToolWindow.StateModel>`
-stores only the index. Each undo step can therefore restore the curve
-without copying the cut.
+Use {meth}`ToolWindow.setCentralWidget()
+<erlab.interactive.utils.ToolWindow.setCentralWidget>` to keep the status area for
+source updates. Call `_reset_history_stack()` after setting up the controls and
+drawing the first image. This makes the initial state available to Undo.
 
-The spin box calls {meth}`_write_state()
-<erlab.interactive.utils.ToolWindow._write_state>` on a user edit. During
-undo, the {attr}`tool_status <erlab.interactive.utils.ToolWindow.tool_status>`
-setter blocks that signal and draws the curve again. Otherwise undo
-could record another edit. Call {meth}`_reset_history_stack()
-<erlab.interactive.utils.ToolWindow._reset_history_stack>` once the initial
-controls have their values.
+The scale control has two paths. A user edit calls `_scale_changed()`, which
+redraws the image and records the new state. Undo, Redo, and restore call the
+`tool_status` setter. Block the signal there so that restoring an old value
+does not add a new undo step. Redraw the image in both paths.
 
-Add the launcher below the class. Keep `data` as the only required
-constructor argument. The Manager recreates the window from that array
-before it restores the index.
+Put the public launcher in the same module.
 
 ```python
-def edctool(data: xr.DataArray, *, execute: bool | None = None) -> EdcTool:
-    with utils.setup_qapp(execute):
-        window = EdcTool(data)
+def scaletool(data: xr.DataArray, *, execute: bool | None = None) -> ScaleTool:
+    """Open the scale tool."""
+    with erlab.interactive.utils.setup_qapp(execute):
+        window = ScaleTool(data)
         window.show()
+        window.raise_()
+        window.activateWindow()
     return window
 ```
 
-Try the window on the same simulated scan as in the
-{ref}`ImageTool selection example <how-to-gui-copy-imagetool-code>`.
-Use {func}`~erlab.io.exampledata.generate_data` and select the
-energy–momentum cut at $k_y = 0.30$ Å$^{-1}$.
+Run the launcher with a two-dimensional array.
 
 ```python
-from erlab.io.exampledata import generate_data
+from erlab.io.exampledata import generate_data_angles
 
-from edc_tool import edctool
-
-scan = generate_data(shape=(101, 101, 181), krange=0.6, noise=False)
-cut = scan.sel(ky=0.3, method="nearest")
-window = edctool(cut)
+data = generate_data_angles(shape=(101, 3, 101)).qsel(beta=0.0)
+window = scaletool(data)
 ```
 
-Set the spin box to 90. The title should show `kx = 0.480 Å⁻¹` and
-the EDC should peak near $-0.108$ eV. Pause, then set the index to 92.
-The peak moves toward the Fermi level, to about $-0.051$ eV. Choose
-{menuselection}`Edit --> Undo`. The title and the peak should return
-to their first values. The pause matters because the window groups
-rapid changes into one edit.
+## State notifications
 
-## A test for undo and reopen
+Use the narrowest notification that describes the change.
 
-Put this test in `test_edc.py` beside the module. At the second momentum
-the EDC should contain `[4, 5, 6]`. If undo draws the right curve but
-reopening draws the wrong one, check which index the getter saved and
-when the setter ran.
+| Change | Action |
+| --- | --- |
+| An undoable control changes | Call {meth}`_write_state() <erlab.interactive.utils.ToolWindow._write_state>`. |
+| A saved setting changes without an undo step | Emit {attr}`sigStateChanged <erlab.interactive.utils.ToolWindow.sigStateChanged>`. |
+| Only {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>` or {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` changes | Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>`. |
+| The tool accepts new data or a completed calculation | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
+| A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, operations)` with the new steps for that output. |
 
-```python
-import xarray as xr
+During an input update, the base class waits for the whole update to succeed
+before it signals a data change. When restoring a saved calculation, redraw
+the results without reporting a new calculation.
 
-from edc_tool import EdcTool
+## Input updates
 
-
-def test_edc(qtbot):
-    cut = xr.DataArray(
-        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
-        dims=("kx", "eV"),
-        coords={"kx": [-0.1, 0.1], "eV": [-0.02, -0.01, 0.0]},
-        name="intensity",
-    )
-    tool = EdcTool(cut)
-    qtbot.addWidget(tool)
-    tool.index.setValue(1)
-    tool.undo()
-    xr.testing.assert_identical(tool.edc(), cut.isel(kx=0))
-    tool.redo()
-
-    saved = tool.to_dataset()
-    restored = EdcTool.from_dataset(saved)
-    qtbot.addWidget(restored)
-    xr.testing.assert_identical(restored.tool_data, cut)
-    xr.testing.assert_identical(restored.edc(), cut.isel(kx=1))
-```
-
-Run `uv run pytest test_edc.py`. The test compares the coordinates, name
-and attributes as well as the intensity. See {meth}`to_dataset()
-<erlab.interactive.utils.ToolWindow.to_dataset>` and
-{meth}`from_dataset() <erlab.interactive.utils.ToolWindow.from_dataset>`
-for the save and restore interface.
-
-## The same EDC in Python and ImageTool
-
-A user can take the selected curve to a notebook or open it in ImageTool.
-Both actions need the same selection. Add these members inside `EdcTool`,
-indented one level. The name `edctool.edc` identifies the output in saved
-workspaces. Keep it stable.
+To follow data from ImageTool, import `Mapping` at module scope and add the
+two methods below to `ScaleTool`. The framework passes all inputs together.
+Validate them before changing the window.
 
 ```python
-COPY_PROVENANCE = utils.ToolScriptProvenanceDefinition(
-    start_label="Start from the cut",
-    label="Select an EDC",
-    expression_method="_expression",
-    assign="edc",
-)
-IMAGE_TOOL_OUTPUTS = {
-    "edctool.edc": utils.ToolImageOutputDefinition(
-        data_method="edc", provenance=COPY_PROVENANCE
-    )
-}
+from collections.abc import Mapping
 
 
-def _expression(self, *, primary_input: str | None, data: xr.DataArray | None) -> str:
-    source = primary_input or "cut"
-    return f"{source}.isel(kx={self.index.value()})"
+def validate_update_inputs(
+    self, inputs: Mapping[str, xr.DataArray]
+) -> Mapping[str, xr.DataArray]:
+    validated = dict(super().validate_update_inputs(inputs))
+    validated["data"] = self._validate_data(validated["data"])
+    return validated
 
 
-def open_edc(self) -> None:
-    self._launch_output_imagetool(self.edc(), output_id="edctool.edc")
-```
-
-{attr}`COPY_PROVENANCE <erlab.interactive.utils.ToolWindow.COPY_PROVENANCE>`
-describes the Python expression. The {class}`ToolImageOutputDefinition
-<erlab.interactive.utils.ToolImageOutputDefinition>` uses that same
-description and calls `edc()` for the array. Add the buttons in `__init__`
-after `layout.addWidget(self.index)`.
-
-```python
-copy_button = QtWidgets.QPushButton("Copy Code")
-copy_button.clicked.connect(self.copy_code)
-layout.addWidget(copy_button)
-open_button = QtWidgets.QPushButton("Open in ImageTool")
-open_button.clicked.connect(self.open_edc)
-layout.addWidget(open_button)
-```
-
-Append these lines to `test_edc` and run it again. They check the result
-of running the code a user would paste into a notebook.
-
-```python
-namespace = {"cut": cut}
-exec(restored.copy_code(), namespace)
-xr.testing.assert_identical(namespace["edc"], cut.isel(kx=1))
-```
-
-For a tool with several calculation steps, see
-{class}`DerivativeTool <erlab.interactive.derivative.DerivativeTool>`.
-For a window that should remain independent of subsequent changes, use
-{meth}`_launch_detached_output_imagetool()
-<erlab.interactive.utils.ToolWindow._launch_detached_output_imagetool>`.
-Pass its provenance explicitly if it needs copied code.
-
-## A replacement scan
-
-Suppose the user loads a second cut in the original ImageTool. Reusing
-the index is safe only if it points to the same momentum. Add the next
-two methods to `EdcTool` to accept a different energy axis but reject a
-changed momentum grid.
-
-```python
-def validate_update_inputs(self, inputs):
-    checked = dict(super().validate_update_inputs(inputs))
-    cut = self._validate_cut(checked["data"])
-    if not cut.get_index("kx").equals(self.tool_data.get_index("kx")):
-        raise ValueError("Select a cut with the same momentum grid")
-    return checked
-
-
-def update_inputs(self, inputs):
+def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
     self._data = inputs["data"]
-    self._draw()
+    self._refresh()
     self._reset_history_stack()
     return True
 ```
 
-{meth}`validate_update_inputs()
-<erlab.interactive.utils.ToolWindow.validate_update_inputs>` receives all
-inputs together. Check them before changing the window and return the
-same names. {meth}`update_inputs()
-<erlab.interactive.utils.ToolWindow.update_inputs>` applies the replacement
-in the existing window. Test both paths. A rejected grid must leave the
-first EDC intact.
+Return the same input names from `validate_update_inputs()`. Apply the validated
+arrays to the existing window in `update_inputs()`. Return `False` if the update
+did not take effect.
 
-{meth}`_notify_data_changed()
-<erlab.interactive.utils.ToolWindow._notify_data_changed>` tells the
-Manager that the tool accepted a new result. During an input update the base class
-waits for the complete update to succeed. For a change to the thumbnail
-or summary alone, emit {attr}`sigInfoChanged
-<erlab.interactive.utils.ToolWindow.sigInfoChanged>`. For a saved setting
-without an undo step, emit {attr}`sigStateChanged
-<erlab.interactive.utils.ToolWindow.sigStateChanged>`.
+For a tool with background work, override
+{meth}`_cancel_background_work()
+<erlab.interactive.utils.ToolWindow._cancel_background_work>` so an update cannot
+replace data while an old worker still uses it.
+
+For an asynchronous update, follow these steps.
+
+1. Call {meth}`_defer_source_refresh()
+   <erlab.interactive.utils.ToolWindow._defer_source_refresh>` before
+   `update_inputs()` returns `False`.
+2. Apply the result only if it still belongs to the current request.
+3. After publishing the result, call {meth}`finalize_source_refresh()
+   <erlab.interactive.utils.ToolWindow.finalize_source_refresh>`. If the work
+   stops before publication, call {meth}`abort_source_refresh()
+   <erlab.interactive.utils.ToolWindow.abort_source_refresh>` instead.
+
+See {class}`GoldTool <erlab.interactive.fermiedge.GoldTool>` for an asynchronous
+implementation.
+
+## Persistence
+
+{meth}`to_dataset() <erlab.interactive.utils.ToolWindow.to_dataset>` stores
+{attr}`tool_data <erlab.interactive.utils.ToolWindow.tool_data>` separately from
+{attr}`tool_status <erlab.interactive.utils.ToolWindow.tool_status>`. Keep arrays,
+fit results, and other large values out of the state model so history snapshots stay
+small.
+
+Use extra persistence hooks only when the default data and state are insufficient.
+
+| Requirement | Hooks |
+| --- | --- |
+| Additional {class}`~xarray.DataArray` inputs or plot data | {meth}`_persistence_data_items() <erlab.interactive.utils.ToolWindow._persistence_data_items>` and {meth}`_restore_persistence_data_items() <erlab.interactive.utils.ToolWindow._restore_persistence_data_items>` |
+| Accepted arrays that open in ImageTool | Declare a `result_key` for each {ref}`accepted result <interactive-tool-accepted-results>`. Read the arrays in `_restore_persistence_data_items()`. |
+| Other save-only values | {meth}`_append_persistence_payload() <erlab.interactive.utils.ToolWindow._append_persistence_payload>` and {meth}`_restore_persistence_payload() <erlab.interactive.utils.ToolWindow._restore_persistence_payload>` |
+| Optional expensive restore work | {meth}`_run_or_defer_restore_work() <erlab.interactive.utils.ToolWindow._run_or_defer_restore_work>` |
+
+When you override `_persistence_data_items()`, retain the items returned by `super()`.
+Add each additional input under its declared input name. A multi-input tool must also
+be constructible from its primary `data` argument alone so saved state can restore the
+remaining inputs.
+
+Direct {meth}`from_dataset() <erlab.interactive.utils.ToolWindow.from_dataset>` calls
+restore optional work immediately. Manager workspace loading can defer work for hidden
+tools. Put validation and state required for a usable object outside the deferred
+callback.
+
+Do not start optional restore calculations unconditionally in the constructor. A
+queued callback can be discarded if the user closes the hidden tool before it is
+needed.
+
+## Manager presentation
+
+- {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>`
+  supplies the Manager thumbnail.
+- {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` supplies a short HTML
+  summary for the Details view.
+
+## Figure Composer sources
+
+Override `figure_source_providers()` to expose a captured output directly to Figure
+Composer. A provider declares a stable ID and payload kind, checks readiness without
+capturing data, and returns a `FigureSourceCapture` when selected.
+
+Register a `SourceSpec` in `_figurecomposer._sources` for a new payload kind. It defines
+copying, storage, safe values, and optional model execution and trust inspection. Store
+arrays in the codec's native array slots. Keep generated code in the operation spec and
+use public Python APIs. Each operation declares the source kinds and evaluation it
+requires.
+
+## Generated code
+
+Connect the tool's {guilabel}`Copy Code` action to
+{meth}`copy_code() <erlab.interactive.utils.ToolWindow.copy_code>` and set
+{attr}`COPY_PROVENANCE <erlab.interactive.utils.ToolWindow.COPY_PROVENANCE>`.
+For a built-in calculation, return the native operation or sequence of
+operations from `operations_method`. The same operations can produce Python
+and describe how to update the result.
+
+For example, {class}`MeshTool <erlab.interactive._mesh.MeshTool>` uses the
+following declaration for the corrected data.
+
+```python
+COPY_PROVENANCE = erlab.interactive.utils.ToolScriptProvenanceDefinition(
+    start_label="Start from current meshtool input data",
+    operations_method="_corrected_provenance",
+    active_name="corrected",
+    seed_code_method="_provenance_seed_code",
+)
+```
+
+`_corrected_provenance()` returns the `RemoveMeshOperation` for the
+corrected data. `_provenance_seed_code()` supplies the initial assignment
+for the copied code. Both methods accept `primary_input` and `data` as
+keyword arguments.
+
+For an action that supplies a Python expression directly, use
+`expression_method` with `label` and `assign`. Keep generated code readable
+and use public APIs. See {doc}`imagetool-transforms` for the operation
+interface.
+
+## ImageTool outputs
+
+Declare `IMAGE_TOOL_OUTPUTS` for results that users can open and refresh
+in the Manager. Give each output a stable, tool-qualified ID. Workspaces
+store these IDs. This entry from MeshTool reuses the calculation declared
+for {guilabel}`Copy Code`.
+
+```python
+IMAGE_TOOL_OUTPUTS = {
+    "meshtool.corrected_output": erlab.interactive.utils.ToolImageOutputDefinition(
+        data_method="_corrected_output",
+        provenance=COPY_PROVENANCE,
+        result_key="corrected",
+    ),
+}
+```
+
+Connect a button or menu action to a method that calls
+{meth}`_launch_output_imagetool()
+<erlab.interactive.utils.ToolWindow._launch_output_imagetool>` with the
+output ID. Use the same ID for the declaration and the launch. MeshTool
+defines its IDs in a `StrEnum`.
+
+For an independent ImageTool window, use
+{meth}`_launch_detached_output_imagetool()
+<erlab.interactive.utils.ToolWindow._launch_detached_output_imagetool>`. If that window
+needs generated code, pass the result of
+{meth}`detached_output_imagetool_provenance()
+<erlab.interactive.utils.ToolWindow.detached_output_imagetool_provenance>` explicitly.
+The launch helper does not call the provenance hook.
 
 (interactive-tool-accepted-results)=
 
-## Results from a completed calculation
+### Saving an accepted calculation
 
-Selecting an EDC is cheap. A fit or a detector mesh correction can take
-much longer. A user who changes a setting and saves before running the
-calculation again expects to reopen the **last completed result**.
+If the output is an array from the last successful run, give it a stable
+`result_key` in `ToolImageOutputDefinition`. Its data method must return the
+accepted array or `None` before the first run. Opening or saving the result
+must not start a calculation. Call `_launch_output_imagetool(output_id=...)`
+without a data argument.
 
-{class}`MeshTool <erlab.interactive._mesh.MeshTool>` returns the corrected
-scan and the mesh from one run. Follow the data from calculation to reopen.
+MeshTool saves the corrected scan under `result_key="corrected"`. For the
+mesh from the same run, it sets `result_key="mesh"` and `additional_result=True`.
+Both outputs must use the same inputs and preparation steps. Each
+`operations_method` specifies which array to return from the final step.
 
-1. Give the primary output `result_key="corrected"` and the mesh
-   `result_key="mesh", additional_result=True`. Each data method returns
-   its stored array, or `None` before the first successful run.
-2. Set all the arrays before you notify the Manager. Return the settings
-   captured during that run from `_accepted_result_settings()`. Use
-   `operations_method` to describe how each array was calculated. Both
-   operations must use the same recorded inputs. Open a
-   result with {meth}`_launch_output_imagetool()
-   <erlab.interactive.utils.ToolWindow._launch_output_imagetool>` and
-   just its `output_id`. Saving or opening it must never start another run.
-3. Restore the arrays by their keys in {meth}`_restore_persistence_data_items()
-   <erlab.interactive.utils.ToolWindow._restore_persistence_data_items>`.
-   The workspace graph supplies the accepted arrays. Standalone files
-   embed them. Reserve {meth}`_persistence_data_items()
-   <erlab.interactive.utils.ToolWindow._persistence_data_items>` for
-   inputs and editor data such as the mask. Keep the entries from `super()`
-   and give each extra input its declared name.
+Set all arrays before calling `_notify_data_changed()`. Return the settings
+captured during that run from `_accepted_result_settings()`. The graph keeps
+the arrays as checkpoints if it cannot reproduce them from operations.
 
-Several plots can also share one result. For example,
-{class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` stores one table
-of fit parameters. Its `_graph_preview()` returns the table with its
-operations, inputs and settings. The preview uses `retain=True` so the table
-survives closing the editor. Each `_graph_output_step()` selects a
-parameter or its standard error. Leave `result_key` unset on these views.
+Workspaces store accepted results in the graph. Standalone files embed
+the arrays. Both paths supply the same keys to `_restore_persistence_data_items()`.
+Reserve `_persistence_data_items()` for inputs and editor data such as the
+mask. Reusing a result key there causes an error.
 
-How should a setting change just one result? In GoldTool, **Shift coords**
-changes the energy axis of the corrected spectrum. The fitted Fermi edge
-stays the same. Call `_notify_output_settings_changed(output_id, operations)`
-with the correction steps. The graph can then apply the new correction
-and repeat any later steps, such as cropping the angular range. This also
-works if the user moved the spectrum to the top level. When you restore
-the editor, redraw the saved fit without announcing a new result.
+### Opening a view of a result
 
-## Slow calculations and figures
+When several outputs select part of one array, return the array, operations,
+inputs, and settings from `_graph_preview()`. Set `retain=True` on `_ToolPreview`
+to keep the result after the editor closes. Leave `result_key` unset on
+the views. For example, {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>`
+keeps one table of fit parameters. Its `_graph_output_step()` selects a
+parameter or its standard error without repeating the fit.
 
-For a background fit, follow {class}`GoldTool
-<erlab.interactive.fermiedge.GoldTool>`. Stop work on an old input in
-{meth}`_cancel_background_work()
-<erlab.interactive.utils.ToolWindow._cancel_background_work>`. If the
-replacement will finish later, call {meth}`_defer_source_refresh()
-<erlab.interactive.utils.ToolWindow._defer_source_refresh>` before
-returning `False` from `update_inputs()`. Check that the result still
-belongs to the current request before you publish it and call
-{meth}`finalize_source_refresh()
-<erlab.interactive.utils.ToolWindow.finalize_source_refresh>`.
-Call {meth}`abort_source_refresh()
-<erlab.interactive.utils.ToolWindow.abort_source_refresh>` if the work
-stops first. Test cancellation, failure and closing the window.
+If a setting changes the calculation for one output, return the steps from
+`_graph_output_operations()` and call `_notify_output_settings_changed()`
+when the setting changes. For example, {guilabel}`Shift coords` in goldtool
+changes the energy axis of the corrected spectrum. The fitted edge stays
+the same.
 
-For expensive optional work on reopen, use
-{meth}`_run_or_defer_restore_work()
-<erlab.interactive.utils.ToolWindow._run_or_defer_restore_work>`. A hidden
-window may close before this callback runs. Keep validation outside it.
+For a calculation performed only when the output opens, see
+{class}`KspaceTool <erlab.interactive.kspace.KspaceTool>`. It returns the
+original input from `_graph_input_data()` and the conversion steps from
+`_graph_output_operations()`.
 
-To supply a completed result directly to Figure Composer, implement
-`figure_source_providers()`. A provider checks availability without copying
-the result and returns a `FigureSourceCapture` on request. A new kind of
-source needs a `SourceSpec` in `_figurecomposer._sources` for copying,
-saving and checking code approval. Store arrays in the array fields.
+## Public integration
 
-## Making the tool available
+To add a built-in ERLabPy tool, complete these steps.
 
-For a built-in tool, put the module in `src/erlab/interactive/` and
-export the launcher from `__init__.pyi`. Add the launcher to the API
-reference and expose the action where the user has suitable input.
-See the {ref}`interactive-tool-authoring-api` and {doc}`development`
-for the remaining hooks and checks.
+1. Add the runtime module under `src/erlab/interactive/`.
+2. Export the public launcher from `src/erlab/interactive/__init__.pyi`.
+3. Add an IPython line magic in `src/erlab/interactive/_magic.py` when notebook users
+   need one.
+4. Add ImageTool or Manager actions only where the tool applies to the visible data.
+5. Add the public launcher to the API reference. Add user documentation for the tasks
+   that the tool supports.
 
-For a separate package, register the class in `pyproject.toml` so a new
-Manager process can find it without running the original notebook.
+In an external package, register each restorable tool class in `pyproject.toml`.
 
 ```toml
 [project.entry-points."erlab.interactive.tool_windows"]
-edc-tool = "my_package.edc_tool:EdcTool"
+scale-tool = "my_package.tools:ScaleTool"
 ```
 
-Use the actual module and qualified class name. Check a saved tool in a
-fresh process with the package installed.
+The entry-point value must match the class module and qualified name. A class defined
+only in a notebook or script cannot be discovered by a fresh Manager process.
+
+## Tests
+
+Check that a saved tool restores its data and settings.
+
+```python
+def test_scale_tool_roundtrip(qtbot):
+    data = xr.DataArray(
+        [[0.0, 1.0], [2.0, 3.0]],
+        dims=("alpha", "eV"),
+        name="example",
+    )
+    tool = ScaleTool(data)
+    qtbot.addWidget(tool)
+    tool.scale_spin.setValue(2.5)
+    tool.undo()
+    assert tool.tool_status.scale == 1.0
+    tool.redo()
+    assert tool.tool_status.scale == 2.5
+
+    restored = erlab.interactive.utils.ToolWindow.from_dataset(tool.to_dataset())
+    qtbot.addWidget(restored)
+
+    assert isinstance(restored, ScaleTool)
+    assert restored.tool_status == tool.tool_status
+    xr.testing.assert_identical(restored.tool_data, data)
+```
+
+Choose additional tests for the features that the tool implements.
+
+| Feature | Required coverage |
+| --- | --- |
+| Source updates | Validate and apply the complete input mapping. Confirm that the existing window and its settings remain valid. |
+| Background work | Cover cancellation, stale results, failure, and close behavior. Test both Qt bindings for lifetime-sensitive code. |
+| Extra persisted values | Round-trip each persistence hook. |
+| Generated code | Execute the code in an explicit namespace and compare the result with the tool output. |
+| Declared ImageTool outputs | Cover opening, refreshing, persistence, and matching generated code. |
+| Dialogs | Cover accepted and cancelled paths. |
+
+If you add a top-level test module, update `scripts/_ci_test_groups.py`. See
+{doc}`development` for the full test and pull-request workflow.
+
+## Production examples
+
+| Requirement | Example |
+| --- | --- |
+| Synchronous calculations and source updates | {class}`DerivativeTool <erlab.interactive.derivative.DerivativeTool>` |
+| Multiple arrays from one calculation | {class}`MeshTool <erlab.interactive._mesh.MeshTool>` |
+| Coordinate conversion and a declared ImageTool output | {class}`KspaceTool <erlab.interactive.kspace.KspaceTool>` |
+| Asynchronous work and source refresh | {class}`GoldTool <erlab.interactive.fermiedge.GoldTool>` |
+| Multiple inputs and several declared outputs | {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` |
+
+The launcher functions are the public user interfaces. Treat the classes above as
+implementation examples.

@@ -2,14 +2,20 @@
 
 # dtool
 
-{func}`erlab.interactive.dtool` highlights dispersing features in an
-image. Right-click an energy–momentum cut in ImageTool and choose
-{guilabel}`dtool`. Compare the result with the original intensity before
-you identify a band.
+{func}`erlab.interactive.dtool` uses derivatives to make dispersing
+features easier to see. Right-click an image in ImageTool and choose
+{guilabel}`dtool`, or use the {ref}`%dtool magic <interactive-misc-magics>`
+in IPython.
+
+```python
+import erlab.interactive as eri
+
+eri.dtool(data)
+```
 
 ```{image} ../../../images/dtool_light.png
 :align: center
-:alt: DerivativeTool window in light mode
+:alt: Original spectrum above the curvature image, with smoothing controls on the left
 :class: only-light
 ```
 
@@ -17,25 +23,30 @@ you identify a band.
 
 ```{image} ../../../images/dtool_dark.png
 :align: center
-:alt: DerivativeTool window in dark mode
+:alt: Original spectrum above the curvature image, with smoothing controls on the left
 :class: only-dark
 ```
 
 :::
 
-Interpolation and smoothing precede differentiation. To emphasize a
-peak in an energy distribution curve, take a derivative along the
-energy axis. To emphasize a peak in a momentum distribution curve,
-choose momentum. Scaled Laplace, two-dimensional curvature and minimum
-gradient use both axes.
+dtool applies interpolation and smoothing before differentiation.
+For a derivative or one-dimensional curvature, choose the dimension
+along which to differentiate. A derivative can amplify noise. When
+increasing the smoothing, check that nearby peaks remain distinct.
 
-A derivative can amplify noise. Increase the smoothing gradually and
-check whether nearby peaks remain distinct. The tool replaces missing
-values with zero before processing. A strong line at the edge of a mask
-can therefore come from the discontinuity.
+{guilabel}`Copy code to clipboard` reproduces the preview, including each
+smoothing pass. {guilabel}`Open in ImageTool` restores the original axis
+order. The Manager includes this step in {guilabel}`Copy Full Code`.
+You can also right-click either plot to open its data in ImageTool.
 
-{guilabel}`Copy code to clipboard` includes each smoothing pass.
-{guilabel}`Open in ImageTool` also restores the original axis order.
-The Manager includes that step in {guilabel}`Copy Full Code`. To compare
-two settings, turn off {guilabel}`Auto` on the first result and open the
-second in a new window.
+## Comparing two derivative settings
+
+1. In a managed dtool, choose {guilabel}`Open in ImageTool`. Leave
+   {guilabel}`Auto` off for the result.
+2. Change the derivative or smoothing settings.
+3. Choose {guilabel}`Open in ImageTool` again and select
+   {guilabel}`Open New` to compare the two results.
+
+The first window keeps its data and copied code until you
+{guilabel}`Refresh` it. Changing the color limits leaves the calculation
+unchanged.
