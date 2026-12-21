@@ -10126,6 +10126,11 @@ def test_figure_composer_retired_editor_widgets_drain_after_popup(
 def test_figure_composer_retired_editor_control_signal_is_ignored(
     qtbot, monkeypatch
 ) -> None:
+    # Keep the control alive through the stale signal, including when an
+    # earlier rebuild would already have scheduled its deletion.
+    monkeypatch.setattr(
+        FigureOperationEditor, "_queue_retired_drain", lambda self: None
+    )
     data = xr.DataArray(
         np.arange(8.0).reshape(2, 2, 2),
         dims=("eV", "kx", "ky"),
