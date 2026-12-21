@@ -223,6 +223,9 @@ def _prepare_workspace_figure_repairs(snapshot: _WorkspaceSaveSnapshot) -> None:
         objects[object_id] = workspace_storage._WorkspaceObjectWrite(
             object_id, dataset=dataset
         )
+        entry["payload_variables"] = workspace_storage._tool_payload_variables(
+            objects[object_id]
+        )
         entry["payload_object_id"] = object_id
         entry["payload_path"] = workspace_store.WorkspaceStore.object_path(object_id)
         entry["payload_attrs"] = workspace_format._workspace_manifest_attrs(
@@ -2112,7 +2115,11 @@ class _WorkspaceSaver:
                 # a reference without changing the array values.
                 tool_cls = erlab.interactive.utils.ToolWindow
                 references = tool_cls._saved_tool_data_references(dataset)
-                if references.keys() != node._workspace_tool_data_references.keys():
+                if references.keys() != node._workspace_tool_data_references.keys() or (
+                    previous is not None
+                    and "payload_variables" in previous
+                    and set(previous["payload_variables"]) != dataset.data_vars.keys()
+                ):
                     dirty_data.add(uid)
                     can_reuse_object = False
             if can_reuse_object:
@@ -2183,6 +2190,16 @@ class _WorkspaceSaver:
                     )
 
             entry["payload_object_id"] = object_id
+            if kind == "tool":
+                entry["payload_variables"] = (
+                    previous["payload_variables"]
+                    if can_reuse_object
+                    and previous is not None
+                    and "payload_variables" in previous
+                    else workspace_storage._tool_payload_variables(
+                        object_writes[object_id]
+                    )
+                )
             entry["payload_path"] = workspace_store.WorkspaceStore.object_path(
                 object_id
             )

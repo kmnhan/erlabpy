@@ -3628,14 +3628,51 @@ def test_checkpoint_preserves_complex_values_and_fixed_width_labels(tmp_path, la
     assert restored[label].chunks == data[label].chunks
 
 
+def test_released_checkpoint_keeps_its_layout_on_upgrade_and_save_as(tmp_path):
+    original = xr.DataArray(np.arange(6.0), coords={"x": np.arange(6)})
+    plan = _checkpoint_plan(original)
+    path = tmp_path / "released.itws"
+    plan.manifest.pop("operation_graph")
+    plan.manifest["schema_version"] = 7
+    del plan.objects[0].dataset.attrs["revision_chunks"]
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        saved = workspace_storage._write_workspace_generation(
+            store, plan, compression_mode="none"
+        )
+    key = saved.manifest["provenance_revisions"][0]["revision_id"]
+    for target in (path, tmp_path / "copy.itws"):
+        revisions = _ProvenanceRevisionStore()
+        workspace_revisions.restore_revision_store(revisions, saved.manifest, path)
+        records = revisions.reachable((key,))
+        manifest = _manifest()
+        manifest["provenance_revisions"] = [
+            workspace_revisions.revision_manifest_entry(row) for row in records
+        ]
+        upgrade = workspace_storage._WorkspaceGenerationPlan(
+            manifest, workspace_revisions.revision_object_writes(revisions, records)
+        )
+        with workspace_store.WorkspaceStore(target, create=target != path) as store:
+            saved = workspace_storage._write_workspace_generation(
+                store, upgrade, compression_mode="none"
+            )
+            assert store.current_generation() == saved
+            # Reusing the cached check must not waive a current layout requirement.
+            manifest["provenance_revisions"][0].pop("legacy_layout")
+            with pytest.raises(workspace_store._InvalidGeneration):
+                store.publish(manifest)
+        records = _ProvenanceRevisionStore()
+        workspace_revisions.restore_revision_store(records, saved.manifest, target)
+        xr.testing.assert_identical(records.resolve_data(key), original)
+
+
 def test_checkpoint_checks_reused_only_for_unchanged_objects(tmp_path, monkeypatch):
     plan = _checkpoint_plan()
     checked = []
     verify = workspace_store.WorkspaceStore._check_revision
 
-    def count(group):
+    def count(group, *, legacy_layout):
         checked.append(group.name)
-        verify(group)
+        verify(group, legacy_layout=legacy_layout)
 
     monkeypatch.setattr(
         workspace_store.WorkspaceStore, "_check_revision", staticmethod(count)

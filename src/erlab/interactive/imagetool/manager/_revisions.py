@@ -71,6 +71,9 @@ class _RevisionCheckpointSource:
     reader: Callable[[str, str, bool], xr.DataArray]
     ownership: object | None = None
     is_revision_group: bool = True
+    # Released checkpoints have no calculation layout. A hard link or
+    # Save As preserves the original physical object, including this omission.
+    legacy_layout: bool = False
 
     def read_data(self, *, load_data: bool = False) -> xr.DataArray:
         return self.reader(self.file_path, self.group_path, load_data)

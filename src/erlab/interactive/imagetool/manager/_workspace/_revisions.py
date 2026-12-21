@@ -236,11 +236,23 @@ def _read_input_labels(
 
 
 def revision_manifest_entry(record: _ProvenanceRevision) -> dict[str, typing.Any]:
+    entry = _revision_identity(record)
+    entry["checkpoint_object_id"] = (
+        record.checkpoint_object_id if record.checkpoint is not None else None
+    )
+    if (
+        record.checkpoint is not None
+        and record.checkpoint.source is not None
+        and record.checkpoint.source.legacy_layout
+    ):
+        entry["legacy_layout"] = True
+    return entry
+
+
+def _revision_identity(record: _ProvenanceRevision) -> dict[str, typing.Any]:
+    """Only the recorded calculation must agree when importing the same revision."""
     entry: dict[str, typing.Any] = {
         "revision_id": record.revision_id,
-        "checkpoint_object_id": (
-            record.checkpoint_object_id if record.checkpoint is not None else None
-        ),
         "source_owner_uid": record.source_owner_uid,
     }
     if record.primary_revision_id is not None:
@@ -401,6 +413,7 @@ def bind_saved_revision_sources(
                     source_path,
                     _read_revision_checkpoint,
                     None if source_access is None else source_access(path),
+                    legacy_layout=entry.get("legacy_layout", False),
                 ),
             )
 
@@ -509,6 +522,7 @@ def _read_revision_records(
                 WorkspaceStore.object_path(checkpoint_id),
                 _read_revision_checkpoint,
                 None if source_access is None else source_access(path),
+                legacy_layout=legacy or entry.get("legacy_layout", False),
             )
         primary = entry.get("primary_revision_id")
         if primary is not None and not isinstance(primary, str):
@@ -583,7 +597,6 @@ def restore_revision_store(
         source = None if record.checkpoint is None else record.checkpoint.source
         existing = store._records.get(revision_id)
         if existing is not None:
-            existing_metadata = revision_manifest_entry(existing)
             if (
                 document is None
                 and store.graph is not None
@@ -596,16 +609,12 @@ def restore_revision_store(
                 # its ID and recovers the calculation from the incoming window.
                 migrated[revision_id] = record
                 record = record.without_history()
-            loaded_metadata = revision_manifest_entry(record)
-            checkpoint_id = loaded_metadata["checkpoint_object_id"]
             # A saved refresh may keep only metadata for a revision that another
             # workspace still uses as an exact input. Import can restore that data,
             # but must never discard an existing checkpoint or change its recipe.
-            if existing.checkpoint is None or checkpoint_id is None:
-                existing_metadata["checkpoint_object_id"] = checkpoint_id
             # Serialized NaN operation values compare equal across JSON decoding.
-            if json.dumps(existing_metadata, sort_keys=True) != json.dumps(
-                loaded_metadata, sort_keys=True
+            if json.dumps(_revision_identity(existing), sort_keys=True) != json.dumps(
+                _revision_identity(record), sort_keys=True
             ):
                 raise ValueError("Conflicting workspace provenance revision ID")
             if existing.checkpoint is None and source is not None:

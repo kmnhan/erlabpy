@@ -215,10 +215,12 @@ class _SerializedReaderPinSnapshot:
 
 
 class _PayloadCheck(typing.NamedTuple):
-    """A cached array check is valid only for the same kind and reference keys."""
+    """The physical requirements of one immutable object in a generation."""
 
     kind: str
     references: frozenset[str] | None = None
+    variables: frozenset[str] = frozenset()
+    legacy_layout: bool = False
 
 
 class _InvalidGeneration(ValueError):
@@ -1472,7 +1474,9 @@ class WorkspaceStore:
             raise _InvalidGeneration("Invalid workspace coordinate associations")
 
     @classmethod
-    def _check_window(cls, group: h5py.Group, *, tool: bool) -> set[str]:
+    def _check_window(
+        cls, group: h5py.Group, *, tool: bool, variables: frozenset[str] = frozenset()
+    ) -> set[str]:
         key = (
             _persistence_constants.SAVED_TOOL_DATA_NAME
             if tool
@@ -1481,6 +1485,8 @@ class WorkspaceStore:
         arrays = cls._payload_arrays(group, window=True)
         if key not in arrays or arrays[key].is_scale:
             raise _InvalidGeneration("Workspace window has no data array")
+        if any(name not in arrays or arrays[name].is_scale for name in variables):
+            raise _InvalidGeneration("Workspace tool variable is missing")
         # An embedded scan needs the same associations in an editor and in
         # an ImageTool. Other tool items have independent dimensions.
         coords = set()
@@ -1538,7 +1544,7 @@ class WorkspaceStore:
             raise _InvalidGeneration("Invalid tool references") from exc
 
     @classmethod
-    def _check_revision(cls, group: h5py.Group) -> None:
+    def _check_revision(cls, group: h5py.Group, *, legacy_layout: bool) -> None:
         """Check the checkpoint reader's inputs without reading scientific values."""
         key = _persistence_constants.ITOOL_DATA_NAME
         arrays = cls._payload_arrays(group)
@@ -1548,9 +1554,11 @@ class WorkspaceStore:
         coordinates = _persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR
         name = cls._checkpoint_attribute(attrs, "revision_data_name")
         coords = cls._checkpoint_attribute(attrs, coordinates)
-        chunks = None
-        if "revision_chunks" in attrs:
-            chunks = attrs["revision_chunks"]
+        chunks = (
+            None
+            if legacy_layout and "revision_chunks" not in attrs
+            else cls._checkpoint_attribute(attrs, "revision_chunks")
+        )
         try:
             _, names = _revision_metadata(name, coords)
             layouts = (
@@ -1645,15 +1653,18 @@ class WorkspaceStore:
         objects = cls._generation_item(
             file, _persistence_constants.WORKSPACE_OBJECTS_GROUP
         )
-        for key, (kind, references) in required.items():
+        for key, check in required.items():
             group = cls._payload_group(objects, key)
-            if kind == "revision":
-                cls._check_revision(group)
+            if check.kind == "revision":
+                cls._check_revision(group, legacy_layout=check.legacy_layout)
                 continue
-            tool = kind == "tool"
+            tool = check.kind == "tool"
+            references = check.references
             if references is None:
                 references = cls._window_references(group.attrs, tool=tool)
-            if references != cls._check_window(group, tool=tool):
+            if references != cls._check_window(
+                group, tool=tool, variables=check.variables
+            ):
                 raise _InvalidGeneration("Missing tool data or reference")
         if checked_objects is not None:
             checked_objects.update(required)
@@ -1996,6 +2007,7 @@ class WorkspaceStore:
     ) -> dict[str, _PayloadCheck]:
         """Check each generation's metadata even when it reuses the same arrays."""
         objects: dict[str, _PayloadCheck] = {}
+        legacy = manifest["schema_version"] < 8
         for entry in _generation_nodes(manifest):
             object_id = cls._node_object_id(entry)
             kind = entry["kind"]
@@ -2007,15 +2019,29 @@ class WorkspaceStore:
                     entry["payload_attrs"], keys=_WINDOW_FIELDS
                 )
                 refs = cls._window_references(attrs, tool=kind == "tool")
-            check = _PayloadCheck(kind, refs)
+            variables: frozenset[str] = frozenset()
+            if kind == "tool" and not legacy:
+                names = entry["payload_variables"]
+                if not isinstance(names, list) or not all(
+                    isinstance(k, str) and k for k in names
+                ):
+                    raise ValueError("Invalid workspace tool variables")
+                variables = frozenset(names)
+                if (
+                    len(names) != len(variables)
+                    or _persistence_constants.SAVED_TOOL_DATA_NAME not in variables
+                ):
+                    raise ValueError("Invalid workspace tool variables")
+            check = _PayloadCheck(kind, refs, variables)
             if objects.setdefault(object_id, check) != check:
                 raise ValueError("Conflicting workspace window requirements")
-        for key in cls.manifest_revision_object_ids(manifest):
+        for key, entry in cls._revision_objects(manifest):
             if key in objects:
-                raise ValueError(
-                    "A window payload cannot also be a revision checkpoint"
-                )
-            objects[key] = _PayloadCheck("revision")
+                raise ValueError("Duplicate workspace checkpoint object")
+            old_layout = legacy or entry.get("legacy_layout", False)
+            if not isinstance(old_layout, bool):
+                raise TypeError("Invalid workspace checkpoint layout")
+            objects[key] = _PayloadCheck("revision", legacy_layout=old_layout)
         return objects
 
     @classmethod
@@ -2056,10 +2082,15 @@ class WorkspaceStore:
     def manifest_revision_object_ids(
         cls, manifest: Mapping[str, typing.Any]
     ) -> frozenset[str]:
+        return frozenset(key for key, _ in cls._revision_objects(manifest))
+
+    @classmethod
+    def _revision_objects(
+        cls, manifest: Mapping[str, typing.Any]
+    ) -> typing.Iterator[tuple[str, dict[str, typing.Any]]]:
         entries = manifest.get("provenance_revisions", [])
         if not isinstance(entries, list):
             raise TypeError("Workspace provenance revisions must be a list")
-        ids = set()
         for entry in entries:
             if not isinstance(entry, dict):
                 raise TypeError("Workspace provenance revision must be an object")
@@ -2073,8 +2104,7 @@ class WorkspaceStore:
             ):
                 raise ValueError("Workspace revision checkpoint ID is not canonical")
             cls.object_path(object_id)
-            ids.add(object_id)
-        return frozenset(ids)
+            yield object_id, entry
 
     def collect_garbage(
         self,

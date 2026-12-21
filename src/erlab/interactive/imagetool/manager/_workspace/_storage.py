@@ -104,6 +104,21 @@ def _workspace_generation_copy_source(
         yield h5_file
 
 
+def _tool_payload_variables(item: _WorkspaceObjectWrite) -> list[str]:
+    """Declare a new tool object's data variables before any write."""
+    if item.dataset is not None:
+        return sorted(str(name) for name in item.dataset.data_vars)
+    # The first import of a released or deferred tool can copy a group
+    # without opening the editor. Inspect only the original variable headers.
+    path, group = _workspace_object_copy_source(item)
+    with _workspace_generation_copy_source(path) as file:
+        return sorted(
+            name
+            for name, obj in file[group].items()
+            if isinstance(obj, h5py.Dataset) and not obj.is_scale
+        )
+
+
 def _existing_workspace_object_ids(
     path: str | os.PathLike[str], object_ids: Iterable[str]
 ) -> frozenset[str]:
