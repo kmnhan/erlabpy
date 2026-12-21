@@ -55,6 +55,7 @@ class _DenoiseImageItem(erlab.interactive.utils.xImageItem):
         self._source_data = data
         self.setDataArray(data.transpose("eV", ...))
 
+    @typing.override
     def _imagetool_data(self) -> xr.DataArray | None:
         return None if self._source_data is None else self._source_data.T
 
@@ -429,10 +430,12 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         return data
 
     @property
+    @typing.override
     def tool_data(self) -> xr.DataArray:
         return self._data
 
     @property
+    @typing.override
     def preview_imageitem(self) -> pg.ImageItem:
         return self.images[1] if self._result is not None else self.images[0]
 
@@ -634,12 +637,14 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         if deferred_refresh:
             self.finalize_source_refresh()
 
+    @typing.override
     def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
         items = dict(super()._persistence_data_items())
         if self._applied is not None and self._result is not None:
             items["denoised"] = self._result
         return items
 
+    @typing.override
     def _restore_persistence_data_items(
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
     ) -> None:
@@ -716,6 +721,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             *self._detached_raw_operations(),
         )
 
+    @typing.override
     def detached_output_imagetool_provenance(
         self, data: xr.DataArray, *, source: QtCore.QObject | None = None
     ) -> ToolProvenanceSpec | None:
@@ -735,6 +741,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             data=data,
         )
 
+    @typing.override
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]
     ) -> Mapping[str, xr.DataArray]:
@@ -742,6 +749,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         validated["data"] = self._validate_data(validated["data"])
         return validated
 
+    @typing.override
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         self._invalidate_denoise()
         data = inputs["data"]
@@ -763,6 +771,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         self.images[0].setLevels(self.colorbars[0].limits)
         self._update_input_size()
 
+    @typing.override
     def _cancel_background_work(self, *, timeout_ms: int) -> bool:
         del timeout_ms
         # The worker owns only a snapshot. Discard its result before replacing inputs.

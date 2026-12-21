@@ -23,7 +23,7 @@ _COLOR_PROPERTIES = (
 )
 _BASE_FIT_FIELDS = frozenset({"fit_data_kw", "fit_line_kw", "fit_band_kw"})
 _COMPONENT_FIT_FIELDS = frozenset({"fit_component_kw", "fit_component_band_kw"})
-_RGBA = tuple[float, float, float, float]
+type _RGBA = tuple[float, float, float, float]
 
 
 def _scalar_color(value: object) -> _RGBA | None:
