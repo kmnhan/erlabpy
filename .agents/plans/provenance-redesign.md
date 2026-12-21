@@ -3800,6 +3800,150 @@ started it.
    A partial recovery must leave the original file available for salvage.
    Stop deletion on an unexpected read error.
 
+#### Ownership checks
+
+The operation in the graph declares the type of edit that it accepts.
+An edit applies to that output's current operations. For example, a change
+to the lower limit of `kx` keeps the upper limit, the `ky` grid and any
+later steps. When the angle scale changes, each scan keeps its own normal
+emission offsets. Compute the raw angles from the calibrated angles and the
+new scale. Preserve the order of the recorded operations. Moving a
+coordinate assignment across the normal emission calibration can change
+the offsets. Only a newly explicit setting needs a position in the group.
+The same rules apply to Undo and Redo. Publishing a new run can change
+the operands of a view. It cannot replace its operations.
+
+The [3.30.1 contributor guide](https://github.com/kmnhan/erlabpy/blob/dde71605a2ceea84b85d63781606a5f5dbc5c23f/docs/source/contributing/interactive-tools.md#imagetool-outputs)
+lets an extension supply an array to a callback output. Keep this interface
+only for tools without native calculations. After a prompt, recheck the
+binding before using a callback. A new calculation made while the prompt
+is open can give the window its own native recipe. Replacing the original
+data releases an output callback, including before a released tool has
+run again.
+
+The Manager reads live dependencies from the graph. A tool can also have
+named inputs for its next run. A figure uses the sources of its enabled
+plotting operations. The Manager indexes these bindings and checks the
+current input revisions when it needs a status. This lets a hidden figure
+detect changes to its source before the window list redraws.
+
+[Tool workflows](../../tests/interactive/imagetool/manager/provenance/test_tool_ownership.py)
+compare the test cases with the saved tool registry. The ten outputs
+cover six tools. The tests block publication and editor calculation
+getters during passive actions. They check the records and values after
+editing a recorded step, execute copied code and refresh promoted
+results after removing the editor. The denoising test doubles the
+intensity in place of model inference. It checks that copied code uses
+the settings of the accepted run even after the user changes a control.
+[Native workflows](../../tests/test_provenance_graph.py) also run in a
+separate interpreter that rejects Qt and Manager imports.
+
+#### Recovery checks
+
+Window and revision readers share the rules for dimension scales,
+auxiliary coordinates and private coordinate names. An empty figure has
+its own dimension. An empty array that represents a reference uses the
+reference dimension or the compact encoding without a dimension scale.
+The generation must supply exactly the references its payload needs.
+
+If a complete generation survives, open it. If only individual images
+survive, ask before recovering them as independent data. Omit calculations
+and executable content from these images. Require Save As for a partial
+load and preserve the original file. Unexpected storage errors stop
+cleanup.
+
+#### Save and load measurements
+
+An M1 Pro ran Python 3.14.3 and PyQt6 offscreen. Main (`39ada7d36`)
+wrote each workspace with 64 signed Python calculations. Each calculation
+added 1, 6 or 24 separate 12 × 12 float32 arrays. Main, the previous
+PR (`222d7ce0c`) and section 63 each used two fresh copies of every file.
+The second run reversed the build order.
+
+The first table gives the median time in milliseconds from Save to its
+completion callback. It excludes drawing and later cleanup. Each row
+uses 32 visibility changes per build after two initial saves per copy.
+The first save on the PR includes migration. All 64 signatures survived
+reopening.
+
+| Inputs | File (MiB) | Main median | Previous PR | Section 63 | Section 63 95th percentile |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.77 | 92.87 | 3.65 | 4.10 | 4.83 |
+| 384 | 1.71 | 167.87 | 3.85 | 4.02 | 5.28 |
+| 1,536 | 4.51 | 438.01 | 3.87 | 3.65 | 4.55 |
+
+| At 1,536 inputs | Main | Previous PR | Section 63 |
+| --- | ---: | ---: | ---: |
+| Open the original file (s) | 9.34 | 9.35 | 9.96 |
+| First save (ms) | 408.51 | 98.34 | 70.21 |
+| Save a changed note (ms) | 431.07 | 69.47 | 68.10 |
+| Reopen the saved file (s) | 9.53 | 8.65 | 9.24 |
+| Read and validate a generation (ms) | 30.04 | 533.80 | 609.78 |
+
+Open, first save and reopen use two observations per build. They cannot
+resolve small differences. Each note change writes full metadata and
+reuses the arrays. The 12 separate generation reads per build exclude
+window creation. The PR checks that the reader can reconstruct each
+array. These checks increase the time to open a workspace.
+
+Four additional runs per build profiled Open at 1,536 inputs. The median
+metadata stage took 12 ms on main, 473 ms on the previous PR and 537 ms
+in section 63. The median total times were 9.65, 9.61 and 10.24 s.
+Restoring the 64 ImageTools took 6.77–7.08 s, including about 4.1–4.2 s
+for the secondary plots. The metadata check explains only part of the
+variation in total time.
+
+A separate trace recorded eight display saves at each input count.
+They used display publication alone. They did not capture the graph,
+check freshness, validate arrays or start cleanup. Reopening the largest
+case checked each of its 64 windows and 1,536 inputs once. The payload
+checks also passed with HDF5 dataset reads and Dask tasks blocked for
+all three signed files and the 982.4 MiB workspace.
+
+| Other cases (median ms) | Main | Previous PR | Section 63 |
+| --- | ---: | ---: | ---: |
+| Show or hide a window beside MeshTool | 6.88 | 3.78 | 4.31 |
+| Same with 256 more recorded steps | — | 3.85 | 3.92 |
+| Show or hide one of 12 images in a large workspace | — | 5.70 | 5.42 |
+| Save after reloading the shared Dask scan | 43.35 | 42.42 | 24.20 |
+
+Both PR versions restored the corrected scan and the mesh. On main the
+editor reopened without either array.
+
+The 982.4 MiB file was a temporary copy of an older development
+workspace. Only the copy's metadata was converted to the current
+layout. Main cannot open it. Each PR version saved 144 repeat
+visibility changes. Section 63 took 5.42 ms at the median and 10.03 ms
+at the 95th percentile. The slowest repeat took 67.72 ms. The median
+first save per window took 62.69 ms. In a separate trace, the writer
+version and the setting for robust color limits differed in seven
+windows. Their first save wrote full metadata. All 72 subsequent
+changes after two warmups per window used the display table on each
+build. Reopening preserved the 12 signal arrays, the graph, 327
+revision IDs and the approval state of all 17 code entries.
+
+Two results shared a 768 × 256 float64 Dask scan with scalar temperature
+metadata. After four reloads of one result, section 63 retained the
+original input ID for both results and one physical copy. Main and the
+previous PR stored three copies.
+
+#### Verification of section 63
+
+All six regressions failed on `222d7ce0c` before the fixes. The local
+macOS runs accounted for all 13,352 tests collected on each binding.
+PyQt6 passed 13,337 and skipped 15. PySide6 passed 13,335 and skipped
+17. The common skips required other platform features or optional
+dependencies. Two more tests required PyQt6. All 34 tool ownership
+cases passed on each binding.
+
+The wheel passed all 247 native graph tests with Qt, pyqtgraph and
+`erlab.interactive` imports blocked. Separate runs of all four DenoiseTool
+cases with the CPU model passed on each binding. A separate check compared
+freshness after 19,338 edits and reversals in 100 generated graphs with
+an independent calculation. All comparisons matched. The repository's
+graph probe visited five entries and evaluated four operations at both
+1,000 and 10,000 entries.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
