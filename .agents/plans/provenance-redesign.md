@@ -4018,6 +4018,127 @@ fit even when the editor is hidden.
   Repeat the section 60 visibility saves with 64, 384 and 1,536 inputs.
   Measure migration, full saves, reopening and cleanup separately.
 
+#### Implementation and verification
+
+The first regression tests failed on `7da3c40d7`. The fixes use the
+existing graph publication, editor history and workspace generation.
+
+- A tool can retain a fit without a recipe to run it again. Each live
+  input records its name, source window, role and accepted revision in
+  the graph. The same index serves these inputs and recipe bindings.
+  The Manager schedules work and reports availability. It cannot change
+  a binding through saved editor settings or a delayed status update.
+  Undoing a filter preserves a request to refit, whether it came before
+  or after the filter change.
+- The graph checks the input revisions when a job finishes. During a
+  refit, Save uses the last accepted inputs and fit report. Cancellation
+  restores them. Changing the selected Fit2D rows publishes the parameter
+  table once. Missing rows remain NaN. Transpose discards the fit.
+- Undo stores the graph's inverse for each changed setting in the
+  existing editor history. The tests compare both converted spectra
+  after Undo and Redo, including automatic sampling on one axis and an
+  explicit spacing on the other. An independent edit survives Undo.
+- Each new tool object records its required variables before writing.
+  A missing fit report or checkpoint layout rules out that generation.
+  The store uses the same requirements when saving, opening, reusing
+  objects and cleaning up. Only retained checkpoints from released
+  layouts can omit the calculation layout.
+- Direct HDF5 writes preserve single-element array attributes. For
+  older netCDF files, a numeric scalar and a one-element vector can
+  have identical storage. The reader follows the netCDF scalar convention
+  in that case. Hard links use the format of the physical scan.
+
+The tests check the ten named outputs of six tools against the registry.
+They compare accepted data, status and the results of running copied
+Python. A separate model agreed with the graph on 240,000 freshness
+checks across 150 random graphs. These trials included 2,009 graph
+document round trips. Both Qt bindings also passed the eight DenoiseTool
+cases with the bundled CPU model.
+
+On macOS the complete suite collected 13,402 tests on each binding.
+PyQt6 passed 13,387 and skipped 15. PySide6 passed 13,385 and skipped
+17. The skips need a different platform, backend, binding or optional
+dependency. One earlier focused PyQt6 run stopped while drawing a curve
+during test setup. Repeating the three state cases eight times on each
+binding and running both full suites did not reproduce it.
+
+The wheel passed 259 graph tests with Qt, pyqtgraph and
+`erlab.interactive` imports blocked. Ruff, mypy, the CI partition check
+and the HTML and Markdown builds passed. All five repository probes
+passed. The graph probe visited five inputs and ran four calculations
+with either 1,000 or 10,000 unrelated entries.
+
+#### Publication and save times
+
+On an M1 Pro with Python 3.14.3, each trial published a new 4 × 4 scan
+to results that were already stale. Each result had a chain of renames.
+The table gives the median time in microseconds for 101 calls to
+`adopt_checkpoint`. The first two builds were `222d7ce0c` and `7da3c40d7`.
+The timer excluded setup, ID allocation and the first invalidation.
+
+| Results | Steps per result | Section 62 | Section 63 | Section 64 |
+| ---: | ---: | ---: | ---: | ---: |
+| 3 | 1 | 7.0 | 22.0 | 8.1 |
+| 3 | 32 | 6.9 | 146.4 | 8.0 |
+| 3 | 512 | 7.0 | 2,178.1 | 8.1 |
+| 64 | 32 | 11.5 | 3,093.0 | 12.8 |
+
+A new input ID cannot match a previous operand. The graph skips the
+history of stale results for that case. When an earlier input becomes
+current again, the graph checks the affected branch and its joins.
+
+**Signed workspaces.** Each file from main (`39ada7d36`) contained 64
+hidden ImageTools. Each Python calculation used 1, 6 or 24 separate
+12 × 12 float32 arrays. Main, section 63 (`7da3c40d7`) and section 64
+each opened two fresh copies of each file under offscreen PyQt6. The
+second pass reversed the build and size order. All signatures, input
+IDs and window counts survived reopening.
+
+The table gives milliseconds from Save to its completion callback.
+It excludes painting and subsequent cleanup. Each row uses 32 visibility
+changes per build after two initial saves per copy.
+
+| Inputs | File (MiB) | Main median | Section 63 | Section 64 | Section 64 95th percentile |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.89 | 83.05 | 3.04 | 2.90 | 3.15 |
+| 384 | 2.35 | 137.48 | 3.10 | 3.06 | 3.31 |
+| 1,536 | 7.60 | 363.81 | 3.42 | 3.35 | 3.56 |
+
+| At 1,536 inputs | Main | Section 63 | Section 64 |
+| --- | ---: | ---: | ---: |
+| Open the original (s) | 8.39 | 8.76 | 8.61 |
+| First save (ms) | 361.43 | 62.93 | 62.59 |
+| Save a note (ms) | 365.04 | 71.06 | 64.12 |
+| Write a new file (s) | 2.39 | 2.71 | 2.61 |
+| Reopen the saved file (s) | 9.57 | 9.87 | 9.74 |
+| Read and verify a generation (ms) | 4.17 | 475.67 | 478.05 |
+| Cleanup and events after a repeat save (ms) | 19.92 | 0.20 | 0.19 |
+
+Open, first save, note change, full write and reopen have only two
+observations per build. The first save on the PR includes migration.
+Full writes use a new destination. The separate generation reads omit
+the GUI and use 12 observations per build. The last row includes processing
+Qt events until cleanup finished. Verifying the structure of each array
+costs more than reading the manifest on main. A display save reuses the
+verified generation.
+
+A separate trace counted eight display publications at each size. They
+did no graph capture, freshness checks, payload validation, code approval
+updates or cleanup. The same path handled ImageTool visibility with
+completed tool results. Changing an editor window still writes full
+metadata.
+
+**Large workspace.** A 984.6 MiB temporary copy used the current
+metadata layout. The original used an older development layout of
+schema 8. Only the benchmark copy was converted. Each PR build used
+two fresh copies and six repeat saves per ImageTool after a show and
+hide. The median of 144 saves was 3.33 ms here and 3.40 ms on section 63.
+The 95th percentiles were 4.16 and 4.03 ms. The median first save after
+showing each window was 52.84 ms here. It can write full metadata.
+A separate trace counted 72 display publications in 72 repeat saves.
+Reopening preserved all 12 signal arrays, the graph, 327 revision IDs
+and the unapproved state of all 17 code entries.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
