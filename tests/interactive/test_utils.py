@@ -4692,20 +4692,51 @@ def test_tool_window_rejects_ambiguous_results(first, second, additional, messag
         _InvalidTool._result_definitions()
 
 
-def test_tool_results_require_the_same_replay_inputs() -> None:
-    from erlab._provenance._settings import ExecutionSettings
-    from erlab.interactive.utils import _ToolPreview
+def test_tool_results_share_input_operations_and_keep_their_names(qtbot) -> None:
+    output = erlab.interactive.utils.ToolImageOutputDefinition
+    declaration = erlab.interactive.utils.ToolScriptProvenanceDefinition(
+        start_label="Start from input",
+        operations_method="_select",
+        active_name_method="_name",
+    )
 
-    data = xr.DataArray(np.arange(4.0), dims="x")
-    step = IselOperation(kwargs={"x": slice(0, 2)})
-    recipe = script(step, start_label="Data", active_name="out")
-    settings = ExecutionSettings()
-    other = {"tool.extra": _ToolPreview(data[:2], settings, recipe)}
-    with pytest.raises(ValueError, match="replay"):
-        _ToolPreview(data, settings, None, outputs=other)
-    different_input = script(step, step, start_label="Data", active_name="out")
-    with pytest.raises(ValueError, match="inputs"):
-        _ToolPreview(data[:2], settings, different_input, outputs=other)
+    class _PairTool(_PersistentTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "pair.first": output("_first", result_key="first", provenance=declaration),
+            "pair.last": output(
+                "_last",
+                result_key="last",
+                provenance=declaration,
+                additional_result=True,
+            ),
+        }
+        offset = 0
+
+        def _first(self):
+            return self.tool_data.isel(x=0).rename("first")
+
+        def _last(self):
+            return self.tool_data.isel(x=-1).rename("last")
+
+        def _name(self, *, data, primary_input):
+            return data.name
+
+        def _select(self, *, data, primary_input):
+            start = 0 if data.name == "first" else self.offset
+            index = 0 if data.name == "first" else -1
+            return (
+                IselOperation(kwargs={"x": slice(start, None)}),
+                IselOperation(kwargs={"x": index}),
+            )
+
+    tool = _PairTool(xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y")))
+    qtbot.addWidget(tool)
+    preview = tool._graph_preview()
+    assert preview.output_alias == "first"
+    assert preview.outputs["pair.last"][2] == "last"
+    tool.offset = 1
+    with pytest.raises(ValueError, match="share their input"):
+        tool._graph_preview()
 
 
 def test_tool_results_require_one_complete_calculation(qtbot) -> None:

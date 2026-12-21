@@ -273,7 +273,7 @@ first EDC intact.
 
 {meth}`_notify_data_changed()
 <erlab.interactive.utils.ToolWindow._notify_data_changed>` tells the
-Manager when the output changes. During an input update the base class
+Manager that the tool accepted a new result. During an input update the base class
 waits for the complete update to succeed. For a change to the thumbnail
 or summary alone, emit {attr}`sigInfoChanged
 <erlab.interactive.utils.ToolWindow.sigInfoChanged>`. For a saved setting
@@ -295,7 +295,9 @@ scan and the mesh from one run. Follow the data from calculation to reopen.
    `result_key="mesh", additional_result=True`. Each data method returns
    its stored array, or `None` before the first successful run.
 2. Set all the arrays before you notify the Manager. Return the settings
-   captured during that run from `_accepted_result_settings()`. Open a
+   captured during that run from `_accepted_result_settings()`. Use
+   `operations_method` to describe how each array was calculated. Both
+   operations must use the same recorded inputs. Open a
    result with {meth}`_launch_output_imagetool()
    <erlab.interactive.utils.ToolWindow._launch_output_imagetool>` and
    just its `output_id`. Saving or opening it must never start another run.
@@ -310,9 +312,17 @@ scan and the mesh from one run. Follow the data from calculation to reopen.
 Several plots can also share one result. For example,
 {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` stores one table
 of fit parameters. Its `_graph_preview()` returns the table with its
-settings and provenance. The preview uses `retain=True` so the table
+operations, inputs and settings. The preview uses `retain=True` so the table
 survives closing the editor. Each `_graph_output_step()` selects a
 parameter or its standard error. Leave `result_key` unset on these views.
+
+How should a setting change just one result? In GoldTool, **Shift coords**
+changes the energy axis of the corrected spectrum. The fitted Fermi edge
+stays the same. Call `_notify_output_settings_changed(output_id, operations)`
+with the correction steps. The graph can then apply the new correction
+and repeat any later steps, such as cropping the angular range. This also
+works if the user moved the spectrum to the top level. When you restore
+the editor, redraw the saved fit without announcing a new result.
 
 ## Slow calculations and figures
 

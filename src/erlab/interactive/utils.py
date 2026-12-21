@@ -3594,27 +3594,13 @@ class _ToolPreview:
 
     data: xr.DataArray
     settings: ExecutionSettings
-    spec: ToolProvenanceSpec | None
+    operations: tuple[ToolProvenanceOperation, ...]
+    inputs: Mapping[str, ScriptInput]
     retain: bool = False
-    outputs: Mapping[str, _ToolPreview] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        for output in self.outputs.values():
-            spec, other = self.spec, output.spec
-            if output.settings != self.settings or (spec is None) != (other is None):
-                raise ValueError(
-                    "Tool results must share settings and replay availability"
-                )
-            if (
-                spec is not None
-                and other is not None
-                and (
-                    other.script_inputs != spec.script_inputs
-                    or other.operations[:-1] != spec.operations[:-1]
-                    or other.steps[-1].input_bindings != spec.steps[-1].input_bindings
-                )
-            ):
-                raise ValueError("Tool results must share the accepted inputs")
+    outputs: Mapping[
+        str, tuple[xr.DataArray, ToolProvenanceOperation | None, str | None]
+    ] = field(default_factory=dict)
+    output_alias: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3743,10 +3729,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
       mark the workspace state dirty, but preview/info/output refreshes can wait. This
       signal also advances ``provenance_revision``.
 
-    - Emit ``sigDataChanged`` whenever the displayed tool data or any manager-visible
-      ImageTool outputs have changed. Managed descendants use this to become stale or
-      auto-refresh from the current tool state. This signal also advances
-      ``provenance_revision``.
+    - Emit ``sigDataChanged`` when the tool accepts new data. Use
+      ``_notify_output_settings_changed`` to change the calculation of a single
+      output that still uses the same accepted data.
     """
 
     tool_name: str = "tool"
@@ -3778,6 +3763,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     sigStateChanged = QtCore.Signal()  #: :meta private:
     sigDataChanged = QtCore.Signal()  #: :meta private:
     sigProvenanceChanged = QtCore.Signal()  #: :meta private:
+    _sigOutputSettingsChanged = QtCore.Signal(str, object)  #: :meta private:
     _sigSourceRefreshAborted = QtCore.Signal(bool)  #: :meta private:
 
     def __init_subclass__(cls, **kwargs: typing.Any) -> None:
@@ -4383,8 +4369,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             del self._standalone_outputs[key]
             target.close()
             target.deleteLater()
-        # A restored editor may open long after its output. The Manager tree
-        # also records hidden children that do not yet have a widget.
+        # Hidden and promoted results can be available before their widgets.
         return manager._tool_graph.output_target(parent_uid, key)
 
     def current_provenance_spec(
@@ -4418,18 +4403,33 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     ) -> typing.Any:
         return getattr(self, method_name)(primary_input=primary_input, data=data)
 
-    def _normalize_script_provenance(
+    def _declared_active_name(
         self,
-        operations: ToolProvenanceOperation | Sequence[ToolProvenanceOperation] | None,
+        definition: ToolScriptProvenanceDefinition,
+        *,
+        primary_input: str | None,
+        data: xr.DataArray | None,
+    ) -> str | None:
+        if definition.active_name_method is None:
+            return definition.active_name
+        return typing.cast(
+            "str | None",
+            self._call_script_provenance_method(
+                definition.active_name_method, primary_input=primary_input, data=data
+            ),
+        )
+
+    def _declared_operations(
+        self, method: str, *, primary_input: str | None, data: xr.DataArray | None
     ) -> tuple[ToolProvenanceOperation, ...]:
         from erlab._provenance._model import ToolProvenanceOperation
 
+        operations = self._call_script_provenance_method(
+            method, primary_input=primary_input, data=data
+        )
         if operations is None:
             return ()
-        if isinstance(
-            operations,
-            ToolProvenanceOperation,
-        ):
+        if isinstance(operations, ToolProvenanceOperation):
             return (operations,)
         return tuple(operations)
 
@@ -4506,16 +4506,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                         else "prelude"
                     ),
                 )
-            active_name = definition.active_name
-            if definition.active_name_method is not None:
-                active_name = typing.cast(
-                    "str | None",
-                    self._call_script_provenance_method(
-                        definition.active_name_method,
-                        primary_input=primary_input,
-                        data=data,
-                    ),
-                )
+            active_name = self._declared_active_name(
+                definition, primary_input=primary_input, data=data
+            )
             if active_name is None and len(assign) == 1:
                 active_name = assign[0]
             elif active_name is not None:
@@ -4545,32 +4538,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 ),
             )
         else:
-            operations = self._normalize_script_provenance(
-                typing.cast(
-                    (
-                        "ToolProvenanceOperation"
-                        " | Sequence[ToolProvenanceOperation]"
-                        " | None"
-                    ),
-                    self._call_script_provenance_method(
-                        definition.operations_method,
-                        primary_input=primary_input,
-                        data=data,
-                    ),
-                )
+            operations = self._declared_operations(
+                definition.operations_method, primary_input=primary_input, data=data
             )
             if not operations:
                 return None
-            active_name = definition.active_name
-            if definition.active_name_method is not None:
-                active_name = typing.cast(
-                    "str | None",
-                    self._call_script_provenance_method(
-                        definition.active_name_method,
-                        primary_input=primary_input,
-                        data=data,
-                    ),
-                )
+            active_name = self._declared_active_name(
+                definition, primary_input=primary_input, data=data
+            )
             if active_name is None and primary_input is not None:
                 active_name = primary_input
 
@@ -4715,40 +4690,72 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Calculate a preview from planned inputs without changing the editor."""
         return None
 
+    def _preview_inputs(
+        self, inputs: tuple[ScriptInput, ...] | None = None, **extra: str
+    ) -> dict[str, ScriptInput]:
+        """Identify the operands accepted by this run in operation slot order."""
+        items = {
+            item.name: item
+            for item in (self.script_inputs if inputs is None else inputs)
+        }
+        names = {"data": self.primary_input or "data", **extra}
+        return {slot: items[name] for slot, name in names.items() if name in items}
+
     def _graph_preview(self) -> _ToolPreview | None:
-        """Return the accepted data, its settings and its recipe, if reproducible."""
+        """Return the accepted arrays and operations without generating a script."""
         source = self._graph_input_data()
         if source is not None:
-            from erlab._provenance._model import _SourceViewOperation, script
+            from erlab._provenance._model import _SourceViewOperation
 
-            view = _SourceViewOperation(source_kind="full_data")
             return _ToolPreview(
                 source,
                 self._accepted_result_settings(),
-                script(
-                    view,
-                    start_label=view.derivation_label(),
-                    active_name="derived",
-                    script_inputs=self.script_inputs,
-                    primary_input=self.primary_input,
-                ),
+                (_SourceViewOperation(source_kind="full_data"),),
+                self._preview_inputs(),
             )
         items = self._accepted_result_items()
         if not items:
             return None
-        settings = self._accepted_result_settings()
         outputs = {}
+        setup = None
         for key, (output_id, definition) in self._result_definitions().items():
             data = items[key]
-            spec = self._resolve_script_provenance(
-                definition.provenance, data=data, flush_deferred_restore=False
+            declaration = definition.provenance
+            steps = (
+                ()
+                if declaration is None or declaration.operations_method is None
+                else self._declared_operations(
+                    declaration.operations_method,
+                    primary_input=self.primary_input,
+                    data=data,
+                )
             )
-            preview = _ToolPreview(data, settings, spec, retain=True)
+            inputs = (steps[:-1], steps[-1].input_slots()) if steps else ()
+            if setup is not None and inputs != setup:
+                raise ValueError("Tool results must share their input operations")
+            setup = inputs
+            name = (
+                None
+                if declaration is None or not steps
+                else self._declared_active_name(
+                    declaration, primary_input=self.primary_input, data=data
+                )
+            )
             if output_id is None:
-                primary = preview
+                primary = data
+                operations = steps
+                alias = name
             else:
-                outputs[output_id] = preview
-        return replace(primary, outputs=outputs)
+                outputs[output_id] = (data, steps[-1] if steps else None, name)
+        return _ToolPreview(
+            primary,
+            self._accepted_result_settings(),
+            operations,
+            self._preview_inputs(),
+            retain=True,
+            outputs=outputs,
+            output_alias=alias,
+        )
 
     def _graph_output_name(self, output_id: str) -> str | None:
         """Return a specific variable name for a calculated output."""
@@ -4789,15 +4796,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             )
         )
 
-    _output_settings_changing = False
-
-    def _notify_output_settings_changed(self) -> None:
-        """Update live output recipes without publishing a new input or fit."""
-        self._output_settings_changing = True
-        try:
-            self._notify_data_changed()
-        finally:
-            self._output_settings_changing = False
+    def _notify_output_settings_changed(
+        self, output_id: str, operations: tuple[ToolProvenanceOperation, ...]
+    ) -> None:
+        """Edit a single output without invalidating the accepted arrays."""
+        self.sigInfoChanged.emit()
+        self.sigStateChanged.emit()
+        if not self._source_refreshing:
+            self._sigOutputSettingsChanged.emit(output_id, operations)
 
     def _notify_data_changed(self) -> None:
         """Notify manager-facing listeners that displayed tool data has changed."""
@@ -5041,7 +5047,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             return None
         tool = manager.get_imagetool(uid)
         if existing is not None:
-            manager.show_childtool(uid)
+            manager._node_for_target(uid).show()
         return tool
 
     @property

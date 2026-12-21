@@ -40,6 +40,7 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
+    GaussianFilterOperation,
     ImageToolSelectionSourceBinding,
     InterpolationFromInputOperation,
     IselOperation,
@@ -326,6 +327,18 @@ def test_tool_result_checkpoint_before_first_output(
         )
         node = manager._child_node(uid)
         assert (node.pending_workspace_tool_payload is None) == visible
+        manager._node_for_target(index).show()
+        qtbot.wait_until(lambda: manager.is_workspace_modified)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                controller.saving,
+                "_workspace_generation_save_snapshot",
+                lambda *a, **kw: pytest.fail(
+                    "Showing a scan rebuilt a saved tool result"
+                ),
+            )
+            assert _request_workspace_save_and_wait(qtbot, manager)
+        _wait_for_workspace_cleanup(qtbot, controller)
         controller.saving._save_workspace_document(copy)
         assert (node.pending_workspace_tool_payload is None) == visible
         _assert_tool_results_stored_once(copy, uid, denoised=expected)
@@ -3514,7 +3527,6 @@ def test_workspace_gc_worker_defers_contention_and_reports_errors(contended) -> 
             max_objects,
             on_contention,
         ):
-            assert max_objects == 1
             if contended:
                 on_contention()
             raise RuntimeError("cleanup failed")
@@ -3538,6 +3550,30 @@ def test_workspace_gc_worker_defers_contention_and_reports_errors(contended) -> 
     else:
         assert results[0][1] is not None
         assert "cleanup failed" in results[0][1]
+
+
+def test_workspace_gc_worker_deletes_a_bounded_batch(tmp_path) -> None:
+    with workspace_store.WorkspaceStore(
+        tmp_path / "workspace.itws", create=True
+    ) as store:
+        store.publish({"schema_version": 7, "nodes": []})
+        with store.write_session() as h5_file:
+            for index in range(256):
+                h5_file.create_group(store.object_path(f"unused-{index}"))
+        worker = workspace_saving._WorkspaceGcWorker(store)
+        results = []
+        worker.signals.finished.connect(
+            lambda more, error: results.append((more, error))
+        )
+        worker.run()
+        with store.read_session() as h5_file:
+            left = len(h5_file[_persistence_constants.WORKSPACE_OBJECTS_GROUP])
+        if store.locking_supported:
+            assert 0 < left < 255
+            assert results == [(True, None)]
+        else:
+            assert left == 0
+            assert results == [(False, None)]
 
 
 def test_workspace_gc_worker_defers_another_writer(tmp_path) -> None:
@@ -7716,7 +7752,90 @@ def _thin_in_place(manager, node):
     return manager._operations.graph.current_revision(node.uid)
 
 
-@pytest.mark.parametrize("damage", ["missing", "dataset", "link"])
+@pytest.mark.parametrize(
+    ("promote", "auto", "reopen"),
+    [(False, True, True), (True, False, True), (True, False, False)],
+)
+def test_gold_output_keeps_pasted_steps_across_restore(
+    qtbot, manager_context, gold, tmp_path, promote, auto, reopen
+):
+    from erlab.interactive.fermiedge import GoldTool
+
+    path = tmp_path / "gold.itws"
+    with manager_context() as manager:
+        source = manager.add_imagetool(
+            itool(gold, manager=False, execute=False), show=False
+        )
+        tool = GoldTool(gold.copy(deep=True), data_name="scan")
+        editor = add_source_childtool(manager, tool, source, show=False)
+        tool.params_poly.widgets["Degree"].setValue(2)
+        tool.params_edge.widgets["# CPU"].setValue(1)
+        tool.params_poly.widgets["Shift coords"].setChecked(False)
+        tool.params_roi.modify_roi(x0=-13.5, x1=13.5, y0=-0.204, y1=0.276)
+        tool.perform_edge_fit()
+        qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
+        tool.open_itool()
+        tool.open_edge_itool()
+        corrected, edge = manager._child_node(editor)._childtool_indices
+        select_child_tool(manager, corrected)
+        manager._provenance_edit_controller.paste_steps(
+            script(
+                IselOperation(kwargs={"alpha": slice(0, 4)}),
+                GaussianFilterOperation(sigma={"eV": 0.03}),
+                start_label="Select and smooth the corrected spectrum",
+            )
+        )
+        node = manager._child_node(corrected)
+        node._set_source_auto_update(auto)
+
+        def selected(data):
+            return erlab.analysis.image.gaussian_filter(
+                data.isel(alpha=slice(0, 4)), sigma={"eV": 0.03}
+            )
+
+        expected = selected(tool.corrected)
+        xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+        graph = manager._operations.graph
+        revision = graph.current_revision(corrected)
+        fit = graph.current_revision(editor)
+        if promote:
+            manager.promote_child_imagetool(corrected)
+        controller = manager._workspace_controller
+        if reopen:
+            controller.saving._save_workspace_document(path)
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+        graph = manager._operations.graph
+        node = manager._node_for_target(corrected)
+        node.show()
+        if reopen:
+            manager._child_node(editor).show()
+        tool = manager.get_childtool(editor)
+        qtbot.wait_until(lambda: tool.result is not None)
+        controller._drain_workspace_deferred_events()
+        assert graph.current_revision(corrected) == revision
+        assert not graph.is_stale(corrected)
+        assert graph.entry(corrected).auto == auto
+        xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+        assert tool._output_imagetool_target("goldtool.corrected") == corrected
+
+        tool.params_poly.widgets["Shift coords"].click()
+        updated = selected(tool.corrected)
+        assert updated.sizes["eV"] > expected.sizes["eV"]
+        if auto:
+            qtbot.wait_until(lambda: graph.current_revision(corrected) != revision)
+        else:
+            assert graph.is_stale(corrected)
+            xr.testing.assert_identical(graph.data(revision), expected)
+            graph.refresh(corrected)
+        xr.testing.assert_identical(node.slicer_area.displayed_data, updated)
+        assert graph.current_revision(editor) == fit
+        assert not graph.is_stale(edge)
+        assert not graph.is_stale(corrected)
+
+
+@pytest.mark.parametrize("damage", ["missing", "dataset", "link", "array", "metadata"])
 def test_recovery_skips_generation_missing_a_graph_input(
     qtbot, manager_context, tmp_path, damage
 ):
@@ -7737,7 +7856,12 @@ def test_recovery_skips_generation_missing_a_graph_input(
         key = workspace_store.WorkspaceStore.object_path(
             f"revision-{original.revision_id}"
         )
-        del file[key]
+        if damage == "array":
+            del file[key][_persistence_constants.ITOOL_DATA_NAME]
+        elif damage == "metadata":
+            del file[key].attrs["revision_data_name"]
+        else:
+            del file[key]
         if damage == "dataset":
             file[key] = 0
         elif damage == "link":

@@ -534,7 +534,7 @@ def test_dntool_saved_result_does_not_require_original_model(
         assert preview is not None
         assert preview.retain
         assert preview.settings.as_dict()["keep_attrs"] is False
-        assert preview.spec.operations == (calls[0],)
+        assert preview.operations == (calls[0],)
         xr.testing.assert_identical(preview.data, expected)
         restored.open_itool()
     output = restored._output_imagetool_target(restored.Output.RESULT)
@@ -1000,7 +1000,7 @@ def test_dntool_aborted_input_transaction_discards_late_result(qtbot, monkeypatc
     assert tool.script_inputs == (original,)
     xr.testing.assert_identical(tool.tool_data, data)
     preview = tool._graph_preview()
-    assert preview.spec.script_inputs == (original,)
+    assert preview.inputs == {"data": original}
     xr.testing.assert_identical(preview.data, data * 2)
 
 

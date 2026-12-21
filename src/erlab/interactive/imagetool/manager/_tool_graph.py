@@ -92,11 +92,16 @@ class _ManagerToolGraph:
         return self.nodes[node.parent_uid]
 
     def output_target(self, parent_uid: str, output_id: str) -> str | None:
-        """Reuse the last matching child in the current Manager order."""
+        """Prefer a matching child, then a promoted result in display order."""
+        binding = parent_uid, output_id
         for uid in reversed(self.nodes[parent_uid]._childtool_indices):
             node = self.nodes[uid]
-            if node.is_imagetool and node.output_id == output_id:
+            if node.is_imagetool and node.output_binding == binding:
                 return uid
+        for index in reversed(self.displayed_indices):
+            node = self.root_wrappers[index]
+            if node.output_binding == binding:
+                return node.uid
         return None
 
     def root_for_uid(self, uid: str) -> _ImageToolWrapper:

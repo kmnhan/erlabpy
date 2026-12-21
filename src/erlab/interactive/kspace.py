@@ -1575,12 +1575,13 @@ class KspaceTool(KspaceToolGUI):
     @QtCore.Slot()
     def _flush_debounced_manager_notification(self) -> None:
         # A new edit group ID, preview slice, or overlay does not change the result.
-        operations = strip_operation_groups(self._copy_operations())
+        steps = self._copy_operations()
+        operations = strip_operation_groups(steps)
         if operations == self._last_conversion_operations:
             self.sigInfoChanged.emit()
             return
         self._last_conversion_operations = operations
-        self._notify_output_settings_changed()
+        self._notify_output_settings_changed(self.Output.CONVERTED, steps)
 
     def _notify_ktool_state_changed(self) -> None:
         self.sigStateChanged.emit()
@@ -1852,6 +1853,8 @@ class KspaceTool(KspaceToolGUI):
             if not estimate.is_safe:
                 self._show_conversion_memory_error(estimate)
                 return
+            # An explicit Update can precede the preview's debounce timer.
+            self._flush_debounced_manager_notification()
         try:
             with erlab.interactive.utils.wait_dialog(self, "Converting..."):
                 tool = self._launch_output_imagetool(output_id=self.Output.CONVERTED)
@@ -1860,8 +1863,6 @@ class KspaceTool(KspaceToolGUI):
             return
         if tool is not None:
             self._itool = tool
-            # This output can open before the preview's debounce timer fires.
-            self._flush_debounced_manager_notification()
 
     def _copy_input_reference(self, input_name: str | None = None) -> str:
         if input_name is None:

@@ -2201,23 +2201,35 @@ class Fit2DTool(Fit1DTool):
             xr.DataArray(values, dims=dims, coords=coords),
             xr.DataArray(errors, dims=dims, coords=coords),
         )
-        settings, spec = ExecutionSettings(), None
+        operations: tuple[ToolProvenanceOperation, ...] = ()
+        settings = ExecutionSettings()
         if all(row is not None for row in rows):
-            settings, spec = self._accepted_fit_provenance(results)
+            settings, operations = self._accepted_fit_operations(results)
+        extra = (
+            {"uncertainty": self._uncertainty_name}
+            if operations and operations[-1].input_slots()
+            else {}
+        )
         # An output can outlive the editor. Keep the small table so that a
         # later Refresh never needs to run a numerical fit to read a column.
-        return erlab.interactive.utils._ToolPreview(table, settings, spec, retain=True)
+        return erlab.interactive.utils._ToolPreview(
+            table,
+            settings,
+            operations,
+            self._preview_inputs(self._fit_script_inputs, **extra),
+            retain=True,
+        )
 
-    def _accepted_fit_provenance(
+    def _accepted_fit_operations(
         self,
         results: list[xr.Dataset | None],
         *,
         param_name: str | None = None,
         stderr: bool = False,
         for_weighted_fit: bool = False,
-    ) -> tuple[ExecutionSettings, ToolProvenanceSpec | None]:
+    ) -> tuple[ExecutionSettings, tuple[ToolProvenanceOperation, ...]]:
         """Use the submitted inputs, initial parameters and settings of all rows."""
-        snapshot = (ExecutionSettings(), None)
+        snapshot = (ExecutionSettings(), ())
         if not results or results[0] is None:
             return snapshot
         attrs = results[0].attrs
@@ -2263,7 +2275,7 @@ class Fit2DTool(Fit1DTool):
             return snapshot
         if operation is None:
             return snapshot
-        return settings, self._model_fit_provenance(operation)
+        return settings, self._model_fit_operations(operation)
 
     def _show_dataarray_in_itool(
         self,
@@ -4193,7 +4205,12 @@ class Fit2DTool(Fit1DTool):
             table, spec = manager._operations.preview_snapshot(manager._child_node(uid))
         else:
             preview = self._graph_preview()
-            table, spec = preview.data, preview.spec
+            table = preview.data
+            spec = (
+                self._model_fit_provenance(preview.operations)
+                if use_graph and preview.operations
+                else None
+            )
 
         # The graph also keeps empty columns for open ImageTools. Offer only
         # parameters that occur in at least one accepted row in this figure.
@@ -4584,13 +4601,13 @@ class Fit2DTool(Fit1DTool):
     ) -> ToolProvenanceSpec | None:
         del data
         if self._uses_parameter_graph():
-            _, spec = self._accepted_fit_provenance(
+            _, operations = self._accepted_fit_operations(
                 self._result_ds_full[self._y_range_slice()],
                 param_name=param_name,
                 stderr=stderr,
                 for_weighted_fit=for_weighted_fit,
             )
-            return spec
+            return self._model_fit_provenance(operations) if operations else None
         input_name = self.primary_input or self._data_name_full
         seed_code = f"derived = {input_name}"
         model_fit = self._parameter_model_fit_operation(
@@ -4600,7 +4617,7 @@ class Fit2DTool(Fit1DTool):
         )
         assign = "parameter_stderr" if stderr else "parameter_values"
         if model_fit is not None:
-            return self._model_fit_provenance(model_fit)
+            return self._model_fit_provenance(self._model_fit_operations(model_fit))
         fallback = self._parameter_output_script_operation(
             param_name,
             stderr=stderr,
@@ -4617,10 +4634,9 @@ class Fit2DTool(Fit1DTool):
             script_inputs=self._fit_script_inputs,
         )
 
-    def _model_fit_provenance(self, model_fit: ModelFitOperation) -> ToolProvenanceSpec:
-        input_name = self.primary_input or self._data_name_full
-        seed_code = f"derived = {input_name}"
-        assign = model_fit.preferred_replay_output_name()
+    def _model_fit_operations(
+        self, model_fit: ModelFitOperation
+    ) -> tuple[ToolProvenanceOperation, ...]:
         operations: list[ToolProvenanceOperation] = []
         fit_range = self._recorded_common_fit_range()
         if fit_range is not None and not self._fit_range_is_full(fit_range):
@@ -4641,8 +4657,16 @@ class Fit2DTool(Fit1DTool):
                     values=self._y_values()[self._y_range_slice()],
                 )
             )
-        operations.append(model_fit)
-        if model_fit.weighting == "none":
+        return (*operations, model_fit)
+
+    def _model_fit_provenance(
+        self, operations: tuple[ToolProvenanceOperation, ...]
+    ) -> ToolProvenanceSpec:
+        input_name = self.primary_input or self._data_name_full
+        seed_code = f"derived = {input_name}"
+        model_fit = typing.cast("ModelFitOperation", operations[-1])
+        assign = model_fit.preferred_replay_output_name()
+        if not model_fit.input_slots():
             return script(
                 *operations,
                 start_label="Start from current fit-tool input data",

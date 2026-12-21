@@ -468,7 +468,9 @@ def _write_workspace_generation(
             target_store.rebind_legacy_readers(dict(plan.legacy_reader_rebindings))
             return saved
 
-    with target_store.write_session(on_contention=on_contention):
+    with target_store.write_session(
+        on_contention=on_contention, preserve_checkpoints=True
+    ):
         sharing = workspace_arrays._WorkspaceDatasetSharing()
         has_new_arrays = any(
             obj.dataset is not None and obj.variables_from is None

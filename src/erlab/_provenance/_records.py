@@ -50,14 +50,23 @@ class Follow:
     entry_id: str
     role: ScriptInputDataRole = "displayed"
     output_id: str | None = None
+    # A view of the primary result can have its own editable calculation.
+    view_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.role not in ("source", "displayed"):
             raise ValueError(f"Unknown ImageTool input role {self.role!r}")
-        if self.output_id is not None:
-            check_output_id(self.output_id)
+        if self.output_id is not None and self.view_id is not None:
+            raise ValueError("A view and a named array are distinct tool inputs")
+        name = self.tool_output_id
+        if name is not None:
+            check_output_id(name)
             if self.role != "displayed":
                 raise ValueError("A named tool output cannot follow the source role")
+
+    @property
+    def tool_output_id(self) -> str | None:
+        return self.view_id if self.view_id is not None else self.output_id
 
     @property
     def selector(self) -> str:
@@ -90,6 +99,10 @@ Binding: typing.TypeAlias = Follow | Pin | EarlierStep
 
 
 def _check_slots(operation: ToolProvenanceOperation, names: tuple[str, ...]) -> None:
+    from erlab._provenance._model import _operation_is
+
+    if _operation_is(operation, "script_code"):
+        raise ValueError("A recorded calculation cannot contain a script")
     slots = ("data", *operation.input_slots())
     if (
         names != slots

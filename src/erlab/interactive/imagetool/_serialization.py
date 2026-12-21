@@ -49,9 +49,33 @@ def calculation_chunks(dataset: xr.Dataset) -> str:
     )
 
 
+def calculation_chunk_layouts(
+    serialized: str,
+) -> dict[Hashable, list[list[int]] | None]:
+    """Read the recorded calculation layout without opening the arrays."""
+    layouts = {}
+    for key, chunks in json.loads(serialized):
+        name = decode_attr_key(key)
+        if name in layouts or (
+            chunks is not None
+            and (
+                not isinstance(chunks, list)
+                or any(
+                    not isinstance(axis, list)
+                    or not axis
+                    or any(type(size) is not int or size < 0 for size in axis)
+                    for axis in chunks
+                )
+            )
+        ):
+            raise ValueError("Invalid calculation chunk layout")
+        layouts[name] = chunks
+    return layouts
+
+
 def restore_calculation_chunks(dataset: xr.Dataset, serialized: str) -> xr.Dataset:
     """Restore the NumPy or Dask input used for each variable."""
-    layouts = {decode_attr_key(name): chunks for name, chunks in json.loads(serialized)}
+    layouts = calculation_chunk_layouts(serialized)
     # The workspace store may add dimension coordinates for a shared HDF5 group.
     dataset = dataset.drop_vars(
         [name for name in dataset.coords if name not in layouts]

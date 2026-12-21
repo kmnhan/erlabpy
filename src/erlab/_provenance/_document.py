@@ -27,7 +27,6 @@ from erlab._provenance._model import (
     ScriptInputDataRole,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
-    _operation_is,
     parse_tool_provenance_operation,
 )
 from erlab._provenance._records import (
@@ -70,7 +69,7 @@ _Operation = typing.Annotated[
 ]
 _Bound = (
     tuple[typing.Literal["follow"], _Id, ScriptInputDataRole]
-    | tuple[typing.Literal["output"], _Id, _Id]
+    | tuple[typing.Literal["output", "view"], _Id, _Id]
     | tuple[typing.Literal["pin"], _Id]
     | tuple[typing.Literal["earlier"], _Id, pydantic.NonNegativeInt | None]
 )
@@ -358,8 +357,6 @@ class RecordedHistory(_Record):
         step = None if index is None else self.calculations[index]
         producer: Application | FileLoad | None
         if isinstance(step, _Call):
-            if _operation_is(step.operation, "script_code"):
-                raise ValueError("A recorded calculation cannot contain a script")
             producer = saved.application(step)
         else:
             if saved.operands or saved.origins:
@@ -702,6 +699,8 @@ class GraphDocument(_Record):
 
         def binding(value: Binding) -> _Bound:
             if isinstance(value, Follow):
+                if value.view_id is not None:
+                    return ("view", value.entry_id, value.view_id)
                 if value.output_id is not None:
                     return ("output", value.entry_id, value.output_id)
                 return ("follow", value.entry_id, value.role)
@@ -818,6 +817,8 @@ class GraphDocument(_Record):
         def binding(value: _Bound) -> Binding:
             if value[0] == "pin":
                 return Pin(revision(value[1]))
+            if value[0] == "view":
+                return Follow(window(value[1]), view_id=value[2])
             if value[0] == "follow" or value[0] == "output":
                 uid = window(value[1])
                 if value[0] == "output":

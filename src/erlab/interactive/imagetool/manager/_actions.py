@@ -992,7 +992,7 @@ class _ActionsController:
                         source_binding=node.source_binding,
                         source_auto_update=node.source_auto_update,
                         source_state=node.source_state,
-                        output_id=node.output_id,
+                        output_id=node.legacy_output_id,
                         replay_source_data=(
                             None if provenance_spec is None else node.replay_source_data
                         ),

@@ -65,6 +65,23 @@ class PreviewInput:
     revision_id: str
     data: xr.DataArray | None
     operations: tuple[ToolProvenanceOperation, ...] = ()
+    role: ScriptInputDataRole = "displayed"
+
+    def __post_init__(self) -> None:
+        if self.role not in ("source", "displayed"):
+            raise ValueError("Unknown tool input role")
+
+
+@dataclass(frozen=True)
+class ToolOutput:
+    """A view of a calculation. A None target uses its primary operand."""
+
+    operations: tuple[ToolProvenanceOperation, ...]
+    targets: Mapping[str, PreviewInput | None] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if len(self.operations) != 1 and not is_unary_group(self.operations):
+            raise ValueError("An output needs one operation or a complete group")
 
 
 @dataclass(frozen=True)
@@ -255,7 +272,7 @@ class _VisibleRevision:
         return self.payload
 
 
-_Mode: typing.TypeAlias = typing.Literal["displayed", "refresh", "reload"]
+_Mode: typing.TypeAlias = typing.Literal["displayed", "reapply", "refresh", "reload"]
 _ReloadDestination: typing.TypeAlias = Callable[
     [Mapping[str, xr.DataArray]], str | Mapping[str, str] | None
 ]
@@ -267,7 +284,7 @@ class EvaluatedPreview:
 
     data: xr.DataArray
     source: PreviewInput
-    operation: ToolProvenanceOperation
+    operations: tuple[ToolProvenanceOperation, ...]
     execution: ExecutionSettings
 
 
@@ -428,8 +445,8 @@ class _Plan:
                 step, Recipe | FileLoad | CheckpointStep | Follow | EarlierStep
             ):
                 if isinstance(binding, Follow):
-                    if binding.role == "source":
-                        continue  # The displayed request publishes both roles.
+                    if binding.role == "source" or binding.view_id is not None:
+                        continue  # The display request publishes all views.
                     entries[binding.entry_id] = None
                 else:
                     earlier.append(copy.deepcopy(binding))
@@ -1284,6 +1301,24 @@ class ProvenanceGraph:
         revision yet. Expand each shared step once, keeping repeated slots.
         """
         recipe = self._entries[entry_id].recipe
+        for slot, binding in self._bindings(recipe, expand=expand):
+            if isinstance(binding, EarlierStep):
+                yield slot, copy.deepcopy(binding), None
+            elif isinstance(binding, FileSource) or (
+                isinstance(binding, Follow) and binding.entry_id in self._stale
+            ):
+                yield slot, binding, None
+            else:
+                yield slot, binding, self._bound_revision(binding)
+
+    def _bindings(
+        self,
+        recipe: Recipe | FileLoad | None,
+        *,
+        expand: bool = True,
+        staged: Mapping[str, _StoredRevision] | None = None,
+    ) -> Iterator[tuple[str, Binding | FileSource]]:
+        """Walk captured bindings once without copying or resolving any inputs."""
         if recipe is None:
             return
         pending = [recipe]
@@ -1291,19 +1326,14 @@ class ProvenanceGraph:
         while pending:
             step = pending.pop()
             if isinstance(step, FileLoad):
-                yield "file", step.source, None
+                yield "file", step.source
                 continue
             earlier = []
             for slot, binding in step._captured.inputs:
-                if isinstance(binding, EarlierStep):
-                    yield slot, copy.deepcopy(binding), None
-                    if expand and binding not in seen:
-                        seen.add(binding)
-                        earlier.append(self._earlier_recipe(binding))
-                elif isinstance(binding, Follow) and binding.entry_id in self._stale:
-                    yield slot, binding, None
-                else:
-                    yield slot, binding, self._bound_revision(binding)
+                yield slot, binding
+                if expand and isinstance(binding, EarlierStep) and binding not in seen:
+                    seen.add(binding)
+                    earlier.append(self._earlier_recipe(binding, staged=staged))
             pending.extend(reversed(earlier))
 
     def next_inputs(
@@ -1626,69 +1656,99 @@ class ProvenanceGraph:
         for selection in item.operations:
             target = uuid.uuid4().hex
             stored = self._record_unary(
-                stored, target, selection, binding, execution=execution
+                stored,
+                target,
+                selection,
+                binding,
+                execution=execution,
+                data_role=item.role if isinstance(binding, Pin) else "displayed",
             )
             staged[target] = stored
             binding = EarlierStep(target)
         return stored
 
-    @contextmanager
-    def pin_tool_input(self, item: PreviewInput) -> Iterator[Pin]:
-        """Hold a selected operand until the output recipe takes ownership."""
-        self._write_generation()
-        staged: dict[str, _StoredRevision] = {}
-        stored = self._stage_tool_input(item, staged, ExecutionSettings.capture())
-        self._revisions.update(staged)
-        yield Pin(stored.record.revision_id)
+    def _stage_tool_inputs(
+        self,
+        slots: Sequence[str],
+        inputs: Mapping[str, PreviewInput],
+        execution: ExecutionSettings,
+        staged: dict[str, _StoredRevision],
+        setup: tuple[ToolProvenanceOperation, ...] = (),
+    ) -> tuple[tuple[_StoredRevision, ...], tuple[InputOrigin, ...]]:
+        """Use the operation's slot order and record each role at its first use."""
+        if inputs.keys() != set(slots):
+            raise ValueError("Tool inputs must match the operation slots")
+        parents = []
+        origins = []
+        for slot in slots:
+            item = inputs[slot]
+            if slot == "data" and setup:
+                item = replace(item, operations=(*item.operations, *setup))
+            parents.append(self._stage_tool_input(item, staged, execution))
+            if not item.operations and item.role == "source":
+                origins.append(InputOrigin(slot, item.role))
+        return tuple(parents), tuple(origins)
+
+    def _stage_preview_application(
+        self,
+        inputs: Mapping[str, PreviewInput],
+        operations: tuple[ToolProvenanceOperation, ...],
+        execution: ExecutionSettings,
+        staged: dict[str, _StoredRevision],
+    ) -> tuple[Application, tuple[_StoredRevision, ...]]:
+        """Record each selection once, then share its revision across the run."""
+        slots = ("data", *operations[-1].input_slots())
+        parents, origins = self._stage_tool_inputs(
+            slots, inputs, execution, staged, operations[:-1]
+        )
+        application = Application(
+            operations[-1].model_copy(deep=True),
+            tuple(
+                (name, parent.record.revision_id)
+                for name, parent in zip(slots, parents, strict=True)
+            ),
+            execution,
+            origins=origins,
+        )
+        return application, parents
 
     def adopt_tool_preview(
         self,
         entry_id: str,
         *,
         inputs: Mapping[str, PreviewInput],
-        operation: ToolProvenanceOperation | None,
+        operations: tuple[ToolProvenanceOperation, ...],
         execution: ExecutionSettings,
         preview: tuple[str, xr.DataArray],
         stale: bool,
         retain: bool = False,
         outputs: Mapping[str, tuple[str, xr.DataArray, ToolProvenanceOperation | None]]
         | None = None,
+        views: Mapping[str, ToolOutput] | None = None,
     ) -> None:
-        """Publish a calculation or a group of checkpoints without a recipe."""
+        """Publish the calculation and any changed view recipes together."""
         self._write_generation()
         check_id(entry_id)
-        if operation is None and inputs:
+        if not operations and inputs:
             raise ValueError("A checkpoint cannot claim calculation inputs")
         key, data = preview
         check_id(key)
         if key in self._revisions or any(i.revision_id == key for i in inputs.values()):
             raise ValueError("A tool preview needs a new revision")
         staged: dict[str, _StoredRevision] = {}
-        parents = []
-        for item in inputs.values():
-            stored = self._stage_tool_input(item, staged, execution)
-            parents.append(stored)
-
-        # The application records how to replay the result. It has no live
-        # recipe. Refresh of an output reads the editor's accepted result.
-        applied = None
-        if operation is None:
-            retain = True
-        else:
-            applied = Application(
-                operation.model_copy(deep=True),
-                tuple(
-                    (name, parent.record.revision_id)
-                    for name, parent in zip(inputs, parents, strict=True)
-                ),
-                execution,
+        if operations:
+            applied, parents = self._stage_preview_application(
+                inputs, operations, execution, staged
             )
+        else:
+            applied, parents, retain = None, (), True
+        # Refresh of a view reads the accepted result, never the editor.
         result = _StoredRevision(
             DataRevision(key, applied, retain),
             key,
             None,
             data if retain else None,
-            tuple(parents),
+            parents,
         )
         additional = []
         for name, (output_key, array, step) in (outputs or {}).items():
@@ -1707,7 +1767,7 @@ class ProvenanceGraph:
             producer = (
                 None
                 if step is None or applied is None
-                else Application(step.model_copy(deep=True), applied.inputs, execution)
+                else replace(applied, operation=step.model_copy(deep=True))
             )
             staged[output_key] = _StoredRevision(
                 DataRevision(output_key, producer, True),
@@ -1717,14 +1777,25 @@ class ProvenanceGraph:
                 result.parents,
             )
             additional.append((name, output_key))
+        update = _Publication(self, staged)
         self._publish_adopted(
             entry_id,
             result,
             data,
-            ancestors=tuple(staged.values()),
             stale=stale,
             outputs=tuple(additional),
+            publication=update,
         )
+        if views:
+            edits = {}
+            for name, view in views.items():
+                binding = Follow(entry_id, view_id=name)
+                recipe = self._tool_recipe(binding, view, applied, update.revisions)
+                edits[binding] = view.operations, recipe
+            for uid in self.followers(entry_id):
+                self._stage_tool_output(update, uid, edits)
+        update.invalidate((entry_id,))
+        update.commit()
 
     def clear_tool_preview(self, entry_id: str) -> None:
         """Keep prior history when Undo or an input change clears a tool result."""
@@ -2851,6 +2922,9 @@ class ProvenanceGraph:
                 if isinstance(future, EarlierStep)
                 else None,
             )
+        if order[0] != steps[0] and isinstance(future, Follow):
+            # A different first step must not inherit the editor's settings.
+            future = replace(future, view_id=None)
         edits: dict[EarlierStep, _EditedCalculation] = {}
         for position, key in zip(positions, order, strict=True):
             applied = typing.cast("Application", self._revisions[key].record.producer)
@@ -3012,7 +3086,14 @@ class ProvenanceGraph:
                     if key in removed:
                         # Bypass the removed step. Its primary input can now
                         # supply a named argument, with a different view on Refresh.
-                        skipped, next_inputs[slot] = removed[key]
+                        skipped, binding = removed[key]
+                        # The data edge survives deletion. The setting belonged
+                        # to the removed operation, not its successor.
+                        next_inputs[slot] = (
+                            replace(binding, view_id=None)
+                            if isinstance(binding, Follow)
+                            else binding
+                        )
                         recorded_inputs[slot] = Pin(skipped.applied.inputs[0][1])
                         origins[slot] = replace(
                             skipped.applied.origin("data"), slot=slot
@@ -3241,68 +3322,231 @@ class ProvenanceGraph:
         else:
             self._auto_pending.pop(entry_id, None)
 
-    def update_tool_output(
+    def primary_tool_input(self, entry_id: str) -> Follow | None:
+        """Return the output that starts this entry's primary sequence."""
+        entry = self._entries.get(entry_id)
+        recipe = entry.recipe if entry is not None else None
+        while isinstance(recipe, Recipe):
+            source = recipe._captured.inputs[0][1]
+            if isinstance(source, Follow) and source.tool_output_id is not None:
+                return source
+            if not isinstance(source, EarlierStep):
+                break
+            recipe = self._earlier_recipe(source)
+        return None
+
+    def tool_output(self, editor_id: str, output_id: str) -> Follow:
+        """Bind a view of the primary result or a separately retained array."""
+        if output_id in dict(self._entries[editor_id].outputs):
+            return Follow(editor_id, output_id=output_id)
+        return Follow(editor_id, view_id=output_id)
+
+    def tool_inputs(self, entry_id: str) -> tuple[Follow, ...]:
+        """Find the tool results used by this recipe, including earlier steps."""
+        return tuple(
+            dict.fromkeys(
+                binding
+                for _, binding in self._bindings(self._entries[entry_id].recipe)
+                if isinstance(binding, Follow) and binding.tool_output_id is not None
+            )
+        )
+
+    def tool_views(self, editor_id: str) -> tuple[str, ...]:
+        """Return each requested view once, even for copied windows."""
+        return tuple(
+            dict.fromkeys(
+                binding.view_id
+                for uid in self.followers(editor_id)
+                for binding in self.tool_inputs(uid)
+                if binding.entry_id == editor_id and binding.view_id is not None
+            )
+        )
+
+    def _tool_steps(self, recipe: Recipe) -> tuple[Recipe, ...]:
+        """Resolve the edited operation or group, without consuming later steps."""
+        if getattr(recipe._captured.operation, "group", None) is None:
+            return (recipe,)
+
+        def previous(step: Recipe) -> Recipe | None:
+            source = step._captured.inputs[0][1]
+            if not isinstance(source, EarlierStep):
+                return None
+            parent = self._earlier_recipe(source)
+            return parent if isinstance(parent, Recipe) else None
+
+        return _group_members(recipe, lambda step: step._captured.operation, previous)
+
+    def _tool_recipe(
+        self,
+        binding: Follow,
+        view: ToolOutput,
+        producer: Application | FileLoad | None,
+        staged: dict[str, _StoredRevision],
+    ) -> Recipe:
+        """Bind targets to the exact operands of the accepted calculation."""
+        targets = {}
+        for slot, item in view.targets.items():
+            if item is None:
+                if not isinstance(producer, Application):
+                    raise ValueError("The accepted result has no recorded operand")
+                item = PreviewInput(
+                    producer.inputs[0][1], None, role=producer.data_role
+                )
+            targets[slot] = item
+        execution = ExecutionSettings.capture()
+        operation = view.operations[0]
+        slots = operation.input_slots()
+        operands, origins = self._stage_tool_inputs(slots, targets, execution, staged)
+        inputs: list[tuple[str, Binding]] = [("data", binding)]
+        inputs.extend(
+            (slot, Pin(operand.record.revision_id))
+            for slot, operand in zip(slots, operands, strict=True)
+        )
+        return Recipe(operation, tuple(inputs), execution=execution, origins=origins)
+
+    def submit_tool_output(
         self,
         entry_id: str,
-        operations: Sequence[ToolProvenanceOperation],
-        inputs: Mapping[str, Follow | Pin],
+        binding: Follow,
+        view: ToolOutput,
+        *,
+        replace_existing: bool = False,
     ) -> None:
-        """Stage the tool's current settings without evaluating the displayed data."""
+        """Bind the accepted result and any fixed operands in one publication."""
+        self._write_generation()
+        key = self.current_revision(binding.entry_id)
+        staged: dict[str, _StoredRevision] = {}
+        recipe = self._tool_recipe(
+            binding, view, self._revisions[key].record.producer, staged
+        )
+        # Keep new pins alive until the publication takes ownership.
+        self._revisions.update(staged)
+        self.submit(
+            {entry_id: recipe},
+            then={
+                entry_id: [
+                    (op, recipe._captured.execution) for op in view.operations[1:]
+                ]
+            },
+            replace_existing=replace_existing,
+        )
+
+    def update_tool_output(
+        self,
+        binding: Follow,
+        operations: tuple[ToolProvenanceOperation, ...],
+    ) -> None:
+        """Change only the settings of this view. Keep all accepted operands."""
+        if binding.view_id is None:
+            raise ValueError("An editable tool output needs a view binding")
+        view = ToolOutput(operations)
+        self._write_generation()
+        update = _Publication(self)
+        for uid in self.followers(binding.entry_id):
+            self._stage_tool_output(update, uid, {binding: (view.operations, None)})
+        if update.entries:
+            update.commit()
+
+    def _stage_tool_output(
+        self,
+        update: _Publication,
+        entry_id: str,
+        edits: Mapping[
+            Follow, tuple[tuple[ToolProvenanceOperation, ...], Recipe | None]
+        ],
+    ) -> None:
         from erlab._provenance._model import strip_operation_groups
 
+        def matches(
+            steps: tuple[Recipe, ...], first: Recipe, requested: Hashable
+        ) -> bool:
+            # New group IDs do not change the calculation.
+            return (
+                bool(steps)
+                and steps[0]._captured.inputs == first._captured.inputs
+                and steps[0]._captured.origins == first._captured.origins
+                and _setting_key(
+                    strip_operation_groups(
+                        tuple(step._captured.operation for step in steps)
+                    )
+                )
+                == requested
+            )
+
+        changed: dict[EarlierStep, Recipe] = {}
+        for step in self._editable_steps(entry_id):
+            future = step.future
+            steps = self._tool_steps(future)
+            binding = steps[0]._captured.inputs[0][1] if steps else None
+            if isinstance(binding, Follow) and binding in edits:
+                operations, accepted = edits[binding]
+                source = accepted or steps[0]
+                requested = _setting_key(strip_operation_groups(operations))
+                if matches(steps, source, requested):
+                    continue
+                stored = self._revisions[step.key.revision_id].recipe
+                if isinstance(stored, Recipe) and matches(
+                    self._tool_steps(stored), source, requested
+                ):
+                    changed[step.key] = stored
+                    continue
+                first, *rest = operations
+                pending = Recipe(
+                    first,
+                    source._captured.inputs,
+                    execution=future._captured.execution,
+                    origins=source._captured.origins,
+                )
+                for operation in rest:
+                    pending = Recipe.bind(
+                        operation,
+                        data=EarlierStep(step.key.revision_id, PendingRecipe(pending)),
+                        execution=future._captured.execution,
+                    )
+                changed[step.key] = pending
+            elif any(parent in changed for parent in step.earlier.values()):
+                updated = dict(future._captured.inputs)
+                for slot, parent in step.earlier.items():
+                    if parent in changed:
+                        updated[slot] = self._previous_step(
+                            parent.revision_id, changed[parent]
+                        )
+                changed[step.key] = future._with_inputs(tuple(updated.items()))
+
         entry = self._entries[entry_id]
-        stored = self._revisions[entry.source_revision_id]
-        first, *rest = operations
-        initial = Recipe.bind(first, execution=None, **inputs)
-
-        def matches(recipe: Recipe | FileLoad | None) -> bool:
-            # Each edit gets a new group ID. Only the calculation matters here.
-            if not isinstance(recipe, Recipe):
-                return False
-            steps = [recipe._captured.operation]
-            while isinstance(source := recipe._captured.inputs[0][1], EarlierStep):
-                previous = self._earlier_recipe(source)
-                if not isinstance(previous, Recipe):
-                    return False
-                recipe = previous
-                steps.append(recipe._captured.operation)
-            return recipe._captured.inputs == initial._captured.inputs and _setting_key(
-                strip_operation_groups(steps[::-1])
-            ) == _setting_key(strip_operation_groups(operations))
-
-        if matches(entry.recipe):
+        recipe = changed.get(EarlierStep(entry.source_revision_id))
+        if recipe is None:
             return
-        # Reverting a pending edit restores the recorded group, including its
-        # execution settings. A replaced input still requires a Refresh.
-        if isinstance(stored.recipe, Recipe) and matches(stored.recipe):
-            applied = typing.cast("Application", stored.record.producer)
-            stale = (
-                bool(self.auto_blockers(entry_id))
-                or self._pending_application_changed(stored.recipe, applied)
-                or self._earlier_input_changed(stored.recipe, {})
-            )
-            self._set_recipe(entry_id, stored.recipe, stale=stale)
-            return
-        pending = initial
-        for operation in rest:
-            pending = Recipe.bind(
-                operation,
-                data=EarlierStep(entry.source_revision_id, PendingRecipe(pending)),
-            )
-        self.set_recipe(entry_id, pending)
+        # Reverting a setting clears staleness only when all operands still match.
+        applied = typing.cast(
+            "Application", self._revisions[entry.source_revision_id].record.producer
+        )
+        stale = (
+            any(view.entry_id in update.entries for view in edits)
+            or bool(self.auto_blockers(entry_id))
+            or self._pending_application_changed(recipe, applied)
+            or self._earlier_input_changed(recipe, {})
+        )
+        self._stage_recipe(update, entry_id, recipe, stale=stale)
 
     def set_recipe(self, entry_id: str, recipe: Recipe | FileLoad) -> None:
         """Change the next calculation without changing the displayed revision."""
-        self._set_recipe(entry_id, recipe, stale=True)
-
-    def _set_recipe(
-        self, entry_id: str, recipe: Recipe | FileLoad, *, stale: bool
-    ) -> None:
         self._write_generation()
+        update = _Publication(self)
+        self._stage_recipe(update, entry_id, recipe, stale=True)
+        update.commit()
+
+    def _stage_recipe(
+        self,
+        update: _Publication,
+        entry_id: str,
+        recipe: Recipe | FileLoad,
+        *,
+        stale: bool,
+    ) -> None:
         current = self._entries[entry_id]
         recipe = copy.deepcopy(recipe)
-        sources = self._check_recipe(entry_id, recipe)
-        update = _Publication(self)
+        sources = self._check_recipe(entry_id, recipe, staged=update.revisions)
         update.bind(
             replace(current, recipe=recipe),
             self._displayed[current.source_revision_id].payload,
@@ -3318,7 +3562,6 @@ class ProvenanceGraph:
             update.invalidate((entry_id,))
         else:
             update.auto.update(self._followers.get(entry_id, ()))
-        update.commit()
 
     def plan_update(
         self, entry_id: str, *, command: typing.Literal["refresh", "reload"]
@@ -3330,6 +3573,27 @@ class ProvenanceGraph:
         return self._plan(Follow(entry_id), recipe=entry.recipe, mode=command).describe(
             self
         )
+
+    def reapply(self, entry_id: str) -> str:
+        """Run this entry's steps on the currently accepted inputs.
+
+        Opening an existing result in an editor must keep later steps without
+        asking a stale source to recalculate. The source can still need Refresh.
+        """
+        self._write_generation()
+        entry = self._entries[entry_id]
+        if not isinstance(entry.recipe, Recipe):
+            raise TypeError("A result needs a calculation to reapply")
+        if entry_id not in self._stale:
+            return entry.revision_id
+        plan = self._plan(Follow(entry_id), recipe=entry.recipe, mode="reapply")
+        self._publish(
+            self._evaluate(plan),
+            recipes={entry_id: entry.recipe},
+            historical=set(),
+            check_current=lambda: self._check_current(plan),
+        )
+        return self.current_revision(entry_id)
 
     def refresh(
         self, entry_id: str, *, is_cancelled: Callable[[], bool] | None = None
@@ -3376,42 +3640,26 @@ class ProvenanceGraph:
         staged: Mapping[str, _StoredRevision] | None = None,
     ) -> dict[str, set[str]]:
         """Find entries followed directly or through an earlier producing step."""
-        pending = [recipe]
         sources: dict[str, set[str]] = {}
-        visited: set[EarlierStep] = set()
-        while pending:
-            step = pending.pop()
-            if isinstance(step, FileLoad):
-                if self._files.get(step.source.path) != step.source:
+        for _, binding in self._bindings(recipe, staged=staged):
+            if isinstance(binding, FileSource):
+                if self._files.get(binding.path) != binding:
                     raise ValueError("Unknown file source")
-            elif isinstance(step, Recipe):
-                for _, binding in step._captured.inputs:
-                    if isinstance(binding, Follow):
-                        if (
-                            binding.entry_id not in self._entries
-                            and binding.entry_id not in self._closed
-                        ):
-                            raise KeyError(binding.entry_id)
-                        if (
-                            binding.output_id is not None
-                            or binding.entry_id in self._closed
-                        ):
-                            self._bound_revision(binding)
-                        sources.setdefault(binding.entry_id, set()).add(
-                            binding.selector
-                        )
-                    elif isinstance(binding, Pin):
-                        key = binding.revision_id
-                        if key not in self._revisions and (
-                            staged is None or key not in staged
-                        ):
-                            raise KeyError(key)
-                    elif isinstance(binding, EarlierStep):
-                        if binding not in visited:
-                            pending.append(self._earlier_recipe(binding, staged=staged))
-                            visited.add(binding)
-                    else:
-                        raise TypeError(f"Invalid refresh binding {binding!r}")
+            elif isinstance(binding, Follow):
+                if (
+                    binding.entry_id not in self._entries
+                    and binding.entry_id not in self._closed
+                ):
+                    raise KeyError(binding.entry_id)
+                if binding.output_id is not None or binding.entry_id in self._closed:
+                    self._bound_revision(binding)
+                sources.setdefault(binding.entry_id, set()).add(binding.selector)
+            elif isinstance(binding, Pin):
+                key = binding.revision_id
+                if key not in self._revisions and (staged is None or key not in staged):
+                    raise KeyError(key)
+            elif not isinstance(binding, EarlierStep):
+                raise TypeError(f"Invalid refresh binding {binding!r}")
         return sources
 
     @staticmethod
@@ -3982,11 +4230,14 @@ class ProvenanceGraph:
         self, binding: Binding, *, mode: _Mode, reloaded_uids: Collection[str]
     ) -> _Action:
         if isinstance(binding, Follow):
+            if binding.view_id is not None:
+                # All views observe the same accepted result during one update.
+                return Follow(binding.entry_id)
             entry = self._entries.get(binding.entry_id)
             if (
                 entry is not None
                 and entry.recipe is not None
-                and mode != "displayed"
+                and mode in ("refresh", "reload")
                 and (mode == "reload" or isinstance(entry.recipe, Recipe))
                 and (
                     binding.entry_id in self._stale
@@ -4069,8 +4320,9 @@ class ProvenanceGraph:
                 else self._plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
             )
             if (
-                mode != "displayed"
+                mode in ("refresh", "reload")
                 and isinstance(binding, Follow)
+                and binding.view_id is None
                 and (owner := self._entries.get(binding.entry_id)) is not None
                 and owner.recipe is None
                 and (
@@ -4097,7 +4349,7 @@ class ProvenanceGraph:
                 )
                 if inputs_for_reload != step._captured.inputs:
                     step = step._with_inputs(inputs_for_reload)
-            if mode == "refresh" and isinstance(step, FileLoad):
+            if mode in ("refresh", "reapply") and isinstance(step, FileLoad):
                 # Refresh can evaluate derived steps at the file version already loaded.
                 revision = (
                     binding.revision_id
@@ -4222,18 +4474,14 @@ class ProvenanceGraph:
                 value = step.evaluate(key, inputs, result.files)
                 if isinstance(value, EvaluatedPreview):
                     data = protected_data(value.data)
-                    parent = self._stage_tool_input(
-                        value.source, result.revisions, value.execution
-                    )
-                    # The editor owns the next choice of calculation. Retain
-                    # its application for replay without a live graph recipe.
-                    applied = Application(
-                        value.operation.model_copy(deep=True),
-                        (("data", parent.record.revision_id),),
+                    applied, parents = self._stage_preview_application(
+                        {"data": value.source},
+                        value.operations,
                         value.execution,
+                        result.revisions,
                     )
                     stored = _StoredRevision(
-                        DataRevision(key, applied, False), key, None, None, (parent,)
+                        DataRevision(key, applied, False), key, None, None, parents
                     )
                 else:
                     data = protected_data(value)
@@ -4282,6 +4530,7 @@ class ProvenanceGraph:
             if (
                 isinstance(binding, Follow)
                 and binding.role == "displayed"
+                and binding.view_id is None
                 and not isinstance(step, Pin)
             ):
                 # A live entry publishes both roles even when a producer was shared.

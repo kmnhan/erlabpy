@@ -1625,9 +1625,11 @@ def test_manager_create_explicit_plot_slices_fills_axes(
         assert figure_tool.tool_status.operations[0].axes.axes == ((0, 0),)
 
 
+@pytest.mark.parametrize("promote", [False, True])
 def test_manager_ktool_output_figure_seeds_bz_overlay(
     qtbot,
     anglemap,
+    promote,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -1664,6 +1666,8 @@ def test_manager_ktool_output_figure_seeds_bz_overlay(
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
         output_uid = child_node._childtool_indices[0]
         manager._child_node(output_uid).name = "converted"
+        if promote:
+            manager.promote_child_imagetool(output_uid)
 
         figure_uid = manager.create_figure_from_targets((output_uid,), show=False)
         assert figure_uid is not None

@@ -27,7 +27,6 @@ from erlab.interactive.imagetool.manager._revisions import (
     _ProvenanceRevisionStore,
     _RevisionCheckpoint,
     _RevisionCheckpointSource,
-    _spec_revision_ids,
     _transform_output_alias,
 )
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
@@ -176,8 +175,6 @@ def retained_revision_ids(
         key = manager._operations.current_history(node) if node.is_imagetool else None
         if key is not None:
             ids.update(manager._provenance_revisions.input_ids(key))
-        elif not node.is_imagetool:
-            ids.update(_spec_revision_ids(node.passive_displayed_provenance_spec))
     return frozenset(ids)
 
 
@@ -370,18 +367,14 @@ def revision_checkpoint_data(dataset: xr.Dataset) -> xr.DataArray:
             dataset, dataset.attrs["revision_chunks"]
         )
     data = dataset[_persistence_constants.ITOOL_DATA_NAME]
-    coordinate_names = {
-        _serialization.decode_attr_key(name)
-        for name in json.loads(
-            dataset.attrs[_persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR]
-        )
-    }
+    name, coordinate_names = workspace_format._revision_metadata(
+        dataset.attrs["revision_data_name"],
+        dataset.attrs[_persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR],
+    )
     data = data.drop_vars(
         [name for name in data.coords if name not in coordinate_names]
     )
-    data.name = _serialization.decode_attr_value(
-        json.loads(dataset.attrs["revision_data_name"])
-    )
+    data.name = name
     return data
 
 

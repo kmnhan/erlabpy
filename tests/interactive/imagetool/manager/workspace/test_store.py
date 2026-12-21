@@ -3476,6 +3476,164 @@ def test_display_save_rejects_changed_base(tmp_path, changed):
         assert path.read_bytes() == before
 
 
+def _checkpoint_plan():
+    data = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("x", "y"),
+        coords={"x": [1, 2], "sample angle": ("y", [3, 4, 5])},
+        name="spectrum",
+    ).chunk({"x": 1})
+    revisions = _ProvenanceRevisionStore()
+    key = revisions.add(data)
+    records = revisions.reachable((key,))
+    manifest = _manifest()
+    manifest["provenance_revisions"] = [
+        workspace_revisions.revision_manifest_entry(record) for record in records
+    ]
+    return workspace_storage._WorkspaceGenerationPlan(
+        manifest, workspace_revisions.revision_object_writes(revisions, records)
+    )
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "soft-link",
+        "coordinate",
+        "private",
+        "dimensions",
+        "coordinate-dimensions",
+        "name",
+        "coordinates",
+        "chunks",
+        "shape",
+    ],
+)
+def test_incomplete_checkpoint_cannot_replace_recoverable_generation(tmp_path, damage):
+    plan = _checkpoint_plan()
+    with workspace_store.WorkspaceStore(
+        tmp_path / "damaged.itws", create=True
+    ) as store:
+        first = store.publish(_manifest())
+        saved = workspace_storage._write_workspace_generation(
+            store, plan, compression_mode="none"
+        )
+        assert store.current_generation() == saved
+        with store.write_session() as file:
+            group = file[store.object_path(plan.objects[0].object_id)]
+            key = _persistence_constants.ITOOL_DATA_NAME
+            if damage == "soft-link":
+                del group[key]
+                group[key] = h5py.SoftLink("x")
+            elif damage == "coordinate":
+                del group["x"]
+            elif damage == "private":
+                del group[next(iter(set(group) - {key, "x", "y"}))]
+            elif damage == "dimensions":
+                del group[key].attrs["DIMENSION_LIST"]
+            elif damage == "coordinate-dimensions":
+                private = next(iter(set(group) - {key, "x", "y"}))
+                del group[private].attrs["DIMENSION_LIST"]
+            elif damage == "name":
+                group.attrs["revision_data_name"] = "{}"
+            elif damage == "coordinates":
+                group.attrs[
+                    _persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR
+                ] = "{}"
+            elif damage == "chunks":
+                group.attrs["revision_chunks"] = "[]"
+            else:
+                layouts = json.loads(group.attrs["revision_chunks"])
+                for variable, layout in layouts:
+                    if variable["value"] == key:
+                        layout[0] = [3]
+                group.attrs["revision_chunks"] = json.dumps(layouts)
+        assert store.current_generation() == first
+        assert store.generations() == (first,)
+        with pytest.raises(workspace_store._InvalidGeneration):
+            store.publish(plan.manifest)
+        assert store.current_generation() == first
+        assert not store.collect_garbage()
+        assert store.generations() == (first,)
+        with store.read_session() as file:
+            assert store.object_path(plan.objects[0].object_id) not in file
+
+
+def test_checkpoint_checks_reused_only_for_unchanged_objects(tmp_path, monkeypatch):
+    plan = _checkpoint_plan()
+    checked = []
+    verify = workspace_store.WorkspaceStore._check_revision
+
+    def count(group):
+        checked.append(group.name)
+        verify(group)
+
+    monkeypatch.setattr(
+        workspace_store.WorkspaceStore, "_check_revision", staticmethod(count)
+    )
+    path = tmp_path / "reuse.itws"
+    with workspace_store.WorkspaceStore(path, create=True) as store:
+        store.publish(_manifest())
+        saved = workspace_storage._write_workspace_generation(
+            store, plan, compression_mode="none"
+        )
+        object_path = store.object_path(plan.objects[0].object_id)
+        assert checked == ["/" + object_path.strip("/")]
+        assert (
+            workspace_storage._write_workspace_generation(
+                store, plan, compression_mode="none"
+            )
+            == saved
+        )
+        store.publish({**plan.manifest, "note": "updated"})
+        assert not store.collect_garbage()
+        assert len(checked) == 1
+
+        # Reuse cannot cross an external write, even with the same object IDs.
+        with h5py.File(path, "r+") as file:
+            del file[object_path][_persistence_constants.ITOOL_DATA_NAME]
+        with pytest.raises(workspace_store._InvalidGeneration):
+            store.publish(plan.manifest)
+        assert len(checked) == 2
+        assert not store.collect_garbage()
+        with store.read_session() as file:
+            assert object_path in file
+            assert len(file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]) == 2
+
+
+def test_checkpoint_checks_read_only_metadata_and_propagate_io_errors(
+    tmp_path, monkeypatch
+):
+    plan = _checkpoint_plan()
+    with workspace_store.WorkspaceStore(tmp_path / "read.itws", create=True) as store:
+        saved = workspace_storage._write_workspace_generation(
+            store, plan, compression_mode="none"
+        )
+        with store.write_session() as file:
+            file.create_group(store.object_path("unused"))
+        read = h5py.Dataset.__getitem__
+        read_attr = h5py.AttributeManager.__getitem__
+
+        def metadata_only(dataset, *args, **kwargs):
+            assert dataset.name.rsplit("/", 1)[1] in {"manifest", "body"}
+            return read(dataset, *args, **kwargs)
+
+        def unavailable(attrs, name):
+            if name == "revision_data_name":
+                raise KeyError("temporary read error")
+            return read_attr(attrs, name)
+
+        monkeypatch.setattr(h5py.Dataset, "__getitem__", metadata_only)
+        assert store.current_generation() == saved
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py.AttributeManager, "__getitem__", unavailable)
+            with pytest.raises(KeyError, match="temporary read error"):
+                store.collect_garbage()
+        assert store.generations() == (saved,)
+        with store.read_session() as file:
+            assert store.object_path("unused") in file
+
+
 def test_cleanup_preserves_objects_without_a_valid_generation(tmp_path):
     with workspace_store.WorkspaceStore(
         tmp_path / "damaged.itws", create=True
@@ -3944,6 +4102,55 @@ def test_workspace_store_gc_retains_two_generations_and_leases(
             "second",
             "third",
         }
+
+
+def test_workspace_store_gc_respects_changes_between_batches(
+    tmp_path, monkeypatch
+) -> None:
+    with workspace_store.WorkspaceStore(tmp_path / "gc.itws", create=True) as store:
+        objects = _persistence_constants.WORKSPACE_OBJECTS_GROUP
+        with store.write_session() as h5_file:
+            for index in range(16):
+                h5_file[objects].create_group(str(index))
+        store.publish(_manifest("0"))
+        store.publish(_manifest("1"))
+        if not store.locking_supported:
+            pytest.skip("Copy-on-write cleanup runs a single pass")
+        scans = 0
+        generations = store.generations
+
+        def counted():
+            nonlocal scans
+            scans += 1
+            return generations()
+
+        monkeypatch.setattr(store, "generations", counted)
+        assert store.collect_garbage(max_objects=2)
+        with store.read_session() as h5_file:
+            remaining = [name for name in h5_file[objects] if name not in {"0", "1"}]
+            pinned, lease = remaining[-2:]
+        store.acquire_object(lease)
+        store.pin_serialized_reader(
+            workspace_id=store.workspace_id,
+            path=store.path,
+            object_id=pinned,
+            legacy_group_path=None,
+        )
+        assert store.collect_garbage(max_objects=2)
+        assert scans == 1
+        with store.read_session() as h5_file:
+            assert {pinned, lease}.issubset(h5_file[objects])
+            published = next(iter(set(h5_file[objects]) - {"0", "1", lease, pinned}))
+        store.publish(_manifest(published))
+        while store.collect_garbage(max_objects=2):
+            pass
+        with store.read_session() as h5_file:
+            assert set(h5_file[objects]) == {"1", lease, pinned, published}
+        store.release_object(lease)
+        store.release_serialized_reader_pins(store.serialized_reader_pin_snapshot())
+        assert not store.collect_garbage(max_objects=2)
+        with store.read_session() as h5_file:
+            assert set(h5_file[objects]) == {"1", published}
 
 
 def test_workspace_store_gc_preserves_serialized_reader_objects(

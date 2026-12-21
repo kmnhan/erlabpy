@@ -3092,7 +3092,9 @@ def test_ktool_conversion_changes_exclude_preview_settings(
     win = ktool(anglemap, execute=False)
     _add_hidden_tool(qtbot, win)
     changes = []
-    win.sigDataChanged.connect(lambda: changes.append(win.jacobian_check.isChecked()))
+    win._sigOutputSettingsChanged.connect(
+        lambda _, steps: changes.append(steps[-1].jacobian)
+    )
     monkeypatch.setattr(
         KspaceConvertOperation, "evaluate", lambda *_: pytest.fail("Full conversion")
     )

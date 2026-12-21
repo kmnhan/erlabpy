@@ -24,7 +24,8 @@ The [milestones](#milestones) record the changes and checks at each step.
 [Display saves](#60-display-saves) reuse the saved calculation and its
 data when only the window layout changes. [Graph ownership and workspace
 recovery](#61-graph-ownership-and-workspace-recovery) defines when this
-reuse is safe.
+reuse is safe. [Tool calculations and workspace integrity](#62-tool-calculations-and-workspace-integrity)
+covers the interactions found in the review at `29a89a744`.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -3561,6 +3562,50 @@ edits took 217 ms at 1,536 inputs. An unchanged save checks the document
 without opening a writer. The two visibility changes after a note took
 7.89 and 3.45 ms. Save As took 323 ms and Compact took 979 ms. The first
 four measurements use 12 saves each. Save As and Compact use two each.
+
+### 62. Tool calculations and workspace integrity
+
+Correct a spectrum with a gold reference, crop it to four angles and
+open the saved workspace. Showing the fit must leave all four angles
+unchanged. Changing **Shift coords** can extend the energy axis. Refresh
+must still apply the crop. Moving the window to the top level must have
+no effect on either calculation.
+
+The graph owns the accepted applications, the next recipes, their input
+roles and the identity of each tool output. An editor submits a completed
+calculation or a change to an output setting. The Manager supplies windows,
+requests updates and installs results. The tree controls placement.
+Only the graph determines which calculations a change affects.
+
+#### Implementation sequence
+
+1. Reproduce the six findings across workflows. Combine editing, promotion,
+   Auto, delayed restore and save. Check the recorded inputs and next
+   calculation separately. Damage an array inside a physical checkpoint
+   and check what survives another save.
+2. Publish accepted tool operations, settings and ordered input revisions
+   directly. Carry the chosen source or displayed role through selections
+   and all results of the same run. Construct Python descriptions at the
+   export boundary. Preserve independent labels and approved programs.
+3. Bind a tool output in its graph recipe. An edit changes only its
+   operation or complete group. Preserve later operations, pins, settings
+   and display filters. Opening a restored editor must leave the saved
+   calculation intact. Use the same bindings for promoted and nested rows.
+4. Check the physical structure that the checkpoint reader requires before
+   accepting a generation. Use the same checks for recovery, publication
+   and cleanup. Avoid reading numerical values. An unexpected read error
+   must stop cleanup before deletion.
+5. Reuse a verified display base when all accepted tool results have been
+   committed. A new result or a pending repair must take the full save
+   path. Retain the document, approval and reader checks from sections
+   60 and 61.
+6. Bound cleanup work and give a queued Save priority. Recheck leases and
+   reader pins before removal. Measure visibility changes with completed
+   tools, full saves, reopen and bulk cleanup separately.
+
+Keep the released workspace readers and standalone exports. Schema 8
+is still in development. It needs no reader for an earlier development
+layout.
 
 ## Review priorities
 

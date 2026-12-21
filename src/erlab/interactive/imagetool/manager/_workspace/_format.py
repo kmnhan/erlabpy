@@ -473,6 +473,7 @@ def _set_imagetool_provenance_attrs(
 _IMAGETOOL_UPDATE_ATTRS = (
     _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR,
     "manager_node_live_source_binding",
+    "manager_node_output_id",
     "manager_node_source_state",
     "manager_node_source_auto_update",
 )
@@ -725,6 +726,19 @@ def _restore_workspace_serialized_attrs(
         if isinstance(key, str) and key:
             restored[key] = value
     return restored
+
+
+def _revision_metadata(
+    name: str, coordinates: str
+) -> tuple[collections.abc.Hashable, set[collections.abc.Hashable]]:
+    """Decode the names needed to restore a revision checkpoint."""
+    encoded = json.loads(coordinates)
+    if not isinstance(encoded, list):
+        raise TypeError("Invalid revision coordinates")
+    names = {_serialization.decode_attr_key(item) for item in encoded}
+    if len(names) != len(encoded):
+        raise ValueError("Duplicate revision coordinates")
+    return _serialization.decode_attr_key(json.loads(name)), names
 
 
 def _sanitize_workspace_attr_names(ds: xr.Dataset, *, copy: bool = True) -> xr.Dataset:

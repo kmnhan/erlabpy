@@ -1267,23 +1267,6 @@ class _WorkspaceLoader:
                 workspace_format._set_imagetool_provenance_attrs(
                     ds.attrs, parsed_provenance_spec
                 )
-            # Replacing the output data can leave the editor callback in
-            # charge again. Seed it before import reassigns the window ID.
-            saved = (
-                self._incoming_graph.entries.get(saved_uid)
-                if parent_target is not None
-                and saved_uid is not None
-                and self._incoming_graph is not None
-                else None
-            )
-            if saved is not None and saved.recipe is not None:
-                auto_update = saved.auto
-                source_state = "stale" if saved.stale else "fresh"
-            else:
-                auto_update = bool(
-                    ds.attrs.get("manager_node_source_auto_update", False)
-                )
-                source_state = ds.attrs.get("manager_node_source_state", "fresh")
             kwargs: dict[str, typing.Any] = {
                 "uid": (
                     saved_uid
@@ -1302,8 +1285,10 @@ class _WorkspaceLoader:
                     parsed_source_binding if parsed_source_spec is None else None
                 ),
                 "output_id": ds.attrs.get("manager_node_output_id"),
-                "source_auto_update": auto_update,
-                "source_state": source_state,
+                "source_auto_update": bool(
+                    ds.attrs.get("manager_node_source_auto_update", False)
+                ),
+                "source_state": ds.attrs.get("manager_node_source_state", "fresh"),
             }
             window_visible = _workspace_dataset_window_visible(ds, "itool")
             tool_kwargs: dict[str, typing.Any] = {
@@ -3121,6 +3106,7 @@ class _WorkspaceLoader:
             with self._controller._workspace_document_access_context(fname) as access:
                 with profiler.stage("metadata read"):
                     workspace_storage._recover_workspace_transactions(access.path)
+                    before_read = access.path.stat()
                     attrs, generation = workspace_arrays._read_workspace_header(
                         access.path
                     )
@@ -3139,6 +3125,8 @@ class _WorkspaceLoader:
                     and workspace_store.WorkspaceStore.active(access.path) is None
                 ):
                     owned_store = workspace_store.WorkspaceStore(access.path)
+                    if generation is not None:
+                        owned_store.remember_checkpoints(generation, before_read)
                 manifest: dict[str, typing.Any] | None
                 try:
                     if generation is not None:

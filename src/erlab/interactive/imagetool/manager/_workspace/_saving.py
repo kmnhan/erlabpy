@@ -414,7 +414,7 @@ class _WorkspaceGcDeferred(Exception):
 
 
 class _WorkspaceGcWorker(QtCore.QRunnable):
-    """Unlink at most one obsolete payload object outside the save path."""
+    """Release the writer between batches so a queued save can run."""
 
     def __init__(
         self,
@@ -439,7 +439,7 @@ class _WorkspaceGcWorker(QtCore.QRunnable):
             if self._store.write_lock.acquire(blocking=False):
                 try:
                     more = self._store.collect_garbage(
-                        max_objects=1,
+                        max_objects=64,
                         on_contention=self._handle_contention,
                     )
                 finally:
@@ -675,7 +675,7 @@ class _WorkspaceSaver:
             ds.attrs["manager_node_watched_connected"] = bool(
                 watched_metadata.get("connected", False)
             )
-        output_id = node.output_id
+        output_id = node.output_id if node.parent_uid is not None else None
         if kind == "imagetool" and output_id is not None:
             ds.attrs["manager_node_output_id"] = output_id
         source_spec = node.source_spec
@@ -1401,7 +1401,7 @@ class _WorkspaceSaver:
                 ):
                     attrs.pop(key, None)
 
-        output_id = node.output_id
+        output_id = node.output_id if node.parent_uid is not None else None
         if output_id is None:
             attrs.pop("manager_node_output_id", None)
         else:
@@ -1643,10 +1643,6 @@ class _WorkspaceSaver:
                 if self._workspace_reader_closer(node, str(store.path)) is not None:
                     readers.add(uid)
                 continue
-            # A full save may have to publish a tool result or repair a
-            # figure even if the user never opened its window.
-            if node.tool_window is not None and node.tool_window._result_definitions():
-                return
             payload = entry.get("payload_attrs")
             if not isinstance(payload, list):
                 return
@@ -1661,13 +1657,28 @@ class _WorkspaceSaver:
                     }
                 ),
             )
+            tool_attrs = typing.cast("Mapping[str, typing.Any]", attrs)
             if (
-                _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR in attrs
-                or figure_source_storage.embedded_workspace_sources(
-                    typing.cast("Mapping[str, typing.Any]", attrs)
-                )
+                _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR in tool_attrs
+                or figure_source_storage.embedded_workspace_sources(tool_attrs)
             ):
                 return
+            tool = node.tool_window
+            if tool is not None and (definitions := tool._result_definitions()):
+                # A released editor can still have embedded arrays to migrate.
+                # Verify the saved references once, without loading any result.
+                references = self._pending_workspace_tool_references(tool_attrs)
+                graph = self._manager._operations.graph
+                if references is None or uid not in graph:
+                    return
+                accepted = graph.entry(uid)
+                outputs = dict(accepted.outputs)
+                if accepted.preview_unavailable or any(
+                    references.get(key) != {"kind": "graph_result"}
+                    or (name is not None and name not in outputs)
+                    for key, (name, _) in definitions.items()
+                ):
+                    return
         self._display_base = _DisplayBase(
             saved, self._owner_versions(), positions, readers
         )
@@ -1789,8 +1800,8 @@ class _WorkspaceSaver:
                 raise ValueError("The workspace is missing a named tool result")
             result_keys[uid] = frozenset(definitions)
             if uid in previous_entries and any(
-                node._workspace_tool_data_references.get(name, {}).get("kind")
-                != "graph_result"
+                node._workspace_tool_data_references.get(name)
+                != {"kind": "graph_result"}
                 for name in definitions
             ):
                 # Upgrade older open editors with embedded results on save.
@@ -1978,13 +1989,9 @@ class _WorkspaceSaver:
                 continue
             kind = typing.cast("typing.Literal['imagetool', 'tool']", entry["kind"])
             saved = document.entries.get(uid)
-            # Only the recipe in this save can restore a child's update settings.
-            # A checkpoint alone still relies on the original editor callback.
+            # Only graph-free exports need the editor callbacks.
             graph_updates = (
-                kind == "imagetool"
-                and entry["parent_uid"] is not None
-                and saved is not None
-                and saved.recipe is not None
+                kind == "imagetool" and saved is not None and saved.recipe is not None
             )
             previous = previous_entries.get(uid)
             previous_object_id = (

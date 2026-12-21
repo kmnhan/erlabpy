@@ -783,6 +783,7 @@ def test_released_mesh_outputs_keep_independent_graph_update_settings(
                 (mesh_uid, False, mesh_stale, previous_mesh if mesh_stale else mesh),
             ):
                 attrs = output_attrs(uid)
+                assert "manager_node_output_id" not in attrs
                 assert "manager_node_source_state" not in attrs
                 assert "manager_node_source_auto_update" not in attrs
                 assert entries[uid]["recipe"] is not None
@@ -796,22 +797,49 @@ def test_released_mesh_outputs_keep_independent_graph_update_settings(
 
         graph = save_and_reopen(mesh_stale=True)
         graph.refresh(mesh_uid)
-        graph = save_and_reopen(mesh_stale=False)
+        save_and_reopen(mesh_stale=False)
 
-        # Replacing the data drops the recipe. The editor callback takes over.
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_replacing_graph_output_detaches_the_released_callback(
+    manager_context, monkeypatch, tmp_path, reopen
+):
+    original = _released_workspace(tmp_path, "v3.30.1-tool-output")
+    saved = tmp_path / "graph.itws"
+    with manager_context() as manager:
+        graph = _open(manager, original, associate=False)
+        editor, corr_uid, mesh_uid = _replace_mesh_outputs(manager, monkeypatch)
+        if reopen:
+            manager._workspace_controller.saving._save_workspace_document(saved)
+            graph = _open(manager, saved)
         child = manager._child_node(corr_uid)
-        manager.get_imagetool(corr_uid).slicer_area.replace_source_data(corrected + 10)
-        assert not graph.has_recipe(corr_uid)
-        assert child.output_id == "meshtool.corrected_output"
         assert child.source_auto_update
+        replacement = child.current_public_data() + 10
+        manager.get_imagetool(corr_uid).slicer_area.replace_source_data(replacement)
+        assert not graph.has_recipe(corr_uid)
+        assert child.output_id is None
+        assert not child.source_auto_update
         tool = manager.get_childtool(editor)
         tool.feather_spin.setValue(1.0)
         tool.update()
-        qtbot.waitUntil(lambda: child.current_public_data().identical(tool._corrected))
+        manager._workspace_controller._drain_workspace_deferred_events()
+        xr.testing.assert_identical(child.current_public_data(), replacement)
+        mesh = manager._child_node(mesh_uid)
+        assert mesh.source_state == "stale"
+        manager.get_imagetool(mesh_uid).slicer_area.replace_source_data(replacement)
+        assert mesh.source_state == "fresh"
+        assert mesh.output_id is None
         manager._workspace_controller.saving._save_workspace_document(saved)
-        attrs = output_attrs(corr_uid)
-        assert attrs["manager_node_source_state"] == "fresh"
-        assert attrs["manager_node_source_auto_update"] is True
+        attrs = _current_workspace_payload_attrs(
+            saved, f"0/childtools/{editor}/childtools/{corr_uid}"
+        )
+        assert "manager_node_output_id" not in attrs
+        assert "manager_node_source_state" not in attrs
+        assert "manager_node_source_auto_update" not in attrs
+        _open(manager, saved)
+        restored = manager._child_node(corr_uid)
+        assert restored.output_id is None
+        xr.testing.assert_identical(restored.current_public_data(), replacement)
 
 
 def test_hidden_mesh_output_keeps_updates_in_graph_free_exports(

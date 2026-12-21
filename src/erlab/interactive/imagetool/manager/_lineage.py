@@ -2141,6 +2141,7 @@ class _LineageController:
         parent_data: xr.DataArray | None = None,
         *,
         updated_uids: Collection[str] = (),
+        output_id: str | None = None,
     ) -> None:
         graph = self._manager._operations.graph
         if graph.has_recipe(uid) and graph.is_stale(uid):
@@ -2154,7 +2155,9 @@ class _LineageController:
                 child = self._manager._child_node(child_uid)
             except KeyError:
                 continue
-            if not child.is_imagetool:
+            if not child.is_imagetool or (
+                output_id is not None and child.legacy_output_id != output_id
+            ):
                 continue
             if graph.has_recipe(child_uid):
                 # The graph signals the first stale transition. A legacy child

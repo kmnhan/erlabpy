@@ -622,19 +622,24 @@ def test_acceptance_path_imports_no_qt_or_manager() -> None:
         import runpy
         import sys
 
-        class BlockQt:
+        class BlockHost:
             def find_spec(self, fullname, path, target=None):
                 blocked = {"qtpy", "PyQt6", "PySide6", "pyqtgraph"}
-                if fullname.partition(".")[0] in blocked:
-                    raise AssertionError(f"Unexpected Qt import: {fullname}")
+                if fullname.partition(".")[0] in blocked or fullname.startswith(
+                    "erlab.interactive.imagetool.manager"
+                ):
+                    raise AssertionError(f"Unexpected host import: {fullname}")
                 return None
 
-        sys.meta_path.insert(0, BlockQt())
+        sys.meta_path.insert(0, BlockHost())
         suite = runpy.run_path(sys.argv[1])
         suite["test_replace_preserves_recorded_input_until_refresh"](suite["ProvenanceGraph"]())
         suite["test_reload_from_memory_keeps_the_source_checkpoint"](suite["ProvenanceGraph"]())
         suite["test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites"]()
         suite["test_fit_refresh_keeps_the_recorded_uncertainty_until_requested"](suite["ProvenanceGraph"]())
+        suite["test_tool_view_owns_only_its_group_across_copy_and_restore"](suite["ProvenanceGraph"]())
+        suite["test_accepted_tool_uses_one_selection_for_all_results"](suite["ProvenanceGraph"]())
+        suite["test_tool_output_reapplies_accepted_inputs_without_refresh"]()
         assert "erlab.interactive.imagetool.manager" not in sys.modules
     """)
     subprocess.run([sys.executable, "-c", code, __file__], check=True)
@@ -2140,17 +2145,16 @@ def test_pending_tool_setup_keeps_displayed_group_and_next_input(
         return stamp_operation_group(steps[-size:], kind="selection")
 
     scan = xr.DataArray(np.arange(12), dims="x")
-    graph.add_source("original", scan)
-    graph.add_source("next", scan + 100)
+    graph.add_source("editor", scan)
+    binding = graph.tool_output("editor", "cut")
     first, *rest = group(accepted)
-    graph.submit(
-        {"cut": Recipe.bind(first, Follow("original"))}, then=_following("cut", *rest)
-    )
+    graph.submit({"cut": Recipe.bind(first, binding)}, then=_following("cut", *rest))
     result = graph.current_revision("cut")
     ids = graph.operation_group("cut", result)
     assert len(ids) == accepted
 
-    graph.update_tool_output("cut", group(pending), {"data": Follow("next")})
+    graph.adopt_checkpoint("editor", "next", scan + 100)
+    graph.update_tool_output(binding, group(pending))
     assert graph.is_stale("cut")
     applications, _ = graph.history_block(result)
     assert set(graph.editable_history("cut")) == set(ids)
@@ -2161,7 +2165,7 @@ def test_pending_tool_setup_keeps_displayed_group_and_next_input(
     graph.change_history([graph.operation_change("cut", ids[0], group(2))])
     expected = scan[1:].rename("cut")
     xr.testing.assert_identical(graph.data(graph.current_revision("cut")), expected)
-    assert graph.followed_entries("cut") == {"next"}
+    assert graph.primary_tool_input("cut") == binding
     xr.testing.assert_identical(graph.data(graph.refresh("cut")), expected + 100)
 
 
@@ -3931,7 +3935,7 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
         graph.adopt_tool_preview(
             "editor",
             inputs={"data": PreviewInput(source, None)},
-            operation=FillNaOperation(value=value),
+            operations=(FillNaOperation(value=value),),
             execution=ExecutionSettings.capture(),
             preview=(key, raw.fillna(value)),
             stale=False,
@@ -3958,18 +3962,22 @@ def test_pending_tool_steps_survive_restore_and_revert(graph):
 
     raw = xr.DataArray([[np.nan, 1.0]], dims=("x", "y"))
     graph.add_source("tool", raw)
-    inputs = {"data": Follow("tool")}
-    original = FillNaOperation(value=1.0)
-    output = graph.derive("result", Recipe.bind(original, **inputs))
+    from erlab._provenance._model import stamp_operation_group
+
+    binding = graph.tool_output("tool", "cleaned")
+    original = stamp_operation_group((FillNaOperation(value=1.0),), kind="cleanup")
+    output = graph.derive("result", Recipe.bind(original[0], binding))
     transpose = TransposeOperation(dims=("y", "x"))
-    steps = (FillNaOperation(value=2.0), transpose)
-    graph.update_tool_output("result", steps, inputs)
+    steps = stamp_operation_group(
+        (FillNaOperation(value=2.0), transpose), kind="cleanup"
+    )
+    graph.update_tool_output(binding, steps)
     assert graph.is_stale("result")
     assert graph.current_revision("result") == output
-    graph.update_tool_output("result", (original,), inputs)
+    graph.update_tool_output(binding, original)
     assert not graph.is_stale("result")
     assert graph.current_revision("result") == output
-    graph.update_tool_output("result", steps, inputs)
+    graph.update_tool_output(binding, steps)
 
     restored = ProvenanceGraph()
     document = GraphDocument.capture(graph)
@@ -3986,31 +3994,287 @@ def test_pending_tool_steps_survive_restore_and_revert(graph):
     refreshed = restored.refresh("result")
     xr.testing.assert_identical(restored.data(refreshed), raw.fillna(2).T)
     assert not restored.is_stale("result")
-    restored.update_tool_output("result", (original,), inputs)
-    restored.update_tool_output("result", steps, inputs)
+    restored.update_tool_output(binding, original)
+    restored.update_tool_output(binding, steps)
     assert not restored.is_stale("result")
     assert restored.current_revision("result") == refreshed
-    restored.update_tool_output("result", (original,), inputs)
+    restored.update_tool_output(binding, original)
     restored.adopt_checkpoint("tool", "changed", raw + 4)
-    restored.update_tool_output("result", steps, inputs)
+    restored.update_tool_output(binding, steps)
     assert restored.is_stale("result")
     xr.testing.assert_identical(
         restored.data(restored.refresh("result")), (raw + 4).fillna(2).T
     )
 
 
+def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
+    from erlab._provenance import Pin
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._model import stamp_operation_group
+    from erlab._provenance._operations import (
+        ConcatOperation,
+        FillNaOperation,
+        IselOperation,
+        RenameOperation,
+    )
+
+    def group(value, *, rename):
+        steps = (FillNaOperation(value=value),)
+        if rename:
+            steps += (RenameOperation(name="clean"),)
+        return stamp_operation_group(steps, kind="clean")
+
+    raw = xr.DataArray([np.nan, 1.0, 2.0], dims="x", name="raw")
+    graph.add_source("editor", raw)
+    pin = graph.add_source("reference", raw + 4)
+    view = graph.tool_output("editor", "clean")
+    first, *rest = group(1, rename=True)
+    graph.submit({"result": Recipe.bind(first, view)}, then=_following("result", *rest))
+    with xr.set_options(keep_attrs=True):
+        graph.replace(
+            "result",
+            Recipe.bind(
+                ConcatOperation(dim="scan", input_count=3),
+                Follow("result"),
+                other_0=Pin(pin),
+                other_1=Follow("result"),
+            ),
+        )
+    crop = IselOperation(kwargs={"x": slice(0, 2)})
+    displayed = graph.set_display_operation("result", crop)
+    graph.adopt_checkpoint("reference", "replacement", raw + 10)
+    before = graph.workspace_version
+    graph.update_tool_output(view, group(1, rename=True))
+    assert graph.workspace_version == before
+    graph.update_tool_output(view, group(5, rename=False))
+    assert graph.is_stale("result")
+    assert graph.current_revision("result") == displayed
+    EntryBranch(graph, {"editor": "copy", "result": "copy-result"}).attach({})
+
+    restored = ProvenanceGraph()
+    document = GraphDocument.capture(graph)
+    GraphDocument.model_validate_json(document.model_dump_json()).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    assert restored.tool_views("copy") == ("clean",)
+    assert restored.tool_views("editor") == ("clean",)
+    restored.update_tool_output(view, group(1, rename=True))
+    assert not restored.is_stale("result")
+    assert restored.is_stale("copy-result")
+    with xr.set_options(keep_attrs=False):
+        revision = restored.refresh("copy-result")
+    expected = xr.concat([raw.fillna(5), raw + 4, raw.fillna(5)], dim="scan")
+    xr.testing.assert_identical(restored.data(revision), expected.isel(x=slice(0, 2)))
+    joined = restored.revision(restored.source_revision("copy-result")).producer
+    assert joined.inputs[0][1] == joined.inputs[2][1]
+    assert joined.inputs[1] == ("other_0", pin)
+    assert joined.execution.as_dict()["keep_attrs"] is True
+    assert restored.current_revision("result") == displayed
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_deleting_tool_step_does_not_transfer_ownership_to_next_step(graph, grouped):
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._model import stamp_operation_group
+    from erlab._provenance._operations import IselOperation, RenameOperation
+
+    raw = xr.DataArray(np.arange(8), dims="x")
+    graph.add_source("editor", raw)
+    view = graph.tool_output("editor", "cut")
+    steps = (IselOperation(kwargs={"x": slice(2, None)}),)
+    if grouped:
+        steps = stamp_operation_group(
+            (*steps, RenameOperation(name="cut")), kind="selection"
+        )
+    graph.submit(
+        {"cut": Recipe.bind(steps[0], view)}, then=_following("cut", *steps[1:])
+    )
+    key = graph.current_revision("cut")
+    later = IselOperation(kwargs={"x": slice(None, 3)})
+    graph.replace("cut", Recipe.bind(later, Follow("cut")))
+    graph.change_history([HistoryChange("cut", key, "delete")])
+    assert graph.primary_tool_input("cut") is None
+    assert graph.tool_views("editor") == ()
+    graph.update_tool_output(view, steps)
+    assert not graph.is_stale("cut")
+    graph.adopt_checkpoint("editor", "new", raw + 100)
+    xr.testing.assert_identical(graph.data(graph.refresh("cut")), raw[:3] + 100)
+
+
+def test_tool_output_reapplies_accepted_inputs_without_refresh():
+    from erlab._provenance._graph import PreviewInput, ToolOutput
+    from erlab._provenance._operations import ConcatOperation, IselOperation
+
+    def unexpected(*args):
+        pytest.fail("Reapplying the accepted result asked the host for a new input")
+
+    graph = ProvenanceGraph(plan_checkpoint=unexpected)
+    data = xr.DataArray(np.arange(6), dims="x")
+    graph.add_source("editor", data)
+    with pytest.raises(TypeError, match="calculation"):
+        graph.reapply("editor")
+    view = graph.tool_output("editor", "compare")
+    operation = ConcatOperation(dim="scan", input_count=3)
+    targets = {
+        "other_1": PreviewInput("third", data + 2, role="source"),
+        "other_0": PreviewInput("second", data + 1),
+    }
+    with pytest.raises(ValueError, match="slots"):
+        graph.submit_tool_output("result", view, ToolOutput((operation,)))
+    graph.submit_tool_output("result", view, ToolOutput((operation,), targets))
+    result = graph.current_revision("result")
+    assert graph.reapply("result") == result
+    graph.replace(
+        "result",
+        Recipe.bind(IselOperation(kwargs={"x": slice(1, 4)}), Follow("result")),
+    )
+    graph.set_checkpoint_stale("editor", stale=True)
+    graph.update_tool_output(view, (ConcatOperation(dim="run", input_count=3),))
+    displayed = graph.reapply("result")
+    expected = xr.concat([data, data + 1, data + 2], dim="run").isel(x=slice(1, 4))
+    xr.testing.assert_identical(graph.data(displayed), expected)
+    assert graph.is_stale("editor")
+    assert graph.is_stale("result")
+    joined = graph.revision(graph.revision(displayed).producer.inputs[0][1]).producer
+    assert joined.inputs[1:] == (("other_0", "second"), ("other_1", "third"))
+    assert joined.origin("other_1").role == "source"
+    graph.adopt_tool_preview(
+        "editor",
+        inputs={},
+        operations=(),
+        execution=joined.execution,
+        preview=("next", data + 10),
+        views={
+            "compare": ToolOutput(
+                (operation,), {**targets, "other_0": PreviewInput("new", data + 20)}
+            )
+        },
+        stale=False,
+    )
+    expected = xr.concat([data + 10, data + 20, data + 2], dim="scan")
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("result")), expected.isel(x=slice(1, 4))
+    )
+    assert not graph.is_stale("result")
+
+
+def test_tool_result_and_changed_targets_publish_together():
+    from erlab._provenance._graph import PreviewInput, ToolOutput
+    from erlab._provenance._operations import ConcatOperation, FillNaOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    observed = {}
+
+    def observe(uid):
+        observed[uid] = (graph.current_revision("editor"), graph.next_inputs(uid))
+
+    graph = ProvenanceGraph(source_became_stale=observe)
+    data = xr.DataArray([np.nan, 1.0], dims="x")
+    compare = ConcatOperation(dim="run", input_count=2)
+    # Both views compare the accepted result with the very same raw operand.
+    output = ToolOutput((compare,), {"other_0": None})
+
+    def accept(key, raw, views):
+        graph.adopt_tool_preview(
+            "editor",
+            inputs={"data": PreviewInput(key + "-raw", raw, role="source")},
+            operations=(FillNaOperation(value=0),),
+            execution=ExecutionSettings.capture(),
+            preview=(key, raw.fillna(0)),
+            views=views,
+            stale=False,
+        )
+
+    accept("first", data, {})
+    for name in ("one", "two"):
+        graph.submit_tool_output(name, graph.tool_output("editor", name), output)
+    before = graph.workspace_version
+    revisions = graph.revision_ids
+    with pytest.raises(ValueError, match="slots"):
+        accept("invalid", data + 10, {"one": output, "two": ToolOutput((compare,))})
+    assert not observed
+    assert graph.revision_ids == revisions
+    assert graph.workspace_version == before
+    assert graph.current_revision("editor") == "first"
+    assert graph.next_inputs("one") == (("data", "first"), ("other_0", "first-raw"))
+
+    accept("next", data + 10, {"one": output, "two": output})
+    assert graph.workspace_version[0] == before[0] + 1
+    for name in ("one", "two"):
+        assert observed[name] == ("next", (("data", "next"), ("other_0", "next-raw")))
+        accepted = graph.revision(graph.refresh(name)).producer
+        assert accepted.origin("other_0").role == "source"
+        expected = xr.concat([(data + 10).fillna(0), data + 10], dim="run")
+        xr.testing.assert_identical(graph.data(graph.current_revision(name)), expected)
+
+
+def test_accepted_tool_uses_one_selection_for_all_results(graph):
+    from erlab._provenance._graph import PreviewInput
+    from erlab._provenance._operations import ConcatOperation, IselOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    data = xr.DataArray([1.0, 2.0, 3.0], dims="x")
+    raw = graph.add_source("source", data)
+    reference = graph.add_source("reference", data[1:])
+    selected = IselOperation(kwargs={"x": slice(1, None)})
+    operation = ConcatOperation(dim="run", input_count=2)
+    table = xr.concat([data[1:], data[1:]], dim="run")
+    graph.adopt_tool_preview(
+        "editor",
+        inputs={
+            "other_0": PreviewInput(reference, None, role="source"),
+            "data": PreviewInput(raw, None, (selected,), role="source"),
+        },
+        operations=(operation,),
+        execution=ExecutionSettings.capture(),
+        preview=("one", table),
+        retain=True,
+        outputs={"second": ("two", table, operation)},
+        stale=False,
+    )
+    first = graph.revision("one").producer
+    second = graph.revision("two").producer
+    assert first.inputs == second.inputs
+    chosen = first.inputs[0][1]
+    assert graph.revision(chosen).producer.data_role == "source"
+    for step in (first, second):
+        assert step.origin("other_0").role == "source"
+        assert step.origin("other_0").entry_id is None
+        xr.testing.assert_identical(
+            step.apply({chosen: data[1:], reference: data[1:]}), table
+        )
+
+
 def test_tool_checkpoints_reject_unverified_calculations(graph):
     from erlab._provenance._graph import PreviewInput
-    from erlab._provenance._operations import FillNaOperation
+    from erlab._provenance._operations import FillNaOperation, ScriptCodeOperation
     from erlab._provenance._settings import ExecutionSettings
 
     scan = xr.DataArray([np.nan, 1.0], dims="scan")
     source = graph.add_source("scan", scan)
+    program = ScriptCodeOperation(label="Scale", code="derived = data * 2")
+    with pytest.raises(ValueError, match="script"):
+        Recipe.bind(program, Follow("scan"))
+    with pytest.raises(ValueError, match="script"):
+        graph.adopt_tool_preview(
+            "editor",
+            inputs={"data": PreviewInput(source, None)},
+            operations=(program,),
+            execution=ExecutionSettings(),
+            preview=("scaled", scan * 2),
+            stale=False,
+        )
     with pytest.raises(ValueError, match="inputs"):
         graph.adopt_tool_preview(
             "editor",
             inputs={"data": PreviewInput(source, None)},
-            operation=None,
+            operations=(),
             execution=ExecutionSettings(),
             preview=("first", scan),
             stale=False,
@@ -4019,7 +4283,7 @@ def test_tool_checkpoints_reject_unverified_calculations(graph):
         graph.adopt_tool_preview(
             "editor",
             inputs={},
-            operation=None,
+            operations=(),
             execution=ExecutionSettings(),
             preview=("first", scan),
             outputs={"second": ("other", scan.fillna(0), FillNaOperation(value=0))},
@@ -4045,7 +4309,7 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
         graph.adopt_tool_preview(
             editor,
             inputs={"data": PreviewInput(source, None)},
-            operation=FillNaOperation(value=value),
+            operations=(FillNaOperation(value=value),),
             execution=ExecutionSettings.capture(),
             preview=(f"first{value}", scan.fillna(value)),
             retain=True,

@@ -624,7 +624,7 @@ def test_goldtool_deferred_restore_legacy_fit_snapshot(
     preview = restored._graph_preview()
     assert preview is not None
     assert preview.retain
-    assert preview.spec is None
+    assert not preview.operations
 
 
 def test_goldtool_deferred_restore_resaves_fit_payload_before_show(
@@ -849,31 +849,31 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(qtbot, gold) -> None:
     preview = win._graph_preview()
     assert preview is not None
     assert preview.retain
-    assert preview.spec is not None
     assert preview.settings.as_dict()["keep_attrs"] is True
-    assert preview.spec.operations == (task.operation,)
+    assert preview.operations == (task.operation,)
     assert "temp=42" in win.current_provenance_spec().display_code()
 
     # Neither a display toggle nor a change of correction grid should fit again.
     updates = []
-    win.sigDataChanged.connect(lambda: updates.append(win._output_settings_changing))
+    win.sigDataChanged.connect(lambda: updates.append("fit"))
+    win._sigOutputSettingsChanged.connect(lambda name, _: updates.append(name))
     win.params_poly.widgets["Residuals"].click()
     win.params_poly.widgets["Corrected"].click()
     assert not updates
     win.params_poly.widgets["Shift coords"].click()
-    assert updates == [True]
+    assert updates == [win.Output.CORRECTED]
     assert win._graph_preview().data is preview.data
 
     win.params_poly.widgets["Degree"].setValue(3)
-    assert updates == [True, False]
-    fit = win._graph_preview().spec.operations[-1]
+    assert updates == [win.Output.CORRECTED, "fit"]
+    fit = win._graph_preview().operations[-1]
     assert isinstance(fit, GoldFitOperation)
     assert fit == task.operation.model_copy(update={"degree": 3})
     restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
     qtbot.addWidget(restored)
     assert isinstance(restored, GoldTool)
     assert restored.params_edge.values["T (K)"] == 85
-    assert restored._graph_preview().spec.operations == (fit,)
+    assert restored._graph_preview().operations == (fit,)
     assert restored._graph_preview().settings == preview.settings
     xr.testing.assert_identical(restored.edge, win.edge)
 
@@ -890,8 +890,7 @@ def test_goldtool_named_target_uses_the_accepted_model(qtbot, gold, spline) -> N
     win.post_fit(center, xr.full_like(center, 0.001))
     preview = win._graph_preview()
     assert preview is not None
-    assert preview.spec is not None
-    assert preview.spec.script_inputs == inputs
+    assert preview.inputs == {"data": inputs[0]}
     assert win._graph_output_inputs(win.Output.EDGE) == {"target": "data"}
     assert win._graph_output_inputs(win.Output.CORRECTED) == {"target": "data_corr"}
     (edge,) = win._graph_output_operations(win.Output.EDGE)
@@ -914,7 +913,7 @@ def test_goldtool_named_target_uses_the_accepted_model(qtbot, gold, spline) -> N
     assert isinstance(restored, GoldTool)
     xr.testing.assert_identical(restored.data_corr, target)
     xr.testing.assert_identical(restored.corrected, expected)
-    assert restored._graph_preview().spec == preview.spec
+    assert restored._graph_preview().operations == preview.operations
 
 
 def test_goldtool_ignores_worker_after_input_rebinding(

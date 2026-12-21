@@ -20,7 +20,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab._provenance._model import ReplayStep, ScriptInput, recipe
+from erlab._provenance._model import ScriptInput
 from erlab._provenance._operations import (
     GoldCorrectionOperation,
     GoldEdgeOperation,
@@ -1346,6 +1346,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 self._along_dim, self.roi_limits_ordered
             )
             self._fit_settings = ExecutionSettings.capture()
+        restoring = task is None and self._pending_persisted_fit_snapshot is not None
         self._pending_persisted_fit_snapshot = None
         self._discard_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
         self.progress.reset()
@@ -1363,7 +1364,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.params_poly.setDisabled(False)
         self.params_spl.setDisabled(False)
         self.params_tab.setDisabled(False)
-        self.perform_fit()
+        self.perform_fit(publish=not restoring)
         self._replace_last_state()
 
     @QtCore.Slot()
@@ -1447,7 +1448,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             }
         )
 
-    def perform_fit(self) -> None:
+    def perform_fit(self, *, publish: bool = True) -> None:
         if not hasattr(self, "edge_center"):
             return
         operation = self._fit_operation(self._current_fit_mode())
@@ -1505,12 +1506,18 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.aw.axes[2].setVisible(params["Corrected"])
         self.aw.hists[2].setVisible(params["Corrected"])
         self.sigUpdated.emit()
+        # Restoring saved centers rebuilds the plot for an already accepted fit.
+        if not publish:
+            return
         if self._source_refresh_deferred:
             self.finalize_source_refresh()
         elif refit:
             self._notify_data_changed()
         elif changed:
-            self._notify_output_settings_changed()
+            self._notify_output_settings_changed(
+                self.Output.CORRECTED,
+                self._graph_output_operations(self.Output.CORRECTED),
+            )
 
     def _accepted_model(self) -> xr.DataArray:
         self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
@@ -1524,18 +1531,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
         if self.result is None:
             return None
-        # Older snapshots saved the centers but not the submitted EDC settings.
-        spec = None
-        if self._accepted_fit is not None:
-            spec = recipe(
-                ReplayStep(operation=self._accepted_fit),
-                start_label="Start from the gold spectrum",
-                active_name=self._accepted_fit.preferred_replay_output_name(),
-                script_inputs=self.script_inputs or (ScriptInput(name="data"),),
-                primary_input=self.primary_input or "data",
-            )
+        # A released snapshot may contain only the fitted centers.
         return erlab.interactive.utils._ToolPreview(
-            self._accepted_model(), self._fit_settings, spec, retain=True
+            self._accepted_model(),
+            self._fit_settings,
+            () if self._accepted_fit is None else (self._accepted_fit,),
+            self._preview_inputs(),
+            retain=True,
         )
 
     def _graph_output_operations(

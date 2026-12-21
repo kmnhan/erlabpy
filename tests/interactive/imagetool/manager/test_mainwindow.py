@@ -10099,8 +10099,10 @@ def test_manager_add_imagetool_child_materializes_source_binding_without_spec(
         assert child_node.source_spec == source_spec
 
 
+@pytest.mark.parametrize("role", ["source", "displayed"])
 def test_manager_goldtool_output_itool_nests_under_tool(
     qtbot,
+    role,
     monkeypatch,
     gold,
     manager_context: Callable[
@@ -10123,7 +10125,7 @@ def test_manager_goldtool_output_itool_nests_under_tool(
 
         tool = GoldTool(gold.copy(deep=True), data_name="gold_input")
         tool.set_script_inputs(
-            (ScriptInput(name="data", data_role="displayed"),),
+            (ScriptInput(name="data", data_role=role),),
             primary_input="data",
         )
         child_uid = manager.add_childtool(
@@ -10162,6 +10164,7 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         fit = graph.revision(fit_id)
         assert fit.checkpointed
         assert fit.producer.operation.op == "gold_fit"
+        assert fit.producer.origin("data").role == role
         assert graph.followed_entries(output_uid) == {child_uid}
         monkeypatch.setattr(
             QtWidgets.QInputDialog, "getText", lambda *a, **kw: ("gold_data", True)
@@ -10190,6 +10193,7 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         assert len(calls) == 2
         for uid in (output_uid, edge_uid):
             applied = graph.revision(graph.source_revision(uid)).producer
+            assert applied.origin("target").role == role
             assert applied.inputs == (
                 ("data", fit_id),
                 ("target", fit.producer.inputs[0][1]),
@@ -10201,8 +10205,39 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         assert not graph.is_stale(edge_uid)
         assert copy_full_code_for_uid(monkeypatch, manager, output_uid) == copied
         graph.refresh(output_uid)
+        refreshed = graph.revision(graph.source_revision(output_uid)).producer
+        assert refreshed.origin("target").role == role
         xr.testing.assert_identical(fetch(output_uid), child.corrected)
         assert len(calls) == 2
+
+
+def test_gold_setting_changes_only_the_requested_legacy_output(manager_context, gold):
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(gold, manager=False, execute=False), show=False
+        )
+        tool = GoldTool(gold.copy(deep=True), data_name="gold_input")
+        tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        editor = manager.add_childtool(tool, script_inputs={"data": index}, show=False)
+        configure_goldtool_child(tool, fitted=True, spline=False)
+        manager._workspace_controller._drain_workspace_deferred_events()
+        # A released workspace can contain two outputs bound to editor callbacks.
+        outputs = {}
+        for name, data in (
+            (tool.Output.EDGE, tool.edge),
+            (tool.Output.CORRECTED, tool.corrected),
+        ):
+            uid = manager.add_imagetool_child(
+                itool(data, manager=False, execute=False),
+                editor,
+                show=False,
+                output_id=name,
+            )
+            outputs[name] = manager._child_node(uid)
+        tool.params_poly.widgets["Shift coords"].click()
+        manager._workspace_controller._drain_workspace_deferred_events()
+        assert outputs[tool.Output.EDGE].source_state == "fresh"
+        assert outputs[tool.Output.CORRECTED].source_state == "stale"
 
 
 @pytest.mark.parametrize("dimensions", [None, ("eV",)])
@@ -11977,12 +12012,7 @@ def test_manager_ktool_output_itool_nests_under_tool(
             auto_update=True,
             state="fresh",
         )
-        output_node.set_output_binding(
-            typing.cast("str", output_node.output_id),
-            provenance_spec=output_node.provenance_spec,
-            auto_update=True,
-            state="fresh",
-        )
+        output_node._set_source_auto_update(True)
 
         replaced2 = replaced.copy(deep=True)
         replaced2.data = np.asarray(replaced2.data) + 2.0
@@ -12057,16 +12087,9 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
             return original_converted_output()
 
         monkeypatch.setattr(child, "_converted_output", _counting_converted_output)
-        notification_count = 0
-        original_notify_data_changed = child._notify_data_changed
-
-        def _counting_notify_data_changed():
-            nonlocal notification_count
-            notification_count += 1
-            original_notify_data_changed()
-
-        monkeypatch.setattr(
-            child, "_notify_data_changed", _counting_notify_data_changed
+        notifications = []
+        child._sigOutputSettingsChanged.connect(
+            lambda name, _: notifications.append(name)
         )
 
         graph = manager._operations.graph
@@ -12082,10 +12105,10 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
 
         assert child_uid in manager._workspace_state.dirty_state
         assert metadata_updates == []
-        assert notification_count == 0
+        assert not notifications
         qtbot.wait(child._MANAGER_NOTIFY_DELAY_MS + 50)
         manager._flush_idle_work(force=True)
-        assert notification_count == 1
+        assert notifications == [child.Output.CONVERTED]
         qtbot.wait_until(lambda: output_node.source_state == "stale", timeout=5000)
         qtbot.wait(wait_ms)
 
@@ -12155,7 +12178,13 @@ def test_manager_reused_output_child_keeps_stale_state(
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
 
         output_uid = child_node._childtool_indices[0]
-        output_node = manager._child_node(output_uid)
+        manager._operations.append_operations(
+            output_uid,
+            (IselOperation(kwargs={"kx": slice(0, 3)}),),
+            input_role="displayed",
+        )
+        manager.promote_child_imagetool(output_uid)
+        output_node = manager._node_for_target(output_uid)
 
         child.set_script_inputs(
             child.script_inputs,
@@ -12163,12 +12192,9 @@ def test_manager_reused_output_child_keeps_stale_state(
             auto_update=False,
             state="stale",
         )
-        output_node.set_output_binding(
-            typing.cast("str", output_node.output_id),
-            provenance_spec=output_node.provenance_spec,
-            auto_update=False,
-            state="stale",
-        )
+        output_node._set_source_auto_update(False)
+        delta = child._offset_spins["delta"]
+        delta.setValue(delta.value() + 0.1)
 
         monkeypatch.setattr(
             child, "_prompt_existing_output_imagetool", lambda: "update"
@@ -12176,7 +12202,10 @@ def test_manager_reused_output_child_keeps_stale_state(
         child.show_converted()
 
         qtbot.wait_until(lambda: output_node.source_state == "stale", timeout=5000)
-        xr.testing.assert_identical(fetch(output_uid), child._converted_output())
+        assert not child_node._childtool_indices
+        xr.testing.assert_identical(
+            fetch(output_uid), child._converted_output().isel(kx=slice(0, 3))
+        )
 
 
 def test_manager_dtool_output_itool_refreshes_with_parent_updates(
@@ -12226,12 +12255,7 @@ def test_manager_dtool_output_itool_refreshes_with_parent_updates(
             auto_update=True,
             state="fresh",
         )
-        output_node.set_output_binding(
-            typing.cast("str", output_node.output_id),
-            provenance_spec=output_node.provenance_spec,
-            auto_update=True,
-            state="fresh",
-        )
+        output_node._set_source_auto_update(True)
 
         replaced2 = replaced.copy(deep=True)
         replaced2.data = np.asarray(replaced2.data) + 5.0

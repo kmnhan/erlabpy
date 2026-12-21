@@ -16,7 +16,11 @@ from erlab._provenance._model import (
     parse_tool_provenance_spec,
     script,
 )
-from erlab._provenance._operations import RemoveMeshOperation, ScriptCodeOperation
+from erlab._provenance._operations import (
+    BoxcarFilterOperation,
+    RemoveMeshOperation,
+    ScriptCodeOperation,
+)
 from erlab.interactive._mesh import MeshTool, meshtool
 
 
@@ -56,6 +60,110 @@ def _set_mesh_peaks(win: MeshTool) -> None:
     win.p0_spin1.setValue(20)
     win.p1_spin0.setValue(16)
     win.p1_spin1.setValue(12)
+
+
+@pytest.mark.parametrize("role", ["source", "displayed"])
+def test_managed_mesh_records_input_role_for_both_results(
+    manager_context, meshy_data, tmp_path, role, monkeypatch
+):
+    path = tmp_path / "mesh.itws"
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            erlab.interactive.itool(meshy_data, manager=False, execute=False),
+            show=False,
+        )
+        source = manager._node_for_target(index)
+        source.slicer_area.apply_filter_operation(BoxcarFilterOperation(size={"eV": 3}))
+        graph = manager._operations.graph
+        raw = graph.source_revision(source.uid)
+        filtered = graph.current_revision(source.uid)
+        assert raw != filtered
+        key = raw if role == "source" else filtered
+        tool = MeshTool(graph.data(key), data_name="scan")
+        tool.set_script_inputs(
+            (ScriptInput(name="data", data_role=role),), primary_input="data"
+        )
+        uid = manager.add_childtool(tool, script_inputs={"data": index}, show=False)
+        _set_mesh_peaks(tool)
+        monkeypatch.setattr(
+            tool,
+            "_build_script_provenance",
+            lambda *a, **kw: pytest.fail("A native result must not require a script"),
+        )
+        tool.update()
+        results = tool._corrected, tool._mesh
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        entry = graph.entry(uid)
+        for revision, expected in zip(
+            (entry.revision_id, dict(entry.outputs)[MeshTool.Output.MESH]),
+            results,
+            strict=True,
+        ):
+            ((origin, recorded),) = graph.history_inputs(revision)
+            assert (origin.role, recorded) == (role, key)
+            applied = graph.revision(revision).producer
+            xr.testing.assert_identical(applied.apply({key: graph.data(key)}), expected)
+
+
+def test_completed_mesh_allows_unrelated_display_save(
+    qtbot, manager_context, meshy_data, tmp_path, monkeypatch
+):
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _request_workspace_save_and_wait,
+        _request_workspace_save_as_and_wait,
+        _wait_for_workspace_cleanup,
+        add_source_childtool,
+    )
+
+    path = tmp_path / "completed.itws"
+    with manager_context() as manager:
+        other = manager.add_imagetool(
+            erlab.interactive.itool(meshy_data[0], manager=False, execute=False),
+            show=True,
+        )
+        index = manager.add_imagetool(
+            erlab.interactive.itool(meshy_data, manager=False, execute=False),
+            show=False,
+        )
+        tool = MeshTool(meshy_data.copy(deep=True), data_name="scan")
+        uid = add_source_childtool(manager, tool, index, show=False)
+        _set_mesh_peaks(tool)
+        tool.update()
+        controller = manager._workspace_controller
+        monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **_: str(path))
+        assert _request_workspace_save_as_and_wait(qtbot, manager, native=False)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        graph = manager._operations.graph
+        revision = graph.current_revision(uid)
+        node = manager._node_for_target(other)
+        node.hide()
+        qtbot.wait_until(lambda: manager.is_workspace_modified)
+        assert manager._workspace_state.display_only
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Hiding an unrelated window rebuilt a committed calculation")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                controller.saving, "_workspace_generation_save_snapshot", unexpected
+            )
+            assert _request_workspace_save_and_wait(qtbot, manager)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        tool.k_spin.setValue(0.1)
+        tool.update()
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        saved = graph.current_revision(uid)
+        assert saved != revision
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._operations.graph.current_revision(uid) == saved
 
 
 def test_meshtool_update_and_copy_code(qtbot, meshy_data) -> None:
@@ -276,22 +384,26 @@ def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
             xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
 
     inputs = {"era": erlab.analysis, "scan": meshy_data}
-    for output_id, name, item, expected in (
-        (MeshTool.Output.CORRECTED, "corrected", preview, corrected),
+    assert preview.retain
+    assert preview.settings.as_dict()["keep_attrs"] is True
+    for output_id, name, (data, operation, alias), expected in (
+        (
+            MeshTool.Output.CORRECTED,
+            "corrected",
+            (preview.data, preview.operations[-1], preview.output_alias),
+            corrected,
+        ),
         (MeshTool.Output.MESH, "mesh", preview.outputs[MeshTool.Output.MESH], mesh),
     ):
-        assert item.retain
-        assert item.settings.as_dict()["keep_attrs"] is True
-        assert item.spec is not None
-        [operation] = item.spec.operations
         assert isinstance(operation, RemoveMeshOperation)
-        assert operation.output == name
+        assert operation.output == alias == name
         assert operation.method == "constant"
         assert operation.n_pad == 0
         assert operation.undo_edge_correction == undo_edge_correction
         step = restored._graph_output_step(output_id)
-        xr.testing.assert_identical(step.apply(item.data), expected)
-        generated = _exec_generated_code(item.spec.display_code(), inputs)
+        xr.testing.assert_identical(step.apply(data), expected)
+        spec = restored.output_imagetool_provenance(output_id, data)
+        generated = _exec_generated_code(spec.display_code(), inputs)
         xr.testing.assert_identical(generated[name], expected)
 
     for source in (restored.main_image, restored.corr_image, restored.mask_fft_image):

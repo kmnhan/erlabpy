@@ -184,11 +184,12 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         from erlab.interactive.kspace import KspaceTool
 
         node = self._host._node_for_target(target)
-        if node.output_id == KspaceTool.Output.CONVERTED.value:
-            parent = self._host._parent_node(node)
-            if isinstance(parent.tool_window, KspaceTool):
+        binding = node.output_binding
+        if binding is not None and binding[1] == KspaceTool.Output.CONVERTED.value:
+            editor = self._host._tool_graph.nodes.get(binding[0])
+            if editor is not None and isinstance(editor.tool_window, KspaceTool):
                 return _seeding.bz_overlay_operation_from_ktool(
-                    parent.tool_window,
+                    editor.tool_window,
                     data,
                     axes=axes,
                 )

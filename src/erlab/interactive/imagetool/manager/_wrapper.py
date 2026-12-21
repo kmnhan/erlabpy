@@ -591,6 +591,10 @@ class _ManagedWindowNode(QtCore.QObject):
         with contextlib.suppress(Exception):
             old.sigDataChanged.disconnect(self._handle_tool_data_changed)
         with contextlib.suppress(Exception):
+            old._sigOutputSettingsChanged.disconnect(
+                self._handle_output_settings_changed
+            )
+        with contextlib.suppress(Exception):
             old.sigProvenanceChanged.disconnect(self._handle_tool_provenance_changed)
         with contextlib.suppress(Exception):
             old._sigSourceRefreshAborted.disconnect(
@@ -740,6 +744,7 @@ class _ManagedWindowNode(QtCore.QObject):
         tool.sigInfoChanged.connect(self._handle_tool_info_changed)
         tool.sigStateChanged.connect(self._handle_tool_state_changed)
         tool.sigDataChanged.connect(self._handle_tool_data_changed)
+        tool._sigOutputSettingsChanged.connect(self._handle_output_settings_changed)
         tool.sigProvenanceChanged.connect(self._handle_tool_provenance_changed)
         tool._sigSourceRefreshAborted.connect(self._handle_tool_source_refresh_aborted)
         self._tool_window_destroyed_callback = functools.partial(
@@ -2502,11 +2507,29 @@ class _ManagedWindowNode(QtCore.QObject):
         return (
             self._source_spec is not None
             or self._source_binding is not None
-            or self._output_id is not None
+            or self.output_id is not None
         )
 
     @property
+    def output_binding(self) -> tuple[str, str] | None:
+        """Return the editor and result, independent of the window's location."""
+        graph = self.manager._operations.graph
+        if graph.has_recipe(self.uid):
+            binding = graph.primary_tool_input(self.uid)
+            if binding is not None and binding.tool_output_id is not None:
+                return binding.entry_id, binding.tool_output_id
+        elif self.parent_uid is not None and self._output_id is not None:
+            return self.parent_uid, self._output_id
+        return None
+
+    @property
     def output_id(self) -> str | None:
+        binding = self.output_binding
+        return None if binding is None else binding[1]
+
+    @property
+    def legacy_output_id(self) -> str | None:
+        """Only host-managed outputs need a separate window binding."""
         return self._output_id
 
     def input_revision_ids(self) -> set[str]:
@@ -2819,13 +2842,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self._replay_source_data = None
         self._source_auto_update = bool(auto_update)
         self._output_id = output_id
-        graph = self.manager._operations.graph
-        if graph.has_recipe(self.uid):
-            graph.set_auto(self.uid, enabled=auto_update)
         if provenance_spec is not None:
-            self.set_displayed_provenance(
-                provenance_spec, advance_snapshot=not graph.has_recipe(self.uid)
-            )
+            self.set_displayed_provenance(provenance_spec)
         self._set_source_state(state)
         self.manager._mark_node_state_dirty(self.uid)
 
@@ -3209,6 +3227,25 @@ class _ManagedWindowNode(QtCore.QObject):
                 installation=installation,
             )
 
+    @QtCore.Slot(str, object)
+    def _handle_output_settings_changed(
+        self, output_id: str, operations: tuple[ToolProvenanceOperation, ...]
+    ) -> None:
+        if self._suspend_descendant_signal_propagation:
+            return
+        graph = self.manager._operations.graph
+        if self.uid in graph:
+            graph.update_tool_output(graph.tool_output(self.uid, output_id), operations)
+        # Only a released output still bound to this callback needs host work.
+        nodes = self.manager._tool_graph.nodes
+        if any(
+            nodes[uid].legacy_output_id == output_id for uid in self._childtool_indices
+        ):
+            self.manager._queue_idle_work(
+                ("tool-output-refresh", self.uid, output_id),
+                functools.partial(self._flush_tool_data_changed, self.uid, output_id),
+            )
+
     def _handle_tool_data_changed(self) -> None:
         manager = self.manager
         if (
@@ -3223,9 +3260,11 @@ class _ManagedWindowNode(QtCore.QObject):
         self._sync_tool_provenance_revision()
         manager._mark_node_data_dirty(self.uid)
         self._advance_snapshot_token(defer_refresh=True)
-        if self._suspend_descendant_signal_propagation:
-            return
-        manager._queue_idle_work(
+        if not self._suspend_descendant_signal_propagation:
+            self._queue_tool_data_refresh()
+
+    def _queue_tool_data_refresh(self) -> None:
+        self.manager._queue_idle_work(
             ("tool-data-refresh", self.uid),
             functools.partial(self._flush_tool_data_changed, self.uid),
         )
@@ -3243,7 +3282,7 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         self._handle_tool_data_changed()
 
-    def _flush_tool_data_changed(self, uid: str) -> None:
+    def _flush_tool_data_changed(self, uid: str, output_id: str | None = None) -> None:
         if uid != self.uid:
             return
         manager = self._manager()
@@ -3253,6 +3292,12 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         tool_window = self.tool_window
         if tool_window is None:
+            return
+        if output_id is not None:
+            if tool_window.source_state == "fresh":
+                manager._lineage_controller._propagate_source_change_from_uid(
+                    self.uid, output_id=output_id
+                )
             return
         if tool_window.source_state == "fresh":
             manager._lineage_controller._propagate_source_change_from_uid(self.uid)
@@ -3293,20 +3338,24 @@ class _ManagedWindowNode(QtCore.QObject):
         graph = self.manager._operations.graph
         if graph.has_recipe(self.uid):
             graph.set_auto(self.uid, enabled=value)
-        self._source_auto_update = bool(value)
+        else:
+            self._source_auto_update = bool(value)
         self._notify_change(_ManagedNodeChange.ROW)
         self.manager._mark_node_state_dirty(self.uid)
 
     def _set_source_state(self, state: _source_state_type) -> None:
-        tool = self.tool_window
-        if self._source_state == state and (tool is None or tool.source_state == state):
-            return
-        self._source_state = state
-        if tool is not None and tool.source_state != state:
-            tool._set_source_state(state)
         operations = self.manager._operations
-        if not operations.installing(self.uid):
-            operations.graph.set_checkpoint_stale(self.uid, stale=state != "fresh")
+        if not operations.graph.has_recipe(self.uid):
+            tool = self.tool_window
+            if self._source_state == state and (
+                tool is None or tool.source_state == state
+            ):
+                return
+            self._source_state = state
+            if tool is not None and tool.source_state != state:
+                tool._set_source_state(state)
+            if not operations.installing(self.uid):
+                operations.graph.set_checkpoint_stale(self.uid, stale=state != "fresh")
         self._notify_change(_ManagedNodeChange.ROW)
         self.manager._mark_node_state_dirty(self.uid)
 
@@ -3618,9 +3667,7 @@ class _ManagedWindowNode(QtCore.QObject):
         return True
 
     def handle_parent_source_replaced(self, parent_data: xr.DataArray | None) -> bool:
-        if self._output_id is not None and self.manager._operations.graph.has_recipe(
-            self.uid
-        ):
+        if self.manager._operations.graph.has_recipe(self.uid):
             # The graph already followed the accepted tool preview.
             return False
         if self.tool_window is not None:

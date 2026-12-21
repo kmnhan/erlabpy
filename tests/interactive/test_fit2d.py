@@ -5727,9 +5727,12 @@ def test_refit_after_update_records_replacement_for_curves_and_parameters(
     assert curve.script_inputs == (replacement,)
     if stack:
         preview = tool._graph_preview()
-        assert preview.spec is not None
-        assert preview.spec.script_inputs == (replacement,)
-        code = preview.spec.display_code()
+        assert preview.inputs == {"data": replacement}
+        spec = parse_tool_provenance_spec(
+            tool.figure_parameter_source_snapshot().provenance_spec
+        )
+        assert spec.script_inputs == (replacement,)
+        code = spec.display_code()
         replay = _exec_generated_code(code, data=updated)["fit_parameters"]
         xr.testing.assert_allclose(replay, preview.data)
         np.testing.assert_allclose(
@@ -5755,16 +5758,18 @@ def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None
     tool.nfev_spin.setValue(100)
     tool._params["c0"].set(value=8.0)
     preview = tool._graph_preview()
-    table, spec = preview.data, preview.spec
+    table = preview.data
     assert preview.settings.as_dict()["keep_attrs"] is False
-    assert spec is not None
-    fit = spec.operations[-1]
+    fit = preview.operations[-1]
     assert isinstance(fit, ModelFitOperation)
     assert fit.parameter is None
     assert fit.parameters["c0"].value == (2.00000001, 2.00000002)
     assert fit.normalize
     assert fit.max_nfev == 8
     np.testing.assert_array_equal(table.y, [1, 2])
+    spec = parse_tool_provenance_spec(
+        tool.figure_parameter_source_snapshot().provenance_spec
+    )
     replay = _exec_generated_code(spec.display_code(), scan=data)["fit_parameters"]
     xr.testing.assert_allclose(replay, table)
 
@@ -5773,7 +5778,7 @@ def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None
     assert tool._run_fit()
     qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
     mixed = tool._graph_preview()
-    assert mixed.spec is None
+    assert not mixed.operations
     xr.testing.assert_identical(
         erlab.analysis.fit.select_parameter(mixed.data, "c0"),
         tool._param_plot_dataarray("c0"),
