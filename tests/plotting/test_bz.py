@@ -132,26 +132,21 @@ def test_plot_bz_options_and_iterable():
     plt.close(fig4)
 
 
-def test_plot_in_plane_bz_matches_lattice_segments():
-    bvec = erlab.lattice.to_reciprocal(np.eye(3))
-    bounds = (-3.5, 3.5, -3.5, 3.5)
-    segments, _, _ = erlab.lattice.get_in_plane_bz(
-        bvec, kz=0.0, angle=45.0, bounds=bounds, return_midpoints=True
-    )
-
+def test_plot_in_plane_bz_clips_right_edge():
+    bvec = erlab.lattice.to_reciprocal(np.diag([4.0, 6.0, 8.0]))
     fig, ax = plt.subplots()
     lines, vertex_artist, midpoint_artist = plot_in_plane_bz(
         bvec,
-        kz=0.0,
-        angle=45.0,
-        bounds=bounds,
+        bounds=(0.7, 0.9, -0.1, 0.1),
         ax=ax,
         c="tab:purple",
         lw=1.5,
         ls="-.",
     )
 
-    _assert_line_artists_match_segments(lines, segments)
+    (edge,) = lines
+    np.testing.assert_allclose(edge.get_xdata(), np.pi / 4)
+    np.testing.assert_allclose(np.sort(edge.get_ydata()), [-0.1, 0.1])
     assert vertex_artist is None
     assert midpoint_artist is None
     assert all(line.get_color() == "tab:purple" for line in lines)
