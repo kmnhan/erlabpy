@@ -3328,8 +3328,11 @@ class _ManagedWindowNode(QtCore.QObject):
         manager = self.manager
         if (
             not self._suspend_descendant_signal_propagation
+            and not manager._operations.graph.owns_inputs(self.uid)
             and manager._dependency_tracker.source_refresh_queued(self.uid, self.uid)
         ):
+            # Callback tools can only check the next request after this one.
+            # Native tools already checked the operands before acceptance.
             manager._queue_idle_work(
                 ("tool-source-rerun", self.uid),
                 functools.partial(self._resume_tool_source_refresh, self.uid, preview),

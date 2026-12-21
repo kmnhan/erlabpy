@@ -2018,31 +2018,32 @@ class ProvenanceGraph:
         self._write_generation()
         self._check_tool_target(entry_id)
         current = self._entries.get(entry_id)
+        if tracked_inputs is None:
+            tracked_inputs = () if current is None else current.tracked_inputs
+        if (
+            current is not None
+            and current.preview_unavailable
+            and current.tracked_inputs == tracked_inputs
+            and not current.tool_invalidated
+        ):
+            return
         update = _Publication(self)
         for source_id, data in (captured_inputs or {}).items():
             self._stage_raw_input(source_id, data, update.revisions)
-        if current is None:
-            if not tracked_inputs:
-                return
-            # Before the first run the editor holds only its input. An
-            # unavailable entry cannot supply data to an output.
-            self._check_new_entry(entry_id)
+        if tracked_inputs and not self.has_followers(entry_id):
+            # No view needs the previous result. Hold only the current inputs.
+            if current is None:
+                self._check_new_entry(entry_id)
             raw = tracked_inputs[0].revision_id
             current = ImageToolEntry(entry_id, raw, None, False, raw)
             payload = update._stored(raw).checkpoint
             if payload is None:
                 payload = self._displayed[raw].payload
             source = displayed = payload
-        else:
+        elif current is not None:
             source = self._displayed[current.source_revision_id].payload
             displayed = self._displayed[current.revision_id].payload
-        if tracked_inputs is None:
-            tracked_inputs = current.tracked_inputs
-        if (
-            current.preview_unavailable
-            and current.tracked_inputs == tracked_inputs
-            and not current.tool_invalidated
-        ):
+        else:
             return
         sources = self._tool_sources(tracked_inputs)
         self._check_cycle(entry_id, sources)

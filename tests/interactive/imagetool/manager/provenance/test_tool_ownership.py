@@ -506,6 +506,12 @@ def test_superseded_denoising_keeps_the_accepted_scan(
     qtbot.wait_until(lambda: len(jobs) == 1)
     assert tool._source_refresh_deferred
     if action == "undo":
+        # A second change queues a rerun while the first worker is busy.
+        source.apply_filter_operation(
+            BoxcarFilterOperation(size={"beta": 5}), emit_edited=True
+        )
+        manager._workspace_controller._drain_workspace_deferred_events()
+        source.undo()
         source.undo()
     else:
         source.replace_source_data(scan * 3)
@@ -531,6 +537,14 @@ def test_superseded_denoising_keeps_the_accepted_scan(
         assert changes == [graph.current_revision(editor)]
         assert not graph.is_stale(editor)
         xr.testing.assert_identical(tool.tool_data, jobs[1].data)
+    elif action == "undo":
+        tool.angle_spin.setValue(10)
+        tool.denoise()
+        finish(jobs[1])
+        assert graph.current_revision(editor) != before[editor]
+        assert changes == [graph.current_revision(editor)]
+        manager._workspace_controller._drain_workspace_deferred_events()
+        assert len(jobs) == 2
     assert not tool._source_refresh_deferred
 
 

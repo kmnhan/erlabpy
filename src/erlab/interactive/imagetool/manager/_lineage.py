@@ -2036,6 +2036,15 @@ class _LineageController:
         target_intents = self._manager._dependency_tracker.pop_source_refresh_intents(
             uid
         )
+        # Undo can restore the accepted inputs while an Auto job is running.
+        # Only that automatic rerun is obsolete. Keep manual requests.
+        graph = self._manager._operations.graph
+        if (
+            target_intents.get(uid)
+            and graph.owns_inputs(uid)
+            and not graph.is_stale(uid)
+        ):
+            del target_intents[uid]
         target_uids = set(target_intents)
         if require_self_refresh and uid not in target_uids:
             self._manager._dependency_tracker.discard_source_refreshes(target_uids)
@@ -2105,6 +2114,8 @@ class _LineageController:
         source = self._manager._tool_graph.nodes.get(uid)
         if source is not None:
             source._set_source_state(state)
+            if state == "fresh" and source.tool_window is not None:
+                self._resume_pending_source_refreshes(uid)
         pending = [uid]
         seen = {uid}
         propagated_states = {uid: state}

@@ -1620,6 +1620,14 @@ def test_editor_tracks_an_input_before_its_first_run(graph):
     assert not graph.is_stale("editor")
     assert not graph.tool_result_revisions("editor")
 
+    graph.adopt_checkpoint("source", "second", xr.DataArray(2))
+    graph.clear_tool_preview(
+        "editor", tracked_inputs=(ToolInput("data", Follow("source"), "second"),)
+    )
+    assert not graph.is_stale("editor")
+    assert not graph.tool_result_revisions("editor")
+    assert raw not in graph.checkpoint_ids
+
 
 def test_new_input_skips_history_of_stale_followers(graph, monkeypatch):
     from erlab._provenance._operations import RenameOperation
