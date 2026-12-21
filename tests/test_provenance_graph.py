@@ -1548,6 +1548,27 @@ def test_reverting_a_recipe_preserves_other_reasons_to_refresh(graph):
     assert not graph.is_stale("result")
 
 
+def test_new_input_skips_history_of_stale_followers(graph, monkeypatch):
+    from erlab._provenance._operations import RenameOperation
+
+    graph.add_source("scan", xr.DataArray(1))
+    graph.submit(
+        {"cut": Recipe.bind(RenameOperation(name="first"), Follow("scan"))},
+        then=_following("cut", *(RenameOperation(name=f"step{i}") for i in range(32))),
+    )
+    graph.adopt_checkpoint("scan", "new", xr.DataArray(2))
+    assert graph.is_stale("cut")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Publishing a new input walked the history of a stale result")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "_earlier_recipe", unexpected)
+        graph.adopt_checkpoint("scan", "latest", xr.DataArray(3))
+    assert graph.is_stale("cut")
+    assert graph.data(graph.refresh("cut")).item() == 3
+
+
 @pytest.mark.parametrize("action", ["clear_filter", "delete_filter", "revert_step"])
 def test_reverting_an_input_reconciles_only_affected_followers(graph, action):
     from erlab._provenance import HistoryChange

@@ -11,7 +11,7 @@ import xarray as xr
 
 import erlab
 from erlab._provenance import Follow
-from erlab._provenance._operations import RenameOperation
+from erlab._provenance._operations import BoxcarFilterOperation, RenameOperation
 from erlab.interactive import _persistence_constants, _saved_tools
 from erlab.interactive._dntool import DenoiseTool
 from erlab.interactive._fit2d import Fit2DTool
@@ -25,6 +25,8 @@ from erlab.interactive.kspace import KspaceTool
 from tests.interactive.imagetool.manager.helpers import _exec_generated_code
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_path,
+    _request_workspace_save_and_wait,
+    _wait_for_workspace_cleanup,
     add_source_childtool,
 )
 
@@ -317,6 +319,119 @@ def test_edit_is_visible_to_listeners_before_the_next_event(calculation):
     )
 
 
+def test_reverting_filter_preserves_accepted_run(calculation, monkeypatch, tmp_path):
+    manager, editor, results = calculation
+    controller = manager._workspace_controller
+    source = manager._node_for_target(0)
+    scan = source.current_public_data().copy(deep=True)
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    (item,) = tool.script_inputs
+    assert item.revision_id is not None
+    ids = (editor, *results)
+    before = {uid: graph.current_revision(uid) for uid in ids}
+    for uid in ids:
+        manager._node_for_target(uid)._set_source_auto_update(False)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Reverting the input should retain the completed calculation")
+
+    monkeypatch.setattr(tool, "update_inputs", unexpected)
+    source.slicer_area.apply_filter_operation(
+        BoxcarFilterOperation(size={scan.dims[0]: 3}), emit_edited=True
+    )
+    controller._drain_workspace_deferred_events()
+    assert all(graph.is_stale(uid) for uid in ids)
+    source.slicer_area.undo()
+    controller._drain_workspace_deferred_events()
+    xr.testing.assert_identical(source.current_public_data(), scan)
+
+    def check():
+        current = manager._operations.graph
+        assert (
+            manager.get_childtool(editor).script_inputs[0].revision_id
+            == item.revision_id
+        )
+        assert (
+            manager._lineage_controller.dependency_status_for_uid(editor) == "current"
+        )
+        for uid, revision in before.items():
+            assert current.current_revision(uid) == revision
+            assert not current.is_stale(uid)
+            assert manager._node_for_target(uid).source_state == "fresh"
+        for uid, expected in results.items():
+            xr.testing.assert_identical(current.data(before[uid]), expected)
+
+    check()
+    path = tmp_path / "reverted.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    check()
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
+@pytest.mark.parametrize("auto", [False, True])
+def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
+    manager, editor, results = calculation
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    for uid in results:
+        manager._node_for_target(uid)._set_source_auto_update(auto)
+
+    def check(selection):
+        if auto:
+            qtbot.wait_until(lambda: all(not graph.is_stale(k) for k in results))
+        for uid, expected in results.items():
+            if not auto and graph.is_stale(uid):
+                assert manager._operations.update(uid)
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(uid)), expected.isel(y=selection)
+            )
+
+    tool.param_plot_combo.setCurrentText("c1")
+    qtbot.wait_until(lambda: not tool._history_write_pending)
+    tool.y_min_spin.setValue(1)
+    check(slice(1, None))
+    tool.undo()
+    assert tool.y_min_spin.value() == 0
+    monkeypatch.setattr(tool, "_prompt_existing_output_imagetool", lambda: "new")
+    tool.param_plot._show_parameter_values()
+    new = manager._child_node(editor)._childtool_indices[-1]
+    assert new not in results
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision(new)), next(iter(results.values()))
+    )
+    check(slice(None))
+    tool.redo()
+    check(slice(1, None))
+    tool.undo()
+    controller = manager._workspace_controller
+    path = tmp_path / "rows.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    check(slice(None))
+    for uid, expected in results.items():
+        _check_export(manager, monkeypatch, uid, expected)
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
+def test_transpose_discards_accepted_fit(calculation):
+    manager, editor, results = calculation
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    tool._do_transpose()
+    assert not any(ds is not None for ds in tool._result_ds_full)
+    assert not graph.tool_result_revisions(editor)
+    for uid, expected in results.items():
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(graph.data(graph.current_revision(uid)), expected)
+
+
 @pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
 def test_reverting_gold_shift_keeps_followers_current(calculation, tmp_path):
     manager, editor, results = calculation
@@ -370,6 +485,64 @@ def test_reverting_gold_shift_keeps_followers_current(calculation, tmp_path):
     manager._node_for_target(follower).show()
     controller._drain_workspace_deferred_events()
     check_current()
+
+
+@pytest.mark.parametrize(
+    ("calculation", "missing"),
+    [
+        (GoldTool, GoldTool._PERSISTED_FIT_ALONG_VAR),
+        (GoldTool, GoldTool._PERSISTED_EDGE_CENTER_VAR),
+        (GoldTool, GoldTool._PERSISTED_EDGE_STDERR_VAR),
+        (Fit2DTool, Fit2DTool._PERSISTED_FIT_RESULT_VAR),
+    ],
+    indirect=["calculation"],
+)
+def test_recover_fit_and_keep_its_report(calculation, tmp_path, qtbot, missing):
+    manager, editor, results = calculation
+    controller = manager._workspace_controller
+    path = tmp_path / "fit.itws"
+    controller.saving._save_workspace_document(path)
+    first = _current_workspace_payload_path(path, f"0/childtools/{editor}")
+    tool = manager.get_childtool(editor)
+    if isinstance(tool, GoldTool):
+        tool.params_poly.widgets["Degree"].setValue(3)
+    else:
+        tool._set_current_index(1)
+        tool.domain_min_line.setValue(-0.5)
+        assert tool._run_fit()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+    controller.saving._save_workspace_document(path)
+    path = shutil.copyfile(path, tmp_path / "damaged.itws")
+    last = _current_workspace_payload_path(path, f"0/childtools/{editor}")
+    assert first != last
+    with h5py.File(path, "r+") as file:
+        del file[last][missing]
+        assert missing in file[first]
+        assert WorkspaceStore.read_generation(file).sequence == 1
+
+    def check():
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager.get_childtool(editor)
+        restored._flush_restore_work()
+        if isinstance(restored, GoldTool):
+            assert restored.result is not None
+            assert restored.params_poly.widgets["Degree"].value() == 2
+        else:
+            assert all(ds is not None for ds in restored._result_ds_full)
+        graph = manager._operations.graph
+        for uid, expected in results.items():
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(uid)), expected
+            )
+
+    check()
+    manager._mark_workspace_layout_dirty()
+    assert _request_workspace_save_and_wait(qtbot, manager)
+    _wait_for_workspace_cleanup(qtbot, controller)
+    assert [g.sequence for g in controller._workspace_store.generations()] == [1, 3]
+    check()
 
 
 @pytest.mark.parametrize("calculation", [MeshTool], indirect=True)

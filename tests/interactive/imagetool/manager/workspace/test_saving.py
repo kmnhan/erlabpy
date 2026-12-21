@@ -505,6 +505,51 @@ def test_manager_workspace_saves_added_time_for_all_node_kinds(
     )
 
 
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_migrate_singleton_attributes(manager_context, tmp_path, rewrite):
+    path = tmp_path / "singleton.itws"
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(5, 4), coords={"x": np.arange(5), "y": np.arange(4)}
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        _save_legacy_generation(manager, path)
+
+    # The released h5py writer stored actual scalars and vectors directly.
+    payload = _current_workspace_payload_path(path, "0")
+    with h5py.File(path, "r+") as file:
+        for name in (_persistence_constants.ITOOL_DATA_NAME, "x"):
+            attrs = file[payload][name].attrs
+            attrs["temperature"] = 3.25
+            attrs["offsets"] = np.array([3.25], dtype=np.float32)
+
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+
+        def reopen():
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            data = manager._node_for_target(0).current_public_data()
+            for var in (data, data.x):
+                assert np.isscalar(var.attrs["temperature"])
+                assert var.attrs["temperature"] == 3.25
+                np.testing.assert_array_equal(
+                    var.attrs["offsets"],
+                    np.array([3.25], dtype=np.float32),
+                    strict=True,
+                )
+            return data
+
+        original = reopen()
+        if rewrite:
+            manager._node_for_target(0).slicer_area.replace_source_data(
+                original.copy(deep=True)
+            )
+        controller.saving._save_workspace_document(path)
+        reopen()
+
+
 def test_manager_workspace_restores_hidden_ktool_added_coordinates_and_angle_scales(
     qtbot,
     tmp_path: pathlib.Path,

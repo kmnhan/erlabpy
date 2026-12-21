@@ -3525,6 +3525,7 @@ def _checkpoint_plan(data=None):
         "external-data",
         "name",
         "coordinates",
+        "missing-chunks",
         "chunks",
         "shape",
     ],
@@ -3585,6 +3586,8 @@ def test_incomplete_checkpoint_cannot_replace_recoverable_generation(tmp_path, d
                 group.attrs[
                     _persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR
                 ] = "{}"
+            elif damage == "missing-chunks":
+                del group.attrs["revision_chunks"]
             elif damage == "chunks":
                 group.attrs["revision_chunks"] = "[]"
             else:

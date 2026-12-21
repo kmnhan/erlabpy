@@ -197,6 +197,62 @@ def test_linked_conversion_preserves_history_on_reopen(
     )
 
 
+@pytest.mark.parametrize("auto", [False, True])
+def test_undo_restores_each_linked_work_function(
+    linked_conversion, monkeypatch, qtbot, auto, tmp_path
+):
+    manager, editor, output = linked_conversion
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    sibling = manager._operations.submit_tool_output(
+        editor, tool.Output.CONVERTED, None
+    )
+
+    def edit(dialog):
+        dialog._offset_spins["wf"].setValue(4.1)
+        dialog.accept()
+        return dialog.result()
+
+    _edit_linked_conversion(manager, output, monkeypatch, edit)
+    ids = (output, sibling)
+    for uid in ids:
+        manager._child_node(uid)._set_source_auto_update(auto)
+    qtbot.wait_until(lambda: not tool._history_write_pending)
+    original = {uid: graph.data(graph.current_revision(uid)) for uid in ids}
+    assert [d.kspace.analyzer_work_function for d in original.values()] == [4.1, 4.7]
+
+    def settle():
+        if auto:
+            qtbot.wait_until(lambda: all(not graph.is_stale(k) for k in ids))
+
+    tool._offset_spins["wf"].setValue(4.4)
+    tool._offset_spins["wf"].setValue(4.3)
+    settle()
+    manager.promote_child_imagetool(output)
+    tool.undo()
+    settle()
+    for uid in ids:
+        assert not graph.is_stale(uid)
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(uid)), original[uid]
+        )
+    tool.redo()
+    settle()
+    for uid in ids:
+        data = graph.data(graph.refresh(uid))
+        assert data.kspace.analyzer_work_function == 4.3
+    tool.undo()
+    controller = manager._workspace_controller
+    path = tmp_path / "undo.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    for uid in ids:
+        xr.testing.assert_identical(graph.data(graph.refresh(uid)), original[uid])
+
+
 def test_linked_conversion_undo_preserves_independent_axis_settings(
     linked_conversion, monkeypatch, qtbot
 ):
