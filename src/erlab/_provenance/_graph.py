@@ -895,14 +895,28 @@ class _Publication:
         pending = [(uid, display_only) for uid in changed]
         while pending:
             source, display = pending.pop()
+            # Only a previously recorded revision can match an operand of a
+            # stale follower. Do not walk its recipe on every new acquisition.
+            entry = self.entries.get(source)
+            reverted = (
+                entry is not None
+                and not entry.preview_unavailable
+                and (
+                    entry.revision_id in self.graph._revisions
+                    or (
+                        not display
+                        and entry.source_revision_id in self.graph._revisions
+                    )
+                    or any(key in self.graph._revisions for _, key in entry.outputs)
+                )
+            )
             for uid, roles in self.graph._followers.get(source, {}).items():
                 if uid in self.fresh or (display and "displayed" not in roles):
                     continue
                 if self.graph._entries[uid].auto:
                     self.auto.add(uid)
                 if uid in self.graph._stale:
-                    # A display or History edit can restore an earlier revision.
-                    if source in self.entries:
+                    if reverted:
                         self.recheck.add(uid)
                 elif uid not in self.stale:
                     self.stale.add(uid)
