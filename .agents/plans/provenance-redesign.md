@@ -3944,6 +3944,80 @@ an independent calculation. All comparisons matched. The repository's
 graph probe visited five entries and evaluated four operations at both
 1,000 and 10,000 entries.
 
+### 64. Enforcing graph ownership
+
+After a calculation, close its editor. The graph must still identify the
+accepted values, the inputs that produced them and the next calculation.
+History, export and saving read those records. A new fit can require a
+tool or a file. The graph must be able to say that the result needs that
+fit even when the editor is hidden.
+
+| Decision | Owner |
+| --- | --- |
+| Accepted operations, values and operands | Native graph |
+| Live input bindings, pending edits, their inverses and freshness | Native graph |
+| Unapplied controls, plots and ordering of Undo actions | Editor |
+| Window placement, scheduling, approval and installation | Manager |
+| Required physical variables and calculation layouts | Workspace store |
+
+#### Implementation sequence
+
+1. Reproduce the failures on `7da3c40d7` before changing production code.
+   Use the registered output workflows, actual fitting, Undo, Auto,
+   deferred restore, Copy Full Code and temporary workspaces. Count
+   visits to earlier operations on repeated input publication.
+2. Publish completed runs, output edits and invalidations explicitly.
+   Commit the inputs, settings and all arrays of a run before notifying
+   observers. Reject superseded work. Fit2D selects rows from accepted
+   fits without rerunning them. Undo restores the selected rows for all
+   parameter outputs. Transpose invalidates the discarded fits.
+3. Have the graph record the effective changes to each linked output.
+   Keep that record with the editor's existing history entry. Undo and
+   Redo change only those fields in the affected calculations, including
+   previously implicit settings. Preserve independent edits, pending
+   work, pins, filters and subsequent operations. A new or detached
+   output must not inherit another output's Undo action.
+4. Bind native tool inputs in the graph, including inputs of retained
+   results without an executable recipe. Compare the exact source or
+   displayed revision used by each slot. A reverted filter must restore
+   freshness across editors and followers without clearing any fits.
+   Preserve other reasons to refresh. Keep callbacks for released
+   extensions and support genuine Python calculations at their boundary.
+5. Stop ordinary invalidation at an already stale follower. Reconcile
+   the affected branch if an earlier revision, recipe or available
+   input returns. A newly allocated input cannot be an earlier operand.
+6. Record which variables an immutable workspace object requires before
+   writing it. Include fit reports and the calculation chunk layout of
+   each new checkpoint. Use one check for publication, recovery, reuse
+   and cleanup. Reuse verified objects on a display save. Confirmed
+   damage disqualifies a generation. An unexpected read error stops
+   cleanup. Preserve partial recovery through Save As.
+7. Decode attributes according to the writer of the object. Preserve
+   scalar and array shapes when opening, linking, comparing or rewriting
+   released scans. Import released checkpoints that predate calculation
+   layouts. Schema 8 needs no compatibility with earlier development
+   builds.
+
+#### Acceptance checks
+
+- Drive the same filter change and reversal through every registered
+  native output. Compare displayed values, accepted revisions, pending
+  calculations and status before and after saving. Check synchronous
+  observers, cancellation, rollback, promotion, duplication and closure.
+- Change a linked work function from independent values of 4.1 and
+  4.7 eV to 4.3 eV. Undo must recover both momentum grids with Auto on
+  or off. Test combined edits and intervening changes to other fields.
+- Select two of three fitted rows and undo the selection. Compare the
+  editor, new outputs, refreshed results and executed notebook code.
+- Remove a required fit variable or calculation layout in the newest
+  save. Open, change the layout, save, clean up and reopen. Verify the
+  last complete calculation and its numerical results.
+- Test both Qt bindings and run native workflows without Qt or the
+  Manager. Check the declared outputs against the tool registry.
+- Compare repeated input publication with `222d7ce0c` and `7da3c40d7`.
+  Repeat the section 60 visibility saves with 64, 384 and 1,536 inputs.
+  Measure migration, full saves, reopening and cleanup separately.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
