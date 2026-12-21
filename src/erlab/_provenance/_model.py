@@ -1129,6 +1129,14 @@ def _assignment_code(
 class ToolOutputEdit(typing.Protocol):
     """Change only the specified settings of a recorded operation or group."""
 
+    def history(
+        self,
+        before: tuple[ToolProvenanceOperation, ...],
+        after: tuple[ToolProvenanceOperation, ...],
+    ) -> Iterator[tuple[Hashable, ToolOutputEdit, ToolOutputEdit]]:
+        """Yield the key, previous value and new value of each edited setting."""
+        ...
+
     def apply(
         self, group: tuple[ToolProvenanceOperation, ...]
     ) -> tuple[ToolProvenanceOperation, ...]: ...

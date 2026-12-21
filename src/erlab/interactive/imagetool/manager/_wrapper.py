@@ -593,10 +593,7 @@ class _ManagedWindowNode(QtCore.QObject):
         else:
             with contextlib.suppress(Exception):
                 old.sigDataChanged.disconnect(self._handle_tool_data_changed)
-        with contextlib.suppress(Exception):
-            old._sigOutputSettingsChanged.disconnect(
-                self._handle_output_settings_changed
-            )
+        old._managed_output_edit = None
         with contextlib.suppress(Exception):
             old.sigProvenanceChanged.disconnect(self._handle_tool_provenance_changed)
         with contextlib.suppress(Exception):
@@ -752,7 +749,7 @@ class _ManagedWindowNode(QtCore.QObject):
             tool._managed_result_callback = self._handle_tool_data_changed
         else:
             tool.sigDataChanged.connect(self._handle_tool_data_changed)
-        tool._sigOutputSettingsChanged.connect(self._handle_output_settings_changed)
+        tool._managed_output_edit = self._handle_output_settings_changed
         tool.sigProvenanceChanged.connect(self._handle_tool_provenance_changed)
         tool._sigSourceRefreshAborted.connect(self._handle_tool_source_refresh_aborted)
         tool._sigInputStateChanged.connect(self._set_source_state)
@@ -3300,15 +3297,18 @@ class _ManagedWindowNode(QtCore.QObject):
                 installation=installation,
             )
 
-    @QtCore.Slot(str, object)
     def _handle_output_settings_changed(
         self, output_id: str, edit: ToolOutputEdit
     ) -> None:
         if self._suspend_descendant_signal_propagation:
             return
         graph = self.manager._operations.graph
-        if self.uid in graph:
-            graph.update_tool_output(graph.tool_output(self.uid, output_id), edit)
+        if self.uid in graph and (tool := self.tool_window) is not None:
+            graph.update_tool_output(
+                graph.tool_output(self.uid, output_id),
+                edit,
+                remember=tool._remember_output_changes,
+            )
         # Only a released output still bound to this callback needs host work.
         nodes = self.manager._tool_graph.nodes
         if any(

@@ -1757,6 +1757,82 @@ def test_conversion_edit_cannot_inject_an_unrelated_step(graph):
     assert not graph.is_stale("result")
 
 
+def test_output_history_targets_only_the_original_links(graph):
+    from erlab._provenance._graph import ToolOutput
+    from erlab._provenance._kspace_conversion import KspaceConversionEdit
+    from erlab._provenance._operations import RenameOperation
+
+    scan = _angle_scan()
+    graph.add_source("editor", scan)
+    link = graph.tool_output("editor", "converted")
+    for key in ("old", "detached", "closed"):
+        graph.submit_tool_output(key, link, ToolOutput(_conversion(scan)))
+    graph.replace("old", Recipe.bind(RenameOperation(name="view"), Follow("old")))
+    changes = graph.update_tool_output(
+        link, _change_conversion(_conversion(scan, 4.2, hv=62.0))
+    )
+    graph.remove_entry("closed")
+    graph.adopt_checkpoint("detached", "unrelated", scan)
+    graph.submit_tool_output("new", link, ToolOutput(_conversion(scan, 4.2, hv=62.0)))
+    # Leave a separate, pending resolution edit on both remaining conversions.
+    graph.update_tool_output(
+        link,
+        KspaceConversionEdit.capture(
+            _conversion(scan, dx=0.04), fields=("resolution",)
+        ),
+    )
+    redo = graph.revert_tool_edits(changes)
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("old")),
+        _converted(scan, _conversion(scan, dx=0.04)).rename("view"),
+    )
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("new")),
+        _converted(scan, _conversion(scan, 4.2, hv=62.0, dx=0.04)),
+    )
+    assert graph.current_revision("detached") == "unrelated"
+    graph.revert_tool_edits(redo)
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("old")),
+        _converted(scan, _conversion(scan, 4.2, hv=62.0, dx=0.04)).rename("view"),
+    )
+    assert not graph.is_stale("new")
+
+
+@pytest.mark.parametrize("independent", [4.5, 4.2, 4.7])
+def test_undo_preserves_a_later_change_to_one_of_two_settings(graph, independent):
+    from erlab._provenance._graph import ToolOutput
+    from erlab._provenance._kspace_conversion import KspaceConversionEdit
+
+    scan = _angle_scan()
+    graph.add_source("editor", scan)
+    link = graph.tool_output("editor", "converted")
+    graph.submit_tool_output("cut", link, ToolOutput(_conversion(scan)))
+    changes = graph.update_tool_output(
+        link, _change_conversion(_conversion(scan, 4.2, hv=62.0))
+    )
+    changes += graph.update_tool_output(
+        link, _change_conversion(_conversion(scan, 4.3, hv=62.0))
+    )
+    # A later change can select even the initial or an intermediate value.
+    graph.update_tool_output(
+        link,
+        KspaceConversionEdit.capture(
+            _conversion(scan, independent), fields=("kspace_work_function",)
+        ),
+    )
+    redo = graph.revert_tool_edits(changes)
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("cut")),
+        _converted(scan, _conversion(scan, independent)),
+    )
+    graph.revert_tool_edits(redo)
+    xr.testing.assert_identical(
+        graph.data(graph.refresh("cut")),
+        _converted(scan, _conversion(scan, independent, hv=62.0)),
+    )
+
+
 def test_reverting_output_edit_preserves_pending_execution_settings(graph):
     from erlab._provenance._operations import GoldCorrectionOperation
     from erlab._provenance._operations._analysis import GoldShiftEdit
@@ -1779,8 +1855,8 @@ def test_reverting_output_edit_preserves_pending_execution_settings(graph):
     graph.set_recipe("corrected", pending)
     assert graph.is_stale("corrected")
 
-    graph.update_tool_output(binding, GoldShiftEdit(False))
-    graph.update_tool_output(binding, GoldShiftEdit(True))
+    changes = graph.update_tool_output(binding, GoldShiftEdit(False))
+    graph.revert_tool_edits(changes)
     assert graph.entry("corrected").recipe == pending
     assert graph.is_stale("corrected")
 

@@ -857,7 +857,7 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(qtbot, gold) -> None:
     # Neither a display toggle nor a change of correction grid should fit again.
     updates = []
     win.sigDataChanged.connect(lambda: updates.append("fit"))
-    win._sigOutputSettingsChanged.connect(lambda name, _: updates.append(name))
+    win._managed_output_edit = lambda name, _: updates.append(name)
     win.params_poly.widgets["Residuals"].click()
     win.params_poly.widgets["Corrected"].click()
     assert not updates

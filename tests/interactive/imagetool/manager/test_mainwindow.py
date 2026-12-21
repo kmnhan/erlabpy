@@ -12086,12 +12086,15 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
             return original_converted_output()
 
         monkeypatch.setattr(child, "_converted_output", _counting_converted_output)
-        notifications = []
-        child._sigOutputSettingsChanged.connect(
-            lambda name, _: notifications.append(name)
-        )
-
         graph = manager._operations.graph
+        publish = graph.update_tool_output
+        notifications = []
+
+        def count_edits(binding, edit, **kwargs):
+            notifications.append(binding.view_id)
+            return publish(binding, edit, **kwargs)
+
+        monkeypatch.setattr(graph, "update_tool_output", count_edits)
         angle_revision = graph.current_revision(child_uid)
         converted_revision = graph.current_revision(output_uid)
         delta_spin = child._offset_spins["delta"]

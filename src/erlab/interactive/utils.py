@@ -39,6 +39,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 import numpy.typing as npt
+import pydantic
 import pydantic_core
 import pyqtgraph as pg
 import xarray as xr
@@ -96,7 +97,6 @@ from erlab.utils._code import (
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Iterator
 
-    import pydantic
     import pyperclip
     import qtawesome
     import varname
@@ -107,7 +107,7 @@ if typing.TYPE_CHECKING:
         CodeTrustEntrySource,
         CodeTrustManifest,
     )
-    from erlab._provenance._graph import EvaluatedPreview
+    from erlab._provenance._graph import EvaluatedPreview, ToolOutputChange
     from erlab._provenance._model import (
         ScriptInput,
         ToolOutputEdit,
@@ -3314,6 +3314,12 @@ class ROIControls(ParameterGroup):
 M = typing.TypeVar("M", bound="pydantic.BaseModel")
 
 
+class _OutputEditState(pydantic.BaseModel):
+    """Undo information belongs to this transition, never to a saved tool."""
+
+    _output_changes: tuple[ToolOutputChange, ...] = pydantic.PrivateAttr(default=())
+
+
 def _validate_script_identifier(value: typing.Any, *, field_name: str) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{field_name} must be a string")
@@ -3665,7 +3671,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     sigStateChanged = QtCore.Signal()  #: :meta private:
     sigDataChanged = QtCore.Signal()  #: :meta private:
     sigProvenanceChanged = QtCore.Signal()  #: :meta private:
-    _sigOutputSettingsChanged = QtCore.Signal(str, object)  #: :meta private:
     _sigSourceRefreshAborted = QtCore.Signal(bool)  #: :meta private:
     _sigInputStateChanged = QtCore.Signal(str)  #: :meta private:
 
@@ -3767,6 +3772,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self._managed_result_callback: Callable[[_ToolPreview | None], None] | None = (
             None
         )
+        self._managed_output_edit: Callable[[str, ToolOutputEdit], None] | None = None
+        self._pending_output_changes: list[ToolOutputChange] = []
         self._managed_source_update_dialog: Callable[..., int] | None = None
         self._managed_secondary_window_callback: (
             Callable[[QtWidgets.QWidget], None] | None
@@ -3839,11 +3846,35 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     @property
     def _history_state(self) -> M:
-        return self.tool_status
+        state = self.tool_status
+        if isinstance(state, _OutputEditState):
+            state._output_changes = tuple(self._pending_output_changes)
+        return state
 
     @_history_state.setter
     def _history_state(self, state: M) -> None:
+        self._restore_history_state(state)
+
+    def _restore_history_state(self, state: M) -> None:
+        """Apply an explicit Undo or Redo. Loading tool_status alone is passive."""
         self.tool_status = state
+
+    def _remember_output_changes(self, changes: tuple[ToolOutputChange, ...]) -> None:
+        if self._write_history:
+            self._pending_output_changes.extend(changes)
+            self._record_state_change()
+
+    def _reset_history_stack(self) -> None:
+        self._pending_output_changes.clear()
+        super()._reset_history_stack()
+
+    @staticmethod
+    def _history_state_equal(left: M | None, right: M | None) -> bool:
+        # A control can return to its initial value within one edit while
+        # changing a view that had a different setting.
+        if isinstance(right, _OutputEditState) and right._output_changes:
+            return False
+        return StatefulWindow._history_state_equal(left, right)
 
     def _register_plot_appearance(self, plot_id: str, target: object) -> None:
         """Register a colorbar or histogram under a stable semantic plot ID."""
@@ -3858,11 +3889,20 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     @typing.final
     @contextlib.contextmanager
-    def _history_transition(self, target_state: M):
+    def _history_transition(self, target_state: M, *, undo: bool):
         with self._coalesce_provenance_changes():
             if self._history_transition_affects_provenance(target_state):
                 self._notify_provenance_changed()
-            with super()._history_transition(target_state):
+            with super()._history_transition(target_state, undo=undo):
+                edited = self._prev_states[-1] if undo else target_state
+                if isinstance(edited, _OutputEditState) and edited._output_changes:
+                    manager, uid = self._managed_output_imagetool_parent()
+                    if manager is not None and uid is not None:
+                        edited._output_changes = (
+                            manager._operations.graph.revert_tool_edits(
+                                edited._output_changes
+                            )
+                        )
                 yield
 
     @typing.final
@@ -3938,6 +3978,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         timing_enabled = _manager_perf_timing_enabled()
         start_time = time.perf_counter() if timing_enabled else 0.0
         appended = super()._flush_pending_history_write()
+        self._pending_output_changes.clear()
         if timing_enabled:
             logger.debug(
                 "ToolWindow history flush %s for %s in %.1f ms",
@@ -3955,7 +3996,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         with self._coalesce_provenance_changes():
             if not self._PROVENANCE_IS_MODEL_OWNED:
                 self._notify_provenance_changed()
+            self._flush_pending_history_changes()
+            previous = self._prev_states[-1] if self._prev_states else None
             self._replace_recorded_state()
+            if isinstance(previous, _OutputEditState):
+                current = typing.cast("_OutputEditState", self._prev_states[-1])
+                current._output_changes = previous._output_changes
 
     def _status_assignment_affects_provenance(self, target_state: M) -> bool:
         """Return whether applying a complete state changes provenance output."""
@@ -4709,8 +4755,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if self._restoring_from_dataset or self._flushing_restore_work:
             return
         output_id, _ = self._image_output_definition(output_id)
-        if not self._source_refreshing:
-            self._sigOutputSettingsChanged.emit(output_id, edit)
+        if not self._source_refreshing and self._managed_output_edit is not None:
+            self._managed_output_edit(output_id, edit)
         self.sigStateChanged.emit()
         self.sigInfoChanged.emit()
 

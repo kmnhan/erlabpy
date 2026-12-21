@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import typing
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
 
@@ -1731,6 +1731,15 @@ class GoldShiftEdit:
     """Change the output grid without changing the accepted edge model."""
 
     shift_coords: bool
+
+    def history(
+        self,
+        before: tuple[ToolProvenanceOperation, ...],
+        after: tuple[ToolProvenanceOperation, ...],
+    ) -> Iterator[tuple[str, GoldShiftEdit, GoldShiftEdit]]:
+        previous = typing.cast("GoldCorrectionOperation", before[0]).shift_coords
+        if previous != self.shift_coords:
+            yield "shift_coords", GoldShiftEdit(previous), self
 
     def apply(
         self, group: tuple[ToolProvenanceOperation, ...]

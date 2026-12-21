@@ -88,6 +88,17 @@ class ToolOutput:
 
 
 @dataclass(frozen=True)
+class ToolOutputChange:
+    """The effective fields changed in a single view. No arrays or recipes."""
+
+    entry_id: str
+    binding: Follow
+    setting: Hashable
+    before: ToolOutputEdit
+    after: ToolOutputEdit
+
+
+@dataclass(frozen=True)
 class DisplayFilter:
     """The operation, dimension order and settings used to calculate a filter."""
 
@@ -3623,19 +3634,32 @@ class ProvenanceGraph:
             replace_existing=replace_existing,
         )
 
-    def update_tool_output(self, binding: Follow, edit: ToolOutputEdit) -> None:
+    def update_tool_output(
+        self,
+        binding: Follow,
+        edit: ToolOutputEdit,
+        *,
+        remember: Callable[[tuple[ToolOutputChange, ...]], None] | None = None,
+    ) -> tuple[ToolOutputChange, ...]:
         """Apply an explicit edit to each linked view's own pending calculation."""
         if binding.view_id is None:
             raise ValueError("An editable tool output needs a view binding")
 
+        changes = []
+
         def apply_edit(
-            _binding: Follow, steps: tuple[Recipe, ...]
+            link: Follow, steps: tuple[Recipe, ...]
         ) -> tuple[tuple[ToolProvenanceOperation, ...], Recipe]:
             # The recorded operation decides which settings a tool can change.
             if type(edit) is not steps[-1]._captured.operation.tool_edit_type():
                 raise TypeError("Unsupported edit for the recorded operation")
-            view = ToolOutput(edit.apply(tuple(item.operation for item in steps)))
-            return view.operations, steps[0]
+            before = tuple(item.operation for item in steps)
+            after = ToolOutput(edit.apply(before)).operations
+            changes.extend(
+                ToolOutputChange(uid, link, setting, old, new)
+                for setting, old, new in edit.history(before, after)
+            )
+            return after, steps[0]
 
         generation = self._write_generation()
         update = _Publication(self)
@@ -3643,8 +3667,60 @@ class ProvenanceGraph:
             self._stage_tool_output(update, uid, (binding,), apply_edit)
         if self._generation != generation:
             raise _SupersededEvaluation("The calculation changed during the edit")
+        effective = tuple(
+            change for change in changes if change.entry_id in update.entries
+        )
+        if effective:
+            update.commit(None if remember is None else lambda: remember(effective))
+        return effective
+
+    def revert_tool_edits(
+        self, changes: Sequence[ToolOutputChange]
+    ) -> tuple[ToolOutputChange, ...]:
+        """Undo one action and return only the changes that Redo can reverse."""
+        from erlab._provenance._model import strip_operation_groups
+
+        generation = self._write_generation()
+        applied: list[ToolOutputChange] = []
+        pending: dict[str, dict[Follow, list[ToolOutputChange]]] = {}
+        for item in reversed(changes):
+            if item.entry_id in self._entries:
+                pending.setdefault(item.entry_id, {}).setdefault(
+                    item.binding, []
+                ).append(item)
+
+        def restore(
+            link: Follow, steps: tuple[Recipe, ...]
+        ) -> tuple[tuple[ToolProvenanceOperation, ...], Recipe]:
+            operations = tuple(item.operation for item in steps)
+            superseded = set()
+            for change in edits[link]:
+                if (
+                    change.setting in superseded
+                    or type(change.after) is not operations[-1].tool_edit_type()
+                ):
+                    continue
+                # A later edit can match an intermediate value of a spin box.
+                # Skip the entire earlier sequence for that setting.
+                if _setting_key(
+                    strip_operation_groups(change.after.apply(operations))
+                ) != _setting_key(strip_operation_groups(operations)):
+                    superseded.add(change.setting)
+                    continue
+                operations = ToolOutput(change.before.apply(operations)).operations
+                applied.append(
+                    replace(change, before=change.after, after=change.before)
+                )
+            return operations, steps[0]
+
+        update = _Publication(self)
+        for uid, edits in pending.items():
+            self._stage_tool_output(update, uid, edits, restore)
+        if self._generation != generation:
+            raise _SupersededEvaluation("The calculation changed during the edit")
         if update.entries:
             update.commit()
+        return tuple(item for item in applied if item.entry_id in update.entries)
 
     def _stage_tool_output(
         self,

@@ -427,7 +427,7 @@ class KspaceTool(KspaceToolGUI):
     def preview_imageitem(self) -> pg.ImageItem:
         return self.images[1]
 
-    class StateModel(pydantic.BaseModel):
+    class StateModel(erlab.interactive.utils._OutputEditState):
         data_name: str
         center: float
         width: int
@@ -611,21 +611,6 @@ class KspaceTool(KspaceToolGUI):
             self._sync_aspect_lock()
         self._commit_conversion(previous=previous)
         self.update()
-
-    @property
-    def _history_state(self) -> StateModel:
-        return self.tool_status
-
-    @_history_state.setter
-    def _history_state(self, state: StateModel) -> None:
-        # Undo and Redo are explicit edits. Restoring tool_status alone is passive.
-        previous = self._copy_operations()
-        offsets = self._normal_emission_offset_values.copy()
-        self.tool_status = state
-        self._commit_conversion(
-            previous=previous,
-            keep_offsets=offsets == self._normal_emission_offset_values,
-        )
 
     @property
     def tool_status(self) -> StateModel:
@@ -1623,7 +1608,6 @@ class KspaceTool(KspaceToolGUI):
         previous: tuple[ToolProvenanceOperation, ...] = (),
         axis: str | None = None,
         limit: int | None = None,
-        keep_offsets: bool = False,
     ) -> None:
         edit = _kspace_conversion.KspaceConversionEdit.capture(
             self._copy_operations(),
@@ -1631,7 +1615,6 @@ class KspaceTool(KspaceToolGUI):
             previous=previous,
             axis=axis,
             limit=limit,
-            keep_offsets=keep_offsets,
         )
         if edit.changes:
             self._notify_output_settings_changed(self.Output.CONVERTED, edit)

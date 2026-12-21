@@ -330,6 +330,21 @@ def test_linked_scale_keeps_independent_calibration(
     tool.redo()
     check_calibration()
 
+    def adjust_normal(dialog):
+        dialog._normal_emission_spins["alpha"].setValue(2.0)
+        dialog.accept()
+        return dialog.result()
+
+    _edit_linked_conversion(manager, output, monkeypatch, adjust_normal)
+    calibrated = graph.data(graph.current_revision(output))
+    assert calibrated.attrs["xi_offset"] != before.attrs["xi_offset"]
+    tool.undo()
+    reverted = graph.data(graph.refresh(output))
+    assert reverted.attrs.get("alpha_scale", 1.0) == 1.0
+    assert reverted.attrs["xi_offset"] == pytest.approx(calibrated.attrs["xi_offset"])
+    tool.redo()
+    xr.testing.assert_allclose(graph.data(graph.refresh(output)), calibrated)
+
 
 def test_linked_conversion_immediate_save_preserves_pending_edit(
     linked_conversion, tmp_path

@@ -29,7 +29,7 @@ from erlab.accessors.kspace import IncompleteDataError
 from erlab.constants import AxesConfiguration
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Mapping, Sequence
+    from collections.abc import Collection, Hashable, Iterator, Mapping, Sequence
 
     import xarray as xr
 
@@ -441,6 +441,26 @@ def _conversion_settings(
     return settings
 
 
+def _grid_changes(
+    key: str, before: typing.Any, after: typing.Any
+) -> Iterator[tuple[str, int | None]]:
+    # A group toggle or a change of axes replaces the whole grid.
+    if (
+        key not in {"bounds", "resolution"}
+        or not before
+        or not after
+        or before.keys() != after.keys()
+    ):
+        return
+    for axis, value in after.items():
+        if key == "bounds":
+            for index in (0, 1):
+                if before[axis][index] != value[index]:
+                    yield axis, index
+        elif before[axis] != value:
+            yield axis, None
+
+
 @dataclass(frozen=True)
 class KspaceConversionEdit:
     """Values of the controls that changed during one explicit edit."""
@@ -458,7 +478,6 @@ class KspaceConversionEdit:
         previous: tuple[ToolProvenanceOperation, ...] = (),
         axis: str | None = None,
         limit: int | None = None,
-        keep_offsets: bool = False,
     ) -> KspaceConversionEdit:
         current = _conversion_settings(steps)
         grid = [] if axis is None else [(axis, limit)]
@@ -467,26 +486,35 @@ class KspaceConversionEdit:
             fields = {
                 k for k in old.keys() | current.keys() if old.get(k) != current.get(k)
             }
-            # Undoing a scale edit also changes the raw angles in the GUI.
-            # Only a change to the alignment can replace those of a linked scan.
-            if keep_offsets:
-                for name in ("alpha", "beta"):
-                    if f"{name}_scale" in fields:
-                        fields.discard(name)
-            # Undo can combine edits to several controls. A group toggle or
-            # a change of axes replaces that grid in full.
-            for key in ("bounds", "resolution"):
-                before, after = old.get(key), current.get(key)
-                if not before or not after or before.keys() != after.keys():
-                    continue
-                for name, value in after.items():
-                    if key == "bounds":
-                        grid.extend(
-                            (name, i) for i in (0, 1) if before[name][i] != value[i]
-                        )
-                    elif before[name] != value:
-                        grid.append((name, None))
+            for key in fields:
+                grid.extend(_grid_changes(key, old.get(key), current.get(key)))
         return cls({key: current.get(key) for key in fields}, tuple(grid))
+
+    def history(
+        self,
+        before: tuple[ToolProvenanceOperation, ...],
+        after: tuple[ToolProvenanceOperation, ...],
+    ) -> Iterator[tuple[Hashable, KspaceConversionEdit, KspaceConversionEdit]]:
+        old, new = _conversion_settings(before), _conversion_settings(after)
+        # A scale edit also changes raw angles. Recalculate those angles
+        # from the current calibration when replaying the scale edit.
+        for key in self.changes:
+            first, last = old.get(key), new.get(key)
+            if first == last:
+                continue
+            grid = tuple(_grid_changes(key, first, last))
+            if not grid:
+                yield (
+                    key,
+                    KspaceConversionEdit({key: first}),
+                    KspaceConversionEdit({key: last}),
+                )
+            for cell in grid:
+                yield (
+                    (key, cell),
+                    KspaceConversionEdit({key: first}, (cell,)),
+                    KspaceConversionEdit({key: last}, (cell,)),
+                )
 
     def apply(
         self, group: tuple[ToolProvenanceOperation, ...]

@@ -278,7 +278,7 @@ class _GoldSplineState(_GoldStateBase):
     shift_coords: bool = pydantic.Field(default=True, alias="Shift coords")
 
 
-class _GoldToolState(pydantic.BaseModel):
+class _GoldToolState(erlab.interactive.utils._OutputEditState):
     model_config = pydantic.ConfigDict(extra="ignore")
 
     schema_version: int = _GOLDTOOL_STATE_SCHEMA_VERSION
@@ -779,21 +779,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 status.fit_snapshot, key=self._PERSISTED_FIT_SNAPSHOT_KEY
             )
 
-    @property
-    def _history_state(self) -> StateModel:
-        return self.tool_status
-
-    @_history_state.setter
-    def _history_state(self, state: StateModel) -> None:
+    def _restore_history_state(self, state: StateModel) -> None:
         model = self._model_data
-        shift = self._last_shift_coords
         self.tool_status = state
         if self._model_data is not model:
             self._notify_data_changed()
-        if shift is not None and self._last_shift_coords not in (None, shift):
-            self._notify_output_settings_changed(
-                self.Output.CORRECTED, GoldShiftEdit(self._last_shift_coords)
-            )
 
     @property
     def tool_data(self) -> xr.DataArray:

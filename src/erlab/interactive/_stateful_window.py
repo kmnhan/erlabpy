@@ -111,7 +111,7 @@ class StatefulWindow(QtWidgets.QMainWindow, typing.Generic[M]):
         return contextlib.nullcontext()
 
     @contextlib.contextmanager
-    def _history_transition(self, target_state: M) -> Iterator[None]:
+    def _history_transition(self, target_state: M, *, undo: bool) -> Iterator[None]:
         """Apply one history transition inside the host's mutation boundary."""
         with self._history_suppressed():
             yield
@@ -188,7 +188,7 @@ class StatefulWindow(QtWidgets.QMainWindow, typing.Generic[M]):
         self._flush_pending_history_changes()
         if not self.undoable:
             return
-        with self._history_transition(self._prev_states[-2]):
+        with self._history_transition(self._prev_states[-2], undo=True):
             self._undo_recorded_state()
         self._update_history_actions()
 
@@ -203,7 +203,7 @@ class StatefulWindow(QtWidgets.QMainWindow, typing.Generic[M]):
         self._flush_pending_history_changes()
         if not self.redoable:
             return
-        with self._history_transition(self._next_states[-1]):
+        with self._history_transition(self._next_states[-1], undo=False):
             self._redo_recorded_state()
         self._update_history_actions()
 
