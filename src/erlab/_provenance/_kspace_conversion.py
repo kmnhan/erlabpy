@@ -441,24 +441,34 @@ def _conversion_settings(
     return settings
 
 
+_GridEdit: typing.TypeAlias = tuple[str, str, int | None]
+
+
 def _grid_changes(
-    key: str, before: typing.Any, after: typing.Any
-) -> Iterator[tuple[str, int | None]]:
-    # A group toggle or a change of axes replaces the whole grid.
-    if (
-        key not in {"bounds", "resolution"}
-        or not before
-        or not after
-        or before.keys() != after.keys()
-    ):
+    key: str, before: typing.Any, after: typing.Any, *, replace_axes: bool = False
+) -> Iterator[_GridEdit]:
+    if key not in {"bounds", "resolution"}:
         return
-    for axis, value in after.items():
-        if key == "bounds":
+    before, after = before or {}, after or {}
+    # A configuration change can replace the whole grid. Undo still needs
+    # to remember which axes had automatic bounds or sampling.
+    if replace_axes and before.keys() != after.keys():
+        return
+    for axis in sorted(before.keys() | after.keys()):
+        if axis not in before or axis not in after:
+            yield key, axis, None
+        elif key == "bounds":
             for index in (0, 1):
-                if before[axis][index] != value[index]:
-                    yield axis, index
-        elif before[axis] != value:
-            yield axis, None
+                if before[axis][index] != after[axis][index]:
+                    yield key, axis, index
+        elif before[axis] != after[axis]:
+            yield key, axis, None
+
+
+def _angle_at_scale(angle: float, scale: float, target: float) -> float:
+    # Changing scale preserves the calibrated angle. Remove roundoff in
+    # the product before dividing again, including when Undo restores 1.
+    return angle if scale == target else round(angle * scale, 12) / target
 
 
 @dataclass(frozen=True)
@@ -466,8 +476,12 @@ class KspaceConversionEdit:
     """Values of the controls that changed during one explicit edit."""
 
     changes: Mapping[str, typing.Any]
-    # A resolution has one value per axis. Bounds have a lower and upper limit.
-    grid_edits: tuple[tuple[str, int | None], ...] = ()
+    # Each change affects a whole axis or one of its two limits.
+    grid_edits: tuple[_GridEdit, ...] = ()
+    # Undo keeps the raw angle at its recorded scale and the position of
+    # a removed setup step relative to the steps that follow it.
+    angle: tuple[float, float] | None = None
+    following: tuple[str, ...] = ()
 
     @classmethod
     def capture(
@@ -480,15 +494,35 @@ class KspaceConversionEdit:
         limit: int | None = None,
     ) -> KspaceConversionEdit:
         current = _conversion_settings(steps)
-        grid = [] if axis is None else [(axis, limit)]
+        grid = [] if axis is None else [(key, axis, limit) for key in fields]
         if previous:
             old = _conversion_settings(previous)
             fields = {
                 k for k in old.keys() | current.keys() if old.get(k) != current.get(k)
             }
             for key in fields:
-                grid.extend(_grid_changes(key, old.get(key), current.get(key)))
+                grid.extend(
+                    _grid_changes(
+                        key, old.get(key), current.get(key), replace_axes=True
+                    )
+                )
         return cls({key: current.get(key) for key in fields}, tuple(grid))
+
+    @classmethod
+    def _recorded_setting(
+        cls,
+        key: str,
+        values: Mapping[str, typing.Any],
+        steps: tuple[ToolProvenanceOperation, ...],
+    ) -> KspaceConversionEdit:
+        changes = {key: values.get(key)}
+        axis = key.removesuffix("_scale")
+        if axis in {"alpha", "beta"}:
+            return cls(changes, angle=(values[axis], values[axis + "_scale"] or 1.0))
+        order = tuple(_conversion_step_key(step) for step in steps)
+        if key in order and key != "assign_attrs":
+            return cls(changes, following=order[order.index(key) + 1 :])
+        return cls(changes)
 
     def history(
         self,
@@ -496,25 +530,48 @@ class KspaceConversionEdit:
         after: tuple[ToolProvenanceOperation, ...],
     ) -> Iterator[tuple[Hashable, KspaceConversionEdit, KspaceConversionEdit]]:
         old, new = _conversion_settings(before), _conversion_settings(after)
-        # A scale edit also changes raw angles. Recalculate those angles
-        # from the current calibration when replaying the scale edit.
         for key in self.changes:
-            first, last = old.get(key), new.get(key)
+            if key in {"alpha", "beta"}:
+                # Equal raw angles can give different normal emission offsets.
+                first = old[key] * (old[key + "_scale"] or 1.0)
+                last = new[key] * (new[key + "_scale"] or 1.0)
+            else:
+                first, last = old.get(key), new.get(key)
             if first == last:
                 continue
             grid = tuple(_grid_changes(key, first, last))
             if not grid:
                 yield (
                     key,
-                    KspaceConversionEdit({key: first}),
-                    KspaceConversionEdit({key: last}),
+                    self._recorded_setting(key, old, before),
+                    self._recorded_setting(key, new, after),
                 )
             for cell in grid:
                 yield (
-                    (key, cell),
+                    cell,
                     KspaceConversionEdit({key: first}, (cell,)),
                     KspaceConversionEdit({key: last}, (cell,)),
                 )
+
+    def _update_angles(
+        self, step: KspaceSetNormalOperation, updates: dict[str, typing.Any]
+    ) -> None:
+        for name in ("alpha", "beta"):
+            scale = f"{name}_scale"
+            current = getattr(step, scale) or 1.0
+            if name in updates:
+                if self.angle is not None:
+                    updates[name] = _angle_at_scale(*self.angle, current)
+            elif scale in updates:
+                raw = getattr(step, name)
+                # Restore the exact raw angle unless the user has independently
+                # adjusted the normal since this edit.
+                if self.angle is not None and raw == _angle_at_scale(
+                    *self.angle, current
+                ):
+                    updates[name] = self.angle[0]
+                else:
+                    updates[name] = _angle_at_scale(raw, current, updates[scale] or 1.0)
 
     def apply(
         self, group: tuple[ToolProvenanceOperation, ...]
@@ -523,9 +580,11 @@ class KspaceConversionEdit:
             raise ValueError("The output has no editable momentum conversion")
         values = _conversion_settings(group)
         grid: dict[str, dict[str, typing.Any]] = {}
-        for axis, limit in self.grid_edits:
-            key = "resolution" if limit is None else "bounds"
+        for key, axis, limit in self.grid_edits:
             edited = grid.setdefault(key, dict(values[key] or {}))
+            if axis not in (self.changes[key] or {}):
+                edited.pop(axis, None)
+                continue
             value = self.changes[key][axis]
             if limit is not None and axis in edited:
                 pair = list(edited[axis])
@@ -533,7 +592,8 @@ class KspaceConversionEdit:
                 value = tuple(pair)
             edited[axis] = value
         values.update(self.changes)
-        values.update(grid)
+        for key, edited in grid.items():
+            values[key] = edited or None
         # Moving a coordinate assignment past set_normal changes the offsets.
         # Only a newly explicit setting needs a position in the recorded order.
         order = [_conversion_step_key(step) for step in group]
@@ -553,7 +613,14 @@ class KspaceConversionEdit:
             ):
                 raise ValueError("Invalid momentum conversion edit")
             if key not in order:
-                index = next(j for j, name in enumerate(order) if name not in setup[:i])
+                if self.following:
+                    index = next(
+                        j for j, name in enumerate(order) if name in self.following
+                    )
+                else:
+                    index = next(
+                        j for j, name in enumerate(order) if name not in setup[:i]
+                    )
                 order.insert(index, key)
 
         for step in group:
@@ -564,15 +631,7 @@ class KspaceConversionEdit:
                     if key in type(step).model_fields and key not in {"group", "op"}
                 }
                 if isinstance(step, KspaceSetNormalOperation):
-                    # KspaceTool holds offsets fixed when changing the scale.
-                    # Express each output's normal emission in its new raw angles.
-                    for name in ("alpha", "beta"):
-                        scale = f"{name}_scale"
-                        if scale in updates and name not in updates:
-                            angle = getattr(step, name) * (getattr(step, scale) or 1.0)
-                            # Remove floating point error in the product before
-                            # dividing again, including when Undo restores 1.
-                            updates[name] = round(angle, 12) / (updates[scale] or 1.0)
+                    self._update_angles(step, updates)
                 values[step.op] = type(step).model_validate(step.model_dump() | updates)
         operations = [values[key] for key in order if values[key] is not None]
         if not _complete_kspace_conversion_group(operations):

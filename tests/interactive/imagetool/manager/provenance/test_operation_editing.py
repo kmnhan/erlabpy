@@ -295,6 +295,38 @@ def test_linked_conversion_undo_preserves_independent_axis_settings(
     check_edit()
 
 
+def test_undo_custom_sampling_keeps_an_independent_axis(
+    linked_conversion, monkeypatch, qtbot
+):
+    manager, editor, output = linked_conversion
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    initial = graph.data(graph.current_revision(output))
+    assert not tool.resolution_supergroup.isChecked()
+    qtbot.wait_until(lambda: not tool._history_write_pending)
+    tool.resolution_supergroup.setChecked(True)
+    tool._resolution_spins["kx"].setValue(0.02)
+    graph.refresh(output)
+    qtbot.wait_until(lambda: not tool._history_write_pending)
+
+    def edit(dialog):
+        dialog._resolution_spins["ky"].setValue(0.04)
+        dialog.accept()
+        return dialog.result()
+
+    _edit_linked_conversion(manager, output, monkeypatch, edit)
+    edited = graph.data(graph.current_revision(output))
+    tool.undo()
+    restored = graph.data(graph.refresh(output))
+    xr.testing.assert_identical(restored.kx, initial.kx)
+    xr.testing.assert_identical(restored.ky, edited.ky)
+    assert graph.revision(
+        graph.current_revision(output)
+    ).producer.operation.resolution == {"ky": 0.04}
+    tool.redo()
+    xr.testing.assert_identical(graph.data(graph.refresh(output)), edited)
+
+
 def test_linked_scale_keeps_independent_calibration(
     linked_conversion, monkeypatch, qtbot
 ):

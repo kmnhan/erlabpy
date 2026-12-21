@@ -1796,6 +1796,55 @@ def test_grid_edit_keeps_the_recorded_order_of_angle_calibration(graph):
     expected = _converted(scan, (normal, xi, edited[-1]))
     xr.testing.assert_identical(graph.data(graph.refresh("view")), expected)
 
+    changes = graph.update_tool_output(
+        binding, KspaceConversionEdit.capture(edited, fields=("coord:xi",))
+    )
+    without_xi = graph.data(graph.refresh("view"))
+    redo = graph.revert_tool_edits(changes)
+    xr.testing.assert_identical(graph.data(graph.refresh("view")), expected)
+    graph.revert_tool_edits(redo)
+    xr.testing.assert_identical(graph.data(graph.refresh("view")), without_xi)
+
+
+@pytest.mark.parametrize(
+    ("fields", "angle", "offset"),
+    [
+        (("alpha", "alpha_scale"), 2.2, -2.75),
+        (("alpha_scale", "alpha"), 2.2, -2.75),
+        (("alpha", "alpha_scale"), 1.5, -1.875),
+        (("alpha_scale",), 2.2, -1.68),
+    ],
+)
+def test_conversion_undo_restores_the_exact_normal_and_scale(
+    graph, fields, angle, offset
+):
+    from erlab._provenance._graph import ToolOutput
+    from erlab._provenance._kspace_conversion import (
+        KspaceConversionEdit,
+        stamp_kspace_conversion_groups,
+    )
+    from erlab._provenance._model import strip_operation_groups
+
+    scan = _angle_scan()
+    normal, convert = strip_operation_groups(_conversion(scan))
+
+    def calibration(angle, scale):
+        step = normal.model_copy(update={"alpha": angle, "alpha_scale": scale})
+        return stamp_kspace_conversion_groups((step, convert))
+
+    graph.add_source("editor", scan)
+    link = graph.tool_output("editor", "converted")
+    graph.submit_tool_output("view", link, ToolOutput(calibration(1.5, 1.12)))
+    before = graph.data(graph.current_revision("view"))
+    edit = KspaceConversionEdit.capture(calibration(angle, 1.25), fields=fields)
+    changes = graph.update_tool_output(link, edit)
+    after = graph.data(graph.refresh("view"))
+    assert after.attrs["xi_offset"] == pytest.approx(offset)
+    redo = graph.revert_tool_edits(changes)
+    xr.testing.assert_identical(graph.data(graph.refresh("view")), before)
+    graph.revert_tool_edits(redo)
+    xr.testing.assert_identical(graph.data(graph.refresh("view")), after)
+
 
 def test_edit_one_momentum_axis_preserves_automatic_sampling():
     from erlab._provenance._kspace_conversion import KspaceConversionEdit
