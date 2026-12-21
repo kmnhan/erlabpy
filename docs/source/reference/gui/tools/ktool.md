@@ -92,6 +92,11 @@ high symmetry points on momentum-momentum or momentum-`kz` previews, adjust colo
 and optionally preview n-fold symmetrized constant energy contours for maps.
 Brillouin-zone and symmetry previews are disabled for angle-energy cuts.
 
+The Brillouin zone {guilabel}`angle` rotates the reciprocal lattice about $k_z$.
+A positive angle turns $+k_x$ toward $+k_y$. On photon energy scans, the horizontal
+axis follows the displayed momentum ($k_x$ or $k_y$) and the vertical axis stays
+along $+k_z$. The angle changes only the overlay.
+
 :::{note}
 
 The symmetrization preview uses the same rotational averaging as

@@ -393,28 +393,31 @@ def get_2d_vertices(
 
 def _plane_frame(
     n: npt.NDArray[np.floating],
+    plane_x: npt.ArrayLike | None = None,
 ) -> tuple[
     npt.NDArray[np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating]
 ]:
-    """Create basis vectors for a plane given normal vector n.
-
-    The basis are chosen so that if n has a large z component, the first basis vector u
-    is mostly along x, and if n has a large x component, u is mostly along z.
-
-    Parameters
-    ----------
-    n : array-like
-        Normal vector of the plane.
-
-    Returns
-    -------
-    n
-        Normalized normal vector.
-    u, v
-        Orthonormal basis vectors spanning the plane.
-    """
+    """Return the unit normal and the horizontal and vertical axes of a plane."""
     n = np.asarray(n, float)
-    n /= np.linalg.norm(n)
+    norm = np.linalg.norm(n)
+    if n.shape != (3,) or not np.isfinite(norm) or norm == 0:
+        raise ValueError("`plane_normal` must be a finite, nonzero 3D vector.")
+    n = n / norm
+
+    if plane_x is not None:
+        x = np.asarray(plane_x, float)
+        if x.shape != (3,) or not np.isfinite(x).all():
+            raise ValueError("`plane_x` must be a finite 3D vector.")
+        # (n × x) × n projects x onto the plane.
+        v = np.cross(n, x)
+        length = np.linalg.norm(v)
+        if length <= 8 * np.finfo(float).eps * np.linalg.norm(x):
+            raise ValueError(
+                "`plane_x` must be nonzero and not parallel to `plane_normal`."
+            )
+        v /= length
+        return n, np.cross(v, n), v
+
     a = np.array([0.0, 0.0, 1.0]) if abs(n[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
     u = np.cross(n, a)
     u /= np.linalg.norm(u)
@@ -1253,6 +1256,7 @@ def get_bz_slice(
     plane_normal: npt.NDArray[np.floating],
     plane_bounds: tuple[float, float, float, float],
     *,
+    plane_x: npt.ArrayLike | None = None,
     pad_cells: int = 1,
     eps: float = 1e-10,
     return_3d: bool = False,
@@ -1276,7 +1280,13 @@ def get_bz_slice(
         Normal vector of the slicing plane.
     plane_bounds : tuple of float
         Bounds (xmin, xmax, ymin, ymax) of the rectangular window in the plane's local
-        (u, v) coordinates, in the same momentum units as `bvec`.
+        (u, v) coordinates relative to `plane_point`, in the same momentum units as
+        `bvec`. These bounds also apply when `return_3d` is True.
+    plane_x : (3,) array_like, optional
+        Direction of the positive horizontal axis (u) after projection onto the
+        plane. The vector must be nonzero and must not be parallel to `plane_normal`.
+        The vertical axis (v) points along the cross product of the normal and u.
+        If omitted, the normal alone determines the axes.
     pad_cells : int, optional
         Extra integer padding on the reciprocal lattice translation grid to ensure
         coverage. Default is 1.
@@ -1301,10 +1311,9 @@ def get_bz_slice(
         Midpoints of each segment, in 2D plane coordinates (u, v) (if ``return_3d`` is
         False) or 3D momentum space coordinates (if ``return_3d`` is True).
     """
-    edges, fid = _bz_face_edges(bvec)
-
     p0 = np.asarray(plane_point, float)
-    n, u, v = _plane_frame(plane_normal)
+    n, u, v = _plane_frame(plane_normal, plane_x)
+    edges, fid = _bz_face_edges(bvec)
     xmin, xmax, ymin, ymax = plane_bounds
     tol = 10 * eps
 
@@ -1431,15 +1440,16 @@ def get_out_of_plane_bz(
 ):
     """Get the Brillouin zone boundaries along kz.
 
-    Given a line along in-plane momentum defined by ``k_parallel`` and ``angle``,
-    computes the BZ boundaries along the out-of-plane momentum.
+    The horizontal axis points 90 degrees clockwise from the fixed momentum
+    direction. For example, at 90 degrees the slice holds ky fixed and shows
+    kx horizontally and kz vertically.
 
     Parameters
     ----------
     bvec : (3, 3) array_like
         Reciprocal lattice basis vectors.
     k_parallel : float
-        In-plane momentum magnitude.
+        Signed in-plane momentum component along the direction given by `angle`.
     angle : float
         Angle (in degrees) of the in-plane momentum direction, measured from the
         positive kx axis toward the positive ky axis.
@@ -1450,15 +1460,26 @@ def get_out_of_plane_bz(
         Additional keyword arguments passed to :func:`get_bz_slice`.
     """
     theta = np.deg2rad(angle)
-    kx, ky = k_parallel * np.cos(theta), k_parallel * np.sin(theta)
+    c, s = np.cos(theta), np.sin(theta)
+    fixed_axis = np.array([c, s, 0.0])
 
     return get_bz_slice(
         bvec,
-        plane_point=np.array([kx, ky, 0.0]),
-        plane_normal=np.array([np.cos(theta), np.sin(theta), 0.0]),
+        plane_point=k_parallel * fixed_axis,
+        plane_normal=-fixed_axis,
+        plane_x=(s, -c, 0.0),
         plane_bounds=bounds,
         **kwargs,
     )
+
+
+def _rotate_bvec_about_kz(
+    bvec: npt.NDArray[np.floating], angle: float
+) -> npt.NDArray[np.floating]:
+    """Rotate reciprocal lattice vectors stored as rows about kz by angle in degrees."""
+    theta = np.deg2rad(angle)
+    c, s = np.cos(theta), np.sin(theta)
+    return bvec @ np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])
 
 
 def get_in_plane_bz(
@@ -1470,8 +1491,9 @@ def get_in_plane_bz(
 ):
     """Get the Brillouin zone boundary sliced by a constant kz plane.
 
-    Given a constant out-of-plane momentum ``kz``, computes the BZ boundary of in-plane
-    momenta, rotated by ``angle``.
+    .. versionchanged:: 3.31.0
+        The bounds and 2D coordinates now use ``(kx, ky)``. Earlier versions used
+        ``(ky, -kx)``, which rotated the overlay 90 degrees clockwise.
 
     Parameters
     ----------
@@ -1480,24 +1502,18 @@ def get_in_plane_bz(
     kz : float
         Out-of-plane momentum.
     angle : float
-        Rotation angle (in degrees) of the Brillouin zone about the kz axis.
+        Rotation angle of the Brillouin zone in degrees about the kz axis.
+        Positive angles rotate the zone from positive kx toward positive ky.
     bounds : tuple of float
         (kx_min, kx_max, ky_min, ky_max) bounds of the in-plane momenta.
     kwargs
         Additional keyword arguments passed to :func:`get_bz_slice`.
     """
-    theta = np.deg2rad(angle)
-    bvec_rot = bvec @ np.array(
-        [
-            [np.cos(theta), np.sin(theta), 0.0],
-            [-np.sin(theta), np.cos(theta), 0.0],
-            [0.0, 0.0, 1.0],
-        ]
-    )
     return get_bz_slice(
-        bvec_rot,
+        _rotate_bvec_about_kz(bvec, angle),
         plane_point=np.array([0.0, 0.0, kz]),
         plane_normal=np.array([0.0, 0.0, 1.0]),
+        plane_x=(1.0, 0.0, 0.0),
         plane_bounds=bounds,
         **kwargs,
     )

@@ -552,7 +552,10 @@ def _build_slice_editor(
         label="Angle",
         field="bz_angle",
         object_name="figureComposerBZAngleSpin",
-        tooltip="Rotation angle in degrees.",
+        tooltip=(
+            "For in-plane slices, rotate the lattice about kz. For out-of-plane "
+            "slices, set the direction of the fixed momentum from +kx toward +ky."
+        ),
         parent=page,
         suffix="°",
     )

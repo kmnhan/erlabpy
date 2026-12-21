@@ -193,11 +193,14 @@ def bz_overlay_operation_from_momentum_data(
     data: xr.DataArray,
     *,
     axes: FigureAxesSelectionState | None = None,
+    lattice_rotation: float | None = None,
 ) -> FigureOperationState | None:
     """Seed a BZ overlay from simple momentum-cut dimensions and bounds."""
-    data = data.squeeze(drop=True)
+    data = data.squeeze()
     dims = {str(dim) for dim in data.dims}
     updates = _default_bz_updates()
+    if lattice_rotation is not None:
+        updates["bz_angle"] = lattice_rotation
 
     if {"kx", "ky"}.issubset(dims):
         bounds = _momentum_bounds(data, "kx", "ky")
@@ -215,23 +218,17 @@ def bz_overlay_operation_from_momentum_data(
         bounds = _momentum_bounds(data, k_parallel_dim, "kz")
         if bounds is None:
             return None
+        # Out-of-plane plots specify the fixed direction in the crystal frame.
+        # The horizontal axis is 90 degrees clockwise from that direction.
+        along_x = k_parallel_dim == "kx"
+        fixed = _representative_coord_value(data, "ky" if along_x else "kx")
+        updates["bz_angle"] = (90.0 if along_x else 180.0) - updates["bz_angle"]
+        if fixed is not None:
+            updates["bz_k_parallel"] = fixed if along_x else -fixed
         return FigureOperationState.bz_overlay(
             axes=axes, mode="out_of_plane"
         ).model_copy(update={**updates, "bz_bounds": bounds})
     return None
-
-
-def _flat_ktool_out_of_plane_value(
-    data: xr.DataArray, operation: FigureOperationState
-) -> float | None:
-    if operation.bz_mode != "out_of_plane":
-        return None
-    dims = {str(dim) for dim in data.dims}
-    k_parallel_dim = "kx" if "kx" in dims else "ky" if "ky" in dims else None
-    if k_parallel_dim is None:
-        return None
-    fixed_dim = "ky" if k_parallel_dim == "kx" else "kx"
-    return _representative_coord_value(data, fixed_dim)
 
 
 def bz_overlay_operation_from_ktool(
@@ -245,7 +242,9 @@ def bz_overlay_operation_from_ktool(
     if not status.bz_enabled:
         return None
 
-    operation = bz_overlay_operation_from_momentum_data(data, axes=axes)
+    operation = bz_overlay_operation_from_momentum_data(
+        data, axes=axes, lattice_rotation=float(status.rot)
+    )
     if operation is None:
         return None
 
@@ -258,15 +257,11 @@ def bz_overlay_operation_from_ktool(
         "bz_beta": lattice_params[4],
         "bz_gamma": lattice_params[5],
         "bz_centering_type": status.centering,
-        "bz_angle": float(status.rot),
         "bz_kz_pi_over_c": float(status.kz),
         "bz_vertices": bool(status.points),
         "bz_midpoints": bool(status.points),
         "line_kw": {"color": "m", "linestyle": "-", "linewidth": 2.0},
     }
-    k_parallel = _flat_ktool_out_of_plane_value(data, operation)
-    if k_parallel is not None:
-        updates["bz_k_parallel"] = k_parallel
     return operation.model_copy(update=updates)
 
 
