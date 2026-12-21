@@ -52,6 +52,12 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     SortByOperation,
 )
+from erlab._provenance._replay import ResolvedReplayInput
+from erlab._provenance._trust import (
+    provenance_code_trust_entries,
+    provenance_operation_requires_code_trust,
+    script_replay_source_input_names,
+)
 from erlab.interactive._code_trust import issue_complete_execution_capability
 from erlab.interactive.imagetool import dialogs
 from erlab.interactive.imagetool._provenance._execution import (
@@ -59,12 +65,6 @@ from erlab.interactive.imagetool._provenance._execution import (
     replay_file_provenance,
     replay_script_provenance,
     script_provenance_replayable,
-)
-from erlab.interactive.imagetool._provenance._graph import ResolvedReplayInput
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_code_trust_entries,
-    provenance_operation_requires_code_trust,
-    script_replay_source_input_names,
 )
 from erlab.interactive.imagetool.manager._extensions._dialogs import (
     _ExtensionParameterDialog,
@@ -108,11 +108,11 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
     from erlab._provenance._graph import _Publication
     from erlab._provenance._settings import ExecutionSettings
     from erlab.extensions import RoutineDescriptor
-    from erlab.interactive._code_trust._core import CodeTrustEntry
     from erlab.interactive.imagetool.manager._extensions._execution import (
         _ReplaySourceCapture,
     )

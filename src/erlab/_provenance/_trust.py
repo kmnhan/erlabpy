@@ -12,27 +12,24 @@ import json
 import typing
 from collections.abc import Mapping
 
+from erlab._code_trust import create_entry, execution_capability_allows
 from erlab._provenance._code import _FIT_DATASET_MARKER
+from erlab._provenance._fit_code_trust import (
+    lmfit_model_default_parameter_expressions,
+    lmfit_parameter_expression_entries,
+    lmfit_result_code_entry,
+)
 from erlab._provenance._model import (
     ToolProvenanceSpec,
     _direct_replay_source_name,
     parse_tool_provenance_spec,
-)
-from erlab.interactive._code_trust import create_entry, execution_capability_allows
-from erlab.interactive._fit_code_trust import (
-    lmfit_model_default_parameter_expressions,
-    lmfit_parameter_expression_entries,
-    lmfit_result_code_entry,
 )
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
     from erlab._provenance._model import ScriptInput
-    from erlab.interactive.imagetool._provenance._graph import (
-        LiveInputResolver,
-        ReplayStore,
-    )
+    from erlab._provenance._replay import LiveInputResolver, ReplayStore
 
 
 def _model_fit_parameter_expressions(
@@ -121,7 +118,7 @@ def provenance_code_payload_normalizer(
         return lambda value: value
     import numpy as np
 
-    import erlab.interactive.utils
+    from erlab.analysis.fit import _serialization as fit_serialization
 
     @functools.cache
     def normalize_fit(encoded: str) -> str:
@@ -135,7 +132,7 @@ def provenance_code_payload_normalizer(
             return encoded
         original = np.frombuffer(blob, dtype=np.uint8)
         try:
-            normalized = erlab.interactive.utils._normalize_fit_dataset_blob(original)
+            normalized = fit_serialization.normalize_dataset(original)
         except (OSError, ValueError, TypeError, KeyError):
             # Opaque content can be approved and retained without being replayable.
             return encoded
@@ -379,10 +376,7 @@ def _stored_spec_code_trust_entries(
 
 def script_replay_source_input_names(spec: typing.Any) -> tuple[str, ...]:
     """Return the smallest live-source namespace that makes a script replayable."""
-    from erlab.interactive.imagetool._provenance._graph import (
-        ReplayGraphError,
-        compile_replay_graph,
-    )
+    from erlab._provenance._replay import ReplayGraphError, compile_replay_graph
 
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None or parsed.kind != "script" or parsed.replay_inputs:
@@ -417,10 +411,7 @@ def provenance_code_trust_entries(
     include_inputs: bool | Callable[[ScriptInput], bool] = True,
 ):
     """Return stored code that can reach a provenance execution boundary."""
-    from erlab.interactive.imagetool._provenance._graph import (
-        ReplayGraphError,
-        compile_replay_graph,
-    )
+    from erlab._provenance._replay import ReplayGraphError, compile_replay_graph
 
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None:

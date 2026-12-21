@@ -2246,7 +2246,7 @@ original role from a released workspace when it builds the graph.
   the original File Load available for Edit and Revert.
 - The [public replay constructors](../../src/erlab/interactive/imagetool/provenance.py)
   still accept schema 2 `ReplayStage` objects. The [file loader](../../src/erlab/_provenance/_files.py)
-  builds current steps. [Script validation](../../src/erlab/interactive/imagetool/_provenance/_graph.py)
+  builds current steps. [Script validation](../../src/erlab/_provenance/_replay.py)
   reads each step's context names directly.
 
 Local checks passed for 1,404 graph and replay cases, 287 Figure Composer
@@ -2358,7 +2358,7 @@ Thin two different scans, concatenate them and copy all three steps.
 Both Thin steps called their input `data`. Copied Python could use the
 first scan twice. The [clipboard](../../src/erlab/interactive/imagetool/manager/_details_panel.py)
 now passes the input revision of each selected branch to the
-[code generator](../../src/erlab/interactive/imagetool/_provenance/_graph.py).
+[code generator](../../src/erlab/_provenance/_replay.py).
 Different scans get distinct names, such as `data` and `data_2`. A
 repeated use of the same scan keeps its place in the argument list.
 
@@ -2766,7 +2766,7 @@ Section 54 removes one redundant field.
    `[1, 2]` and then add one. Executing the generated Python gives
    `[3, 5]`. Change only the first label to `Sort coordinates to parent order`.
    The [parser](../../src/erlab/_provenance/_model.py) drops the multiplication
-   before [code review](../../src/erlab/interactive/imagetool/_provenance/_trust.py).
+   before [code review](../../src/erlab/_provenance/_trust.py).
    Only the addition remains and the result is `[2, 3]`. The ignored
    Python does not execute. The 3.30.1 reader also uses this label check.
    The [3.24.1 display helper](https://github.com/kmnhan/erlabpy/blob/a77c185fb01c61cbe7311073130f93a066cdcd7d/src/erlab/interactive/imagetool/_provenance_framework.py#L480-L484)
@@ -3577,6 +3577,12 @@ calculation or a change to an output setting. The Manager supplies windows,
 requests updates and installs results. The tree controls placement.
 Only the graph determines which calculations a change affects.
 
+Run selection, fitting, editing, export and restore in a process that
+rejects imports of Qt and `erlab.interactive`. Keep data conversion,
+notebook code and checks on stored fit content in the shared Python
+modules. The Manager owns the open document, approval prompts and window
+installation. It must never supply a second recipe or cached Auto state.
+
 #### Implementation sequence
 
 1. Reproduce the six findings across workflows. Combine editing, promotion,
@@ -3722,7 +3728,7 @@ revision. Recheck affected inputs before publication. Preserve authorization
 for stored programs, fit expressions and extension loaders. Exporting must
 never execute stored code. Registered routines need the recorded context at
 import, invocation, worker reuse and deferred computation.
-[Code trust](../../src/erlab/interactive/imagetool/_provenance/_trust.py)
+[Code trust](../../src/erlab/_provenance/_trust.py)
 
 ## Maintenance
 

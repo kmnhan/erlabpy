@@ -13,11 +13,11 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.slicer
+from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _shortcut_sequences
 from erlab.interactive._code_trust._ui import create_code_trust_banner
 from erlab.interactive._dask import DaskMenu
 from erlab.interactive._options.runtime import initialize_plot_defaults
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager import _desktop
 from erlab.interactive.imagetool.manager import _server as _manager_server
 from erlab.interactive.imagetool.manager._acquisition_context import (
@@ -108,12 +108,12 @@ if typing.TYPE_CHECKING:
         _ProvenanceDisplayRow,
     )
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
+    from erlab._provenance._replay import ResolvedReplayInput
     from erlab.interactive._figurecomposer import (
         FigureAxesSelectionState,
         FigureOperationState,
     )
     from erlab.interactive.imagetool._mainwindow import ImageTool
-    from erlab.interactive.imagetool._provenance._graph import ResolvedReplayInput
     from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.imagetool.manager._server import (

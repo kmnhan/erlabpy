@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import io
 import json
 import sys
 import typing
@@ -12,6 +13,7 @@ import warnings
 import lmfit
 import lmfit.jsonutils
 import numpy as np
+import xarray as xr
 
 import erlab.analysis.fit.models as fit_models
 from erlab.analysis.fit.functions.dynamic import (
@@ -19,9 +21,12 @@ from erlab.analysis.fit.functions.dynamic import (
     MultiPeakFunction,
     PolynomialFunction,
 )
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Hashable, Iterator
+
+    import numpy.typing as npt
 
 _MARKER = "__erlab_builtin_model__"
 _MODEL_CLASSES = {
@@ -451,3 +456,82 @@ def loads_result(serialized: str) -> lmfit.model.ModelResult:
         for alias in aliases:
             params._asteval.symtable.pop(alias, None)
     return result
+
+
+def dataset_to_blob(ds: xr.Dataset) -> np.ndarray:
+    """Write an already serialized dataset without decoding its models."""
+    buffer = io.BytesIO()
+    ds.to_netcdf(buffer, engine="h5netcdf", invalid_netcdf=True)
+    return np.frombuffer(buffer.getvalue(), dtype=np.uint8).copy()
+
+
+def normalize_dataset(blob: npt.ArrayLike) -> np.ndarray:
+    """Use data-only records for supported models in an approved dataset."""
+    serialized = xr.load_dataset(
+        io.BytesIO(np.asarray(blob, dtype=np.uint8).tobytes()), engine="h5netcdf"
+    )
+    changed = False
+    for name in serialized.data_vars:
+        if str(name).endswith("modelfit_results"):
+            normalized = np.vectorize(normalize_result, otypes=[object])(
+                serialized[name].values
+            )
+            changed |= not np.array_equal(normalized, serialized[name].values)
+            serialized[name] = serialized[name].copy(data=normalized)
+    if not changed:
+        return np.array(blob, dtype=np.uint8, copy=True)
+    return dataset_to_blob(serialized)
+
+
+def serialize_dataset(ds: xr.Dataset) -> np.ndarray:
+    """Store a fit dataset as bytes, including installed or user models."""
+    from xarray_lmfit._io import _patch_encode4js
+
+    serialized = ds.compute()
+    owner = private_coord_data_name(serialized)
+    if owner is not None:
+        serialized = _netcdf.encode_private_coords(serialized, owner)
+    with _patch_encode4js():
+        for name in serialized.data_vars:
+            if str(name).endswith("modelfit_results"):
+                serialized[name] = xr.apply_ufunc(
+                    dumps_result,
+                    serialized[name],
+                    vectorize=True,
+                    output_dtypes=[object],
+                    keep_attrs=True,
+                )
+    return dataset_to_blob(serialized)
+
+
+def deserialize_dataset(blob: npt.ArrayLike) -> xr.Dataset:
+    """Read a fit dataset after the caller has reviewed its stored code."""
+    restored = xr.load_dataset(
+        io.BytesIO(np.asarray(blob, dtype=np.uint8).tobytes()),
+        engine="h5netcdf",
+    )
+    for name in restored.data_vars:
+        if str(name).endswith("modelfit_results"):
+            restored[name] = xr.apply_ufunc(
+                loads_result,
+                restored[name],
+                vectorize=True,
+                output_dtypes=[object],
+                keep_attrs=True,
+            )
+    owner = private_coord_data_name(restored)
+    if owner is not None:
+        restored = _netcdf.restore_private_coords(restored, owner)
+    return restored
+
+
+def private_coord_data_name(ds: xr.Dataset) -> Hashable | None:
+    """Select the variable that owns the saved coordinate name map."""
+    candidates = [
+        name for name in ds.data_vars if not str(name).endswith("modelfit_results")
+    ]
+    if not candidates:
+        candidates = list(ds.data_vars)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda name: ds[name].ndim)

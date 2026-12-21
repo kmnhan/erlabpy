@@ -34,9 +34,7 @@ from erlab._provenance._model import (
     compose_full_provenance,
     parse_tool_provenance_spec,
 )
-from erlab.extensions._api import _registered_script_capability_status
-from erlab.interactive._code_trust import execution_capability_allows
-from erlab.interactive.imagetool._provenance._graph import (
+from erlab._provenance._replay import (
     _REPLAY_ALIASES,
     LiveInputResolver,
     ReplayGraph,
@@ -49,10 +47,12 @@ from erlab.interactive.imagetool._provenance._graph import (
     _validate_script_provenance,
     compile_replay_graph,
 )
-from erlab.interactive.imagetool._provenance._trust import (
+from erlab._provenance._trust import (
     provenance_replay_graph_code_trust_entries,
     provenance_replay_node_code_trust_entries,
 )
+from erlab.extensions._api import _registered_script_capability_status
+from erlab.interactive._code_trust import execution_capability_allows
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping

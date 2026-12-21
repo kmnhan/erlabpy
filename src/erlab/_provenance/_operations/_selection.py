@@ -6,6 +6,7 @@ import contextlib
 import typing
 from collections.abc import Collection, Hashable, Mapping, Sequence
 
+import numpy as np
 import pydantic
 import xarray as xr
 
@@ -34,6 +35,96 @@ from erlab._provenance._model import (
     decode_provenance_value,
     encode_provenance_value,
 )
+
+
+def _get_inc(coord):
+    try:
+        return coord[1] - coord[0]
+    except IndexError:
+        # Coord size is 1, assume increment of 1
+        return 1
+
+
+def qsel_args_from_indexers(
+    data: xr.DataArray,
+    indexers: Mapping[Hashable, slice | int],
+    binned_dims: Sequence[Hashable],
+) -> dict[Hashable, float]:
+    """Build ``qsel`` keyword arguments from index selections.
+
+    Parameters
+    ----------
+    data
+        Data whose current coordinates should be used for the returned ``qsel`` values.
+    indexers
+        Dimension names mapped to integer indices or index slices.
+    binned_dims
+        Dimensions whose index slices should become ``qsel`` center and width
+        arguments.
+
+    Notes
+    -----
+    Dimensions without indexes use temporary coordinates from zero to ``n - 1``.
+    This matches the positional selection behavior of :meth:`xarray.DataArray.qsel`.
+
+    Returns
+    -------
+    dict
+        Keyword arguments suitable for :meth:`xarray.DataArray.qsel`.
+
+    Raises
+    ------
+    ValueError
+        If a requested dimension is missing or a binned selection cannot be expressed
+        by the current coordinate values.
+    """
+    for dim in indexers:
+        if dim not in data.dims:
+            raise ValueError(f"Dimension `{dim}` not found in data")
+
+    temporary_coords = {
+        dim: np.arange(data.sizes[dim]) for dim in indexers if dim not in data.indexes
+    }
+    selection_data = data.assign_coords(temporary_coords) if temporary_coords else data
+
+    out: dict[Hashable, float] = {}
+    binned_dim_set = set(binned_dims)
+
+    for dim, selector in indexers.items():
+        coord_values = selection_data[dim].values
+        inc = _get_inc(coord_values)
+        order = 3 if inc == 0 else erlab.utils.array.effective_decimals(inc)
+
+        if dim in binned_dim_set:
+            if not isinstance(selector, slice):
+                raise ValueError(
+                    f"Bin selection for dimension `{dim}` must be an index slice"
+                )
+            coord = selection_data[dim][selector].values
+            if coord.size == 0:
+                raise ValueError(f"Bin selection for dimension `{dim}` is empty")
+            center = float(np.round(coord.mean(), order))
+            width = float(np.abs(np.round(coord[-1] - coord[0] + inc, order)))
+
+            out[dim] = center
+            slice_obj = slice(center - width / 2, center + width / 2)
+            if coord[0] > coord[-1]:
+                slice_obj = slice(
+                    slice_obj.stop,
+                    slice_obj.start,
+                    -slice_obj.step if slice_obj.step is not None else None,
+                )
+
+            if not np.allclose(selection_data[dim].sel({dim: slice_obj}).values, coord):
+                raise ValueError(
+                    "Bin does not contain the same values as the original data."
+                )
+
+            out[str(dim) + "_width"] = width
+        else:
+            out[dim] = float(np.round(coord_values[selector], order))
+
+    return out
 
 
 class ImageToolSelectionSourceBinding(pydantic.BaseModel):
@@ -68,7 +159,7 @@ class ImageToolSelectionSourceBinding(pydantic.BaseModel):
         if selection_indexers:
             if self.selection_mode == "qsel":
                 operation = QSelOperation(
-                    kwargs=erlab.interactive.imagetool.slicer.qsel_args_from_indexers(
+                    kwargs=qsel_args_from_indexers(
                         selection_data,
                         selection_indexers,
                         self.selection_binned_dims,

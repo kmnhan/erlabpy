@@ -2,33 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import typing
 
+from erlab._code_trust import _PAYLOAD_SHA256_KEY, CodeTrustEntry
 from erlab.interactive import _persistence_constants
-from erlab.interactive._code_trust._core import CodeTrustEntry
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, MutableMapping
-
-
-_PAYLOAD_SHA256_KEY = "payload_sha256"
-
-
-def create_payload_entry(
-    feature: str,
-    location: str,
-    code: str,
-    payload: bytes,
-    context: Mapping[str, typing.Any] | None = None,
-) -> CodeTrustEntry:
-    """Create an entry that binds an opaque executable payload by SHA-256."""
-    entry_context = {} if context is None else dict(context)
-    if _PAYLOAD_SHA256_KEY in entry_context:
-        raise ValueError(f"{_PAYLOAD_SHA256_KEY!r} is reserved by code trust")
-    entry_context[_PAYLOAD_SHA256_KEY] = hashlib.sha256(payload).hexdigest()
-    return CodeTrustEntry(feature, location, code, entry_context)
 
 
 def _validated_entries(entries: Iterable[CodeTrustEntry]) -> tuple[CodeTrustEntry, ...]:

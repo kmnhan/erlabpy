@@ -53,9 +53,7 @@ from erlab._provenance._operations import (
     TransposeOperation,
 )
 from erlab._provenance._settings import ExecutionSettings
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_requires_code_trust,
-)
+from erlab._provenance._trust import provenance_operation_requires_code_trust
 from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
     _InputLabels,

@@ -85,6 +85,7 @@ from erlab.interactive._options.runtime import initialize_plot_defaults
 from erlab.interactive._plot_state import ToolPlotStateRegistry
 from erlab.interactive._stateful_window import StatefulWindow
 from erlab.interactive._widgets import _Separator
+from erlab.utils import _netcdf
 from erlab.utils._code import (
     _parse_single_arg,
     format_1d_numeric_array_code,
@@ -101,6 +102,11 @@ if typing.TYPE_CHECKING:
     import varname
     from pyqtgraph.GraphicsScene.mouseEvents import MouseDragEvent
 
+    from erlab._code_trust import (
+        CodeTrustEntry,
+        CodeTrustEntrySource,
+        CodeTrustManifest,
+    )
     from erlab._provenance._model import (
         ScriptInput,
         ToolProvenanceOperation,
@@ -108,11 +114,6 @@ if typing.TYPE_CHECKING:
     )
     from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive._code_trust._api import _DocumentTrust
-    from erlab.interactive._code_trust._core import (
-        CodeTrustEntry,
-        CodeTrustEntrySource,
-        CodeTrustManifest,
-    )
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
 else:
     import lazy_loader as _lazy
@@ -1316,7 +1317,7 @@ def _tool_data_to_blob(data: xr.DataArray, variable_name: str) -> xr.DataArray:
         name=_persistence_constants.SAVED_TOOL_DATA_NAME, promote_attrs=False
     )
     ds.attrs[_persistence_constants.TOOL_DATA_BLOB_NAME_ATTR] = data_name
-    encoded = _serialization.encode_private_coords(
+    encoded = _netcdf.encode_private_coords(
         ds, _persistence_constants.SAVED_TOOL_DATA_NAME
     )
     encoded = _serialization.prepare_tool_dataset(encoded, strip_backend_encoding=True)
@@ -1340,7 +1341,7 @@ def _tool_data_from_blob(blob: xr.DataArray) -> xr.DataArray:
         engine="h5netcdf",
     )
     ds = _serialization.restore_tool_dataset_attrs(ds)
-    restored = _serialization.restore_private_coords(
+    restored = _netcdf.restore_private_coords(
         ds, _persistence_constants.SAVED_TOOL_DATA_NAME
     )
     data_name = restored.attrs.get(
@@ -1886,7 +1887,8 @@ def _review_external_code(
 
 
 def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset | None:
-    from erlab.interactive._fit_code_trust import lmfit_result_code_entry
+    from erlab._provenance._fit_code_trust import lmfit_result_code_entry
+    from erlab.analysis.fit import _serialization as fit_serialization
 
     # Read once so replacing the file during review cannot change what runs.
     payload = path.read_bytes()
@@ -1895,7 +1897,7 @@ def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset 
     except (OSError, ValueError):
         # Convert older NetCDF files before inspecting any serialized result.
         with xr.open_dataset(io.BytesIO(payload)) as legacy:
-            payload = _fit_dataset_to_blob(legacy).tobytes()
+            payload = fit_serialization.dataset_to_blob(legacy).tobytes()
         saved = xr.open_dataset(io.BytesIO(payload), engine="h5netcdf")
     with saved:
         if not any(str(name).endswith("modelfit_results") for name in saved.data_vars):
@@ -1914,7 +1916,7 @@ def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset 
         )
         if not execution_capability_allows(capability, (entry,)):
             return None
-    return _deserialize_fit_dataset_blob(np.frombuffer(payload, dtype=np.uint8))
+    return fit_serialization.deserialize_dataset(np.frombuffer(payload, dtype=np.uint8))
 
 
 def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None:
@@ -1955,92 +1957,6 @@ def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None
             )
 
     return None
-
-
-def _fit_dataset_to_blob(ds: xr.Dataset) -> np.ndarray:
-    buffer = io.BytesIO()
-    ds.to_netcdf(buffer, engine="h5netcdf", invalid_netcdf=True)
-    return np.frombuffer(buffer.getvalue(), dtype=np.uint8).copy()
-
-
-def _normalize_fit_dataset_blob(blob: npt.ArrayLike) -> np.ndarray:
-    from erlab.analysis.fit._serialization import normalize_result
-
-    serialized = xr.load_dataset(
-        io.BytesIO(np.asarray(blob, dtype=np.uint8).tobytes()), engine="h5netcdf"
-    )
-    changed = False
-    for name in serialized.data_vars:
-        if str(name).endswith("modelfit_results"):
-            normalized = np.vectorize(normalize_result, otypes=[object])(
-                serialized[name].values
-            )
-            changed |= not np.array_equal(normalized, serialized[name].values)
-            serialized[name] = serialized[name].copy(data=normalized)
-    if not changed:
-        return np.array(blob, dtype=np.uint8, copy=True)
-    return _fit_dataset_to_blob(serialized)
-
-
-def _serialize_fit_dataset_blob(ds: xr.Dataset) -> np.ndarray:
-    from xarray_lmfit._io import _patch_encode4js
-
-    from erlab.analysis.fit._serialization import dumps_result
-    from erlab.interactive.imagetool import _serialization
-
-    serialized = ds.compute()
-    private_coord_data_name = _fit_dataset_private_coord_data_name(serialized)
-    if private_coord_data_name is not None:
-        serialized = _serialization.encode_private_coords(
-            serialized, private_coord_data_name
-        )
-    with _patch_encode4js():
-        for name in serialized.data_vars:
-            if str(name).endswith("modelfit_results"):
-                serialized[name] = xr.apply_ufunc(
-                    dumps_result,
-                    serialized[name],
-                    vectorize=True,
-                    output_dtypes=[object],
-                    keep_attrs=True,
-                )
-    return _fit_dataset_to_blob(serialized)
-
-
-def _deserialize_fit_dataset_blob(blob: npt.ArrayLike) -> xr.Dataset:
-    from erlab.analysis.fit._serialization import loads_result
-    from erlab.interactive.imagetool import _serialization
-
-    restored = xr.load_dataset(
-        io.BytesIO(np.asarray(blob, dtype=np.uint8).tobytes()),
-        engine="h5netcdf",
-    )
-    for name in restored.data_vars:
-        if str(name).endswith("modelfit_results"):
-            restored[name] = xr.apply_ufunc(
-                loads_result,
-                restored[name],
-                vectorize=True,
-                output_dtypes=[object],
-                keep_attrs=True,
-            )
-    private_coord_data_name = _fit_dataset_private_coord_data_name(restored)
-    if private_coord_data_name is not None:
-        restored = _serialization.restore_private_coords(
-            restored, private_coord_data_name
-        )
-    return restored
-
-
-def _fit_dataset_private_coord_data_name(ds: xr.Dataset) -> Hashable | None:
-    candidates = [
-        name for name in ds.data_vars if not str(name).endswith("modelfit_results")
-    ]
-    if not candidates:
-        candidates = list(ds.data_vars)
-    if not candidates:
-        return None
-    return max(candidates, key=lambda name: ds[name].ndim)
 
 
 def make_help_actions(parent: QtCore.QObject) -> tuple[QtGui.QAction, ...]:
@@ -6506,8 +6422,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         **kwargs
             Additional keyword arguments passed to the constructor.
         """
-        from erlab.interactive.imagetool import _serialization
-
         source_parent_data = typing.cast(
             "xr.DataArray | None", kwargs.pop("_source_parent_data", None)
         )
@@ -6526,7 +6440,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             "Callable[[Iterable[CodeTrustEntry]], tuple[CodeTrustEntry, ...]] | None",
             kwargs.pop("_code_trust_entry_locator", None),
         )
-        ds = _serialization.restore_private_coords(
+        ds = _netcdf.restore_private_coords(
             ds, _persistence_constants.SAVED_TOOL_DATA_NAME
         )
 
@@ -6679,7 +6593,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         manifest = self._code_trust_manifest_from_saved_metadata(
             saved_status, dataset.attrs
         )
-        encoded = _serialization.encode_private_coords(
+        encoded = _netcdf.encode_private_coords(
             dataset, _persistence_constants.SAVED_TOOL_DATA_NAME
         )
         _serialization.prepare_tool_dataset(encoded).to_netcdf(
@@ -6816,7 +6730,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             or not document_trust_has_trusted_lineage(self._document_trust)
         ):
             return
-        from erlab.interactive.imagetool._provenance._trust import (
+        from erlab._provenance._trust import (
             provenance_spec_normalizer,
             remap_script_input_provenance,
         )
@@ -6951,9 +6865,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     ) -> Iterable[CodeTrustEntry]:
         if source_spec is None:
             return ()
-        from erlab.interactive.imagetool._provenance._trust import (
-            provenance_code_trust_entries,
-        )
+        from erlab._provenance._trust import provenance_code_trust_entries
 
         return provenance_code_trust_entries(
             source_spec,

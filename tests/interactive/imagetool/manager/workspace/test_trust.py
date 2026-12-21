@@ -19,6 +19,7 @@ import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._trust as workspace_trust
 import erlab.interactive.utils as interactive_utils
+from erlab._code_trust import CodeTrustReason
 from erlab._provenance._model import (
     FileDataSelection,
     ReplayStep,
@@ -34,6 +35,8 @@ from erlab._provenance._operations import (
     ScriptCodeOperation,
     _ModelFitParameterSpec,
 )
+from erlab._provenance._trust import provenance_code_trust_entries
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants, _saved_tools
 from erlab.interactive._code_trust import (
     create_entry,
@@ -54,7 +57,6 @@ from erlab.interactive._code_trust._application import (
     reset_saved_code_trust,
     save_document_trust,
 )
-from erlab.interactive._code_trust._core import CodeTrustReason
 from erlab.interactive._code_trust._payloads import store_code_payload_entries
 from erlab.interactive._figurecomposer import FigureComposerTool, FigureSourceState
 from erlab.interactive._figurecomposer import _rendering as figure_rendering
@@ -63,7 +65,6 @@ from erlab.interactive._figurecomposer._model._state import (
     FigureRecipeState,
 )
 from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
@@ -1418,10 +1419,7 @@ def _save_released_fit_provenance_workspace(manager_context, workspace, saved_ki
 def test_released_fit_provenance_normalizes_only_after_approval(
     tmp_path, monkeypatch, manager_context, saved_kind, imported, initially_signed
 ) -> None:
-    from erlab.analysis.fit import _serialization as fit_serialization
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_operation_code_trust_entries,
-    )
+    from erlab._provenance._trust import provenance_operation_code_trust_entries
     from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
 
     workspace = tmp_path / "released-fit-provenance.itws"
@@ -1545,9 +1543,7 @@ def test_released_fit_provenance_normalizes_only_after_approval(
 def test_fit_provenance_approval_preserves_saved_revision_history(
     tmp_path, monkeypatch, manager_context, normalized_first
 ) -> None:
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_operation_code_trust_entries,
-    )
+    from erlab._provenance._trust import provenance_operation_code_trust_entries
     from erlab.interactive.imagetool.manager._workspace._revisions import (
         revision_manifest_entry,
     )
@@ -2546,8 +2542,8 @@ def test_signed_workspace_rejects_payload_metadata_added_outside_manifest(
         raise AssertionError("unsigned pending payload was decoded")
 
     monkeypatch.setattr(
-        interactive_utils,
-        "_deserialize_fit_dataset_blob",
+        fit_serialization,
+        "deserialize_dataset",
         fail_if_decoded,
     )
 

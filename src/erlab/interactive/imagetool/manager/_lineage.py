@@ -29,6 +29,12 @@ from erlab._provenance._model import (
     rebase_script_inputs_node_uids,
     to_replay_provenance_spec,
 )
+from erlab._provenance._replay import (
+    LiveInputResolver,
+    ReplayGraphError,
+    ResolvedReplayInput,
+)
+from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import execution_capability_allows
 from erlab.interactive.imagetool._mainwindow import ImageTool
@@ -41,12 +47,6 @@ from erlab.interactive.imagetool._provenance._execution import (
     rebuild_script_provenance,
     replay_file_provenance,
 )
-from erlab.interactive.imagetool._provenance._graph import (
-    LiveInputResolver,
-    ReplayGraphError,
-    ResolvedReplayInput,
-)
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager._dependency import _combine_source_states
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._revisions import (

@@ -70,13 +70,11 @@ from erlab._provenance._operations import (
     ThinOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._trust import script_replay_source_input_names
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import (
     replay_file_provenance,
     replay_script_provenance,
-)
-from erlab.interactive.imagetool._provenance._trust import (
-    script_replay_source_input_names,
 )
 from erlab.interactive.imagetool.dialogs import (
     AggregateDialog,
@@ -201,7 +199,7 @@ def test_rebuilding_closed_scan_reuses_only_an_unchanged_input(
 def test_shared_revision_reload_and_standalone_export(
     qtbot, manager_context, tmp_path, inline
 ):
-    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+    from erlab._provenance._replay import emit_replay_code
 
     path = tmp_path / "sample.nc"
     data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="sample")
@@ -294,12 +292,10 @@ def test_shared_revision_reload_and_standalone_export(
 def test_compact_reload_uses_its_own_revision_code_approval(
     manager_context, tmp_path, monkeypatch
 ):
+    from erlab._provenance._trust import provenance_code_trust_entries
     from erlab.interactive._code_trust import (
         execution_capability_allows,
         untrusted_document_trust,
-    )
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_code_trust_entries,
     )
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,

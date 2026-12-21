@@ -34,12 +34,12 @@ from erlab._provenance._operations import (
     TransposeOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._replay import compile_replay_graph
 from erlab.interactive.derivative import DerivativeTool, dtool
 from erlab.interactive.imagetool._provenance._execution import (
     execute_replay_graph,
     script_provenance_replayable,
 )
-from erlab.interactive.imagetool._provenance._graph import compile_replay_graph
 
 
 def _exec_generated_code(

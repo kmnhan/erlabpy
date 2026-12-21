@@ -15,7 +15,7 @@ from erlab._provenance._files import (
 )
 from erlab._provenance._model import FileLoadSource, script
 from erlab._provenance._operations import ScriptCodeOperation
-from erlab.interactive.imagetool._provenance._graph import (
+from erlab._provenance._replay import (
     ReplayGraph,
     ReplayGraphError,
     _add_file_load_node,

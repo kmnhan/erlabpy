@@ -24,17 +24,17 @@ import pyqtgraph as pg
 import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
-import erlab.analysis.fit._serialization as fit_serialization
 import erlab.interactive.utils
-from erlab.analysis.fit._parameter import _broadcast_uncertainty
-from erlab.interactive._code_trust import execution_capability_allows
-from erlab.interactive._fit_code_trust import (
+from erlab._provenance._fit_code_trust import (
     lmfit_expression_model_code_entries,
     lmfit_model_code_entry,
     lmfit_model_safe_parameter_expressions,
     lmfit_parameter_expression_entries,
     lmfit_result_code_entry,
 )
+from erlab.analysis.fit import _serialization as fit_serialization
+from erlab.analysis.fit._parameter import _broadcast_uncertainty
+from erlab.interactive._code_trust import execution_capability_allows
 from erlab.interactive._widgets import _Separator
 
 if typing.TYPE_CHECKING:
@@ -4520,9 +4520,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._pending_persisted_fit_is_current = None
         result = self._fit_result_dataset_for_persistence()
         self._serialized_fit_result_blob = (
-            None
-            if result is None
-            else erlab.interactive.utils._serialize_fit_dataset_blob(result)
+            None if result is None else fit_serialization.serialize_dataset(result)
         )
 
     def _invalidate_fit_result_payload(self) -> None:
@@ -4612,9 +4610,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if entry is not None and not self._authorize_code_execution((entry,)):
             return
         result_ds = _load_lmfit_for_ftool_restore(
-            lambda: erlab.interactive.utils._deserialize_fit_dataset_blob(blob)
+            lambda: fit_serialization.deserialize_dataset(blob)
         )
-        normalized_blob = erlab.interactive.utils._normalize_fit_dataset_blob(blob)
+        normalized_blob = fit_serialization.normalize_dataset(blob)
         normalized_entry = self._fit_result_code_trust_entry(normalized_blob)
 
         def apply_restored_result() -> None:

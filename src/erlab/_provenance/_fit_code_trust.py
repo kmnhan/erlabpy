@@ -16,7 +16,7 @@ import json
 import typing
 import urllib.parse
 
-from erlab.interactive._code_trust import create_entry, create_payload_entry
+from erlab._code_trust import create_entry, create_payload_entry
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping

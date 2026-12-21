@@ -20,10 +20,10 @@ from erlab._provenance._model import (
     script,
 )
 from erlab._provenance._operations import ScriptCodeOperation
+from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
 if typing.TYPE_CHECKING:

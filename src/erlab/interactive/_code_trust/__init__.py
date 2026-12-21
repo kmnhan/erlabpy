@@ -95,19 +95,22 @@ Keep future integration at these entry, authorization, and document-lifecycle se
 Do not add feature lifecycle state to this package. This is not a public API.
 """
 
+from erlab._code_trust import (
+    create_entry,
+    create_payload_entry,
+    execution_capability_allows,
+)
 from erlab.interactive._code_trust._api import (
     approve_document_trust,
     authorize_document_execution,
     bind_document_trust_manifest,
     commit_local_edit_trust,
-    create_entry,
     create_manifest,
     document_trust_description,
     document_trust_has_trusted_lineage,
     document_trust_is_trusted,
     document_trust_needs_review,
     execute_with_capability,
-    execution_capability_allows,
     external_document_trust,
     issue_complete_execution_capability,
     issue_execution_capability,
@@ -127,7 +130,6 @@ from erlab.interactive._code_trust._locations import (
     document_path_is_trusted,
     validate_trusted_location,
 )
-from erlab.interactive._code_trust._payloads import create_payload_entry
 
 __all__ = [
     "approve_document_trust",

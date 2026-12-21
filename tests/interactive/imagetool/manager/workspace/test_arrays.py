@@ -21,11 +21,11 @@ import xarray
 import xarray as xr
 
 import erlab
-import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab.interactive import _persistence_constants
+from erlab.utils import _netcdf
 from tests.interactive.imagetool.manager.workspace._support import (
     _assert_rich_workspace_attr,
     _hdf5_blosc2_level_codec,
@@ -158,10 +158,8 @@ def test_workspace_lazy_numeric_writes_bound_reads(monkeypatch, tmp_path):
         create_default_indexes=False,
     ) as opened:
         monkeypatch.setattr(h5py.Dataset, "__getitem__", read_values)
-        private_names = imagetool_serialization.private_coord_variable_names(
-            opened, name
-        )
-        restored = imagetool_serialization.restore_private_coords(opened, name)
+        private_names = _netcdf.private_coord_variable_names(opened, name)
+        restored = _netcdf.restore_private_coords(opened, name)
         assert not reads
         assert not restored[name].variable._in_memory
         assert not restored["Motor Position"].variable._in_memory
@@ -1831,7 +1829,7 @@ def test_workspace_h5py_fast_path_roundtrips_saved_tool_extra_blob(
 
     assert loaded is not None
     assert workspace_arrays._workspace_dataset_can_write_h5py(
-        imagetool_serialization.encode_private_coords(ds, data_name)
+        _netcdf.encode_private_coords(ds, data_name)
     )
     with h5py.File(fname, "r") as h5_file:
         assert hdf5plugin.Blosc2.filter_id in _hdf5_filter_ids(h5_file["0/tool/data_1"])
@@ -2300,7 +2298,7 @@ def test_workspace_h5py_fast_path_rejects_invalid_payloads(
     caplog, monkeypatch, tmp_path
 ) -> None:
     data_name = _persistence_constants.ITOOL_DATA_NAME
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
 
     assert not workspace_arrays._workspace_dataset_can_write_h5py(
         xr.Dataset(
@@ -2378,7 +2376,7 @@ def test_workspace_h5py_fast_path_rejects_invalid_payloads(
 def test_workspace_h5py_reader_rejects_malformed_groups(tmp_path) -> None:
 
     data_name = _persistence_constants.ITOOL_DATA_NAME
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
     fname = tmp_path / "malformed-reader.itws"
 
     with h5py.File(fname, "w") as h5_file:
@@ -2512,7 +2510,7 @@ def test_workspace_h5py_reader_rejects_malformed_groups(tmp_path) -> None:
 def test_workspace_h5py_reader_restores_legacy_spaced_coords(tmp_path) -> None:
 
     data_name = _persistence_constants.ITOOL_DATA_NAME
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
     fname = tmp_path / "legacy-spaced-coord.itws"
 
     with h5py.File(fname, "w") as h5_file:
@@ -2569,7 +2567,7 @@ def test_workspace_h5py_reader_restores_legacy_spaced_coords(tmp_path) -> None:
 def test_workspace_h5py_writer_replaces_groups_and_preserves_attrs(tmp_path) -> None:
 
     data_name = _persistence_constants.ITOOL_DATA_NAME
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
     fname = tmp_path / "writer-attrs.itws"
     ds = xr.Dataset(
         {

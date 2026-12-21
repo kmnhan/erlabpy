@@ -114,7 +114,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
     from erlab._provenance._document import RecordedHistory
-    from erlab.interactive.imagetool._provenance._graph import ReplayGraph, ReplayStore
+    from erlab._provenance._replay import ReplayGraph, ReplayStore
 else:
     # The document uses the operation classes defined here. Resolve its model
     # lazily at the input boundary to keep the two modules importable.
@@ -402,18 +402,22 @@ class OperationGroupMarker(pydantic.BaseModel):
 
 
 def _encode_fit_dataset(value: xr.Dataset) -> str:
+    from erlab.analysis.fit import _serialization as fit_serialization
+
     return base64.b64encode(
-        erlab.interactive.utils._serialize_fit_dataset_blob(value).tobytes()
+        fit_serialization.serialize_dataset(value).tobytes()
     ).decode("ascii")
 
 
 def _decode_fit_dataset(value: typing.Any) -> xr.Dataset:
+    from erlab.analysis.fit import _serialization as fit_serialization
+
     payload = (
         np.frombuffer(base64.b64decode(value.encode("ascii")), dtype=np.uint8)
         if isinstance(value, str)
         else value
     )
-    return erlab.interactive.utils._deserialize_fit_dataset_blob(payload)
+    return fit_serialization.deserialize_dataset(payload)
 
 
 def _is_whole_array_rename_entry(entry: DerivationEntry) -> bool:
@@ -4192,10 +4196,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
 
         Copied code omits the adjustments ImageTool makes for rendering.
         """
-        from erlab.interactive.imagetool._provenance._graph import (
-            ReplayGraphError,
-            compile_replay_graph,
-        )
+        from erlab._provenance._replay import ReplayGraphError, compile_replay_graph
 
         try:
             source = self
@@ -4445,10 +4446,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         The code describes the calculation. It can omit internal display
         adjustments and copies that protect the original array.
         """
-        from erlab.interactive.imagetool._provenance._graph import (
-            ReplayGraphError,
-            emit_replay_code,
-        )
+        from erlab._provenance._replay import ReplayGraphError, emit_replay_code
 
         compiled = self._generated_replay_graph(parent_data=parent_data)
         if compiled is None:

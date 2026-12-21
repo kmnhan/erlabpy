@@ -31,13 +31,11 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import TransposeOperation
 from erlab._provenance._settings import ExecutionSettings
+from erlab._provenance._trust import provenance_operation_requires_code_trust
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._colorlevels import resolve_image_levels
 from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_requires_code_trust,
-)
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._widgets import _curve_preview_data
 from erlab.interactive.imagetool.manager._wrapper import (
@@ -45,6 +43,7 @@ from erlab.interactive.imagetool.manager._wrapper import (
     _ManagedWindowNode,
 )
 from erlab.interactive.imagetool.viewer_state import _ColorMapSettings
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     import os
@@ -398,9 +397,7 @@ class _PendingWorkspacePayloads:
     ) -> xr.DataArray:
         """Restore script-input data without requiring a live manager node."""
         ds = workspace_format._restore_workspace_dataset_attrs(opened.copy(deep=False))
-        ds = _serialization.restore_private_coords(
-            ds, _persistence_constants.ITOOL_DATA_NAME
-        )
+        ds = _netcdf.restore_private_coords(ds, _persistence_constants.ITOOL_DATA_NAME)
         return cls._restored_imagetool_source_data(
             ds,
             attrs=attrs,
@@ -477,7 +474,7 @@ class _PendingWorkspacePayloads:
                 workspace_path, payload_path, load_data=False
             )
             try:
-                ds = _serialization.restore_private_coords(
+                ds = _netcdf.restore_private_coords(
                     ds, _persistence_constants.ITOOL_DATA_NAME
                 )
                 if _persistence_constants.ITOOL_DATA_NAME not in ds:
@@ -1367,7 +1364,7 @@ class _PendingWorkspacePayloads:
                     workspace_path, payload_path, load_data=False
                 )
                 try:
-                    ds = _serialization.restore_private_coords(
+                    ds = _netcdf.restore_private_coords(
                         ds, _persistence_constants.ITOOL_DATA_NAME
                     )
                     if _persistence_constants.ITOOL_DATA_NAME not in ds:
@@ -1452,7 +1449,7 @@ class _PendingWorkspacePayloads:
                     workspace_path, payload_path, load_data=False
                 )
                 try:
-                    ds = _serialization.restore_private_coords(
+                    ds = _netcdf.restore_private_coords(
                         ds, _persistence_constants.ITOOL_DATA_NAME
                     )
                     if _persistence_constants.ITOOL_DATA_NAME not in ds:

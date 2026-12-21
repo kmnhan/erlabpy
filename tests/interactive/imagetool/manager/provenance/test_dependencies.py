@@ -7708,7 +7708,7 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
 
 
 def _replay_node_history(node, inputs):
-    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+    from erlab._provenance._replay import emit_replay_code
 
     graph, output_name = node._derivation_replay_graph()
     return _exec_generated_code(

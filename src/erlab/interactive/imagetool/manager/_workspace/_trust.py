@@ -13,12 +13,18 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
+from erlab._code_trust import CodeTrustReason
 from erlab._provenance import Application
 from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     parse_tool_provenance_spec,
+)
+from erlab._provenance._trust import (
+    provenance_code_trust_entries,
+    provenance_operation_code_trust_entries,
+    provenance_operation_requires_code_trust,
 )
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
@@ -27,22 +33,16 @@ from erlab.interactive._code_trust import (
     issue_complete_execution_capability,
     relocate_manifest_entries,
 )
-from erlab.interactive._code_trust._core import CodeTrustReason
 from erlab.interactive._code_trust._payloads import store_code_payload_entries
 from erlab.interactive._saved_tools import resolve_saved_tool_class
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_code_trust_entries,
-    provenance_operation_code_trust_entries,
-    provenance_operation_requires_code_trust,
-)
 
 if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Iterable, Iterator
 
+    from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._model import ScriptInput
     from erlab.interactive._code_trust._api import _DocumentTrust
-    from erlab.interactive._code_trust._core import CodeTrustEntry
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.utils import ToolWindow

@@ -175,6 +175,23 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
+from erlab._provenance._replay import (
+    ReplayGraph,
+    ReplayGraphError,
+    ResolvedReplayInput,
+    SelectedProvenanceScope,
+    compile_replay_graph,
+    emit_replay_code,
+    selected_provenance_code,
+    selected_steps_spec,
+)
+from erlab._provenance._trust import (
+    provenance_code_payload_normalizer,
+    provenance_code_trust_entries,
+    provenance_operation_code_trust_entries,
+    provenance_requires_code_trust,
+)
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive._code_trust import (
     create_manifest,
     issue_execution_capability,
@@ -189,22 +206,6 @@ from erlab.interactive.imagetool._provenance._execution import (
     replay_file_provenance,
     replay_script_provenance,
     script_provenance_replayable,
-)
-from erlab.interactive.imagetool._provenance._graph import (
-    ReplayGraph,
-    ReplayGraphError,
-    ResolvedReplayInput,
-    SelectedProvenanceScope,
-    compile_replay_graph,
-    emit_replay_code,
-    selected_provenance_code,
-    selected_steps_spec,
-)
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_code_payload_normalizer,
-    provenance_code_trust_entries,
-    provenance_operation_code_trust_entries,
-    provenance_requires_code_trust,
 )
 
 
@@ -9697,7 +9698,6 @@ def test_fit_provenance_normalization_preserves_unauthorized_and_live_values(
 
     import xarray_lmfit
 
-    from erlab.analysis.fit import _serialization as fit_serialization
     from erlab.analysis.fit.models import PolynomialModel
 
     x = np.linspace(-1.0, 1.0, 9)
@@ -9729,7 +9729,7 @@ def test_fit_provenance_normalization_preserves_unauthorized_and_live_values(
     )
     capability = _authorize_execution(entries)
     calls = []
-    normalize_blob = erlab.interactive.utils._normalize_fit_dataset_blob
+    normalize_blob = fit_serialization.normalize_dataset
 
     def tracked_normalize(blob):
         raw = np.asarray(blob, dtype=np.uint8).tobytes()
@@ -9741,9 +9741,7 @@ def test_fit_provenance_normalization_preserves_unauthorized_and_live_values(
         pytest.fail("Normalization must not decode or evaluate saved fit results")
 
     with monkeypatch.context() as patch:
-        patch.setattr(
-            erlab.interactive.utils, "_normalize_fit_dataset_blob", tracked_normalize
-        )
+        patch.setattr(fit_serialization, "normalize_dataset", tracked_normalize)
         patch.setattr(fit_serialization, "loads_result", unexpected_load)
         normalize = provenance_code_payload_normalizer(authorization=capability)
         normalized = normalize(payloads)
@@ -9771,8 +9769,6 @@ def test_approved_custom_fit_provenance_stays_opaque(monkeypatch) -> None:
 
     import lmfit
     import xarray_lmfit
-
-    from erlab.analysis.fit import _serialization as fit_serialization
 
     x = np.linspace(-1.0, 1.0, 9)
     data = xr.DataArray(0.03 * x + 0.06, dims="alpha", coords={"alpha": x})

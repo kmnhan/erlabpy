@@ -26,9 +26,9 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     full_data,
 )
+from erlab._provenance._trust import remap_script_input_provenance
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._trust import remap_script_input_provenance
 from erlab.interactive.imagetool.manager._wrapper import (
     _coerce_added_time,
     _coerce_note,

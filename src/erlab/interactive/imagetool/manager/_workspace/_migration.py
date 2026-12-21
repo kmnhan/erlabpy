@@ -13,7 +13,7 @@ from erlab._provenance._graph import is_unary_group
 from erlab._provenance._migration import LegacyGraph, LegacyInput
 from erlab._provenance._model import ReplayStep, _SourceViewOperation
 from erlab._provenance._operations import ExtensionRoutineOperation
-from erlab.interactive.imagetool._provenance._trust import (
+from erlab._provenance._trust import (
     provenance_operation_requires_code_trust,
     provenance_requires_code_trust,
 )

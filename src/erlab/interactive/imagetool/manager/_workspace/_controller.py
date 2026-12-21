@@ -18,7 +18,6 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive._options.core
-import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._loading as workspace_loading
@@ -30,6 +29,8 @@ import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.manager._workspace._trust as workspace_trust
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
+from erlab._code_trust import CodeTrustReason
+from erlab._provenance._trust import provenance_spec_normalizer
 from erlab.interactive import _persistence_constants, _shortcut_sequences
 from erlab.interactive._code_trust import (
     approve_document_trust,
@@ -57,9 +58,7 @@ from erlab.interactive._code_trust._application import (
     load_imported_document_trust,
     save_document_trust,
 )
-from erlab.interactive._code_trust._core import CodeTrustReason
 from erlab.interactive._code_trust._ui import confirm_code_trust
-from erlab.interactive.imagetool._provenance._trust import provenance_spec_normalizer
 from erlab.interactive.imagetool.manager import _desktop
 from erlab.interactive.imagetool.manager._revisions import (
     _remap_provenance_revision_ids,
@@ -78,6 +77,7 @@ from erlab.interactive.imagetool.manager._widgets import (
     _WorkspacePropertiesDialog,
     _WorkspacePropertiesState,
 )
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
@@ -85,13 +85,13 @@ if typing.TYPE_CHECKING:
     import h5py
     import xarray as xr
 
-    from erlab._provenance._model import ToolProvenanceSpec
-    from erlab.interactive._code_trust._api import _DocumentTrust
-    from erlab.interactive._code_trust._core import (
+    from erlab._code_trust import (
         CodeTrustEntry,
         CodeTrustEntrySource,
         CodeTrustManifest,
     )
+    from erlab._provenance._model import ToolProvenanceSpec
+    from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool._mainwindow import ImageTool
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._workspace._state import (
@@ -1704,7 +1704,7 @@ class _WorkspaceController:
                         replace_ds = workspace_format._restore_workspace_dataset_attrs(
                             opened
                         )
-                        replace_ds = imagetool_serialization.restore_private_coords(
+                        replace_ds = _netcdf.restore_private_coords(
                             replace_ds, _persistence_constants.SAVED_TOOL_DATA_NAME
                         )
                         source_parent_data, reference_resolver = (

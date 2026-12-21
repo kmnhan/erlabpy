@@ -11,6 +11,8 @@ import types
 import typing
 import warnings
 
+from erlab.analysis.fit import _serialization as fit_serialization
+
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -3350,7 +3352,7 @@ def test_fit2d_deferred_restore_preserves_raw_fit_blob_until_needed(
     saved = win.to_dataset()
     calls = []
     fail_next_deserialize = {"value": False}
-    original = erlab.interactive.utils._deserialize_fit_dataset_blob
+    original = fit_serialization.deserialize_dataset
 
     def _tracked_deserialize(blob):
         calls.append(np.asarray(blob).size)
@@ -3360,8 +3362,8 @@ def test_fit2d_deferred_restore_preserves_raw_fit_blob_until_needed(
         return original(blob)
 
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_deserialize_fit_dataset_blob",
+        fit_serialization,
+        "deserialize_dataset",
         _tracked_deserialize,
     )
 
@@ -4054,8 +4056,8 @@ def test_fit2d_concat_preserves_parameter_axes(
         assert selected.modelfit_coefficients.sel(param=missing).isnull().all()
     _assert_fit_result_list_equivalent(results, originals)
 
-    blob = erlab.interactive.utils._serialize_fit_dataset_blob(combined)
-    decoded = erlab.interactive.utils._deserialize_fit_dataset_blob(blob)
+    blob = fit_serialization.serialize_dataset(combined)
+    decoded = fit_serialization.deserialize_dataset(blob)
     tool._apply_restored_fit_result(decoded, fit_is_current=False)
     _assert_fit_result_list_equivalent(
         tool._result_ds_full, originals, require_model_type=False
@@ -4100,9 +4102,7 @@ def test_fit2d_mixed_parameter_axes_preserve_sparse_results_without_errors(
             coords="all",
             join="outer",
         )
-        tool._serialized_fit_result_blob = (
-            erlab.interactive.utils._serialize_fit_dataset_blob(combined)
-        )
+        tool._serialized_fit_result_blob = fit_serialization.serialize_dataset(combined)
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
         tool.to_dataset(), _code_trust=new_document_trust()
     )
@@ -4310,9 +4310,7 @@ def test_fit2d_completion_failure_allows_refit(
 
     with monkeypatch.context() as patch:
         if failure == "serialize":
-            patch.setattr(
-                erlab.interactive.utils, "_serialize_fit_dataset_blob", fail_serialize
-            )
+            patch.setattr(fit_serialization, "serialize_dataset", fail_serialize)
         else:
             patch.setattr(tool, sync_method, fail_sync)
         if operation == "fit-20":
@@ -4495,8 +4493,8 @@ def test_fit2d_saved_custom_model_accepts_original_and_copies_code(qtbot, kind) 
         coords={"y": [0, 1], "x": x},
     )
     result = data.xlm.modelfit("x", model=model, params=params).load()
-    decoded = erlab.interactive.utils._deserialize_fit_dataset_blob(
-        erlab.interactive.utils._serialize_fit_dataset_blob(result)
+    decoded = fit_serialization.deserialize_dataset(
+        fit_serialization.serialize_dataset(result)
     )
     inferred = erlab.interactive.ftool(decoded, execute=False)
     qtbot.addWidget(inferred)
@@ -7099,8 +7097,8 @@ def test_fit2d_sequence_serializes_full_results_once(qtbot, monkeypatch) -> None
         return np.array([1], dtype=np.uint8)
 
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_serialize_fit_dataset_blob",
+        fit_serialization,
+        "serialize_dataset",
         tracked_serialize,
     )
     monkeypatch.setattr(tool, "_invalidate_fit_result_payload", tracked_invalidate)
@@ -7184,8 +7182,8 @@ def test_fit2d_multi_fit_serializes_full_results_once_at_completion(
         tracked_saved_tool_data_dataset,
     )
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_serialize_fit_dataset_blob",
+        fit_serialization,
+        "serialize_dataset",
         tracked_serialize,
     )
 
@@ -7341,15 +7339,15 @@ def test_fit2d_reset_discards_pending_result_restore(qtbot, monkeypatch) -> None
     tool._cache_fit_result_payload()
     blob = np.array(tool._serialized_fit_result_blob, copy=True)
     deserialize_calls: list[int] = []
-    original_deserialize = erlab.interactive.utils._deserialize_fit_dataset_blob
+    original_deserialize = fit_serialization.deserialize_dataset
 
     def tracked_deserialize(blob):
         deserialize_calls.append(np.asarray(blob).size)
         return original_deserialize(blob)
 
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_deserialize_fit_dataset_blob",
+        fit_serialization,
+        "deserialize_dataset",
         tracked_deserialize,
     )
 
@@ -7389,7 +7387,7 @@ def test_fit2d_source_replacement_discards_pending_result_retry(qtbot) -> None:
         .xlm.modelfit("x", model=unsafe_model, params=unsafe_params, max_nfev=1)
         .load()
     )
-    blob = erlab.interactive.utils._serialize_fit_dataset_blob(unsafe_result)
+    blob = fit_serialization.serialize_dataset(unsafe_result)
     tool.set_document_trust(untrusted_document_trust(), notify=False)
 
     tool._restore_persisted_fit_result_blob(blob, fit_is_current=True)

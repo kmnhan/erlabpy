@@ -31,6 +31,7 @@ from erlab.interactive.imagetool.manager._workspace._format import (
     _workspace_schema_version_from_attrs,
     _WorkspaceEmbeddedScriptEntry,
 )
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -1351,7 +1352,7 @@ class WorkspaceStore:
         chunks = None
         if "revision_chunks" in attrs:
             chunks = attrs["revision_chunks"]
-        private = _serialization.private_coord_records_from_attrs(data.attrs)
+        private = _netcdf.private_coord_records_from_attrs(data.attrs)
         try:
             _, names = _revision_metadata(name, coords)
             layouts = (

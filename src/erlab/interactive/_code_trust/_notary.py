@@ -15,7 +15,7 @@ import time
 import typing
 
 if typing.TYPE_CHECKING:
-    from erlab.interactive._code_trust._core import CodeTrustManifest
+    from erlab._code_trust import CodeTrustManifest
 
 logger = logging.getLogger(__name__)
 

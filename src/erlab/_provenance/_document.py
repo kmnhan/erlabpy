@@ -581,10 +581,8 @@ class RecordedSpec(ToolProvenanceSpec):
         return self.recording.model_dump(mode=info.mode)
 
     def display_code(self, *, parent_data: xr.DataArray | None = None) -> str | None:
-        from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
-        from erlab.interactive.imagetool._provenance._recorded_code import (
-            _emit_recorded_lineage,
-        )
+        from erlab._provenance._recorded_code import _emit_recorded_lineage
+        from erlab._provenance._replay import ReplayGraphError
 
         ((key, name),) = self.recording.roots.items()
         lineage = self.recording.lineage(key)

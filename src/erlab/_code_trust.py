@@ -1,9 +1,10 @@
-"""Validated values and canonical JSON for code trust."""
+"""Validated code identities and permission checks for stored programs."""
 
 from __future__ import annotations
 
 import dataclasses
 import enum
+import hashlib
 import json
 import math
 import typing
@@ -149,3 +150,54 @@ class CodeTrustManifest:
     def canonical_bytes(self) -> bytes:
         """Return a deterministic byte representation for signing."""
         return _canonical_json(self.payload())
+
+
+def create_entry(
+    feature: str,
+    location: str,
+    code: str,
+    context: Mapping[str, typing.Any] | None = None,
+) -> CodeTrustEntry:
+    """Create one validated executable-content entry."""
+    return CodeTrustEntry(feature, location, code, {} if context is None else context)
+
+
+_PAYLOAD_SHA256_KEY = "payload_sha256"
+
+
+def create_payload_entry(
+    feature: str,
+    location: str,
+    code: str,
+    payload: bytes,
+    context: Mapping[str, typing.Any] | None = None,
+) -> CodeTrustEntry:
+    """Create an entry that binds an opaque executable payload by SHA-256."""
+    entry_context = {} if context is None else dict(context)
+    if _PAYLOAD_SHA256_KEY in entry_context:
+        raise ValueError(f"{_PAYLOAD_SHA256_KEY!r} is reserved by code trust")
+    entry_context[_PAYLOAD_SHA256_KEY] = hashlib.sha256(payload).hexdigest()
+    return CodeTrustEntry(feature, location, code, entry_context)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ExecutionCapability:
+    """Opaque allow-list of exact executable-content identities."""
+
+    execution_identities: frozenset[bytes]
+
+
+def execution_capability_allows(
+    capability: object | None,
+    entries: CodeTrustEntrySource,
+) -> bool:
+    """Return whether a capability allows all supplied exact content identities."""
+    resolved_entries = tuple(entries() if callable(entries) else entries)
+    if not resolved_entries:
+        return True
+    if not isinstance(capability, _ExecutionCapability):
+        return False
+    return all(
+        entry.execution_identity() in capability.execution_identities
+        for entry in resolved_entries
+    )

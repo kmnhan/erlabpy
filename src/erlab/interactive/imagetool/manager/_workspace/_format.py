@@ -22,6 +22,7 @@ from erlab._provenance._document import GraphDocument
 from erlab.extensions._models import _script_name_key, _validate_source_hash
 from erlab.interactive import _persistence_constants, _qt_state
 from erlab.interactive.imagetool import _serialization
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     import os
@@ -763,4 +764,6 @@ def _restore_workspace_dataset_attrs(ds: xr.Dataset) -> xr.Dataset:
     restored.attrs = _restore_workspace_serialized_attrs(restored.attrs)
     for variable in restored.variables.values():
         variable.attrs = _restore_workspace_serialized_attrs(variable.attrs)
-    return _restore_unlabeled_dims(_serialization.restore_private_coords(restored))
+    return _restore_unlabeled_dims(
+        _netcdf.restore_private_coords(restored, _persistence_constants.ITOOL_DATA_NAME)
+    )

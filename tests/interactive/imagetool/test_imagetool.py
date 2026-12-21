@@ -82,6 +82,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
     issue_complete_execution_capability,
@@ -14833,8 +14834,8 @@ def test_edge_correction_uses_reviewed_custom_fit_once(qtbot, monkeypatch) -> No
     monkeypatch.setattr(erlab.interactive.utils, "load_fit_ui", lambda **_: fit)
     assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_deserialize_fit_dataset_blob",
+        fit_serialization,
+        "deserialize_dataset",
         lambda *_: pytest.fail("Decoded the fit twice"),
     )
     assert dialog.graph_output_name is None

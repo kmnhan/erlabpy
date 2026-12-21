@@ -1,10 +1,4 @@
-"""Internal replay graph for ImageTool provenance.
-
-The saved provenance schema stays in
-:mod:`erlab.interactive.imagetool.provenance`.
-This module compiles those specs into an execution/code-generation graph at runtime so
-shared file loads and shared structured operations are emitted or replayed once.
-"""
+"""Compile exported Python from recorded operations and user scripts."""
 
 from __future__ import annotations
 import __future__
@@ -1069,9 +1063,7 @@ def _compile_script_input(
             payload={"data": live_data},
         )
     elif history is not None and key is not None and key in history.roots:
-        from erlab.interactive.imagetool._provenance._recorded_code import (
-            _compile_recorded_history,
-        )
+        from erlab._provenance._recorded_code import _compile_recorded_history
 
         raw_key = _compile_recorded_history(
             graph,
@@ -1199,9 +1191,7 @@ def _compile_spec(
     if parsed is None:
         raise ReplayGraphError("Expected provenance spec")
     if recording := parsed._recording:
-        from erlab.interactive.imagetool._provenance._recorded_code import (
-            _compile_recorded_history,
-        )
+        from erlab._provenance._recorded_code import _compile_recorded_history
 
         return _compile_recorded_history(
             graph,

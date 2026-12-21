@@ -18,6 +18,13 @@ import xarray_lmfit
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._fit_code_trust import (
+    lmfit_expression_model_code_entries,
+    lmfit_model_code_entry,
+    lmfit_model_safe_parameter_expressions,
+    lmfit_parameter_expression_entries,
+    lmfit_result_code_entry,
+)
 from erlab._provenance._model import ScriptInput
 from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _fit1d as fit1d
@@ -36,13 +43,6 @@ from erlab.interactive._fit1d import (
     Fit1DTool,
     _ParameterEditDelegate,
     _ParameterTableModel,
-)
-from erlab.interactive._fit_code_trust import (
-    lmfit_expression_model_code_entries,
-    lmfit_model_code_entry,
-    lmfit_model_safe_parameter_expressions,
-    lmfit_parameter_expression_entries,
-    lmfit_result_code_entry,
 )
 from tests._qt_helpers import signal_receiver_count
 
@@ -2831,8 +2831,8 @@ def test_fit1d_persisted_result_digest_blocks_swapped_payload(
         raise AssertionError("tampered fit result was decoded")
 
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_deserialize_fit_dataset_blob",
+        fit_serialization,
+        "deserialize_dataset",
         fail_if_decoded,
     )
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
@@ -6346,9 +6346,7 @@ def test_fit1d_multi_fit_completion_failure_allows_refit(
 
     with monkeypatch.context() as patch:
         if failure == "serialize":
-            patch.setattr(
-                erlab.interactive.utils, "_serialize_fit_dataset_blob", fail_serialize
-            )
+            patch.setattr(fit_serialization, "serialize_dataset", fail_serialize)
         else:
             patch.setattr(tool, "_sync_multi_fit_view", fail_sync)
         tool._run_fit_multiple(2)
@@ -6389,9 +6387,7 @@ def test_fit1d_failed_cache_discards_previous_payload(qtbot, monkeypatch) -> Non
     def fail_serialize(_dataset):
         raise RuntimeError("serialization failed")
 
-    monkeypatch.setattr(
-        erlab.interactive.utils, "_serialize_fit_dataset_blob", fail_serialize
-    )
+    monkeypatch.setattr(fit_serialization, "serialize_dataset", fail_serialize)
     with pytest.raises(RuntimeError, match="serialization failed"):
         tool._cache_fit_result_payload()
     assert tool._serialized_fit_result_blob is None
@@ -6920,17 +6916,17 @@ def test_fit1d_result_deserialization_waits_for_approval(qtbot, monkeypatch) -> 
     unsafe_model = lmfit.models.ExpressionModel("slope * x + intercept")
     unsafe_params = unsafe_model.make_params(slope=1.0, intercept=0.0)
     result_ds = data.xlm.modelfit("x", model=unsafe_model, params=unsafe_params).load()
-    blob = erlab.interactive.utils._serialize_fit_dataset_blob(result_ds)
+    blob = fit_serialization.serialize_dataset(result_ds)
     deserialize_calls: list[np.ndarray] = []
-    original_deserialize = erlab.interactive.utils._deserialize_fit_dataset_blob
+    original_deserialize = fit_serialization.deserialize_dataset
 
     def tracked_deserialize(payload):
         deserialize_calls.append(np.asarray(payload))
         return original_deserialize(payload)
 
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_deserialize_fit_dataset_blob",
+        fit_serialization,
+        "deserialize_dataset",
         tracked_deserialize,
     )
 
@@ -6965,7 +6961,7 @@ def test_fit1d_safe_result_can_serialize_in_untrusted_document(
 
     tool.set_document_trust(untrusted_document_trust())
     tool._serialized_fit_result_blob = None
-    original_serialize = erlab.interactive.utils._serialize_fit_dataset_blob
+    original_serialize = fit_serialization.serialize_dataset
     serialize_calls: list[xr.Dataset] = []
 
     def tracked_serialize(dataset: xr.Dataset) -> np.ndarray:
@@ -6973,8 +6969,8 @@ def test_fit1d_safe_result_can_serialize_in_untrusted_document(
         return original_serialize(dataset)
 
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_serialize_fit_dataset_blob",
+        fit_serialization,
+        "serialize_dataset",
         tracked_serialize,
     )
 
@@ -7271,7 +7267,7 @@ def test_fit1d_source_replacement_discards_pending_result_retry(qtbot) -> None:
         params=unsafe_model.make_params(a=1.0, b=0.0),
         max_nfev=1,
     ).load()
-    blob = erlab.interactive.utils._serialize_fit_dataset_blob(unsafe_result)
+    blob = fit_serialization.serialize_dataset(unsafe_result)
 
     tool.set_document_trust(untrusted_document_trust(), notify=False)
 

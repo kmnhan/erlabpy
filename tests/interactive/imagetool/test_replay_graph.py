@@ -16,6 +16,7 @@ import xarray as xr
 
 import erlab
 import erlab.extensions._api as extension_api
+from erlab._provenance import _replay
 from erlab._provenance._code import (
     _SCRIPT_REPLAY_ALLOWED_BUILTINS,
     _code_uses_name,
@@ -81,16 +82,7 @@ from erlab._provenance._operations import (
     TransposeOperation,
     UniformInterpolationOperation,
 )
-from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
-from erlab.interactive.imagetool._provenance import _execution, _graph
-from erlab.interactive.imagetool._provenance._execution import (
-    execute_replay_graph,
-    rebuild_script_inputs,
-    rebuild_script_provenance,
-    replay_script_provenance,
-    script_provenance_replayable,
-)
-from erlab.interactive.imagetool._provenance._graph import (
+from erlab._provenance._replay import (
     ReplayGraph,
     ReplayGraphError,
     ResolvedReplayInput,
@@ -121,10 +113,19 @@ from erlab.interactive.imagetool._provenance._graph import (
     selected_provenance_code,
     selected_steps_spec,
 )
-from erlab.interactive.imagetool._provenance._trust import (
+from erlab._provenance._trust import (
     provenance_code_trust_entries,
     provenance_replay_graph_code_trust_entries,
     provenance_requires_code_trust,
+)
+from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
+from erlab.interactive.imagetool._provenance import _execution
+from erlab.interactive.imagetool._provenance._execution import (
+    execute_replay_graph,
+    rebuild_script_inputs,
+    rebuild_script_provenance,
+    replay_script_provenance,
+    script_provenance_replayable,
 )
 
 
@@ -1906,18 +1907,18 @@ def test_rebuild_named_inputs_keep_independent_values() -> None:
 
 
 def test_canonical_replay_keys_stay_bounded_for_long_chains() -> None:
-    first = _graph._canonical_key("source", {"left": 1, "right": 2})
-    reordered = _graph._canonical_key("source", {"right": 2, "left": 1})
+    first = _replay._canonical_key("source", {"left": 1, "right": 2})
+    reordered = _replay._canonical_key("source", {"right": 2, "left": 1})
 
     assert first == reordered
     assert first.startswith("canonical-sha256:")
     assert len(first) == 81
-    assert first != _graph._canonical_key("other", {"left": 1, "right": 2})
+    assert first != _replay._canonical_key("other", {"left": 1, "right": 2})
 
     keys: list[str] = []
     parent = first
     for index in range(256):
-        parent = _graph._canonical_key(
+        parent = _replay._canonical_key(
             "operation",
             {
                 "context": parent,
@@ -4334,7 +4335,7 @@ def test_replay_graph_emit_reports_script_rewrite_syntax_errors(monkeypatch) -> 
         return original_replace(code, replacements)
 
     monkeypatch.setattr(
-        _graph,
+        _replay,
         "_replace_code_identifiers",
         _raise_on_input_replacement,
     )
@@ -6756,9 +6757,7 @@ def test_recorded_code_requires_the_applied_extension_version(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from erlab._provenance import FileLoad, FileVersion, ProvenanceGraph
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     script_path = tmp_path / "loader.py"
     script_path.write_text(
@@ -6833,21 +6832,21 @@ def test_partition_module_prologue_without_combined_docstring_and_future(
     code: str,
     expected: tuple[str | None, str, str],
 ) -> None:
-    assert _graph._partition_module_prologue(code) == expected
+    assert _replay._partition_module_prologue(code) == expected
 
 
 def test_script_output_rename_handles_identity_and_annotated_binding() -> None:
     codes = ["result: object = data", "final = result"]
 
     assert (
-        _graph._replace_script_output_identifiers(
+        _replay._replace_script_output_identifiers(
             codes,
             previous_name="result",
             output_name="result",
         )
         == codes
     )
-    assert _graph._replace_script_output_identifiers(
+    assert _replay._replace_script_output_identifiers(
         codes,
         previous_name="result",
         output_name="processed",
@@ -6912,7 +6911,7 @@ def test_script_code_flushes_before_framework_named_output(active_name: str) -> 
 
 
 def test_script_output_rename_starts_at_an_earlier_conditional_binding() -> None:
-    renamed = _graph._replace_script_output_identifiers(
+    renamed = _replay._replace_script_output_identifiers(
         ["if False:\n    result = data\nresult = data + 1"],
         previous_name="result",
         output_name="processed",
@@ -6925,7 +6924,7 @@ def test_script_output_rename_starts_at_an_earlier_conditional_binding() -> None
 
 
 def test_script_output_rename_waits_for_a_later_binding() -> None:
-    renamed = _graph._replace_script_output_identifiers(
+    renamed = _replay._replace_script_output_identifiers(
         ["intermediate = data", "result = intermediate + 1"],
         previous_name="result",
         output_name="processed",
@@ -9636,7 +9635,7 @@ def test_composition_preserves_pinned_root_provider(tmp_path: pathlib.Path) -> N
     graph = compile_replay_graph(
         composed,
         trusted_user_code=True,
-        live_input_resolver=lambda item: _graph.ResolvedReplayInput(raw, item, "raw"),
+        live_input_resolver=lambda item: _replay.ResolvedReplayInput(raw, item, "raw"),
     )
     xr.testing.assert_identical(
         execute_replay_graph(graph, authorize=_authorize_execution), raw + 2
@@ -9713,7 +9712,7 @@ def test_raw_provider_replaces_stale_selected_checkpoint_ancestry() -> None:
 
     result, rebuilt = rebuild_script_provenance(
         spec,
-        live_input_resolver=lambda item: _graph.ResolvedReplayInput(raw, item, "raw"),
+        live_input_resolver=lambda item: _replay.ResolvedReplayInput(raw, item, "raw"),
         _capture_input_revision=capture,
     )
     xr.testing.assert_identical(result, raw.isel(x=slice(1, None)))

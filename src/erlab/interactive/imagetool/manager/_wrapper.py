@@ -18,8 +18,8 @@ from erlab._provenance._operations import (
     ChunkOperation,
     ImageToolSelectionSourceBinding,
 )
+from erlab._provenance._trust import remap_script_input_provenance
 from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._trust import remap_script_input_provenance
 
 __all__ = ["_ImageToolWrapper", "_ManagedWindowNode"]
 
@@ -71,7 +71,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import ToolProvenanceOperation
-    from erlab.interactive.imagetool._provenance._graph import ReplayGraph
+    from erlab._provenance._replay import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.slicer import ArraySlicer
@@ -2712,10 +2712,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if provenance_spec is None:
             return None
         if self.manager._is_figure_uid(self.uid) and provenance_spec.replay_inputs:
-            from erlab.interactive.imagetool._provenance._graph import (
-                ReplayGraphError,
-                compile_replay_graph,
-            )
+            from erlab._provenance._replay import ReplayGraphError, compile_replay_graph
 
             try:
                 compile_replay_graph(

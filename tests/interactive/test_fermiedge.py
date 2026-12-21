@@ -23,6 +23,7 @@ from erlab._provenance._operations import (
     GoldEdgeOperation,
     GoldFitOperation,
 )
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive.fermiedge import (
     EdgeFitSignals,
@@ -452,7 +453,7 @@ def test_fit1d_persistence_helper_edges(qtbot, monkeypatch, gold) -> None:
         .xlm.modelfit(win._coord_name, model=win._model, params=win._params, max_nfev=2)
         .load()
     )
-    blob = erlab.interactive.utils._serialize_fit_dataset_blob(restored_result_ds)
+    blob = fit_serialization.serialize_dataset(restored_result_ds)
     win._serialized_fit_result_blob = blob
     win._pending_persisted_fit_is_current = True
     appended = win._append_persistence_payload(empty)

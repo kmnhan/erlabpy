@@ -708,10 +708,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         return self._OUTPUT_TRANSPOSE
 
     def _copy_provenance_code(self, spec: ToolProvenanceSpec | None) -> str:
-        from erlab.interactive.imagetool._provenance._graph import (
-            ReplayGraphError,
-            emit_replay_code,
-        )
+        from erlab._provenance._replay import ReplayGraphError, emit_replay_code
 
         # Minimum Gradient uses xarray arithmetic. Keep its attribute policy
         # local to that step, including when the input is a recorded selection.

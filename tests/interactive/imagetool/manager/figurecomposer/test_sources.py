@@ -32,6 +32,8 @@ from erlab._provenance._operations import (
     QSelAggregationOperation,
     QSelOperation,
 )
+from erlab._provenance._replay import ResolvedReplayInput, compile_replay_graph
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import (
     FigureAxesSelectionState,
@@ -69,10 +71,6 @@ from erlab.interactive._figurecomposer._ui import (
     _toolbar_dialogs as figurecomposer_toolbar_dialogs,
 )
 from erlab.interactive.imagetool._provenance._execution import execute_replay_graph
-from erlab.interactive.imagetool._provenance._graph import (
-    ResolvedReplayInput,
-    compile_replay_graph,
-)
 from tests.interactive.imagetool.manager.figurecomposer._common import (
     _activate_combo_index,
     _clear_clipboard,
@@ -6044,7 +6042,6 @@ def _captured_fit_source():
 
 
 def test_figure_composer_fit_snapshot_is_detached_and_safe(monkeypatch) -> None:
-    import erlab.interactive.utils
     from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
 
     result, snapshot = _captured_fit_source()
@@ -6066,9 +6063,7 @@ def test_figure_composer_fit_snapshot_is_detached_and_safe(monkeypatch) -> None:
     def blocked_decode(*args, **kwargs):
         raise AssertionError("Native arrays must not decode a model")
 
-    monkeypatch.setattr(
-        erlab.interactive.utils, "_deserialize_fit_dataset_blob", blocked_decode
-    )
+    monkeypatch.setattr(fit_serialization, "deserialize_dataset", blocked_decode)
     xr.testing.assert_identical(restored.native_dataset.modelfit_best_fit, expected)
     xr.testing.assert_identical(
         restored.native_dataset.modelfit_weights,

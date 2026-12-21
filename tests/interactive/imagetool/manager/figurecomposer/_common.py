@@ -29,6 +29,11 @@ from erlab._provenance._model import (
     file_load,
     script,
 )
+from erlab._provenance._replay import (
+    ReplayGraphError,
+    compile_replay_graph,
+    emit_replay_code,
+)
 from erlab.interactive._figurecomposer import (
     FigureComposerTool,
     FigureMethodFamily,
@@ -44,11 +49,6 @@ from erlab.interactive._figurecomposer._ui import (
 from erlab.interactive._options import options
 from erlab.interactive._options.schema import FigureOptions
 from erlab.interactive._widgets import _Separator
-from erlab.interactive.imagetool._provenance._graph import (
-    ReplayGraphError,
-    compile_replay_graph,
-    emit_replay_code,
-)
 from erlab.io.exampledata import generate_hvdep_cuts
 from tests._qt_helpers import InMemoryClipboard
 

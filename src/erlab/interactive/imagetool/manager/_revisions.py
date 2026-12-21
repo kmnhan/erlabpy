@@ -39,7 +39,7 @@ from erlab._provenance._operations import (
     AssignScalarCoordOperation,
     ScriptCodeOperation,
 )
-from erlab.interactive.imagetool._provenance._trust import (
+from erlab._provenance._trust import (
     provenance_requires_code_trust,
     remap_script_input_provenance,
     script_replay_source_input_names,

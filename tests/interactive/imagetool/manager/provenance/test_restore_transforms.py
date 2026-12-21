@@ -745,10 +745,8 @@ def test_closed_source_reloads_keep_source_recipe_depth_and_transform_once(
 def test_selected_input_revert_preserves_exact_raw_revision_code_approval(
     qtbot, monkeypatch, tmp_path, manager_context, approved
 ) -> None:
+    from erlab._provenance._trust import provenance_code_trust_entries
     from erlab.interactive._code_trust import untrusted_document_trust
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_code_trust_entries,
-    )
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,
     )
@@ -866,12 +864,10 @@ def test_relative_restore_keeps_only_its_own_parameter_expression_approval(
     qtbot, tmp_path, manager_context, approved, file_backed
 ) -> None:
     from erlab._provenance._operations import ModelFitOperation, _ModelFitParameterSpec
+    from erlab._provenance._trust import provenance_code_trust_entries
     from erlab.interactive._code_trust import (
         execution_capability_allows,
         untrusted_document_trust,
-    )
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_code_trust_entries,
     )
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,
@@ -976,10 +972,8 @@ def test_exact_selected_checkpoint_revert_keeps_pin_without_replaying_fit(
     qtbot, monkeypatch, tmp_path, manager_context, approved, multiple
 ) -> None:
     from erlab._provenance._operations import ModelFitOperation, _ModelFitParameterSpec
+    from erlab._provenance._trust import provenance_code_trust_entries
     from erlab.interactive._code_trust import untrusted_document_trust
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_code_trust_entries,
-    )
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,
     )
@@ -2329,7 +2323,7 @@ def test_script_reads_shared_recorded_file_once(
     qtbot, manager_context, tmp_path, export
 ):
     from erlab._provenance._model import parse_tool_provenance_spec
-    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+    from erlab._provenance._replay import emit_replay_code
 
     scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
     path = tmp_path / "scan.nc"
@@ -2444,7 +2438,7 @@ def test_pasted_script_keeps_both_managers_recorded_files(
     qtbot, manager_context, tmp_path
 ):
     from erlab._provenance._model import parse_tool_provenance_spec
-    from erlab.interactive.imagetool._provenance._graph import emit_replay_code
+    from erlab._provenance._replay import emit_replay_code
 
     scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
     with manager_context() as sender:

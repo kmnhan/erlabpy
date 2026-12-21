@@ -49,11 +49,11 @@ from erlab._provenance._operations import (
     SqueezeOperation,
     TransposeOperation,
 )
+from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive.imagetool import _kspace_conversion, itool
 from erlab.interactive.imagetool._provenance import _execution
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager import fetch
 from erlab.interactive.imagetool.manager._console import ToolNamespace
 from erlab.interactive.imagetool.manager._details_panel import _DetailsPanelController

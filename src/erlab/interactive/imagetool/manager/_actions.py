@@ -29,11 +29,11 @@ from erlab._provenance._model import (
     full_data,
 )
 from erlab._provenance._settings import ExecutionSettings
+from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
 from erlab.interactive.imagetool import _kspace_conversion
 from erlab.interactive.imagetool._colorlevels import image_display_dtype
 from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager._dependency import _combine_source_states
 from erlab.interactive.imagetool.manager._dialogs import (
     _BatchOperationDialog,

@@ -14,6 +14,7 @@ from erlab._provenance._model import (
     parse_tool_provenance_spec,
 )
 from erlab.interactive import _persistence_constants
+from erlab.utils import _netcdf
 
 __all__ = ["BaseImageTool", "ImageTool"]
 
@@ -52,9 +53,9 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from weakref import ReferenceType
 
+    from erlab._code_trust import CodeTrustManifest
     from erlab._provenance._graph import DisplayFilter
     from erlab.interactive._code_trust._api import _DocumentTrust
-    from erlab.interactive._code_trust._core import CodeTrustManifest
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
     from erlab.interactive.imagetool.slicer import ArraySlicer
 
@@ -236,9 +237,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
         return spec
 
     def _provenance_code_trust_manifest(self) -> CodeTrustManifest:
-        from erlab.interactive.imagetool._provenance._trust import (
-            provenance_code_trust_entries,
-        )
+        from erlab._provenance._trust import provenance_code_trust_entries
 
         manager = (
             self.slicer_area._manager_instance if self.slicer_area._in_manager else None
@@ -349,7 +348,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
             The name of the target netcdf file.
 
         """
-        _serialization.encode_private_coords(
+        _netcdf.encode_private_coords(
             self.to_dataset(), _persistence_constants.ITOOL_DATA_NAME
         ).to_netcdf(filename, engine="h5netcdf", invalid_netcdf=True)
 
@@ -365,9 +364,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
             Additional keyword arguments passed to the constructor.
 
         """
-        ds = _serialization.restore_private_coords(
-            ds, _persistence_constants.ITOOL_DATA_NAME
-        )
+        ds = _netcdf.restore_private_coords(ds, _persistence_constants.ITOOL_DATA_NAME)
         saved_version = ds.attrs.get("erlab_version", "0.0.0")
         if erlab.utils.misc.is_newer_version(saved_version):  # pragma: no cover
             erlab.utils.misc.emit_user_level_warning(

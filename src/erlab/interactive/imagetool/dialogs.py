@@ -78,15 +78,13 @@ from erlab._provenance._operations import (
     ThinOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._trust import provenance_operation_requires_code_trust
 from erlab.interactive.imagetool import _kspace_conversion
 from erlab.interactive.imagetool._dialog_widgets import (
     CoordinateEditorWidget,
     CoordinateGridWidget,
     KspaceInputCoordinatesControl,
     prompt_kspace_input_coordinates,
-)
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_requires_code_trust,
 )
 from erlab.interactive.imagetool.viewer_state import _child_colormap_kwargs
 

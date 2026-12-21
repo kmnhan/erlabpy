@@ -43,6 +43,8 @@ from erlab._provenance._operations import (
     ScriptCodeOperation,
     _ModelFitParameterSpec,
 )
+from erlab._provenance._trust import provenance_operation_code_trust_entries
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
     create_entry,
@@ -60,9 +62,6 @@ from erlab.interactive._file_loaders import (
 )
 from erlab.interactive.imagetool import ImageTool
 from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_code_trust_entries,
-)
 from erlab.interactive.imagetool.manager._dependency import _ManagerDependencyTracker
 from erlab.interactive.imagetool.manager._modelview import (
     _FIGURE_SOURCE_MIME,
@@ -2163,8 +2162,8 @@ def test_load_fit_ui_requires_approval_before_decode(monkeypatch, tmp_path, outc
     monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda _: [str(path)])
     monkeypatch.setattr(utils, "confirm_code_trust", review)
     monkeypatch.setattr(
-        utils,
-        "_deserialize_fit_dataset_blob",
+        fit_serialization,
+        "deserialize_dataset",
         lambda _: pytest.fail("Unexpected decode"),
     )
     monkeypatch.setattr(
@@ -2182,7 +2181,7 @@ def test_load_fit_ui_safe_inputs_need_no_review(monkeypatch, tmp_path, kind):
     path = tmp_path / "selected.nc"
     if kind == "erlab":
         data = _fit_dataset_with_hint("erlab")
-        path.write_bytes(utils._serialize_fit_dataset_blob(data).tobytes())
+        path.write_bytes(fit_serialization.serialize_dataset(data).tobytes())
     elif kind == "coefficients":
         data = xr.Dataset(
             {"modelfit_coefficients": ("param", [0.1, 0.2])},
@@ -2214,19 +2213,16 @@ def test_load_fit_ui_safe_inputs_need_no_review(monkeypatch, tmp_path, kind):
 
 
 def test_fit_dataset_private_coord_data_name_edge_cases() -> None:
-    utils = erlab.interactive.utils
-
-    assert utils._fit_dataset_private_coord_data_name(xr.Dataset()) is None
+    assert fit_serialization.private_coord_data_name(xr.Dataset()) is None
     result_only = xr.Dataset({"modelfit_results": xr.DataArray("serialized")})
-    assert utils._fit_dataset_private_coord_data_name(result_only) == "modelfit_results"
+    assert fit_serialization.private_coord_data_name(result_only) == "modelfit_results"
 
 
 def test_empty_fit_dataset_blob_roundtrip_has_no_private_coord_data() -> None:
-    utils = erlab.interactive.utils
     empty = xr.Dataset()
 
-    blob = utils._serialize_fit_dataset_blob(empty)
-    restored = utils._deserialize_fit_dataset_blob(blob)
+    blob = fit_serialization.serialize_dataset(empty)
+    restored = fit_serialization.deserialize_dataset(blob)
 
     xr.testing.assert_identical(restored, empty)
 
@@ -2265,7 +2261,7 @@ def _fit_dataset_with_hint(kind: str = "builtin") -> xr.Dataset:
 def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released):
     import xarray_lmfit
 
-    from erlab.interactive._fit_code_trust import lmfit_result_code_entry
+    from erlab._provenance._fit_code_trust import lmfit_result_code_entry
 
     dataset = _fit_dataset_with_hint(kind)
     original = dataset.modelfit_results.item()
@@ -2278,7 +2274,7 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
             external.modelfit_results.item().eval(), original.eval()
         )
     else:
-        blob = erlab.interactive.utils._serialize_fit_dataset_blob(dataset)
+        blob = fit_serialization.serialize_dataset(dataset)
 
     for _roundtrip in range(2):
         entry = lmfit_result_code_entry(
@@ -2290,7 +2286,7 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
             or (released and kind.startswith("erlab") and _roundtrip == 0)
         )
         assert (entry is not None) is requires_code
-        restored = erlab.interactive.utils._deserialize_fit_dataset_blob(blob)
+        restored = fit_serialization.deserialize_dataset(blob)
         xr.testing.assert_identical(
             restored.drop_vars("modelfit_results"),
             dataset.drop_vars("modelfit_results"),
@@ -2308,7 +2304,7 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
                 parameter.expr,
                 parameter.vary,
             )
-        normalized = erlab.interactive.utils._normalize_fit_dataset_blob(blob)
+        normalized = fit_serialization.normalize_dataset(blob)
         if kind == "callable":
             np.testing.assert_array_equal(normalized, blob)
         normalized_entry = lmfit_result_code_entry(
@@ -2319,20 +2315,19 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
         )
         if kind == "expression":
             assert normalized_entry.execution_identity() == entry.execution_identity()
-        normalized_dataset = erlab.interactive.utils._deserialize_fit_dataset_blob(
-            normalized
-        )
+        normalized_dataset = fit_serialization.deserialize_dataset(normalized)
         xr.testing.assert_identical(
             normalized_dataset.drop_vars("modelfit_results"),
             dataset.drop_vars("modelfit_results"),
         )
-        blob = erlab.interactive.utils._serialize_fit_dataset_blob(restored)
+        blob = fit_serialization.serialize_dataset(restored)
 
 
 @pytest.mark.parametrize("consumer", ["figure", "provenance"])
 def test_builtin_fit_result_consumers_need_no_code_approval(qtbot, consumer):
     from erlab._provenance._model import parse_tool_provenance_spec
     from erlab._provenance._operations import CorrectWithEdgeOperation
+    from erlab._provenance._trust import provenance_requires_code_trust
     from erlab.interactive._figurecomposer import (
         FigureComposerTool,
         FigureOperationState,
@@ -2340,9 +2335,6 @@ def test_builtin_fit_result_consumers_need_no_code_approval(qtbot, consumer):
         _rendering,
     )
     from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_requires_code_trust,
-    )
 
     dataset = _fit_dataset_with_hint()
     if consumer == "figure":
@@ -2414,8 +2406,8 @@ def test_fit_dataset_blob_restores_multipeak_components(nested, prefix) -> None:
         {"spectrum_modelfit_results": xr.DataArray([[result, result]], dims=("a", "b"))}
     )
 
-    restored = erlab.interactive.utils._deserialize_fit_dataset_blob(
-        erlab.interactive.utils._serialize_fit_dataset_blob(dataset)
+    restored = fit_serialization.deserialize_dataset(
+        fit_serialization.serialize_dataset(dataset)
     )
 
     assert restored.spectrum_modelfit_results.shape == (1, 2)
@@ -6639,7 +6631,6 @@ def _released_tool_fit_input(kind: str):
 def test_standalone_tool_adopts_released_fit_provenance(
     qtbot, tmp_path, monkeypatch, kind, signed
 ) -> None:
-    from erlab.analysis.fit import _serialization as fit_serialization
     from erlab.interactive._code_trust import document_trust_is_trusted
     from erlab.interactive._code_trust._application import (
         reset_saved_code_trust,
@@ -6747,13 +6738,11 @@ def test_standalone_tool_normalizes_approved_provenance_before_save(qtbot) -> No
 def test_standalone_fit_child_save_refresh_save_preserves_trust(
     qtbot, tmp_path, auto_update
 ) -> None:
+    from erlab._code_trust import CodeTrustReason
     from erlab._provenance._operations import NormalizeOperation
+    from erlab._provenance._trust import provenance_code_trust_entries
     from erlab.interactive._code_trust import document_trust_is_trusted
-    from erlab.interactive._code_trust._core import CodeTrustReason
     from erlab.interactive._fit1d import Fit1DTool
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_code_trust_entries,
-    )
 
     _data, corrected, released_input = _released_tool_fit_input("builtin")
     parent = ImageTool(corrected)
@@ -6877,7 +6866,6 @@ def _saved_imagetool_with_fit_provenance(qtbot, tmp_path, kind):
 def test_external_imagetool_fit_child_requires_provenance_approval(
     qtbot, tmp_path, monkeypatch, kind
 ) -> None:
-    from erlab.analysis.fit import _serialization as fit_serialization
     from erlab.interactive._code_trust import document_trust_is_trusted
     from erlab.interactive._code_trust._application import reset_saved_code_trust
     from erlab.interactive._fit1d import Fit1DTool
@@ -7064,9 +7052,8 @@ def test_managed_imagetool_duplicates_transfer_host_provenance_approval(
 def test_standalone_refresh_adopts_physical_data_without_authorizing_new_code(
     qtbot, tmp_path, monkeypatch, deferred, incoming_kind
 ) -> None:
-    from erlab.analysis.fit import _serialization as fit_serialization
+    from erlab._code_trust import CodeTrustReason
     from erlab.interactive._code_trust import document_trust_is_trusted
-    from erlab.interactive._code_trust._core import CodeTrustReason
 
     _data, previous_data, previous_input = _released_tool_fit_input(
         "callable" if incoming_kind == "expression" else "expression"
@@ -7891,7 +7878,7 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     image_node = _ManagedWindowNode(
         manager,
         "image-child",
-        None,
+        node.uid,
         None,
         window_kind="imagetool",
     )
@@ -7919,10 +7906,9 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
         )
 
     image_node.set_output_binding("out", auto_update=True, state="stale")
-    assert image_node.output_id == "out"
-    assert image_node._source_state == "stale"
-    assert image_node._source_auto_update is True
-    assert image_node._output_id == "out"
+    assert image_node.output_binding == (node.uid, "out")
+    assert image_node.source_state == "stale"
+    assert image_node.source_auto_update
     assert manager.tree_view.refreshed[-1] == "image-child"
 
     source_spec = full_data()

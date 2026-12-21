@@ -23,8 +23,8 @@ from xarray.namedarray.utils import is_duck_dask_array
 import erlab
 from erlab._provenance._checkpoint import FileVersion, _same_variable
 from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool.manager._workspace import _store as workspace_store
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, Iterator, Mapping
@@ -1801,7 +1801,7 @@ def _read_workspace_dataset_group_h5py(
             name
             for name, dataset in datasets.items()
             if name != data_name
-            and _serialization.coord_name_needs_private_storage(name)
+            and _netcdf.coord_name_needs_private_storage(name)
             and _workspace_h5py_dataset_storage_supported(dataset)
         )
         if isinstance(scalar_coord_names, str):
@@ -1841,7 +1841,7 @@ def _read_workspace_dataset_group_h5py(
             )
         }
 
-        private_records = _serialization.private_coord_records_from_attrs(data_attrs)
+        private_records = _netcdf.private_coord_records_from_attrs(data_attrs)
         for record in private_records or ():
             variable_name = record["variable_name"]
             if variable_name not in group or not isinstance(
@@ -1910,7 +1910,7 @@ def _read_workspace_dataset_group_h5py(
                     continue
                 data_vars[variable_name] = variable
 
-        ds = _serialization.restore_private_coords(
+        ds = _netcdf.restore_private_coords(
             xr.Dataset(
                 data_vars,
                 coords=coords,
@@ -1942,7 +1942,7 @@ def _workspace_dataset_can_write_h5py(ds: xr.Dataset) -> bool:
         return False
     if _workspace_h5py_dataset_has_only_independent_tool_items(ds, data_name):
         return True
-    private_data_names = set(_serialization.private_coord_variable_names(ds, data_name))
+    private_data_names = set(_netcdf.private_coord_variable_names(ds, data_name))
     extra_data_names = _workspace_h5py_extra_tool_data_names(ds, data_name)
     if any(
         name != data_name
@@ -1976,7 +1976,7 @@ def _workspace_dataset_can_write_h5py(ds: xr.Dataset) -> bool:
         if name in data_array.dims:
             continue
         if (
-            _serialization.coord_name_needs_private_storage(name)
+            _netcdf.coord_name_needs_private_storage(name)
             or not _workspace_h5py_coord_dims_fit(coord, data_array)
             or not _workspace_h5py_dataarray_can_write(coord)
         ):
@@ -2015,7 +2015,7 @@ def _write_workspace_dataset_group_h5py(
     data_name = _workspace_h5py_data_name(ds)
     if data_name is None:
         return False
-    private_data_names = _serialization.private_coord_variable_names(ds, data_name)
+    private_data_names = _netcdf.private_coord_variable_names(ds, data_name)
 
     ensure_workspace_hdf5_filters_registered()
     group_path = group_path.strip("/")
@@ -2227,7 +2227,7 @@ def _write_workspace_dataset_group_to_file(
 
     data_name = _workspace_h5py_data_name(ds)
     if data_name is not None:
-        ds = _serialization.encode_private_coords(ds, data_name)
+        ds = _netcdf.encode_private_coords(ds, data_name)
     ds = _sanitize_workspace_attr_names(ds)
     stale_encoding_keys = {
         "_FillValue",

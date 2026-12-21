@@ -47,6 +47,11 @@ from erlab._provenance._operations import (
     GaussianFilterOperation,
     ScriptCodeOperation,
 )
+from erlab._provenance._replay import (
+    ReplayGraphError,
+    compile_replay_graph,
+    emit_replay_code,
+)
 from erlab.extensions._models import _script_name_key
 from erlab.extensions._routine import _detached_routine_output, _readonly_array
 from erlab.interactive.imagetool._provenance._execution import (
@@ -55,11 +60,6 @@ from erlab.interactive.imagetool._provenance._execution import (
     file_load_source_status,
     replay_file_provenance,
     replay_script_provenance,
-)
-from erlab.interactive.imagetool._provenance._graph import (
-    ReplayGraphError,
-    compile_replay_graph,
-    emit_replay_code,
 )
 from erlab.interactive.imagetool.manager._extensions import (
     _controller as extension_controller,

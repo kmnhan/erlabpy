@@ -30,8 +30,8 @@ from erlab._provenance._model import (
     strip_partial_operation_groups,
 )
 from erlab._provenance._operations import ScriptCodeOperation
-from erlab.interactive._widgets import _CenteredIconToolButton
-from erlab.interactive.imagetool._provenance._graph import (
+from erlab._provenance._recorded_code import _emit_recorded_lineage, _notebook_name
+from erlab._provenance._replay import (
     ReplayGraphError,
     SelectedProvenanceScope,
     compile_replay_graph,
@@ -40,10 +40,7 @@ from erlab.interactive.imagetool._provenance._graph import (
     selected_provenance_code,
     selected_steps_spec,
 )
-from erlab.interactive.imagetool._provenance._recorded_code import (
-    _emit_recorded_lineage,
-    _notebook_name,
-)
+from erlab.interactive._widgets import _CenteredIconToolButton
 from erlab.interactive.imagetool.manager._source_labels import script_input_source_label
 from erlab.interactive.imagetool.manager._widgets import (
     _METADATA_DERIVATION_ACTIVATABLE_ROLE,

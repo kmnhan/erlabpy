@@ -14,6 +14,7 @@ from qtpy import QtCore, QtWidgets
 import erlab.interactive._code_trust as code_trust
 import erlab.interactive._code_trust._application as _application
 import erlab.interactive._code_trust._notary as _notary
+from erlab._code_trust import CodeTrustEntry, CodeTrustManifest
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
     approve_document_trust,
@@ -29,7 +30,6 @@ from erlab.interactive._code_trust._api import (
     _document_trust_after_save,
     _group_manifest_review_entries,
 )
-from erlab.interactive._code_trust._core import CodeTrustEntry, CodeTrustManifest
 from erlab.interactive._code_trust._locations import (
     document_path_is_trusted,
     validate_trusted_location,

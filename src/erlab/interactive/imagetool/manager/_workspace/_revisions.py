@@ -12,11 +12,9 @@ from erlab._provenance._checkpoint import _immutable_values
 from erlab._provenance._code import _validate_active_name
 from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import parse_tool_provenance_spec
+from erlab._provenance._trust import provenance_requires_code_trust
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_requires_code_trust,
-)
 from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
     _InputLabels,
@@ -39,6 +37,7 @@ from erlab.interactive.imagetool.manager._workspace._storage import (
 )
 from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
 from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     import os
@@ -294,7 +293,10 @@ def revision_object_writes(
         )
         # The save snapshot already owns the variable metadata.
         dataset = workspace_format._sanitize_workspace_attr_names(
-            _serialization.encode_private_coords(dataset), copy=False
+            _netcdf.encode_private_coords(
+                dataset, _persistence_constants.ITOOL_DATA_NAME
+            ),
+            copy=False,
         )
         # A new direct view uses the exact accepted array, even when the
         # editor has since published another result. The original checkpoint

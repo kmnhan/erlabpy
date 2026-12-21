@@ -617,6 +617,48 @@ def test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(graph):
     assert not np.isclose(old, new)
 
 
+def test_coordinate_selection_and_fit_storage_without_a_window():
+    from lmfit.models import LinearModel
+
+    from erlab._provenance._model import (
+        decode_provenance_value,
+        encode_provenance_value,
+    )
+    from erlab._provenance._operations import (
+        ImageToolSelectionSourceBinding,
+        ModelFitOperation,
+    )
+
+    data = xr.DataArray(np.arange(6.0), coords={"x": np.arange(6.0)})
+    selection = ImageToolSelectionSourceBinding(
+        selection_mode="qsel", selection_indexers={"x": 2}
+    ).materialize(data)
+    xr.testing.assert_identical(selection.apply(data), data.sel(x=2))
+    assert ".qsel(" in selection.display_code()
+
+    fit = LinearModel().fit(data.values, x=data.x.values, slope=0.5, intercept=0)
+    dataset = data.assign_coords({"sample angle": ("x", data.values)}).to_dataset(
+        name="scan"
+    )
+    dataset["modelfit_results"] = xr.DataArray(fit)
+    saved = encode_provenance_value(dataset)
+    restored = decode_provenance_value(saved, allow_code_payload=True)
+    xr.testing.assert_identical(restored.scan, dataset.scan)
+    assert restored.modelfit_results.item().params["slope"].value == pytest.approx(1.0)
+
+    expression = ModelFitOperation(
+        fit_dim="x",
+        model="PolynomialModel",
+        model_kwargs={"degree": 1},
+        parameters={"c0": {"value": 1.0}, "c1": {"expr": "2 * c0"}},
+        method="leastsq",
+        parameter="c1",
+        output="value_valid_stderr",
+    )
+    with pytest.raises(PermissionError):
+        expression.apply(data)
+
+
 def test_acceptance_path_imports_no_qt_or_manager() -> None:
     code = textwrap.dedent("""
         import runpy
@@ -625,9 +667,8 @@ def test_acceptance_path_imports_no_qt_or_manager() -> None:
         class BlockHost:
             def find_spec(self, fullname, path, target=None):
                 blocked = {"qtpy", "PyQt6", "PySide6", "pyqtgraph"}
-                if fullname.partition(".")[0] in blocked or fullname.startswith(
-                    "erlab.interactive.imagetool.manager"
-                ):
+                if (fullname.partition(".")[0] in blocked
+                        or fullname == "erlab.interactive"):
                     raise AssertionError(f"Unexpected host import: {fullname}")
                 return None
 
@@ -640,7 +681,9 @@ def test_acceptance_path_imports_no_qt_or_manager() -> None:
         suite["test_tool_view_owns_only_its_group_across_copy_and_restore"](suite["ProvenanceGraph"]())
         suite["test_accepted_tool_uses_one_selection_for_all_results"](suite["ProvenanceGraph"]())
         suite["test_tool_output_reapplies_accepted_inputs_without_refresh"]()
-        assert "erlab.interactive.imagetool.manager" not in sys.modules
+        suite["test_coordinate_selection_and_fit_storage_without_a_window"]()
+        suite["test_recorded_code_preserves_each_steps_settings"]()
+        assert "erlab.interactive" not in sys.modules
     """)
     subprocess.run([sys.executable, "-c", code, __file__], check=True)
 
@@ -1691,10 +1734,8 @@ def test_auto_failure_is_isolated_and_retried_on_next_change(graph):
 def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_graph):
     from erlab._provenance import FileVersion
     from erlab._provenance._operations import ConcatOperation, IselOperation
-    from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
+    from erlab._provenance._replay import ReplayGraphError
 
     graph, path, load, reads = file_graph
     f0 = "original"
@@ -1764,10 +1805,8 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
 
 
 def test_full_code_requires_unambiguous_checkpoint_names(graph):
-    from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
+    from erlab._provenance._replay import ReplayGraphError
 
     a = graph.add_source("A", xr.DataArray(1))
     b = graph.add_source("B", xr.DataArray(2))
@@ -1872,9 +1911,7 @@ def test_full_code_shares_dask_import_across_automatic_chunks(graph):
     import dask
 
     from erlab._provenance._operations import ChunkOperation
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     scan = xr.DataArray(np.arange(288).reshape(24, 12), dims=("x", "y"))
     source = graph.add_source("scan", scan)
@@ -1910,9 +1947,7 @@ def test_full_code_preserves_a_shared_auxiliary_input(graph):
         ConcatOperation,
         KspaceWorkFunctionOperation,
     )
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     data = xr.DataArray([1, 2], dims="x", attrs={"analyzer_work_function": 3.0})
     a = graph.add_source("A", data)
@@ -1950,9 +1985,7 @@ def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, monkeypatch, s
         KspaceSetNormalOperation,
         KspaceWorkFunctionOperation,
     )
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     data = xr.DataArray(
         np.arange(27.0).reshape(3, 3, 3),
@@ -2754,9 +2787,7 @@ def test_versioned_copy_keeps_unchunked_selected_variable_and_cast_lazy(
 
     from erlab._provenance import FileLoad, FileVersion
     from erlab._provenance._model import FileDataSelection, FileReplayCall
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     path = tmp_path / "counts.nc"
     counts = xr.DataArray(np.arange(12, dtype=np.int16), dims="x", name="counts")
@@ -2816,9 +2847,7 @@ def test_recorded_file_code_distinguishes_none_and_tuple_variable_keys(
 
     from erlab._provenance import FileLoad, FileVersion
     from erlab._provenance._model import FileDataSelection, FileReplayCall
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     path = tmp_path / "names.nc"
     values = xr.Dataset({"raw": ("x", [3.0, 4.0]), "clean": ("x", [1.0, 2.0])})
@@ -2910,10 +2939,8 @@ def test_xarray_loader_does_not_pin_only_the_container_of_multifile_data(
     from erlab._provenance import FileLoad
     from erlab._provenance._files import _capture_loader_file
     from erlab._provenance._model import FileDataSelection, FileReplayCall
-    from erlab.interactive.imagetool._provenance._graph import ReplayGraphError
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
+    from erlab._provenance._replay import ReplayGraphError
 
     path = tmp_path / "container.h5"
     other = tmp_path / "values.h5"
@@ -3748,9 +3775,7 @@ def test_composing_histories_rejects_different_calculations_with_the_same_id(
 
 def test_recorded_code_preserves_each_steps_settings():
     from erlab._provenance._operations import NormalizeOperation
-    from erlab.interactive.imagetool._provenance._recorded_code import (
-        _emit_recorded_lineage,
-    )
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     graph = ProvenanceGraph()
     source = xr.DataArray([1.0, 3.0], dims="x", attrs={"unit": "count"})

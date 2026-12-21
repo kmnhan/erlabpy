@@ -224,10 +224,8 @@ class _FitOperation(CallOperation):
     """Check stored fit code at execution, including direct graph evaluation."""
 
     def _require_approval(self, authorization: object | None, message: str) -> None:
-        from erlab.interactive._code_trust import execution_capability_allows
-        from erlab.interactive.imagetool._provenance._trust import (
-            provenance_operation_code_trust_entries,
-        )
+        from erlab._code_trust import execution_capability_allows
+        from erlab._provenance._trust import provenance_operation_code_trust_entries
 
         entries = provenance_operation_code_trust_entries(
             self, location_prefix="operation"

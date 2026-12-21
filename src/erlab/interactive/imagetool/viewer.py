@@ -67,6 +67,10 @@ from erlab._provenance._operations import (
     TransposeOperation,
 )
 from erlab._provenance._settings import ExecutionSettings
+from erlab._provenance._trust import (
+    provenance_operation_requires_code_trust,
+    provenance_requires_code_trust,
+)
 from erlab.extensions._api import _registered_script_capability_status
 from erlab.interactive import _shortcut_sequences
 from erlab.interactive._options.runtime import (
@@ -80,10 +84,6 @@ from erlab.interactive.imagetool._provenance._execution import (
     file_load_source_status,
     replay_file_provenance,
     replay_script_provenance,
-)
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_requires_code_trust,
-    provenance_requires_code_trust,
 )
 from erlab.interactive.imagetool._viewer_dialogs import (
     _AssociatedCoordsDialog,
