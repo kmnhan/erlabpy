@@ -821,6 +821,13 @@ class _WorkspaceH5NetCDFStore(H5NetCDFStore):
     def open_store_variable(self, name: str, var: typing.Any) -> xr.Variable:
         _restore_workspace_dimension_scale(name, var)
         variable = super().open_store_variable(name, var)
+        # h5netcdf unwraps one-element attributes even on variables written
+        # directly with h5py. Recover the stored shape before CF decoding.
+        if variable.attrs and _native_variable_attrs(var._h5ds):
+            attrs = var._h5ds.attrs
+            for key, value in variable.attrs.items():
+                if np.isscalar(value) and attrs.get_id(key).shape == (1,):
+                    variable.attrs[key] = attrs[key]
         data = indexing.LazilyIndexedArray(
             _WorkspaceBackendArray(
                 name,
@@ -946,8 +953,31 @@ def _ensure_h5_parent_group(h5_file, path: str):
     return parent
 
 
+def _native_variable_attrs(dataset: h5py.Dataset) -> bool:
+    """Identify direct h5py writes from the physical scan, including hard links."""
+    # The native writer puts dimension IDs only on scales. h5netcdf also
+    # puts the first dimension ID on the data variable. Its scalars use a
+    # one-element dataspace, indistinguishable from a vector in old netCDF.
+    group = dataset.parent
+    for name in (
+        _persistence_constants.ITOOL_DATA_NAME,
+        _persistence_constants.SAVED_TOOL_DATA_NAME,
+    ):
+        if name in group:
+            data = group[name]
+            return (
+                "_Netcdf4Coordinates" in data.attrs
+                and "_Netcdf4Dimid" not in data.attrs
+            )
+    return False
+
+
 def _h5py_attrs_to_dict(
-    attrs: typing.Any, *, exclude: Iterable[typing.Hashable] = (), restore: bool = True
+    attrs: typing.Any,
+    *,
+    exclude: Iterable[typing.Hashable] = (),
+    restore: bool = True,
+    variable: h5py.Dataset | None = None,
 ) -> dict[typing.Hashable, typing.Any]:
     excluded = set(exclude)
     out: dict[typing.Hashable, typing.Any] = {}
@@ -955,9 +985,11 @@ def _h5py_attrs_to_dict(
         if key in excluded:
             continue
         value = attrs[key]
-        if isinstance(value, np.ndarray) and value.shape == (1,):
-            # h5netcdf writes a scalar as a one-element vector. Actual vectors
-            # of length one use the workspace's typed attribute encoding.
+        if (
+            isinstance(value, np.ndarray)
+            and value.shape == (1,)
+            and (variable is None or not _native_variable_attrs(variable))
+        ):
             value = value[0]
         if isinstance(value, bytes):
             value = value.decode()
@@ -1086,7 +1118,9 @@ def _workspace_h5py_dataset_variable(
     variable = xr.Variable(
         dims,
         _workspace_h5py_read_values(dataset),
-        _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs, restore=False),
+        _h5py_attrs_to_dict(
+            dataset.attrs, exclude=exclude_attrs, restore=False, variable=dataset
+        ),
     )
     # Decode dates written by the storage backend before restoring user units.
     decoded = _workspace_h5py_decode_coord_variable(variable, name)
@@ -1563,7 +1597,7 @@ def _workspace_h5py_dataset_independent_tool_variable(
     if dim is None:
         return None
     dims = (dim,)
-    attrs = _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs)
+    attrs = _h5py_attrs_to_dict(dataset.attrs, exclude=exclude_attrs, variable=dataset)
     if data_variable is not None and (
         data_variable.shape != dataset.shape or data_variable.dtype != dataset.dtype
     ):
@@ -1827,7 +1861,9 @@ def _read_workspace_dataset_group_h5py(
                     return None
                 coords[coord_name] = coord_variable
 
-        data_attrs = _h5py_attrs_to_dict(data_dataset.attrs, exclude=internal_attrs)
+        data_attrs = _h5py_attrs_to_dict(
+            data_dataset.attrs, exclude=internal_attrs, variable=data_dataset
+        )
         data_values = (
             np.asarray(data_dataset[()]) if primary_data is None else primary_data._data
         )

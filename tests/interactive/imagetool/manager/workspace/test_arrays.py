@@ -2149,6 +2149,32 @@ def test_workspace_readers_distinguish_scalar_and_singleton_attrs(tmp_path, chun
             assert attrs["labels"] == ["sample"]
 
 
+def test_released_h5py_attributes_survive_checkpoint_link(tmp_path):
+    path = tmp_path / "linked.itws"
+    name = _persistence_constants.ITOOL_DATA_NAME
+    data = xr.DataArray(np.arange(6.0), coords={"x": np.arange(6)}, name=name)
+    workspace_arrays._write_workspace_dataset_group_to_file(
+        path, "scan", data.to_dataset()
+    )
+    with h5py.File(path, "r+") as file:
+        for key in (name, "x"):
+            attrs = file["scan"][key].attrs
+            attrs["temperature"] = 30.0
+            attrs["offsets"] = np.array([0.1], dtype=np.float32)
+        workspace_arrays._WorkspaceDatasetSharing._link_variables(
+            file, "checkpoint", data.to_dataset(), "scan"
+        )
+    eager = workspace_arrays.load_workspace_dataset(path, "checkpoint", data_name=name)
+    with workspace_arrays.open_workspace_dataset(path, "checkpoint", chunks={}) as ds:
+        for variable in (eager[name], eager.x, ds[name], ds.x):
+            assert np.isscalar(variable.attrs["temperature"])
+            np.testing.assert_array_equal(
+                variable.attrs["offsets"],
+                np.array([0.1], dtype=np.float32),
+                strict=True,
+            )
+
+
 def test_workspace_writer_roundtrips_non_native_attr_values_from_fast_path(
     tmp_path,
 ) -> None:
