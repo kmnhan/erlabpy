@@ -670,18 +670,13 @@ def test_figure_composer_bz_overlay_seeding_edge_cases() -> None:
     assert bz_overlay_operation_from_momentum_data(no_momentum) is None
     assert bz_overlay_operation_from_momentum_data(out_of_plane_bad_bounds) is None
     assert bz_overlay_operation_from_momentum_data(kz_only) is None
-    assert (
-        figurecomposer_seeding._flat_ktool_out_of_plane_value(
-            kz_only, FigureOperationState.bz_overlay(mode="out_of_plane")
-        )
-        is None
-    )
 
     class DisabledStatus:
         bz_enabled = False
 
     class EnabledStatus:
         bz_enabled = True
+        rot = 0.0
 
     class DisabledKtool:
         tool_status = DisabledStatus()
@@ -693,11 +688,17 @@ def test_figure_composer_bz_overlay_seeding_edge_cases() -> None:
     assert bz_overlay_operation_from_ktool(EnabledKtool(), no_momentum) is None
 
 
-def test_figure_composer_bz_overlay_ktool_seeding_snapshot() -> None:
+@pytest.mark.parametrize(
+    ("slit", "fixed", "angle", "k_parallel"),
+    [("kx", "ky", 75.0, 0.25), ("ky", "kx", 165.0, -0.25)],
+)
+def test_figure_composer_bz_overlay_ktool_seeding_snapshot(
+    slit, fixed, angle, k_parallel
+) -> None:
     data = xr.DataArray(
         np.zeros((3, 4)),
-        dims=("kz", "kx"),
-        coords={"kz": [-1.0, 0.0, 1.0], "kx": [-0.5, 0.0, 0.5, 1.0], "ky": 0.25},
+        dims=("kz", slit),
+        coords={"kz": [-1.0, 0.0, 1.0], slit: [-0.5, 0.0, 0.5, 1.0], fixed: 0.25},
     )
 
     class FakeStatus:
@@ -719,9 +720,9 @@ def test_figure_composer_bz_overlay_ktool_seeding_snapshot() -> None:
     assert operation.bz_b == 3.0
     assert operation.bz_c == 4.0
     assert operation.bz_centering_type == "I"
-    assert operation.bz_angle == 15.0
+    assert operation.bz_angle == angle
     assert operation.bz_kz_pi_over_c == 0.5
-    assert operation.bz_k_parallel == 0.25
+    assert operation.bz_k_parallel == k_parallel
     assert operation.bz_vertices is True
     assert operation.bz_midpoints is True
 

@@ -190,7 +190,9 @@ def plot_hex_bz(
         If `True`, `a` is instead interpreted as the reciprocal lattice periodicity in
         the plotted coordinate units.
     rotate
-        Rotation angle in degrees to apply to the BZ.
+        Counterclockwise rotation in degrees. At zero, a vertex lies on the
+        positive y axis and an edge midpoint lies on the positive x axis.
+        Use 30 degrees to place a vertex on the positive x axis.
     offset
         Offset for the Brillouin-zone center as ``(x, y)``, in the plotted coordinate
         units.
@@ -262,7 +264,8 @@ def plot_in_plane_bz(
     kz
         Out-of-plane momentum of the slice, in the same units as `bvec`.
     angle
-        Rotation angle in degrees about the ``kz`` axis.
+        Rotation of the lattice in degrees about ``kz``, from positive ``kx``
+        toward positive ``ky``. See :func:`erlab.lattice.get_in_plane_bz`.
     bounds
         ``(kx_min, kx_max, ky_min, ky_max)`` bounds in the same units as `bvec`. If
         `None`, bounds are inferred from the current axes limits.
@@ -337,7 +340,10 @@ def plot_out_of_plane_bz(
     k_parallel
         Fixed in-plane momentum component along ``angle``, in the same units as `bvec`.
     angle
-        Angle in degrees of the fixed in-plane momentum direction.
+        Angle in degrees of the fixed in-plane momentum direction. At 90 degrees
+        the horizontal axis is positive ``kx`` and `k_parallel` is ``ky``.
+        At 180 degrees the horizontal axis is positive ``ky`` and `k_parallel`
+        is ``-kx``. See :func:`erlab.lattice.get_out_of_plane_bz`.
     bounds
         ``(kp_min, kp_max, kz_min, kz_max)`` bounds in the same units as `bvec`. If
         `None`, bounds are inferred from the current axes limits.

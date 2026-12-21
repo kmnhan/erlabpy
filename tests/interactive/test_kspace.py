@@ -4029,49 +4029,72 @@ def test_get_bz_lines_returns_empty_without_converted_slice() -> None:
     assert midpoints.shape == (0, 2)
 
 
-def test_get_bz_lines_uses_legacy_hv_path_for_scalar_other_axis(monkeypatch) -> None:
-    converted = xr.DataArray(
-        np.zeros((3, 4), dtype=float),
-        dims=("kz", "kx"),
-        coords={
-            "kz": [-1.0, 0.0, 1.0],
-            "kx": [-0.5, 0.0, 0.5, 1.0],
-            "ky": 0.25,
-        },
+def test_ktool_in_plane_bz_orientation(qtbot, anglemap) -> None:
+    win = ktool(
+        anglemap,
+        avec=np.diag([4.0, 6.0, 8.0]),
+        centering="P",
+        rotate_bz=0.0,
+        execute=False,
     )
-    expected_lines = [np.array([[0.0, 0.0], [1.0, 1.0]], dtype=float)]
-    expected_vertices = np.array([[0.25, 0.5]], dtype=float)
-    expected_midpoints = np.array([[0.5, 0.5]], dtype=float)
-
-    def _mock_get_out_of_plane_bz(
-        bvec, *, k_parallel: float, angle: float, bounds, return_midpoints: bool
+    _add_hidden_tool(qtbot, win)
+    win.kz_spin.setValue(0.0)
+    for angle, half_widths in (
+        (0.0, [np.pi / 4, np.pi / 6]),
+        (90.0, [np.pi / 6, np.pi / 4]),
     ):
-        assert np.isclose(k_parallel, 0.25)
-        assert np.isclose(angle, 15.0)
-        assert bounds == (-0.5, 1.0, -1.0, 1.0)
-        assert return_midpoints
-        return expected_lines, expected_vertices, expected_midpoints
+        win.rot_spin.setValue(angle)
+        _, vertices, midpoints = win.get_bz_lines()
+        np.testing.assert_allclose(np.abs(vertices), np.tile(half_widths, (4, 1)))
+        np.testing.assert_allclose(np.max(np.abs(midpoints), axis=0), half_widths)
 
-    monkeypatch.setattr(erlab.lattice, "get_out_of_plane_bz", _mock_get_out_of_plane_bz)
 
-    stub = SimpleNamespace(
-        _avec=np.eye(3),
-        centering_combo=SimpleNamespace(currentText=lambda: "P"),
-        images=[None, SimpleNamespace(data_array=converted)],
-        _bz_cache_token=lambda data: ("cache", data.sizes["kx"], data.sizes["kz"]),
-        _bz_cache_key=None,
-        _bz_cache_value=None,
-        rot_spin=SimpleNamespace(value=lambda: 15.0),
-        data=SimpleNamespace(kspace=SimpleNamespace(_has_hv=True)),
+@pytest.mark.parametrize(
+    "configuration", [AxesConfiguration.Type1, AxesConfiguration.Type2]
+)
+@pytest.mark.parametrize(("angle", "offset"), [(0.0, 0.0), (15.0, 0.12)])
+def test_ktool_hv_bz_scalar_and_sampled_planes(
+    qtbot, configuration, angle, offset
+) -> None:
+    data = generate_hvdep_cuts((8, 10, 7), configuration=configuration, noise=False)
+    kp = data.kspace.slit_axis
+    other = data.kspace.other_axis
+
+    # Use tilted faces so that a reversal of either display axis is visible.
+    theta = np.deg2rad(angle)
+    c, s = np.cos(theta), np.sin(theta)
+    if kp == "kx":
+        # At zero rotation the third reciprocal vector is (π/4, 0, π/4).
+        # The two visible faces satisfy kx + kz = ±π/4.
+        avec = erlab.lattice.abc2avec(2.0, 2.0, 8.0, 90.0, 135.0, 90.0)
+    else:
+        # Here the first vector is (π/4, π/4, 0), so kx + ky = ±π/4.
+        avec = erlab.lattice.abc2avec(8.0, 2.0, 8.0, 90.0, 90.0, 135.0)
+
+    win = ktool(
+        data,
+        avec=avec,
+        centering="P",
+        rotate_bz=angle,
+        execute=False,
     )
-    stub._preview_supports_bz = lambda data: KspaceTool._preview_supports_bz(stub, data)
-
-    lines, vertices, midpoints = KspaceTool.get_bz_lines(stub)
-
-    assert len(lines) == 1
-    assert np.allclose(lines[0], expected_lines[0])
-    assert np.allclose(vertices, expected_vertices)
-    assert np.allclose(midpoints, expected_midpoints)
+    _add_hidden_tool(qtbot, win)
+    preview = xr.DataArray(
+        np.zeros((11, 41)),
+        dims=("kz", kp),
+        coords={"kz": np.linspace(-0.2, 0.2, 11), kp: np.linspace(-1.1, 1.1, 41)},
+    )
+    for fixed in (offset, xr.full_like(preview, offset)):
+        win.images[1].setDataArray(preview.assign_coords({other: fixed}))
+        lines, _, _ = win.get_bz_lines()
+        ordered = sorted(lines, key=lambda line: line[0, 0])
+        for line, face in zip(ordered, (-np.pi / 4, np.pi / 4), strict=True):
+            if kp == "kx":
+                expected = (face - offset * s - line[:, 1]) / c
+            else:
+                expected = (face - offset * (c - s)) / (c + s)
+            np.testing.assert_allclose(line[:, 0], expected)
+            np.testing.assert_allclose(np.sort(line[[0, -1], 1]), [-0.2, 0.2])
 
 
 def test_ktool_update_inputs_preserves_state(qtbot, anglemap) -> None:

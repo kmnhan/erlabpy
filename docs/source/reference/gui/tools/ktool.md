@@ -84,6 +84,12 @@ The {guilabel}`Visualization` tab can show Brillouin zone boundaries
 and high-symmetry points on $k_x$–$k_y$ and $k_\parallel$–$k_z$ maps.
 Use the lattice vectors and orientation for your sample.
 
+The Brillouin zone {guilabel}`angle` rotates the reciprocal lattice about
+$k_z$. A positive angle turns $+k_x$ toward $+k_y$. On a photon energy
+scan, the horizontal axis follows the displayed momentum ($k_x$ or $k_y$)
+and the vertical axis points along $+k_z$. The angle changes only the
+overlay.
+
 On a $k_x$–$k_y$ map, the {guilabel}`Overlays` tab also accepts
 {ref}`elliptical pockets <angle-calculator-pockets>` and a PNG or JPEG
 reference image. Set {guilabel}`Image width` in Å⁻¹. The image keeps

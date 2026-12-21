@@ -3,12 +3,13 @@ import pytest
 
 from erlab.lattice import (
     _dedup_segments_2d,
-    _plane_frame,
     _snap_polyline_endpoints,
     _surface_bz_active_pair_bounds,
     _surface_bz_cells,
     _surface_bz_translation_bounds,
     _surface_bz_translation_grid,
+    abc2avec,
+    get_2d_vertices,
     get_bz_edge,
     get_bz_slice,
     get_in_plane_bz,
@@ -19,13 +20,12 @@ from erlab.lattice import (
 )
 
 
-def _surface_from_plane(plane_point, plane_normal, xvals, yvals):
-    _, u, v = _plane_frame(plane_normal)
-    return (
-        plane_point[None, None, :]
-        + xvals[None, :, None] * u[None, None, :]
-        + yvals[:, None, None] * v[None, None, :]
-    )
+def _out_of_plane_surface(k_parallel, angle, plot_x, plot_y):
+    theta = np.deg2rad(angle)
+    kp, kz = np.meshgrid(plot_x, plot_y)
+    kx = k_parallel * np.cos(theta) + kp * np.sin(theta)
+    ky = k_parallel * np.sin(theta) - kp * np.cos(theta)
+    return np.stack((kx, ky, kz), axis=-1)
 
 
 def _segmentize_polylines(lines):
@@ -276,29 +276,86 @@ def test_get_bz_slice_return_3d():
     assert np.allclose(vertices[:, 2], plane_point[2])
 
 
-def test_get_in_plane_bz_rotation():
-    bvec = to_reciprocal(np.eye(3))
-    segments, vertices, midpoints = get_in_plane_bz(
-        bvec,
-        kz=0.0,
-        angle=45.0,
-        bounds=(-3.5, 3.5, -3.5, 3.5),
-        return_midpoints=True,
+def test_get_bz_slice_projects_plane_x():
+    # The projected axes are (-1, 0, 0) and (0, -4/5, 3/5).
+    segments, _ = get_bz_slice(
+        to_reciprocal(np.eye(3)),
+        plane_point=np.zeros(3),
+        plane_normal=np.array([0.0, 3.0, 4.0]),
+        plane_x=np.array([-2.0, 3.0, 4.0]),
+        plane_bounds=(3.0, 3.5, 0.0, 0.5),
+        return_3d=True,
     )
-    assert segments.shape[1:] == (2, 2)
-    assert vertices.shape[1] == 2
-    assert midpoints.shape[1] == 2
-    assert segments.shape[0] > 0
-    bounds = (-3.5, 3.5, -3.5, 3.5)
-    assert np.all(segments[..., 0] >= bounds[0] - 1e-6)
-    assert np.all(segments[..., 0] <= bounds[1] + 1e-6)
-    assert np.all(segments[..., 1] >= bounds[2] - 1e-6)
-    assert np.all(segments[..., 1] <= bounds[3] + 1e-6)
-    if midpoints.size:
-        assert np.all(midpoints[:, 0] >= bounds[0] - 1e-6)
-        assert np.all(midpoints[:, 0] <= bounds[1] + 1e-6)
-        assert np.all(midpoints[:, 1] >= bounds[2] - 1e-6)
-        assert np.all(midpoints[:, 1] <= bounds[3] + 1e-6)
+    (edge,) = segments
+    np.testing.assert_allclose(
+        edge[np.argsort(edge[:, 2])],
+        [[-np.pi, 0.0, 0.0], [-np.pi, -0.4, 0.3]],
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize(
+    ("normal", "plane_x", "invalid"),
+    [
+        (np.zeros(3), None, "plane_normal"),
+        (np.ones(3), (0.0, 0.0, 0.0), "plane_x"),
+        (np.ones(3), (2.0, 2.0, 2.0), "plane_x"),
+        (np.ones(3), (1.0, np.nan, 0.0), "plane_x"),
+        (np.ones(3), (1.0, 0.0), "plane_x"),
+    ],
+)
+def test_get_bz_slice_invalid_direction(normal, plane_x, invalid):
+    with pytest.raises(ValueError, match=invalid):
+        get_bz_slice(
+            np.eye(3),
+            plane_point=np.zeros(3),
+            plane_normal=normal,
+            plane_bounds=(-1.0, 1.0, -1.0, 1.0),
+            plane_x=plane_x,
+        )
+
+
+@pytest.mark.parametrize("angle", [0.0, 17.0])
+def test_get_in_plane_bz_rotation(angle):
+    bvec = to_reciprocal(np.diag([4.0, 6.0, 8.0]))
+    _, vertices = get_in_plane_bz(
+        bvec, kz=0.0, angle=angle, bounds=(-1.0, 1.0, -1.0, 1.0)
+    )
+    expected = get_2d_vertices(bvec[:2, :2], rotate=angle)
+    assert vertices.shape == expected.shape
+    for vertex in expected:
+        assert np.any(np.all(np.isclose(vertices, vertex), axis=1))
+
+
+def test_get_in_plane_bz_hexagonal_orientation():
+    a = 4.0
+    bvec = to_reciprocal(abc2avec(a, a, 8.0, 90.0, 90.0, 120.0))
+    _, vertices = get_in_plane_bz(
+        bvec, kz=0.0, angle=0.0, bounds=(-1.1, 1.1, -1.1, 1.1)
+    )
+    # With a along x, the positive kx axis passes through K.
+    np.testing.assert_allclose(
+        vertices[np.argmax(vertices[:, 0])], [4 * np.pi / (3 * a), 0.0], atol=1e-12
+    )
+
+
+def test_get_in_plane_bz_asymmetric_bounds():
+    bvec = to_reciprocal(np.diag([4.0, 6.0, 8.0]))
+    bounds = (0.7, 0.9, -0.1, 0.6)
+    kz = 0.12
+    result = get_in_plane_bz(bvec, kz, 0.0, bounds, return_midpoints=True)
+    segments, vertices, midpoints = result
+    np.testing.assert_allclose(vertices, [[np.pi / 4, np.pi / 6]])
+    np.testing.assert_allclose(midpoints, [[np.pi / 4, 0.0]], atol=1e-12)
+    np.testing.assert_allclose(segments.min(axis=(0, 1)), [0.7, -0.1])
+    np.testing.assert_allclose(segments.max(axis=(0, 1)), [0.9, 0.6])
+
+    result_3d = get_in_plane_bz(
+        bvec, kz, 0.0, bounds, return_midpoints=True, return_3d=True
+    )
+    for xy, xyz in zip(result, result_3d, strict=True):
+        np.testing.assert_allclose(xyz[..., :2], xy, atol=1e-12)
+        np.testing.assert_allclose(xyz[..., 2], kz)
 
 
 def test_get_out_of_plane_bz_basic():
@@ -319,19 +376,30 @@ def test_get_out_of_plane_bz_basic():
     assert np.allclose(radii, np.sqrt(2) * np.pi, atol=1e-6)
 
 
+def test_get_out_of_plane_bz_positive_kx_and_kz():
+    bvec = to_reciprocal(np.diag([4.0, 6.0, 8.0]))
+    segments, _ = get_out_of_plane_bz(
+        bvec,
+        k_parallel=0.25,
+        angle=90.0,
+        bounds=(0.7, 0.9, 0.1, 0.2),
+        return_3d=True,
+    )
+    (edge,) = segments
+    np.testing.assert_allclose(
+        edge[np.argsort(edge[:, 2])],
+        [[np.pi / 4, 0.25, 0.1], [np.pi / 4, 0.25, 0.2]],
+    )
+
+
 def test_get_surface_bz_matches_planar_out_of_plane_slice():
     bvec = to_reciprocal(np.eye(3))
     k_parallel = 0.5
     angle = 30.0
     bounds = (-3.5, 3.5, -3.5, 3.5)
-    theta = np.deg2rad(angle)
-    plane_point = np.array(
-        [k_parallel * np.cos(theta), k_parallel * np.sin(theta), 0.0], dtype=float
-    )
-    plane_normal = np.array([np.cos(theta), np.sin(theta), 0.0], dtype=float)
     plot_x = np.linspace(bounds[0], bounds[1], 501)
     plot_y = np.linspace(bounds[2], bounds[3], 501)
-    surface = _surface_from_plane(plane_point, plane_normal, plot_x, plot_y)
+    surface = _out_of_plane_surface(k_parallel, angle, plot_x, plot_y)
 
     lines, vertices, midpoints = get_surface_bz(
         bvec, plot_x, plot_y, surface, return_midpoints=True
@@ -371,14 +439,9 @@ def test_get_surface_bz_omits_midpoints_for_clipped_planar_segments():
     k_parallel = 0.5
     angle = 30.0
     bounds = (-3.5, 3.5, -1.0, 1.0)
-    theta = np.deg2rad(angle)
-    plane_point = np.array(
-        [k_parallel * np.cos(theta), k_parallel * np.sin(theta), 0.0], dtype=float
-    )
-    plane_normal = np.array([np.cos(theta), np.sin(theta), 0.0], dtype=float)
     plot_x = np.linspace(bounds[0], bounds[1], 401)
     plot_y = np.linspace(bounds[2], bounds[3], 201)
-    surface = _surface_from_plane(plane_point, plane_normal, plot_x, plot_y)
+    surface = _out_of_plane_surface(k_parallel, angle, plot_x, plot_y)
 
     lines, vertices, midpoints = get_surface_bz(
         bvec, plot_x, plot_y, surface, return_midpoints=True
@@ -402,12 +465,7 @@ def test_get_surface_bz_spans_multiple_repeated_zones_without_duplicates():
     bounds = (-7.5, 7.5, -7.5, 7.5)
     plot_x = np.linspace(bounds[0], bounds[1], 601)
     plot_y = np.linspace(bounds[2], bounds[3], 601)
-    surface = _surface_from_plane(
-        np.array([0.0, 0.0, 0.0], dtype=float),
-        np.array([0.0, 1.0, 0.0], dtype=float),
-        plot_x,
-        plot_y,
-    )
+    surface = _out_of_plane_surface(0.0, 90.0, plot_x, plot_y)
 
     lines, vertices, midpoints = get_surface_bz(
         bvec, plot_x, plot_y, surface, return_midpoints=True
@@ -427,12 +485,7 @@ def test_get_surface_bz_only_contours_active_owner_pairs(monkeypatch):
     bounds = (-7.5, 7.5, -7.5, 7.5)
     plot_x = np.linspace(bounds[0], bounds[1], 201)
     plot_y = np.linspace(bounds[2], bounds[3], 201)
-    surface = _surface_from_plane(
-        np.array([0.0, 0.0, 0.0], dtype=float),
-        np.array([0.0, 1.0, 0.0], dtype=float),
-        plot_x,
-        plot_y,
-    )
+    surface = _out_of_plane_surface(0.0, 90.0, plot_x, plot_y)
 
     shifts = _surface_bz_translation_grid(bvec, surface, pad_cells=1)
     dist_sq = np.sum((surface[None, ...] - shifts[:, None, None, :]) ** 2, axis=-1)
@@ -556,14 +609,9 @@ def test_get_surface_bz_sparse_grid_preserves_short_segments():
     k_parallel = 0.5
     angle = 30.0
     bounds = (-3.5, 3.5, -3.5, 3.5)
-    theta = np.deg2rad(angle)
-    plane_point = np.array(
-        [k_parallel * np.cos(theta), k_parallel * np.sin(theta), 0.0], dtype=float
-    )
-    plane_normal = np.array([np.cos(theta), np.sin(theta), 0.0], dtype=float)
     plot_x = np.linspace(bounds[0], bounds[1], 61)
     plot_y = np.linspace(bounds[2], bounds[3], 61)
-    surface = _surface_from_plane(plane_point, plane_normal, plot_x, plot_y)
+    surface = _out_of_plane_surface(k_parallel, angle, plot_x, plot_y)
 
     lines, _, _ = get_surface_bz(bvec, plot_x, plot_y, surface, return_midpoints=True)
     line_lengths = np.array([np.linalg.norm(line[-1] - line[0]) for line in lines])

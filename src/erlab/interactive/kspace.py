@@ -2319,17 +2319,27 @@ class KspaceTool(KspaceToolGUI):
         rot: float = self.rot_spin.value()
 
         if self.data.kspace._has_hv:
+            bvec = erlab.lattice._rotate_bvec_about_kz(bvec, rot)
             kp_dim = next(d for d in converted_slice.dims if d != "kz")
             other = "kx" if kp_dim == "ky" else "ky"
             other_values = np.asarray(converted_slice[other].values, dtype=float)
-            if other_values.ndim == 0 or other_values.size == 1:
+            if other_values.size == 1:
                 kp_vals = np.asarray(converted_slice[kp_dim].values, dtype=float)
                 kz_vals = np.asarray(converted_slice["kz"].values, dtype=float)
-                legacy_lines, vertices, midpoints = erlab.lattice.get_out_of_plane_bz(
+                fixed = other_values.item()
+                # The horizontal axis follows the slit and the vertical axis is +kz.
+                if kp_dim == "kx":
+                    plane_point = np.array([0.0, fixed, 0.0])
+                    plane_x = (1.0, 0.0, 0.0)
+                else:
+                    plane_point = np.array([fixed, 0.0, 0.0])
+                    plane_x = (0.0, 1.0, 0.0)
+                section = erlab.lattice.get_bz_slice(
                     bvec,
-                    k_parallel=float(other_values.reshape(-1)[0]),
-                    angle=rot,
-                    bounds=(
+                    plane_point=plane_point,
+                    plane_normal=np.cross(plane_x, (0.0, 0.0, 1.0)),
+                    plane_x=plane_x,
+                    plane_bounds=(
                         float(np.nanmin(kp_vals)),
                         float(np.nanmax(kp_vals)),
                         float(np.nanmin(kz_vals)),
@@ -2337,16 +2347,11 @@ class KspaceTool(KspaceToolGUI):
                     ),
                     return_midpoints=True,
                 )
-                lines = [np.asarray(line, dtype=float) for line in legacy_lines]
-            else:
-                theta = np.deg2rad(rot)
-                bvec = bvec @ np.array(
-                    [
-                        [np.cos(theta), np.sin(theta), 0.0],
-                        [-np.sin(theta), np.cos(theta), 0.0],
-                        [0.0, 0.0, 1.0],
-                    ]
+                segments, vertices, midpoints = typing.cast(
+                    "tuple[npt.NDArray, npt.NDArray, npt.NDArray]", section
                 )
+                lines = list(segments)
+            else:
                 _, plot_x, plot_y, surface = self._exact_hv_bz_surface(converted_slice)
                 lines, vertices, midpoints = typing.cast(
                     "tuple[list[npt.NDArray[np.floating]],"
@@ -2362,14 +2367,14 @@ class KspaceTool(KspaceToolGUI):
         else:
             kx_vals = converted_slice["kx"].values
             ky_vals = converted_slice["ky"].values
-            legacy_lines, vertices, midpoints = erlab.lattice.get_in_plane_bz(
+            segments, vertices, midpoints = erlab.lattice.get_in_plane_bz(
                 bvec,
                 kz=self.kz_spin.value() * np.pi / self.c_spin.value(),
                 angle=rot,
                 bounds=(kx_vals.min(), kx_vals.max(), ky_vals.min(), ky_vals.max()),
                 return_midpoints=True,
             )
-            lines = [np.asarray(line, dtype=float) for line in legacy_lines]
+            lines = list(segments)
 
         self._bz_cache_key = cache_token
         self._bz_cache_value = (lines, vertices, midpoints)
@@ -2409,7 +2414,13 @@ def ktool(
         given as a 2x2 array, the third row and column will be assumed to be all 0. You
         can use utilities from :mod:`erlab.lattice` to construct these vectors.
     rotate_bz
-        Rotation angle for the Brillouin zone boundary overlay.
+        Rotation of the reciprocal lattice about kz in degrees, from positive kx
+        toward positive ky. The axes of the momentum preview stay fixed.
+
+        .. versionchanged:: 3.31.0
+            Corrected the 90 degree offset in constant-kz overlays. Photon energy
+            scans now use the displayed momentum axes for both fixed and varying
+            transverse momentum.
     centering
         Optional centering type to convert the conventional unit cell into a primitive
         one. Must be one of ``"P"`` (primitive), ``"A"``, ``"B"``, ``"C"``, ``"I"``
