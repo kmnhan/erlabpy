@@ -1,5 +1,8 @@
 # Derived results and workspaces
 
+Use these guides to preserve source data, update derived results, reuse operations, and
+manage workspaces.
+
 (how-to-gui-keep-source-after-transform)=
 
 ## Keeping source data during a transformation
@@ -11,7 +14,8 @@
 The Manager adds the result below its source and records the operation.
 Choose {guilabel}`Open Top-Level Window` to give the result its own index.
 Both placements keep the original data and the link to the input.
-See {ref}`imagetool-manager-result-placement`.
+See {ref}`imagetool-editing` for the available operations and
+{ref}`imagetool-manager-result-placement` for all placement states.
 
 (how-to-gui-update-derived-results)=
 
@@ -30,8 +34,10 @@ dimensions that the operation needs. The previous result stays visible
 until the update succeeds.
 
 For an analysis tool, click its status badge or update banner and choose
-{guilabel}`Update Now`. In ftool, goldtool, and restool, enable
-{guilabel}`Refit after update` to repeat the fit on the new data.
+{guilabel}`Update Now`.
+For ftool, goldtool, or restool, enable {guilabel}`Refit after update` only when the same
+fit model and settings remain valid for the changed input. Inspect the repeated fit
+before using its parameters.
 
 (imagetool-manager-derived-data)=
 
@@ -53,6 +59,9 @@ views. Choose {guilabel}`Open as New` to keep all current views or
 {guilabel}`Replace and Reset View` to reset only the incompatible ones.
 If a source file changes during the update, wait for the write to finish
 and try again.
+
+Use {ref}`how-to-gui-reuse-manager-operations` when the recorded steps must be applied
+to a different open dataset.
 
 (how-to-gui-reuse-manager-operations)=
 
@@ -85,24 +94,35 @@ code. To use the new file instead, reload the source and refresh the result.
 ## Saving and reopening a workspace
 
 Press {kbd}`Ctrl+S` in the Manager or a managed window to save the session
-as an `.itws` file. A workspace keeps the windows, notes, recorded inputs,
-analysis history, and figure recipes together. Keep the original measurements
-and a record of the Python environment separately.
+as an `.itws` file.
 
-- To reopen a workspace, choose {menuselection}`File --> Open Workspace…`
-  ({kbd}`Ctrl+O`) or drag the file into the Manager.
-- To import selected windows into the current session, choose
-  {menuselection}`File --> Add Windows From Workspace…`.
-- If you still need to open the original workspace in an earlier release,
-  choose {menuselection}`File --> Save Workspace As…` and save a copy
-  under a different name.
+The workspace stores managed windows, their state, row notes, recorded input data,
+analysis history, derived relationships, and Figure Composer recipes. Row notes remain
+workspace metadata and do not modify the
+underlying {class}`DataArray <xarray.DataArray>` attributes.
 
-Watched rows reopen disconnected. Recreate the notebook variables and
-{ref}`reconnect the watches <imagetool-manager-reconnect-watches>`.
+To reclaim space from obsolete saved data, reopen the workspace and choose
+{menuselection}`File --> Compact Workspace`. Ordinary saves reuse unchanged data;
+they do not rewrite the complete file to remove unused space.
 
-Ordinary saves reuse unchanged data. Removing windows can leave unused
-space in the file. To reclaim it, reopen the workspace and choose
-{menuselection}`File --> Compact Workspace`.
+{menuselection}`File --> Save Workspace As…` creates an independent workspace.
+Use a different filename to keep the original available to earlier releases.
+
+:::{important}
+Keep the original measurement files and record the software environment separately. A
+workspace restores the Manager session. It does not reproduce a notebook kernel or
+install the packages used by the analysis.
+:::
+
+To reopen the session, choose {menuselection}`File --> Open Workspace…`, press
+{kbd}`Ctrl+O`, or drag the `.itws` file into Manager. Inspect the restored windows and
+derived rows before continuing work.
+
+Use {menuselection}`File --> Add Windows From Workspace…` when selected windows from
+another workspace must be added without replacing the current session.
+
+Watched notebook rows reopen disconnected. Recreate their variables and follow
+{ref}`imagetool-manager-reconnect-watches` to reconnect them.
 
 (imagetool-manager-workspace-recovery)=
 
@@ -113,41 +133,59 @@ interrupted, the Manager can open an earlier complete save when one is
 available. Check the last changes you made and save a copy under a new name.
 
 If HDF5 still reports that the file is **open for writing** after a crash,
-a write marker may remain. The
-[HDF5 tools](https://www.hdfgroup.org/download-hdf5/) include
-[`h5clear`](https://support.hdfgroup.org/documentation/hdf5/latest/_h5_t_o_o_l__c_r__u_g.html).
-It can clear the marker. It cannot repair damaged data or recover unsaved edits.
+a write marker may remain.
 
-1. Close all applications using the workspace.
-2. Make a copy of the file. Keep the original unchanged.
-3. In the folder containing the copy, run the following command with the
-   **copy's** file name.
+The [HDF5 `h5clear` utility](https://support.hdfgroup.org/documentation/hdf5/latest/_h5_t_o_o_l__c_r__u_g.html)
+can clear this marker so you can inspect the file. HDF5 is the file format used by
+`.itws` workspaces. `h5clear` does not repair damaged data or restore unsaved changes.
+
+1. Close all applications that may have the workspace open.
+2. Duplicate the workspace and keep the original unchanged. Use a distinct name,
+   such as `workspace-copy.itws`, for the copy.
+3. If `h5clear` is not available, install the HDF5 tools from the
+   [HDF Group download page](https://www.hdfgroup.org/download-hdf5/).
+   On macOS, if you already use Homebrew, you can instead install its
+   [HDF5 package](https://formulae.brew.sh/formula/hdf5) with `brew install hdf5`.
+4. Open a terminal and use `cd` to enter the folder that contains the copy. Then run
+   the following command, with the name of your copied file:
 
    ```sh
    h5clear -s "workspace-copy.itws"
    ```
 
-4. Open the copy in the Manager and check the restored data. If the file
-   still fails to open, restore a known good backup.
+5. Open the copied file in Manager and inspect the restored windows and data before
+   continuing work. If it still does not open, restore a known good backup.
 
 (how-to-gui-review-workspace-code)=
 
 ## Reviewing stored workspace code
 
-You can inspect saved data while stored code is paused. If a calculation
-needs that code, review the workspace first.
+Use this procedure when Manager shows the warning that stored executable content is
+paused.
 
-1. Choose {guilabel}`Review and Trust…` in the banner or in
-   {menuselection}`File --> Workspace Properties`.
-2. Verify the source of the file and review **every item** in the list.
-   Approval covers the whole list. A digest alone cannot tell you what
-   a serialized fit model does. If you cannot verify an item, cancel
-   and leave the code paused.
-3. If you trust all listed content, choose {guilabel}`Trust Workspace and Run Code`
-   and repeat the blocked action.
+1. Confirm who created the `.itws` file and how you received it.
+2. Select {guilabel}`Review and Trust…` in the warning banner. You can also open
+   {menuselection}`File --> Workspace Properties` and select
+   {guilabel}`Review and Trust…` there.
+3. Inspect every item in the review details. The approval applies to the complete
+   workspace code listing, not only to the operation that was blocked.
+4. If a serialized fitting payload shows only a digest and you cannot verify its
+   source, cancel the review.
+5. If you accept all listed content, select
+   {guilabel}`Trust Workspace and Run Code`.
+6. Repeat the blocked action, such as {guilabel}`Reload Data` or a Figure Composer
+   render.
 
-See {ref}`imagetool-manager-code-trust` for approval states and
-{ref}`options-trusted-workspace-folders` for folder settings.
+If you cancel, data and other non-executable workspace state remain available. Manager
+keeps stored code paused.
+
+After a successful save, an unchanged approved workspace normally opens without another
+review on the same computer. If its executable content no longer matches the stored
+approval, review the workspace again.
+
+{ref}`Stored code <imagetool-manager-code-trust>` lists the content that Manager can
+keep paused. Use the {ref}`Security settings <options-trusted-workspace-folders>` only
+for a controlled analysis folder.
 
 (how-to-gui-reduce-manager-memory)=
 

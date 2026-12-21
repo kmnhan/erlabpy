@@ -2,10 +2,9 @@
 
 # dntool
 
-{func}`erlab.interactive.dntool` uses the pretrained model from
-{cite:t}`kim2021denoise` to reduce noise in an angle–energy image.
-Right-click an image with an `eV` axis in ImageTool and choose
-{guilabel}`dntool`.
+`dntool` denoises a two-dimensional angle-energy image with
+{func}`erlab.analysis.image.ml.denoise`, which uses the pretrained model from
+{cite:t}`kim2021denoise`.
 
 ```python
 import erlab.interactive as eri
@@ -13,10 +12,17 @@ import erlab.interactive as eri
 eri.dntool(data)
 ```
 
-{guilabel}`Execution provider` selects the hardware used for inference.
-See {func}`erlab.analysis.image.ml.denoise` for the model and grid options.
-After {guilabel}`Run denoise`, compare weak peaks and linewidths with the
-original spectra before interpreting a change in line shape.
+You can also open `dntool` from the right-click menu of an ImageTool image that includes
+an `eV` dimension.
+
+Select **Run denoise** to start processing. The model and processing options are
+described in {func}`erlab.analysis.image.ml.denoise`.
+
+**Execution provider** defaults to **Automatic**, which uses CUDA, then CoreML, then CPU
+according to availability. You can also select a provider directly. If the selected
+accelerator is unavailable, use **CPU** or **Automatic**. CoreML can take longer on the
+first run while it prepares the model. The provider choice is saved with the tool and
+included in copied code and result history.
 
 For a full scan, {menuselection}`Edit --> Denoise…` in ImageTool processes
 one plane at a time. Keep {guilabel}`Restore original grid` selected to
@@ -27,6 +33,6 @@ The output and copied code use the last completed run. After changing
 a setting, choose {guilabel}`Run denoise` again. In the Manager, refresh
 the output or enable {guilabel}`Auto`.
 
-Workspaces and standalone tool files store the completed result. You can
-reopen it without the model. To repeat the calculation or run the copied
-code with a custom model, keep the file at its recorded path.
+Saved tools include the last completed result, so reopening does not run the model
+again. To repeat the calculation or run the copied code with a custom model,
+keep the file at its recorded path.

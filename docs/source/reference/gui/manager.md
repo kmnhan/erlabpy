@@ -4,7 +4,7 @@
 
 ```{image} ../../images/manager_light.png
 :align: center
-:alt: List of scans with metadata and a preview of the selected scan
+:alt: ImageToolManager window screenshot
 :class: only-light
 :width: 600px
 ```
@@ -13,39 +13,59 @@
 
 ```{image} ../../images/manager_dark.png
 :align: center
-:alt: List of scans with metadata and a preview of the selected scan
+:alt: ImageToolManager window screenshot
 :class: only-dark
 :width: 600px
 ```
 
 :::
 
-The {class}`ImageTool Manager <erlab.interactive.imagetool.manager.ImageToolManager>`
-keeps ImageTool windows, analysis tools, and figures in one workspace.
+{class}`ImageToolManager <erlab.interactive.imagetool.manager.ImageToolManager>` is an
+application for managing multiple ImageTool windows, analysis tools, and Matplotlib
+figures in one place. It is designed to keep your workflow organized when you are
+working with many windows at once. It also provides saving and loading sessions,
+synchronization with Jupyter notebooks, and a built-in IPython console for quick
+calculations and data exploration.
 
 (imagetool-manager-overview)=
 
 ## Why use the manager?
 
-The Manager lets you work with several datasets while your notebook or
-script keeps running. You can {ref}`link windows <how-to-gui-compare-linked-data>`
-to compare scans, {ref}`follow a notebook variable <working-with-notebooks>`,
-or {ref}`build a figure <figure-composer>` from the results.
+- Launch and watch many ImageTool windows simultaneously without interrupting your
+  notebook or script.
+- Keep nested ImageTool windows organized in a tree that shows their relationships and
+  provenance.
+- Update tools and ImageTool windows automatically when the ImageTool or tool that
+  created them changes.
+- Link multiple ImageTools, duplicate them, or update their data in place in case of
+  real-time data acquisition.
+- Save multiple windows and full hierarchies to a file, share them with collaborators,
+  and reload them later to pick up right where you left off.
+- Keep track of the code and steps that led to the data in each ImageTool window.
+- Integration with Jupyter notebooks through the `%watch` magic, which creates windows
+  that stay synchronized with notebook variables.
+- Create Matplotlib figures from ImageTool data without writing code using the built-in
+  {ref}`Figure Composer <figure-composer>`.
+- Add lab-specific analysis routines and file loaders with Python extension scripts.
+- Drag-and-drop files to open them quickly, or use the integrated data explorer to
+  browse preview data.
 
-The Manager records the inputs and operations for each result. You can
-{ref}`repeat an analysis <how-to-gui-update-derived-results>` after a change,
-copy the calculation as Python, or {ref}`save the workspace
-<how-to-gui-save-manager-workspace>` to continue later.
+For startup and file-opening procedures, see {ref}`how-to-gui-manager-open`.
 
-For file loading and metadata, see {doc}`../../how-to/gui/loading-and-saving`.
-To add a loader or a lab routine, see {ref}`how-to-gui-manager-extensions`.
+For metadata procedures, see {ref}`how-to-gui-correct-manager-metadata`.
+
+For workspace procedures, see {ref}`how-to-gui-save-manager-workspace`. For
+derived-result procedures, see {ref}`how-to-gui-update-derived-results`.
+
+For extension controls and states, see {ref}`imagetool-manager-extensions`. For
+extension procedures, see {ref}`how-to-gui-manager-extensions`.
 
 (imagetool-manager-tutorial)=
 
 ## Tutorial
 
-Choose {menuselection}`Help --> Tutorial` to start the
-{ref}`Manager tutorial <manager-tutorial>`.
+Select {menuselection}`Help --> Tutorial` to start the Manager tutorial. Follow the
+instructions in the application. See {ref}`manager-tutorial` for the launch steps.
 
 ## Keyboard shortcuts
 
@@ -57,17 +77,43 @@ Composer. The dialog shows the keys for your operating system.
 
 ## Data and tool tree
 
-The tree on the left shows where each window belongs. Select a row to
-see its details, preview, and recorded steps on the right. Enable
-{menuselection}`View --> Preview on Hover` to preview rows in the tree.
-To compare windows side by side, select two or more rows and choose
-{menuselection}`View --> Arrange Selected Windows…`.
+The left pane lists ImageTool windows, analysis tools, figures, and derived ImageTool
+windows. Top-level ImageTools show an index and optional data name. A row produced by
+another row usually appears below its source. Selecting a row fills the right pane with its
+details, recorded steps, and preview.
 
-Top-level ImageTools have a numeric index. {guilabel}`Reset Index`
-renumbers them from zero. Check the indices before using them in the
-console. Hiding a window keeps its row. Removing the row closes the
-managed window. Row notes belong to the workspace and leave the array's
-attributes unchanged.
+The toolbar and row context menu provide these actions:
+
+- {guilabel}`Show`, {guilabel}`Hide`, and {guilabel}`Remove` control the selected
+  windows. Removing a row also removes its managed window.
+- {guilabel}`Rename` changes displayed row names. {guilabel}`Duplicate` copies the selected
+  branch. A copied child follows its copied parent. Inputs outside that branch still
+  refer to the original windows.
+- {guilabel}`Arrange Selected Windows…` places selected windows in a grid.
+- {guilabel}`Reset Index` renumbers top-level ImageTools from zero.
+- {guilabel}`Link` and {guilabel}`Unlink` control shared cursors, slices, bins, and plot
+  layout proportions. {guilabel}`Link` leaves color settings independent by default.
+  Notebook and API calls keep color linking enabled by default.
+- {guilabel}`Offload to Workspace` replaces in-memory data with a Dask-backed array from
+  the saved workspace. {menuselection}`Dask --> Load Into Memory` in ImageTool reverses
+  this operation.
+- {guilabel}`Concatenate` calls {func}`xarray.concat` for selected ImageTool data and
+  opens the result.
+- {guilabel}`Open in ftool…` opens a {ref}`weighted fit <how-to-gui-weighted-fit>`
+  from two selected ImageTool rows.
+  The dialog assigns one row to {guilabel}`Data` and one to
+  {guilabel}`Standard uncertainty`; use {guilabel}`Swap` to exchange them. The data
+  row remains the parent, and the uncertainty row remains a named `ftool` dependency.
+  The uncertainty must align with and broadcast to the data. Its values must be finite
+  and positive where the data is finite. If it is missing or incompatible, Manager
+  does not open an unweighted `ftool`.
+- {guilabel}`New Empty Figure` creates a Figure Composer window without data sources or
+  recipe steps.
+- {guilabel}`Add to Figure…` creates or updates a Figure Composer figure.
+- {guilabel}`Edit Note` and {guilabel}`Copy Note` manage the plain-text note stored with
+  a workspace row.
+
+Tree badges describe live state:
 
 | Mark beside a row | Meaning |
 | --- | --- |
@@ -79,21 +125,21 @@ attributes unchanged.
 | {guilabel}`Unavailable` | The Manager cannot currently repeat the calculation. Check its inputs. |
 | {guilabel}`Auto` | The result follows compatible input changes automatically. |
 
-{guilabel}`Link` in the Manager leaves colors independent by default.
-{func}`erlab.interactive.itool` with `link=True` links colors by default.
-Select the colored badge and change {guilabel}`Link color settings`
-to synchronize subsequent adjustments. Each window keeps its current
-colors. {guilabel}`Unlink This Window` removes only the selected window
-from the group.
+Select the colored badge to open {guilabel}`Link Settings`. Change
+{guilabel}`Link color settings` to synchronize subsequent adjustments.
+Each window keeps its current colors. {guilabel}`Unlink This Window`
+removes only that window from the group. A saved workspace preserves
+each group's color linking setting.
+
+Enable {menuselection}`View --> Preview on Hover` to show row previews while moving the
+pointer over the tree.
 
 (imagetool-manager-nested-results)=
 
 ### Parent and child rows
 
 A child usually appears below its primary input. A calculation can use
-several windows even though it has one parent. For example, a
-{ref}`weighted fit <how-to-gui-weighted-fit>` appears below the measured
-data. The uncertainty array is a second input.
+several windows even though it has one parent.
 
 The {guilabel}`Provenance` tab follows the primary input. Expand a step
 to see its other inputs. {guilabel}`Open Input` opens the recorded data
@@ -115,19 +161,17 @@ the saved result.
 {guilabel}`Reorder Steps…` changes their order. To edit a calculation
 that belongs to a linked input window, select that window first.
 
-{guilabel}`Duplicate` copies the selected branch. A copied child follows
-its copied parent. Inputs outside that branch still refer to the original
-windows.
-
 (imagetool-manager-result-placement)=
 
 ### Result placement
 
-| {guilabel}`Result Placement` | Effect |
-| --- | --- |
-| {guilabel}`Open Child Window` | Keep the input and show the result below it. |
-| {guilabel}`Open Top-Level Window` | Keep the input and give the result its own index. Its recorded inputs still apply. |
-| {guilabel}`Replace Current` | Show the result in the current window and keep the preceding steps in its history. |
+ImageTool transformation dialogs use {guilabel}`Result Placement`:
+
+- {guilabel}`Open Child Window` preserves the source and records a child result.
+- {guilabel}`Open Top-Level Window` gives the result its own index. Its recorded
+  inputs still apply.
+- {guilabel}`Replace Current` replaces the data in the active ImageTool and retains
+  the earlier data and recorded steps in its history.
 
 A filter preview leaves existing results unchanged. Accepting, replacing
 or resetting a filter affects results that use displayed values, such as
@@ -165,33 +209,50 @@ several scans along a dimension, use {guilabel}`Concatenate`.
 
 ## Workspace properties
 
-{menuselection}`File --> Workspace Properties` shows the path, file type,
-size, modification time, number of top-level windows, unsaved changes,
-and code approval. For interrupted saves, see
-{ref}`imagetool-manager-workspace-recovery`.
+Open {menuselection}`File --> Workspace Properties` to inspect the active workspace.
+The dialog shows its path, file type, size, modification time, stored-code status,
+unsaved-change status, and number of open top-level windows. For interrupted saves,
+see {ref}`imagetool-manager-workspace-recovery`.
 
 (imagetool-manager-code-trust)=
 
 ### Stored code
 
-A workspace can contain Python operations, figure scripts, serialized fit
-models and parameter expressions. While code is paused, you can inspect
-saved data. A fit or recalculation that needs the code must wait. An
-incomplete figure preview cannot be exported.
+A `.itws` workspace can contain Python used by recorded operations, Figure Composer
+recipes, saved lmfit models or results, and parameter expressions. Manager restores
+data, window state, and other non-executable content before it allows stored code to
+run.
 
-| {guilabel}`Stored code` | Reason |
+When stored code is paused:
+
+| Stored content | Effect |
 | --- | --- |
-| No stored executable content | Nothing in the workspace requires code review. |
-| Stored executable content is paused | The code has no applicable approval. |
-| Trusted by saved signature | The executable content matches a previously approved and saved workspace. |
-| Trusted location | The file is in a {ref}`trusted folder <options-trusted-workspace-folders>`. |
-| Trusted local document | The code belongs to the current local session. |
+| Recorded Python operations | Operations that require Python do not replay. |
+| Figure Composer Python and custom transforms | The preview can be incomplete, and export is unavailable for that incomplete figure. |
+| Saved fitting code and parameter expressions | The related restoration, replay, or fitting operation does not run. |
 
-{guilabel}`Review and Trust…` covers all the code listed in the review.
-A saved approval no longer applies if that content changes. Editing one
-item locally leaves other unapproved code paused. A standalone ImageTool
-cannot replay stored Python from its history. Use the
-{ref}`original workspace <how-to-gui-review-workspace-code>` for review.
+The {guilabel}`Stored code` field has these values:
+
+| Value | Meaning |
+| --- | --- |
+| `No stored executable content` | The workspace has no stored Python that requires review. |
+| `Stored executable content is paused` | The workspace contains code that ERLab has not verified. |
+| `Trusted by saved signature` | The executable content matches a workspace that you previously approved and saved. |
+| `Trusted location` | The workspace is in a configured trusted folder. |
+| `Trusted local document` | The executable content belongs to the current local workspace session. |
+
+When review is available, the warning banner and Workspace Properties dialog show
+{guilabel}`Review and Trust…`. Approval applies to all executable content listed in the
+review dialog. If executable content in a saved workspace no longer matches its saved
+approval, ERLab pauses it again. When you add or change code in an ERLab editor, ERLab
+treats only that explicit edit as local work.
+
+A standalone ImageTool does not replay stored Python from provenance. Open the original
+workspace in Manager to review and replay it.
+
+Use {ref}`how-to-gui-review-workspace-code` for the review procedure. The {ref}`Security
+settings <options-trusted-workspace-folders>` describe trusted folders and saved
+approvals.
 
 ## Data Explorer and Console
 
@@ -199,30 +260,47 @@ cannot replay stored Python from its history. Use the
 
 ### Data Explorer
 
-Open {ref}`Data Explorer <guide-data-explorer>` with
-{menuselection}`File --> Data Explorer` or {kbd}`Ctrl+E`. The explorer
-shares loader options and spreadsheet metadata across its tabs and
-with the Manager's file dialogs.
+Open the explorer from {menuselection}`File --> Data Explorer` or {kbd}`Ctrl+E`.
+
+Use it when you want to browse folders, preview metadata, queue batch loads, and then
+open selected files into the manager without writing code.
+
+The explorer can also be launched standalone from Python or the command line for browsing
+and previewing. Opening selected files into ImageTool analysis still requires a running
+ImageTool manager, which is why launching it from the manager is the recommended path.
+
+When launched from the manager, loader options are shared with the manager's
+file-loading dialogs and across all Data Explorer tabs. This includes configured
+spreadsheet metadata.
+
+For supported general file formats and standalone launch paths, see
+{ref}`guide-data-explorer`.
 
 ### Angle calculator
 
 Open the calculator from {menuselection}`Apps --> Angle calculator`.
-Use it to compare angular coverage with Brillouin zone sections from a three-dimensional
+Use it to compare angular coverage with Brillouin-zone sections from a three-dimensional
 lattice, model pockets, and a reference image. The Manager reuses the calculator window
 and saves its state in the workspace. See {ref}`guide-angle-calculator`.
 
 ### Periodic Table
 
-Choose {menuselection}`Apps --> Periodic Table` ({kbd}`Ctrl+Shift+P`)
-to look up {ref}`core-level energies and photoionization cross sections
-<guide-ptable>`.
+Open the periodic table from {menuselection}`Apps --> Periodic Table` or {kbd}`Ctrl+Shift+P`.
+
+Use it when you want quick reference for core-level energies and photoionization cross
+sections.
+
+For the standalone tool page, see {ref}`guide-ptable`.
 
 ### Console
 
-Open the IPython console from {guilabel}`View` or press {kbd}`Ctrl+J`.
-Enter `tools` to list the windows. Dragging a row into the console
-inserts its address, including the path to a child such as
-`tools[0].children[0]`.
+For quick calculations and data exploration without leaving the manager, the embedded
+IPython console is useful.
+
+Toggle the embedded IPython console with {kbd}`Ctrl+J` or via the {guilabel}`View` menu.
+The console exposes a handle in `tools` for each top-level ImageTool. These handles
+support many of the same operations as {class}`xarray.DataArray` and keep track of
+the Manager history. Enter `tools` to list the windows.
 
 Each handle reads the displayed data, including accepted filters. For
 two scans on the same grid, the following example opens their difference
@@ -242,6 +320,7 @@ stay fixed on refresh.
 | Intent | Console expression |
 | --- | --- |
 | Inspect the displayed array | `tools[0].data` |
+| Inspect the child rows under the first window | `tools[0].children` |
 | Select an angular range and average over energy | `tools[0].qsel(alpha=slice(-1, 1)).qsel.mean("eV")` |
 | Rotate a cut | `era.transform.rotate(tools[0], 2.0, axes=("alpha", "eV"), reshape=False)` |
 | Replace row 0 and retain the calculation | `tools[0].replace(difference)` |
@@ -263,12 +342,23 @@ Passing a plain array to `replace` starts a new history. The Manager
 cannot reproduce edits made outside the recorded calculation. A Dask
 snapshot stays lazy until replacement reads its values.
 
+:::{tip}
+Drag one row from the {guilabel}`Data/Tools` tree into the console to insert its
+`tools[...]` expression where you drop it. Nested rows insert their full
+`.children[...]` path automatically.
+:::
+
+Run standard Python, `%magic` commands, or inspect objects with `?` exactly as you would
+in a notebook.
+
+For notebook integration procedures, see {ref}`working-with-notebooks`.
+
 (imagetool-manager-notebook-synchronization)=
 
 ### Notebook synchronization commands
 
-The {ref}`%watch magic <working-with-notebooks>` connects
-{class}`xarray.DataArray` variables to managed ImageTools.
+The `%watch` IPython magic connects DataArray variables to managed ImageTools. Its main
+forms are:
 
 ```text
 %watch data1 data2       Start or refresh watches
@@ -291,8 +381,7 @@ threads.
 
 ## Automation APIs
 
-Use {mod}`erlab.interactive.imagetool.manager` to load files, open arrays,
-and send new data to an existing ImageTool. These calls are independent.
+If you wish to integrate the manager into custom workflows, you can programmatically load data and control ImageTool windows in the manager. Use the public functions exported from {mod}`erlab.interactive.imagetool.manager`:
 
 ```python
 from erlab.interactive.imagetool.manager import (
@@ -324,25 +413,35 @@ the link, use {guilabel}`Reload Data`. When you send a NumPy array, the
 Manager captures its values and coordinates so an acquisition program
 can reuse its input buffer.
 
+Additional functions and objects such as {data}`managers <erlab.interactive.imagetool.manager.managers>`, {func}`replace_data <erlab.interactive.imagetool.manager.replace_data>`, {func}`watch <erlab.interactive.imagetool.manager.watch>`, and {func}`manager_selection_info <erlab.interactive.imagetool.manager.manager_selection_info>` give you finer control when building custom acquisition pipelines or editor integrations.
+
+These functions use ZeroMQ to communicate with a Manager in another process. The manager uses a user-specific
+live registry for discovery. Normal routing is for Python processes in the same user
+session as the manager. See the API documentation for details.
+
 (imagetool-manager-selection)=
 
 ### Manager selection
 
-The {data}`manager registry <erlab.interactive.imagetool.manager.managers>`
-lists live windows in the same user session. Indices start at zero.
-ERLabPy uses the process default or the only running Manager. If several
-are running, {ref}`choose one <how-to-gui-select-manager-instance>` or
-set a default for the current Python process.
+Manager indexes are 0-based. The {data}`manager registry
+<erlab.interactive.imagetool.manager.managers>` lists live Manager windows and their
+indexes.
 
-| Interface | Selecting Manager 1 |
-| --- | --- |
-| Registry | `managers[1].show(scan)` or `managers[1].use()` to set the default |
-| Manager functions | `show_in_manager(scan, target=1)` |
-| {meth}`xarray.DataArray.qshow` | `scan.qshow(manager=1)` |
-| IPython | `%itool -m 1 scan` or `%watch -m 1 scan` |
-| IPython default | `%manager list` shows the indices. Set the default with `%manager use 1`. Inspect it with `%manager current` and clear it with `%manager clear`. |
+ERLabPy selects the only live Manager automatically. It also uses the default Manager
+that the current Python process selected. An operation raises an error when several
+Manager windows are live and neither rule selects one.
 
-A registry handle provides `show`, `load`, `replace`, `fetch`, and `watch`
-for a single Manager. See {func}`manager_selection_info
-<erlab.interactive.imagetool.manager.manager_selection_info>` for the
-current selection.
+The public interfaces provide these selection forms:
+
+- A registry handle provides `show`, `load`, `replace`, `fetch`, and `watch` methods for
+  one index. Its `use` method sets the process default.
+- Manager functions such as {func}`show_in_manager
+  <erlab.interactive.imagetool.manager.show_in_manager>` accept a `target` index.
+- {meth}`xarray.DataArray.qshow` accepts a Manager index in `manager`.
+- `%itool` and `%watch` accept a Manager index with `-m`.
+- `%manager list`, `%manager use INDEX`, `%manager current`, and `%manager clear` inspect
+  or change the process default.
+
+Use {ref}`how-to-gui-select-manager-instance` for one task sequence.
+
+For standalone installation procedures, see {ref}`imagetool-manager-standalone`.

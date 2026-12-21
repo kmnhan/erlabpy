@@ -22,18 +22,32 @@ metadata sets the visible name, category, summary, and stable capability ID.
 
 ## Function signatures
 
-Use a synchronous function with a required positional input. Annotate all
-parameters and the return type. Each remaining parameter must accept a
-keyword argument. Variable argument lists (`*args` and `**kwargs`) are
-unsupported. The function name `erlab` is reserved.
+All extension functions have these requirements:
 
-A routine must leave its input unchanged. The Manager makes NumPy values
-and coordinates read-only. For the input and return types, see the table
-above.
+- The function must be synchronous.
+- The first parameter must be a required positional parameter. It can be positional-only
+  or positional-or-keyword.
+- Parameters after the first parameter cannot be positional-only. They can be
+  positional-or-keyword or keyword-only.
+- The function cannot use `*args` or `**kwargs`.
+- All parameters and the return value must have resolvable type annotations.
+- The function name `erlab` is reserved for loaded-script metadata.
 
-A file loader can return a union of the listed types. The parameter names
-`loader_extensions` and `without_values` are reserved. ERLabPy accepts file
-suffixes with or without the leading period and stores them with the period.
+An analysis routine has these additional requirements:
+
+- The first parameter annotation must be {class}`xarray.DataArray`.
+- The return annotation must be {class}`xarray.DataArray`.
+- The function must not mutate the input array. Manager supplies an isolated wrapper
+  and makes NumPy-backed values and coordinates read-only.
+
+A file loader has these additional requirements:
+
+- The first parameter annotation must be {class}`pathlib.Path`.
+- The return annotation must be {class}`xarray.DataArray`, {class}`xarray.Dataset`,
+  {class}`xarray.DataTree`, or a union of these types.
+- The parameter names `loader_extensions` and `without_values` are reserved.
+- A filename extension supplied to {func}`~erlab.extensions.loader` can include or omit
+  its leading period. ERLabPy stores the normalized value with the period.
 
 ## Parameter annotations
 
@@ -72,6 +86,19 @@ optional parameter can have a default of `None`.
 | Capability ID | Identifies one routine or loader in a script | The function name is the default. Set `id` before you rename a function that a saved operation uses. |
 | Source hash | Identifies the exact script contents | Manager requires approval when the contents change. Recorded operations use the approved hash. |
 
+For example, this explicit ID remains `normalize` if the Python function name changes:
+
+```python
+import xarray as xr
+
+from erlab.extensions import routine
+
+
+@routine(id="normalize", name="Normalize", category="My Lab")
+def normalize_data(data: xr.DataArray) -> xr.DataArray:
+    return data / data.max()
+```
+
 ## Manager behavior
 
 | State or event | Manager behavior |
@@ -83,7 +110,7 @@ optional parameter can have a default of `None`.
 | Loader result | Opens the returned xarray object through the normal file-loading workflow. |
 | Workspace source | Stores an exact source copy according to the workspace embedding policy. It never runs the embedded copy directly. |
 
-The {guilabel}`Workspace embedding` setting controls which scripts travel with a workspace.
+The {guilabel}`Workspace embedding` setting has these values:
 
 | Value | Source stored in the workspace |
 | --- | --- |

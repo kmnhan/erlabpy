@@ -1,18 +1,17 @@
 # Figure creation and reuse
 
-In {doc}`Figure Composer <../../reference/gui/figure-composer>`, a recipe
-stores the plotting steps for a figure. For worked examples, see the
-{ref}`plotting gallery <how-to-plotting>`.
+Use these guides to create, export, and reuse Figure Composer figures. For complete
+figure examples, use the {ref}`plotting gallery <how-to-plotting>`.
 
 (how-to-gui-figure-composer)=
 
 ## Creating and exporting a reusable figure
 
-1. In the Manager, select the ImageTool rows to plot. Right-click the
-   selection and choose {guilabel}`Add to Figure…`.
-2. If another figure is open, set {guilabel}`Action` to {guilabel}`New Figure`.
-3. In Figure Composer, arrange the panels in {guilabel}`Layout`. In
-   {guilabel}`Recipe`, assign each plotting step to its axes and source.
+1. Open the source data in ImageTool Manager.
+2. Right-click the required ImageTool rows and choose {guilabel}`Add to Figure…`.
+3. If another figure is open, set {guilabel}`Action` to {guilabel}`New Figure`.
+4. In Figure Composer, arrange the axes in {guilabel}`Layout` and add or edit the
+   plotting operations in {guilabel}`Recipe`.
 
 (how-to-gui-export-figure)=
 
@@ -38,13 +37,14 @@ custom Matplotlib stylesheet.
 
 ## Creating a figure before all source data is available
 
-1. In the Manager, choose {menuselection}`File --> New Empty Figure`.
-2. Set up the panels in {guilabel}`Layout`.
-3. Drag rows from the Manager to {guilabel}`Sources` or choose
-   {guilabel}`Add…`. Assign each source to its steps in {guilabel}`Recipe`.
+1. In ImageTool Manager, choose {menuselection}`File --> New Empty Figure`.
+2. In Figure Composer, use {guilabel}`Add…` in the {guilabel}`Sources` tab to select
+   ImageTool rows. You can also drag rows from the Manager into Figure Composer.
+3. Configure the axes in {guilabel}`Layout`.
+4. Add recipe steps and assign each data-dependent step to the required source.
 
-To add a completed fit, select its ftool row and add a {guilabel}`Fit plot`
-step. See {ref}`how-to-gui-plot-fit`.
+Selecting an ftool row adds its completed fit as a source. Add a {guilabel}`Fit plot`
+step, or use {guilabel}`Add Fit to Figure` in ftool. See {ref}`how-to-gui-plot-fit`.
 
 (how-to-gui-reuse-figure-recipe)=
 
@@ -52,14 +52,21 @@ step. See {ref}`how-to-gui-plot-fit`.
 
 ## Reusing a figure recipe with other data
 
-1. Open the figure and the replacement data in the same Manager.
-2. Right-click the replacement ImageTool row and choose
-   {guilabel}`Add to Figure…`.
-3. Set {guilabel}`Action` to {guilabel}`Replace Source`. If several figures
-   are open, choose the target figure. Select the source to replace.
+1. Open the existing Figure Composer figure and the replacement data in the same
+   Manager.
+2. Right-click the replacement ImageTool row and choose {guilabel}`Add to Figure…`.
+3. Select the target figure.
+4. Set {guilabel}`Action` to {guilabel}`Replace Source`.
+5. Select the source to replace and apply the change.
+6. Inspect all axes for changed coordinate ranges, normalization, labels, and missing
+   recipe inputs.
 
-Every step that uses that source now uses the new data. If the coordinate
-range changed, check any fixed axis limits in the recipe.
+Use {guilabel}`Add New Step` when the data must be added as another plot. Use
+{guilabel}`Add Source Only` when the recipe will refer to the source in a later manual
+step.
+
+Save the workspace under a new name when the original recipe and sources must remain
+available.
 
 (how-to-gui-install-figure-style)=
 
@@ -71,5 +78,6 @@ range changed, check any fixed axis limits in the recipe.
 3. Select the style name without the `.mplstyle` suffix and choose
    {guilabel}`Add`.
 
-If a setting differs from the file, check the
-{ref}`style overrides <figure-composer-styles>`.
+If the style is not available, confirm that the file is in the folder opened by
+Settings and that Matplotlib can parse it. See {ref}`figure-composer-styles` for style
+and export precedence.

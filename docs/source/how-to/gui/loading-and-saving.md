@@ -1,7 +1,8 @@
 # Data loading and saving
 
-See {ref}`ARPES data conventions <data-conventions>` for the coordinates
-and attributes that the analysis tools use.
+Use these guides to load data, correct its metadata, and save data from ImageTool. See
+{ref}`ARPES data conventions <data-conventions>` for the coordinate and metadata names
+required by ARPES-specific tools.
 
 (how-to-gui-manager-open)=
 
@@ -23,22 +24,29 @@ while the application builds caches. Later launches are faster.
 
 ### Loading the files
 
-1. Choose {menuselection}`File --> Add Data Files…` or drag files into the
-   Manager. To preview files first, use {menuselection}`File --> Data Explorer`
-   ({kbd}`Ctrl+E`).
-2. Select the loader for your instrument. For a scan split across files,
-   a loader that recognizes the series can assemble it from any member.
-   Choose the entry ending in {guilabel}`Single File` to load just one file.
-3. If {guilabel}`Reduce Dimensions to Open` appears, select or aggregate
-   dimensions until the preview has two to four dimensions.
+1. Choose {menuselection}`File --> Add Data Files…`, or drag the files into the Manager.
+2. Select the loader that matches the acquisition format.
+3. If required, expand {guilabel}`Loader Extensions` and enter temporary load options.
 
-Use {guilabel}`Loader Extensions` for temporary load options. To supply
-coordinates or attributes, use {ref}`Acquisition Context
-<imagetool-manager-acquisition-context>` for shared values or
-{ref}`Spreadsheet Metadata <io-spreadsheet-metadata>` to match individual
-files to rows in an Excel workbook or public Google Sheet.
+To add or replace coordinates and attributes while loading files, use
+{ref}`Acquisition Context <imagetool-manager-acquisition-context>`.
 
-For arrays already in Python, see {ref}`how-to-gui-open-data-in-imagetool`.
+Use {guilabel}`Spreadsheet Metadata` when values must come from an Excel workbook or
+public Google Sheet. See {ref}`io-spreadsheet-metadata` for matching rules.
+
+:::{note}
+For a scan recorded across several files, opening any member loads and concatenates the
+complete scan when the selected loader supports it. Choose the loader suffixed with
+{guilabel}`Single File` when only the selected file is required.
+:::
+
+Use {menuselection}`File --> Data Explorer` or {kbd}`Ctrl+E` when files must be previewed
+before loading. Use {ref}`how-to-gui-open-data-in-imagetool` for data already present in
+Python.
+
+When loaded data has more than four effective dimensions, select or aggregate
+dimensions in {guilabel}`Reduce Dimensions to Open` until the preview is a non-empty 2D,
+3D, or 4D array.
 
 (how-to-gui-export-data-from-imagetool)=
 
@@ -62,6 +70,10 @@ windows and analysis history together, {ref}`save a workspace
 
 ## Applying acquisition metadata while loading
 
+Use Acquisition Context to add missing acquisition coordinates or attributes, or to
+replace incorrect values from the data files. Some endstations store incomplete or
+incorrect metadata.
+
 1. Choose {menuselection}`File --> Acquisition Context…`. Enter the shared
    values or use {menuselection}`Add --> Add from Selected ImageTool…` to
    copy fields from an open scan.
@@ -73,18 +85,24 @@ windows and analysis history together, {ref}`save a workspace
 
 Update or disable the context when the acquisition conditions change.
 
+Load one file and inspect its coordinates and attributes before applying the context to
+the rest of the acquisition. To change data that is already open, use
+{ref}`how-to-gui-correct-loaded-metadata`.
+
 (how-to-gui-correct-loaded-metadata)=
 
 (imagetool-manager-metadata-editor)=
 
 ## Correcting metadata after loading
 
-1. Select the ImageTool rows in the Manager and choose
-   {menuselection}`Edit --> Metadata Editor…`.
-2. Use {guilabel}`Fields` to choose the coordinates and attributes to edit.
-   Each row represents one ImageTool.
-3. Edit or paste the values and select {guilabel}`Apply`.
+Select one or more ImageTools and choose {menuselection}`Edit --> Metadata Editor…`.
+Each row represents one ImageTool. Use {guilabel}`Fields` to choose which coordinates
+and attributes appear as columns, then edit or paste values as you would in a logbook.
 
-A mark in the upper right corner of a cell identifies a value assigned
-manually or through Acquisition Context. To restore earlier values, select
-the cells and choose {guilabel}`Revert Assignment` in the toolbar.
+A marker in the upper-right corner shows that a value was assigned in ImageTool after
+loading either from an acquisition context or manual assignment, rather than from the
+file metadata. Use {guilabel}`Revert Assignment` to restore its earlier value.
+
+Inspect the edited coordinates and attributes before momentum conversion or fitting.
+Use {ref}`how-to-gui-correct-manager-metadata` when the same correction must be applied
+while later files are loaded.

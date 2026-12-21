@@ -2,13 +2,19 @@
 
 # Manager extensions
 
-An extension is a Python script that adds an analysis routine or a
-file loader to ImageTool Manager. See {ref}`imagetool-manager-extensions`
-for the supported signatures and parameter types.
+Use these procedures to create, register, and maintain lab-specific analysis routines
+and file loaders for ImageTool Manager. Review an extension as executable Python code
+before you approve it.
+
+To write an extension, you must be able to create a Python module and have
+representative test data.
+
+For extension types, signature rules, and workspace states, see
+{ref}`imagetool-manager-extensions`.
 
 ## Writing an analysis routine
 
-Save this routine in `gaussian_tools.py`.
+Save the following code as `gaussian_tools.py`:
 
 ```python
 from typing import Literal
@@ -32,13 +38,12 @@ def gaussian_convolution(
     return era.image.gaussian_filter(data, sigma=sigma, mode=mode)
 ```
 
-The first parameter receives the selected ImageTool data. The Manager
-creates a numeric field for `sigma` and a list of choices for `mode`.
-This routine uses the same Gaussian standard deviation along each
-dimension, in the units of that dimension.
+The first parameter receives the selected ImageTool data. Manager creates controls for
+`sigma` and `mode`. It opens the returned array in a new ImageTool. The Gaussian
+standard deviation `sigma` is in the coordinate units of each dimension.
 
-You can call the decorated function directly on an existing
-{class}`~xarray.DataArray`.
+Call the decorated function directly with an existing {class}`~xarray.DataArray` named
+`data`:
 
 ```python
 from gaussian_tools import gaussian_convolution
@@ -46,7 +51,7 @@ from gaussian_tools import gaussian_convolution
 filtered = gaussian_convolution(data, sigma=0.02)
 ```
 
-Use {func}`~erlab.extensions.load_script` to check the saved script.
+Then validate the saved source independently of the normal module import:
 
 ```python
 from erlab.extensions import load_script
@@ -55,14 +60,14 @@ gaussian_tools = load_script("gaussian_tools.py")
 filtered = gaussian_tools.gaussian_convolution(data, sigma=0.02)
 ```
 
-The loader validates all decorated functions. If a signature is invalid,
-the error identifies the function and parameter.
+{func}`~erlab.extensions.load_script` imports the saved source and validates all its
+decorated functions. If validation fails, use the reported function and parameter name
+to correct the signature.
 
 ## Preserving a capability ID
 
-By default, the function name identifies a routine or loader. If you
-rename a function that saved operations use, set `id` to the original
-name.
+Before you rename a function that saved workspaces use, set `id` to its existing
+function name:
 
 ```python
 @routine(id="normalize", name="Normalize", category="My Lab")
@@ -70,13 +75,14 @@ def normalize_data(data: xr.DataArray) -> xr.DataArray:
     return data / data.max()
 ```
 
-This preserves the ID `normalize`. To repeat an earlier calculation, you
-also need the exact script version that produced it.
+This example keeps the capability ID `normalize` after the function is renamed to
+`normalize_data`. To repeat an earlier calculation, you also need the exact script
+version that produced it.
 
 ## Writing a file loader
 
-For a format that one function can read into an xarray object, use a loader.
-Save this example in `lab_loaders.py`.
+Use a loader when one function can read the file and return one xarray object. Save the
+following code as `lab_loaders.py`:
 
 ```python
 from pathlib import Path
@@ -98,7 +104,7 @@ def load_lab_text(path: Path, delimiter: str = ",") -> xr.DataArray:
     return xr.DataArray(values, dims=("row", "column"))
 ```
 
-Test the saved script with a tab-separated matrix.
+Test the saved script with a representative file:
 
 ```python
 from pathlib import Path
@@ -131,48 +137,66 @@ the dependency.
 2. Review the whole script before approving it. Python can run code
    outside the decorated functions when it imports the file.
 
-Each registered script needs a unique file name. The Manager ignores
-differences in case.
+Each registered script must have a unique file name. Manager compares file names
+without case differences.
 
 ## Running an analysis routine
 
-Select one ImageTool row and choose the routine from {guilabel}`Extensions`.
-Set its parameters and select {guilabel}`OK`. The Manager opens the result
-in a new ImageTool and records the operation.
+1. Select one ImageTool in Manager.
+2. Select the routine from the {menuselection}`Extensions` menu or the selected row's
+   {menuselection}`Extensions` submenu.
+3. Enter the routine parameters.
+4. Select {guilabel}`OK`.
+
+Manager opens the result in a new ImageTool and records the extension operation in its
+provenance.
 
 ## Loading a file
 
-In the Manager file dialog or Data Explorer, choose the file filter supplied
-by the loader. Select the file and enter any loader parameters.
-See {ref}`how-to-gui-manager-open` for loading options.
+1. Open a Manager file dialog or Data Explorer.
+2. Select the file filter supplied by the extension loader.
+3. Select the file and enter any loader parameters.
+4. Open the file.
+
+Use {ref}`how-to-gui-manager-open` for drag-and-drop, batch loading, and Data Explorer
+workflows.
 
 ## Approving a script update
+
+After you edit a registered script, Manager stops running that changed source until you
+approve it.
 
 1. Choose {menuselection}`Extensions --> Manage Extensions`.
 2. Select the script marked {guilabel}`Approval required` and choose
    {guilabel}`Review Update…`.
 3. Review the source and select {guilabel}`OK` to approve the change.
 
-If validation fails, choose {guilabel}`Show Error Details`. Correct the
-script before reviewing it again.
+If validation fails, select {guilabel}`Show Error Details`. Correct the source file,
+then review the update again.
 
 ## Locating a moved script
 
 1. In {guilabel}`Extension Scripts Not Found`, select the missing script
    and choose {guilabel}`Locate Script…`.
-2. Select the file at its new location. Its name and contents must match
-   the approved script.
+2. Select the script at its new location.
 
-If the contents changed, restore the approved file first. Then edit it
-and review the update.
+The selected file must have the same file name and the same contents as the approved
+script. To use changed contents, restore the approved file first, then follow the
+script update procedure.
 
 ## Selecting workspace embedding
 
-In {menuselection}`Extensions --> Manage Extensions`, select the script
-and set {guilabel}`Workspace embedding`. The default includes the source
-when a saved operation uses it. If you choose {guilabel}`Never embed`,
-keep a separate copy of the approved version. See
-{ref}`imagetool-manager-extensions` for all options.
+1. Select {menuselection}`Extensions --> Manage Extensions`.
+2. Select the script.
+3. Set {guilabel}`Workspace embedding` to one of these values:
+
+   - {guilabel}`Embed when referenced` stores the script when a saved operation uses
+     it.
+   - {guilabel}`Always embed` stores the script even when no saved operation uses it.
+   - {guilabel}`Never embed` omits the source from the workspace.
+
+Use {guilabel}`Never embed` only when another recovery method preserves the exact
+approved source.
 
 (how-to-gui-recover-extension)=
 
@@ -183,15 +207,20 @@ keep a separate copy of the approved version. See
    {guilabel}`Save and Register Script…`.
 3. Review the source and save it as a local `.py` file.
 
-The Manager runs the registered file. For other code stored in a
-workspace, see {ref}`how-to-gui-review-workspace-code`.
+Manager registers the saved file and updates the workspace requirement. It never runs
+the embedded source directly.
+
+See {ref}`imagetool-manager-code-trust` for stored-code behavior and
+{ref}`how-to-gui-review-workspace-code` for the review procedure.
 
 ## Sharing an extension
 
 Share the `.py` source file. Use a version control system when several users must track
-changes to the same script. Each user registers a local copy in the Manager.
+changes to the same script. Each user registers a local copy in Manager.
 
 ## Troubleshooting a script
+
+If the script does not load:
 
 - Run {func}`~erlab.extensions.load_script` to display import and signature errors.
 - Confirm that each imported package is in the Manager environment.

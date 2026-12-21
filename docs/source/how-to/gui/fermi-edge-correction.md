@@ -21,12 +21,14 @@ a different angular grid, see {doc}`../python/fermi-edge-correction`.
    {guilabel}`Resolution` to the estimated Gaussian energy resolution
    (full width at half maximum) in eV.
 4. Select {guilabel}`Go` to fit one energy distribution curve (EDC) at
-   each angle. Use {guilabel}`Polynomial` or {guilabel}`Spline` to fit a
-   smooth curve through the edge positions.
+   each angle with {func}`erlab.analysis.gold.edge`. Use {guilabel}`Polynomial`
+   or {guilabel}`Spline` to fit a smooth curve through the edge positions.
 
 Turn on {guilabel}`Corrected`. The Fermi edge should lie at $E-E_F=0$
 across the angular range you plan to use. If curvature remains, use
 {guilabel}`Residuals` to see where the model deviates from the edge positions.
+To use this edge to correct another measurement, see
+{ref}`how-to-gui-fit-fermi-edge-reuse`.
 
 (how-to-gui-fit-fermi-edge-reuse)=
 

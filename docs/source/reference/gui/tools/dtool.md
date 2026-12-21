@@ -2,10 +2,9 @@
 
 # dtool
 
-{func}`erlab.interactive.dtool` uses derivatives to make dispersing
-features easier to see. Right-click an image in ImageTool and choose
-{guilabel}`dtool`, or use the {ref}`%dtool magic <interactive-misc-magics>`
-in IPython.
+Interactive tool for visualizing dispersive data using derivative-based methods.
+
+`dtool` can be started with {func}`erlab.interactive.dtool`:
 
 ```python
 import erlab.interactive as eri
@@ -13,9 +12,13 @@ import erlab.interactive as eri
 eri.dtool(data)
 ```
 
+It can also be opened from the right-click context menu of any image plot in ImageTool.
+
+The `%dtool` line magic (see {ref}`interactive-misc-magics`) provides the same entry point from notebooks.
+
 ```{image} ../../../images/dtool_light.png
 :align: center
-:alt: Original spectrum above the curvature image, with smoothing controls on the left
+:alt: DerivativeTool window in light mode
 :class: only-light
 ```
 
@@ -23,7 +26,7 @@ eri.dtool(data)
 
 ```{image} ../../../images/dtool_dark.png
 :align: center
-:alt: Original spectrum above the curvature image, with smoothing controls on the left
+:alt: DerivativeTool window in dark mode
 :class: only-dark
 ```
 

@@ -2,13 +2,9 @@
 
 # meshtool
 
-In fixed mode, the detector mesh can leave a periodic pattern on an
-angle–energy image. {func}`erlab.interactive.meshtool` uses peaks in
-the Fourier transform to estimate this pattern. Open it with
-{menuselection}`View --> Open meshtool` in ImageTool.
+Interactive tool for removing grid-like mesh artifacts from fixed mode ARPES data.
 
-In Python, use the function below or the
-{ref}`%meshtool magic <interactive-misc-magics>` in IPython.
+The GUI can be invoked with {func}`erlab.interactive.meshtool`:
 
 ```python
 import erlab.interactive as eri
@@ -16,9 +12,13 @@ import erlab.interactive as eri
 eri.meshtool(data)
 ```
 
+It can also be opened from the ImageTool View menu with {menuselection}`View --> Open meshtool`.
+
+The `%meshtool` magic (see {ref}`interactive-misc-magics`) provides a quick way to launch it from IPython.
+
 ```{image} ../../../images/meshtool_light.png
 :align: center
-:alt: Mesh removal controls and the Fourier transform of an angle–energy image
+:alt: meshtool
 :class: only-light
 ```
 
@@ -26,15 +26,13 @@ eri.meshtool(data)
 
 ```{image} ../../../images/meshtool_dark.png
 :align: center
-:alt: Mesh removal controls and the Fourier transform of an angle–energy image
+:alt: meshtool
 :class: only-dark
 ```
 
 :::
 
-The input needs `alpha` and `eV` dimensions. For a scan with additional
-dimensions, the tool averages over them to locate the mesh peaks. The
-correction assumes that the same pattern applies to the whole scan.
+This tool accepts any DataArray with `eV` and `alpha` dimensions. When additional dimensions are present, the data will be averaged over those dimensions to detect the mesh pattern. `meshtool` then applies the detected mesh parameters to the full input DataArray.
 
 If the analyzer software has already straightened the Fermi edge, it
 may have distorted the mesh. {guilabel}`Undo edge correction` compensates

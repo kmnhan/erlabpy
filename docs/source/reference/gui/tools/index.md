@@ -9,15 +9,15 @@ interfaces. Most can be opened from ImageTool or from Python.
 | --- | --- |
 | {doc}`ktool` | Configure, preview, and apply momentum conversion to ARPES data |
 | {doc}`dtool` | Visualize dispersive data with derivative-based methods |
-| {doc}`dntool` | Denoise an energy–angle image with a neural network |
+| {doc}`dntool` | ML-based denoising |
 | {doc}`goldtool` | Fit the Fermi edge of a metallic reference and correct the energy scale as a function of angle |
-| {doc}`ftool` | Fit one curve or a series of curves with lmfit models |
-| {doc}`restool` | Estimate the energy resolution from the width of a Fermi edge |
+| {doc}`ftool` | Fit one- and two-dimensional data interactively with lmfit models |
+| {doc}`restool` | Fit a resolution-broadened Fermi–Dirac EDC to estimate energy resolution |
 | {doc}`meshtool` | Detect and remove grid-like mesh artifacts from fixed-mode ARPES data |
 | {doc}`data-explorer` | Browse files, preview data and metadata, and open supported datasets |
 | {doc}`periodic-table` | Inspect element data, absorption edges, masses, and photoionization cross sections |
 | {doc}`angle-calculator` | Plan experiments by visualizing angular and momentum coverage |
-| {doc}`bzplotter` | Plot and export a three-dimensional Brillouin zone |
+| {doc}`bzplotter` | Create and export three-dimensional Brillouin-zone plots |
 | {doc}`notebook-shortcuts` | Launch interactive tools with IPython and Jupyter line magics |
 
 When a tool is opened from a managed ImageTool, ImageTool Manager can record the source

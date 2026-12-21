@@ -1,14 +1,17 @@
 # Curve fitting
 
-Use {ref}`guide-ftool` to fit a single curve or a series of curves with
-[lmfit](https://lmfit.github.io/lmfit-py/). For Fermi edge measurements
-on a metallic reference, see {doc}`fermi-edge-correction`.
+Use these guides to fit curves and inspect saved fits in the GUI. ERLabPy uses
+[lmfit](https://lmfit.github.io/lmfit-py/) for models, parameters, and optimization.
+Use the lmfit documentation for general curve-fitting concepts.
+
+For measured-reference fitting and Fermi edge correction with goldtool, see
+{doc}`fermi-edge-correction`.
 
 (how-to-gui-fit-data)=
 
 ## Fitting one curve
 
-1. Right-click a line plot in ImageTool and choose {guilabel}`ftool`.
+1. Open the curve in ftool. See {ref}`guide-ftool` for the available entry points.
 2. Choose a model on the {guilabel}`Setup` tab. Set {guilabel}`X range` or
    drag the dashed lines to define the fit interval.
 3. On the {guilabel}`Fit` tab, set the initial parameter values and bounds.
@@ -16,11 +19,16 @@ on a metallic reference, see {doc}`fermi-edge-correction`.
 4. Select {guilabel}`Fit`. Compare the fitted curve with the data. A peak
    in the residuals can indicate a feature the model misses.
 
-If the fit reaches {guilabel}`Max nfev`, check the model and initial values
-before increasing the limit on function evaluations.
+If the fit reaches {guilabel}`Max nfev`, increase the limit only after checking the
+model and initial parameters. Use {guilabel}`Fit ×20` when repeated optimization from
+the previous result is appropriate for the model. Do not treat convergence alone as a
+physically valid fit.
 
 Use {guilabel}`Copy code` to reproduce the fit in Python. Use {guilabel}`Save fit` to
 store the result with {func}`xarray_lmfit.save_fit`.
+
+Use {ref}`how-to-gui-fit-stack-with-ftool` for a stack of curves and
+{ref}`how-to-gui-reopen-saved-fit` to continue work from a saved result.
 
 (how-to-gui-reuse-fit-setup)=
 
@@ -31,28 +39,33 @@ store the result with {func}`xarray_lmfit.save_fit`.
 2. In the destination ftool, choose {menuselection}`File --> Import fit setup…`
    and select the source ftool.
 
-The import copies the model, parameter values, bounds, fixed or free settings,
-expressions, and coordinate bindings. You can import a setup before fitting.
-A source restored from a workspace can stay closed.
+The import copies the source model, current parameter values, bounds, fixed or free
+settings, expressions, and coordinate bindings. A completed source fit is not required.
+In a two-dimensional destination, the setup applies to all curves. Each parameter that
+follows a coordinate reads the matching coordinate in the destination data, separately
+for each curve. If a required coordinate is missing or incompatible, correct the source
+binding or the destination coordinates before importing.
 
-In a two-dimensional destination, the setup applies to all curves.
-Parameters tied to a coordinate take their values from each destination
-curve. The destination keeps its own fit range and weighting. Later edits
-in the source leave the copy unchanged. Use {menuselection}`Edit --> Undo`
-to reverse the import.
+A source ftool restored from a workspace can remain closed. Import reads its saved
+settings without loading its data or fit results.
+
+The destination keeps its fit range and weighting. Later source edits do not change
+the imported setup. Use {guilabel}`Edit` → {guilabel}`Undo` to reverse an import.
 
 (how-to-gui-plot-fit)=
 
 ## Adding a completed fit to a figure
 
 1. Right-click the main fit plot and choose {guilabel}`Add Fit to Figure`.
-2. In the Manager, choose a new figure or select an existing figure and target axes.
+2. In Manager, choose a new figure or select an existing figure and target axes.
 3. Select the {guilabel}`Fit plot` step in Figure Composer to set the data markers,
    fit line, measurement error bars, and confidence band.
 
-In {guilabel}`Components`, select a component to set its line style,
-confidence band, and legend label. Use {guilabel}`Line kwargs` or
-{guilabel}`Extra kwargs` for other Matplotlib properties.
+Weighted fits include error bar color, width, cap, and spacing controls. In
+{guilabel}`Components`, select a component to edit its line and confidence-band
+styles, including separate legend labels. Use {guilabel}`Line kwargs` or
+{guilabel}`Extra kwargs` for other Matplotlib properties. The adjacent {guilabel}`Docs`
+button opens the relevant Matplotlib reference.
 
 (how-to-gui-weighted-fit)=
 
@@ -102,24 +115,29 @@ ftool fits along the horizontal axis. For an energy–momentum cut, use
 If a fitted parameter jumps, select that curve and compare the fit with
 its neighbors. In a fit with several peaks, two peaks can exchange labels.
 
-In the Manager, right-click the parameter plot to use the results.
+To fit selected parameter values with their standard errors, right-click the parameter
+plot and choose {guilabel}`Open parameter values in ftool`. This action omits points
+without a finite, positive standard error. If no valid points remain, `ftool` does not
+open.
 
-- {guilabel}`Open parameter values in ftool` fits the values using their
-  standard errors. It omits points without a finite, positive standard error.
-- {guilabel}`Add parameter plot to Figure…` adds the selected parameter
-  and its standard errors to Figure Composer. Use {guilabel}`Refresh`
-  in {guilabel}`Sources` to capture new fits in the current scan range.
+When ftool is managed, parameter values opened in ImageTool appear as children of ftool.
 
-For a single curve, add the {guilabel}`Fit parameters` source from the
-composer's {guilabel}`Sources` tab and select the parameter in a
-{guilabel}`Fit parameters` step.
+To plot the selected parameter in Figure Composer, right-click the plot and choose
+{guilabel}`Add parameter plot to Figure…`. The figure stores the parameter values and
+standard errors directly from ftool. Use {guilabel}`Refresh` in the composer's
+{guilabel}`Sources` tab to capture completed fits in ftool's current scan range.
+The step keeps its selected parameter when the fit range or model changes, as long as
+the updated results contain that parameter name.
+
+For a one-dimensional fit, add its {guilabel}`Fit parameters` source from the
+composer's {guilabel}`Sources` tab. Use a {guilabel}`Fit parameters` step to select
+the parameter to plot.
 
 (how-to-gui-reopen-saved-fit)=
 
 ## Reopening a saved fit
 
-Open a result saved with {guilabel}`Save fit` by passing the dataset from
-{func}`xarray_lmfit.load_fit` to {func}`erlab.interactive.ftool`.
+Load the saved fit dataset and pass it directly to ftool:
 
 ```python
 import erlab.interactive as eri
@@ -129,7 +147,8 @@ fit_result = load_fit("fit-result.h5")
 eri.ftool(fit_result)
 ```
 
-For a series, all saved curves must use the same model definition.
-The saved data cover only the fit range. To keep the full data, fit
-settings, and child windows together, {ref}`save a Manager workspace
-<how-to-gui-save-manager-workspace>`.
+For a two-dimensional fit, every saved curve must use the same model definition.
+
+The saved data is limited to the fit range stored in the result. Use a Manager workspace
+instead when the full source data, ftool state, fit result, and child ImageTools must be
+restored together.

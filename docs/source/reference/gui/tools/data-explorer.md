@@ -4,7 +4,7 @@
 
 ```{image} ../../../images/explorer_light.png
 :align: center
-:alt: File browser with the metadata and spectrum of the selected scan
+:alt: Data explorer window in light mode
 :class: only-light
 ```
 
@@ -12,20 +12,29 @@
 
 ```{image} ../../../images/explorer_dark.png
 :align: center
-:alt: File browser with the metadata and spectrum of the selected scan
+:alt: Data explorer window in dark mode
 :class: only-dark
 ```
 
 :::
 
-Open {menuselection}`File --> Data Explorer` ({kbd}`Ctrl+E`) in the
-Manager to browse folders, preview scans and metadata, and queue files
-for loading. See {ref}`how-to-gui-manager-open` for scans split across files.
+Provides a file-browser-like interface for exploring and visualizing ARPES data stored on
+your disk.
 
-The general loaders support xarray HDF5 (`.h5`), NetCDF (`.nc`, `.nc4`,
-`.cdf`), Zarr (`.zarr`), and Igor (`.ibw`, `.pxt`) files.
+The loader list includes general xarray HDF5 (`.h5`), NetCDF (`.nc`, `.nc4`, and
+`.cdf`), Zarr (`.zarr`), and supported Igor (`.ibw` and `.pxt`) files.
 
-{func}`erlab.interactive.data_explorer` and
-`python -m erlab.interactive.explorer` open a standalone browser.
-You can preview files there. Opening them in ImageTool requires a
-running Manager.
+Data Explorer is the recommended interface for browsing data, previewing metadata, and
+selecting files to load.
+
+You can open the explorer in several ways:
+
+1. From the {ref}`ImageTool manager <imagetool-manager-data-explorer>` with
+   {menuselection}`File --> Data Explorer` or {kbd}`Ctrl+E`.
+2. From Python with {func}`erlab.interactive.data_explorer`.
+3. From the command line with `python -m erlab.interactive.explorer`.
+
+Browsing directories and previewing metadata works in the standalone explorer. Opening
+selected files into ImageTool analysis requires a running ImageTool manager. Launching the
+explorer from the manager is therefore the recommended path for users who want
+to find a dataset and start working with it immediately.

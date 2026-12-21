@@ -4,25 +4,30 @@
 
 # Data inspection and selection
 
-Link windows to compare data at the same coordinates. Use a region of
-interest (ROI) to take a cut along a path or to mask part of an image.
+Use these guides to compare linked views and extract a region of interest (ROI).
 
 (how-to-gui-compare-linked-data)=
 
 ## Comparing data in linked ImageTools
 
-Select ImageTools with compatible axes in the Manager and choose
-{guilabel}`Link` or press {kbd}`Ctrl+L`. Linked windows share cursor
-positions, bin widths, cursor counts, and plot proportions. Choose
-{guilabel}`Unlink` or press {kbd}`Ctrl+Shift+L` to adjust them independently.
+Use linked ImageTools when several datasets share coordinates and must be inspected at
+the same positions.
 
-In Python, pass the arrays together to {func}`erlab.interactive.itool`.
+From Python, open the arrays together:
 
 ```python
 import erlab.interactive as eri
 
 eri.itool([data_a, data_b], link=True)
 ```
+
+In Manager, select the ImageTool rows and choose {guilabel}`Link` or press
+{kbd}`Ctrl+L`.
+
+Linked windows share cursor positions, bin widths, cursor counts, and plot-layout
+proportions. If the coordinates are not compatible, select only comparable windows or
+inspect them independently. Use {guilabel}`Unlink` or {kbd}`Ctrl+Shift+L` when later
+changes must remain independent.
 
 (how-to-gui-extract-polygon-path)=
 
@@ -50,6 +55,8 @@ array. A smaller step adds samples without improving the measured resolution.
    boundary.
 3. Right-click the polygon and choose {guilabel}`Mask Data with ROI`.
    Select {guilabel}`Invert Mask` to exclude the interior.
+
+The operation uses {func}`erlab.analysis.mask.mask_with_polygon`.
 
 ## Updating a path or mask after recalibration
 

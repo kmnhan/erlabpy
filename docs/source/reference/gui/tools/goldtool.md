@@ -2,40 +2,54 @@
 
 # goldtool
 
-goldtool fits the position of the Fermi edge along the analyzer slit.
-Right-click an energy–angle image in ImageTool and choose {guilabel}`goldtool`.
-From Python, use {func}`erlab.interactive.goldtool` or the
-{ref}`%goldtool magic <interactive-misc-magics>`.
+Interactive tool for obtaining the shape of the Fermi edge from data such as a gold
+reference spectrum.
+
+`goldtool` can be started with {func}`erlab.interactive.goldtool`:
 
 ```python
 import erlab.interactive as eri
 
-eri.goldtool(gold_reference, data_corr=sample)
+eri.goldtool(data)
 ```
 
-Supply `data_corr` to apply the correction to another spectrum. For the
-procedure in the Manager, see {ref}`how-to-gui-fermi-edge-correction`.
+Supply `data_corr` to apply the correction to another spectrum.
+
+It can also be opened from the right-click context menu of any image plot in ImageTool.
+
+Use the `%goldtool` magic (see {ref}`interactive-misc-magics`) to launch it directly from IPython.
+
+When `goldtool` is opened from an ImageTool in the manager, it remembers the selected
+spectrum or slice that opened it. If that ImageTool changes, the manager can mark the
+tool and its edge and corrected outputs as {guilabel}`Stale`. Enable
+{guilabel}`Refit after update` when you want the edge fit to rerun automatically
+after compatible updates.
 
 (guide-goldtool-edge-controls)=
 
 ## Fermi edge fit controls
 
-The rectangle sets the angular and energy ranges. {guilabel}`Go` fits one
-energy distribution curve (EDC) per angle after binning.
+The region of interest (ROI) defines the range of detector angles and the outer
+energy range. {guilabel}`Go` fits one energy distribution curve (EDC) per angle
+after binning.
 
-| Control | Effect on the fit |
-| --- | --- |
-| {guilabel}`T (K)` and {guilabel}`Fix T` | Set the reference temperature and choose whether it can vary. |
-| {guilabel}`Resolution` | Initial energy resolution in eV, given as the full width at half maximum of the Gaussian. |
-| {guilabel}`Step edge` | Use a step broadened by a Gaussian in place of the Fermi–Dirac distribution. Temperature drops out of the model. |
-| {guilabel}`Adaptive` | Find an energy range for each EDC inside the rectangle. The full range applies if no falling edge is found. |
-| {guilabel}`Bin x` and {guilabel}`Bin y` | Average adjacent angle and energy channels, respectively. |
-| {guilabel}`Linear` | Allow the background above the Fermi level to vary linearly with energy. |
-| {guilabel}`Method` and {guilabel}`Scale cov` | Choose the minimizer and whether to scale the covariance matrix. |
-| {guilabel}`# CPU` | Set the number of parallel workers. |
+- {guilabel}`T (K)` sets the sample temperature. {guilabel}`Fix T` controls whether the
+  parameter is fixed in the fitting process.
+- {guilabel}`Resolution` sets the initial Gaussian energy resolution in eV, given
+  as the full width at half maximum.
+- {guilabel}`Step edge` uses a Gaussian-broadened step instead of the Fermi-Dirac
+  model. It disables {guilabel}`Fix T`.
+- {guilabel}`Adaptive` estimates a separate energy range for each EDC inside the outer
+  ROI range. An EDC uses the complete outer range if no valid falling edge is found.
+- {guilabel}`Bin x` and {guilabel}`Bin y` average adjacent detector and energy points
+  before the fit.
+- {guilabel}`Linear` includes a linear background above the Fermi level.
+- {guilabel}`Method` selects the lmfit minimizer. {guilabel}`Scale cov` controls
+  covariance scaling.
+- {guilabel}`# CPU` sets the number of parallel workers.
 
 The {guilabel}`Polynomial` and {guilabel}`Spline` tabs control the model fitted to the
-edge centers.
+edge centers:
 
 - {guilabel}`Residuals` shows the difference between the fitted model and edge centers.
 - {guilabel}`Corrected` shows the corrected spectrum. If you supply `data_corr`, the
@@ -45,8 +59,8 @@ edge centers.
 - {guilabel}`Open corrected in ImageTool` applies the model to `data_corr` if supplied,
   or to the gold spectrum. The output keeps all dimensions of the target data.
 - {guilabel}`Open edge in ImageTool` evaluates the selected model on the input detector
-  coordinates and opens the resulting edge positions. In the Manager, use this
-  output as the shift source for another compatible ImageTool.
+  coordinates and opens the resulting edge positions. In Manager, this output can be
+  used as the shift source for another compatible ImageTool.
 
 ## Fit and output updates
 
@@ -56,9 +70,8 @@ of the last successful fit until you select {guilabel}`Go` and the new fit compl
 
 Change the polynomial degree or spline smoothing to fit a new model to the existing
 edge centers. This step does not repeat the fits of the individual spectra.
-{guilabel}`Shift coords` changes only the correction. In the Manager, opening or
+{guilabel}`Shift coords` changes only the correction. In Manager, opening or
 refreshing either output uses the saved model on the target coordinates.
 
-If the source slice changes, the Manager marks the fit and its outputs as
-{guilabel}`Stale`. Enable {guilabel}`Refit after update` to repeat the fit
-after a compatible input update.
+See {ref}`how-to-gui-fermi-edge-correction` for more information on using the Fermi edge
+fit controls and the corrected output.

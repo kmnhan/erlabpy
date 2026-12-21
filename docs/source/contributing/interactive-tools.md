@@ -17,15 +17,15 @@ protected extension-point signatures.
 ## Required tool interface
 
 A {class}`ToolWindow <erlab.interactive.utils.ToolWindow>` subclass must provide these
-members.
+members:
 
 | Member | Requirement |
 | --- | --- |
-| Constructor | Accept the primary array, `data`, as the first positional argument. Make all other arguments optional. |
+| Constructor | Accept the primary `data` array as the first and only required positional argument. |
 | {attr}`tool_name <erlab.interactive.utils.ToolWindow.tool_name>` | Use a stable, short name. |
-| {attr}`StateModel <erlab.interactive.utils.ToolWindow.StateModel>` | Store the settings needed to restore the controls. |
+| {attr}`StateModel <erlab.interactive.utils.ToolWindow.StateModel>` | Store the lightweight widget state required to restore the window. |
 | {attr}`tool_data <erlab.interactive.utils.ToolWindow.tool_data>` | Return the primary input array. |
-| {attr}`tool_status <erlab.interactive.utils.ToolWindow.tool_status>` | Return a complete `StateModel` in the getter. Restore the controls and display in the setter. |
+| {attr}`tool_status <erlab.interactive.utils.ToolWindow.tool_status>` | Return and apply a complete {attr}`~erlab.interactive.utils.ToolWindow.StateModel`. |
 
 Define the class at module scope. Saved tools store its module and qualified name.
 
@@ -40,7 +40,7 @@ from __future__ import annotations
 import pydantic
 import pyqtgraph as pg
 import xarray as xr
-from qtpy import QtCore, QtWidgets
+from qtpy import QtWidgets, QtCore
 
 import erlab
 
@@ -103,16 +103,19 @@ class ScaleTool(erlab.interactive.utils.ToolWindow):
 ```
 
 Use {meth}`ToolWindow.setCentralWidget()
-<erlab.interactive.utils.ToolWindow.setCentralWidget>` to keep the status area for
-source updates. Call `_reset_history_stack()` after setting up the controls and
-drawing the first image. This makes the initial state available to Undo.
+<erlab.interactive.utils.ToolWindow.setCentralWidget>`, not the base
+`QMainWindow` implementation. The override retains the status area used for source
+updates.
 
-The scale control has two paths. A user edit calls `_scale_changed()`, which
-redraws the image and records the new state. Undo, Redo, and restore call the
-`tool_status` setter. Block the signal there so that restoring an old value
-does not add a new undo step. Redraw the image in both paths.
+Call {meth}`_write_state() <erlab.interactive.utils.ToolWindow._write_state>` after an
+undoable user action. Do not call it from the
+{attr}`tool_status <erlab.interactive.utils.ToolWindow.tool_status>` setter. The setter
+can update dependent displays, but it must not record a user action.
 
-Put the public launcher in the same module.
+Call `_reset_history_stack()` after the initial widget state is complete. The saved state model must
+contain enough information for its setter to reproduce the visible tool state.
+
+Add a public launcher beside the class:
 
 ```python
 def scaletool(data: xr.DataArray, *, execute: bool | None = None) -> ScaleTool:
@@ -125,7 +128,7 @@ def scaletool(data: xr.DataArray, *, execute: bool | None = None) -> ScaleTool:
     return window
 ```
 
-Run the launcher with a two-dimensional array.
+For example:
 
 ```python
 from erlab.io.exampledata import generate_data_angles
@@ -146,15 +149,16 @@ Use the narrowest notification that describes the change.
 | The tool accepts new data or a completed calculation | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
 | A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, operations)` with the new steps for that output. |
 
-During an input update, the base class waits for the whole update to succeed
-before it signals a data change. When restoring a saved calculation, redraw
-the results without reporting a new calculation.
+{meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
+updates Manager information and output data. During a source refresh, the base class
+delays the data-change signal until the complete input update succeeds.
+When restoring a saved calculation, redraw the results without reporting a new
+calculation.
 
 ## Input updates
 
-To follow data from ImageTool, import `Mapping` at module scope and add the
-two methods below to `ScaleTool`. The framework passes all inputs together.
-Validate them before changing the window.
+Implement input updates only when an existing window must follow data from ImageTool.
+The framework passes one complete mapping of declared input names.
 
 ```python
 from collections.abc import Mapping
@@ -175,16 +179,17 @@ def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
     return True
 ```
 
-Return the same input names from `validate_update_inputs()`. Apply the validated
-arrays to the existing window in `update_inputs()`. Return `False` if the update
-did not take effect.
+The update must modify the existing window. Do not replace it with a new window.
+Return the same input names from `validate_update_inputs()`. The framework rejects
+missing or additional names. Return `False` from `update_inputs()` if the input was not
+applied.
 
 For a tool with background work, override
 {meth}`_cancel_background_work()
 <erlab.interactive.utils.ToolWindow._cancel_background_work>` so an update cannot
 replace data while an old worker still uses it.
 
-For an asynchronous update, follow these steps.
+If an update finishes asynchronously, use this sequence:
 
 1. Call {meth}`_defer_source_refresh()
    <erlab.interactive.utils.ToolWindow._defer_source_refresh>` before
@@ -231,10 +236,17 @@ needed.
 
 ## Manager presentation
 
+These properties are optional:
+
 - {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>`
   supplies the Manager thumbnail.
 - {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` supplies a short HTML
   summary for the Details view.
+
+Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>` when
+either value changes. Use
+{meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
+instead when the tool accepts new data or a new calculation.
 
 ## Figure Composer sources
 
@@ -356,7 +368,7 @@ original input from `_graph_input_data()` and the conversion steps from
 
 ## Public integration
 
-To add a built-in ERLabPy tool, complete these steps.
+For a built-in ERLabPy tool:
 
 1. Add the runtime module under `src/erlab/interactive/`.
 2. Export the public launcher from `src/erlab/interactive/__init__.pyi`.
@@ -366,7 +378,7 @@ To add a built-in ERLabPy tool, complete these steps.
 5. Add the public launcher to the API reference. Add user documentation for the tasks
    that the tool supports.
 
-In an external package, register each restorable tool class in `pyproject.toml`.
+An external package must register each restorable tool class:
 
 ```toml
 [project.entry-points."erlab.interactive.tool_windows"]
@@ -378,7 +390,7 @@ only in a notebook or script cannot be discovered by a fresh Manager process.
 
 ## Tests
 
-Check that a saved tool restores its data and settings.
+The core test must cover state and data restoration:
 
 ```python
 def test_scale_tool_roundtrip(qtbot):
@@ -403,7 +415,7 @@ def test_scale_tool_roundtrip(qtbot):
     xr.testing.assert_identical(restored.tool_data, data)
 ```
 
-Choose additional tests for the features that the tool implements.
+Add only the tests that match the features that the tool implements:
 
 | Feature | Required coverage |
 | --- | --- |
@@ -418,6 +430,8 @@ If you add a top-level test module, update `scripts/_ci_test_groups.py`. See
 {doc}`development` for the full test and pull-request workflow.
 
 ## Production examples
+
+Use current tools as implementation references:
 
 | Requirement | Example |
 | --- | --- |
