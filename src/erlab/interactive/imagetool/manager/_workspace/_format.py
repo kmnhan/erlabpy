@@ -642,10 +642,16 @@ def _workspace_serializable_attrs(
             and isinstance(value, str)
             and ("since" in value or value in TIME_UNITS)
         )
+        # netCDF cannot distinguish a scalar from a one-element attribute.
+        # Keep the shape and container of real arrays and sequences explicitly.
+        singleton = (
+            isinstance(value, np.ndarray) and (value.ndim == 0 or len(value) == 1)
+        ) or (isinstance(value, list | tuple) and len(value) == 1)
         if (
             key != _persistence_constants.WORKSPACE_ENCODED_ATTRS_ATTR
             and key not in _NETCDF_ENCODING_ATTRS
             and not time_units
+            and not singleton
             and _serialization.attr_value_writes_natively(value)
         ):
             serializable[key] = value

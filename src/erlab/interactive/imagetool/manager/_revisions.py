@@ -1015,7 +1015,12 @@ class _ProvenanceRevisionStore:
             or self.has_native_producer(record.revision_id)
             or spec is None
             or record.provenance_spec is None
-            or record.provenance_spec.model_dump_json() != spec.model_dump_json()
+            # Workspace metadata sorts mapping keys. Preserve the values and
+            # their JSON types without treating keyword order as an edit.
+            or json.dumps(
+                record.provenance_spec.model_dump(mode="json"), sort_keys=True
+            )
+            != json.dumps(spec.model_dump(mode="json"), sort_keys=True)
         ):
             return None
         captured = self._data.get(record.revision_id)

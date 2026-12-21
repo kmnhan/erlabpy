@@ -195,6 +195,67 @@ def test_rebuilding_closed_scan_reuses_only_an_unchanged_input(
         assert store.revision_ids == initial | {current.revision_id}
 
 
+@pytest.mark.parametrize("chunk_at_open", [False, True])
+def test_reopened_results_share_unchanged_chunked_scan(
+    manager_context, tmp_path, chunk_at_open
+):
+    from erlab._provenance._operations import ChunkOperation
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _assert_arrays_stored_once,
+    )
+
+    path = tmp_path / "scan.nc"
+    workspace = tmp_path / "shared.itws"
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(6, 4),
+        coords={"x": np.arange(6), "y": np.arange(4)},
+        name="scan",
+        attrs={"temperature": 30.0},
+    ).chunk({"x": 2})
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        # The workspace sorts the loader keys, including engine and chunks.
+        source = (
+            _manager_replay_file_spec(path, chunks={"x": 2})
+            if chunk_at_open
+            else _manager_replay_file_spec(path, ChunkOperation(chunks={"x": 2}))
+        )
+        original = manager._provenance_revisions.add(
+            scan, source, source_owner_uid="closed"
+        )
+        spec = script(
+            ScriptCodeOperation(label="Double", code="result = scan * 2"),
+            start_label="Double scan",
+            active_name="result",
+            script_inputs=(
+                ScriptInput(
+                    name="scan",
+                    node_uid="closed",
+                    revision_id=original,
+                    resolved_revision_id=original,
+                    provenance_spec=source,
+                ),
+            ),
+        )
+        for _ in range(2):
+            _add_file_replay_tool(manager, 2 * scan, spec)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+
+        _assert_arrays_stored_once(workspace, scan)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._lineage_controller._reload_script_derived_target(
+            0, reload_files=True
+        )
+        controller.saving._save_workspace_document(workspace)
+        for index in (0, 1):
+            (item,) = manager._node_for_target(index).provenance_spec.replay_inputs
+            assert item.revision_id == original
+        _assert_arrays_stored_once(workspace, scan)
+
+
 @pytest.mark.parametrize("inline", [False, True])
 def test_shared_revision_reload_and_standalone_export(
     qtbot, manager_context, tmp_path, inline

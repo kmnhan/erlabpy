@@ -954,6 +954,10 @@ def _h5py_attrs_to_dict(
         if key in excluded:
             continue
         value = attrs[key]
+        if isinstance(value, np.ndarray) and value.shape == (1,):
+            # h5netcdf writes a scalar as a one-element vector. Actual vectors
+            # of length one use the workspace's typed attribute encoding.
+            value = value[0]
         if isinstance(value, bytes):
             value = value.decode()
         out[key] = value

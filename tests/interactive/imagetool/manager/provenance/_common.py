@@ -134,22 +134,25 @@ def _manager_provenance_file_spec(path: pathlib.Path):
 def _manager_replay_file_spec(
     path: pathlib.Path,
     *operations: ToolProvenanceOperation,
+    chunks: dict[str, int] | None = None,
 ) -> ToolProvenanceSpec:
+    loader = "xarray.load_dataarray" if chunks is None else "xarray.open_dataarray"
+    kwargs: dict[str, object] = {"engine": "h5netcdf"}
+    if chunks is not None:
+        kwargs["chunks"] = chunks
+    arguments = ", ".join(f"{key}={value!r}" for key, value in kwargs.items())
     spec = file_load(
         start_label=f"Load data from file {path.name!r}",
-        seed_code=(
-            "import xarray\n\n"
-            f"derived = xarray.load_dataarray({str(path)!r}, engine='h5netcdf')"
-        ),
+        seed_code=(f"import xarray\n\nderived = {loader}({str(path)!r}, {arguments})"),
         file_load_source=FileLoadSource(
             path=str(path),
             loader_label="Load Function",
-            loader_text="xarray.load_dataarray",
-            kwargs_text="engine='h5netcdf'",
+            loader_text=loader,
+            kwargs_text=arguments,
             replay_call=FileReplayCall(
                 kind="callable",
-                target="xarray.load_dataarray",
-                kwargs={"engine": "h5netcdf"},
+                target=loader,
+                kwargs=kwargs,
                 selected_index=0,
             ),
         ),

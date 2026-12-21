@@ -2122,6 +2122,33 @@ def test_workspace_h5py_fast_path_keeps_numeric_since_units(tmp_path) -> None:
     assert loaded.coords["elapsed"].attrs["units"] == "seconds since start"
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+def test_workspace_readers_distinguish_scalar_and_singleton_attrs(tmp_path, chunked):
+    path = tmp_path / "attrs.itws"
+    name = _persistence_constants.ITOOL_DATA_NAME
+    data = xr.DataArray(np.arange(6.0), coords={"x": np.arange(6)}, name=name)
+    for variable in (data, data.x):
+        variable.attrs.update(
+            temperature=30.0, offsets=np.array([0.1]), labels=["sample"]
+        )
+    if chunked:
+        data = data.chunk(x=2)
+    workspace_arrays._write_workspace_dataset_group_to_file(
+        path, "scan", data.to_dataset()
+    )
+    eager = workspace_arrays.load_workspace_dataset(path, "scan", data_name=name)
+    with workspace_arrays.open_workspace_dataset(path, "scan", chunks={}) as ds:
+        lazy = workspace_format._restore_workspace_dataset_attrs(ds)
+        for variable in (eager[name], eager.x, lazy[name], lazy.x):
+            attrs = variable.attrs
+            assert np.isscalar(attrs["temperature"])
+            assert attrs["temperature"] == 30
+            np.testing.assert_array_equal(
+                attrs["offsets"], np.array([0.1]), strict=True
+            )
+            assert attrs["labels"] == ["sample"]
+
+
 def test_workspace_writer_roundtrips_non_native_attr_values_from_fast_path(
     tmp_path,
 ) -> None:
