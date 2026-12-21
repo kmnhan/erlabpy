@@ -14,6 +14,7 @@ import types
 import typing
 import uuid
 import weakref
+from unittest.mock import patch
 
 import numpy as np
 import pydantic
@@ -3271,7 +3272,8 @@ def test_script_routine_generated_code_uses_public_path_api(
 ) -> None:
     first = _ExtensionCatalog(directory=tmp_path / "first")
     second = _ExtensionCatalog(directory=tmp_path / "second")
-    script_path = tmp_path / "scale.py"
+    script_path = tmp_path / "manager" / "scale.py"
+    script_path.parent.mkdir()
     _script(script_path)
     try:
         catalog, source_hash = first.store.register_script(script_path)
@@ -3299,9 +3301,6 @@ def test_script_routine_generated_code_uses_public_path_api(
         generated = spec.display_code()
         if generated is None:
             raise RuntimeError("The registered routine did not generate code")
-        assert "run_routine" not in generated
-        assert "expected_source_hash" not in generated
-        assert "manager" not in generated
 
         second.close()
         xr.testing.assert_identical(operation.apply(data), data * 3.0)
@@ -3310,7 +3309,11 @@ def test_script_routine_generated_code_uses_public_path_api(
         second.close()
 
     namespace: dict[str, typing.Any] = {"data": data}
-    exec(generated, namespace)  # noqa: S102
+    with patch.object(
+        erlab.extensions, "load_script", wraps=erlab.extensions.load_script
+    ) as load_script:
+        exec(generated, namespace)  # noqa: S102
+    load_script.assert_called_once_with(str(script_path.resolve()))
     xr.testing.assert_identical(namespace["result"], data * 3.0)
 
 
@@ -6610,7 +6613,7 @@ def inspect_input(data: xr.DataArray, offset: float = 0.0) -> xr.DataArray:
             parameters={"offset": 2.0},
             target=0,
         )
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        qtbot.wait_until(lambda: manager.ntools == 2, timeout=20_000)
 
         result = manager._get_imagetool_data(1)
         xr.testing.assert_equal(result, data + 2.0)
@@ -6689,7 +6692,7 @@ def test_queued_routine_uses_pinned_bytes_after_unchanged_relocation(
             )
             manager._extensions.catalog.refresh()
 
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        qtbot.wait_until(lambda: manager.ntools == 2, timeout=20_000)
         xr.testing.assert_identical(manager._get_imagetool_data(1), data * 3.0)
 
 

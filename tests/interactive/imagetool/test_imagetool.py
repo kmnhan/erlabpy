@@ -2,11 +2,13 @@ import collections.abc
 import copy
 import dataclasses
 import gc
+import io
 import json
 import logging
 import pathlib
 import sys
 import tempfile
+import tokenize
 import types
 import typing
 import warnings
@@ -41,6 +43,7 @@ from erlab._provenance._model import (
     ReplayStage,
     ScriptInput,
     ToolProvenanceOperation,
+    ToolProvenanceSpec,
     compose_display_provenance,
     file_load,
     full_data,
@@ -1597,13 +1600,24 @@ def test_itool_state_spreadsheet_metadata_source_roundtrip(
     win.close()
 
 
+def _assert_file_replay(spec: ToolProvenanceSpec, expected: xr.DataArray) -> None:
+    code = spec.display_code()
+    assert code is not None
+    tokens = tokenize.generate_tokens(io.StringIO(code).readline)
+    assert "imagetool" not in {t.string for t in tokens if t.type == tokenize.NAME}
+    namespace: dict[str, typing.Any] = {}
+    exec(code, namespace)  # noqa: S102
+    with namespace[spec.active_name] as reloaded:
+        xarray.testing.assert_identical(reloaded, expected)
+
+
 @pytest.mark.parametrize("loader", [xr.load_dataarray, xr.open_dataarray])
 @pytest.mark.parametrize("index", [0, 1])
 @pytest.mark.parametrize("with_saved_provenance", [False, True])
 def test_itool_legacy_file_selection_restore_recovers_provenance(
     qtbot, tmp_path: pathlib.Path, loader, index, with_saved_provenance, monkeypatch
 ) -> None:
-    file_path = tmp_path / "legacy-selection.h5"
+    file_path = tmp_path / "imagetool-selection.h5"
     displayed = xr.DataArray(
         np.arange(6, dtype=float).reshape(2, 3), dims=("x", "y"), name="signal"
     )
@@ -1671,13 +1685,7 @@ def test_itool_legacy_file_selection_restore_recovers_provenance(
 
     assert not errors
     xarray.testing.assert_identical(area._data, changed)
-    code = spec.display_code()
-    assert code is not None
-    assert "imagetool" not in code
-    namespace: dict[str, typing.Any] = {}
-    exec(code, namespace)  # noqa: S102
-    with namespace[spec.active_name] as reloaded:
-        xarray.testing.assert_identical(reloaded, changed)
+    _assert_file_replay(spec, changed)
 
     restored.close()
     win.close()
@@ -1810,7 +1818,7 @@ def test_itool_legacy_dataset_selection_migrates_on_explicit_reload(
         dims=("x", "y"),
         name="signal",
     )
-    file_path = tmp_path / "legacy-dataset-selection.h5"
+    file_path = tmp_path / "imagetool-dataset-selection.h5"
     source.to_dataset().to_netcdf(file_path, engine="h5netcdf")
     displayed = source.rename("renamed")
     win = ImageTool(
@@ -1848,9 +1856,7 @@ def test_itool_legacy_dataset_selection_migrates_on_explicit_reload(
     assert restored.slicer_area.data.name == expected.name
     np.testing.assert_array_equal(restored.slicer_area.data.values, expected.values)
     assert restored.provenance_spec is not None
-    code = restored.provenance_spec.display_code()
-    assert code is not None
-    assert "imagetool" not in code
+    _assert_file_replay(restored.provenance_spec, expected)
 
     restored.close()
     win.close()
