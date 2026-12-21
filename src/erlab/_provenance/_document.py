@@ -42,6 +42,7 @@ from erlab._provenance._records import (
     PendingRecipe,
     Pin,
     Recipe,
+    ToolInput,
     check_id,
     check_output_id,
 )
@@ -609,6 +610,12 @@ class _Entry(_Record):
     preview_unavailable: bool = pydantic.Field(
         default=False, exclude_if=lambda value: not value
     )
+    tracked_inputs: tuple[tuple[str, _Id, ScriptInputDataRole, _Id], ...] = (
+        pydantic.Field(default=(), exclude_if=lambda value: not value)
+    )
+    tool_invalidated: bool = pydantic.Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class GraphDocument(_Record):
@@ -759,6 +766,16 @@ class GraphDocument(_Record):
                     stale=graph.is_stale(uid),
                     outputs=dict(row.outputs),
                     preview_unavailable=row.preview_unavailable,
+                    tool_invalidated=row.tool_invalidated,
+                    tracked_inputs=tuple(
+                        (
+                            item.name,
+                            item.source.entry_id,
+                            item.source.role,
+                            item.revision_id,
+                        )
+                        for item in row.tracked_inputs
+                    ),
                 )
                 for uid, row in graph._entries.items()
             },
@@ -963,6 +980,8 @@ class GraphDocument(_Record):
             future_recipe = (
                 None if saved_entry.recipe is None else recipes[saved_entry.recipe]
             )
+            if saved_entry.tracked_inputs and future_recipe is not None:
+                raise ValueError("A tool input cannot replace a recipe binding")
             entry = ImageToolEntry(
                 uid,
                 shown,
@@ -971,6 +990,11 @@ class GraphDocument(_Record):
                 source,
                 outputs=outputs,
                 preview_unavailable=saved_entry.preview_unavailable,
+                tool_invalidated=saved_entry.tool_invalidated,
+                tracked_inputs=tuple(
+                    ToolInput(name, Follow(uid_map[parent], role), revision(key))
+                    for name, parent, role, key in saved_entry.tracked_inputs
+                ),
             )
             update.bind(entry, checkpoint, checkpoint)
             if saved_entry.stale:
@@ -982,9 +1006,22 @@ class GraphDocument(_Record):
                 f"Workspace is missing graph checkpoints: {sorted(missing)}"
             )
         # Resolve every selector before pruning the outputs of a closed tool.
-        sources = staged._check_recipes(
-            {uid: entry.recipe for uid, entry in staged._entries.items()}
-        )
+        sources = {
+            uid: staged._entry_sources(entry) for uid, entry in staged._entries.items()
+        }
+        staged._check_cycles(sources)
+        for uid, row in staged._entries.items():
+            if row.tool_invalidated and not row.tracked_inputs:
+                raise ValueError("Missing invalidated tool inputs")
+            if (
+                row.tracked_inputs
+                and uid not in staged._stale
+                and (
+                    row.tool_invalidated
+                    or staged._tool_inputs_changed(row.tracked_inputs)
+                )
+            ):
+                raise ValueError("Tool claims to use the current inputs")
         for uid, parents in sources.items():
             for source, roles in parents.items():
                 staged._followers.setdefault(source, {})[uid] = roles

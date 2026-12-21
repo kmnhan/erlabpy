@@ -460,6 +460,15 @@ class DataRevision:
 
 
 @dataclass(frozen=True)
+class ToolInput:
+    """A live editor input and the raw revision used before any selection."""
+
+    name: str
+    source: Follow
+    revision_id: str
+
+
+@dataclass(frozen=True)
 class ImageToolEntry:
     entry_id: str
     revision_id: str
@@ -471,3 +480,6 @@ class ImageToolEntry:
     # different dimensions from the scan corrected in the same calculation.
     outputs: tuple[tuple[str, str], ...] = ()
     preview_unavailable: bool = False
+    tracked_inputs: tuple[ToolInput, ...] = ()
+    # A requested rerun can remain necessary even if every input reverts.
+    tool_invalidated: bool = False

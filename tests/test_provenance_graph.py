@@ -1548,6 +1548,79 @@ def test_reverting_a_recipe_preserves_other_reasons_to_refresh(graph):
     assert not graph.is_stale("result")
 
 
+def test_accepted_tool_inputs_survive_copy_reopen_and_partial_reversal(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._records import ToolInput
+    from erlab._provenance._settings import ExecutionSettings
+
+    scan = xr.DataArray([1, 2], name="measurement")
+    raw = graph.add_source("scan", scan)
+    ref = graph.add_source("error", scan / 10)
+    graph.adopt_tool_preview(
+        "fit",
+        inputs={},
+        operations=(),
+        preview=("accepted", scan * 2),
+        execution=ExecutionSettings(),
+        stale=False,
+        tracked_inputs=(
+            ToolInput("data", Follow("scan", "source"), raw),
+            ToolInput("error", Follow("error"), ref),
+            ToolInput("display", Follow("scan"), raw),
+        ),
+    )
+    graph.derive("view", Recipe.bind(RenameOperation(name="values"), Follow("fit")))
+    EntryBranch(graph, {"fit": "copy", "scan": "other"}).attach({})
+    graph.set_display_operation("scan", RenameOperation(name="one"))
+    assert graph.is_stale("fit")
+    assert graph.is_stale("view")
+    assert not graph.is_stale("copy")
+    graph.set_display_operation("error", RenameOperation(name="two"))
+    assert graph.is_stale("copy")
+    document = GraphDocument.capture(graph)
+    restored = ProvenanceGraph()
+    GraphDocument.model_validate_json(document.model_dump_json()).restore(
+        restored,
+        open_entries={uid: "new-" + uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    assert restored.followed_entries("new-copy") == {"new-other", "new-error"}
+    restored.set_display_operation("new-error", None)
+    assert not restored.is_stale("new-copy")
+    assert restored.is_stale("new-fit")
+    assert restored.is_stale("new-view")
+    restored.set_display_operation("new-scan", None)
+    assert not restored.is_stale("new-fit")
+    assert not restored.is_stale("new-view")
+    assert restored.current_revision("new-fit") == "accepted"
+
+
+def test_editor_tracks_an_input_before_its_first_run(graph):
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._records import ToolInput
+
+    raw = graph.add_source("source", xr.DataArray(1))
+    graph.clear_tool_preview(
+        "editor", tracked_inputs=(ToolInput("data", Follow("source"), raw),)
+    )
+    assert not graph.tool_result_revisions("editor")
+    assert graph.followed_entries("editor") == {"source"}
+    with pytest.raises(ValueError, match="no result"):
+        graph.derive("output", Recipe.bind(Scale(2), Follow("editor")))
+    graph.set_display_operation("source", RenameOperation(name="filtered"))
+    assert graph.is_stale("editor")
+    graph.set_checkpoint_stale("editor", stale=False)
+    assert graph.is_stale("editor")
+    graph.set_display_operation("source", None)
+    assert not graph.is_stale("editor")
+    assert not graph.tool_result_revisions("editor")
+
+
 def test_new_input_skips_history_of_stale_followers(graph, monkeypatch):
     from erlab._provenance._operations import RenameOperation
 

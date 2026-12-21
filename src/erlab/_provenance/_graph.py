@@ -42,6 +42,7 @@ from erlab._provenance._records import (
     PendingRecipe,
     Pin,
     Recipe,
+    ToolInput,
     _fixed_origins,
     check_id,
     check_output_id,
@@ -723,6 +724,7 @@ class _EntryResult:
     source: tuple[str, xr.DataArray]
     displayed: tuple[str, xr.DataArray]
     captured: _CapturedLabels = field(default_factory=dict)
+    preview_input: str | None = None
 
     def for_host(
         self,
@@ -882,16 +884,20 @@ class _Publication:
             )
         if entry.outputs:
             roots += tuple(self._stored(k) for _, k in entry.outputs)
+        if entry.tracked_inputs:
+            roots += tuple(
+                self._stored(item.revision_id) for item in entry.tracked_inputs
+            )
         self.entries[key] = entry
         self.roots[key] = roots
         if sources is not None:
             old = self.graph._entries.get(key)
-            self.index_sources(key, old.recipe if old is not None else None, sources)
+            self.index_sources(key, old, sources)
 
     def index_sources(
-        self, uid: str, old: Recipe | FileLoad | None, sources: dict[str, set[str]]
+        self, uid: str, old: ImageToolEntry | None, sources: dict[str, set[str]]
     ) -> None:
-        previous = self.graph._sources(old)
+        previous = {} if old is None else self.graph._entry_sources(old)
         for source in previous.keys() | sources.keys():
             if previous.get(source) != sources.get(source):
                 self.edges.setdefault(source, {})[uid] = sources.get(source)
@@ -942,7 +948,12 @@ class _Publication:
             if uid not in graph._stale:
                 continue
             entry = graph._entries[uid]
-            if not isinstance(entry.recipe, Recipe) or graph._needs_refresh(
+            if entry.tracked_inputs:
+                if entry.tool_invalidated or graph._tool_inputs_changed(
+                    entry.tracked_inputs
+                ):
+                    continue
+            elif not isinstance(entry.recipe, Recipe) or graph._needs_refresh(
                 entry, entry.recipe, graph._sources(entry.recipe)
             ):
                 self.auto.add(uid)
@@ -1201,6 +1212,10 @@ class ProvenanceGraph:
     def __contains__(self, entry_id: str) -> bool:
         return entry_id in self._entries
 
+    def has_source(self, entry_id: str) -> bool:
+        """Include closed windows whose last inputs the graph still holds."""
+        return entry_id in self._entries or entry_id in self._closed
+
     def has_revision(self, revision_id: str) -> bool:
         return revision_id in self._revisions
 
@@ -1233,7 +1248,14 @@ class ProvenanceGraph:
         return protected_data(self._displayed[capture.revision_id].data), capture
 
     def followed_entries(self, entry_id: str) -> set[str]:
-        return set(self._sources(self._entries[entry_id].recipe))
+        return set(self._entry_sources(self._entries[entry_id]))
+
+    def owns_inputs(self, entry_id: str) -> bool:
+        """Check for graph bindings, including results without an executable recipe."""
+        entry = self._entries.get(entry_id)
+        return entry is not None and (
+            entry.recipe is not None or bool(entry.tracked_inputs)
+        )
 
     def has_followers(self, entry_id: str) -> bool:
         return bool(self._followers.get(entry_id))
@@ -1388,8 +1410,17 @@ class ProvenanceGraph:
         An earlier step has to run again. A stale window also has no next
         revision yet. Expand each shared step once, keeping repeated slots.
         """
-        recipe = self._entries[entry_id].recipe
-        for slot, binding in self._bindings(recipe, expand=expand):
+        entry = self._entries[entry_id]
+        for item in entry.tracked_inputs:
+            binding = item.source
+            yield (
+                item.name,
+                binding,
+                None
+                if binding.entry_id in self._stale
+                else self._bound_revision(binding),
+            )
+        for slot, binding in self._bindings(entry.recipe, expand=expand):
             if isinstance(binding, EarlierStep):
                 yield slot, copy.deepcopy(binding), None
             elif isinstance(binding, FileSource) or (
@@ -1501,7 +1532,7 @@ class ProvenanceGraph:
 
     def _check_new_entry(self, entry_id: str) -> None:
         check_id(entry_id)
-        if entry_id in self._entries or entry_id in self._closed:
+        if self.has_source(entry_id):
             raise ValueError(f"ImageTool entry {entry_id!r} already exists")
 
     def add_source(
@@ -1736,6 +1767,23 @@ class ProvenanceGraph:
             parents,
         )
 
+    def _stage_raw_input(
+        self,
+        source_id: str,
+        data: xr.DataArray | None,
+        staged: dict[str, _StoredRevision],
+    ) -> _StoredRevision:
+        check_id(source_id)
+        stored = self._revisions.get(source_id) or staged.get(source_id)
+        if stored is None:
+            if data is None:
+                raise ValueError("The recorded tool input is missing")
+            stored = _StoredRevision(
+                DataRevision(source_id, None, True), source_id, None, data, ()
+            )
+            staged[source_id] = stored
+        return stored
+
     def _stage_tool_input(
         self,
         item: PreviewInput,
@@ -1743,15 +1791,7 @@ class ProvenanceGraph:
         execution: ExecutionSettings,
     ) -> _StoredRevision:
         source_id = item.revision_id
-        check_id(source_id)
-        stored = self._revisions.get(source_id) or staged.get(source_id)
-        if stored is None:
-            if item.data is None:
-                raise ValueError("The recorded tool input is missing")
-            stored = _StoredRevision(
-                DataRevision(source_id, None, True), source_id, None, item.data, ()
-            )
-            staged[source_id] = stored
+        stored = self._stage_raw_input(source_id, item.data, staged)
         binding: Pin | EarlierStep = Pin(source_id)
         for selection in item.operations:
             target = uuid.uuid4().hex
@@ -1872,6 +1912,8 @@ class ProvenanceGraph:
         execution: ExecutionSettings,
         preview: tuple[str, xr.DataArray],
         stale: bool,
+        tracked_inputs: tuple[ToolInput, ...] = (),
+        captured_inputs: Mapping[str, xr.DataArray] | None = None,
         retain: bool = False,
         outputs: Mapping[str, tuple[str, xr.DataArray, ToolProvenanceOperation | None]]
         | None = None,
@@ -1887,6 +1929,8 @@ class ProvenanceGraph:
         if key in self._revisions or any(i.revision_id == key for i in inputs.values()):
             raise ValueError("A tool preview needs a new revision")
         staged: dict[str, _StoredRevision] = {}
+        for source_id, raw in (captured_inputs or {}).items():
+            self._stage_raw_input(source_id, raw, staged)
         if operations:
             applied, parents = self._stage_preview_application(
                 inputs, operations, execution, staged
@@ -1934,6 +1978,7 @@ class ProvenanceGraph:
             result,
             data,
             stale=stale,
+            tracked_inputs=tracked_inputs,
             outputs=tuple(additional),
             publication=update,
         )
@@ -1962,15 +2007,56 @@ class ProvenanceGraph:
         update.invalidate((entry_id,))
         update.commit()
 
-    def clear_tool_preview(self, entry_id: str) -> None:
-        """Keep prior history when Undo or an input change clears a tool result."""
+    def clear_tool_preview(
+        self,
+        entry_id: str,
+        *,
+        tracked_inputs: tuple[ToolInput, ...] | None = None,
+        captured_inputs: Mapping[str, xr.DataArray] | None = None,
+    ) -> None:
+        """Accept new inputs without a result. Keep existing views on their last run."""
         self._write_generation()
         self._check_tool_target(entry_id)
-        current = self._entries[entry_id]
-        if current.preview_unavailable:
-            return
+        current = self._entries.get(entry_id)
         update = _Publication(self)
-        update.entries[entry_id] = replace(current, preview_unavailable=True)
+        for source_id, data in (captured_inputs or {}).items():
+            self._stage_raw_input(source_id, data, update.revisions)
+        if current is None:
+            if not tracked_inputs:
+                return
+            # Before the first run the editor holds only its input. An
+            # unavailable entry cannot supply data to an output.
+            self._check_new_entry(entry_id)
+            raw = tracked_inputs[0].revision_id
+            current = ImageToolEntry(entry_id, raw, None, False, raw)
+            payload = update._stored(raw).checkpoint
+            if payload is None:
+                payload = self._displayed[raw].payload
+            source = displayed = payload
+        else:
+            source = self._displayed[current.source_revision_id].payload
+            displayed = self._displayed[current.revision_id].payload
+        if tracked_inputs is None:
+            tracked_inputs = current.tracked_inputs
+        if (
+            current.preview_unavailable
+            and current.tracked_inputs == tracked_inputs
+            and not current.tool_invalidated
+        ):
+            return
+        sources = self._tool_sources(tracked_inputs)
+        self._check_cycle(entry_id, sources)
+        entry = replace(
+            current,
+            preview_unavailable=True,
+            tracked_inputs=tracked_inputs,
+            tool_invalidated=False,
+        )
+        update.bind(entry, source, displayed, sources)
+        if self._tool_inputs_changed(tracked_inputs):
+            update.stale.add(entry_id)
+        else:
+            update.fresh.add(entry_id)
         update.invalidate((entry_id,))
         update.commit()
 
@@ -2041,6 +2127,7 @@ class ProvenanceGraph:
         sources: dict[str, set[str]] | None = None,
         stale: bool = False,
         outputs: tuple[tuple[str, str], ...] = (),
+        tracked_inputs: tuple[ToolInput, ...] = (),
         publication: _Publication | None = None,
     ) -> None:
         source_id = stored.record.revision_id
@@ -2062,7 +2149,15 @@ class ProvenanceGraph:
         revision_id = shown.record.revision_id
         current = self._entries.get(entry_id)
         recipe = stored.recipe
-        if sources is None:
+        invalidated = False
+        if tracked_inputs:
+            sources = self._tool_sources(tracked_inputs)
+            self._check_cycle(entry_id, sources)
+            if self._tool_inputs_changed(tracked_inputs):
+                stale = True
+            else:
+                invalidated = stale
+        elif sources is None:
             sources = self._sources(recipe)
         if current is None:
             self._check_new_entry(entry_id)
@@ -2073,12 +2168,16 @@ class ProvenanceGraph:
                 auto,
                 source_id,
                 outputs=outputs,
+                tracked_inputs=tracked_inputs,
+                tool_invalidated=invalidated,
             )
         else:
             entry = replace(
                 current,
                 revision_id=revision_id,
                 outputs=outputs,
+                tracked_inputs=tracked_inputs,
+                tool_invalidated=invalidated,
                 preview_unavailable=False,
                 source_revision_id=source_id,
                 recipe=recipe,
@@ -2273,7 +2372,7 @@ class ProvenanceGraph:
         self._write_generation()
         entry = self._entries[entry_id]
         update = _Publication(self)
-        update.index_sources(entry_id, entry.recipe, {})
+        update.index_sources(entry_id, entry, {})
         followers = self._followers.get(entry_id, {})
         if entry_id in self._stale:
             update.recheck.update(followers)
@@ -3386,14 +3485,18 @@ class ProvenanceGraph:
         result.revisions.update((stage.record.revision_id, stage) for stage in stages)
         result.entries[uid] = _EntryResult(raw, shown)
 
-    def _check_recipes(
-        self, recipes: Mapping[str, Recipe | FileLoad | None]
-    ) -> dict[str, dict[str, set[str]]]:
-        """Validate and return the dependencies after the whole selection changes."""
+    def _check_recipes(self, recipes: Mapping[str, Recipe | FileLoad | None]) -> None:
+        """Validate dependencies after the whole selection changes."""
         if len(recipes) == 1:
             uid, recipe = next(iter(recipes.items()))
-            return {uid: {} if recipe is None else self._check_recipe(uid, recipe)}
-        sources = {uid: self._sources(recipe) for uid, recipe in recipes.items()}
+            if recipe is not None:
+                self._check_recipe(uid, recipe)
+            return
+        self._check_cycles(
+            {uid: self._sources(recipe) for uid, recipe in recipes.items()}
+        )
+
+    def _check_cycles(self, sources: Mapping[str, dict[str, set[str]]]) -> None:
         order: TopologicalSorter[str] = TopologicalSorter(sources)
         pending = [parent for parents in sources.values() for parent in parents]
         visited = set(sources)
@@ -3408,7 +3511,6 @@ class ProvenanceGraph:
             order.prepare()
         except CycleError as exc:
             raise ValueError("Refresh bindings would create a cycle") from exc
-        return sources
 
     def change_history(
         self,
@@ -3494,11 +3596,14 @@ class ProvenanceGraph:
         if (
             entry is None
             or entry.recipe is not None
+            or (entry.tracked_inputs and not stale)
             or stale == (entry_id in self._stale)
         ):
             return
         update = _Publication(self)
         if stale:
+            if entry.tracked_inputs:
+                update.entries[entry_id] = replace(entry, tool_invalidated=True)
             update.stale.add(entry_id)
             update.invalidate((entry_id,))
         else:
@@ -3811,6 +3916,8 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad,
     ) -> None:
         current = self._entries[entry_id]
+        if current.tracked_inputs:
+            raise ValueError("A recipe cannot replace a tool's accepted inputs")
         recipe = copy.deepcopy(recipe)
         sources = self._check_recipe(entry_id, recipe, staged=update.revisions)
         # Files require a new read. An input being published in this same
@@ -3934,6 +4041,48 @@ class ProvenanceGraph:
             elif not isinstance(binding, EarlierStep):
                 raise TypeError(f"Invalid refresh binding {binding!r}")
         return sources
+
+    def _entry_sources(self, entry: ImageToolEntry) -> dict[str, set[str]]:
+        if entry.tracked_inputs:
+            return self._tool_sources(entry.tracked_inputs)
+        return self._sources(entry.recipe)
+
+    def _tool_sources(self, inputs: tuple[ToolInput, ...]) -> dict[str, set[str]]:
+        sources: dict[str, set[str]] = {}
+        if len({item.name for item in inputs}) != len(inputs):
+            raise ValueError("Duplicate tool input")
+        for item in inputs:
+            source = item.source
+            if source.tool_output_id is not None:
+                raise ValueError("Expected a source or displayed tool input")
+            self._bound_revision(source)
+            sources.setdefault(source.entry_id, set()).add(source.role)
+        return sources
+
+    def tool_inputs_current(
+        self, uid: str, revisions: Mapping[str, str | None]
+    ) -> bool:
+        """Check a worker's operands against the current live input bindings."""
+        entry = self._entries.get(uid)
+        return entry is not None and not self._tool_inputs_changed(
+            entry.tracked_inputs, revisions
+        )
+
+    def _tool_inputs_changed(
+        self,
+        inputs: tuple[ToolInput, ...],
+        revisions: Mapping[str, str | None] | None = None,
+    ) -> bool:
+        return any(
+            item.source.entry_id in self._stale
+            or self._bound_revision(item.source)
+            != (item.revision_id if revisions is None else revisions.get(item.name))
+            or (
+                item.source.entry_id in self._entries
+                and self._entries[item.source.entry_id].preview_unavailable
+            )
+            for item in inputs
+        )
 
     @staticmethod
     def _recipe_revisions(recipe: Recipe | FileLoad) -> set[str]:
@@ -4106,6 +4255,8 @@ class ProvenanceGraph:
 
     def _live_sources(self, entry_id: str) -> Iterable[str]:
         entry = self._entries.get(entry_id)
+        if entry is not None and entry.tracked_inputs:
+            return dict.fromkeys(item.source.entry_id for item in entry.tracked_inputs)
         if entry is not None and entry.recipe is not None:
             # Installed recipes have already passed binding validation. A simple
             # selection or transform needs no traversal or per-role index.
@@ -4134,16 +4285,20 @@ class ProvenanceGraph:
         if not isinstance(recipe, Recipe | FileLoad):
             raise TypeError("Expected an operation recipe or a file load")
         sources = self._sources(recipe, staged=staged)
+        self._check_cycle(entry_id, sources)
+        return sources
+
+    def _check_cycle(self, entry_id: str, sources: dict[str, set[str]]) -> None:
         if not sources:
-            return sources
+            return
         if self._checkpoint_sources is None:
             if entry_id in sources or not sources.keys().isdisjoint(
                 self._descendants([entry_id])
             ):
                 raise ValueError("Refresh bindings would create a cycle")
-            return sources
+            return
         if entry_id not in self._entries:
-            return sources
+            return
         pending = list(sources)
         seen: set[str] = set()
         while pending:
@@ -4153,7 +4308,6 @@ class ProvenanceGraph:
             if source not in seen:
                 seen.add(source)
                 pending.extend(self._live_sources(source))
-        return sources
 
     def _trim_closed_outputs(self, source: str) -> None:
         # A mesh window need not retain the full corrected scan. Keep the
@@ -4355,9 +4509,15 @@ class ProvenanceGraph:
                         source_id,
                     )
                 else:
+                    tracked = old.tracked_inputs
+                    if value.preview_input is not None and tracked:
+                        (primary,) = tracked
+                        tracked = (replace(primary, revision_id=value.preview_input),)
                     entry = replace(
                         old,
                         revision_id=revision_id,
+                        tracked_inputs=tracked if effective is None else (),
+                        tool_invalidated=False,
                         source_revision_id=source_id,
                         recipe=effective,
                         auto=enabled,
@@ -4784,7 +4944,13 @@ class ProvenanceGraph:
                         self._apply_display_steps(steps, data),
                     )
                 result.values[binding] = shown
-                result.entries[uid] = _EntryResult(raw, shown)
+                result.entries[uid] = _EntryResult(
+                    raw,
+                    shown,
+                    preview_input=value.source.revision_id
+                    if isinstance(value, EvaluatedPreview)
+                    else None,
+                )
                 continue
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id

@@ -166,6 +166,14 @@ class EntryBranch:
                 outputs=tuple(
                     (name, ids.get(key, key)) for name, key in original.outputs
                 ),
+                tracked_inputs=tuple(
+                    replace(
+                        item,
+                        source=typing.cast("Follow", binding(item.source)),
+                        revision_id=ids.get(item.revision_id, item.revision_id),
+                    )
+                    for item in original.tracked_inputs
+                ),
                 recipe=None if original.recipe is None else rebind(original.recipe),
             )
             update.bind(
@@ -174,7 +182,7 @@ class EntryBranch:
                 graph._displayed[shown].payload,
                 {
                     self.entry_ids.get(parent, parent): roles
-                    for parent, roles in graph._sources(original.recipe).items()
+                    for parent, roles in graph._entry_sources(original).items()
                 },
             )
             if graph.is_stale(original.entry_id):
