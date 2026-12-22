@@ -33,6 +33,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 from erlab._provenance import _kspace_conversion, _kspace_memory
+from erlab._provenance._checkpoint import protected_data
 from erlab.constants import AxesConfiguration
 from erlab.interactive._momentum_overlays._editor import MomentumOverlayEditor
 from erlab.interactive._momentum_overlays._state import (
@@ -1377,7 +1378,10 @@ class KspaceTool(KspaceToolGUI):
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._source_input_data = inputs["data"]
-        self._data = self._data.copy(deep=False, data=self._source_input_data.data)
+        # Keep edited calibration values and detach the caller's coordinate metadata.
+        self._data = protected_data(
+            self._data.copy(deep=False, data=self._source_input_data.data)
+        )
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         if not self._replace_scan(inputs["data"]):

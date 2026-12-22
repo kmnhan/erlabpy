@@ -897,6 +897,8 @@ def test_reusing_the_original_buffer_cannot_change_a_calculation(
     else:
         data = gold
     scan = data.rename("scan").copy(deep=True)
+    axis = scan.coords[scan.dims[0]]
+    axis.attrs["calibration"] = np.array([1.0, 0.0])
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         if cls in (Fit1DTool, Fit2DTool):
@@ -927,8 +929,11 @@ def test_reusing_the_original_buffer_cannot_change_a_calculation(
         graph = manager._operations.graph
         (operand,) = graph.tracked_inputs(uid)
         expected = graph.read_operand(operand)
+        displayed = tool.tool_data.copy(deep=True)
         scan.values[:] *= 5
         scan.attrs["changed"] = True
+        axis.attrs["calibration"][1] = 2.17
+        xr.testing.assert_identical(tool.tool_data, displayed)
 
         def check(editor):
             current = manager.get_childtool(editor)
