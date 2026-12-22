@@ -1931,6 +1931,56 @@ def _file_calculations(file_graph, *names):
     return jobs
 
 
+def test_reload_groups_wait_for_every_selected_prerequisite():
+    visits = []
+    external = {"offset": ("manual",)}
+
+    def sources(uid):
+        visits.append(uid)
+        return external.get(uid, ())
+
+    graph = ProvenanceGraph(checkpoint_sources=sources)
+    graph.add_source("scan", xr.DataArray(1))
+    graph.add_source("offset", xr.DataArray(2))
+    graph.derive("left", Recipe.bind(Scale(2), Follow("scan")))
+    graph.derive("right", Recipe.bind(Add(), Follow("scan"), other=Follow("offset")))
+    visits.clear()
+    # The first row alone is ready, but the shared file must be read once.
+    first, second = graph.plan_reloads(("left", "right", "manual"))
+    assert first.entries == ("manual",)
+    assert second.entries == ("left", "right")
+    assert second.prerequisites == {"manual"}
+    assert not second.also_open
+    assert visits.count("scan") == 1
+
+    # An intervening host action needs the first result before it can run.
+    graph.derive("last", Recipe.bind(Add(), Follow("left"), other=Follow("right")))
+    external["manual"] = ("left",)
+    first, middle, last = graph.plan_reloads(("last", "right", "manual", "left"))
+    assert first.entries == ("left",)
+    assert middle.entries == ("manual",)
+    assert middle.prerequisites == {"left"}
+    assert last.entries == ("right", "last")
+    assert last.prerequisites == {"manual", "left"}
+
+
+def test_reload_groups_keep_independent_files_and_forks_separate():
+    graph = ProvenanceGraph()
+    for uid in ("scan", "independent"):
+        graph.add_source(uid, xr.DataArray(1))
+    graph.derive("first", Recipe.bind(Scale(2), Follow("scan")))
+    graph.derive("next", Recipe.bind(Scale(3), Follow("first")))
+    graph.derive("other", Recipe.bind(Scale(4), Follow("scan")))
+    graph.derive("separate", Recipe.bind(Scale(5), Follow("independent")))
+    shared, separate = graph.plan_reloads(("first", "separate", "other"))
+    assert shared.entries == ("first", "other")
+    assert shared.also_open == ("other",)
+    assert separate.entries == ("separate",)
+    (chain,) = graph.plan_reloads(("next", "first"))
+    assert chain.entries == ("first", "next")
+    assert not chain.also_open
+
+
 def test_plan_checks_later_calculations_before_reading_files(file_graph):
     graph, _, _, reads = file_graph
     jobs = _file_calculations(file_graph, "left", "right")

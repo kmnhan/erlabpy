@@ -9,7 +9,7 @@ import pathlib
 import traceback
 import typing
 import uuid
-from graphlib import CycleError, TopologicalSorter
+from graphlib import CycleError
 
 import numpy as np
 from qtpy import QtCore, QtWidgets
@@ -2262,39 +2262,14 @@ class _LineageController:
             for target in reload_targets
         }
         graph = self._manager._operations.graph
-        inputs: dict[str, set[str]] = {}
-        # Group only the requested calculations that can share a publication.
-        # An unrelated older row must not split a graph command in two.
-        neighbors = {
-            uid: set[str]()
+        scripts = {
+            uid
             for uid in selected
-            if graph.owns_inputs(uid)
-            or self._script_uses_graph(self._manager._node_for_target(uid))
+            if not graph.owns_inputs(uid)
+            and self._script_uses_graph(self._manager._node_for_target(uid))
         }
-        owners = {uid: uid for uid in neighbors}
-        for uid in selected:
-            inputs[uid] = prerequisites = set()
-            visited: set[str] = set()
-            pending = list(graph.live_sources(uid))
-            while pending:
-                source = pending.pop()
-                if source in visited:
-                    continue
-                visited.add(source)
-                if uid in neighbors and (source in graph or source in neighbors):
-                    owner = owners.setdefault(source, uid)
-                    if owner != uid:
-                        neighbors[uid].add(owner)
-                        neighbors[owner].add(uid)
-                if source in selected:
-                    prerequisites.add(source)
-                else:
-                    pending.extend(graph.live_sources(source))
-        sorter = TopologicalSorter[str](dict.fromkeys(selected, ()))
-        for uid, prerequisites in inputs.items():
-            sorter.add(uid, *prerequisites)
         try:
-            order = tuple(sorter.static_order())
+            groups = graph.plan_reloads(selected, scripts=scripts)
         except CycleError:
             erlab.interactive.utils._show_reload_unavailable_dialog(
                 self._manager,
@@ -2303,45 +2278,29 @@ class _LineageController:
             )
             return
 
-        # Keep the selected source first, including when its row follows the
-        # result in the tree. Open as New opens that source independently.
-        groups: dict[str, list[str]] = {}
-        roots: dict[str, str] = {}
-        for uid in order:
-            if uid not in neighbors:
-                continue
-            if uid not in roots:
-                pending = [uid]
-                while pending:
-                    member = pending.pop()
-                    if member not in roots:
-                        roots[member] = uid
-                        pending.extend(neighbors[member])
-            groups.setdefault(roots[uid], []).append(uid)
-
         reloaded_uids: set[str] = set()
         unchanged: set[str] = set()
         skipped = False
-        for uid in order:
-            if not unchanged.isdisjoint(inputs[uid]):
-                unchanged.add(uid)
+        for group in groups:
+            if not unchanged.isdisjoint(group.prerequisites):
+                unchanged.update(group.entries)
                 skipped = True
                 continue
-            if roots.get(uid, uid) != uid:
-                continue
-            group = groups.get(uid, [uid])
+            uid = group.entries[0]
             children = [
-                child for key in group for child in child_targets.get(selected[key], ())
+                child
+                for key in group.entries
+                for child in child_targets.get(selected[key], ())
             ]
             self._reload_target_with_continuations(
                 selected[uid],
                 children,
                 reloaded_uids=reloaded_uids,
-                additional=group[1:],
-                also_open=[key for key in group[1:] if not inputs[key]],
+                additional=group.entries[1:],
+                also_open=group.also_open,
             )
             if uid not in reloaded_uids:
-                unchanged.update(group)
+                unchanged.update(group.entries)
                 skipped |= bool(children)
         if skipped:
             self._manager._status_bar.showMessage(

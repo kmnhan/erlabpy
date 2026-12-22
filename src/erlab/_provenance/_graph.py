@@ -483,6 +483,15 @@ def _share_producer(
                 dependencies[binding] = (representative,)
 
 
+@dataclass(frozen=True, slots=True)
+class _ReloadGroup:
+    """Selected targets that can share one file read and publication."""
+
+    entries: tuple[str, ...]
+    prerequisites: frozenset[str]
+    also_open: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class UpdatePlan:
     """Planned reads and calculations, and followers affected by their publication."""
@@ -4350,6 +4359,94 @@ class ProvenanceGraph:
             update.invalidate((entry_id,))
         elif entry_id in self._stale:
             update.notify.append(entry_id)
+
+    def plan_reloads(
+        self, targets: Collection[str], *, scripts: Collection[str] = ()
+    ) -> tuple[_ReloadGroup, ...]:
+        """Order selected sources before results and group shared calculations."""
+        selected = set(targets)
+        native = {uid for uid in targets if self.owns_inputs(uid) or uid in scripts}
+        sources: dict[str, tuple[str, ...]] = {}
+        pending = list(targets)
+        while pending:
+            uid = pending.pop()
+            if uid not in sources:
+                sources[uid] = self.live_sources(uid)
+                pending.extend(sources[uid])
+
+        # Collapse unselected paths to their nearest selected prerequisites.
+        # Many views can share a long path. Visit that path once.
+        inputs: dict[str, set[str]] = {}
+        shared = set(native)
+        for uid in TopologicalSorter(sources).static_order():
+            if uid in self or (
+                uid not in selected and not shared.isdisjoint(sources[uid])
+            ):
+                shared.add(uid)
+            inputs[uid] = set()
+            for key in sources[uid]:
+                if key in selected:
+                    inputs[uid].add(key)
+                else:
+                    inputs[uid].update(inputs[key])
+
+        # Preserve the order of independent selections. A host callback that
+        # consumes a graph result must finish before the next graph command.
+        sorter = TopologicalSorter[str](dict.fromkeys(targets, ()))
+        for uid in targets:
+            sorter.add(uid, *inputs[uid])
+        order = tuple(sorter.static_order())
+        stage: dict[str, int] = {}
+        readers: dict[tuple[int, str], str] = {}
+        links: dict[str, set[str]] = {uid: set() for uid in order}
+        for uid in order:
+            stage[uid] = max(
+                (
+                    stage[key] + (key in native and uid not in native)
+                    for key in inputs[uid]
+                ),
+                default=0,
+            )
+            if uid not in native:
+                continue
+            pending = [uid]
+            while pending:
+                key = pending.pop()
+                if key not in shared:
+                    continue
+                at = stage[uid], key
+                if at in readers:
+                    owner = readers[at]
+                    if owner != uid:
+                        links[uid].add(owner)
+                        links[owner].add(uid)
+                    continue
+                readers[at] = uid
+                if key == uid or key not in selected:
+                    pending.extend(sources[key])
+
+        groups: dict[str, list[str]] = {}
+        roots: dict[str, str] = {}
+        for uid in sorted(order, key=lambda key: (stage[key], key in native)):
+            if uid not in roots:
+                pending = [uid]
+                while pending:
+                    member = pending.pop()
+                    if member not in roots:
+                        roots[member] = uid
+                        pending.extend(links[member])
+            groups.setdefault(roots[uid], []).append(uid)
+
+        return tuple(
+            _ReloadGroup(
+                tuple(group),
+                frozenset(
+                    key for uid in group for key in inputs[uid] if roots[key] != root
+                ),
+                tuple(uid for uid in group[1:] if not inputs[uid]),
+            )
+            for root, group in groups.items()
+        )
 
     def plan_update(
         self, entry_id: str, *, command: typing.Literal["refresh", "reload"]
