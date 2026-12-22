@@ -2268,7 +2268,7 @@ class _LineageController:
         neighbors = {
             uid: set[str]()
             for uid in selected
-            if graph.has_recipe(uid)
+            if graph.owns_inputs(uid)
             or self._script_uses_graph(self._manager._node_for_target(uid))
         }
         owners = {uid: uid for uid in neighbors}

@@ -1807,6 +1807,10 @@ class _ManagedOperations:
     ) -> None:
         uid = update.entry_id
         node = self.manager._tool_graph.nodes.get(uid)
+        if update.forked_from is not None:
+            destination = _Placement(
+                None, self._reloaded_window, self.output_name(update.forked_from)
+            )
         name = (
             destination.output_name
             if destination is not None and destination.output_name is not None
@@ -2033,6 +2037,24 @@ class _ManagedOperations:
             return "This tool has no reloadable source. Reopen the source data."
         return None
 
+    @staticmethod
+    def _reloaded_window(update: EvaluatedEntry) -> ImageTool:
+        data = protected_data(update.data)
+        load = update.revision.producer
+        if not isinstance(load, FileLoad):
+            return erlab.interactive.imagetool.ImageTool(data, auto_compute=False)
+        tool = erlab.interactive.imagetool.ImageTool(
+            data,
+            auto_compute=False,
+            file_path=pathlib.Path(load.source.path),
+            load_func=_file_loader(load.call),
+            _file_backing=update.revision.backing,
+        )
+        origin = tool.slicer_area._file_input
+        if origin is not None:
+            tool.slicer_area._file_input = replace(origin, call=load.call)
+        return tool
+
     def _reload(
         self,
         uid: str,
@@ -2041,54 +2063,36 @@ class _ManagedOperations:
         also_open: Sequence[str],
     ) -> bool:
 
-        def make_window(update: EvaluatedEntry) -> ImageTool:
-            data = protected_data(update.data)
-            load = update.revision.producer
-            if not isinstance(load, FileLoad):
-                return erlab.interactive.imagetool.ImageTool(data, auto_compute=False)
-            tool = erlab.interactive.imagetool.ImageTool(
-                data,
-                auto_compute=False,
-                file_path=pathlib.Path(load.source.path),
-                load_func=_file_loader(load.call),
-                _file_backing=update.revision.backing,
+        def choose_destination(
+            updates: Mapping[str, xr.DataArray],
+        ) -> str | dict[str, str] | None:
+            lineage = self.manager._lineage_controller
+            match lineage._choose_reload_commit(updates):
+                case "replace":
+                    return uid
+                case "new":
+                    # A worker may first need approval to replace a source.
+                    # Opening that scan independently leaves the fit unchanged.
+                    requested = [key for key in (uid, *also_open) if key in updates]
+                    if not requested:
+                        requested = [
+                            key
+                            for key in updates
+                            if self.manager._node_for_target(key).is_imagetool
+                        ]
+                    return {key: self.manager._next_node_uid() for key in requested}
+                case _:
+                    return None
+
+        return (
+            self.graph.reload(
+                uid,
+                choose_destination=choose_destination,
+                reloaded_uids=reloaded_uids,
+                additional=additional,
             )
-            origin = tool.slicer_area._file_input
-            if origin is not None:
-                tool.slicer_area._file_input = replace(origin, call=load.call)
-            return tool
-
-        with ExitStack() as placements:
-
-            def choose_destination(
-                updates: Mapping[str, xr.DataArray],
-            ) -> str | dict[str, str] | None:
-                lineage = self.manager._lineage_controller
-                match lineage._choose_reload_commit(updates):
-                    case "replace":
-                        return uid
-                    case "new":
-                        targets = {}
-                        for original in (uid, *also_open):
-                            created = self.manager._next_node_uid()
-                            self._placements[created] = _Placement(
-                                None, make_window, self.output_name(original)
-                            )
-                            placements.callback(self._placements.pop, created)
-                            targets[original] = created
-                        return targets
-                    case _:
-                        return None
-
-            return (
-                self.graph.reload(
-                    uid,
-                    choose_destination=choose_destination,
-                    reloaded_uids=reloaded_uids,
-                    additional=additional,
-                )
-                is not None
-            )
+            is not None
+        )
 
     def update(
         self,

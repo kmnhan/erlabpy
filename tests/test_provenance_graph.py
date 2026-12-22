@@ -1820,13 +1820,11 @@ def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph)
     assert reads == [str(path)] * 3
 
 
-@pytest.mark.parametrize("closed", [False, True])
-def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, closed):
-    from erlab._provenance._document import GraphDocument
+def _file_calculations(file_graph, *names):
     from erlab._provenance._operations import RenameOperation
     from erlab._provenance._settings import ExecutionSettings
 
-    graph, path, load, reads = file_graph
+    graph, _, load, _ = file_graph
     jobs = []
 
     def start(request, require_result):
@@ -1836,26 +1834,121 @@ def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, 
 
     graph._run_tool = start
     key = graph.derive("scan", load)
-    graph.adopt_tool_preview(
-        "fit",
-        operations=(),
-        execution=ExecutionSettings.capture(),
-        preview=("accepted", graph.data(key) * 2),
-        tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),),
-        retain=True,
-        stale=False,
+    for name in names:
+        graph.adopt_tool_preview(
+            name,
+            operations=(),
+            execution=ExecutionSettings.capture(),
+            preview=(f"accepted-{name}", graph.data(key) * 2),
+            tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),),
+            stale=False,
+        )
+        graph.derive(
+            f"view-{name}", Recipe.bind(RenameOperation(name="view"), Follow(name))
+        )
+    return jobs
+
+
+def test_worker_cannot_report_success_without_publishing(file_graph):
+    graph, _, _, _ = file_graph
+    jobs = _file_calculations(file_graph, "fit")
+    previous = graph.entry("fit")
+    graph.set_checkpoint_stale("fit", stale=True)
+
+    def incomplete(request, require_result):
+        jobs.append(request)
+        return True
+
+    graph._run_tool = incomplete
+    with pytest.raises(RuntimeError, match="publish"):
+        graph.refresh("fit")
+    assert not graph.request_current(jobs[0])
+    assert graph.current_revision("fit") == previous.revision_id
+    assert graph.is_stale("fit")
+
+
+def test_reload_resumes_all_selected_views_after_shared_file_read(file_graph):
+    graph, path, _, reads = file_graph
+    jobs = _file_calculations(file_graph, "left", "right")
+    latest = xr.DataArray([2, 4])
+    latest.to_netcdf(path, engine="h5netcdf")
+    published = set()
+    assert (
+        graph.reload("view-left", additional=("view-right",), reloaded_uids=published)
+        is None
     )
-    graph.derive("view", Recipe.bind(RenameOperation(name="view"), Follow("fit")))
+    completed = set()
+    for _ in range(2):
+        (job,) = jobs
+        jobs.clear()
+        completed.add(job.entry_id)
+        xr.testing.assert_identical(graph.request_data(job)["data"], latest)
+        graph.adopt_tool_preview(
+            job.entry_id,
+            request=job,
+            operations=(),
+            execution=job.execution,
+            preview=(f"finished-{job.entry_id}", latest * 2),
+            stale=False,
+        )
+    assert completed == {"left", "right"}
+    assert published == {"scan", "left", "right", "view-left", "view-right"}
+    assert reads == [str(path)] * 2
+    for uid in published:
+        assert not graph.is_stale(uid)
+    for name in ("left", "right"):
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(f"view-{name}")),
+            (latest * 2).rename("view"),
+        )
+
+
+@pytest.mark.parametrize("destination", [None, {"scan": "independent"}])
+def test_prompt_before_replacing_a_worker_input(file_graph, destination):
+    from concurrent.futures import CancelledError
+
+    from erlab._provenance._document import GraphDocument
+
+    graph, path, _, _ = file_graph
+    jobs = _file_calculations(file_graph, "fit")
+    latest = xr.DataArray([2, 4])
+    latest.to_netcdf(path, engine="h5netcdf")
+    old = GraphDocument.capture(graph)
+
+    def choose(updates):
+        assert set(updates) == {"scan"}
+        xr.testing.assert_identical(updates["scan"], latest)
+        return destination
+
+    if destination is None:
+        with pytest.raises(CancelledError):
+            graph.reload("view-fit", choose_destination=choose)
+    else:
+        assert graph.reload("view-fit", choose_destination=choose) is not None
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision("independent")), latest
+        )
+        graph.remove_entry("independent")
+    assert not jobs
+    assert GraphDocument.capture(graph) == old
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, closed):
+    from erlab._provenance._document import GraphDocument
+
+    graph, path, load, reads = file_graph
+    jobs = _file_calculations(file_graph, "fit")
     if closed:
         graph.remove_entry("scan")
     previous = GraphDocument.capture(graph)
     initial_ids = graph.revision_ids
-    assert graph.plan_update("view", command="reload").file_loads == (load,)
+    assert graph.plan_update("view-fit", command="reload").file_loads == (load,)
 
     def reload(value):
         scan = xr.DataArray([value, 2 * value])
         scan.to_netcdf(path, engine="h5netcdf")
-        assert graph.reload("view") is None
+        assert graph.reload("view-fit") is None
         assert GraphDocument.capture(graph) == previous
         assert graph.revision_ids == initial_ids
         (job,) = jobs
@@ -1886,7 +1979,7 @@ def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, 
     job, result = reload(5)
     publish(job, result)
     assert not graph.is_stale("fit")
-    assert not graph.is_stale("view")
+    assert not graph.is_stale("view-fit")
     assert graph.current_revision("fit") == "finished"
     used = graph.entry("fit").tracked_inputs[0]
     if not closed:
@@ -1895,7 +1988,7 @@ def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, 
         graph.checkpoint_snapshot(used.revision_id), result // 2
     )
     xr.testing.assert_identical(
-        graph.data(graph.current_revision("view")), result.rename("view")
+        graph.data(graph.current_revision("view-fit")), result.rename("view")
     )
     assert reads == [str(path)] * 4
 

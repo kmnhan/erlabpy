@@ -1191,14 +1191,8 @@ def _fit_rows(manager, qtbot, scan, source):
     return editor, output
 
 
-@pytest.mark.parametrize("finish", ["complete", "cancel", "changed_file", "script"])
-@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
-def test_reload_defers_source_until_fit_acceptance(
-    manager_context, qtbot, monkeypatch, tmp_path, finish
-):
+def _open_fit_scan(manager, tmp_path):
     from erlab._provenance._model import FileDataSelection
-    from erlab.interactive._fit1d import _FitWorker
-    from tests.interactive.imagetool.manager.helpers import show_legacy_script_result
 
     x = np.linspace(-1, 1, 21)
     scan = xr.DataArray(
@@ -1206,21 +1200,112 @@ def test_reload_defers_source_until_fit_acceptance(
     )
     path = tmp_path / "scan.nc"
     scan.to_netcdf(path, engine="h5netcdf")
-    with manager_context() as manager:
-        source = manager.add_imagetool(
-            itool(
-                scan,
-                manager=False,
-                execute=False,
-                file_path=path,
-                load_func=(
-                    xr.load_dataarray,
-                    {"engine": "h5netcdf"},
-                    FileDataSelection(kind="dataarray"),
-                ),
+    source = manager.add_imagetool(
+        itool(
+            scan,
+            manager=False,
+            execute=False,
+            file_path=path,
+            load_func=(
+                xr.load_dataarray,
+                {"engine": "h5netcdf"},
+                FileDataSelection(kind="dataarray"),
             ),
-            show=False,
+        ),
+        show=False,
+    )
+    return source, scan, path
+
+
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_reload_selected_fits_and_open_changed_scan_separately(
+    manager_context, qtbot, monkeypatch, tmp_path
+):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    with manager_context() as manager:
+        source, scan, path = _open_fit_scan(manager, tmp_path)
+        views = []
+        for _ in range(2):
+            editor, output = _fit_rows(manager, qtbot, scan, source)
+            manager.get_childtool(editor).refit_on_source_update_check.setChecked(True)
+            views.append(output)
+        manager.tree_view.clearSelection()
+        for uid in views:
+            select_child_tool(manager, uid)
+        graph = manager._operations.graph
+        original = [graph.current_revision(uid) for uid in views]
+        reads = []
+        read = graph._read_file
+
+        def load(source, call):
+            reads.append(source.path)
+            return read(source, call)
+
+        monkeypatch.setattr(graph, "_read_file", load)
+        _reject_manager_input_resolution(monkeypatch, manager)
+        errors = []
+        monkeypatch.setattr(
+            erlab.interactive.utils.MessageDialog,
+            "critical",
+            lambda *args, **kw: errors.append(args),
         )
+        updated = (scan * 2).assign_coords(x=scan.x + 1)
+        updated.to_netcdf(path, engine="h5netcdf")
+        choice = "new"
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda *_: choice,
+        )
+        manager.reload_selected()
+        assert not errors
+        assert manager.ntools == 2
+        xr.testing.assert_identical(
+            manager._node_for_target(1).current_public_data(), updated
+        )
+        xr.testing.assert_identical(
+            manager._node_for_target(source).current_public_data(), scan
+        )
+        assert original == [graph.current_revision(uid) for uid in views]
+        manager.tree_view.clearSelection()
+        for uid in views:
+            select_child_tool(manager, uid)
+        choice = "replace"
+        manager.reload_selected()
+        qtbot.wait_until(
+            lambda: (
+                bool(errors)
+                or all(
+                    graph.current_revision(uid) != old
+                    for uid, old in zip(views, original, strict=True)
+                )
+            ),
+            timeout=15000,
+        )
+        assert not errors
+        assert reads == [str(path)] * 2
+        for uid in views:
+            assert not graph.is_stale(uid)
+            result = graph.data(graph.current_revision(uid))
+            fitted = result.dropna("y")
+            assert fitted.size > 0
+            np.testing.assert_allclose(fitted, 2)
+        xr.testing.assert_identical(
+            manager._node_for_target(source).current_public_data(), updated
+        )
+
+
+@pytest.mark.parametrize("finish", ["complete", "cancel", "changed_file", "script"])
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_reload_defers_source_until_fit_acceptance(
+    manager_context, qtbot, monkeypatch, tmp_path, finish
+):
+    from erlab.interactive._fit1d import _FitWorker
+    from tests.interactive.imagetool.manager.helpers import show_legacy_script_result
+
+    with manager_context() as manager:
+        source, scan, path = _open_fit_scan(manager, tmp_path)
         if finish == "script":
             source = show_legacy_script_result(
                 manager,

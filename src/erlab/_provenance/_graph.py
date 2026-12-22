@@ -80,11 +80,9 @@ class _ToolRun:
     request: ToolRequest
     accepted: ImageToolEntry
     observed: tuple[tuple[Follow, str, bool], ...]
-    # Only a run started by the planner can defer downstream requests.
-    waiting: set[str] | None = None
-    prerequisites: tuple[_Plan, _Evaluation] | None = None
-    is_cancelled: Callable[[], bool] | None = None
-    reloaded_uids: set[str] | None = None
+    # Only runs started by the planner can defer downstream requests.
+    prerequisites: _PreparedUpdate | None = None
+    waiting: dict[str, _Update] = field(default_factory=dict)
     resources: ExitStack | None = None
 
 
@@ -318,6 +316,36 @@ _ReloadDestination: typing.TypeAlias = Callable[
 ]
 
 
+@dataclass(frozen=True, slots=True)
+class _Update:
+    """Keep the requested selection and destination policy across worker pauses."""
+
+    entry_id: str
+    mode: typing.Literal["refresh", "reload"]
+    is_cancelled: Callable[[], bool] | None = None
+    choose_destination: _ReloadDestination | None = None
+    reloaded_uids: set[str] = field(default_factory=set)
+    additional: tuple[str, ...] = ()
+
+    def pending(self) -> bool:
+        return self.mode == "reload" and any(
+            uid not in self.reloaded_uids for uid in (self.entry_id, *self.additional)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedUpdate:
+    """Part of a command that can be checked and published together."""
+
+    command: _Update
+    plan: _Plan
+    result: _Evaluation
+
+    def current(self, graph: ProvenanceGraph) -> bool:
+        cancelled = self.command.is_cancelled
+        return (cancelled is None or not cancelled()) and graph._plan_current(self.plan)
+
+
 @dataclass(frozen=True)
 class EvaluatedPreview:
     """A synchronous tool preview and its recorded operations on one input."""
@@ -491,7 +519,7 @@ class _Plan:
     display_sources: dict[str, EarlierStep]
     recorded_files: dict[Binding, FileVersion]
 
-    def prerequisites(self, step: _ToolStep) -> _Plan:
+    def prerequisites(self, worker: Follow, step: _ToolStep) -> _Plan:
         """Keep only the steps needed by this worker, in evaluation order."""
         required = set(step.inputs)
         for key, action in reversed(self.steps):
@@ -502,7 +530,7 @@ class _Plan:
             steps=tuple((k, v) for k, v in self.steps if k in required),
             observed={
                 key.entry_id: self.observed[key.entry_id]
-                for key in required
+                for key in (*required, worker)
                 if isinstance(key, Follow)
             },
         )
@@ -582,7 +610,10 @@ class _Evaluation:
         self, destinations: Mapping[str, str]
     ) -> dict[str, Recipe | FileLoad | None]:
         """Retain shared prerequisites within the independently opened results."""
-        self.entries = {new: self.entries[old] for old, new in destinations.items()}
+        self.entries = {
+            new: replace(self.entries[old], forked_from=old)
+            for old, new in destinations.items()
+        }
         for stored in self.revisions.values():
             # New origins must not share a future evaluation with the original branch.
             stored.producer_id = stored.record.revision_id
@@ -785,6 +816,7 @@ class EvaluatedEntry:
     previous: Mapping[str, str] = field(default_factory=dict)
     captured: _CapturedLabels = field(default_factory=dict)
     preview: EvaluatedPreview | None = None
+    forked_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -795,6 +827,7 @@ class _EntryResult:
     displayed: tuple[str, xr.DataArray]
     captured: _CapturedLabels = field(default_factory=dict)
     preview: EvaluatedPreview | None = None
+    forked_from: str | None = None
 
     def for_host(
         self,
@@ -854,6 +887,7 @@ class _EntryResult:
             previous={key: previous[key] for key in seen if key in previous},
             captured=self.captured,
             preview=self.preview,
+            forked_from=self.forked_from,
         )
 
 
@@ -1195,7 +1229,8 @@ class ProvenanceGraph:
         self._release_checkpoint = release_checkpoint
         self._schedule_auto = schedule_auto
         # True for an explicit Refresh waiting for a worker. False for Auto.
-        self._auto_pending: dict[str, bool] = {}
+        # None is an Auto notification. An explicit update retains its selection.
+        self._auto_pending: dict[str, _Update | None] = {}
         self._auto_scheduled = False
         self._posting_auto = False
         self._auto_errors: dict[str, str] = {}
@@ -2027,7 +2062,7 @@ class ProvenanceGraph:
         if request is not None:
             job = self._running[request.entry_id]
             if job.prerequisites is not None:
-                _, result = job.prerequisites
+                result = job.prerequisites.result
                 update.revisions.update(result.revisions)
                 inputs = {item.revision_id for item in request._inputs}
                 for key, payload in result.values.values():
@@ -2049,22 +2084,16 @@ class ProvenanceGraph:
         if run is None or run.prerequisites is None:
             update.commit(on_commit)
         else:
-            plan, result = run.prerequisites
-            for _, step in plan.steps:
-                if isinstance(step, CheckpointStep) and step.check_current is not None:
-                    step.check_current()
-            self._publish(
-                result,
-                recipes={},
-                historical=set(),
-                check_current=lambda: self._check_tool_target(
-                    run.request.entry_id, run.request
-                ),
+            self._publish_update(
+                run.prerequisites,
+                {},
                 publication=update,
+                request=run.request,
                 on_commit=on_commit,
             )
-            if run.reloaded_uids is not None:
-                run.reloaded_uids.update(update.entries)
+            if run.prerequisites.command.mode == "reload":
+                for pending in run.waiting.values():
+                    pending.reloaded_uids.update(update.entries)
         self._finish_tool(request, accepted=accepted)
 
     def adopt_tool_preview(
@@ -2211,6 +2240,7 @@ class ProvenanceGraph:
         if (
             current is not None
             and current.preview_unavailable
+            and (request is None or not request.refresh)
             and current.tracked_inputs == tracked_inputs
             and not current.tool_invalidation
         ):
@@ -2595,8 +2625,7 @@ class ProvenanceGraph:
                 self._trim_closed_outputs(entry_id)
         self._drop_job(entry_id)
         for run in self._running.values():
-            if run.waiting is not None:
-                run.waiting.discard(entry_id)
+            run.waiting.pop(entry_id, None)
         del self._entries[entry_id], self._entry_roots[entry_id]
         self._stale.discard(entry_id)
         self._auto_pending.pop(entry_id, None)
@@ -4276,12 +4305,7 @@ class ProvenanceGraph:
         self, entry_id: str, *, is_cancelled: Callable[[], bool] | None = None
     ) -> str | None:
         """Update stale prerequisites. Return None while a worker is running."""
-        return self._run(
-            entry_id,
-            self._entries[entry_id].recipe,
-            mode="refresh",
-            is_cancelled=is_cancelled,
-        )
+        return self._run(_Update(entry_id, "refresh", is_cancelled))
 
     def reload(
         self,
@@ -4298,16 +4322,19 @@ class ProvenanceGraph:
         would replace. Return the requested entry ID to publish all updates,
         a new ID to fork the requested result, or None to cancel the update.
         For several selected results the host can map each requested entry
-        to a new ID. All selected results share the same transaction.
+        to a new ID. If a worker is needed, confirm its prerequisites
+        first. Each worker and its prepared inputs commit together. The
+        remaining selection resumes using those completed calculations.
         """
         return self._run(
-            entry_id,
-            self._entries[entry_id].recipe,
-            mode="reload",
-            is_cancelled=is_cancelled,
-            choose_destination=choose_destination,
-            reloaded_uids=reloaded_uids,
-            additional=additional,
+            _Update(
+                entry_id,
+                "reload",
+                is_cancelled,
+                choose_destination,
+                set() if reloaded_uids is None else reloaded_uids,
+                tuple(additional),
+            )
         )
 
     def _sources(
@@ -4402,7 +4429,7 @@ class ProvenanceGraph:
         """Read only the revisions resolved for this worker, including staged data."""
         self._check_tool_target(request.entry_id, request)
         staged = self._running[request.entry_id].prerequisites
-        raw = {} if staged is None else dict(staged[1].values.values())
+        raw = {} if staged is None else dict(staged.result.values.values())
         with request.execution.scope():
             return {
                 item.name: self.read_operand(item, raw.get(item.revision_id))
@@ -4416,8 +4443,7 @@ class ProvenanceGraph:
         return (
             job is not None
             and job.request is request
-            and (job.is_cancelled is None or not job.is_cancelled())
-            and (job.prerequisites is None or self._plan_current(job.prerequisites[0]))
+            and (job.prerequisites is None or job.prerequisites.current(self))
             and entry is not None
             and entry.revision_id == job.accepted.revision_id
             and entry.tracked_inputs is job.accepted.tracked_inputs
@@ -4458,12 +4484,12 @@ class ProvenanceGraph:
         if not resume_pending:
             self._auto_pending.pop(uid, None)
             return
-        if job.waiting is None:
+        if job.prerequisites is None:
             return
         if accepted:
-            for target in job.waiting:
-                if target in self._stale:
-                    self._auto_pending[target] = True
+            for target, command in job.waiting.items():
+                if target in self._stale or command.pending():
+                    self._auto_pending[target] = command
             self._schedule_pending_auto()
         elif superseded and uid in self._stale:
             self._queue_auto((uid,))
@@ -4585,7 +4611,7 @@ class ProvenanceGraph:
     def _queue_auto(self, candidates: Iterable[str]) -> None:
         for entry_id in candidates:
             if entry_id in self._stale and self._entries[entry_id].auto:
-                self._auto_pending.setdefault(entry_id, False)
+                self._auto_pending.setdefault(entry_id, None)
         self._schedule_pending_auto()
 
     def _schedule_pending_auto(self) -> None:
@@ -4618,20 +4644,23 @@ class ProvenanceGraph:
         next_pass: dict[str, None] = {}
         try:
             while self._auto_pending:
-                entry_id, explicit = self._auto_pending.popitem()
+                entry_id, command = self._auto_pending.popitem()
                 entry = self._entries[entry_id]
-                if entry_id not in self._stale or (not explicit and not entry.auto):
+                if command is None:
+                    if (
+                        entry_id not in self._stale
+                        or not entry.auto
+                        or self.auto_blockers(entry_id)
+                    ):
+                        continue
+                    if entry_id in attempted:
+                        next_pass[entry_id] = None
+                        continue
+                    attempted.add(entry_id)
+                elif not command.pending() and entry_id not in self._stale:
                     continue
-                # Only an explicit command may move a stale Auto-off prerequisite.
-                # Each prerequisite that publishes will queue its followers again.
-                if not explicit and self.auto_blockers(entry_id):
-                    continue
-                if entry_id in attempted:
-                    next_pass[entry_id] = None
-                    continue
-                attempted.add(entry_id)
                 try:
-                    self.refresh(entry_id)
+                    self._run(command or _Update(entry_id, "refresh"))
                 except _SupersededEvaluation:
                     if entry_id in self._stale and self._entries[entry_id].auto:
                         next_pass[entry_id] = None
@@ -4640,7 +4669,7 @@ class ProvenanceGraph:
                     # change or an explicit retry will queue the entry again.
                     self._auto_pending.pop(entry_id, None)
                     if entry_id in self._stale and (
-                        explicit or self._entries[entry_id].auto
+                        command is not None or self._entries[entry_id].auto
                     ):
                         self._auto_errors[entry_id] = str(exc) or type(exc).__name__
         finally:
@@ -4738,119 +4767,119 @@ class ProvenanceGraph:
             raise RuntimeError("Cannot change provenance during workspace review")
         return self._generation
 
-    def _run(
-        self,
-        entry_id: str,
-        recipe: Recipe | FileLoad | None,
-        *,
-        mode: typing.Literal["refresh", "reload"],
-        is_cancelled: Callable[[], bool] | None = None,
-        choose_destination: _ReloadDestination | None = None,
-        reloaded_uids: set[str] | None = None,
-        additional: Sequence[str] = (),
-    ) -> str | None:
-        generation = self._write_generation()
-        if recipe is None and entry_id not in self._stale and mode == "refresh":
-            _check_cancelled(is_cancelled)
-            return self._entries[entry_id].revision_id
-        with ExitStack() as resources:
-            plan = self._plan(
-                Follow(entry_id),
-                recipe=recipe,
-                mode=mode,
-                reloaded_uids=() if reloaded_uids is None else reloaded_uids,
-                resources=resources,
-                additional=additional,
-            )
-            if self._generation != generation:
-                self._check_current(plan)
-            for binding, step in plan.steps:
-                if (
-                    isinstance(step, _ToolStep)
-                    and step.preview is None
-                    and isinstance(binding, Follow)
-                ):
-                    _check_cancelled(is_cancelled)
-                    return self._start_tool(
-                        binding.entry_id,
-                        step,
-                        entry_id,
-                        plan,
-                        resources,
-                        is_cancelled=is_cancelled,
-                        reloaded_uids=reloaded_uids,
-                    )
-            return self._commit_update(
-                entry_id, plan, is_cancelled, choose_destination, reloaded_uids
-            )
+    def _run(self, command: _Update) -> str | None:
+        """Run a selected update until completion or the next pending worker."""
+        uid = command.entry_id
+        while True:
+            generation = self._write_generation()
+            recipe = self._entries[uid].recipe
+            if command.mode == "refresh" and recipe is None and uid not in self._stale:
+                _check_cancelled(command.is_cancelled)
+                return self.current_revision(uid)
+            with ExitStack() as resources:
+                plan = self._plan(
+                    Follow(uid),
+                    recipe=None if uid in command.reloaded_uids else recipe,
+                    mode=command.mode,
+                    reloaded_uids=command.reloaded_uids,
+                    additional=command.additional,
+                    resources=resources,
+                )
+                if self._generation != generation:
+                    self._check_current(plan)
+                worker = None
+                for binding, step in plan.steps:
+                    if (
+                        isinstance(step, _ToolStep)
+                        and step.preview is None
+                        and isinstance(binding, Follow)
+                    ):
+                        _check_cancelled(command.is_cancelled)
+                        job = self._running.get(binding.entry_id)
+                        if job is not None and job.prerequisites is not None:
+                            if command.mode == "reload" or uid not in job.waiting:
+                                job.waiting[uid] = command
+                            return None
+                        # A selection can contain several independent editors.
+                        # Only a consumer of this result requires a refit.
+                        required = (
+                            binding != plan.root
+                            if not command.additional
+                            else any(
+                                binding in _step_inputs(action)
+                                for _, action in plan.steps
+                            )
+                        )
+                        worker = (binding.entry_id, step, required)
+                        plan = plan.prerequisites(binding, step)
+                        break
 
-    def _start_tool(
-        self,
-        uid: str,
-        step: _ToolStep,
-        target: str,
-        plan: _Plan,
-        resources: ExitStack,
-        *,
-        is_cancelled: Callable[[], bool] | None,
-        reloaded_uids: set[str] | None,
-    ) -> str | None:
-        """Run the first pending calculation, then replan on its committed result."""
-        if self._run_tool is None:
-            raise ValueError(f"Refresh the source of entry {uid!r} first")
-        job = self._running.get(uid)
-        if job is not None and job.waiting is not None:
-            if uid != target:
-                job.waiting.add(target)
-            return None
-        # Keep file reads, intermediate calculations and their installations
-        # private until the worker's result is ready for publication.
-        entry = self._entries[uid]
-        before = plan.prerequisites(step)
-        result = self._evaluate(before, is_cancelled=is_cancelled)
-        _check_cancelled(is_cancelled)
-        self._check_current(plan)
-        sources = iter(step.inputs)
-        inputs = tuple(
-            item
-            if item.target
-            else self._resolved_operand(
-                item, binding := next(sources), result.values[binding][0]
-            )
-            for item in entry.tracked_inputs
-        )
-        request = ToolRequest(uid, inputs, ExecutionSettings.capture(), True)
-        waiting: set[str] = set()
-        self._drop_job(uid)
-        job = self._running[uid] = _ToolRun(
-            request, entry, (), waiting, (before, result), is_cancelled, reloaded_uids
-        )
-        try:
-            completed = self._run_tool(request, target != uid)
-        except Exception:
-            self.abort_tool(request)
-            raise
-        if not completed:
-            if self._running.get(uid) is job:
-                job.resources = resources.pop_all()
-                if uid != target:
-                    waiting.add(target)
-            return None
-        if uid == target:
-            return self.current_revision(uid)
-        return self.refresh(target, is_cancelled=is_cancelled)
+                prepared = self._evaluate_update(plan, command)
+                result = prepared.result
+                destination = uid
+                forks: dict[str, Recipe | FileLoad | None] = {}
+                if result.entries and command.choose_destination is not None:
+                    targets = self._reload_targets(command, result)
+                    self._check_current(plan)
+                    if targets:
+                        for target in targets.values():
+                            self._check_new_entry(target)
+                        forks = result.fork(targets)
+                        destination = targets.get(uid, next(iter(targets.values())))
 
-    def _commit_update(
+                if worker is not None and not forks:
+                    if not self._start_tool(*worker, prepared, resources):
+                        return None
+                    if worker[0] == uid and not command.pending():
+                        return self.current_revision(uid)
+                    continue
+                if not result.entries:
+                    return self.current_revision(uid)
+
+                self._publish_update(prepared, forks)
+                return self.current_revision(destination)
+
+    def _publish_update(
         self,
-        entry_id: str,
-        plan: _Plan,
-        is_cancelled: Callable[[], bool] | None,
-        choose_destination: _ReloadDestination | None,
-        reloaded_uids: set[str] | None,
-    ) -> str:
+        prepared: _PreparedUpdate,
+        forks: dict[str, Recipe | FileLoad | None],
+        *,
+        publication: _Publication | None = None,
+        request: ToolRequest | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> None:
+        command = prepared.command
+
+        def check_current() -> None:
+            if request is None:
+                _check_cancelled(command.is_cancelled)
+                self._check_current(prepared.plan)
+            else:
+                self._check_tool_target(request.entry_id, request)
+            for target in forks:
+                self._check_new_entry(target)
+
+        # A prompt or a worker can outlive a selection or an approval.
+        for _, step in prepared.plan.steps:
+            if isinstance(step, CheckpointStep) and step.check_current is not None:
+                step.check_current()
+        check_current()
+        self._publish(
+            prepared.result,
+            recipes=forks,
+            historical=set(),
+            check_current=check_current,
+            publication=publication,
+            on_commit=on_commit,
+        )
+        command.reloaded_uids.update(
+            prepared.result.entries if publication is None else publication.entries
+        )
+
+    def _evaluate_update(self, plan: _Plan, command: _Update) -> _PreparedUpdate:
         generation = self._generation
         try:
-            result = self._evaluate(plan, is_cancelled=is_cancelled)
+            result = self._evaluate(plan, is_cancelled=command.is_cancelled)
         except _SupersededEvaluation:
             raise
         except Exception:
@@ -4858,60 +4887,71 @@ class ProvenanceGraph:
             if self._generation != generation:
                 self._check_current(plan)
             raise
-        _check_cancelled(is_cancelled)
+        _check_cancelled(command.is_cancelled)
         if self._generation != generation:
             self._check_current(plan)
+        return _PreparedUpdate(command, plan, result)
 
-        if not result.entries:
-            return self.current_revision(entry_id)
-        forks: dict[str, Recipe | FileLoad | None] = {}
-        if choose_destination is not None:
-            destination = choose_destination(
-                {uid: staged.displayed[1] for uid, staged in result.entries.items()}
-            )
-            if destination is None:
-                raise CancelledError("The reloaded data was not published")
-            if self._generation != generation:
-                self._check_current(plan)
-            if destination != entry_id:
-                targets = (
-                    {entry_id: destination}
-                    if isinstance(destination, str)
-                    else destination
-                )
-                if (
-                    entry_id not in targets
-                    or not targets.keys() <= result.entries.keys()
-                    or len(set(targets.values())) != len(targets)
-                ):
-                    raise ValueError("Each requested result needs its own destination")
-                for target in targets.values():
-                    self._check_new_entry(target)
-                forks = result.fork(targets)
-                entry_id = targets[entry_id]
-
-        def check_current() -> None:
-            _check_cancelled(is_cancelled)
-            if self._generation != generation:
-                self._check_current(plan)
-                for target in forks:
-                    self._check_new_entry(target)
-
-        # The host can change a selection or withdraw approval during the
-        # destination prompt without replacing a graph entry.
-        for _, step in plan.steps:
-            if isinstance(step, CheckpointStep) and step.check_current is not None:
-                step.check_current()
-        check_current()
-        self._publish(
-            result,
-            recipes=forks,
-            historical=set(),
-            check_current=check_current,
+    @staticmethod
+    def _reload_targets(command: _Update, result: _Evaluation) -> Mapping[str, str]:
+        choose = command.choose_destination
+        if choose is None:
+            return {}
+        destination = choose(
+            {uid: staged.displayed[1] for uid, staged in result.entries.items()}
         )
-        if reloaded_uids is not None:
-            reloaded_uids.update(result.entries)
-        return self.current_revision(entry_id)
+        if destination is None:
+            raise CancelledError("The reloaded data was not published")
+        uid = command.entry_id
+        if destination == uid:
+            return {}
+        targets = {uid: destination} if isinstance(destination, str) else destination
+        if (
+            not targets
+            or (uid in result.entries and uid not in targets)
+            or not targets.keys() <= result.entries.keys()
+            or len(set(targets.values())) != len(targets)
+        ):
+            raise ValueError("Each requested result needs its own destination")
+        return targets
+
+    def _start_tool(
+        self,
+        uid: str,
+        step: _ToolStep,
+        require_result: bool,
+        prepared: _PreparedUpdate,
+        resources: ExitStack,
+    ) -> bool:
+        """Keep staged operands private until this worker returns a result."""
+        if self._run_tool is None:
+            raise ValueError(f"Refresh the source of entry {uid!r} first")
+        command = prepared.command
+        entry = self._entries[uid]
+        sources = iter(step.inputs)
+        inputs = []
+        for item in entry.tracked_inputs:
+            if not item.target:
+                binding = next(sources)
+                item = self._resolved_operand(
+                    item, binding, prepared.result.values[binding][0]
+                )
+            inputs.append(item)
+        request = ToolRequest(uid, tuple(inputs), ExecutionSettings.capture(), True)
+        self._drop_job(uid)
+        job = self._running[uid] = _ToolRun(request, entry, (), prepared)
+        try:
+            completed = self._run_tool(request, require_result)
+        except Exception:
+            self.abort_tool(request)
+            raise
+        if completed and uid not in command.reloaded_uids:
+            self.abort_tool(request)
+            raise RuntimeError("The worker finished without publishing its calculation")
+        if not completed and self._running.get(uid) is job:
+            job.resources = resources.pop_all()
+            job.waiting[command.entry_id] = command
+        return completed
 
     def _publish(
         self,

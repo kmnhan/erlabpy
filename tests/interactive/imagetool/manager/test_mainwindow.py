@@ -9878,6 +9878,7 @@ def test_manager_selected_reload_candidates_handle_stale_selection(
         assert candidates[2] is not None
 
         child_node = types.SimpleNamespace(
+            uid="stale-child",
             has_source_binding=True,
             tool_script_inputs=(),
             is_imagetool=False,
