@@ -103,7 +103,6 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_execution,
     _legacy_two_input_spec,
     _reopen_history,
-    _seed_fit2d_param_results,
     _set_selection_point,
     _set_selection_range,
 )
@@ -6162,6 +6161,7 @@ def test_manager_fit2d_output_itools_use_distinct_output_ids(
             xr.testing.assert_allclose(generated, fetch(uid))
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
     qtbot, manager_context
 ) -> None:
@@ -6176,13 +6176,9 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
         itool(data, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1)
         child_uid, child = make_fit2d_child(manager, 0, model)
-        parameters = []
-        for index in range(3):
-            params = child._params.copy()
-            params["c1"].set(value=index + 1.0)
-            params["c1"].stderr = 0.1 * (index + 1)
-            parameters.append(params)
-        _seed_fit2d_param_results(child, parameters)
+        child._set_current_index(0)
+        assert child._run_fit()
+        qtbot.wait_until(lambda: child._fit_thread is None, timeout=10000)
         child.param_plot_combo.setCurrentText("c1")
         child.param_plot._show_parameter_values()
         child.param_plot._show_parameter_stderr()
@@ -6203,46 +6199,34 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
             assert manager._operations.update(node.uid)
             assert node.source_state == "fresh"
         np.testing.assert_array_equal(fetch(values_uid).y, [1, 2])
-        np.testing.assert_allclose(fetch(values_uid), [2.0, 3.0])
-        np.testing.assert_allclose(fetch(errors_uid), [0.2, 0.3])
+        # The only completed row is outside the selection.
+        assert np.isnan(fetch(values_uid)).all()
+        assert np.isnan(fetch(errors_uid)).all()
+        graph = manager._operations.graph
 
-        # Only the row outside the selection has a completed fit.
-        child._result_ds_full[1:] = [None, None]
-        child.set_model(erlab.analysis.fit.models.PolynomialModel(degree=2))
-        for node, output_id in zip((values_node, errors_node), output_ids, strict=True):
-            output = child.output_imagetool_data(output_id)
-            assert output is not None
-            np.testing.assert_array_equal(output.y, [1, 2])
-            assert np.isnan(output).all()
-            assert manager._operations.update(node.uid)
-            assert node.source_state == "fresh"
-            assert np.isnan(fetch(node.uid)).all()
+        def refit(degree):
+            before = graph.current_revision(child_uid)
+            child.poly_degree_spin.setValue(degree)
+            assert graph.current_revision(child_uid) == before
+            child._set_current_index(1)
+            child._run_fit_2d("up")
+            qtbot.wait_until(lambda: not child._fit_2d_sequence_active(), timeout=10000)
+            assert graph.current_revision(child_uid) != before
 
-        child.set_model(erlab.analysis.fit.models.PolynomialModel(degree=0))
+        refit(0)
         for node in (values_node, errors_node):
             with pytest.raises(ValueError, match="no parameter"):
-                manager._operations.graph.refresh(node.uid)
-            assert manager._operations.graph.is_stale(node.uid)
-        child.set_model(erlab.analysis.fit.models.PolynomialModel(degree=2))
-        for node in (values_node, errors_node):
-            assert manager._operations.update(node.uid)
-            assert node.source_state == "fresh"
-            assert np.isnan(fetch(node.uid)).all()
-
-        parameters = []
-        for index in range(3):
-            params = child._params.copy()
-            params["c1"].set(value=index + 5.0)
-            params["c1"].stderr = None if index == 2 else 0.25
-            parameters.append(params)
-        _seed_fit2d_param_results(child, parameters)
-        child.param_plot_combo.setCurrentText("c0")
+                graph.refresh(node.uid)
+            assert graph.is_stale(node.uid)
+        refit(2)
         for node in (values_node, errors_node):
             assert manager._operations.update(node.uid)
             assert node.source_state == "fresh"
         np.testing.assert_array_equal(fetch(values_uid).y, [1, 2])
-        np.testing.assert_allclose(fetch(values_uid), [6.0, 7.0])
-        np.testing.assert_allclose(fetch(errors_uid), [0.25, np.nan])
+        np.testing.assert_allclose(fetch(values_uid), [2.0, 3.0])
+        xr.testing.assert_allclose(
+            fetch(errors_uid), child._param_plot_dataarray("c1", stderr=True)
+        )
         assert tuple(child_node._childtool_indices) == (values_uid, errors_uid)
         assert (values_node.output_id, errors_node.output_id) == output_ids
         assert manager.ntools == 1

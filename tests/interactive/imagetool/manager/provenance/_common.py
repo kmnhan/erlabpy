@@ -5,7 +5,6 @@ import types
 import typing
 from collections.abc import Callable, Sequence
 
-import lmfit
 import numpy as np
 import pytest
 import xarray as xr
@@ -29,7 +28,6 @@ from erlab._provenance._model import (
     recipe,
 )
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
-from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.dialogs import SelectionDialog
 from erlab.interactive.imagetool.manager._lineage import _InputResolutionPlan
@@ -265,35 +263,6 @@ def _set_provenance_steps_clipboard(
         payload_text.encode("utf-8"),
     )
     QtWidgets.QApplication.clipboard().setMimeData(mime_data)
-
-
-def _fit2d_param_result_dataset(
-    model: lmfit.Model, params: lmfit.Parameters
-) -> xr.Dataset:
-    params = params.copy()
-    result = lmfit.model.ModelResult(
-        model,
-        params,
-        data=np.zeros(3),
-        fcn_args=(np.arange(3, dtype=float),),
-        max_nfev=1,
-    )
-    result.params = params.copy()
-    result.nfev = 1
-    return xr.Dataset({"modelfit_results": xr.DataArray(result, dims=())})
-
-
-def _seed_fit2d_param_results(
-    child: Fit2DTool, params_list: list[lmfit.Parameters]
-) -> None:
-    child._params_full = [params.copy() for params in params_list]
-    child._result_ds_full = [
-        _fit2d_param_result_dataset(child._model, params) for params in params_list
-    ]
-    child._fit_is_current = True
-    child._update_full_fit_saveable()
-    child._update_param_plot_options()
-    child._notify_data_changed()
 
 
 def _fake_edit_controller(
