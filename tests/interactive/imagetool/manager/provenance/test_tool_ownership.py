@@ -18,6 +18,7 @@ from erlab._provenance._operations import (
     ConcatOperation,
     ExtensionRoutineOperation,
     IselOperation,
+    ReductionOperation,
     RenameOperation,
 )
 from erlab.interactive import _persistence_constants, _saved_tools
@@ -83,7 +84,19 @@ def _fit_reference(tool, qtbot):
     qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
 
 
-def _output_tool(cls, anglemap, gold):
+def _delayed_scan(scan):
+    """Read the instrument buffer at execution time, like a deferred loader."""
+    import dask.array as da
+    from dask import delayed
+
+    @delayed
+    def read():
+        return scan.values.copy()
+
+    return scan.copy(data=da.from_delayed(read(), shape=scan.shape, dtype=scan.dtype))
+
+
+def _output_tool(cls, anglemap, gold, *, deferred=False):
     if cls is KspaceTool:
         data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
     elif cls is GoldTool:
@@ -107,14 +120,15 @@ def _output_tool(cls, anglemap, gold):
             coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
         )
     data = data.rename("scan").copy(deep=True)
+    operand = _delayed_scan(data) if deferred else data
     if cls is Fit2DTool:
         tool = erlab.interactive.ftool(
-            data,
+            operand,
             model=erlab.analysis.fit.models.PolynomialModel(degree=1),
             execute=False,
         )
     else:
-        tool = cls(data, data_name="scan")
+        tool = cls(operand, data_name="scan")
     return tool, data
 
 
@@ -1036,6 +1050,7 @@ def test_fit_owns_weighting_without_a_second_window(
     scan = xr.DataArray(1 + x + 0.1 * x**2, coords={"x": x}, name="scan")
     supplied = xr.DataArray(1.5 + x, coords={"x": x}, name="sigma")
     expected = supplied.copy(deep=True)
+    operand = _delayed_scan(supplied) if rows else supplied
     if rows:
         scan = xr.concat([scan, scan + 1], dim=xr.IndexVariable("y", [0, 1]))
     with manager_context() as manager:
@@ -1043,14 +1058,14 @@ def test_fit_owns_weighting_without_a_second_window(
         tool = erlab.interactive.ftool(
             scan,
             model=erlab.analysis.fit.models.PolynomialModel(degree=1),
-            uncertainty=supplied if name == "uncertainty" else None,
+            uncertainty=operand if name == "uncertainty" else None,
             uncertainty_name="sigma",
             execute=False,
         )
         if name == "weights":
-            tool._set_direct_weights(supplied, weights_name="original_weights")
-        editor = add_source_childtool(manager, tool, 0, show=False)
+            tool._set_direct_weights(operand, weights_name="original_weights")
         supplied.values[::2] *= 10
+        editor = add_source_childtool(manager, tool, 0, show=False)
 
         def check():
             graph = manager._operations.graph
@@ -1121,24 +1136,32 @@ def test_fit_owns_weighting_without_a_second_window(
     [cls for cls in _OUTPUTS if cls is not KspaceTool] + [Fit1DTool, ResolutionTool],
 )
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+@pytest.mark.parametrize("deferred", [False, True])
 def test_cannot_bind_a_completed_run_to_a_reused_buffer(
-    manager_context, qtbot, anglemap, gold, monkeypatch, cls
+    manager_context, qtbot, anglemap, gold, monkeypatch, cls, deferred
 ):
     with manager_context() as manager:
         if cls in (Fit1DTool, ResolutionTool):
-            tool, scan = _curve_tool(cls, gold)
+            tool, scan = _curve_tool(cls, gold, deferred=deferred)
             assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()
             qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
         else:
-            tool, scan = _output_tool(cls, anglemap, gold)
+            tool, scan = _output_tool(cls, anglemap, gold, deferred=deferred)
             _calculate(tool, qtbot, monkeypatch)
         assert tool._graph_preview() is not None
         original = scan.copy(deep=True)
         scan.values[:] *= 5
-        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        if deferred:
+            scan, original = scan.chunk(), original.chunk()
+        manager.add_imagetool(
+            itool(scan, manager=False, execute=False, auto_compute=False), show=False
+        )
         with pytest.raises(ValueError, match="input"):
             add_source_childtool(manager, tool, 0, show=False)
-        manager.add_imagetool(itool(original, manager=False, execute=False), show=False)
+        manager.add_imagetool(
+            itool(original, manager=False, execute=False, auto_compute=False),
+            show=False,
+        )
         editor = add_source_childtool(manager, tool, 1, show=False)
         graph = manager._operations.graph
         xr.testing.assert_identical(
@@ -1147,6 +1170,19 @@ def test_cannot_bind_a_completed_run_to_a_reused_buffer(
         xr.testing.assert_identical(
             graph.data(graph.current_revision(editor)), tool._graph_preview().data
         )
+
+
+def test_replacing_a_standalone_scan_owns_the_new_values(qtbot):
+    scan = xr.DataArray(
+        np.arange(30.0).reshape(5, 6) ** 2,
+        coords={"angle": np.arange(5.0), "eV": np.arange(6.0)},
+    )
+    tool = DerivativeTool(scan * 0.5)
+    qtbot.addWidget(tool)
+    tool.update_inputs({"data": _delayed_scan(scan)})
+    expected = scan.copy(deep=True)
+    scan.values[:] *= 5
+    xr.testing.assert_identical(tool.tool_data, expected)
 
 
 @pytest.mark.parametrize(
@@ -1226,7 +1262,10 @@ def test_external_derivative_cannot_claim_a_builtin_recipe(
         )
 
 
-@pytest.mark.parametrize("mismatch", [True, False])
+@pytest.mark.parametrize(
+    "mismatch",
+    [None, "values", "name", "dtype", "coordinate_dtype", "signed_zero", "chunks"],
+)
 def test_admission_checks_actual_selection(
     manager_context, qtbot, monkeypatch, mismatch
 ):
@@ -1235,11 +1274,25 @@ def test_admission_checks_actual_selection(
         coords={"alpha": [0.0, 1.0, 2.0], "beta": np.arange(5.0), "eV": np.arange(6.0)},
         name="scan",
     )
+    scan.values[1, 0, 0] = 0.0
     selected = scan.isel(alpha=1)
+    if mismatch == "values":
+        selected = selected * 5
+    elif mismatch == "name":
+        selected = selected.rename("other")
+    elif mismatch == "chunks":
+        selected = selected.chunk({"eV": -1})
+    elif mismatch == "dtype":
+        selected = selected.astype(np.float32)
+    elif mismatch == "coordinate_dtype":
+        selected = selected.assign_coords(eV=selected.eV.astype(np.float32))
+    elif mismatch == "signed_zero":
+        selected = selected.copy()
+        selected.values[0, 0] = -0.0
     spec = selection(IselOperation(kwargs={"alpha": 1}))
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
-        tool = DerivativeTool(selected * 5 if mismatch else selected)
+        tool = DerivativeTool(selected)
         item = ScriptInput(name="data", source_spec=spec.model_dump(mode="json"))
         tool.set_script_inputs((item,), primary_input="data")
         if mismatch:
@@ -1293,17 +1346,20 @@ def test_restore_selection_without_script_inputs(
         np.arange(90.0).reshape(3, 5, 6) ** 2,
         coords={"alpha": np.arange(3.0), "beta": np.arange(5.0), "eV": np.arange(6.0)},
         name="scan",
+        attrs={"units": "counts"},
     )
     path = tmp_path / "selected.itws"
-    spec = selection(IselOperation(kwargs={"alpha": 1}))
+    spec = selection(ReductionOperation(method="mean", dim="alpha"))
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
-        tool = DerivativeTool(scan.isel(alpha=1))
-        tool.set_script_inputs(
-            (ScriptInput(name="data", source_spec=spec.model_dump(mode="json")),),
-            primary_input="data",
-        )
-        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=visible)
+        with xr.set_options(keep_attrs=True):
+            selected = spec.apply(scan)
+            tool = DerivativeTool(selected)
+            tool.set_script_inputs(
+                (ScriptInput(name="data", source_spec=spec.model_dump(mode="json")),),
+                primary_input="data",
+            )
+            uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=visible)
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(path)
         manager.remove_all_tools()
@@ -1313,21 +1369,23 @@ def test_restore_selection_without_script_inputs(
 
         monkeypatch.setattr(_document, "tool_input_descriptions", unexpected)
         monkeypatch.setattr(type(spec), "apply", unexpected)
-        assert controller.loading._load_workspace_file(
-            path, replace=True, associate=True, mark_dirty=False, select=False
-        )
-        assert (manager._node_for_target(uid).tool_window is not None) == visible
-        before = current_workspace_code_trust_manifest(manager)
-        restored = manager.get_childtool(uid)
-        xr.testing.assert_equal(restored.tool_data, scan.isel(alpha=1))
-        assert not restored._script_inputs
-        assert current_workspace_code_trust_manifest(manager) == before
-        controller.saving._save_workspace_document(tmp_path / "again.itws")
+        with xr.set_options(keep_attrs=False):
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            assert (manager._node_for_target(uid).tool_window is not None) == visible
+            before = current_workspace_code_trust_manifest(manager)
+            restored = manager.get_childtool(uid)
+            xr.testing.assert_identical(restored.tool_data, selected)
+            assert not restored._script_inputs
+            assert current_workspace_code_trust_manifest(manager) == before
+            controller.saving._save_workspace_document(tmp_path / "again.itws")
 
 
 @pytest.mark.parametrize("visible", [True, False])
-def test_restore_uncomputed_selection_uses_managed_extension(
-    manager_context, tmp_path, monkeypatch, visible
+@pytest.mark.parametrize("cls", [DenoiseTool, DerivativeTool])
+def test_restore_selection_uses_managed_extension(
+    manager_context, tmp_path, monkeypatch, visible, cls
 ):
     scan = xr.DataArray(
         np.arange(30.0).reshape(5, 6),
@@ -1340,6 +1398,11 @@ def test_restore_uncomputed_selection_uses_managed_extension(
         routine_id="normalize",
         routine_name="Normalize",
         parameters={},
+    )
+    from erlab._provenance._settings import ExecutionSettings
+
+    applied = routine.model_copy(
+        update={"execution_options": ExecutionSettings.capture().as_dict()}
     )
     runs = []
 
@@ -1362,15 +1425,16 @@ def test_restore_uncomputed_selection_uses_managed_extension(
             ),
         )
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
-        tool = DenoiseTool(scan / 2)
+        tool = cls(scan / 2)
         spec = selection(routine)
         tool.set_script_inputs(
             (ScriptInput(name="data", source_spec=spec.model_dump(mode="json")),),
             primary_input="data",
         )
         uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=visible)
-        assert runs == [routine]
-        assert not manager._operations.graph.tool_result_revisions(uid)
+        assert runs == [applied]
+        results = manager._operations.graph.tool_result_revisions(uid)
+        assert bool(results) == (cls is DerivativeTool)
         (requirement,) = manager._extensions.collect_workspace_requirements()
         assert requirement.referencing_nodes == (uid,)
         assert requirement.source_hash == routine.source_hash
@@ -1385,7 +1449,7 @@ def test_restore_uncomputed_selection_uses_managed_extension(
         assert (manager._node_for_target(uid).tool_window is not None) == visible
         restored = manager.get_childtool(uid)
         xr.testing.assert_equal(restored.tool_data, scan / 2)
-        assert runs == [routine, routine]
+        assert runs == [applied, applied]
 
 
 def test_attach_before_first_run_retains_the_original_input(manager_context, tmp_path):
@@ -1801,7 +1865,10 @@ def test_save_as_rebinds_sample_without_replacing_fit(
         manager.add_imagetool(itool(gold, manager=False, execute=False), show=False)
         controller.saving._save_workspace_document(tmp_path / "first.itws")
         with xr.open_dataarray(external, engine="h5netcdf", chunks={}) as lazy:
-            manager.add_imagetool(itool(lazy, manager=False, execute=False), show=False)
+            manager.add_imagetool(
+                itool(lazy, manager=False, execute=False, auto_compute=False),
+                show=False,
+            )
             tool = GoldTool(gold, data_corr=lazy)
             tool.set_script_inputs(
                 (ScriptInput(name="data"), ScriptInput(name="data_corr")),
@@ -1810,6 +1877,7 @@ def test_save_as_rebinds_sample_without_replacing_fit(
             uid = manager.add_childtool(
                 tool, script_inputs={"data": 0, "data_corr": 1}, show=False
             )
+            assert tool.data_corr.chunks == lazy.chunks
             _fit_reference(tool, qtbot)
             graph = manager._operations.graph
             fit = graph.current_revision(uid)
@@ -2987,18 +3055,20 @@ def test_revert_input_without_image_output(manager_context, tmp_path, gold, prof
         check()
 
 
-def _curve_tool(cls, gold):
+def _curve_tool(cls, gold, *, deferred=False):
     if cls is Fit1DTool:
         x = np.linspace(-1, 1, 31)
         scan = xr.DataArray(2 + x + 0.01 * x**2, coords={"x": x}, name="scan")
         tool = erlab.interactive.ftool(
-            scan,
+            _delayed_scan(scan) if deferred else scan,
             model=erlab.analysis.fit.models.PolynomialModel(degree=1),
             execute=False,
         )
     else:
         scan = gold.copy(deep=True)
-        tool = ResolutionTool(scan, data_name="scan")
+        tool = ResolutionTool(
+            _delayed_scan(scan) if deferred else scan, data_name="scan"
+        )
         tool.res_spin.setValue(0.02)
 
     return tool, scan

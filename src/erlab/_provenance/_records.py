@@ -290,6 +290,20 @@ class Recipe:
         )
 
 
+def recorded_operation(
+    operation: ToolProvenanceOperation, settings: ExecutionSettings
+) -> tuple[ToolProvenanceOperation, ExecutionSettings]:
+    """Resolve worker defaults once, including calls inside a tool selection."""
+    from erlab._provenance._calls import WorkerCallOperation
+
+    if isinstance(operation, WorkerCallOperation):
+        settings = operation.effective_settings(settings)
+        options = settings.as_dict()
+        if operation.execution_options != options:
+            operation = operation.model_copy(update={"execution_options": options})
+    return operation, settings
+
+
 @dataclass(frozen=True)
 class Application:
     """One calculation. Each ordered slot gives one edge to the result."""
@@ -300,16 +314,9 @@ class Application:
     origins: tuple[InputOrigin, ...] = ()
 
     def __post_init__(self) -> None:
-        from erlab._provenance._calls import WorkerCallOperation
-
-        if isinstance(self.operation, WorkerCallOperation):
-            settings = self.operation.effective_settings(self.execution)
-            object.__setattr__(self, "execution", settings)
-            if self.operation.execution_options != settings.as_dict():
-                operation = self.operation.model_copy(
-                    update={"execution_options": settings.as_dict()}
-                )
-                object.__setattr__(self, "operation", operation)
+        operation, execution = recorded_operation(self.operation, self.execution)
+        object.__setattr__(self, "operation", operation)
+        object.__setattr__(self, "execution", execution)
         _check_slots(self.operation, tuple(slot for slot, _ in self.inputs))
         for _, node in self.inputs:
             check_id(node)
@@ -482,6 +489,7 @@ class ToolInput:
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+    selection_settings: ExecutionSettings = field(default_factory=ExecutionSettings)
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -495,6 +503,19 @@ class ToolInput:
         if self.fixed_role not in ("source", "displayed"):
             raise ValueError("Unknown tool input role")
         validate_tool_selection(self.selection)
+        if self.selection:
+            if not self.selection_settings.options:
+                object.__setattr__(
+                    self, "selection_settings", ExecutionSettings.capture()
+                )
+            object.__setattr__(
+                self,
+                "selection",
+                tuple(
+                    recorded_operation(step, self.selection_settings)[0]
+                    for step in self.selection
+                ),
+            )
         for view, slot in self.views:
             check_output_id(view)
             if not slot.isidentifier() or slot == "data" or keyword.iskeyword(slot):

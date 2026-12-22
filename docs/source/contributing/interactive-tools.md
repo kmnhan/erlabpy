@@ -189,6 +189,12 @@ arrays when the tool joins the Manager. If the tool also uses inputs such as
 fit weights, include them in `_calculation_inputs()`. Finish or cancel any
 standalone run before calling `manager.add_childtool()`.
 
+For a displayed input, apply the declared selection to
+`window.slicer_area.displayed_data` when constructing the tool. ImageTool can
+convert integer data to floating point or load a small Dask array into
+memory. The Manager checks that the values, name, coordinates, data types
+and chunk sizes match the selected input.
+
 Update the existing window. Return the same input names from
 `validate_update_inputs()`. Return `False` if the update did not finish.
 

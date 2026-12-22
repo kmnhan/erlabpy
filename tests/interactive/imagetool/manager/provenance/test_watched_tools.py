@@ -1687,67 +1687,22 @@ def test_manager_meshtool_child_side_panel(
 ) -> None:
     with manager_context() as manager:
         manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-
-        itool(test_data, link=False, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-
-        child = MeshTool(test_data.copy(deep=True), data_name="mesh_input")
-        child.set_script_inputs(
-            (ScriptInput(name="data", data_role="displayed"),),
-            primary_input="data",
+        manager.add_imagetool(
+            itool(test_data, manager=False, execute=False), show=False
         )
-        child_uid = manager.add_childtool(
-            child,
-            script_inputs={"data": 0},
-            show=False,
-        )
+        manager.get_imagetool(0).slicer_area.open_in_meshtool()
+        (child_uid,) = manager._node_for_target(0)._childtool_indices
+        child = manager.get_childtool(child_uid)
+        assert isinstance(child, MeshTool)
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)
         manager._update_info(uid=child_uid)
 
-        qtbot.wait_until(
-            lambda: "meshtool" in manager.text_box.toHtml().lower(), timeout=5000
-        )
-        assert "meshtool" in manager.text_box.toPlainText().lower()
         assert manager.preview_widget.isVisible()
         assert not manager_preview_pixmap(manager).isNull()
         assert metadata_detail_map(manager)["Kind"] == "meshtool"
 
-
-def test_manager_meshtool_child_side_panel_live_refresh(
-    qtbot,
-    test_data,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-
-        itool(test_data, link=False, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-
-        child = MeshTool(test_data.copy(deep=True), data_name="mesh_input")
-        child.set_script_inputs(
-            (ScriptInput(name="data", data_role="displayed"),),
-            primary_input="data",
-        )
-        child_uid = manager.add_childtool(
-            child,
-            script_inputs={"data": 0},
-            show=False,
-        )
-
-        manager.tree_view.clearSelection()
-        select_child_tool(manager, child_uid)
-        manager._update_info(uid=child_uid)
-
-        qtbot.wait_until(
-            lambda: "meshtool" in manager.text_box.toHtml().lower(), timeout=5000
-        )
         old_html = manager.text_box.toHtml()
         child.order_spin.setValue(child.order_spin.value() + 1)
 

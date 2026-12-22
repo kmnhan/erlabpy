@@ -46,6 +46,7 @@ from erlab._provenance._records import (
     _fixed_origins,
     check_id,
     check_output_id,
+    recorded_operation,
 )
 from erlab._provenance._settings import ExecutionSettings
 
@@ -1995,18 +1996,21 @@ class ProvenanceGraph:
         item: ToolInput,
         staged: dict[str, _StoredRevision],
         execution: ExecutionSettings,
+        setup: tuple[ToolProvenanceOperation, ...],
     ) -> _StoredRevision:
         source_id = item.revision_id
         stored = self._stage_raw_input(source_id, None, staged)
         binding: Binding = item.source if item.target else Pin(source_id)
-        for selection in item.selection:
+        for index, step in enumerate((*item.selection, *setup)):
             target = uuid.uuid4().hex
             stored = self._record_unary(
                 stored,
                 target,
-                selection,
+                step,
                 binding,
-                execution=execution,
+                execution=item.selection_settings
+                if index < len(item.selection)
+                else execution,
                 data_role=item.role
                 if not isinstance(binding, EarlierStep)
                 else "displayed",
@@ -2030,10 +2034,9 @@ class ProvenanceGraph:
         origins = []
         for slot in slots:
             item = inputs[slot]
-            if slot == "data" and setup:
-                item = replace(item, selection=(*item.selection, *setup))
-            parents.append(self._stage_tool_input(item, staged, execution))
-            if not item.selection and item.role == "source":
+            steps = setup if slot == "data" else ()
+            parents.append(self._stage_tool_input(item, staged, execution, steps))
+            if not item.selection and not steps and item.role == "source":
                 origins.append(InputOrigin(slot, item.role))
         return tuple(parents), tuple(origins)
 
@@ -2072,15 +2075,16 @@ class ProvenanceGraph:
         data = protected_data(raw)
         if not item.selection and item.source_kind != "selection":
             return data
-        selected = apply_live_operations(
-            data,
-            item.selection,
-            sort_coords=item.source_kind in (None, "selection"),
-            authorization=self._authorize_selection(item.selection)
-            if item.selection and self._authorize_selection is not None
-            else None,
-            extension_executor=self._extension_executor,
-        )
+        with item.selection_settings.scope():
+            selected = apply_live_operations(
+                data,
+                item.selection,
+                sort_coords=item.source_kind in (None, "selection"),
+                authorization=self._authorize_selection(item.selection)
+                if item.selection and self._authorize_selection is not None
+                else None,
+                extension_executor=self._extension_executor,
+            )
         return protected_data(selected)
 
     @staticmethod
@@ -2106,19 +2110,24 @@ class ProvenanceGraph:
                 previous = self._revisions[key].record.producer
                 if not isinstance(previous, Application) or len(previous.inputs) != 1:
                     raise ValueError("The recorded tool input is unavailable")
-                steps.append(previous.operation)
+                steps.append(previous)
                 role = previous.data_role
                 key = previous.inputs[0][1]
             if item.role != role:
                 raise ValueError("The tool input changed roles")
             steps.reverse()
             count = len(item.selection)
-            if _setting_key(tuple(steps[:count])) != _setting_key(item.selection):
+            if len(steps) < count or any(
+                _setting_key(step.operation) != _setting_key(operation)
+                or step.execution
+                != recorded_operation(operation, item.selection_settings)[1]
+                for step, operation in zip(steps[:count], item.selection, strict=True)
+            ):
                 raise ValueError(
                     "The selected input does not match the recorded tool input"
                 )
             if slot == "data":
-                setup = tuple(steps[count:])
+                setup = tuple(step.operation for step in steps[count:])
             elif len(steps) != count:
                 raise ValueError("Unexpected preprocessing of an additional tool input")
         return setup

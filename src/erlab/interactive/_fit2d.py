@@ -28,7 +28,7 @@ from xarray_lmfit.modelfit import (
 )
 
 import erlab.interactive.utils
-from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._model import (
     ReplayStep,
     ToolProvenanceOperation,
@@ -675,9 +675,9 @@ class Fit2DTool(Fit1DTool):
         data_name: str,
     ) -> None:
         data = self._without_fit_range_coords(data)
-        self._data_full = protected_data(data)
+        self._data_full = checkpoint_data(data)
         self._direct_weights_full, self._uncertainty_full = _capture_weighting(
-            data, uncertainty=uncertainty, weights=direct_weights
+            self._data_full, uncertainty=uncertainty, weights=direct_weights
         )
         self._y_dim_name: Hashable = data.dims[0]
         self._y_values_cache: np.ndarray | None = None

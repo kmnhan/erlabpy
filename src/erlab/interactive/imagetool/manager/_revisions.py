@@ -17,10 +17,10 @@ from erlab._provenance import Application, FileLoad
 from erlab._provenance._checkpoint import (
     FileVersion,
     _copy_checkpoint_metadata,
-    _same_variable,
     _with_checkpoint_chunks,
     checkpoint_data,
     has_deferred_variables,
+    same_input,
 )
 from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import _describe_file_load
@@ -1035,30 +1035,11 @@ class _ProvenanceRevisionStore:
                 # Read one old input at replay time without retaining every
                 # scan from a reopened workspace in the data cache.
                 captured = source.read_data(load_data=True)
-            if (
-                layout.chunks != captured.chunks
-                or layout.coords.keys() != captured.coords.keys()
-                or any(
-                    coord.chunks != captured.coords.variables[name].chunks
-                    for name, coord in layout.coords.variables.items()
-                )
-            ):
-                return None
-            if has_deferred_variables(captured):
-                captured = captured.compute()
+            if same_input(captured, data, layout=layout):
+                return record.revision_id
         except (KeyError, OSError, RuntimeError, ValueError):
             # An unavailable old checkpoint cannot veto a fresh measurement.
             return None
-        if (
-            captured.name == data.name
-            and captured.xindexes.keys() == data.xindexes.keys()
-            and all(
-                _same_variable(coord, data.coords.variables[name])
-                for name, coord in captured.coords.variables.items()
-            )
-            and _same_variable(captured.variable, data.variable)
-        ):
-            return record.revision_id
         return None
 
     def can_resolve(self, revision_id: str) -> bool:

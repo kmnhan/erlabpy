@@ -21,7 +21,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._model import ScriptInput
 from erlab._provenance._operations import (
     GoldCorrectionOperation,
@@ -395,7 +395,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         # The display needs energy on the vertical axis. The output keeps the
         # input order, including when Manager supplies the original spectrum.
         self._input_dims = data.dims
-        data = protected_data(data).transpose("eV", ...)
+        data = checkpoint_data(data).transpose("eV", ...)
 
         self._along_dim: str = str(data.dims[1])
 
@@ -1460,8 +1460,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._result = self._model_data = None
         if restoring and (self._flushing_restore_work or self._restoring_from_dataset):
             self._model_data = self._recorded_preview_data()
-        self._edge_center = protected_data(edge_center)
-        self._edge_stderr = protected_data(edge_stderr)
+        self._edge_center = checkpoint_data(edge_center)
+        self._edge_stderr = checkpoint_data(edge_stderr)
         self._fit_task = None
 
         xval = self._edge_center[self._along_dim].values
@@ -1522,7 +1522,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def edge_center(self, value: xr.DataArray) -> None:
         self._require_standalone()
         self._accepted_fit = self._result = self._model_data = None
-        self._edge_center = protected_data(value)
+        self._edge_center = checkpoint_data(value)
 
     @property
     def edge_stderr(self) -> xr.DataArray:
@@ -1532,7 +1532,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def edge_stderr(self, value: xr.DataArray) -> None:
         self._require_standalone()
         self._accepted_fit = self._result = self._model_data = None
-        self._edge_stderr = protected_data(value)
+        self._edge_stderr = checkpoint_data(value)
 
     @property
     def result(self) -> "scipy.interpolate.BSpline | xr.Dataset | None":
@@ -2275,7 +2275,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
         if data.dims.index("eV") != 1:
             data = data.T
-        self._data = protected_data(data)
+        self._data = checkpoint_data(data)
 
         self.y_dim: str = str(data.dims[0])
 

@@ -613,11 +613,20 @@ class _ToolOperand(_Record):
     selection: typing.Annotated[
         tuple[_Operation, ...], pydantic.AfterValidator(validate_tool_selection)
     ] = ()
+    options: dict[str, bool | str] = pydantic.Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     primary: bool = False
     views: tuple[tuple[_Id, str], ...] = ()
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+
+    @property
+    def selection_settings(self) -> ExecutionSettings:
+        if bool(self.options) != bool(self.selection):
+            raise ValueError("Expected settings for each selected tool input")
+        return ExecutionSettings.from_options(self.options)
 
     @classmethod
     def capture(cls, item: ToolInput, binding: _Bound) -> typing.Self:
@@ -626,6 +635,7 @@ class _ToolOperand(_Record):
             binding=binding,
             revision_id=item.revision_id,
             selection=copy.deepcopy(item.selection),
+            options=item.selection_settings.as_dict(),
             primary=item.primary,
             views=item.views,
             fixed_role=item.fixed_role,
@@ -1096,6 +1106,7 @@ class GraphDocument(_Record):
                         item.fixed_role,
                         item.label,
                         item.source_kind,
+                        item.selection_settings,
                     )
                     for item in saved_entry.tracked_inputs
                 ),

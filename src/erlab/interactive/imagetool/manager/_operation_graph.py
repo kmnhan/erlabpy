@@ -27,7 +27,7 @@ from erlab._provenance import (
     ProvenanceGraph,
     Recipe,
 )
-from erlab._provenance._checkpoint import FileReads, protected_data
+from erlab._provenance._checkpoint import FileReads, protected_data, same_input
 from erlab._provenance._document import detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
@@ -553,7 +553,7 @@ class _ManagedOperations:
             # A tool can normalize the order of the input dimensions.
             resolved = dict(tool.validate_update_inputs(resolved))
         for name, expected in resolved.items():
-            if not expected.identical(arrays[name].rename(expected.name)):
+            if not same_input(expected, arrays[name]):
                 raise ValueError(f"Tool input {name!r} differs from the selected data")
         arrays.update(resolved)
         tool._bind_calculation_inputs(

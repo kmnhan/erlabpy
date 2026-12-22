@@ -40,7 +40,7 @@ import xarray as xr
 from qtpy import QtCore, QtWidgets
 
 import erlab
-from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._checkpoint import checkpoint_data, protected_data
 
 if typing.TYPE_CHECKING:
     import varname
@@ -246,7 +246,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
         self._pause_update = False  # To temporarily pause updates during state changes
 
-        self._data = protected_data(self.validate_update_inputs({"data": data})["data"])
+        self._data = checkpoint_data(
+            self.validate_update_inputs({"data": data})["data"]
+        )
         self.data_has_nan = bool(self._data.isnull().any())
         if self.data_has_nan and not self._dataset_restore_in_progress:
             self.show()

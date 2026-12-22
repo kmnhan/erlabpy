@@ -5660,7 +5660,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         # A completed standalone run can join a Manager later. Keep its
         # operands independent of any arrays the caller might reuse.
         if self._uses_graph():
-            inputs = {key: self._data_view(data) for key, data in inputs.items()}
+            from erlab._provenance._checkpoint import checkpoint_data
+
+            inputs = {key: checkpoint_data(data) for key, data in inputs.items()}
         return self._update_inputs(inputs)
 
     def _require_standalone(self) -> None:

@@ -606,8 +606,10 @@ def _same_attribute(left: typing.Any, right: typing.Any) -> bool:
     return np.isscalar(left) and np.isscalar(right) and utils.equivalent(left, right)
 
 
-def _same_variable(left: xr.Variable, right: xr.Variable) -> bool:
-    """Compare checkpoint metadata and exact values without reading lazy arrays."""
+def _same_variable(
+    left: xr.Variable, right: xr.Variable, *, read: bool = False
+) -> bool:
+    """Compare metadata and values. Only input verification can read new data."""
     if (
         left.dims != right.dims
         or left.shape != right.shape
@@ -622,14 +624,51 @@ def _same_variable(left: xr.Variable, right: xr.Variable) -> bool:
         return False
     if left._data is right._data:
         return True
+    if not left._in_memory or not right._in_memory:
+        if not read:
+            return False
+        if left.chunks is not None and right.chunks is not None:
+            import dask.array as da
+
+            # Protected copies have independent collections pointing to the
+            # same task graph. Distinct graphs can use the same task names.
+            a, b = left.data, right.data
+            if (
+                isinstance(a, da.Array)
+                and isinstance(b, da.Array)
+                and a.dask is b.dask
+                and a.name == b.name
+            ):
+                return True
+    return _same_attribute(np.asarray(left.data), np.asarray(right.data))
+
+
+def same_input(
+    left: xr.DataArray, right: xr.DataArray, *, layout: xr.DataArray | None = None
+) -> bool:
+    """Check an incoming operand against its recorded values and calculation layout.
+
+    DataArray.identical accepts different dtypes. A derivative of the same
+    values in single and double precision can give different results.
+    """
+    if layout is None:
+        layout = right
     if (
-        not left._in_memory
-        or not right._in_memory
-        or not isinstance(left.dtype, np.dtype)
-        or left.dtype.hasobject
+        left.name != right.name
+        or left.xindexes.keys() != right.xindexes.keys()
+        or left.coords.keys() != right.coords.keys()
+        or left.dtype != right.dtype
+        or left.chunks != layout.chunks
+        or any(
+            coord.chunks != layout.coords.variables[name].chunks
+            for name, coord in left.coords.variables.items()
+        )
     ):
         return False
-    return _same_array_bytes(np.asarray(left.data), np.asarray(right.data))
+    return all(
+        _same_variable(coord, right.coords.variables[name], read=True)
+        for name, coord in left.coords.variables.items()
+    ) and _same_variable(left.variable, right.variable, read=True)
 
 
 def has_deferred_variables(data: xr.DataArray) -> bool:

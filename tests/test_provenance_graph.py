@@ -703,6 +703,24 @@ def _check_graph_workflows(tmp_path):
     _check_saved_file_call(tmp_path)
 
 
+def test_registration_distinguishes_shared_and_independent_dask_inputs():
+    import dask.array as da
+    from dask import delayed
+
+    from erlab._provenance._checkpoint import protected_data, same_input
+
+    @delayed
+    def read():
+        pytest.fail("The tool already has the same data")
+
+    scan = xr.DataArray(da.from_delayed(read(), shape=(2,), dtype=float))
+    assert same_input(scan, protected_data(scan))
+    # Task names alone cannot establish that the calculations share values.
+    left = xr.DataArray(da.from_array([1.0, 2.0], name="scan"))
+    right = xr.DataArray(da.from_array([3.0, 4.0], name="scan"))
+    assert not same_input(left, right)
+
+
 def test_status_and_provenance_queries_preserve_lazy_data(graph) -> None:
     import dask.array as da
     from dask import delayed
@@ -1829,6 +1847,42 @@ def test_tool_request_preserves_selection_kind_without_a_host(graph, kind, order
     assert tuple(selected.coords) == order
 
 
+def test_later_calculation_preserves_selection_settings(graph):
+    from erlab._provenance._operations import ReductionOperation, RenameOperation
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
+
+    raw = xr.DataArray(
+        [[1.0, 2.0], [3.0, 4.0]], dims=("run", "x"), attrs={"units": "counts"}
+    )
+    key = graph.add_source("scan", raw)
+    with xr.set_options(keep_attrs=True):
+        mean = ReductionOperation(method="mean", dim="run")
+        item = ToolInput("data", Follow("scan"), key, (mean,), primary=True)
+        graph.clear_tool_preview("tool", tracked_inputs=(item,))
+        selected = raw.mean("run")
+    with xr.set_options(keep_attrs=False):
+        request = graph.tool_request("tool")
+        xr.testing.assert_identical(graph.request_data(request)["data"], selected)
+        expected = selected.rename("preview")
+        graph.adopt_tool_preview(
+            "tool",
+            operations=(RenameOperation(name="preview"),),
+            execution=request.execution,
+            preview=("accepted", expected),
+            request=request,
+            stale=False,
+        )
+        code = _emit_recorded_lineage(
+            graph.recorded_lineage("accepted"),
+            output_name="preview",
+            source_names={key: "scan"},
+        )
+        scope = {"scan": raw}
+        exec(code, scope)  # noqa: S102
+        xr.testing.assert_identical(scope["preview"], expected)
+        assert xr.get_options()["keep_attrs"] is False
+
+
 def test_request_does_not_expose_mutable_selection_parameters(graph):
     from erlab._provenance._operations import IselOperation
 
@@ -1848,7 +1902,7 @@ def test_request_does_not_expose_mutable_selection_parameters(graph):
     )
 
 
-@pytest.mark.parametrize("change", ["selection", "role", "revision"])
+@pytest.mark.parametrize("change", ["selection", "options", "role", "revision"])
 def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import IselOperation, RenameOperation
@@ -1875,6 +1929,8 @@ def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
         item = item.model_copy(
             update={"selection": (IselOperation(kwargs={"x": slice(None, -1)}),)}
         )
+    elif change == "options":
+        item = item.model_copy(update={"options": {"keep_attrs": False}})
     elif change == "role":
         item = item.model_copy(update={"binding": ("follow", "scan", "source")})
     else:

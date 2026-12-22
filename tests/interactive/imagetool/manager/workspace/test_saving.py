@@ -267,7 +267,8 @@ def test_declared_result_saved_without_recipe_or_output_window(
             erlab.interactive.imagetool.ImageTool(test_data, _in_manager=True),
             show=False,
         )
-        tool = _CalibrationTool(test_data)
+        scan = manager.get_imagetool(index).slicer_area.displayed_data
+        tool = _CalibrationTool(scan)
         uid = add_source_childtool(manager, tool, index, show=True)
         controller = manager._workspace_controller
         manager._operations.observe(manager._child_node(uid))
@@ -330,7 +331,7 @@ def test_declared_result_saved_without_recipe_or_output_window(
     workspace.unlink()
     exported = ToolWindow.from_file(standalone)
     qtbot.addWidget(exported)
-    xr.testing.assert_identical(exported.tool_data, test_data)
+    xr.testing.assert_identical(exported.tool_data, scan)
     xr.testing.assert_identical(exported.result, expected)
     xr.testing.assert_identical(exported.error, error)
     standalone_plot = exported._launch_output_imagetool(output_id="calibration.plot")
@@ -9380,7 +9381,7 @@ def test_manager_workspace_dirty_marker_not_saved_in_titles(
         assert isinstance(root, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool(root, show=False)
         root_uid = manager._tool_graph.root_wrappers[0].uid
-        tool = DerivativeTool(data)
+        tool = DerivativeTool(root.slicer_area.displayed_data)
         tool_uid = add_source_childtool(manager, tool, 0, show=False)
 
         root.setWindowTitle("stale root title[*]")
@@ -9715,7 +9716,7 @@ def test_manager_workspace_child_save_shortcuts_use_background_save(
         assert len(child_save) == 1
         child_save[0].activated.emit()
 
-        tool = DerivativeTool(data)
+        tool = DerivativeTool(root.slicer_area.displayed_data)
         add_source_childtool(manager, tool, 0, show=False)
         tool_save = [
             shortcut

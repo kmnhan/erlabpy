@@ -3915,7 +3915,7 @@ def test_open_weighted_ftool_rejects_invalid_targets(
         with pytest.raises(ValueError, match="must use different ImageTools"):
             manager.open_weighted_ftool(data_node.uid, data_node.uid)
 
-        child = erlab.interactive.ftool(test_data, execute=False)
+        child = erlab.interactive.ftool(data_node.current_public_data(), execute=False)
         child.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
         child_uid = manager.add_childtool(
             child,
