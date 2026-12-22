@@ -790,7 +790,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 self.uid,
                 operations.graph,
                 operations.revisions,
-                self._handle_tool_data_changed,
+                self._publish_calculation,
             )
 
     def _notify_change(self, change: _ManagedNodeChange) -> None:
@@ -3358,48 +3358,47 @@ class _ManagedWindowNode(QtCore.QObject):
                 functools.partial(self._flush_tool_data_changed, self.uid, output_id),
             )
 
-    def _handle_tool_data_changed(
+    def _publish_calculation(
         self,
-        preview: erlab.interactive.utils._ToolPreview | None = None,
-        request: ToolRequest | None = None,
+        preview: erlab.interactive.utils._ToolPreview | None,
+        request: ToolRequest,
     ) -> None:
-        manager = self.manager
-        if (
-            not self._suspend_descendant_signal_propagation
-            and not manager._operations.graph.owns_inputs(self.uid)
-            and manager._dependency_tracker.source_refresh_queued(self.uid, self.uid)
-        ):
-            # Callback tools can only check the next request after this one.
-            # Native tools already checked the operands before acceptance.
-            manager._queue_idle_work(
-                ("tool-source-rerun", self.uid),
-                functools.partial(self._resume_tool_source_refresh, self.uid, preview),
-            )
+        if self._suspend_snapshot_token_updates:
             return
+        manager = self.manager
         tool = self.tool_window
 
         def committed() -> None:
-            if request is not None and request.refresh and tool is not None:
+            if request.refresh and tool is not None:
                 tool._discard_input_transaction(accepted=True)
             self._sync_tool_provenance_revision()
             manager._mark_node_data_dirty(self.uid)
-            if not self._suspend_snapshot_token_updates:
-                self._stage_snapshot_token()
-                self._schedule_snapshot_token_refresh(defer_refresh=True)
+            self._stage_snapshot_token()
+            self._schedule_snapshot_token_refresh(defer_refresh=True)
             if not self._suspend_descendant_signal_propagation:
                 self._queue_tool_data_refresh()
 
-        if tool is not None and tool._uses_graph():
-            if not self._suspend_snapshot_token_updates:
-                manager._operations.accept_tool_result(
-                    self, preview, request, on_commit=committed
-                )
-        else:
-            self._sync_tool_provenance_revision()
-            manager._mark_node_data_dirty(self.uid)
-            self._advance_snapshot_token(defer_refresh=True)
-            if not self._suspend_descendant_signal_propagation:
-                self._queue_tool_data_refresh()
+        manager._operations.accept_tool_result(
+            self, preview, request, on_commit=committed
+        )
+
+    def _handle_tool_data_changed(self) -> None:
+        """Handle sigDataChanged from tools that use output callbacks."""
+        manager = self.manager
+        if (
+            not self._suspend_descendant_signal_propagation
+            and manager._dependency_tracker.source_refresh_queued(self.uid, self.uid)
+        ):
+            manager._queue_idle_work(
+                ("tool-source-rerun", self.uid),
+                functools.partial(self._resume_tool_source_refresh, self.uid),
+            )
+            return
+        self._sync_tool_provenance_revision()
+        manager._mark_node_data_dirty(self.uid)
+        self._advance_snapshot_token(defer_refresh=True)
+        if not self._suspend_descendant_signal_propagation:
+            self._queue_tool_data_refresh()
 
     def _queue_tool_data_refresh(self) -> None:
         self.manager._queue_idle_work(
@@ -3407,9 +3406,7 @@ class _ManagedWindowNode(QtCore.QObject):
             functools.partial(self._flush_tool_data_changed, self.uid),
         )
 
-    def _resume_tool_source_refresh(
-        self, uid: str, preview: erlab.interactive.utils._ToolPreview | None
-    ) -> None:
+    def _resume_tool_source_refresh(self, uid: str) -> None:
         """Resume a queued self-refresh after its prior callback has returned."""
         if uid != self.uid:
             return
@@ -3420,7 +3417,7 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         if manager._lineage_controller._resume_pending_source_refreshes(self.uid):
             return
-        self._handle_tool_data_changed(preview)
+        self._handle_tool_data_changed()
 
     def _flush_tool_data_changed(self, uid: str, output_id: str | None = None) -> None:
         if uid != self.uid:

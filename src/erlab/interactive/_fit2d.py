@@ -1777,7 +1777,7 @@ class Fit2DTool(Fit1DTool):
     def _do_transpose(self) -> None:
         """Transpose the full 2D data (swap axes)."""
         self._transpose_full_data()
-        self._notify_data_changed()
+        self._notify_data_changed(request=self._calculation_request())
 
     @_rebuild_ui(mark_fresh=False)
     def _transpose_full_data(self) -> None:
@@ -2237,6 +2237,15 @@ class Fit2DTool(Fit1DTool):
             retain=True,
         )
 
+    @staticmethod
+    def _row_settings(row: xr.Dataset | None) -> ExecutionSettings | None:
+        if row is not None:
+            with contextlib.suppress(KeyError, ValueError, TypeError):
+                options = json.loads(row.attrs["__figure_fit_execution__"])
+                if isinstance(options, dict):
+                    return ExecutionSettings.from_options(options)
+        return None
+
     def _accepted_fit_operations(
         self,
         results: list[xr.Dataset | None],
@@ -2252,7 +2261,8 @@ class Fit2DTool(Fit1DTool):
         attrs = results[0].attrs
         config = attrs.get("__figure_fit_configuration__")
         options = attrs.get("__figure_fit_execution__")
-        if not config or options is None:
+        settings = self._row_settings(results[0])
+        if not config or settings is None:
             return snapshot
         initial = []
         for ds in results:
@@ -2275,10 +2285,6 @@ class Fit2DTool(Fit1DTool):
                 for key in ("coordinate", "weighting", "weighting_values")
             ):
                 return snapshot
-            saved_options = json.loads(options)
-            if not isinstance(saved_options, dict):
-                return snapshot
-            settings = ExecutionSettings.from_options(saved_options)
             operation = self._parameter_model_fit_operation(
                 param_name,
                 stderr=stderr,
@@ -2662,9 +2668,15 @@ class Fit2DTool(Fit1DTool):
         self._update_param_plot_options()
         self._update_param_plot()
 
+    def _publish_selected_rows(self) -> None:
+        # Selecting existing rows reuses the fit's execution settings.
+        rows = self._result_ds_full[self._y_range_slice()]
+        settings = self._row_settings(rows[0]) if rows else None
+        self._notify_data_changed(request=self._calculation_request(execution=settings))
+
     @QtCore.Slot()
     def _y_range_edited(self) -> None:
-        self._notify_data_changed()
+        self._publish_selected_rows()
         self._y_minmax_changed()
 
     def _restore_history_state(self, state: Fit1DTool.StateModel) -> None:
@@ -2672,7 +2684,7 @@ class Fit2DTool(Fit1DTool):
         dims = self._data_full.dims
         self.tool_status = state
         if self._data_full.dims != dims or self._y_range_slice() != previous:
-            self._notify_data_changed()
+            self._publish_selected_rows()
 
     def _y_minmax_changed(self) -> None:
         y_vals = self._y_values()
@@ -2904,7 +2916,7 @@ class Fit2DTool(Fit1DTool):
             self._refresh_contents_from_index()
             self._update_param_plot_options()
             self._update_param_plot()
-            self._notify_data_changed()
+            self._notify_data_changed(request=self._calculation_request())
             self._mark_fit_stale()
 
         self._apply_local_code_inventory_change(
@@ -3300,6 +3312,8 @@ class Fit2DTool(Fit1DTool):
         return self._validate_weighting(data, inputs)
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        if self._fit_running() or self._fit_running_multi:
+            raise ValueError("Cannot register the tool while a fit is running")
         self._data_full = inputs["data"]
         if "weights" in inputs:
             self._direct_weights_full = inputs["weights"]

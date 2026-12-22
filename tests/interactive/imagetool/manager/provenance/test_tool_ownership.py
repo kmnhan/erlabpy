@@ -118,6 +118,23 @@ def _output_tool(cls, anglemap, gold):
     return tool, data
 
 
+def _start_denoising(tool, monkeypatch):
+    from erlab.analysis.image.ml import _denoise
+
+    monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+
+    def predict(_, image, tta, **kwargs):
+        assert image.shape == (8, 10)
+        assert not tta
+        return 2 * image
+
+    monkeypatch.setattr(_denoise, "_predict", predict)
+    tool.tta_check.setChecked(False)
+    tool.energy_spin.setValue(8)
+    tool.angle_spin.setValue(10)
+    tool.denoise()
+
+
 def _calculate(tool, qtbot, monkeypatch):
     cls = type(tool)
     if cls is Fit2DTool:
@@ -128,20 +145,7 @@ def _calculate(tool, qtbot, monkeypatch):
     elif cls is GoldTool:
         _fit_reference(tool, qtbot)
     elif cls is DenoiseTool:
-        from erlab.analysis.image.ml import _denoise
-
-        monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
-
-        def predict(_, image, tta, **kwargs):
-            assert image.shape == (8, 10)
-            assert not tta
-            return 2 * image
-
-        monkeypatch.setattr(_denoise, "_predict", predict)
-        tool.tta_check.setChecked(False)
-        tool.energy_spin.setValue(8)
-        tool.angle_spin.setValue(10)
-        tool.denoise()
+        _start_denoising(tool, monkeypatch)
         qtbot.wait_until(tool.open_btn.isEnabled)
         # Unapplied controls must not change the accepted run or its code.
         tool.angle_spin.setValue(12)
@@ -442,12 +446,25 @@ def test_edit_is_visible_to_listeners_before_the_next_event(calculation):
 
 
 @pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
-def test_managed_preview_cannot_be_submitted_without_a_request(calculation):
+def test_late_notification_does_not_replace_a_calculation(calculation):
     manager, editor, _ = calculation
-    node = manager._node_for_target(editor)
-    preview = node.tool_window._graph_preview()
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    original = graph.current_revision(editor)
+    request = graph.tool_request(editor, refresh=False)
+    # A duplicate completion from a previous Refresh has no work to commit.
+    tool.finalize_source_refresh()
+    assert graph.current_revision(editor) == original
+    assert graph.request_current(request)
     with pytest.raises(ValueError, match="graph request"):
-        manager._operations.accept_tool_result(node, preview)
+        tool._notify_data_changed()
+    with (
+        pytest.raises(ValueError, match="graph request"),
+        tool._install_calculation(None),
+    ):
+        pytest.fail("A worker altered the editor without a request")
+    assert graph.request_current(request)
+    graph.abort_tool(request)
 
 
 @pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool], indirect=True)
@@ -724,6 +741,10 @@ def test_reverted_refit_restores_the_accepted_scan(calculation, monkeypatch, tmp
     controller = manager._workspace_controller
     controller._drain_workspace_deferred_events()
     assert not manager._node_for_target(editor)._update_from_parent_source()
+    assert tool._source_refresh_deferred
+    # A callback without this worker's request cannot complete the pending fit.
+    tool.finalize_source_refresh()
+    assert graph.current_revision(editor) == before[editor]
     assert tool._source_refresh_deferred
     pending = tmp_path / "pending.itws"
     controller.saving._save_workspace_document(pending)
@@ -1121,6 +1142,61 @@ def test_cannot_bind_a_completed_run_to_a_reused_buffer(
         xr.testing.assert_identical(
             graph.data(graph.current_revision(editor)), tool._graph_preview().data
         )
+
+
+@pytest.mark.parametrize(
+    "cls", [Fit1DTool, Fit2DTool, GoldTool, ResolutionTool, DenoiseTool]
+)
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_register_after_the_standalone_worker_finishes(
+    manager_context, qtbot, anglemap, gold, monkeypatch, cls
+):
+    with manager_context() as manager:
+        if cls in (Fit1DTool, ResolutionTool):
+            tool, scan = _curve_tool(cls, gold)
+        else:
+            tool, scan = _output_tool(cls, anglemap, gold)
+        qtbot.addWidget(tool)
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        pending = []
+        if isinstance(tool, Fit1DTool):
+            # There is no thread between two fits, but the run is still active.
+            monkeypatch.setattr(tool, "_defer_next_fit_step", pending.append)
+            if isinstance(tool, Fit2DTool):
+                tool._set_current_index(0)
+                tool._run_fit_2d("up")
+            else:
+                tool._run_fit_multiple(2)
+            qtbot.wait_until(lambda: bool(pending), timeout=10000)
+        elif isinstance(tool, GoldTool):
+            tool.params_edge.widgets["# CPU"].setValue(1)
+            tool.perform_edge_fit()
+        elif isinstance(tool, ResolutionTool):
+            assert tool.do_fit()
+        else:
+            _start_denoising(tool, monkeypatch)
+
+        with pytest.raises(ValueError, match="running"):
+            manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        assert tool._managed_calculation is None
+
+        if isinstance(tool, Fit1DTool):
+            while tool._fit_running_multi:
+                qtbot.wait_until(
+                    lambda: bool(pending) or not tool._fit_running_multi, timeout=10000
+                )
+                if pending:
+                    pending.pop()()
+        else:
+            qtbot.wait_until(lambda: tool._graph_preview() is not None, timeout=20000)
+        editor = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        graph = manager._operations.graph
+        result = graph.data(graph.current_revision(editor))
+        xr.testing.assert_identical(result, tool._graph_preview().data)
+        if isinstance(tool, Fit2DTool):
+            assert all(row is not None for row in tool._result_ds_full)
+            assert graph.has_recorded_derivation(editor)
 
 
 def test_external_derivative_cannot_claim_a_builtin_recipe(

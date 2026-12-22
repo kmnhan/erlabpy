@@ -105,6 +105,15 @@ def _delete_test_widgets(*widgets: QtWidgets.QWidget | None) -> None:
     QtWidgets.QApplication.processEvents()
 
 
+def _fit_current_curve(qtbot, tool) -> xr.Dataset:
+    with qtbot.waitSignal(tool.sigFitFinished, timeout=10000):
+        assert tool._run_fit()
+    qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+    result = tool._last_result_ds
+    assert np.isfinite(result.modelfit_best_fit).any()
+    return result
+
+
 def _materialized_figure_tool(
     manager: erlab.interactive.imagetool.manager.ImageToolManager, figure_uid: str
 ) -> FigureComposerTool:

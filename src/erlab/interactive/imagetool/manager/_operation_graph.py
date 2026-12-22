@@ -568,15 +568,13 @@ class _ManagedOperations:
         self,
         node: _ManagedWindowNode,
         preview: erlab.interactive.utils._ToolPreview | None,
-        request: ToolRequest | None = None,
+        request: ToolRequest,
         *,
         on_commit: Callable[[], None] | None = None,
     ) -> None:
         """Publish the completed run supplied by an editor."""
         if node.tool_window is None or node.uid in self._installing:
             return
-        if request is None:
-            raise ValueError("A managed calculation needs a graph request")
         self._publish_tool_result(
             node.uid, preview, request.inputs, request=request, on_commit=on_commit
         )

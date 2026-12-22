@@ -790,7 +790,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         model = self._model_data
         self._apply_status(state)
         if self._model_data is not model:
-            self._notify_data_changed()
+            self._notify_data_changed(
+                request=self._calculation_request(execution=self._fit_settings)
+            )
 
     @property
     def tool_data(self) -> xr.DataArray:
@@ -1244,6 +1246,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         return True
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        if self._fit_task is not None:
+            raise ValueError("Cannot register the tool while a fit is running")
         self._data = inputs["data"].transpose("eV", self._along_dim)
         if "data_corr" in inputs:
             self._data_corr = inputs["data_corr"]
@@ -1710,7 +1714,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         # Restoring saved centers only rebuilds the plot of the accepted fit.
         if publish:
             if self._source_refresh_deferred:
-                self.finalize_source_refresh()
+                self._finish_source_refresh(request)
             elif refit:
                 self._notify_data_changed(request=request)
             if shift_changed:
@@ -2535,6 +2539,8 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             self.edc_fit.setData(x=curve["eV"].values, y=curve.values)
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        if self._fit_running():
+            raise ValueError("Cannot register the tool while a fit is running")
         self._data = inputs["data"]
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:

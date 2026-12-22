@@ -510,6 +510,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             self._applied = None
             self._result_settings = ExecutionSettings()
             self._clear_result()
+            self._notify_data_changed(request=self._calculation_request())
 
     def _operation(
         self, params: _Parameters, data: xr.DataArray | None = None
@@ -527,7 +528,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         result = self._operation(params, data).apply(data)
         return result.compute() if result.chunks is not None else result
 
-    def _show_result(self, result: xr.DataArray, *, notify: bool = True) -> None:
+    def _show_result(self, result: xr.DataArray) -> None:
         self._result = result
         self.images[1].set_source_data(result)
         self.colorbars[1].reset_levels()
@@ -536,17 +537,13 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         self.copy_btn.setEnabled(True)
         self._failed = False
         self._update_status()
-        if notify:
-            self._notify_data_changed()
 
-    def _clear_result(self, *, notify: bool = True) -> None:
+    def _clear_result(self) -> None:
         self._result = None
         self.images[1].clear()
         self.open_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
         self._update_status()
-        if notify:
-            self._notify_data_changed()
 
     def _recompute_applied(self) -> None:
         if self._applied is not None:
@@ -654,16 +651,16 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
                         if task.update_input:
                             self._set_input_data(data)
                         if result is None:
-                            self._clear_result(notify=False)
+                            self._clear_result()
                         else:
-                            self._show_result(result, notify=False)
+                            self._show_result(result)
 
                     undo.callback(restore)
                 if task.update_input:
                     self._set_input_data(task.data)
                 self._applied = _Parameters.model_validate(task.operation.model_dump())
                 self._result_settings = task.settings
-                self._show_result(result, notify=False)
+                self._show_result(result)
         except Exception as exc:
             self._show_denoise_error(exc)
             return
@@ -688,9 +685,9 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             )
         )
         if self._applied is None:
-            self._clear_result(notify=False)
+            self._clear_result()
         elif "denoised" in data_items:
-            self._show_result(self._validate_data(data_items["denoised"]), notify=False)
+            self._show_result(self._validate_data(data_items["denoised"]))
         else:
             self._run_or_defer_restore_work(self._recompute_applied, run_on_show=True)
 
@@ -783,6 +780,8 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         return validated
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        if self._denoise_task is not None:
+            raise ValueError("Cannot register the tool while denoising is running")
         self._data = inputs["data"]
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:

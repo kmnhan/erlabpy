@@ -6289,6 +6289,7 @@ def test_manager_fit_source_workspace_roundtrip(
     from erlab.interactive._code_trust import document_trust_has_trusted_lineage
     from erlab.interactive._code_trust._application import reset_saved_code_trust
     from tests.interactive.imagetool.manager.figurecomposer._common import (
+        _fit_current_curve,
         _materialized_figure_tool,
     )
     from tests.interactive.imagetool.manager.figurecomposer.test_fit_plot import (
@@ -6313,19 +6314,8 @@ def test_manager_fit_source_workspace_roundtrip(
         )
         fit_tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
         fit_uid = manager.add_childtool(fit_tool, script_inputs={"data": 0}, show=False)
-        job = fit_tool._fit_job()
-        fitted = (
-            fit_tool._fit_data()
-            .xlm.modelfit(
-                "energy",
-                model=fit_tool._model,
-                params=fit_tool._params,
-                method=fit_tool.method_combo.currentText(),
-                scale_covar=fit_tool.scale_covar_check.isChecked(),
-            )
-            .load()
-        )
-        fit_tool._set_fit_ds(fit_tool._fit_result_for_job(fitted, job), 0.0)
+        fit_tool.nfev_spin.setValue(0)
+        fitted = _fit_current_curve(qtbot, fit_tool)
         fit_tool._add_fit_to_figure()
         [figure_uid] = manager._figure_uids()
         composer = manager._child_node(figure_uid).tool_window

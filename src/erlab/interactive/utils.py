@@ -3529,7 +3529,7 @@ class _ManagedCalculation:
     uid: str
     graph: ProvenanceGraph
     replay_store: ReplayStore
-    publish: Callable[[_ToolPreview | None, ToolRequest | None], None]
+    publish: Callable[[_ToolPreview | None, ToolRequest], None]
 
 
 @dataclass(frozen=True)
@@ -3671,9 +3671,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
       mark the workspace state dirty, but preview/info/output refreshes can wait. This
       signal also advances ``provenance_revision``.
 
-    - Call ``_notify_data_changed()`` when the tool accepts new data. Use
-      ``_notify_output_settings_changed`` to change the calculation of a single
-      output that still uses the same accepted data.
+    - A callback tool calls ``_notify_data_changed()`` when it accepts new data.
+      A tool with graph results starts with ``_calculation_request()`` and
+      installs the result with ``_install_calculation(request)``. Use
+      ``_notify_output_settings_changed`` to change one output of a calculation.
     """
 
     tool_name: str = "tool"
@@ -4855,14 +4856,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         # A listener may save or edit the tool from either public signal.
         # Supply this run to the graph before notifying those listeners.
         if self._managed_calculation is not None:
+            if request is None:
+                raise ValueError("A managed calculation needs a graph request")
             try:
-                preview = self._graph_preview()
-                if request is None:
-                    # An edit such as selecting fitted rows reuses an existing run.
-                    request = self._calculation_request(
-                        execution=preview.settings if preview is not None else None
-                    )
-                self._managed_calculation.publish(preview, request)
+                self._managed_calculation.publish(self._graph_preview(), request)
             except Exception:
                 self._abort_calculation(request)
                 raise
@@ -4873,6 +4870,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self, request: ToolRequest | None
     ) -> Iterator[contextlib.ExitStack]:
         """Keep editor changes reversible until the graph accepts this run."""
+        if (
+            not self._restoring_from_dataset
+            and not self._flushing_restore_work
+            and not self._request_current(request)
+        ):
+            raise ValueError("A managed calculation needs a current graph request")
         try:
             with contextlib.ExitStack() as undo:
                 with (
@@ -4882,7 +4885,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 ):
                     yield undo
                 if self._source_refresh_deferred:
-                    self.finalize_source_refresh()
+                    self._finish_source_refresh(request)
                 else:
                     self._notify_data_changed(request=request)
                 undo.pop_all()
@@ -5174,7 +5177,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
 
     def _request_current(self, request: ToolRequest | None) -> bool:
-        return request is None or (
+        if request is None:
+            return self._managed_calculation is None
+        return (
             self._managed_calculation is not None
             and self._managed_calculation.graph.request_current(request)
         )
@@ -5471,25 +5476,34 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
         return reason
 
-    def finalize_source_refresh(self) -> None:
-        """Record that the current source refresh has been applied to the tool."""
-        if not self._pending_inputs_current():
+    def _finish_source_refresh(self, request: ToolRequest | None) -> None:
+        if request is None:
+            self.finalize_source_refresh()
+            return
+        transaction = self._pending_input_transaction
+        if transaction is None or transaction.request is not request:
+            return
+        if not self._request_current(request):
             self.abort_source_refresh()
+            return
+        with transaction.publication_context(), self._coalesce_provenance_changes():
+            try:
+                self._publish_accepted_data(request)
+            except Exception:
+                self.abort_source_refresh()
+                raise
+            self._refresh_source_status_widget()
+            self._notify_provenance_changed()
+            self.sigInfoChanged.emit()
+
+    def finalize_source_refresh(self) -> None:
+        """Complete a callback tool's deferred input update."""
+        if self._managed_calculation is not None:
+            # Only the worker with the pending graph request can complete it.
             return
         rerun_requested = self._source_refresh_rerun_requested
         self._source_refresh_rerun_requested = False
         transaction = self._pending_input_transaction
-        if transaction is not None and transaction.request is not None:
-            with transaction.publication_context(), self._coalesce_provenance_changes():
-                try:
-                    self._publish_accepted_data(transaction.request)
-                except Exception:
-                    self.abort_source_refresh()
-                    raise
-                self._refresh_source_status_widget()
-                self._notify_provenance_changed()
-                self.sigInfoChanged.emit()
-            return
         with (
             transaction.publication_context()
             if transaction is not None
@@ -5786,7 +5800,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 self._source_refresh_rerun_requested = False
             self._set_source_state("stale")
             return False
-        self.finalize_source_refresh()
+        self._finish_source_refresh(request)
         return True
 
     def _update_from_input_source(self) -> bool:

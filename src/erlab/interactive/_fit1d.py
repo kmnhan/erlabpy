@@ -6252,6 +6252,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         return self._cancel_fit(wait=True, timeout_ms=timeout_ms)
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        if self._fit_running() or self._fit_running_multi:
+            raise ValueError("Cannot register the tool while a fit is running")
         self._data = inputs["data"]
         if "weights" in inputs:
             self._direct_weights = inputs["weights"]

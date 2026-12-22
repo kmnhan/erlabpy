@@ -25,6 +25,7 @@ from erlab.interactive._figurecomposer import (
 from erlab.interactive._figurecomposer._providers import FigureSourceTarget
 from erlab.interactive.imagetool.manager._figurecomposer import _dialogs
 from tests.interactive.imagetool.manager.figurecomposer._common import (
+    _fit_current_curve,
     _materialized_figure_tool,
 )
 from tests.interactive.imagetool.manager.figurecomposer.test_manager_sources import (
@@ -603,21 +604,12 @@ def test_mixed_default_operation_targets(qtbot, manager_context, layout_mode, ex
 def test_manager_mixed_source_append_targets(
     qtbot, manager_context, monkeypatch, layout_mode, workflow, accepted
 ):
-    from erlab.analysis.fit.models import PolynomialModel
     from erlab.interactive._figurecomposer._rendering import _render_into_figure
 
     x = np.linspace(-1.0, 1.0, 21)
     data = xr.DataArray(2 * x + 3, dims="x", coords={"x": x})
     with manager_context() as manager:
-        erlab.interactive.itool(data, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1)
-        fit_tool = erlab.interactive.ftool(
-            data, model=PolynomialModel(degree=1), execute=False
-        )
-        fit_tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
-        fit_uid = manager.add_childtool(fit_tool, script_inputs={"data": 0}, show=False)
-        result = data.xlm.modelfit("x", model=fit_tool._model, params=fit_tool._params)
-        fit_tool._set_fit_ds(result, 0.0)
+        fit_uid, _ = _add_linear_fit(qtbot, manager, data)
         composer = FigureComposerTool(
             xr.DataArray(np.empty(0, dtype=np.uint8), dims="empty"),
             recipe=FigureRecipeState(setup=_two_axis_setup(layout_mode)),
@@ -690,21 +682,12 @@ def test_manager_mixed_source_append_targets(
 
 @pytest.mark.parametrize("action", ["create", "append", "source"])
 def test_manager_fit_workflows_skip_unavailable_targets(qtbot, manager_context, action):
-    from erlab.analysis.fit.models import PolynomialModel
     from erlab.interactive._figurecomposer import FigureAxesSelectionState
 
     x = np.linspace(-1.0, 1.0, 21)
     data = xr.DataArray(2 * x + 3, dims="x", coords={"x": x})
     with manager_context() as manager:
-        erlab.interactive.itool(data, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1)
-        fit_tool = erlab.interactive.ftool(
-            data, model=PolynomialModel(degree=1), execute=False
-        )
-        fit_tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
-        fit_uid = manager.add_childtool(fit_tool, script_inputs={"data": 0}, show=False)
-        result = data.xlm.modelfit("x", model=fit_tool._model, params=fit_tool._params)
-        fit_tool._set_fit_ds(result, 0.0)
+        fit_uid, _ = _add_linear_fit(qtbot, manager, data)
         targets = ("unavailable-fit", FigureSourceTarget(fit_uid, "fit"))
         if action == "create":
             figure_uid = manager._figure_workflows.create_figure_from_targets(
@@ -749,21 +732,12 @@ def test_manager_fit_workflows_skip_unavailable_targets(qtbot, manager_context, 
 def test_manager_explicit_fit_requests_are_preserved(
     qtbot, manager_context, mixed, argument
 ):
-    from erlab.analysis.fit.models import PolynomialModel
     from erlab.interactive._figurecomposer._rendering import _render_into_figure
 
     x = np.linspace(-1.0, 1.0, 21)
     data = xr.DataArray(2 * x + 3 + 0.01 * np.cos(5 * x), dims="x", coords={"x": x})
     with manager_context() as manager:
-        erlab.interactive.itool(data, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1)
-        fit_tool = erlab.interactive.ftool(
-            data, model=PolynomialModel(degree=1), execute=False
-        )
-        fit_tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
-        fit_uid = manager.add_childtool(fit_tool, script_inputs={"data": 0}, show=False)
-        result = data.xlm.modelfit("x", model=fit_tool._model, params=fit_tool._params)
-        fit_tool._set_fit_ds(result, 0.0)
+        fit_uid, result = _add_linear_fit(qtbot, manager, data)
         alias = manager._script_input_name_for_node(manager._node_for_target(fit_uid))
         code = f"fig._fit_total = float({alias}.modelfit_best_fit.sum())"
         requested = FigureOperationState.fit_plot(source=alias).model_copy(
@@ -830,7 +804,7 @@ def test_manager_explicit_fit_requests_are_preserved(
         assert tuple(manager._figure_uids()) == before
 
 
-def _add_linear_fit(manager, data):
+def _add_linear_fit(qtbot, manager, data):
     from erlab.analysis.fit.models import PolynomialModel
 
     source = manager.add_imagetool(
@@ -839,21 +813,21 @@ def _add_linear_fit(manager, data):
     tool = erlab.interactive.ftool(data, model=PolynomialModel(degree=1), execute=False)
     tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
     uid = manager.add_childtool(tool, script_inputs={"data": source}, show=False)
-    fitted = data.xlm.modelfit("x", model=tool._model, params=tool._params)
-    tool._set_fit_ds(fitted, 0.0)
-    return uid, fitted
+    return uid, _fit_current_curve(qtbot, tool)
 
 
 @pytest.mark.parametrize("first_kind", ["array", "fit"])
 def test_explicit_fit_creation_preserves_existing_source_aliases(
-    manager_context, first_kind
+    qtbot, manager_context, first_kind
 ):
     from erlab.interactive._figurecomposer._rendering import _render_into_figure
 
     x = np.linspace(-1.0, 1.0, 21)
     data = xr.DataArray(2 * x + 3, dims="x", coords={"x": x}, name="data_fit")
     with manager_context() as manager:
-        fit_uids = [_add_linear_fit(manager, data + offset)[0] for offset in (0.0, 1.0)]
+        fit_uids = [
+            _add_linear_fit(qtbot, manager, data + offset)[0] for offset in (0.0, 1.0)
+        ]
         fit_targets = tuple(FigureSourceTarget(uid, "fit") for uid in fit_uids)
         targets = (0, fit_targets[1]) if first_kind == "array" else fit_targets
         kwargs = (
@@ -891,13 +865,13 @@ def test_explicit_fit_creation_preserves_existing_source_aliases(
 )
 @pytest.mark.parametrize("provider_id", ["fit", "fit_parameters"])
 def test_fit_action_destination_preserves_snapshot_and_recipe(
-    manager_context, accept_dialog, action, provider_id
+    qtbot, manager_context, accept_dialog, action, provider_id
 ):
     x = np.linspace(-1.0, 1.0, 21)
     data = xr.DataArray(2 * x + 3 + 0.01 * np.cos(5 * x), dims="x", coords={"x": x})
     with manager_context() as manager:
-        first, _ = _add_linear_fit(manager, data)
-        second, fitted = _add_linear_fit(manager, data + 1.0)
+        first, _ = _add_linear_fit(qtbot, manager, data)
+        second, fitted = _add_linear_fit(qtbot, manager, data + 1.0)
         workflow = manager._figure_workflows
         figure_uid = manager.create_figure_from_targets(
             (FigureSourceTarget(first, provider_id),), show=False
@@ -1009,19 +983,9 @@ def test_manager_fit_sources_replay_refresh_and_retain_snapshot(
         fit_tool.domain_min_spin.setValue(-0.8)
         fit_tool.domain_max_spin.setValue(0.8)
         fit_tool.normalize_check.setChecked(True)
-        job = fit_tool._fit_job()
-        fitted = (
-            fit_tool._fit_data()
-            .xlm.modelfit(
-                "energy",
-                model=fit_tool._model,
-                params=fit_tool._params,
-                method=fit_tool.method_combo.currentText(),
-                scale_covar=fit_tool.scale_covar_check.isChecked(),
-            )
-            .load()
-        )
-        fit_tool._set_fit_ds(fit_tool._fit_result_for_job(fitted, job), 0.0)
+        fit_tool.nfev_spin.setValue(0)
+        fit_data = fit_tool._fit_data()
+        fitted = _fit_current_curve(qtbot, fit_tool)
         pinned = fit_tool.figure_fit_selection()
         fit_tool.add_to_figure_action.trigger()
         figure_uid = manager._figure_uids()[0]
@@ -1049,7 +1013,7 @@ def test_manager_fit_sources_replay_refresh_and_retain_snapshot(
         replayed = plot_fit.call_args_list[0].args[0]
         assert plot_fit.call_args_list[1].args[0] is replayed
         assert replayed.modelfit_results.size == 1
-        xr.testing.assert_allclose(replayed.modelfit_data, fitted.modelfit_data)
+        xr.testing.assert_allclose(replayed.modelfit_data, fit_data)
         np.testing.assert_allclose(
             replayed.modelfit_best_fit, fitted.modelfit_best_fit, rtol=1e-5
         )
@@ -1316,11 +1280,7 @@ def test_manager_parameter_sources_refresh_current_state_and_retain_snapshot(
         tool.y_max_spin.setValue(1)
         for index in range(2):
             tool._set_current_index(index)
-            job = tool._fit_job()
-            fitted = tool._fit_data().xlm.modelfit(
-                "energy", model=tool._model, params=tool._params
-            )
-            tool._set_fit_ds(tool._fit_result_for_job(fitted, job), 0.0)
+            _fit_current_curve(qtbot, tool)
         tool.param_plot_combo.setCurrentText("c1")
         original_nodes = set(manager._tool_graph.nodes)
 
@@ -1361,11 +1321,7 @@ def test_manager_parameter_sources_refresh_current_state_and_retain_snapshot(
         tool.y_max_spin.setValue(2)
         tool.y_min_spin.setValue(1)
         tool._set_current_index(2)
-        job = tool._fit_job()
-        fitted = tool._fit_data().xlm.modelfit(
-            "energy", model=tool._model, params=tool._params
-        )
-        tool._set_fit_ds(tool._fit_result_for_job(fitted, job), 0.0)
+        _fit_current_curve(qtbot, tool)
         workflow = manager._figure_workflows
         xr.testing.assert_identical(
             composer.source_payloads()[source.name].native_dataset, native
@@ -1394,11 +1350,7 @@ def test_manager_parameter_sources_refresh_current_state_and_retain_snapshot(
         current_slopes = []
         for index in (1, 2):
             tool._set_current_index(index)
-            job = tool._fit_job()
-            fitted = tool._fit_data().xlm.modelfit(
-                "energy", model=tool._model, params=tool._params
-            )
-            tool._set_fit_ds(tool._fit_result_for_job(fitted, job), 0.0)
+            fitted = _fit_current_curve(qtbot, tool)
             current_slopes.append(float(fitted.modelfit_coefficients.sel(param="c1")))
         xr.testing.assert_identical(
             composer.source_payloads()[source.name].native_dataset, refreshed
