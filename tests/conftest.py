@@ -277,6 +277,21 @@ def pytest_runtest_call(item: pytest.Item):
         _retain_qtbot_widgets(item)
 
 
+@pytest.fixture
+def _collect_qt_cycles_before_refit() -> None:
+    if API_NAME != "PySide6":
+        return
+
+    # Release Qt cycles left by earlier tests before a fit worker can collect them.
+    app = QtWidgets.QApplication.instance()
+    deferred_delete = QtCore.QEvent.Type.DeferredDelete.value
+    if app is not None:
+        app.sendPostedEvents(None, deferred_delete)
+    gc.collect()
+    if app is not None:
+        app.sendPostedEvents(None, deferred_delete)
+
+
 def _release_pyqt_owned_wrappers() -> None:
     """Relinquish residual SIP-owned C++ instances before Python finalization."""
     from PyQt6 import sip

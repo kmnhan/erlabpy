@@ -10,6 +10,7 @@ import pytest
 import xarray as xr
 
 from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Recipe
+from erlab._provenance._records import ToolInput
 
 
 @dataclass(frozen=True)
@@ -1555,7 +1556,6 @@ def test_accepted_tool_inputs_survive_copy_reopen_and_partial_reversal(
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch
     from erlab._provenance._operations import RenameOperation
-    from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
 
     scan = xr.DataArray([1, 2], name="measurement")
@@ -1563,13 +1563,12 @@ def test_accepted_tool_inputs_survive_copy_reopen_and_partial_reversal(
     ref = graph.add_source("error", scan / 10)
     graph.adopt_tool_preview(
         "fit",
-        inputs={},
         operations=(),
         preview=("accepted", scan * 2),
         execution=ExecutionSettings(),
         stale=False,
         tracked_inputs=(
-            ToolInput("data", Follow("scan", "source"), raw),
+            ToolInput("data", Follow("scan", "source"), raw, primary=True),
             ToolInput("error", Follow("error"), ref),
             ToolInput("display", Follow("scan"), raw),
         ),
@@ -1609,7 +1608,6 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs(graph):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch
     from erlab._provenance._operations import RenameOperation
-    from erlab._provenance._records import ToolInput
 
     data = xr.DataArray([1.0], name="measurement")
     key = graph.add_source("scan", data)
@@ -1622,7 +1620,6 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs(graph):
         graph.adopt_tool_preview(
             "fit",
             request=request,
-            inputs={},
             operations=(),
             execution=request.execution,
             preview=(revision, data * 3),
@@ -1668,9 +1665,7 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs(graph):
 
 @pytest.mark.parametrize("redirect", ["revision", "selection", "role"])
 def test_worker_cannot_redirect_the_accepted_input(graph, redirect):
-    from erlab._provenance._graph import PreviewInput
     from erlab._provenance._operations import RenameOperation
-    from erlab._provenance._records import ToolInput
 
     raw = xr.DataArray([1.0], name="scan")
     key = graph.add_source("scan", raw)
@@ -1680,17 +1675,18 @@ def test_worker_cannot_redirect_the_accepted_input(graph, redirect):
     )
     request = graph.tool_request("fit", refresh=True)
     operation = RenameOperation(name="renamed")
-    supplied = PreviewInput(
+    supplied = ToolInput(
+        "data",
+        Follow("scan", "source" if redirect == "role" else "displayed"),
         other if redirect == "revision" else key,
-        None,
         (operation,) if redirect == "selection" else (),
-        "source" if redirect == "role" else "displayed",
+        primary=True,
     )
     with pytest.raises(ValueError, match="operand"):
         graph.adopt_tool_preview(
             "fit",
             request=request,
-            inputs={"data": supplied},
+            tracked_inputs=(supplied,),
             operations=(operation,),
             execution=request.execution,
             preview=("wrong", raw.rename("renamed")),
@@ -1702,7 +1698,6 @@ def test_worker_cannot_redirect_the_accepted_input(graph, redirect):
 
 def test_request_does_not_expose_mutable_selection_parameters(graph):
     from erlab._provenance._operations import IselOperation
-    from erlab._provenance._records import ToolInput
 
     raw = xr.DataArray([1.0, 2.0, 3.0], dims="x")
     key = graph.add_source("scan", raw)
@@ -1723,7 +1718,6 @@ def test_request_does_not_expose_mutable_selection_parameters(graph):
 def test_restore_keeps_virtual_tool_input_without_a_window_or_reader(graph):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import RenameOperation
-    from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
 
     raw = xr.DataArray([1.0], name="scan")
@@ -1737,7 +1731,6 @@ def test_restore_keeps_virtual_tool_input_without_a_window_or_reader(graph):
     graph.adopt_tool_preview(
         "fit",
         request=graph.tool_request("fit", refresh=True),
-        inputs={},
         operations=(),
         execution=ExecutionSettings.capture(),
         preview=("accepted", raw * 3),
@@ -1761,7 +1754,6 @@ def test_restore_keeps_virtual_tool_input_without_a_window_or_reader(graph):
 
 def test_graph_replays_a_selected_preview_without_an_editor():
     from erlab._provenance._operations import IselOperation, RenameOperation
-    from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
 
     def unexpected(*args):
@@ -1774,7 +1766,6 @@ def test_graph_replays_a_selected_preview_without_an_editor():
     slot = ToolInput("data", Follow("scan"), key, steps, primary=True)
     graph.adopt_tool_preview(
         "editor",
-        inputs={},
         operations=(RenameOperation(name="preview"),),
         execution=ExecutionSettings(),
         preview=("accepted", raw[1:].rename("preview")),
@@ -1795,7 +1786,6 @@ def test_graph_replays_a_selected_preview_without_an_editor():
 def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph):
     from erlab._provenance import Pin
     from erlab._provenance._operations import RenameOperation
-    from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
 
     graph, path, load, reads = file_graph
@@ -1803,7 +1793,6 @@ def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph)
     for uid, binding in (("live", Follow("scan")), ("fixed", Pin(key))):
         graph.adopt_tool_preview(
             uid,
-            inputs={},
             operations=(RenameOperation(name="preview"),),
             execution=ExecutionSettings(),
             preview=(uid + "-accepted", graph.data(key).rename("preview")),
@@ -1831,9 +1820,88 @@ def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph)
     assert reads == [str(path)] * 3
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, closed):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    graph, path, load, reads = file_graph
+    jobs = []
+
+    def start(request, require_result):
+        assert require_result
+        jobs.append(request)
+        return False
+
+    graph._run_tool = start
+    key = graph.derive("scan", load)
+    graph.adopt_tool_preview(
+        "fit",
+        operations=(),
+        execution=ExecutionSettings.capture(),
+        preview=("accepted", graph.data(key) * 2),
+        tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),),
+        retain=True,
+        stale=False,
+    )
+    graph.derive("view", Recipe.bind(RenameOperation(name="view"), Follow("fit")))
+    if closed:
+        graph.remove_entry("scan")
+    previous = GraphDocument.capture(graph)
+    initial_ids = graph.revision_ids
+    assert graph.plan_update("view", command="reload").file_loads == (load,)
+
+    def reload(value):
+        scan = xr.DataArray([value, 2 * value])
+        scan.to_netcdf(path, engine="h5netcdf")
+        assert graph.reload("view") is None
+        assert GraphDocument.capture(graph) == previous
+        assert graph.revision_ids == initial_ids
+        (job,) = jobs
+        jobs.clear()
+        xr.testing.assert_identical(graph.request_data(job)["data"], scan)
+        return job, scan * 2
+
+    def publish(job, result):
+        graph.adopt_tool_preview(
+            "fit",
+            request=job,
+            operations=(),
+            execution=job.execution,
+            preview=("finished", result),
+            stale=False,
+            retain=True,
+        )
+
+    cancelled, _ = reload(2)
+    graph.abort_tool(cancelled)
+    assert GraphDocument.capture(graph) == previous
+    superseded, value = reload(3)
+    xr.DataArray([4, 8]).to_netcdf(path, engine="h5netcdf")
+    with pytest.raises(OSError, match="has changed"):
+        publish(superseded, value)
+    graph.abort_tool(superseded)
+    assert GraphDocument.capture(graph) == previous
+    job, result = reload(5)
+    publish(job, result)
+    assert not graph.is_stale("fit")
+    assert not graph.is_stale("view")
+    assert graph.current_revision("fit") == "finished"
+    used = graph.entry("fit").tracked_inputs[0]
+    if not closed:
+        assert graph.current_revision("scan") == used.revision_id
+    xr.testing.assert_identical(
+        graph.checkpoint_snapshot(used.revision_id), result // 2
+    )
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("view")), result.rename("view")
+    )
+    assert reads == [str(path)] * 4
+
+
 def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
     from erlab._provenance._operations import RenameOperation
-    from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
 
     jobs = []
@@ -1848,12 +1916,11 @@ def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
     raw = graph.add_source("scan", xr.DataArray(1))
     graph.adopt_tool_preview(
         "fit",
-        inputs={},
         operations=(),
         execution=ExecutionSettings(),
         preview=("accepted", xr.DataArray(3)),
         stale=False,
-        tracked_inputs=(ToolInput("data", Follow("scan"), raw),),
+        tracked_inputs=(ToolInput("data", Follow("scan"), raw, primary=True),),
     )
     for name in ("requested", "second", "other"):
         graph.derive(name, Recipe.bind(RenameOperation(name=name), Follow("fit")))
@@ -1871,7 +1938,6 @@ def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
     graph.adopt_tool_preview(
         "fit",
         request=request,
-        inputs={},
         operations=(),
         execution=request.execution,
         preview=("completed", xr.DataArray(6)),
@@ -1888,11 +1954,11 @@ def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
 
 def test_editor_tracks_an_input_before_its_first_run(graph):
     from erlab._provenance._operations import RenameOperation
-    from erlab._provenance._records import ToolInput
 
     raw = graph.add_source("source", xr.DataArray(1))
     graph.clear_tool_preview(
-        "editor", tracked_inputs=(ToolInput("data", Follow("source"), raw),)
+        "editor",
+        tracked_inputs=(ToolInput("data", Follow("source"), raw, primary=True),),
     )
     assert not graph.tool_result_revisions("editor")
     assert graph.followed_entries("editor") == {"source"}
@@ -1909,7 +1975,10 @@ def test_editor_tracks_an_input_before_its_first_run(graph):
     graph.adopt_checkpoint("source", "second", xr.DataArray(2))
     with pytest.raises(ValueError, match="request"):
         graph.clear_tool_preview(
-            "editor", tracked_inputs=(ToolInput("data", Follow("source"), "second"),)
+            "editor",
+            tracked_inputs=(
+                ToolInput("data", Follow("source"), "second", primary=True),
+            ),
         )
     assert graph.is_stale("editor")
     graph.clear_tool_preview(
@@ -2023,7 +2092,6 @@ def _change_conversion(steps):
 
 @pytest.mark.parametrize("action", ["edit", "submit", "publish", "clear"])
 def test_tool_edits_cannot_replace_operations(graph, action):
-    from erlab._provenance._graph import ToolOutput
     from erlab._provenance._operations import FillNaOperation, RenameOperation
     from erlab._provenance._settings import ExecutionSettings
 
@@ -2043,14 +2111,13 @@ def test_tool_edits_cannot_replace_operations(graph, action):
             graph.submit_tool_output(
                 "result",
                 binding,
-                ToolOutput((RenameOperation(name="wrong"),)),
+                (RenameOperation(name="wrong"),),
                 replace_existing=True,
             )
     elif action == "publish":
         with pytest.raises(ValueError, match="calculation"):
             graph.adopt_tool_preview(
                 "result",
-                inputs={},
                 operations=(),
                 execution=ExecutionSettings(),
                 preview=("unrelated", xr.DataArray([5.0])),
@@ -2064,7 +2131,6 @@ def test_tool_edits_cannot_replace_operations(graph, action):
 
 
 def test_grid_edit_keeps_the_recorded_order_of_angle_calibration(graph):
-    from erlab._provenance._graph import ToolOutput
     from erlab._provenance._kspace_conversion import (
         KspaceConversionEdit,
         stamp_kspace_conversion_groups,
@@ -2079,7 +2145,7 @@ def test_grid_edit_keeps_the_recorded_order_of_angle_calibration(graph):
     steps = stamp_kspace_conversion_groups((normal, xi, convert))
     graph.add_source("editor", scan)
     binding = graph.tool_output("editor", "converted")
-    graph.submit_tool_output("view", binding, ToolOutput(steps))
+    graph.submit_tool_output("view", binding, steps)
     edited = _conversion(scan, dx=0.03)
     graph.update_tool_output(
         binding, KspaceConversionEdit.capture(edited, fields=("resolution",))
@@ -2109,7 +2175,6 @@ def test_grid_edit_keeps_the_recorded_order_of_angle_calibration(graph):
 def test_conversion_undo_restores_the_exact_normal_and_scale(
     graph, fields, angle, offset
 ):
-    from erlab._provenance._graph import ToolOutput
     from erlab._provenance._kspace_conversion import (
         KspaceConversionEdit,
         stamp_kspace_conversion_groups,
@@ -2125,7 +2190,7 @@ def test_conversion_undo_restores_the_exact_normal_and_scale(
 
     graph.add_source("editor", scan)
     link = graph.tool_output("editor", "converted")
-    graph.submit_tool_output("view", link, ToolOutput(calibration(1.5, 1.12)))
+    graph.submit_tool_output("view", link, calibration(1.5, 1.12))
     before = graph.data(graph.current_revision("view"))
     edit = KspaceConversionEdit.capture(calibration(angle, 1.25), fields=fields)
     changes = graph.update_tool_output(link, edit)
@@ -2162,14 +2227,13 @@ def test_edit_one_momentum_axis_preserves_automatic_sampling():
 
 
 def test_conversion_edit_cannot_inject_an_unrelated_step(graph):
-    from erlab._provenance._graph import ToolOutput
     from erlab._provenance._kspace_conversion import KspaceConversionEdit
     from erlab._provenance._operations import RenameOperation
 
     scan = _angle_scan()
     graph.add_source("editor", scan)
     binding = graph.tool_output("editor", "converted")
-    graph.submit_tool_output("result", binding, ToolOutput(_conversion(scan)))
+    graph.submit_tool_output("result", binding, _conversion(scan))
     before = graph.entry("result")
     edit = KspaceConversionEdit({"kspace_work_function": RenameOperation(name="wrong")})
     with pytest.raises(ValueError, match="conversion"):
@@ -2179,7 +2243,6 @@ def test_conversion_edit_cannot_inject_an_unrelated_step(graph):
 
 
 def test_output_history_targets_only_the_original_links(graph):
-    from erlab._provenance._graph import ToolOutput
     from erlab._provenance._kspace_conversion import KspaceConversionEdit
     from erlab._provenance._operations import RenameOperation
 
@@ -2187,14 +2250,14 @@ def test_output_history_targets_only_the_original_links(graph):
     graph.add_source("editor", scan)
     link = graph.tool_output("editor", "converted")
     for key in ("old", "detached", "closed"):
-        graph.submit_tool_output(key, link, ToolOutput(_conversion(scan)))
+        graph.submit_tool_output(key, link, _conversion(scan))
     graph.replace("old", Recipe.bind(RenameOperation(name="view"), Follow("old")))
     changes = graph.update_tool_output(
         link, _change_conversion(_conversion(scan, 4.2, hv=62.0))
     )
     graph.remove_entry("closed")
     graph.adopt_checkpoint("detached", "unrelated", scan)
-    graph.submit_tool_output("new", link, ToolOutput(_conversion(scan, 4.2, hv=62.0)))
+    graph.submit_tool_output("new", link, _conversion(scan, 4.2, hv=62.0))
     # Leave a separate, pending resolution edit on both remaining conversions.
     graph.update_tool_output(
         link,
@@ -2222,13 +2285,12 @@ def test_output_history_targets_only_the_original_links(graph):
 
 @pytest.mark.parametrize("independent", [4.5, 4.2, 4.7])
 def test_undo_preserves_a_later_change_to_one_of_two_settings(graph, independent):
-    from erlab._provenance._graph import ToolOutput
     from erlab._provenance._kspace_conversion import KspaceConversionEdit
 
     scan = _angle_scan()
     graph.add_source("editor", scan)
     link = graph.tool_output("editor", "converted")
-    graph.submit_tool_output("cut", link, ToolOutput(_conversion(scan)))
+    graph.submit_tool_output("cut", link, _conversion(scan))
     changes = graph.update_tool_output(
         link, _change_conversion(_conversion(scan, 4.2, hv=62.0))
     )
@@ -2283,7 +2345,6 @@ def test_reverting_output_edit_preserves_pending_execution_settings(graph):
 
 
 def test_reverting_a_tool_edit_cancels_only_obsolete_auto_work():
-    from erlab._provenance._graph import ToolOutput
 
     callbacks = []
     graph = ProvenanceGraph(schedule_auto=callbacks.append)
@@ -2293,7 +2354,7 @@ def test_reverting_a_tool_edit_cancels_only_obsolete_auto_work():
     original = _conversion(raw)
     changed = _change_conversion(_conversion(raw, 4.1))
     for name in ("left", "right"):
-        graph.submit_tool_output(name, binding, ToolOutput(original))
+        graph.submit_tool_output(name, binding, original)
     key = graph.derive(
         "sum", Recipe.bind(Add(), Follow("left"), other=Follow("right")), auto=True
     )
@@ -2976,7 +3037,6 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
 def test_pending_tool_setup_keeps_displayed_group_and_next_input(
     graph, accepted, pending
 ):
-    from erlab._provenance._graph import ToolOutput
 
     scan = _angle_scan()
     groups = {
@@ -2986,7 +3046,7 @@ def test_pending_tool_setup_keeps_displayed_group_and_next_input(
     }
     graph.add_source("editor", scan)
     binding = graph.tool_output("editor", "converted")
-    graph.submit_tool_output("cut", binding, ToolOutput(groups[accepted]))
+    graph.submit_tool_output("cut", binding, groups[accepted])
     result = graph.current_revision("cut")
     ids = graph.operation_group("cut", result)
     assert len(ids) == accepted
@@ -4094,7 +4154,6 @@ def test_file_backed_checkpoint_releases_source_after_last_owner(tmp_path):
 def _check_tool_operations():
     """Run the named selections and both forms of setting edit without Qt."""
     import erlab
-    from erlab._provenance._graph import ToolOutput
     from erlab._provenance._kspace_conversion import KspaceConversionEdit
     from erlab._provenance._operations import (
         DenoiseOperation,
@@ -4166,7 +4225,7 @@ def _check_tool_operations():
     )
 
     binding = graph.tool_output("scan", "converted")
-    graph.submit_tool_output("converted", binding, ToolOutput(_conversion(scan, 4.1)))
+    graph.submit_tool_output("converted", binding, _conversion(scan, 4.1))
     graph.update_tool_output(
         binding,
         KspaceConversionEdit.capture(
@@ -4821,18 +4880,21 @@ def test_historical_edit_keeps_the_closed_inputs_last_revision_for_refresh(graph
 
 
 def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
-    from erlab._provenance._graph import PreviewInput
     from erlab._provenance._operations import FillNaOperation, TransposeOperation
     from erlab._provenance._settings import ExecutionSettings
 
     raw = xr.DataArray([[np.nan, 1.0]], dims=("x", "y"))
     source = graph.add_source("raw", raw)
     transpose = TransposeOperation(dims=("y", "x"))
+    graph.clear_tool_preview(
+        "editor",
+        tracked_inputs=(ToolInput("data", Follow("raw"), source, primary=True),),
+    )
 
     def accept(key, value):
         graph.adopt_tool_preview(
             "editor",
-            inputs={"data": PreviewInput(source, None)},
+            request=graph.tool_request("editor", refresh=True),
             operations=(FillNaOperation(value=value),),
             execution=ExecutionSettings.capture(),
             preview=(key, raw.fillna(value)),
@@ -4856,13 +4918,12 @@ def test_tool_output_replays_each_accepted_preview_after_editor_closes(graph):
 
 def test_pending_tool_steps_survive_restore_and_revert(graph):
     from erlab._provenance._document import GraphDocument
-    from erlab._provenance._graph import ToolOutput
 
     raw = _angle_scan()
     graph.add_source("tool", raw)
     binding = graph.tool_output("tool", "converted")
     original = _conversion(raw)
-    graph.submit_tool_output("result", binding, ToolOutput(original))
+    graph.submit_tool_output("result", binding, original)
     output = graph.current_revision("result")
     steps = _conversion(raw, 4.1)
     graph.update_tool_output(binding, _change_conversion(steps))
@@ -4905,7 +4966,6 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
     from erlab._provenance import Pin
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch
-    from erlab._provenance._graph import ToolOutput
     from erlab._provenance._operations import ConcatOperation, IselOperation
 
     raw = _angle_scan()
@@ -4916,8 +4976,8 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
     pin = graph.add_source("reference", reference)
     view = graph.tool_output("editor", "converted")
     with pytest.raises(ValueError, match="complete group"):
-        ToolOutput(original[:1])
-    graph.submit_tool_output("result", view, ToolOutput(original))
+        graph.submit_tool_output("result", view, original[:1])
+    graph.submit_tool_output("result", view, original)
     assert not graph.is_stale("result")
     with xr.set_options(keep_attrs=True):
         graph.replace(
@@ -4997,7 +5057,6 @@ def test_deleting_tool_step_does_not_transfer_ownership_to_next_step(graph, grou
 
 
 def test_tool_output_reapplies_accepted_inputs_without_refresh():
-    from erlab._provenance._graph import PreviewInput, ToolOutput
     from erlab._provenance._operations import ConcatOperation, IselOperation
 
     def unexpected(*args):
@@ -5005,18 +5064,41 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
 
     graph = ProvenanceGraph(plan_checkpoint=unexpected)
     data = xr.DataArray(np.arange(6), dims="x")
-    graph.add_source("editor", data)
+    from erlab._provenance import Pin
+    from erlab._provenance._settings import ExecutionSettings
+
+    raw = graph.add_source("scan", data)
+    graph.adopt_checkpoint("target", "second", data + 1)
+    graph.adopt_tool_preview(
+        "editor",
+        operations=(),
+        execution=ExecutionSettings.capture(),
+        preview=("first", data),
+        stale=False,
+        tracked_inputs=(
+            ToolInput("data", Follow("scan"), raw, primary=True),
+            ToolInput(
+                "reference",
+                Pin("third"),
+                "third",
+                views=(("compare", "other_1"),),
+                fixed_role="source",
+            ),
+            ToolInput(
+                "target", Follow("target"), "second", views=(("compare", "other_0"),)
+            ),
+        ),
+        captured_inputs={"third": data + 2},
+    )
     with pytest.raises(TypeError, match="calculation"):
         graph.reapply("editor")
     view = graph.tool_output("editor", "compare")
     operation = ConcatOperation(dim="scan", input_count=3)
-    targets = {
-        "other_1": PreviewInput("third", data + 2, role="source"),
-        "other_0": PreviewInput("second", data + 1),
-    }
     with pytest.raises(ValueError, match="slots"):
-        graph.submit_tool_output("result", view, ToolOutput((operation,)))
-    graph.submit_tool_output("result", view, ToolOutput((operation,), targets))
+        graph.submit_tool_output(
+            "result", graph.tool_output("editor", "undeclared"), (operation,)
+        )
+    graph.submit_tool_output("result", view, (operation,))
     result = graph.current_revision("result")
     assert graph.reapply("result") == result
     graph.replace(
@@ -5038,13 +5120,13 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
     joined = graph.revision(graph.revision(displayed).producer.inputs[0][1]).producer
     assert joined.inputs[1:] == (("other_0", "second"), ("other_1", "third"))
     assert joined.origin("other_1").role == "source"
+    graph.adopt_checkpoint("target", "new", data + 20)
     graph.adopt_tool_preview(
         "editor",
-        inputs={},
+        request=graph.tool_request("editor", refresh=True),
         operations=(),
         execution=joined.execution,
         preview=("next", data + 10),
-        targets={"compare": {**targets, "other_0": PreviewInput("new", data + 20)}},
         stale=False,
     )
     expected = xr.concat([data + 10, data + 20, data + 2], dim="run")
@@ -5055,46 +5137,57 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
 
 
 def test_tool_result_and_changed_targets_publish_together():
-    from erlab._provenance._graph import PreviewInput, ToolOutput
     from erlab._provenance._operations import ConcatOperation, FillNaOperation
     from erlab._provenance._settings import ExecutionSettings
 
-    observed = {}
-
-    def observe(uid):
-        observed[uid] = (graph.current_revision("editor"), graph.next_inputs(uid))
-
-    graph = ProvenanceGraph(source_state_changed=observe)
+    graph = ProvenanceGraph()
     data = xr.DataArray([np.nan, 1.0], dims="x")
     compare = ConcatOperation(dim="run", input_count=2)
+    graph.adopt_checkpoint("raw", "first-raw", data)
     # Both views compare the accepted result with the very same raw operand.
-    output = ToolOutput((compare,), {"other_0": None})
+    scan = ToolInput(
+        "scan",
+        Follow("raw", "source"),
+        "first-raw",
+        primary=True,
+        views=(("one", "other_0"), ("two", "other_0")),
+    )
+    graph.clear_tool_preview("editor", tracked_inputs=(scan,))
 
-    def accept(key, raw, targets):
+    def accept(key, raw, **options):
         graph.adopt_tool_preview(
             "editor",
-            inputs={"data": PreviewInput(key + "-raw", raw, role="source")},
+            request=graph.tool_request("editor", refresh=True),
             operations=(FillNaOperation(value=0),),
             execution=ExecutionSettings.capture(),
             preview=(key, raw.fillna(0)),
-            targets=targets,
             stale=False,
+            **options,
         )
 
-    accept("first", data, {})
+    accept("first", data)
     for name in ("one", "two"):
-        graph.submit_tool_output(name, graph.tool_output("editor", name), output)
+        graph.submit_tool_output(name, graph.tool_output("editor", name), (compare,))
+    graph.adopt_checkpoint("raw", "next-raw", data + 10)
     before = graph.workspace_version
     revisions = graph.revision_ids
-    with pytest.raises(ValueError, match="slots"):
-        accept("invalid", data + 10, {"one": output.targets, "two": {}})
-    assert not observed
+    with pytest.raises(ValueError, match="operand"):
+        accept("invalid", data + 10, tracked_inputs=(scan,))
     assert graph.revision_ids == revisions
     assert graph.workspace_version == before
     assert graph.current_revision("editor") == "first"
-    assert graph.next_inputs("one") == (("data", "first"), ("other_0", "first-raw"))
+    assert graph.next_inputs("one") == (
+        ("data", Follow("editor", view_id="one")),
+        ("other_0", "first-raw"),
+    )
 
-    accept("next", data + 10, {"one": output.targets, "two": output.targets})
+    observed = {}
+
+    def observe():
+        for name in ("one", "two"):
+            observed[name] = (graph.current_revision("editor"), graph.next_inputs(name))
+
+    accept("next", data + 10, on_commit=observe)
     assert graph.workspace_version[0] == before[0] + 1
     for name in ("one", "two"):
         assert observed[name] == ("next", (("data", "next"), ("other_0", "next-raw")))
@@ -5105,7 +5198,6 @@ def test_tool_result_and_changed_targets_publish_together():
 
 
 def test_accepted_tool_uses_one_selection_for_all_results(graph):
-    from erlab._provenance._graph import PreviewInput
     from erlab._provenance._operations import ConcatOperation, IselOperation
     from erlab._provenance._settings import ExecutionSettings
 
@@ -5117,10 +5209,12 @@ def test_accepted_tool_uses_one_selection_for_all_results(graph):
     table = xr.concat([data[1:], data[1:]], dim="run")
     graph.adopt_tool_preview(
         "editor",
-        inputs={
-            "other_0": PreviewInput(reference, None, role="source"),
-            "data": PreviewInput(raw, None, (selected,), role="source"),
-        },
+        tracked_inputs=(
+            ToolInput("reference", Follow("reference", "source"), reference),
+            ToolInput(
+                "data", Follow("source", "source"), raw, (selected,), primary=True
+            ),
+        ),
         operations=(operation,),
         execution=ExecutionSettings.capture(),
         preview=("one", table),
@@ -5142,7 +5236,6 @@ def test_accepted_tool_uses_one_selection_for_all_results(graph):
 
 
 def test_tool_checkpoints_reject_unverified_calculations(graph):
-    from erlab._provenance._graph import PreviewInput
     from erlab._provenance._operations import FillNaOperation, ScriptCodeOperation
     from erlab._provenance._settings import ExecutionSettings
 
@@ -5154,17 +5247,16 @@ def test_tool_checkpoints_reject_unverified_calculations(graph):
     with pytest.raises(ValueError, match="script"):
         graph.adopt_tool_preview(
             "editor",
-            inputs={"data": PreviewInput(source, None)},
+            tracked_inputs=(ToolInput("data", Follow("scan"), source, primary=True),),
             operations=(program,),
             execution=ExecutionSettings(),
             preview=("scaled", scan * 2),
             stale=False,
         )
-    with pytest.raises(ValueError, match="inputs"):
+    with pytest.raises(ValueError, match="operands"):
         graph.adopt_tool_preview(
             "editor",
-            inputs={"data": PreviewInput(source, None)},
-            operations=(),
+            operations=(FillNaOperation(value=0),),
             execution=ExecutionSettings(),
             preview=("first", scan),
             stale=False,
@@ -5172,7 +5264,6 @@ def test_tool_checkpoints_reject_unverified_calculations(graph):
     with pytest.raises(ValueError, match="checkpoints"):
         graph.adopt_tool_preview(
             "editor",
-            inputs={},
             operations=(),
             execution=ExecutionSettings(),
             preview=("first", scan),
@@ -5186,7 +5277,6 @@ def test_tool_checkpoints_reject_unverified_calculations(graph):
 def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch
-    from erlab._provenance._graph import PreviewInput
     from erlab._provenance._model import _SourceViewOperation
     from erlab._provenance._operations import FillNaOperation
     from erlab._provenance._settings import ExecutionSettings
@@ -5195,10 +5285,15 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     source = graph.add_source("scan", scan)
     view = _SourceViewOperation(source_kind="full_data")
 
+    graph.clear_tool_preview(
+        "editor",
+        tracked_inputs=(ToolInput("data", Follow("scan"), source, primary=True),),
+    )
+
     def accept(editor, value):
         graph.adopt_tool_preview(
             editor,
-            inputs={"data": PreviewInput(source, None)},
+            request=graph.tool_request(editor, refresh=True),
             operations=(FillNaOperation(value=value),),
             execution=ExecutionSettings.capture(),
             preview=(f"first{value}", scan.fillna(value)),
@@ -5220,7 +5315,7 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     accept("copy", 2)
     assert graph.next_inputs("result") == (("data", "other2"),)
     assert not graph.is_stale("window")
-    graph.clear_tool_preview("copy")
+    graph.clear_tool_preview("copy", request=graph.tool_request("copy", refresh=False))
     with pytest.raises(ValueError, match="no result"):
         graph.refresh("result")
     xr.testing.assert_identical(
@@ -5263,7 +5358,9 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     xr.testing.assert_identical(
         restored.data(restored.refresh("window")), scan.fillna(-1)
     )
-    graph.clear_tool_preview("editor")
+    graph.clear_tool_preview(
+        "editor", request=graph.tool_request("editor", refresh=False)
+    )
     restored = restore()
     with pytest.raises(ValueError, match="no result"):
         restored.refresh("window")

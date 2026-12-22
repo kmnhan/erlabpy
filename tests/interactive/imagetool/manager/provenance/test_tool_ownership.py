@@ -72,6 +72,8 @@ def test_all_builtin_calculations_have_a_workflow():
 @pytest.fixture(params=list(_OUTPUTS), ids=lambda cls: cls.__name__)
 def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
     cls = request.param
+    if cls in (GoldTool, Fit2DTool):
+        request.getfixturevalue("_collect_qt_cycles_before_refit")
     if cls is KspaceTool:
         data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
     elif cls is GoldTool:
@@ -1189,9 +1191,113 @@ def _fit_rows(manager, qtbot, scan, source):
     return editor, output
 
 
+@pytest.mark.parametrize("finish", ["complete", "cancel", "changed_file", "script"])
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_reload_defers_source_until_fit_acceptance(
+    manager_context, qtbot, monkeypatch, tmp_path, finish
+):
+    from erlab._provenance._model import FileDataSelection
+    from erlab.interactive._fit1d import _FitWorker
+    from tests.interactive.imagetool.manager.helpers import show_legacy_script_result
+
+    x = np.linspace(-1, 1, 21)
+    scan = xr.DataArray(
+        [1 + x, 2 + x, 3 + x], coords={"y": [1, 2, 3], "x": x}, name="scan"
+    )
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        source = manager.add_imagetool(
+            itool(
+                scan,
+                manager=False,
+                execute=False,
+                file_path=path,
+                load_func=(
+                    xr.load_dataarray,
+                    {"engine": "h5netcdf"},
+                    FileDataSelection(kind="dataarray"),
+                ),
+            ),
+            show=False,
+        )
+        if finish == "script":
+            source = show_legacy_script_result(
+                manager,
+                scan,
+                (source,),
+                operation_label="Copy",
+                operation_code="derived = data_0.copy()",
+            )
+        editor, output = _fit_rows(manager, qtbot, scan, source)
+        root = manager._node_for_target(source)
+        tool = manager.get_childtool(editor)
+        tool.refit_on_source_update_check.setChecked(True)
+        graph = manager._operations.graph
+        before = {uid: graph.entry(uid) for uid in (root.uid, editor, output)}
+        accepted = graph.tool_report(editor)
+        errors = []
+        monkeypatch.setattr(
+            tool, "_show_error", lambda *args, **kw: errors.append(args)
+        )
+        monkeypatch.setattr(
+            erlab.interactive.utils.MessageDialog,
+            "critical",
+            lambda *args, **kw: errors.append(args),
+        )
+        if finish != "script":
+            _reject_manager_input_resolution(monkeypatch, manager)
+        gate = threading.Event()
+        run = _FitWorker._run_fit
+
+        def wait(worker):
+            gate.wait(15)
+            run(worker)
+
+        monkeypatch.setattr(_FitWorker, "_run_fit", wait)
+        (scan * 2).to_netcdf(path, engine="h5netcdf")
+        try:
+            assert not manager._node_for_target(editor).reload_source_data()
+            assert not errors
+            assert tool._source_refresh_deferred
+            assert not manager._extensions.execution._replay_source_captures
+            assert {uid: graph.entry(uid) for uid in before} == before
+            xr.testing.assert_identical(root.current_public_data(), scan)
+            if finish == "cancel":
+                tool.cancel_fit_button.click()
+            elif finish == "changed_file":
+                (scan * 3).to_netcdf(path, engine="h5netcdf")
+        finally:
+            gate.set()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=15000)
+        controller = manager._workspace_controller
+        controller._drain_workspace_deferred_events()
+        assert bool(errors) == (finish == "changed_file"), errors
+        if finish in ("complete", "script"):
+            assert graph.entry(editor).tracked_inputs[
+                0
+            ].revision_id == graph.current_revision(root.uid)
+            assert graph.current_revision(editor) != before[editor].revision_id
+            assert graph.is_stale(output)
+        else:
+            assert {uid: graph.entry(uid) for uid in before} == before
+            xr.testing.assert_identical(graph.tool_report(editor), accepted)
+        assert not graph.is_stale(editor)
+        expected = scan * 2 if finish in ("complete", "script") else scan
+        xr.testing.assert_identical(root.current_public_data(), expected)
+        xr.testing.assert_identical(tool.tool_data, expected)
+        saved = tmp_path / "reload.itws"
+        controller.saving._save_workspace_document(saved)
+        assert controller.loading._load_workspace_file(
+            saved, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        xr.testing.assert_identical(manager.get_childtool(editor).tool_data, expected)
+
+
 @pytest.mark.parametrize(
     "finish", ["complete", "cancel", "failure", "superseded", "report_error"]
 )
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 def test_save_during_sequence_uses_one_completed_fit(
     manager_context, qtbot, monkeypatch, tmp_path, finish
 ):
@@ -1291,6 +1397,7 @@ def test_save_during_sequence_uses_one_completed_fit(
         check(original)
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 def test_duplicate_derived_fit_keeps_executable_rows(
     manager_context, qtbot, tmp_path, monkeypatch
 ):
@@ -1483,6 +1590,7 @@ def test_refresh_nested_fit_from_graph(calculation, qtbot, tmp_path, monkeypatch
     _check_export(manager, monkeypatch, follower, actual)
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 @pytest.mark.parametrize("follow", [True, False])
 def test_gold_correction_owns_the_sample_binding(
     manager_context, qtbot, monkeypatch, tmp_path, gold, follow
@@ -1502,6 +1610,11 @@ def test_gold_correction_owns_the_sample_binding(
         )
         editor = manager.add_childtool(
             tool, script_inputs={"data": 0, "data_corr": 1}, show=False
+        )
+        monkeypatch.setattr(
+            GoldTool,
+            "_graph_output_inputs",
+            lambda *_: pytest.fail("The graph already owns the correction target"),
         )
         tool.params_poly.widgets["Degree"].setValue(2)
         tool.params_edge.widgets["# CPU"].setValue(1)
@@ -1814,6 +1927,7 @@ def test_accept_fit_without_image_output(manager_context, qtbot, tmp_path, gold,
 
 @pytest.mark.parametrize("finish", ["cancel", "complete", "supersede"])
 @pytest.mark.parametrize("rows", [False, True], ids=["fit1d", "fit2d"])
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 def test_repeated_fit_publishes_one_result(
     manager_context, qtbot, monkeypatch, tmp_path, rows, finish
 ):

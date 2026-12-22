@@ -1635,8 +1635,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             ),
         )
 
-    _output_targets = frozenset({"data_corr"})
-
     def _graph_output_inputs(self, output_id: str) -> Mapping[str, str]:
         self._image_output_definition(output_id)
         if output_id == self.Output.CORRECTED and self.data_corr is not None:

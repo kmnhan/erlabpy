@@ -1654,8 +1654,6 @@ class _LineageController:
 
     def _reload_target_for_child(self, uid: str) -> int | str | None:
         if self._manager._operations.graph.owns_inputs(uid):
-            if self._manager._operations.reload_problem(uid) is not None:
-                return None
             return uid
         boundary = self._reload_boundary_for_child(uid)
         if boundary is None:

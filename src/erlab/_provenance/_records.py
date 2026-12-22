@@ -468,11 +468,32 @@ class ToolInput:
     revision_id: str
     selection: tuple[ToolProvenanceOperation, ...] = ()
     primary: bool = False
-    # A target is consumed by an output operation, never by the reference fit.
-    target: bool = False
+    # Each pair identifies the view and operand that consume this scan.
+    views: tuple[tuple[str, str], ...] = ()
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("An input needs a name")
+        check_id(self.revision_id)
+        if isinstance(self.source, Follow):
+            if self.source.tool_output_id is not None or self.fixed_role != "displayed":
+                raise ValueError("A followed tool input needs a single source role")
+        elif self.source.revision_id != self.revision_id:
+            raise ValueError("A fixed tool input needs its recorded revision")
+        if self.fixed_role not in ("source", "displayed"):
+            raise ValueError("Unknown tool input role")
+        for view, slot in self.views:
+            check_output_id(view)
+            if not slot.isidentifier() or slot == "data" or keyword.iskeyword(slot):
+                raise ValueError("Expected an additional output slot")
+
+    @property
+    def target(self) -> bool:
+        """A separate target affects only its views, never the reference fit."""
+        return not self.primary and bool(self.views)
 
     @property
     def role(self) -> ScriptInputDataRole:

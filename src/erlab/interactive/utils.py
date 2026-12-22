@@ -4758,8 +4758,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return steps that track editor settings, or None for a fixed view."""
         return None
 
-    _output_targets: typing.ClassVar[frozenset[str]] = frozenset()
-
     def _graph_output_inputs(self, output_id: str) -> Mapping[str, str]:
         """Map additional operation inputs to the editor's named input arrays."""
         return {}
@@ -5603,10 +5601,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             ):
                 raise ValueError("Invalid managed calculation request")
             refreshed_inputs: tuple[ScriptInput, ...] = ()
-            inputs = {
-                operand.name: attached.graph.read_operand(operand)
-                for operand in request.inputs
-            }
+            inputs = attached.graph.request_data(request)
             expected_names = set(inputs)
         else:
             if attached is not None:

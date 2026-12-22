@@ -1095,7 +1095,9 @@ class _ExtensionExecutionController(QtCore.QObject):
         )
 
     @contextlib.contextmanager
-    def capture_replay_sources(self) -> Iterator[_ReplaySourceCapture]:
+    def capture_replay_sources(
+        self, staged: _ReplaySourceCapture | None = None
+    ) -> Iterator[_ReplaySourceCapture]:
         """Capture synchronous replay sources until final Manager publication.
 
         The caller must call :meth:`_ReplaySourceCapture.publish` only after it
@@ -1103,7 +1105,11 @@ class _ExtensionExecutionController(QtCore.QObject):
         discards the staged sources. A successful nested capture merges into its
         parent so only the outer publication changes workspace state.
         """
-        capture = _ReplaySourceCapture(publication_checker=self._check_replay_capture)
+        # A graph update can pause for a fit. Keep the capture off the stack
+        # during that time so unrelated UI actions cannot join the update.
+        capture = staged or _ReplaySourceCapture(
+            publication_checker=self._check_replay_capture
+        )
         self._replay_source_captures.append(capture)
         completed = False
         try:

@@ -1,7 +1,6 @@
 import collections
 import contextlib
 import functools
-import gc
 import io
 import json
 import os
@@ -22,7 +21,7 @@ import pytest
 import scipy.interpolate
 import xarray as xr
 import xarray_lmfit
-from qtpy import PYSIDE6, QtCore, QtWidgets
+from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive._fit2d as fit2d_module
@@ -40,21 +39,6 @@ from erlab.interactive._code_trust._payloads import store_code_payload_entries
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
 from tests._qt_helpers import signal_receiver_count
-
-
-@pytest.fixture
-def _collect_qt_cycles_before_refit() -> None:
-    if not PYSIDE6:
-        return
-
-    # Release Qt cycles left by earlier tests before a fit worker can collect them.
-    app = QtWidgets.QApplication.instance()
-    deferred_delete = QtCore.QEvent.Type.DeferredDelete.value
-    if app is not None:
-        app.sendPostedEvents(None, deferred_delete)
-    gc.collect()
-    if app is not None:
-        app.sendPostedEvents(None, deferred_delete)
 
 
 def _exec_generated_code(code: str, **namespace_items: object) -> dict[str, object]:

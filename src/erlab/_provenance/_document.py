@@ -604,7 +604,7 @@ class _ToolOperand(_Record):
     revision_id: _Id
     selection: tuple[_Operation, ...] = ()
     primary: bool = False
-    target: bool = False
+    views: tuple[tuple[_Id, str], ...] = ()
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
@@ -625,7 +625,7 @@ class _ToolOperand(_Record):
             revision_id=item.revision_id,
             selection=copy.deepcopy(item.selection),
             primary=item.primary,
-            target=item.target,
+            views=item.views,
             fixed_role=item.fixed_role,
             label=item.label,
             source_kind=item.source_kind,
@@ -1076,7 +1076,7 @@ class GraphDocument(_Record):
                         revision(item.revision_id),
                         copy.deepcopy(item.selection),
                         item.primary,
-                        item.target,
+                        item.views,
                         item.fixed_role,
                         item.label,
                         item.source_kind,

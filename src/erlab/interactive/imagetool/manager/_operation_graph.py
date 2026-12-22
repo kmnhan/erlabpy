@@ -42,8 +42,6 @@ from erlab._provenance._graph import (
     CapturedCheckpoint,
     CheckpointStep,
     EvaluatedPreview,
-    PreviewInput,
-    ToolOutput,
     notify_after_commit,
     recorded_group,
     tool_operands,
@@ -206,7 +204,7 @@ class _ManagedOperations:
         self._placements: dict[str, _Placement] = {}
         self._installing: set[str] = set()
         self._pending_checkpoints: dict[
-            str, Callable[[ExitStack, str], ToolProvenanceSpec | None]
+            str, Callable[[ExitStack, str, ExitStack], ToolProvenanceSpec | None]
         ] = {}
 
     def _schedule_auto(self, callback: Callable[[], None]) -> None:
@@ -401,6 +399,86 @@ class _ManagedOperations:
             if self.graph.owns_inputs(node.uid) and self.graph.is_stale(node.uid):
                 node._set_source_state("stale")
 
+    def _attach_tool_inputs(
+        self,
+        node: _ManagedWindowNode,
+        tool: erlab.interactive.utils.ToolWindow,
+        rollback: ExitStack,
+    ) -> tuple[ToolInput, ...]:
+        """Read a tool's declarations once on admission to the native graph."""
+        views: dict[str, list[tuple[str, str]]] = {}
+        for view in tool._image_output_definitions():
+            for slot, name in tool._graph_output_inputs(view).items():
+                views.setdefault(name, []).append((view, slot))
+        tracked = []
+        for item in tool.script_inputs:
+            key = item.revision_id
+            if key is None or not (
+                self.graph.has_revision(key) or self.revisions.has_data(key)
+            ):
+                # A released standalone tool may only have the selected
+                # array. Keep the value it actually used as a fixed operand.
+                slot = tool._persistence_input_item_keys()[item.name]
+                value = tool._persistence_data_items()[slot]
+                key = self.revisions.add(
+                    value, source_owner_uid=node.uid, graph_owned=True
+                )
+                rollback.callback(self.revisions.discard_unpublished, key)
+                tracked.append(
+                    ToolInput(
+                        item.name,
+                        Pin(key),
+                        key,
+                        primary=item.name == tool.primary_input,
+                        views=tuple(views.pop(item.name, ())),
+                        fixed_role=item.data_role,
+                        label=item.label,
+                    )
+                )
+                continue
+            source: Binding = Pin(key)
+            if item.follow_source and item.node_uid is not None:
+                parent = self.manager._tool_graph.nodes.get(item.node_uid)
+                if parent is not None and item.node_uid not in self.graph:
+                    self._observe_source(parent, rollback)
+                if self.graph.has_source(item.node_uid):
+                    source = Follow(item.node_uid, item.data_role)
+                elif (record := self.revisions.get(key)) is not None:
+                    spec = record.provenance_spec
+                    if (
+                        spec is not None
+                        and spec.kind == "file"
+                        and not spec.steps
+                        and (load := self.legacy_file_origin(spec)) is not None
+                    ):
+                        source = EarlierStep(key, PendingRecipe(load))
+            transform = item.parsed_source_spec()
+            kind = None if transform is None else transform.kind
+            if kind == "script" or kind == "file":
+                raise ValueError("A tool input requires a live selection")
+            tracked.append(
+                ToolInput(
+                    item.name,
+                    source,
+                    key,
+                    () if transform is None else transform.operations,
+                    primary=item.name == tool.primary_input,
+                    views=tuple(views.pop(item.name, ())),
+                    fixed_role=item.data_role
+                    if not isinstance(source, Follow)
+                    else "displayed",
+                    label=item.label,
+                    source_kind=kind,
+                )
+            )
+        for name, view_slots in views.items():
+            # A standalone editor can have a separate target with no live owner.
+            value = tool._persistence_data_items()[name]
+            key = self.revisions.add(value, source_owner_uid=node.uid, graph_owned=True)
+            rollback.callback(self.revisions.discard_unpublished, key)
+            tracked.append(ToolInput(name, Pin(key), key, views=tuple(view_slots)))
+        return tuple(tracked)
+
     def accept_tool_result(
         self,
         node: _ManagedWindowNode,
@@ -415,79 +493,23 @@ class _ManagedOperations:
             return
         outputs = {}
         labels: _InputLabels = ()
-        with ExitStack() as rollback, ExitStack() as views:
+        with ExitStack() as rollback:
             if request is None and self.graph.owns_inputs(node.uid):
                 request = self.graph.tool_request(node.uid, refresh=False)
-            tracked = [] if request is None else list(request.inputs)
-            for item in tool.script_inputs if request is None else ():
-                key = item.revision_id
-                if key is None or not (
-                    self.graph.has_revision(key) or self.revisions.has_data(key)
-                ):
-                    # A released standalone tool may only have the selected
-                    # array. Keep the value it actually used as a fixed operand.
-                    slot = tool._persistence_input_item_keys()[item.name]
-                    value = tool._persistence_data_items()[slot]
-                    key = self.revisions.add(
-                        value, source_owner_uid=node.uid, graph_owned=True
-                    )
-                    rollback.callback(self.revisions.discard_unpublished, key)
-                    tracked.append(
-                        ToolInput(
-                            item.name,
-                            Pin(key),
-                            key,
-                            primary=item.name == tool.primary_input,
-                            target=item.name in tool._output_targets,
-                            fixed_role=item.data_role,
-                            label=item.label,
-                        )
-                    )
-                    continue
-                source: Binding = Pin(key)
-                if item.follow_source and item.node_uid is not None:
-                    parent = self.manager._tool_graph.nodes.get(item.node_uid)
-                    if parent is not None and item.node_uid not in self.graph:
-                        self._observe_source(parent, rollback)
-                    if self.graph.has_source(item.node_uid):
-                        source = Follow(item.node_uid, item.data_role)
-                    elif (record := self.revisions.get(key)) is not None:
-                        spec = record.provenance_spec
-                        if (
-                            spec is not None
-                            and spec.kind == "file"
-                            and not spec.steps
-                            and (load := self.legacy_file_origin(spec)) is not None
-                        ):
-                            source = EarlierStep(key, PendingRecipe(load))
-                transform = item.parsed_source_spec()
-                kind = None if transform is None else transform.kind
-                if kind == "script" or kind == "file":
-                    raise ValueError("A tool input requires a live selection")
-                tracked.append(
-                    ToolInput(
-                        item.name,
-                        source,
-                        key,
-                        () if transform is None else transform.operations,
-                        primary=item.name == tool.primary_input,
-                        target=item.name in tool._output_targets,
-                        fixed_role=item.data_role
-                        if not isinstance(source, Follow)
-                        else "displayed",
-                        label=item.label,
-                        source_kind=kind,
-                    )
-                )
+            tracked = (
+                self._attach_tool_inputs(node, tool, rollback)
+                if request is None
+                else request.inputs
+            )
             captured = {
                 item.revision_id: self.revisions._captured_data(item.revision_id)
                 for item in tracked
-                if not self.graph.has_revision(item.revision_id)
+                if request is None and not self.graph.has_revision(item.revision_id)
             }
             if preview is None:
                 self.graph.clear_tool_preview(
                     node.uid,
-                    tracked_inputs=tuple(tracked),
+                    tracked_inputs=tracked if request is None else None,
                     captured_inputs=captured,
                     request=request,
                     on_commit=on_commit,
@@ -523,16 +545,8 @@ class _ManagedOperations:
             key, data = capture(preview.data, preview.output_alias)
             for name, (array, step, alias) in preview.outputs.items():
                 outputs[name] = (*capture(array, alias), step if operations else None)
-            targets = {}
-            for name in self.graph.tool_views(node.uid):
-                operands = views.enter_context(
-                    self._tool_targets(node, name, has_primary=bool(operations))
-                )
-                if operands:
-                    targets[name] = operands
             self.graph.adopt_tool_preview(
                 node.uid,
-                inputs={},
                 operations=operations,
                 execution=preview.settings,
                 preview=(key, data),
@@ -541,8 +555,7 @@ class _ManagedOperations:
                 report=tool._calculation_report(),
                 retain=preview.retain,
                 outputs=outputs,
-                targets=targets,
-                tracked_inputs=tuple(tracked),
+                tracked_inputs=tracked if request is None else (),
                 captured_inputs=captured,
                 stale=tool.source_state != "fresh",
             )
@@ -876,23 +889,26 @@ class _ManagedOperations:
                 raise RuntimeError("A preview plan cannot install a checkpoint")
             check_current()
             lineage = self.manager._lineage_controller
-            capture = resources.enter_context(
-                self.manager._extensions.execution.capture_replay_sources()
-            )
-            validate_sources = capture.require_current_for_publication
+            execution = self.manager._extensions.execution
             try:
-                result = lineage._evaluate_checkpoint(node, inputs, files)
+                with execution.capture_replay_sources() as capture:
+                    result = lineage._evaluate_checkpoint(node, inputs, files)
+                validate_sources = capture.require_current_for_publication
             except _TrustedProvenanceReplayCancelled as exc:
                 raise CancelledError(
                     "The recorded operation was not approved."
                 ) from exc
 
-            def install(undo: ExitStack, owner: str) -> ToolProvenanceSpec | None:
+            def install(
+                undo: ExitStack, owner: str, publication: ExitStack
+            ) -> ToolProvenanceSpec | None:
                 if result.revisions is not None:
                     result.commit_revisions(self.revisions)
                     for revision in result.revisions.revision_ids:
                         undo.callback(self.revisions.discard_unpublished, revision)
-                capture.publish()
+                publication.enter_context(
+                    execution.capture_replay_sources(capture)
+                ).publish()
                 if owner != uid:
                     # An independently opened script must not follow the old
                     # windows or assume that their pending revisions were installed.
@@ -1266,76 +1282,6 @@ class _ManagedOperations:
             self.graph.remove_entry(uid)
             self._release_unused_inputs(sources)
 
-    @contextmanager
-    def _tool_targets(
-        self,
-        node: _ManagedWindowNode,
-        output_id: str,
-        *,
-        has_primary: bool,
-    ) -> Iterator[dict[str, PreviewInput | None]]:
-        """Supply raw operands when an editor accepts a new calculation."""
-        tool = node.tool_window
-        if tool is None:
-            raise ValueError("Open the editor before using its outputs.")
-        inputs: dict[str, PreviewInput | None] = {}
-        tracked = {
-            item.name: item for item in self.graph.entry(node.uid).tracked_inputs
-        }
-        with ExitStack() as rollback:
-            for slot, target in tool._graph_output_inputs(output_id).items():
-                primary = target == (tool.primary_input or "data")
-                if primary and has_primary:
-                    inputs[slot] = None
-                    continue
-                operand = self.graph.tool_target(node.uid, target) or tracked.get(
-                    target
-                )
-                if operand is not None:
-                    inputs[slot] = PreviewInput(
-                        operand.revision_id,
-                        None,
-                        operand.selection,
-                        operand.role,
-                        operand.source
-                        if operand.target and isinstance(operand.source, Follow)
-                        else None,
-                    )
-                    continue
-                item = next((i for i in tool.script_inputs if i.name == target), None)
-                key = None if item is None else item.revision_id
-                selection = None if item is None else item.parsed_source_spec()
-                if key is None:
-                    # A standalone tool attached to the Manager may have an
-                    # extra target without a live source. Keep its exact array.
-                    data = (
-                        tool.tool_data
-                        if primary
-                        else tool._persistence_data_items()[target]
-                    )
-                    key = self.revisions.add(
-                        data, source_owner_uid=node.uid, graph_owned=True
-                    )
-                    rollback.callback(self.revisions.discard_unpublished, key)
-                    selection = None
-                inputs[slot] = PreviewInput(
-                    key,
-                    None
-                    if self.graph.has_revision(key)
-                    else self.revisions._captured_data(key),
-                    () if selection is None else selection.operations,
-                    "displayed" if item is None else item.data_role,
-                )
-            yield inputs
-            rollback.pop_all()
-        for operand in inputs.values():
-            if (
-                operand is not None
-                and operand.data is not None
-                and self.revisions.is_graph_owned(operand.revision_id)
-            ):
-                self._retain_host_revision(operand.revision_id, node.uid)
-
     def submit_tool_output(
         self,
         parent: str,
@@ -1375,12 +1321,7 @@ class _ManagedOperations:
             tool._graph_output_step(output_id),
         )
         uid = existing or self.manager._next_node_uid()
-        with (
-            ExitStack() as rollback,
-            self._tool_targets(
-                node, output_id, has_primary=self.graph.has_recorded_derivation(parent)
-            ) as targets,
-        ):
+        with ExitStack() as rollback:
             if existing is not None:
                 self._observe_source(self.manager._node_for_target(existing), rollback)
             self._placements[uid] = _Placement(
@@ -1393,7 +1334,7 @@ class _ManagedOperations:
                 self.graph.submit_tool_output(
                     uid,
                     primary,
-                    ToolOutput(steps, targets),
+                    steps,
                     replace_existing=existing is not None,
                 )
                 rollback.pop_all()
@@ -1795,7 +1736,11 @@ class _ManagedOperations:
                                 placement.batch_label if placement else None
                             ):
                                 self._install_row(
-                                    update, placement, track_revision, revisions
+                                    update,
+                                    placement,
+                                    track_revision,
+                                    revisions,
+                                    notifications,
                                 )
                     for update in updates:
                         key = update.revision.revision_id
@@ -1858,6 +1803,7 @@ class _ManagedOperations:
         destination: _Placement | None,
         track_revision: Callable[[str], None],
         rollback: ExitStack,
+        publication: ExitStack,
     ) -> None:
         uid = update.entry_id
         node = self.manager._tool_graph.nodes.get(uid)
@@ -1902,7 +1848,7 @@ class _ManagedOperations:
             self.manager.tree_view.refresh(uid)
             return
         if checkpoint is not None and node is not None:
-            spec = checkpoint(rollback, uid)
+            spec = checkpoint(rollback, uid, publication)
             node._replace_imagetool_data(
                 protected_data(update.data),
                 spec,
@@ -1920,7 +1866,7 @@ class _ManagedOperations:
             # Only an independent checkpoint needs a stored description.
             spec = None
             if checkpoint is not None:
-                spec = checkpoint(rollback, uid)
+                spec = checkpoint(rollback, uid, publication)
             elif update.revision.producer is None:
                 spec = self.revisions.copy_provenance(update.revision.revision_id)
             if node is None:
@@ -2093,7 +2039,7 @@ class _ManagedOperations:
         reloaded_uids: set[str] | None,
         additional: Sequence[str],
         also_open: Sequence[str],
-    ) -> None:
+    ) -> bool:
 
         def make_window(update: EvaluatedEntry) -> ImageTool:
             data = protected_data(update.data)
@@ -2134,11 +2080,14 @@ class _ManagedOperations:
                     case _:
                         return None
 
-            self.graph.reload(
-                uid,
-                choose_destination=choose_destination,
-                reloaded_uids=reloaded_uids,
-                additional=additional,
+            return (
+                self.graph.reload(
+                    uid,
+                    choose_destination=choose_destination,
+                    reloaded_uids=reloaded_uids,
+                    additional=additional,
+                )
+                is not None
             )
 
     def update(
@@ -2164,7 +2113,8 @@ class _ManagedOperations:
                             self.manager, problem
                         )
                         return False
-                    self._reload(uid, reloaded_uids, additional, also_open)
+                    if not self._reload(uid, reloaded_uids, additional, also_open):
+                        return False
                 else:
                     # Refresh can run before the deferred source notification.
                     self.sync_checkpoint_state(self.manager._node_for_target(uid))
