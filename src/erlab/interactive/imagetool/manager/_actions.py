@@ -1699,6 +1699,14 @@ class _ActionsController:
                 source_spec=declaration.parsed_source_spec(),
                 data_role=declaration.data_role,
             )
+            if not declaration.follow_source:
+                bound_input = bound_input.model_copy(
+                    update={
+                        "node_uid": None,
+                        "node_snapshot_token": None,
+                        "follow_source": False,
+                    }
+                )
             bound_inputs.append(bound_input)
         source_state = _combine_source_states(
             (

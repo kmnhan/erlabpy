@@ -1605,6 +1605,156 @@ def test_accepted_tool_inputs_survive_copy_reopen_and_partial_reversal(
     assert restored.current_revision("new-fit") == "accepted"
 
 
+def test_calculation_request_owns_report_and_rejects_superseded_inputs(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._records import ToolInput
+
+    data = xr.DataArray([1.0], name="measurement")
+    key = graph.add_source("scan", data)
+    graph.clear_tool_preview(
+        "fit", tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),)
+    )
+    report = xr.Dataset({"coefficients": ("row", [3.0])})
+
+    def accept(request, revision):
+        graph.adopt_tool_preview(
+            "fit",
+            request=request,
+            inputs={},
+            operations=(),
+            execution=request.execution,
+            preview=(revision, data * 3),
+            report=report,
+            stale=False,
+        )
+
+    graph.set_auto("fit", enabled=True)
+    first = graph.tool_request("fit", refresh=True)
+    accept(first, "result")
+    assert not graph.request_current(first)
+    assert graph.entry("fit").auto
+    report.coefficients.values[:] = 4
+    assert graph.tool_report("fit").coefficients.item() == 3
+    request = graph.tool_request("fit", refresh=True)
+    graph.set_display_operation("scan", RenameOperation(name="changed"))
+    with pytest.raises(RuntimeError, match="inputs changed"):
+        accept(request, "rejected")
+    assert not graph.has_revision("rejected")
+    assert graph.is_stale("fit")
+    assert graph.tool_request("fit", refresh=False).inputs[0].revision_id == key
+    assert graph.tool_request("fit", refresh=True).inputs[0].revision_id != key
+    EntryBranch(graph, {"fit": "copy"}).attach({})
+    document = GraphDocument.capture(graph)
+    restored = ProvenanceGraph()
+    document.restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+        reports={uid: graph.tool_report(uid) for uid in ("fit", "copy")},
+    )
+    for uid in ("fit", "copy"):
+        assert restored.tool_report(uid).coefficients.item() == 3
+        assert restored.is_stale(uid)
+    accept(graph.tool_request("fit", refresh=True), "updated")
+    assert not graph.is_stale("fit")
+    assert graph.tool_report("fit").coefficients.item() == 4
+    assert graph.tool_report("copy").coefficients.item() == 3
+
+
+@pytest.mark.parametrize("redirect", ["revision", "selection", "role"])
+def test_worker_cannot_redirect_the_accepted_input(graph, redirect):
+    from erlab._provenance._graph import PreviewInput
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._records import ToolInput
+
+    raw = xr.DataArray([1.0], name="scan")
+    key = graph.add_source("scan", raw)
+    other = graph.add_source("other", raw * 10)
+    graph.clear_tool_preview(
+        "fit", tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),)
+    )
+    request = graph.tool_request("fit", refresh=True)
+    operation = RenameOperation(name="renamed")
+    supplied = PreviewInput(
+        other if redirect == "revision" else key,
+        None,
+        (operation,) if redirect == "selection" else (),
+        "source" if redirect == "role" else "displayed",
+    )
+    with pytest.raises(ValueError, match="operand"):
+        graph.adopt_tool_preview(
+            "fit",
+            request=request,
+            inputs={"data": supplied},
+            operations=(operation,),
+            execution=request.execution,
+            preview=("wrong", raw.rename("renamed")),
+            stale=False,
+        )
+    assert not graph.has_revision("wrong")
+    assert graph.entry("fit").preview_unavailable
+
+
+def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._records import ToolInput
+    from erlab._provenance._settings import ExecutionSettings
+
+    jobs = []
+    callbacks = []
+
+    def run(request, require_result):
+        assert require_result
+        jobs.append(request)
+        return False
+
+    graph = ProvenanceGraph(run_tool=run, schedule_auto=callbacks.append)
+    raw = graph.add_source("scan", xr.DataArray(1))
+    graph.adopt_tool_preview(
+        "fit",
+        inputs={},
+        operations=(),
+        execution=ExecutionSettings(),
+        preview=("accepted", xr.DataArray(3)),
+        stale=False,
+        tracked_inputs=(ToolInput("data", Follow("scan"), raw),),
+    )
+    for name in ("requested", "second", "other"):
+        graph.derive(name, Recipe.bind(RenameOperation(name=name), Follow("fit")))
+    graph.adopt_checkpoint("scan", "new", xr.DataArray(2))
+    assert graph.refresh("other") is None
+    (cancelled,) = jobs
+    graph.abort_tool(cancelled)
+    assert not graph.request_current(cancelled)
+    assert graph.refresh("requested") is None
+    assert graph.refresh("second") is None
+    assert len(jobs) == 2
+    request = jobs[-1]
+    assert request.inputs[0].revision_id == "new"
+    assert graph.current_revision("fit") == "accepted"
+    graph.adopt_tool_preview(
+        "fit",
+        request=request,
+        inputs={},
+        operations=(),
+        execution=request.execution,
+        preview=("completed", xr.DataArray(6)),
+        stale=False,
+    )
+    (resume,) = callbacks
+    resume()
+    for name in ("requested", "second"):
+        assert not graph.is_stale(name)
+        assert graph.data(graph.current_revision(name)).item() == 6
+    assert graph.is_stale("other")
+    assert graph.data(graph.current_revision("other")).item() == 3
+
+
 def test_editor_tracks_an_input_before_its_first_run(graph):
     from erlab._provenance._operations import RenameOperation
     from erlab._provenance._records import ToolInput

@@ -32,6 +32,7 @@ from tests.interactive.imagetool.manager.helpers import _exec_generated_code
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_path,
     _request_workspace_save_and_wait,
+    _request_workspace_save_as_and_wait,
     _wait_for_workspace_cleanup,
     add_source_childtool,
 )
@@ -906,6 +907,40 @@ def test_recover_fit_and_keep_its_report(calculation, tmp_path, qtbot, missing):
     check()
 
 
+@pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool], indirect=True)
+@pytest.mark.parametrize("visible", [False, True])
+def test_save_as_relocates_the_graph_report(
+    calculation, qtbot, tmp_path, monkeypatch, visible
+):
+    manager, editor, results = calculation
+    controller = manager._workspace_controller
+    source = tmp_path / "source.itws"
+    target = tmp_path / "new.itws"
+    tool = manager.get_childtool(editor)
+    for uid in results:
+        manager._node_for_target(uid).hide()
+    tool.setVisible(visible)
+    expected = manager._operations.graph.tool_report(editor)
+    assert expected is not None
+    controller.saving._save_workspace_document(source)
+
+    def unexpected(self):
+        pytest.fail("The workspace must load the graph report directly")
+
+    monkeypatch.setattr(type(tool), "_calculation_report", unexpected)
+    assert controller.loading._load_workspace_file(
+        source, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    node = manager._node_for_target(editor)
+    assert (node.tool_window is not None) == visible
+    monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: target)
+    assert _request_workspace_save_as_and_wait(qtbot, manager, native=False)
+    _wait_for_workspace_cleanup(qtbot, controller)
+    source.unlink()
+    xr.testing.assert_identical(manager._operations.graph.tool_report(editor), expected)
+    assert (node.tool_window is not None) == visible
+
+
 @pytest.mark.parametrize("calculation", [MeshTool], indirect=True)
 @pytest.mark.parametrize("damage", ["editor", "second-result"])
 def test_recover_both_arrays_from_one_accepted_run(calculation, tmp_path, damage):
@@ -1085,7 +1120,9 @@ def _fit_rows(manager, qtbot, scan, source):
     return editor, output
 
 
-@pytest.mark.parametrize("finish", ["complete", "cancel"])
+@pytest.mark.parametrize(
+    "finish", ["complete", "cancel", "failure", "superseded", "report_error"]
+)
 def test_save_during_sequence_uses_one_completed_fit(
     manager_context, qtbot, monkeypatch, tmp_path, finish
 ):
@@ -1123,10 +1160,33 @@ def test_save_during_sequence_uses_one_completed_fit(
         controller = manager._workspace_controller
         path = tmp_path / "during-fit.itws"
         controller.saving._save_workspace_document(path)
+        errors = []
+        monkeypatch.setattr(tool, "_show_error", lambda *a, **kw: errors.append(a))
+        source_area = manager._node_for_target(source).slicer_area
+
+        def fail(*args):
+            raise ValueError("Fit interrupted")
+
         if finish == "cancel":
             tool.cancel_fit_button.click()
+        elif finish == "superseded":
+            source_area.apply_filter_operation(
+                BoxcarFilterOperation(size={"x": 3}), emit_edited=True
+            )
+            controller._drain_workspace_deferred_events()
+            assert graph.is_stale(editor)
+        elif finish == "failure":
+            monkeypatch.setattr(tool, "_fit_data", fail)
+        elif finish == "report_error":
+            monkeypatch.setattr(tool, "_cache_fit_result_payload", fail)
         pending.pop()()
         qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
+
+        assert bool(errors) == (finish in {"failure", "report_error"})
+        if finish == "superseded":
+            assert graph.is_stale(editor)
+            source_area.undo()
+            controller._drain_workspace_deferred_events()
 
         def check(expected):
             restored = manager.get_childtool(editor)
@@ -1281,6 +1341,78 @@ def test_incomplete_update_preserves_fit(
     check()
 
 
+@pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool], indirect=True)
+@pytest.mark.parametrize("auto", [False, True])
+def test_refresh_nested_fit_from_graph(calculation, qtbot, tmp_path, monkeypatch, auto):
+    manager, editor, results = calculation
+    first = next(iter(results))
+    follower = _renamed_child(manager, first)
+    manager.get_childtool(editor).refit_on_source_update_check.setChecked(True)
+    for uid in (editor, *results):
+        manager._node_for_target(uid).hide()
+    for uid in (editor, first, follower):
+        manager._node_for_target(uid)._set_source_auto_update(auto)
+    controller = manager._workspace_controller
+    path = tmp_path / "hidden-fit.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    before = graph.current_revision(editor)
+    assert manager._node_for_target(editor).tool_window is None
+    assert graph.tool_report(editor) is not None
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The Manager tried to resolve the inputs of a graph calculation")
+
+    lineage = manager._lineage_controller
+    for name in (
+        "_refresh_tool_inputs",
+        "_rebuild_tool_inputs",
+        "_input_resolution_plan",
+    ):
+        monkeypatch.setattr(lineage, name, unexpected)
+    errors = []
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *a, **kw: errors.append(a),
+    )
+    source = manager._node_for_target(0)
+    source.slicer_area.replace_source_data(source.current_public_data() * 1.2)
+    controller._drain_workspace_deferred_events()
+    if not auto:
+        assert graph.plan_update(follower, command="refresh").entries == (
+            editor,
+            first,
+            follower,
+        )
+        manager._set_metadata_node(manager._node_for_target(follower))
+        manager.refresh_revision_button.click()
+    qtbot.wait_until(
+        lambda: (
+            not graph.is_stale(follower)
+            or bool(errors)
+            or graph.auto_error(editor) is not None
+        ),
+        timeout=15000,
+    )
+    assert not errors
+    assert graph.auto_error(editor) is None
+    assert graph.entry(editor).auto == auto
+    assert graph.current_revision(editor) != before
+    assert not graph.is_stale(first)
+    assert not graph.is_stale(editor)
+    tool = manager.get_childtool(editor)
+    assert not tool.isVisible()
+    xr.testing.assert_identical(tool.tool_data, source.current_public_data())
+    actual = graph.data(graph.current_revision(follower))
+    expected = tool.output_imagetool_data(manager._node_for_target(first).output_id)
+    xr.testing.assert_allclose(actual, expected.rename("dependent"))
+    _check_export(manager, monkeypatch, follower, actual)
+
+
 @pytest.mark.parametrize("follow", [True, False])
 def test_gold_correction_owns_the_sample_binding(
     manager_context, qtbot, monkeypatch, tmp_path, gold, follow
@@ -1316,16 +1448,16 @@ def test_gold_correction_owns_the_sample_binding(
         edge_revision = graph.current_revision(edge)
         expected = tool.corrected.copy(deep=True)
         target = manager._node_for_target(1)
-        target_uid = target.uid
-        original = graph.current_revision(target_uid)
+        original = target.revision_id_for_role("displayed")
         target.slicer_area.replace_source_data(sample * 3)
         controller = manager._workspace_controller
         controller._drain_workspace_deferred_events()
         assert not graph.is_stale(editor)
         assert not graph.is_stale(edge)
         assert graph.is_stale(corrected) == follow
-        new_sample = graph.current_revision(target_uid)
+        new_sample = target.revision_id_for_role("displayed")
         assert new_sample != original
+        original_fit = GoldTool.perform_edge_fit
         monkeypatch.setattr(
             GoldTool, "perform_edge_fit", lambda self: pytest.fail("Unexpected refit")
         )
@@ -1345,6 +1477,9 @@ def test_gold_correction_owns_the_sample_binding(
             )
             assert not current.is_stale(edge)
             _check_export(manager, monkeypatch, corrected, result)
+            restored = manager.get_childtool(editor)
+            restored._flush_restore_work()
+            xr.testing.assert_allclose(restored.corrected, result)
 
         check()
         path = tmp_path / "correction.itws"
@@ -1354,8 +1489,22 @@ def test_gold_correction_owns_the_sample_binding(
         )
         check()
 
+        # A new reference fit must leave the correction's binding intact.
+        monkeypatch.setattr(GoldTool, "perform_edge_fit", original_fit)
+        graph = manager._operations.graph
+        restored = manager.get_childtool(editor)
+        restored.perform_edge_fit()
+        qtbot.wait_until(lambda: graph.current_revision(editor) != fit, timeout=20000)
+        assert manager._operations.update(corrected)
+        refreshed = graph.data(graph.current_revision(corrected))
+        xr.testing.assert_allclose(refreshed, expected * 3 if follow else expected)
+        xr.testing.assert_allclose(restored.corrected, refreshed)
+        _check_export(manager, monkeypatch, corrected, refreshed)
 
-@pytest.mark.parametrize("calculation", [DerivativeTool, KspaceTool], indirect=True)
+
+@pytest.mark.parametrize(
+    "calculation", [Fit2DTool, GoldTool, DerivativeTool, KspaceTool], indirect=True
+)
 def test_direct_update_cannot_replace_managed_data(calculation, monkeypatch):
     manager, editor, results = calculation
     tool = manager.get_childtool(editor)

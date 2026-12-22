@@ -1213,23 +1213,21 @@ def test_goldtool_apply_inputs_ignores_late_results_from_aborted_task(
     assert win.pbar.format() == f"0/{win.progress.maximum()} finished"
 
 
-def test_goldtool_abort_fit_task_disconnects_late_worker_signals(qtbot, gold) -> None:
+def test_goldtool_abort_fit_task_ignores_late_worker_signals(
+    qtbot, gold, monkeypatch
+) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
-    task = EdgeFitTask(
-        win.data,
-        win._along_dim,
-        *win.roi_limits_ordered,
-        dict(win.params_edge.values),
-    )
-    win._fit_task = task
+    tasks = []
+    monkeypatch.setattr(win._threadpool, "start", tasks.append)
+    win.perform_edge_fit()
+    (task,) = tasks
 
-    late_calls: list[str] = []
-    task.signals.sigIterated.connect(lambda _n: late_calls.append("iterated"))
-    task.signals.sigFinished.connect(
-        lambda _center, _stderr: late_calls.append("finished")
-    )
-    task.signals.sigFailed.connect(lambda _message: late_calls.append("failed"))
+    def unexpected(*args, **kwargs):
+        pytest.fail("The tool accepted a cancelled worker")
+
+    for method in ("iterated", "post_fit", "_handle_fit_failed"):
+        monkeypatch.setattr(win, method, unexpected)
     win._source_refresh_deferred = True
 
     win._abort_fit_task()
@@ -1240,7 +1238,7 @@ def test_goldtool_abort_fit_task_disconnects_late_worker_signals(qtbot, gold) ->
     task.signals.sigFailed.emit("late failure")
 
     assert win._fit_task is None
-    assert late_calls == []
+    assert win.result is None
     assert not win._source_refresh_deferred
 
     win._source_refresh_deferred = True
@@ -1531,9 +1529,7 @@ def test_goldtool_perform_edge_fit_skips_empty_selection(
     assert threadpool.started_tasks == []
 
 
-def test_goldtool_post_fit_accepts_current_task_and_disconnects(
-    qtbot, gold, monkeypatch
-) -> None:
+def test_goldtool_post_fit_accepts_current_task(qtbot, gold) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
     task = EdgeFitTask(
@@ -1544,20 +1540,13 @@ def test_goldtool_post_fit_accepts_current_task_and_disconnects(
     )
     win._fit_task = task
 
-    disconnected: list[EdgeFitTask] = []
     results = []
     win.sigDataChanged.connect(lambda: results.append(win.result))
-    monkeypatch.setattr(
-        GoldTool,
-        "_disconnect_fit_task_signals",
-        staticmethod(lambda fit_task: disconnected.append(fit_task)),
-    )
 
     edge_center = 0.0001 * gold[win._along_dim] ** 2
     edge_stderr = xr.full_like(edge_center, 0.001)
     win.post_fit(edge_center, edge_stderr, task=task)
 
-    assert disconnected == [task]
     assert win._fit_task is None
     assert win.result is not None
     assert len(results) == 1
@@ -1594,12 +1583,6 @@ def test_goldtool_handle_fit_failed_ignores_stale_and_closing_tasks(
     win._fit_task = current_task
 
     critical_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    disconnected: list[EdgeFitTask] = []
-    monkeypatch.setattr(
-        GoldTool,
-        "_disconnect_fit_task_signals",
-        staticmethod(lambda fit_task: disconnected.append(fit_task)),
-    )
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog,
         "critical",
@@ -1609,14 +1592,12 @@ def test_goldtool_handle_fit_failed_ignores_stale_and_closing_tasks(
     win._handle_fit_failed("stale failure", task=stale_task)
 
     assert win._fit_task is current_task
-    assert disconnected == []
     assert critical_calls == []
 
     win._fit_closing = True
     win._handle_fit_failed("closing failure")
 
     assert win._fit_task is current_task
-    assert disconnected == []
     assert critical_calls == []
 
     win._fit_closing = False
@@ -1624,7 +1605,6 @@ def test_goldtool_handle_fit_failed_ignores_stale_and_closing_tasks(
     win._handle_fit_failed("current failure", task=current_task)
 
     assert win._fit_task is None
-    assert disconnected == [current_task]
     assert len(critical_calls) == 1
     assert not win._source_refresh_deferred
 

@@ -476,22 +476,31 @@ def _validate_window_histories(
             # The portable tool metadata also names the inputs for a rerun.
             # It cannot redirect a graph edge when the editor materializes.
             key = _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
+            primary = _persistence_constants.TOOL_PRIMARY_INPUT_ATTR
             attrs = workspace_format._restore_workspace_manifest_attrs(
-                node.get("payload_attrs"), keys=frozenset({key})
+                node.get("payload_attrs"), keys=frozenset({key, primary})
             )
-            bindings = tuple(
-                (item.name, item.node_uid, item.data_role, item.revision_id)
+            bindings = {
+                item.name: item
                 for item in parse_script_inputs(attrs.get(key))
-                if item.follow_source
-                and item.revision_id is not None
-                and item.node_uid is not None
-                and (
-                    item.node_uid in document.entries
-                    or item.node_uid in document.closed
-                )
-            )
-            if bindings != saved.tracked_inputs:
-                raise ValueError("Conflicting tool inputs in workspace")
+                if item.revision_id is not None
+            }
+            for operand in saved.tracked_inputs:
+                item = bindings.pop(operand.name, None)
+                if item is None:
+                    raise ValueError("Missing tool input in workspace")
+                transform = item.parsed_source_spec()
+                if (
+                    operand.revision != item.revision_id
+                    or operand.role != item.data_role
+                    or operand.source != (item.node_uid if item.follow_source else None)
+                    or operand.primary != (item.name == attrs.get(primary))
+                    or operand.selection
+                    != (() if transform is None else transform.operations)
+                ):
+                    raise ValueError("Conflicting tool inputs in workspace")
+            if bindings:
+                raise ValueError("Unexpected tool input in workspace")
             continue
         if node.get("kind") != "imagetool":
             continue

@@ -1205,6 +1205,7 @@ class _PendingWorkspacePayloads:
                 references = type(tool)._saved_tool_data_references(ds)
                 node._set_workspace_tool_data_references(references)
                 self._manager._operations.attach_tool(node)
+                self._manager._operations.graph.rebind_tool_report(node.uid, ds)
                 node._adopt_workspace_reference_datasets(reference_datasets)
                 reference_datasets = {}
                 node.clear_pending_workspace_payload()

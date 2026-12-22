@@ -4210,6 +4210,23 @@ stop before changing the editor or any result.
   branches. Preserve indexed invalidation and section 60 display saves.
   Check migration, full writes, reopen and cleanup separately.
 
+#### Fit2D and GoldTool checks before migration
+
+The new tests failed on the section 64 branch. After the first two
+ports, 388 tests passed on each Qt binding. A further 36 focused checks
+passed on each binding after tightening operand checks and report loading.
+The groups overlap. All 264 graph tests passed.
+
+- After seven of 18 rows, the saved report, parameter plot and executed
+  Python gave a slope of 1.00. A completed refit gave 1.08. Cancellation,
+  supersession, a worker error or a report error kept the accepted fit.
+- The reference fit stayed current when only the sample changed. The
+  correction followed the sample or retained its fixed revision, as selected.
+- A hidden fit reopened without an editor. The graph supplied its report
+  and planned a downstream update. Save As survived removal of the source
+  file with the editor visible or hidden. A worker could not replace a
+  requested revision, selection or role.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

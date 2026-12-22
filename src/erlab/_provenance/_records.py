@@ -461,11 +461,26 @@ class DataRevision:
 
 @dataclass(frozen=True)
 class ToolInput:
-    """A live editor input and the raw revision used before any selection."""
+    """One calculation operand before selection, including the next binding."""
 
     name: str
-    source: Follow
+    source: Follow | Pin
     revision_id: str
+    selection: tuple[ToolProvenanceOperation, ...] = ()
+    primary: bool = False
+    # A target is consumed by an output operation, never by the reference fit.
+    target: bool = False
+    fixed_role: ScriptInputDataRole = "displayed"
+
+    @property
+    def role(self) -> ScriptInputDataRole:
+        return self.source.role if isinstance(self.source, Follow) else self.fixed_role
+
+    @property
+    def dependency(self) -> Follow | None:
+        if isinstance(self.source, Follow) and not self.target:
+            return self.source
+        return None
 
 
 @dataclass(frozen=True)
@@ -483,3 +498,4 @@ class ImageToolEntry:
     tracked_inputs: tuple[ToolInput, ...] = ()
     # A requested rerun can remain necessary even if every input reverts.
     tool_invalidated: bool = False
+    report_variables: tuple[str, ...] = ()

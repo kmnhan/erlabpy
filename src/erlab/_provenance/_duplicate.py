@@ -169,7 +169,7 @@ class EntryBranch:
                 tracked_inputs=tuple(
                     replace(
                         item,
-                        source=typing.cast("Follow", binding(item.source)),
+                        source=typing.cast("Follow | Pin", binding(item.source)),
                         revision_id=ids.get(item.revision_id, item.revision_id),
                     )
                     for item in original.tracked_inputs

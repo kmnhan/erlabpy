@@ -10,7 +10,6 @@ import threading
 import time
 import traceback
 import typing
-import warnings
 from collections.abc import Callable, Iterable, Mapping
 
 import numpy as np
@@ -35,6 +34,8 @@ if typing.TYPE_CHECKING:
     import lmfit
     import scipy.interpolate
     import varname
+
+    from erlab._provenance._graph import ToolRequest
 else:
     import lazy_loader as _lazy
 
@@ -73,17 +74,6 @@ logger = logging.getLogger(__name__)
 _GOLDTOOL_STATE_SCHEMA_VERSION = 3
 
 
-def _disconnect_signal(signal: typing.Any) -> None:
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message=r"libpyside: Failed to disconnect .*",
-            category=RuntimeWarning,
-        )
-        with contextlib.suppress(TypeError, RuntimeError):
-            signal.disconnect()
-
-
 class EdgeFitSignals(QtCore.QObject):
     sigIterated = QtCore.Signal(int)
     sigFinished = QtCore.Signal(object, object)
@@ -102,12 +92,16 @@ class EdgeFitTask(QtCore.QRunnable):
         params: Mapping[str, typing.Any],
         *,
         inputs: tuple[ScriptInput, ...] = (),
+        request: "ToolRequest | None" = None,
     ) -> None:
         super().__init__()
         self.source = data
         self.data = data.copy()
         self.inputs = inputs
-        self.settings = ExecutionSettings.capture()
+        self.request = request
+        self.settings = (
+            request.execution if request is not None else ExecutionSettings.capture()
+        )
         controls = _GoldEdgeState.model_validate(params)
         self.operation = controls.operation(along, (x0, y0, x1, y1))
         self.num_cpu = controls.num_cpu
@@ -1021,7 +1015,18 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             status, exclude={"fit_snapshot"}
         )
 
+    def _calculation_report(self) -> xr.Dataset | None:
+        snapshot = self._fit_snapshot()
+        return (
+            None
+            if snapshot is None
+            else self._append_fit_snapshot(xr.Dataset(), snapshot)
+        )
+
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
+        report = self._recorded_report()
+        if report is not None:
+            return ds.assign(report.data_vars)
         snapshot = self._fit_snapshot()
         if snapshot is None:
             snapshot = self._pending_persisted_fit_snapshot
@@ -1194,13 +1199,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         if request.had_fit and request.refit:
             self.perform_edge_fit()
             if self._fit_task is None:
-                return True
+                return not self._source_refreshing
             if self._source_refreshing:
                 self._defer_source_refresh()
             return False
         return True
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         request = self._make_update_request(inputs["data"])
         if self._source_refreshing and request.had_fit and request.refit:
             previous = dataclasses.replace(request, data=self.tool_data, refit=False)
@@ -1211,11 +1216,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 self._apply_update_request(previous)
                 self.tool_status = status
 
-            self._retain_before_refit(
-                status,
-                lambda ds: self._append_fit_snapshot(ds, status.fit_snapshot),
-                restore,
-            )
+            self._retain_before_refit(status, restore)
         if "data_corr" in inputs:
             self.data_corr = inputs["data_corr"]
             self._argnames["data_corr"] = "data_corr"
@@ -1307,19 +1308,12 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             y1,
             params,
             inputs=self.active_script_inputs,
+            request=self._calculation_request(),
         )
         self._fit_task = task
-        task.signals.sigIterated.connect(
-            lambda n, task=task: self.iterated(n, task=task)
-        )
-        task.signals.sigFinished.connect(
-            lambda edge_center, edge_stderr, task=task: self.post_fit(
-                edge_center, edge_stderr, task=task
-            )
-        )
-        task.signals.sigFailed.connect(
-            lambda message, task=task: self._handle_fit_failed(message, task=task)
-        )
+        task.signals.sigIterated.connect(self._fit_progress)
+        task.signals.sigFinished.connect(self._fit_completed)
+        task.signals.sigFailed.connect(self._fit_failed)
         try:
             self._threadpool.start(task)
         except Exception:
@@ -1347,18 +1341,27 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return False
         if (
             task.source is not self.data
-            or task.inputs != self.active_script_inputs
-            or not self._pending_inputs_current()
+            or (task.request is None and task.inputs != self.active_script_inputs)
+            or not self._request_current(task.request)
         ):
             self._abort_fit_task()
             return False
         return True
 
-    @staticmethod
-    def _disconnect_fit_task_signals(task: EdgeFitTask) -> None:
-        _disconnect_signal(task.signals.sigIterated)
-        _disconnect_signal(task.signals.sigFinished)
-        _disconnect_signal(task.signals.sigFailed)
+    @QtCore.Slot(int)
+    def _fit_progress(self, count: int) -> None:
+        if (task := self._fit_task) is not None and task.signals is self.sender():
+            self.iterated(count, task=task)
+
+    @QtCore.Slot(object, object)
+    def _fit_completed(self, center: xr.DataArray, stderr: xr.DataArray) -> None:
+        if (task := self._fit_task) is not None and task.signals is self.sender():
+            self.post_fit(center, stderr, task=task)
+
+    @QtCore.Slot(str)
+    def _fit_failed(self, message: str) -> None:
+        if (task := self._fit_task) is not None and task.signals is self.sender():
+            self._handle_fit_failed(message, task=task)
 
     def post_fit(
         self,
@@ -1374,7 +1377,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         ):
             return
         if task is not None:
-            self._disconnect_fit_task_signals(task)
             self._accepted_fit = task.operation
             self._fit_settings = task.settings
         elif self._pending_persisted_fit_snapshot is None:
@@ -1401,7 +1403,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.params_poly.setDisabled(False)
         self.params_spl.setDisabled(False)
         self.params_tab.setDisabled(False)
-        self.perform_fit(publish=not restoring)
+        self.perform_fit(
+            publish=not restoring, request=None if task is None else task.request
+        )
         self._replace_last_state()
 
     @QtCore.Slot()
@@ -1409,15 +1413,14 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         task = self._fit_task
         if task is None:
             if self._source_refresh_deferred:
-                self.finalize_source_refresh()
+                self.abort_source_refresh()
             return
         self._fit_task = None
-        self._disconnect_fit_task_signals(task)
         task.abort_fit()
         self.progress.reset()
         self._emit_info_changed()
         if self._source_refresh_deferred:
-            self.finalize_source_refresh()
+            self.abort_source_refresh()
 
     def _handle_fit_failed(
         self, message: str, *, task: EdgeFitTask | None = None
@@ -1428,8 +1431,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._fit_closing or not erlab.interactive.utils.qt_is_valid(self)
         ):
             return
-        if task is not None:
-            self._disconnect_fit_task_signals(task)
         self.progress.reset()
         self._fit_task = None
         self._emit_info_changed()
@@ -1440,7 +1441,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             detailed_text=erlab.interactive.utils._format_traceback(message),
         )
         if self._source_refresh_deferred:
-            self.finalize_source_refresh()
+            self.abort_source_refresh()
 
     @property
     def result(self) -> "scipy.interpolate.BSpline | xr.Dataset | None":
@@ -1529,7 +1530,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return
         self.perform_fit()
 
-    def perform_fit(self, *, publish: bool = True) -> None:
+    def perform_fit(
+        self, *, publish: bool = True, request: "ToolRequest | None" = None
+    ) -> None:
         if not hasattr(self, "edge_center"):
             return
         operation = self._fit_operation(self._current_fit_mode())
@@ -1542,9 +1545,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._result = result
             if self._accepted_fit is not None:
                 self._accepted_fit = operation
-        self._draw_fit(refit=refit, publish=publish)
+        self._draw_fit(refit=refit, publish=publish, request=request)
 
-    def _draw_fit(self, *, refit: bool, publish: bool) -> None:
+    def _draw_fit(
+        self, *, refit: bool, publish: bool, request: "ToolRequest | None" = None
+    ) -> None:
         edgefunc = self.edge_func
         params = self.edge_params
         shift_changed = self._last_shift_coords not in (None, params["Shift coords"])
@@ -1584,7 +1589,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             if self._source_refresh_deferred:
                 self.finalize_source_refresh()
             elif refit:
-                self._notify_data_changed()
+                self._notify_data_changed(request=request)
             if shift_changed:
                 self._notify_output_settings_changed(
                     self.Output.CORRECTED, GoldShiftEdit(params["Shift coords"])
@@ -1598,6 +1603,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 raise ValueError("Perform an edge fit first.")
             self._model_data = erlab.analysis.gold.edge_model_data(self._result)
         return self._model_data
+
+    def _can_recalculate(self) -> bool:
+        return self.refit_on_source_update_check.isChecked()
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
         self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
@@ -1625,6 +1633,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             ),
         )
 
+    _output_targets = frozenset({"data_corr"})
+
     def _graph_output_inputs(self, output_id: str) -> Mapping[str, str]:
         self._image_output_definition(output_id)
         if output_id == self.Output.CORRECTED and self.data_corr is not None:
@@ -1634,6 +1644,15 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     @property
     def corrected(self) -> xr.DataArray:
         target = self.tool_data if self.data_corr is None else self.data_corr
+        attached = self._managed_calculation
+        if (
+            self.data_corr is not None
+            and attached is not None
+            and attached.uid in attached.graph
+        ):
+            operand = attached.graph.tool_target(attached.uid, "data_corr")
+            if operand is not None:
+                target = attached.read_operand(operand)
         return self._graph_output_operations(self.Output.CORRECTED)[0].evaluate(
             {"data": self._accepted_model(), "target": target}
         )

@@ -107,13 +107,19 @@ if typing.TYPE_CHECKING:
         CodeTrustEntrySource,
         CodeTrustManifest,
     )
-    from erlab._provenance._graph import EvaluatedPreview, ToolOutputChange
+    from erlab._provenance._graph import (
+        EvaluatedPreview,
+        ProvenanceGraph,
+        ToolOutputChange,
+        ToolRequest,
+    )
     from erlab._provenance._model import (
         ScriptInput,
         ToolOutputEdit,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
+    from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
@@ -3512,13 +3518,24 @@ class _ToolPreview:
 
 
 @dataclass(frozen=True)
+class _ManagedCalculation:
+    """Bind one editor to its graph entry for the lifetime of the window."""
+
+    uid: str
+    graph: ProvenanceGraph
+    publish: Callable[[_ToolPreview | None, ToolRequest | None], None]
+    read_operand: Callable[[ToolInput], xr.DataArray]
+
+
+@dataclass(frozen=True)
 class _AcceptedFit:
     """Inputs and reports still in use while the editor prepares a new fit."""
 
     inputs: Mapping[str, xr.DataArray]
     status: pydantic.BaseModel
-    append_report: Callable[[xr.Dataset], xr.Dataset]
+    report: xr.Dataset | None
     restore: Callable[[], None]
+    current: bool
 
 
 @dataclass(frozen=True)
@@ -3528,7 +3545,7 @@ class _ToolInputTransaction:
     publication_context: Callable[[], contextlib.AbstractContextManager[None]] = (
         contextlib.nullcontext
     )
-    is_current: Callable[[], bool] | None = None
+    request: ToolRequest | None = None
     prior_fit: _AcceptedFit | None = None
 
 
@@ -3781,9 +3798,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self._source_refresh_rerun_requested: bool = False
         self._source_state: typing.Literal["fresh", "stale", "unavailable"] = "fresh"
         self._source_auto_update: bool = False
-        self._managed_result_callback: Callable[[_ToolPreview | None], None] | None = (
-            None
-        )
+        self._managed_calculation: _ManagedCalculation | None = None
         self._managed_output_edit: Callable[[str, ToolOutputEdit], None] | None = None
         self._pending_output_changes: list[ToolOutputChange] = []
         self._managed_source_update_dialog: Callable[..., int] | None = None
@@ -4620,6 +4635,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
         return ExecutionSettings()
 
+    def _can_recalculate(self) -> bool:
+        """Check whether an input update can supply the requested result."""
+        return True
+
     def _output_needs_calculation(self, output_id: str) -> bool:
         """Check for a missing accepted array without running deferred work."""
         if self._pending_input_transaction is not None or self._deferred_restore_work:
@@ -4662,14 +4681,24 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         names = {"data": self.primary_input or "data", **extra}
         return {slot: items[name] for slot, name in names.items() if name in items}
 
+    def _calculation_report(self) -> xr.Dataset | None:
+        """Supply the report once, when accepting a completed calculation."""
+        return None
+
+    def _recorded_report(self) -> xr.Dataset | None:
+        pending = self._pending_input_transaction
+        if pending is not None and pending.prior_fit is not None:
+            return pending.prior_fit.report
+        attached = self._managed_calculation
+        return None if attached is None else attached.graph.tool_report(attached.uid)
+
     def _recorded_preview_data(self) -> xr.DataArray | None:
         """Read the accepted model when restoring an editor in a workspace."""
-        manager, uid = self._managed_output_imagetool_parent()
-        if manager is None or uid is None:
+        attached = self._managed_calculation
+        if attached is None:
             return None
-        graph = manager._operations.graph
-        key = graph.tool_result_revisions(uid).get(None)
-        return None if key is None else graph.data(key)
+        key = attached.graph.tool_result_revisions(attached.uid).get(None)
+        return None if key is None else attached.graph.data(key)
 
     def _graph_preview(self) -> _ToolPreview | None:
         """Return the accepted arrays and operations without generating a script."""
@@ -4728,6 +4757,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return steps that track editor settings, or None for a fixed view."""
         return None
 
+    _output_targets: typing.ClassVar[frozenset[str]] = frozenset()
+
     def _graph_output_inputs(self, output_id: str) -> Mapping[str, str]:
         """Map additional operation inputs to the editor's named input arrays."""
         return {}
@@ -4773,15 +4804,15 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self.sigInfoChanged.emit()
 
     @typing.final
-    def _publish_accepted_data(self) -> None:
+    def _publish_accepted_data(self, request: ToolRequest | None = None) -> None:
         # A listener may save or edit the tool from either public signal.
         # Supply this run to the graph before notifying those listeners.
-        if self._managed_result_callback is not None:
-            self._managed_result_callback(self._graph_preview())
+        if self._managed_calculation is not None:
+            self._managed_calculation.publish(self._graph_preview(), request)
         self.sigDataChanged.emit()
 
     @typing.final
-    def _notify_data_changed(self) -> None:
+    def _notify_data_changed(self, *, request: ToolRequest | None = None) -> None:
         """Report new input data or a completed or discarded calculation."""
         if not (
             self._source_refreshing
@@ -4789,7 +4820,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             or self._restoring_from_dataset
             or self._flushing_restore_work
         ):
-            self._publish_accepted_data()
+            self._publish_accepted_data(request)
         self.sigInfoChanged.emit()
 
     def _prompt_existing_output_imagetool(
@@ -5000,15 +5031,32 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return accepted inputs and inputs held by an active refresh."""
         return self._input_state().active_script_inputs
 
+    def _calculation_request(self) -> ToolRequest | None:
+        """Capture a worker's operands before the worker starts."""
+        attached = self._managed_calculation
+        if attached is None or attached.uid not in attached.graph:
+            return None
+        pending = self._pending_input_transaction
+        if pending is not None:
+            return pending.request
+        return attached.graph.tool_request(attached.uid, refresh=False)
+
+    def _request_current(self, request: ToolRequest | None) -> bool:
+        return request is None or (
+            self._managed_calculation is not None
+            and self._managed_calculation.graph.request_current(request)
+        )
+
     def _pending_inputs_current(self) -> bool:
         pending = self._pending_input_transaction
-        return pending is None or pending.is_current is None or pending.is_current()
+        return pending is None or self._request_current(pending.request)
 
     def _retain_before_refit(
         self,
         status: M,
-        append_report: Callable[[xr.Dataset], xr.Dataset],
         rollback: Callable[[], None],
+        *,
+        current: bool = True,
     ) -> None:
         """Keep the last accepted scan while the editor shows a fit in progress."""
         pending = self._pending_input_transaction
@@ -5027,9 +5075,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             finally:
                 self._restoring_from_dataset = restoring
 
-        # Retain arrays by reference. Serialize them only if a save occurs.
+        report = (
+            self._recorded_report()
+            if pending.request is not None
+            else self._calculation_report()
+        )
         fit = _AcceptedFit(
-            self._persistence_data_items(), status, append_report, restore
+            self._persistence_data_items(), status, report, restore, current
         )
         self._pending_input_transaction = replace(pending, prior_fit=fit)
 
@@ -5037,8 +5089,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         previous = self._pending_input_transaction
         self._pending_input_transaction = None
         self._source_refresh_deferred = False
-        if not accepted and previous is not None and previous.prior_fit is not None:
-            previous.prior_fit.restore()
+        if not accepted and previous is not None:
+            if previous.prior_fit is not None:
+                previous.prior_fit.restore()
+            if previous.request is not None and self._managed_calculation is not None:
+                self._managed_calculation.graph.abort_tool(previous.request)
 
     @property
     def primary_input(self) -> str | None:
@@ -5110,7 +5165,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         elif primary_input is not None:
             raise ValueError("primary_input requires at least one script input")
 
-        if self._managed_result_callback is not None:
+        if self._managed_calculation is not None:
             manager, uid = self._managed_output_imagetool_parent()
             if (
                 manager is not None
@@ -5275,7 +5330,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def finalize_source_refresh(self) -> None:
         """Record that the current source refresh has been applied to the tool."""
-        if self._source_refresh_deferred and not self._pending_inputs_current():
+        if not self._pending_inputs_current():
             self.abort_source_refresh()
             return
         rerun_requested = self._source_refresh_rerun_requested
@@ -5301,11 +5356,19 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     changed=transaction.script_inputs != self._script_inputs
                 ):
                     self._script_inputs = transaction.script_inputs
+            request = transaction.request if transaction is not None else None
             self._discard_input_transaction(accepted=True)
-            self._set_source_state(
+            state: typing.Literal["stale", "fresh"] = (
                 "stale" if rerun_requested and not self._source_auto_update else "fresh"
             )
-            self._publish_accepted_data()
+            if request is None:
+                self._set_source_state(state)
+                self._publish_accepted_data()
+            else:
+                with QtCore.QSignalBlocker(self):
+                    self._set_source_state(state)
+                self._publish_accepted_data(request)
+                self.sigInfoChanged.emit()
         if rerun_requested and self._source_auto_update:
             single_shot(self, 0, self._rerun_source_refresh)
 
@@ -5348,6 +5411,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _set_source_auto_update(self, value: bool) -> None:
         """Update the auto-refresh flag and notify manager-facing UI state."""
         self._source_auto_update = bool(value)
+        attached = self._managed_calculation
+        if attached is not None and attached.graph.owns_inputs(attached.uid):
+            attached.graph.set_auto(attached.uid, enabled=value)
         self._refresh_source_status_widget()
         self.sigInfoChanged.emit()
 
@@ -5423,7 +5489,15 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return dict(inputs)
 
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool | None:
-        """Apply a validated complete input mapping to the existing window."""
+        """Apply validated inputs to a standalone window.
+
+        Use Refresh to update a managed calculation from its recorded inputs.
+        """
+        if self._managed_calculation is not None:
+            raise RuntimeError("Use Refresh to replace inputs of a managed calculation")
+        return self._update_inputs(inputs)
+
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool | None:
         del inputs
         raise NotImplementedError(
             f"{type(self).__name__} must implement update_inputs() to support "
@@ -5476,7 +5550,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         refreshed_script_inputs: Sequence[ScriptInput],
         *,
         on_commit: Callable[[], None] | None = None,
-        is_current: Callable[[], bool] | None = None,
+        request: ToolRequest | None = None,
         publication_context: Callable[[], contextlib.AbstractContextManager[None]] = (
             contextlib.nullcontext
         ),
@@ -5502,9 +5576,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._discard_input_transaction()
             self._source_refreshing = True
             self._pending_input_transaction = _ToolInputTransaction(
-                refreshed_inputs, on_commit, publication_context, is_current
+                refreshed_inputs, on_commit, publication_context, request
             )
             try:
+                if request is not None:
+                    with QtCore.QSignalBlocker(self):
+                        return self._update_inputs(validated)
                 return self.update_inputs(validated)
             except Exception:
                 self.abort_source_refresh()
@@ -6022,11 +6099,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             ds.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
                 references
             )
-        return (
-            self._append_persistence_payload(ds)
-            if fit is None
-            else fit.append_report(ds)
-        )
+        return self._append_persistence_payload(ds)
 
     def to_dataset(self) -> xr.Dataset:
         """Get the :class:`xarray.Dataset` representation of the tool window.

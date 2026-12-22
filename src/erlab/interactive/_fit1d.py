@@ -43,6 +43,7 @@ if typing.TYPE_CHECKING:
     import lmfit
     import varname
 
+    from erlab._provenance._graph import ToolRequest
     from erlab._provenance._model import ScriptInput, ToolProvenanceSpec
     from erlab.interactive._figurecomposer._fit_sources import (
         FigureFitParameterSourceSnapshot,
@@ -1010,6 +1011,8 @@ class _FitJob:
     target_index: int | None
     fit_range: tuple[float, float] | None = None
     figure_metadata: xr.Dataset | None = None
+    request: ToolRequest | None = None
+    standalone_inputs: tuple[ScriptInput, ...] | None = None
 
 
 class _FitWorker(threading.Thread):
@@ -4399,7 +4402,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         elapsed = time.perf_counter() - t0
         self._set_fit_stats(result, elapsed=elapsed)
         self._sync_fit_result_state()
-        self._cache_fit_result_payload()
+        if self._serialized_fit_result_blob is None:
+            self._cache_fit_result_payload()
         self._mark_fit_fresh()
         if self._source_refresh_deferred:
             self.finalize_source_refresh()
@@ -4530,6 +4534,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._discard_restore_work(key=self._PERSISTED_FIT_RESULT_VAR)
 
     def _fit_result_blob_for_persistence(self) -> np.ndarray | None:
+        report = self._recorded_report()
+        if report is not None:
+            return report[self._PERSISTED_FIT_RESULT_VAR].values
         if self._serialized_fit_result_blob is None:
             if self._fit_result_dataset_for_persistence() is None:
                 return None
@@ -4538,18 +4545,25 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             return None
         return np.array(self._serialized_fit_result_blob, copy=True)
 
-    def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
-        return self._append_fit_report(
-            ds,
-            self._fit_result_blob_for_persistence(),
-            current=self._pending_persisted_fit_is_current
-            if self._pending_persisted_fit_is_current is not None
-            else self._fit_is_current,
+    def _calculation_report(self) -> xr.Dataset | None:
+        if self._serialized_fit_result_blob is None:
+            self._cache_fit_result_payload()
+        blob = self._serialized_fit_result_blob
+        if blob is None:
+            return None
+        return xr.Dataset(
+            {self._PERSISTED_FIT_RESULT_VAR: (self._PERSISTED_FIT_RESULT_DIM, blob)}
         )
 
-    def _append_fit_report(
-        self, ds: xr.Dataset, blob: np.ndarray | None, *, current: bool
-    ) -> xr.Dataset:
+    def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
+        blob = self._fit_result_blob_for_persistence()
+        pending = self._pending_input_transaction
+        if pending is not None and pending.prior_fit is not None:
+            current = pending.prior_fit.current
+        elif self._pending_persisted_fit_is_current is not None:
+            current = self._pending_persisted_fit_is_current
+        else:
+            current = self._fit_is_current
         if blob is None:
             return ds
         ds = ds.copy()
@@ -4665,11 +4679,24 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     def _fit_job(self) -> _FitJob:
         """Return the immutable identity for a new worker."""
-        return _FitJob(self._fit_config_revision, None)
+        request = self._calculation_request()
+        return _FitJob(
+            self._fit_config_revision,
+            None,
+            request=request,
+            standalone_inputs=self.active_script_inputs if request is None else None,
+        )
 
     def _fit_job_is_current(self, job: _FitJob) -> bool:
         """Return whether an outcome still belongs to the active configuration."""
-        return job.revision == self._fit_config_revision
+        return (
+            job.revision == self._fit_config_revision
+            and (
+                job.standalone_inputs is None
+                or job.standalone_inputs == self.active_script_inputs
+            )
+            and self._request_current(job.request)
+        )
 
     def _fit_timed_out(self, start_time: float) -> None:
         elapsed = time.perf_counter() - start_time
@@ -4681,7 +4708,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._set_elapsed_status(elapsed, timed_out=True)
         self._mark_fit_stale()
         if self._source_refresh_deferred:
-            self.finalize_source_refresh()
+            self.abort_source_refresh()
 
     def _fit_errored(self, detailed_text: str | None = None) -> None:
         self._show_error(
@@ -4690,7 +4717,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._set_fit_stats(None)
         self._mark_fit_stale()
         if self._source_refresh_deferred:
-            self.finalize_source_refresh()
+            self.abort_source_refresh()
 
     def _fit_start_errored(self, *, multi: bool) -> None:
         self._fit_thread = None
@@ -4847,7 +4874,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         else:
             self._set_fit_running(False, multi=self._fit_running_multi)
         if self._source_refresh_deferred:
-            self.finalize_source_refresh()
+            self.abort_source_refresh()
 
     def _run_fit(self) -> bool:
         def _on_success(result_ds: xr.Dataset) -> None:
@@ -6154,7 +6181,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._fit_configuration_changed()
         return self._cancel_fit(wait=True, timeout_ms=timeout_ms)
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         if self._fit_running():
             self._cancel_fit_for_state_change()
         had_fit = self._last_result_ds is not None

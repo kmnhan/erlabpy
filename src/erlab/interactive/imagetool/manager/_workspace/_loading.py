@@ -344,6 +344,7 @@ class _WorkspaceLoader:
         self._skipped_workspace_nodes: list[tuple[str, str, str, Exception]] = []
         self._revision_load_roots: set[str] | None = None
         self._incoming_graph: GraphDocument | None = None
+        self._incoming_reports: dict[str, xr.Dataset | Callable[[], xr.Dataset]] = {}
         self._incoming_histories: dict[str, _ProvenanceRevision] = {}
 
     @staticmethod
@@ -1045,6 +1046,7 @@ class _WorkspaceLoader:
             else workspace_format._workspace_operation_graph(manifest)
         )
         previous_graph = self._incoming_graph
+        previous_reports = self._incoming_reports
         previous_operations = self._manager._operations
         revisions = previous_operations.revisions
         previous_revision_ids = frozenset() if replace else revisions.revision_ids
@@ -1093,6 +1095,7 @@ class _WorkspaceLoader:
                 try:
                     with incoming_revisions.retain(incoming_ids) as roots:
                         self._incoming_graph = incoming_graph
+                        self._incoming_reports = {}
                         self._incoming_histories = histories
                         self._revision_load_roots = roots
                         if replace:
@@ -1143,6 +1146,7 @@ class _WorkspaceLoader:
                             # A backup can reuse the rejected file's window IDs.
                             # Restore its own settings and checkpoints.
                             self._incoming_graph = previous_graph
+                            self._incoming_reports = previous_reports
                             self._incoming_histories = previous_histories
                             self._manager._operations.discard_workspace()
                             try:
@@ -1161,6 +1165,7 @@ class _WorkspaceLoader:
                     raise
         finally:
             self._incoming_graph = previous_graph
+            self._incoming_reports = previous_reports
             self._incoming_histories = previous_histories
             self._revision_load_roots = previous_roots
             if backup is not None:
@@ -1402,6 +1407,21 @@ class _WorkspaceLoader:
         | None = None,
         reserved_uids: Mapping[str, str] | None = None,
     ) -> int | str:
+        saved_uid = self._workspace_saved_uid_from_dataset(ds)
+        if (
+            self._incoming_graph is not None
+            and saved_uid is not None
+            and (entry := self._incoming_graph.entries.get(saved_uid)) is not None
+            and entry.report_variables
+        ):
+            variables = entry.report_variables
+            self._incoming_reports[saved_uid] = (
+                ds[list(variables)].load()
+                if pending_workspace_tool_payload is None
+                else functools.partial(
+                    self._load_report, pending_workspace_tool_payload, variables
+                )
+            )
         if pending_workspace_tool_payload is not None:
             ds = self._workspace_tool_dataset_with_canonical_inputs(
                 ds,
@@ -1410,7 +1430,6 @@ class _WorkspaceLoader:
             self.pending._validate_pending_workspace_tool_dataset(
                 ds, parent_target=parent_target
             )
-            saved_uid = self._workspace_saved_uid_from_dataset(ds)
             pending_ds = self._workspace_dataset_with_reserved_uid(ds, reserved_uids)
             target = self.pending._register_pending_workspace_tool(
                 pending_ds,
@@ -1426,7 +1445,7 @@ class _WorkspaceLoader:
             )
             return target
 
-        uid = self._manager._next_node_uid(self._workspace_saved_uid_from_dataset(ds))
+        uid = self._manager._next_node_uid(saved_uid)
         if parent_target is None:
             location_prefix = f"figures/{uid}"
         else:
@@ -1471,7 +1490,6 @@ class _WorkspaceLoader:
                     )
                 )
             with _workspace_load_stage(profiler, "tool manager registration"):
-                saved_uid = self._workspace_saved_uid_from_dataset(ds)
                 reserved_uid = (
                     saved_uid
                     if saved_uid is None or reserved_uids is None
@@ -2098,6 +2116,13 @@ class _WorkspaceLoader:
                 loaded_count += 1
         return loaded_count
 
+    @staticmethod
+    def _load_report(
+        payload: tuple[str | os.PathLike[str], str], variables: tuple[str, ...]
+    ) -> xr.Dataset:
+        with workspace_arrays.open_workspace_dataset(*payload, chunks=None) as ds:
+            return ds[list(variables)].load()
+
     def _restore_workspace_dependencies(
         self,
         targets: Mapping[str, int | str],
@@ -2143,6 +2168,7 @@ class _WorkspaceLoader:
             nodes,
             uid_map,
             ids,
+            reports=self._incoming_reports,
             checkpoint_ids=(
                 row["revision_id"]
                 for row in manifest.get("provenance_revisions", ())

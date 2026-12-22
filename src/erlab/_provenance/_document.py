@@ -598,6 +598,28 @@ class RecordedSpec(ToolProvenanceSpec):
             return None
 
 
+class _ToolOperand(_Record):
+    name: str
+    source: _Id | None
+    role: ScriptInputDataRole
+    revision: _Id
+    selection: tuple[_Operation, ...] = ()
+    primary: bool = False
+    target: bool = False
+
+    @classmethod
+    def capture(cls, item: ToolInput) -> typing.Self:
+        return cls(
+            name=item.name,
+            source=item.source.entry_id if isinstance(item.source, Follow) else None,
+            role=item.role,
+            revision=item.revision_id,
+            selection=copy.deepcopy(item.selection),
+            primary=item.primary,
+            target=item.target,
+        )
+
+
 class _Entry(_Record):
     source: _Id
     displayed: _Id
@@ -610,8 +632,11 @@ class _Entry(_Record):
     preview_unavailable: bool = pydantic.Field(
         default=False, exclude_if=lambda value: not value
     )
-    tracked_inputs: tuple[tuple[str, _Id, ScriptInputDataRole, _Id], ...] = (
-        pydantic.Field(default=(), exclude_if=lambda value: not value)
+    report_variables: tuple[_Id, ...] = pydantic.Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    tracked_inputs: tuple[_ToolOperand, ...] = pydantic.Field(
+        default=(), exclude_if=lambda value: not value
     )
     tool_invalidated: bool = pydantic.Field(
         default=False, exclude_if=lambda value: not value
@@ -767,14 +792,9 @@ class GraphDocument(_Record):
                     outputs=dict(row.outputs),
                     preview_unavailable=row.preview_unavailable,
                     tool_invalidated=row.tool_invalidated,
+                    report_variables=row.report_variables,
                     tracked_inputs=tuple(
-                        (
-                            item.name,
-                            item.source.entry_id,
-                            item.source.role,
-                            item.revision_id,
-                        )
-                        for item in row.tracked_inputs
+                        _ToolOperand.capture(item) for item in row.tracked_inputs
                     ),
                 )
                 for uid, row in graph._entries.items()
@@ -794,6 +814,7 @@ class GraphDocument(_Record):
         revision_ids: Mapping[str, str],
         checkpoint_ids: frozenset[str],
         checkpoint: Callable[[str], xr.DataArray],
+        reports: Mapping[str, xr.Dataset | Callable[[], xr.Dataset]] | None = None,
         readers: Mapping[object, Iterable[str]] | None = None,
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
@@ -980,6 +1001,17 @@ class GraphDocument(_Record):
             future_recipe = (
                 None if saved_entry.recipe is None else recipes[saved_entry.recipe]
             )
+            if saved_entry.report_variables:
+                if (
+                    saved_entry.preview_unavailable
+                    or reports is None
+                    or old not in reports
+                ):
+                    raise ValueError("Missing report for an accepted calculation")
+                payload = reports[old]
+                records[shown].report = (
+                    payload if callable(payload) else graph._capture_report(payload)
+                )
             if saved_entry.tracked_inputs and future_recipe is not None:
                 raise ValueError("A tool input cannot replace a recipe binding")
             entry = ImageToolEntry(
@@ -991,9 +1023,22 @@ class GraphDocument(_Record):
                 outputs=outputs,
                 preview_unavailable=saved_entry.preview_unavailable,
                 tool_invalidated=saved_entry.tool_invalidated,
+                report_variables=saved_entry.report_variables,
                 tracked_inputs=tuple(
-                    ToolInput(name, Follow(uid_map[parent], role), revision(key))
-                    for name, parent, role, key in saved_entry.tracked_inputs
+                    ToolInput(
+                        item.name,
+                        Follow(uid_map[item.source], item.role)
+                        if item.source is not None and item.source in uid_map
+                        else Pin(revision(item.revision)),
+                        revision(item.revision),
+                        copy.deepcopy(item.selection),
+                        item.primary,
+                        item.target,
+                        item.role
+                        if item.source is None or item.source not in uid_map
+                        else "displayed",
+                    )
+                    for item in saved_entry.tracked_inputs
                 ),
             )
             update.bind(entry, checkpoint, checkpoint)

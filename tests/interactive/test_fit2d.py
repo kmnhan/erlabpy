@@ -1792,6 +1792,7 @@ def test_fit2d_update_inputs_preserves_state_and_refit(
         .xlm.modelfit(win._coord_name, model=win._model, params=win._params)
         .load()
     )
+    win._sync_fit_result_state(notify=False)
 
     called: list[bool] = []
     monkeypatch.setattr(win, "_run_fit", lambda: called.append(True) or True)
@@ -1801,7 +1802,11 @@ def test_fit2d_update_inputs_preserves_state_and_refit(
     new_data.data = np.asarray(new_data.data) * 1.1
     win.update_inputs({"data": new_data})
 
-    assert win.tool_status == status
+    # The new scan has no fitted parameters to overlay yet.
+    assert win.tool_status.params == status.params
+    assert win.tool_status.state2d.y_limits == status.state2d.y_limits
+    assert win.y_index_spin.value() == 1
+    assert all(row is None for row in win._result_ds_full)
     xr.testing.assert_identical(win.tool_data, new_data)
     assert win._fit_is_current is False
     assert not called
@@ -1811,6 +1816,7 @@ def test_fit2d_update_inputs_preserves_state_and_refit(
         .xlm.modelfit(win._coord_name, model=win._model, params=win._params)
         .load()
     )
+    win._sync_fit_result_state(notify=False)
     win.refit_on_source_update_check.setChecked(True)
     newer_data = new_data.copy(deep=True)
     newer_data.data = np.asarray(newer_data.data) * 1.05
@@ -2183,6 +2189,7 @@ def test_fit2d_apply_inputs_auto_refit_after_waiting_cancelled_thread(
         .xlm.modelfit(win._coord_name, model=win._model, params=win._params)
         .load()
     )
+    win._sync_fit_result_state(notify=False)
     win.refit_on_source_update_check.setChecked(True)
 
     started: list[bool] = []

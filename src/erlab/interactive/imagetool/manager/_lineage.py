@@ -360,8 +360,10 @@ class _LineageController:
             dependent = self._manager._tool_graph.nodes.get(dependent_uid)
             if dependent is not None and dependent.is_imagetool:
                 self._manager._operations.sync_checkpoint_state(dependent)
-            elif dependent is not None and (
-                graph.owns_inputs(dependent_uid) or dependent.tool_script_inputs
+            elif (
+                dependent is not None
+                and not graph.owns_inputs(dependent_uid)
+                and dependent.tool_script_inputs
             ):
                 state = self._tool_input_source_state(dependent)
                 status = self._manager._dependency_tracker.status_for_uid(dependent_uid)
@@ -388,11 +390,7 @@ class _LineageController:
                             dependent_uid,
                             allow_recorded=False,
                         )
-                elif not graph.owns_inputs(dependent_uid) and (
-                    state == "stale" or status == "changed"
-                ):
-                    # The graph already notified native tools. A delayed
-                    # snapshot event must not overwrite their current status.
+                elif state == "stale" or status == "changed":
                     self._propagate_source_state_from_uid(dependent_uid, "stale")
             self._manager._schedule_details_refresh(dependent_uid)
             if self._manager._is_figure_uid(dependent_uid):
@@ -1065,6 +1063,10 @@ class _LineageController:
         reloaded_uids = set() if reloaded_uids is None else reloaded_uids
         if target_uid in reloaded_uids:
             return True
+        if self._manager._operations.graph.owns_inputs(target_uid):
+            return self._manager._operations.update(
+                target_uid, reload=force_live_reload, reloaded_uids=reloaded_uids
+            )
         if target_uid in self._tool_input_refresh_uids:
             return False
         self._tool_input_refresh_uids.add(target_uid)
@@ -1110,45 +1112,27 @@ class _LineageController:
                 return defer_refresh()
             if plan == "failed":
                 return fail_refresh()
-            operations = self._manager._operations
             try:
-                if operations.can_refresh_preview(target_uid, tool):
-                    if force_live_reload:
-                        operations.graph.reload(target_uid, reloaded_uids=reloaded_uids)
-                    else:
-                        operations.graph.refresh(target_uid)
-                    updated = True
-                else:
-                    resolved, refreshed_inputs, revisions = self._rebuild_tool_inputs(
-                        plan.script_inputs,
-                        target_uid,
-                        self._live_input_resolver(
-                            target_node_uid=plan.target_uid,
-                            live_uids=plan.live_uids,
+                resolved, refreshed_inputs, revisions = self._rebuild_tool_inputs(
+                    plan.script_inputs,
+                    target_uid,
+                    self._live_input_resolver(
+                        target_node_uid=plan.target_uid,
+                        live_uids=plan.live_uids,
+                    ),
+                    allow_recorded=allow_recorded,
+                )
+                with node._suspend_descendant_propagation():
+                    updated = tool._apply_inputs(
+                        resolved,
+                        refreshed_inputs,
+                        on_commit=lambda: self._manager._provenance_revisions.merge(
+                            revisions
                         ),
-                        allow_recorded=allow_recorded,
+                        publication_context=(
+                            self._manager._workspace_controller.local_provenance_change
+                        ),
                     )
-                    with node._suspend_descendant_propagation():
-                        updated = tool._apply_inputs(
-                            resolved,
-                            refreshed_inputs,
-                            is_current=functools.partial(
-                                operations.graph.tool_inputs_current,
-                                target_uid,
-                                {
-                                    item.name: item.revision_id
-                                    for item in refreshed_inputs
-                                },
-                            )
-                            if operations.graph.owns_inputs(target_uid)
-                            else None,
-                            on_commit=lambda: self._manager._provenance_revisions.merge(
-                                revisions
-                            ),
-                            publication_context=(
-                                self._manager._workspace_controller.local_provenance_change
-                            ),
-                        )
             except _TrustedProvenanceReplayCancelled:
                 return fail_refresh()
             except Exception as exc:
@@ -1714,7 +1698,7 @@ class _LineageController:
             node = self._manager._node_for_target(target)
         except KeyError:
             return "The selected item is no longer available. Select an open item."
-        if self._manager._operations.graph.has_recipe(node.uid):
+        if self._manager._operations.graph.owns_inputs(node.uid):
             return self._manager._operations.reload_problem(node.uid)
         if isinstance(target, str):
             if (boundary := self._reload_target_for_child(target)) is not None:
@@ -1774,7 +1758,7 @@ class _LineageController:
         reloaded_uids = set() if reloaded_uids is None else reloaded_uids
         if node.uid in reloaded_uids:
             reloaded = True
-        elif self._manager._operations.graph.has_recipe(
+        elif self._manager._operations.graph.owns_inputs(
             node.uid
         ) or self._script_uses_graph(node):
             roots = {node.uid, *additional}
@@ -1961,7 +1945,7 @@ class _LineageController:
         )
 
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
-        if self._manager._operations.graph.has_recipe(uid):
+        if self._manager._operations.graph.owns_inputs(uid):
             return self._manager._operations.update(uid)
         node = self._manager._tool_graph.nodes.get(uid)
         if (

@@ -69,7 +69,7 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
-    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._graph import DisplayFilter, ToolRequest
     from erlab._provenance._model import ToolOutputEdit, ToolProvenanceOperation
     from erlab._provenance._replay import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -589,7 +589,7 @@ class _ManagedWindowNode(QtCore.QObject):
         with contextlib.suppress(Exception):
             old.sigStateChanged.disconnect(self._handle_tool_state_changed)
         if old._uses_graph_outputs():
-            old._managed_result_callback = None
+            old._managed_calculation = None
         else:
             with contextlib.suppress(Exception):
                 old.sigDataChanged.disconnect(self._handle_tool_data_changed)
@@ -746,7 +746,13 @@ class _ManagedWindowNode(QtCore.QObject):
         tool.sigInfoChanged.connect(self._handle_tool_info_changed)
         tool.sigStateChanged.connect(self._handle_tool_state_changed)
         if tool._uses_graph_outputs():
-            tool._managed_result_callback = self._handle_tool_data_changed
+            operations = self.manager._operations
+            tool._managed_calculation = erlab.interactive.utils._ManagedCalculation(
+                self.uid,
+                operations.graph,
+                self._handle_tool_data_changed,
+                operations.read_operand,
+            )
         else:
             tool.sigDataChanged.connect(self._handle_tool_data_changed)
         tool._managed_output_edit = self._handle_output_settings_changed
@@ -1117,6 +1123,19 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_payload_attrs = (
             None if payload_attrs is None else dict(payload_attrs)
         )
+        if kind == "tool":
+            graph = self.manager._operations.graph
+            if self.uid in graph and (
+                variables := graph.entry(self.uid).report_variables
+            ):
+                graph.rebind_tool_report(
+                    self.uid,
+                    functools.partial(
+                        self.manager._workspace_controller.loading._load_report,
+                        self._pending_workspace_payload,
+                        variables,
+                    ),
+                )
         self.pending_workspace_source_uids = None
         self._pending_workspace_metadata_cache = None
         self._pending_workspace_preview_cache = None
@@ -2539,7 +2558,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def source_auto_update(self) -> bool:
         graph = self.manager._operations.graph
-        if graph.has_recipe(self.uid):
+        if graph.owns_inputs(self.uid):
             return graph.entry(self.uid).auto
         if self.tool_window is not None:
             return self.tool_window.source_auto_update
@@ -3323,7 +3342,9 @@ class _ManagedWindowNode(QtCore.QObject):
             )
 
     def _handle_tool_data_changed(
-        self, preview: erlab.interactive.utils._ToolPreview | None = None
+        self,
+        preview: erlab.interactive.utils._ToolPreview | None = None,
+        request: ToolRequest | None = None,
     ) -> None:
         manager = self.manager
         if (
@@ -3344,7 +3365,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if tool is not None and tool._uses_graph_outputs():
             if not self._suspend_snapshot_token_updates:
                 self._stage_snapshot_token()
-                manager._operations.accept_tool_result(self, preview)
+                manager._operations.accept_tool_result(self, preview, request)
                 self._schedule_snapshot_token_refresh(defer_refresh=True)
         else:
             self._advance_snapshot_token(defer_refresh=True)
@@ -3426,7 +3447,9 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def _set_source_auto_update(self, value: bool) -> None:
         graph = self.manager._operations.graph
-        if graph.has_recipe(self.uid):
+        if self.tool_window is not None:
+            self.tool_window._set_source_auto_update(value)
+        elif graph.owns_inputs(self.uid):
             graph.set_auto(self.uid, enabled=value)
         else:
             self._source_auto_update = bool(value)
@@ -3582,7 +3605,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def reload_source_data(self) -> bool:
         """Reload this node through its one applicable framework path."""
-        if self.manager._operations.graph.has_recipe(self.uid):
+        if self.manager._operations.graph.owns_inputs(self.uid):
             return self.manager._operations.update(self.uid, reload=True)
         if self.tool_window is None:
             if not self.is_imagetool:
@@ -3604,6 +3627,8 @@ class _ManagedWindowNode(QtCore.QObject):
         return False
 
     def reload_unavailable_reason(self) -> str | None:
+        if self.manager._operations.graph.owns_inputs(self.uid):
+            return self.manager._operations.reload_problem(self.uid)
         tool = self.tool_window
         if tool is None:
             return "The selected tool is no longer available. Select an open item."
@@ -3712,6 +3737,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self._notify_change(_ManagedNodeChange.ROW | _ManagedNodeChange.INFO)
 
     def _update_from_parent_source(self) -> bool:
+        if self.manager._operations.graph.owns_inputs(self.uid):
+            return self.manager._operations.update(self.uid)
         if not self.materialize_pending_workspace_payload():
             return False
         if self.tool_window is not None:
