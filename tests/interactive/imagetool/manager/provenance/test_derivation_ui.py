@@ -4623,7 +4623,11 @@ def test_derivative_editor_reload_from_recorded_file(manager_context, tmp_path):
             ],
             primary_input="data",
         )
-        uid = manager._actions_controller._register_childtool(editor, 0, show=False)
+        # Released files can refer to a scan whose window was already closed.
+        uid = manager._actions_controller._register_childtool(
+            editor, 0, input_nodes=None, show=False
+        )
+        manager._operations.attach_tool(manager._child_node(uid))
         with xr.set_options(keep_attrs=False):
             editor.tab_widget.setCurrentIndex(4)
         graph = manager._operations.graph
@@ -4774,9 +4778,7 @@ def test_derivative_output_install_failure(manager_context, monkeypatch):
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         editor = DerivativeTool(scan)
         editor.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
-        editor_id = manager._actions_controller._register_childtool(
-            editor, 0, show=False
-        )
+        editor_id = manager.add_childtool(editor, script_inputs={"data": 0}, show=False)
         errors = Mock()
         monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
         with monkeypatch.context() as patch:

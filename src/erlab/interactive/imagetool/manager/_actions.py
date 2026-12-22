@@ -1029,6 +1029,7 @@ class _ActionsController:
                     new_target = self._register_childtool(
                         duplicate,
                         parent_target,
+                        input_nodes=None,
                         show=False,
                         snapshot_token=node.snapshot_token,
                         source_snapshot_token=node.source_snapshot_token,
@@ -1741,7 +1742,7 @@ class _ActionsController:
         tool: erlab.interactive.utils.ToolWindow,
         parent: int | str,
         *,
-        input_nodes: Mapping[str, _ManagedWindowNode] | None = None,
+        input_nodes: Mapping[str, _ManagedWindowNode] | None,
         show: bool,
         uid: str | None = None,
         snapshot_token: str | None = None,

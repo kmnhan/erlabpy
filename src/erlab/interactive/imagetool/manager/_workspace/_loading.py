@@ -1551,6 +1551,7 @@ class _WorkspaceLoader:
                     target = self._manager._actions_controller._register_childtool(
                         tool,
                         parent_target,
+                        input_nodes=None,
                         show=_workspace_dataset_window_visible(ds, "tool"),
                         uid=reserved_uid,
                         snapshot_token=ds.attrs.get("manager_node_snapshot_token"),

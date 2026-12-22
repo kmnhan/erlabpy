@@ -9250,7 +9250,9 @@ def test_dependency_index_reads_editor_inputs_without_generating_code(
         if bound:
             uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
         else:
-            uid = manager._actions_controller._register_childtool(tool, 0, show=False)
+            uid = manager._actions_controller._register_childtool(
+                tool, 0, input_nodes=None, show=False
+            )
 
         monkeypatch.setattr(
             tool,

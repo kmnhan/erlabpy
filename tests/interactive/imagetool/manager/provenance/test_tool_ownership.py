@@ -1260,7 +1260,9 @@ def test_attach_before_first_run_retains_the_original_input(manager_context, tmp
         parent.slicer_area.replace_source_data(scan * 2)
         # Released workspaces register all windows before adopting the
         # recorded inputs, which may already differ from the live source.
-        editor = manager._actions_controller._register_childtool(tool, 0, show=False)
+        editor = manager._actions_controller._register_childtool(
+            tool, 0, input_nodes=None, show=False
+        )
         manager._operations.attach_tool(manager._child_node(editor))
         controller = manager._workspace_controller
 
