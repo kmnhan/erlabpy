@@ -639,6 +639,25 @@ def test_mixed_import_keeps_closed_figure_source_detached(
         )
 
 
+@pytest.mark.parametrize("save_as", [False, True])
+def test_first_save_replaces_released_tool_inputs(manager_context, tmp_path, save_as):
+    original = _released_workspace(tmp_path, "v3.30.1-derivative")
+    saved = tmp_path / "converted.itws" if save_as else original
+    with manager_context() as manager:
+        graph = _open(manager, original)
+        (editor,) = manager._node_for_target(0)._childtool_indices
+        tool = manager.get_childtool(editor)
+        (operand,) = graph.tracked_inputs(editor)
+        expected = tool.tool_data.compute()
+        # The editor has not yet run in this version. Saving still needs to
+        # replace the released input binding, including on an unchanged tool.
+        manager._workspace_controller.saving._save_workspace_document(saved)
+        graph = _open(manager, saved)
+        (restored,) = graph.tracked_inputs(editor)
+        assert restored == operand
+        xr.testing.assert_identical(graph.read_operand(restored), expected)
+
+
 def test_released_mesh_outputs_keep_accepted_values_until_refresh(
     accept_dialog, manager_context, monkeypatch, qtbot, tmp_path
 ) -> None:

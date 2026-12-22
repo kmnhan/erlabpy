@@ -28,6 +28,9 @@ unless specified below. Hide the windows before saving, except for MeshTool.
 
 ## [v3.30.1](https://github.com/kmnhan/erlabpy/tree/dde71605a2ceea84b85d63781606a5f5dbc5c23f) (schema 7)
 
+- **derivative**. With `x = np.arange(6.)`, open
+  `(x[:, None] + 2 * x[None, :]) ** 3` on `(alpha, eV)` in DerivativeTool.
+  Open the result in ImageTool and hide all three windows before saving.
 - **duplicate**. Start with `np.arange(24, dtype=np.float32).reshape(2, 3, 4)`
   on `(z, x, y)` with `z = [10., 11.]`. Add `scan.isel(z=1)` as a child
   with Auto off. Replace the scan with `scan + 1`, refresh the child, then

@@ -1781,35 +1781,36 @@ class _WorkspaceSaver:
         finally:
             self._manager._workspace_state.saving_depth -= 1
 
-    def _prepare_tool_results(
-        self, previous_entries: Mapping[str, Mapping[str, typing.Any]]
-    ) -> tuple[dict[str, frozenset[str]], set[str]]:
-        """Find editors with retained results and older payloads to rewrite."""
-        # Even a result with no open ImageTool was published when accepted.
+    def _prepare_tool_payloads(self) -> tuple[dict[str, frozenset[str]], set[str]]:
+        """Reuse a tool payload only if its references match the graph."""
         result_keys = {}
-        migrate_results = set()
+        rewrite = set()
+        graph = self._manager._operations.graph
         for uid, node in self._manager._tool_graph.nodes.items():
             if node.is_imagetool:
                 self._manager._operations.observe_source(node, capture_delayed=True)
                 continue
             tool = node.tool_window
-            if tool is None or not (definitions := tool._result_definitions()):
+            if tool is None or not graph.owns_inputs(uid):
                 continue
-            graph = self._manager._operations.graph
-            outputs = graph.tool_result_revisions(uid)
-            if not outputs:
+            references = node._workspace_tool_data_references
+            # Released tools used an embedded scan or a Manager reference.
+            # Every native tool now has a primary operand, even before a fit.
+            if references.get(_persistence_constants.SAVED_TOOL_DATA_NAME) != {
+                "kind": "graph_input"
+            }:
+                rewrite.add(uid)
+            definitions = tool._result_definitions()
+            if not definitions or not (outputs := graph.tool_result_revisions(uid)):
                 continue
             if any(name not in outputs for name, _ in definitions.values()):
                 raise ValueError("The workspace is missing a named tool result")
             result_keys[uid] = frozenset(definitions)
-            if uid in previous_entries and any(
-                node._workspace_tool_data_references.get(name)
-                != {"kind": "graph_result"}
-                for name in definitions
+            if any(
+                references.get(name) != {"kind": "graph_result"} for name in definitions
             ):
-                # Upgrade older open editors with embedded results on save.
-                migrate_results.add(uid)
-        return result_keys, migrate_results
+                rewrite.add(uid)
+        return result_keys, rewrite
 
     def _workspace_generation_save_snapshot(
         self,
@@ -1884,7 +1885,7 @@ class _WorkspaceSaver:
             )
         }
 
-        result_keys, migrate_results = self._prepare_tool_results(previous_entries)
+        result_keys, migrate_tools = self._prepare_tool_payloads()
         script_snapshot = self._workspace_script_snapshot()
         graph_version = self._manager._operations.graph.workspace_version
         manifest, revision_records, document = self._workspace_manifest(
@@ -1914,7 +1915,7 @@ class _WorkspaceSaver:
         available_uids = frozenset(
             str(entry["uid"]) for entry in base_entries if "uid" in entry
         )
-        stale_reference_uids = migrate_results.union(
+        stale_reference_uids = migrate_tools.union(
             self._workspace_stale_reference_rewrite_uids(available_uids)
         )
         dirty_data = (
