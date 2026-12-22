@@ -4603,10 +4603,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 key if definition.additional_result else None
             )
         self._flush_restore_work()
-        return typing.cast(
+        data = typing.cast(
             "Callable[[], xr.DataArray | None]",
             getattr(self, definition.data_method),
         )()
+        if data is not None and definition.result_key is not None:
+            return self._data_view(data)
+        return data
 
     def output_imagetool_provenance(
         self, output_id: str | enum.Enum, data: xr.DataArray
@@ -5092,7 +5095,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _data_view(self, data: xr.DataArray) -> xr.DataArray:
         """Expose arrays without sharing mutable xarray objects with callers."""
-        if self._input_owner is None:
+        if not self._uses_graph():
             return data
         from erlab._provenance._checkpoint import protected_data
 
@@ -5641,6 +5644,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         Use Refresh to update a managed calculation from its recorded inputs.
         """
         self._require_standalone()
+        # A completed standalone run can join a Manager later. Keep its
+        # operands independent of any arrays the caller might reuse.
+        if self._uses_graph():
+            inputs = {key: self._data_view(data) for key, data in inputs.items()}
         return self._update_inputs(inputs)
 
     def _require_standalone(self) -> None:

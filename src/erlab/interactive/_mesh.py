@@ -19,6 +19,7 @@ import xarray as xr
 from qtpy import QtCore, QtWidgets
 
 import erlab
+from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._model import ToolProvenanceSpec, script
 from erlab._provenance._operations import RemoveMeshOperation, TransposeOperation
 from erlab._provenance._settings import ExecutionSettings
@@ -205,7 +206,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
             self,
         )
 
-        self._data = data
+        self._data = protected_data(data)
         self._result: _MeshResult | None = None
         self._update_output_controls()
         self._itool_corr: QtWidgets.QWidget | None = None

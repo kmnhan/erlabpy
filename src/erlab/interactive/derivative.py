@@ -40,6 +40,7 @@ import xarray as xr
 from qtpy import QtCore, QtWidgets
 
 import erlab
+from erlab._provenance._checkpoint import protected_data
 
 if typing.TYPE_CHECKING:
     import varname
@@ -245,7 +246,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
         self._pause_update = False  # To temporarily pause updates during state changes
 
-        self._data = self.validate_update_inputs({"data": data})["data"]
+        self._data = protected_data(self.validate_update_inputs({"data": data})["data"])
         self.data_has_nan = bool(self._data.isnull().any())
         if self.data_has_nan and not self._dataset_restore_in_progress:
             self.show()
@@ -386,6 +387,8 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     @result.setter
     def result(self, value: xr.DataArray) -> None:
         self._require_standalone()
+        self._result_operations = ()
+        self._preprocess_changed = True
         self._result = value
         self.update_image()
 
@@ -531,12 +534,12 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self.ydim, self.xdim = self._data.dims
             derivative = typing.cast("ImageDerivativeOperation", preview.operations[-1])
             self._restore_derivative_axis(derivative.kwargs)
-            self._processed_data = preview.processed
+            self._processed_data = protected_data(preview.processed)
             self._preprocess_changed = False
-            self.images[0].setDataArray(preview.processed)
+            self.images[0].setDataArray(self._processed_data)
             if first_preview:
                 self.plots[0].autoRange()
-        self._result = preview.result
+        self._result = protected_data(preview.result)
         self.update_image()
 
     @QtCore.Slot()
@@ -721,6 +724,10 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
         self._flush_restore_work(self._update_result_now)
+        if not self._result_operations:
+            raise ValueError(
+                "Recalculate the derivative before adding it to the Manager"
+            )
         return erlab.interactive.utils._ToolPreview(
             data=self._result,
             settings=self._result_settings,

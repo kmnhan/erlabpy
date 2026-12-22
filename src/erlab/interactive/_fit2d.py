@@ -28,6 +28,7 @@ from xarray_lmfit.modelfit import (
 )
 
 import erlab.interactive.utils
+from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._model import (
     ReplayStep,
     ToolProvenanceOperation,
@@ -50,6 +51,7 @@ from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.analysis.fit._parameter import _broadcast_uncertainty
 from erlab.interactive._fit1d import (
     Fit1DTool,
+    _capture_weighting,
     _FitJob,
     _FitRestoreState,
     _FitSetup,
@@ -57,7 +59,6 @@ from erlab.interactive._fit1d import (
     _SnapCursorLine,
     _State2D,
     _uncertainty_from_weights,
-    _validate_uncertainty_input,
     _validate_weights_input,
 )
 
@@ -501,9 +502,8 @@ class Fit2DTool(Fit1DTool):
         )
 
     def _set_uncertainty(self, uncertainty: xr.DataArray | None) -> None:
-        self._direct_weights_full = None
-        self._uncertainty_full = _validate_uncertainty_input(
-            self._data_full, uncertainty
+        self._direct_weights_full, self._uncertainty_full = _capture_weighting(
+            self._data_full, uncertainty=uncertainty
         )
         self._direct_weights = None
         self._uncertainty = self._current_uncertainty()
@@ -512,11 +512,8 @@ class Fit2DTool(Fit1DTool):
     def _set_direct_weights(
         self, weights: xr.DataArray | None, *, weights_name: str | None = None
     ) -> None:
-        self._direct_weights_full = _validate_weights_input(self._data_full, weights)
-        self._uncertainty_full = (
-            None
-            if self._direct_weights_full is None
-            else _uncertainty_from_weights(self._direct_weights_full)
+        self._direct_weights_full, self._uncertainty_full = _capture_weighting(
+            self._data_full, weights=weights
         )
         self._direct_weights = self._current_direct_weights()
         self._uncertainty = self._current_uncertainty()
@@ -678,14 +675,9 @@ class Fit2DTool(Fit1DTool):
         data_name: str,
     ) -> None:
         data = self._without_fit_range_coords(data)
-        self._data_full: xr.DataArray = data
-        if uncertainty is not None and direct_weights is not None:
-            raise ValueError("Only one of `uncertainty` and direct weights can be set")
-        self._direct_weights_full = _validate_weights_input(data, direct_weights)
-        self._uncertainty_full = (
-            _validate_uncertainty_input(data, uncertainty)
-            if self._direct_weights_full is None
-            else _uncertainty_from_weights(self._direct_weights_full)
+        self._data_full = protected_data(data)
+        self._direct_weights_full, self._uncertainty_full = _capture_weighting(
+            data, uncertainty=uncertainty, weights=direct_weights
         )
         self._y_dim_name: Hashable = data.dims[0]
         self._y_values_cache: np.ndarray | None = None

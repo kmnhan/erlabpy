@@ -824,7 +824,8 @@ class KspaceTool(KspaceToolGUI):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._data_view(self._data)
+        # A standalone viewer previews the live angle scan before conversion.
+        return self._data if self._input_owner is None else self._data_view(self._data)
 
     data = tool_data
 

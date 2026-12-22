@@ -21,6 +21,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._model import ScriptInput
 from erlab._provenance._operations import (
     GoldCorrectionOperation,
@@ -394,8 +395,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         # The display needs energy on the vertical axis. The output keeps the
         # input order, including when Manager supplies the original spectrum.
         self._input_dims = data.dims
-        if data.dims[0] != "eV":
-            data = data.copy().T
+        data = protected_data(data).transpose("eV", ...)
 
         self._along_dim: str = str(data.dims[1])
 
@@ -2252,7 +2252,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
         if data.dims.index("eV") != 1:
             data = data.T
-        self._data = data
+        self._data = protected_data(data)
 
         self.y_dim: str = str(data.dims[0])
 

@@ -499,7 +499,7 @@ def test_fit2d_import_setup_rejects_incompatible_refresh_before_replacement(
     qtbot, coordinate
 ) -> None:
     target = _make_imported_coordinate_fit2d_tool(qtbot)
-    previous_data = target.tool_data
+    previous_data = target._data_full
     replacement = (previous_data * 2.0).drop_vars("temp")
     if coordinate == "fit_axis":
         replacement = replacement.assign_coords(
@@ -518,7 +518,7 @@ def test_fit2d_import_setup_rejects_incompatible_refresh_before_replacement(
         with pytest.raises(ValueError, match="temp"):
             update({"data": replacement})
 
-        assert target.tool_data is previous_data
+        assert target._data_full is previous_data
         assert target.centralWidget() is previous_central
         assert target._model is previous_model
         assert target._params is previous_params
@@ -1572,7 +1572,8 @@ def test_fit2d_weighted_fit_broadcasts_uncertainty(
     assert isinstance(win, Fit2DTool)
     warnings, errors = _configure_fit2d_for_tests(win, monkeypatch)
 
-    assert win.uncertainty is uncertainty
+    xr.testing.assert_identical(win.uncertainty, uncertainty)
+    assert not np.shares_memory(win.uncertainty.values, uncertainty.values)
     assert not win.scale_covar_check.isChecked()
     np.testing.assert_allclose(win.data_errorbar.opts["top"], uncertainty)
 
@@ -6801,7 +6802,8 @@ def test_fit2d_tool_data_and_refresh_multipeak_model(qtbot) -> None:
     win = erlab.interactive.ftool(data, execute=False)
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
-    assert win.tool_data is win._data_full
+    xr.testing.assert_identical(win.tool_data, win._data_full)
+    assert np.shares_memory(win.tool_data.values, win._data_full.values)
 
     other_idx = 0 if win._current_idx != 0 else 1
     win._params_full[other_idx] = win._params.copy()

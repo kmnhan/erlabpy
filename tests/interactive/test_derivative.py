@@ -557,7 +557,7 @@ def test_dtool_updates_fill_and_preserves_derivative_axis(qtbot):
 
     cached = win.processed_data
     win.tab_widget.setCurrentIndex(2)
-    assert win.processed_data is cached
+    assert np.shares_memory(win.processed_data.values, cached.values)
     assert win.tool_status.mode_kwargs["along"] == "x"
 
 

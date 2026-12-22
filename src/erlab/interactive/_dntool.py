@@ -13,6 +13,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._operations import DenoiseOperation, TransposeOperation
 from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive import _persistence_constants
@@ -183,7 +184,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         self.data_name = erlab.interactive.utils._tool_window_argname(
             data_name, "data", func=DenoiseTool.__init__, fallback="data"
         )
-        self._data = self._validate_data(data)
+        self._data = protected_data(self._validate_data(data))
         self._result: xr.DataArray | None = None
         self._applied: _Parameters | None = None
         self._result_settings = ExecutionSettings()

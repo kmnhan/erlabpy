@@ -25,6 +25,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab.interactive.utils
+from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._fit_code_trust import (
     lmfit_expression_model_code_entries,
     lmfit_model_code_entry,
@@ -431,6 +432,25 @@ def _uncertainty_from_weights(weights: xr.DataArray) -> xr.DataArray:
     """Return display uncertainty derived from direct fit weights."""
     with np.errstate(divide="ignore", invalid="ignore"):
         return 1.0 / weights
+
+
+def _capture_weighting(
+    data: xr.DataArray,
+    *,
+    uncertainty: xr.DataArray | None = None,
+    weights: xr.DataArray | None = None,
+) -> tuple[xr.DataArray | None, xr.DataArray | None]:
+    """Keep the weights or absolute uncertainty actually used to fit the scan."""
+    if weights is not None:
+        if uncertainty is not None:
+            raise ValueError("Only one of `uncertainty` and direct weights can be set")
+        _validate_weights_input(data, weights)
+        weights = protected_data(weights)
+        return weights, _uncertainty_from_weights(weights)
+    if uncertainty is None:
+        return None, None
+    _validate_uncertainty_input(data, uncertainty)
+    return None, protected_data(uncertainty)
 
 
 def _load_lmfit_for_ftool_restore(
@@ -1464,18 +1484,16 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         )
 
     def _set_uncertainty(self, uncertainty: xr.DataArray | None) -> None:
-        self._direct_weights = None
-        self._uncertainty = _validate_uncertainty_input(self._data, uncertainty)
+        self._direct_weights, self._uncertainty = _capture_weighting(
+            self._data, uncertainty=uncertainty
+        )
         self._fit_configuration_changed()
 
     def _set_direct_weights(
         self, weights: xr.DataArray | None, *, weights_name: str | None = None
     ) -> None:
-        self._direct_weights = _validate_weights_input(self._data, weights)
-        self._uncertainty = (
-            None
-            if self._direct_weights is None
-            else _uncertainty_from_weights(self._direct_weights)
+        self._direct_weights, self._uncertainty = _capture_weighting(
+            self._data, weights=weights
         )
         if weights_name is not None:
             self._direct_weights_name = weights_name
@@ -1721,14 +1739,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if data.ndim != 1:
             raise ValueError("`data` must be a 1D DataArray")
 
-        self._data: xr.DataArray = data
-        if uncertainty is not None and direct_weights is not None:
-            raise ValueError("Only one of `uncertainty` and direct weights can be set")
-        self._direct_weights = _validate_weights_input(data, direct_weights)
-        self._uncertainty = (
-            _validate_uncertainty_input(data, uncertainty)
-            if self._direct_weights is None
-            else _uncertainty_from_weights(self._direct_weights)
+        self._data = protected_data(data)
+        self._direct_weights, self._uncertainty = _capture_weighting(
+            data, uncertainty=uncertainty, weights=direct_weights
         )
         self._coord_name: Hashable = data.dims[0]
         self._user_model: lmfit.Model | None = model

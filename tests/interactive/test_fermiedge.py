@@ -261,7 +261,7 @@ def test_goldtool_adaptive_toggle_is_persisted_and_forwarded(
     monkeypatch.setattr(erlab.analysis.gold, "edge", capture_edge)
     typing.cast("QtWidgets.QSpinBox", win.params_edge.widgets["# CPU"]).setValue(1)
     task = EdgeFitTask(
-        win.data,
+        win._data,
         win._along_dim,
         *win.roi_limits_ordered,
         dict(win.params_edge.values),
@@ -837,7 +837,7 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(qtbot, gold) -> None:
     win.params_edge.widgets["T (K)"].setValue(42)
     with xr.set_options(keep_attrs=True):
         task = EdgeFitTask(
-            win.data, win._along_dim, *win.roi_limits_ordered, win.params_edge.values
+            win._data, win._along_dim, *win.roi_limits_ordered, win.params_edge.values
         )
     win._fit_task = task
     win.params_edge.widgets["T (K)"].setValue(85)
@@ -1411,7 +1411,7 @@ def test_goldtool_late_task_results_do_not_update_while_closing(qtbot, gold) -> 
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
     task = EdgeFitTask(
-        win.data,
+        win._data,
         win._along_dim,
         *win.roi_limits_ordered,
         dict(win.params_edge.values),
@@ -1522,7 +1522,7 @@ def test_goldtool_post_fit_accepts_current_task(qtbot, gold) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
     task = EdgeFitTask(
-        win.data,
+        win._data,
         win._along_dim,
         *win.roi_limits_ordered,
         dict(win.params_edge.values),
@@ -1558,13 +1558,13 @@ def test_goldtool_handle_fit_failed_ignores_stale_and_closing_tasks(
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
     current_task = EdgeFitTask(
-        win.data,
+        win._data,
         win._along_dim,
         *win.roi_limits_ordered,
         dict(win.params_edge.values),
     )
     stale_task = EdgeFitTask(
-        win.data,
+        win._data,
         win._along_dim,
         *win.roi_limits_ordered,
         dict(win.params_edge.values),

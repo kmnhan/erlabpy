@@ -83,11 +83,7 @@ def _fit_reference(tool, qtbot):
     qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
 
 
-@pytest.fixture(params=list(_OUTPUTS), ids=lambda cls: cls.__name__)
-def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
-    cls = request.param
-    if cls in (GoldTool, Fit2DTool):
-        request.getfixturevalue("_collect_qt_cycles_before_refit")
+def _output_tool(cls, anglemap, gold):
     if cls is KspaceTool:
         data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
     elif cls is GoldTool:
@@ -110,59 +106,72 @@ def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
             np.arange(1.0, 31.0).reshape(5, 6) ** 2,
             coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
         )
-    data = data.rename("scan")
+    data = data.rename("scan").copy(deep=True)
+    if cls is Fit2DTool:
+        tool = erlab.interactive.ftool(
+            data,
+            model=erlab.analysis.fit.models.PolynomialModel(degree=1),
+            execute=False,
+        )
+    else:
+        tool = cls(data, data_name="scan")
+    return tool, data
+
+
+def _calculate(tool, qtbot, monkeypatch):
+    cls = type(tool)
+    if cls is Fit2DTool:
+        for i in range(3):
+            tool._set_current_index(i)
+            assert tool._run_fit()
+            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+    elif cls is GoldTool:
+        _fit_reference(tool, qtbot)
+    elif cls is DenoiseTool:
+        from erlab.analysis.image.ml import _denoise
+
+        monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+
+        def predict(_, image, tta, **kwargs):
+            assert image.shape == (8, 10)
+            assert not tta
+            return 2 * image
+
+        monkeypatch.setattr(_denoise, "_predict", predict)
+        tool.tta_check.setChecked(False)
+        tool.energy_spin.setValue(8)
+        tool.angle_spin.setValue(10)
+        tool.denoise()
+        qtbot.wait_until(tool.open_btn.isEnabled)
+        # Unapplied controls must not change the accepted run or its code.
+        tool.angle_spin.setValue(12)
+    elif cls is MeshTool:
+        tool.order_spin.setValue(1)
+        tool.n_pad_spin.setValue(0)
+        tool.roi_hw_spin.setValue(8)
+        tool.p0_spin0.setValue(16)
+        tool.p0_spin1.setValue(20)
+        tool.p1_spin0.setValue(16)
+        tool.p1_spin1.setValue(12)
+        tool.method_combo.setCurrentText("constant")
+        tool.update()
+
+
+@pytest.fixture(params=list(_OUTPUTS), ids=lambda cls: cls.__name__)
+def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
+    cls = request.param
+    if cls in (GoldTool, Fit2DTool):
+        request.getfixturevalue("_collect_qt_cycles_before_refit")
     with manager_context() as manager:
+        tool, data = _output_tool(cls, anglemap, gold)
         source = manager.add_imagetool(
             itool(data, manager=False, execute=False), show=False
         )
+        editor = add_source_childtool(manager, tool, source, show=False)
+        _calculate(tool, qtbot, monkeypatch)
         outputs = _OUTPUTS[cls]
         if cls is Fit2DTool:
-            tool = erlab.interactive.ftool(
-                data,
-                model=erlab.analysis.fit.models.PolynomialModel(degree=1),
-                execute=False,
-            )
             outputs = tuple(tool._parameter_output_id(key, "c1") for key in outputs)
-        else:
-            tool = cls(data.copy(deep=True), data_name="scan")
-        editor = add_source_childtool(manager, tool, source, show=False)
-        if cls is Fit2DTool:
-            for i in range(3):
-                tool._set_current_index(i)
-                assert tool._run_fit()
-                qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
-        elif cls is GoldTool:
-            _fit_reference(tool, qtbot)
-        elif cls is DenoiseTool:
-            from erlab.analysis.image.ml import _denoise
-
-            monkeypatch.setattr(
-                _denoise, "_load_session", lambda *a, **kw: (None, None)
-            )
-
-            def predict(_, image, tta, **kwargs):
-                assert image.shape == (8, 10)
-                assert not tta
-                return 2 * image
-
-            monkeypatch.setattr(_denoise, "_predict", predict)
-            tool.tta_check.setChecked(False)
-            tool.energy_spin.setValue(8)
-            tool.angle_spin.setValue(10)
-            tool.denoise()
-            qtbot.wait_until(tool.open_btn.isEnabled)
-            # Unapplied controls must not change the accepted run or its code.
-            tool.angle_spin.setValue(12)
-        elif cls is MeshTool:
-            tool.order_spin.setValue(1)
-            tool.n_pad_spin.setValue(0)
-            tool.roi_hw_spin.setValue(8)
-            tool.p0_spin0.setValue(16)
-            tool.p0_spin1.setValue(20)
-            tool.p1_spin0.setValue(16)
-            tool.p1_spin1.setValue(12)
-            tool.method_combo.setCurrentText("constant")
-            tool.update()
         results = {}
         for key in outputs:
             expected = tool.output_imagetool_data(key)
@@ -1078,6 +1087,61 @@ def test_fit_owns_weighting_without_a_second_window(
         replay = _exec_generated_code(spec.operations[-1].code, scope)["result"]
         xr.testing.assert_allclose(
             replay.modelfit_best_fit, snapshot.native_dataset.modelfit_best_fit
+        )
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [cls for cls in _OUTPUTS if cls is not KspaceTool] + [Fit1DTool, ResolutionTool],
+)
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_cannot_bind_a_completed_run_to_a_reused_buffer(
+    manager_context, qtbot, anglemap, gold, monkeypatch, cls
+):
+    with manager_context() as manager:
+        if cls in (Fit1DTool, ResolutionTool):
+            tool, scan = _curve_tool(cls, gold)
+            assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()
+            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        else:
+            tool, scan = _output_tool(cls, anglemap, gold)
+            _calculate(tool, qtbot, monkeypatch)
+        assert tool._graph_preview() is not None
+        original = scan.copy(deep=True)
+        scan.values[:] *= 5
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        with pytest.raises(ValueError, match="input"):
+            add_source_childtool(manager, tool, 0, show=False)
+        manager.add_imagetool(itool(original, manager=False, execute=False), show=False)
+        editor = add_source_childtool(manager, tool, 1, show=False)
+        graph = manager._operations.graph
+        xr.testing.assert_identical(
+            graph.read_operand(graph.tracked_inputs(editor)[0]), original
+        )
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(editor)), tool._graph_preview().data
+        )
+
+
+def test_external_derivative_cannot_claim_a_builtin_recipe(
+    manager_context, monkeypatch, anglemap
+):
+    scan = anglemap.isel(eV=1)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = DerivativeTool(scan)
+        expected = tool.result.copy(deep=True)
+        exposed = tool.result
+        exposed.data = exposed.values * 5
+        xr.testing.assert_identical(tool.result, expected)
+        tool.result = expected * 5
+        with pytest.raises(ValueError, match="derivative"):
+            add_source_childtool(manager, tool, 0, show=False)
+        tool.update_result()
+        add_source_childtool(manager, tool, 0, show=False)
+        window = tool._launch_output_imagetool(output_id=tool.Output.RESULT)
+        _check_export(
+            manager, monkeypatch, manager._node_uid_from_window(window), expected.T
         )
 
 
@@ -2816,8 +2880,8 @@ def _curve_tool(cls, gold):
             execute=False,
         )
     else:
-        scan = gold
-        tool = ResolutionTool(scan.copy(deep=True), data_name="scan")
+        scan = gold.copy(deep=True)
+        tool = ResolutionTool(scan, data_name="scan")
         tool.res_spin.setValue(0.02)
 
     return tool, scan
