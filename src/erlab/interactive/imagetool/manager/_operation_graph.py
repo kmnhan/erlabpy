@@ -1393,14 +1393,15 @@ class _ManagedOperations:
                 "Run the calculation in the tool before opening its result."
             )
         primary = self.graph.tool_output(parent, output_id)
+        auto = False
         if existing is not None:
             if primary == self.graph.primary_tool_input(existing):
                 self.graph.reapply(existing)
                 return existing
             # Only a released callback still needs its initial graph binding.
-            self.manager._node_for_target(existing).require_callback_output(
-                parent, output_id
-            )
+            previous = self.manager._node_for_target(existing)
+            previous.require_callback_output(parent, output_id)
+            auto = previous.source_auto_update
         steps = tool._graph_output_operations(output_id) or (
             tool._graph_output_step(output_id),
         )
@@ -1420,6 +1421,7 @@ class _ManagedOperations:
                     primary,
                     steps,
                     replace_existing=existing is not None,
+                    auto=auto,
                 )
                 rollback.pop_all()
             finally:

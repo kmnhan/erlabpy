@@ -1,4 +1,3 @@
-import contextlib
 import dataclasses
 import datetime
 import json
@@ -14,7 +13,6 @@ import xarray as xr
 from qtpy import QtCore, QtGui
 
 import erlab
-from erlab._provenance import ProvenanceGraph
 from erlab._provenance._files import (
     _load_provenance_from_file_details,
     _load_source_details_from_file,
@@ -337,33 +335,6 @@ def test_wrapper_remaps_only_tool_owned_references(
             )
         node.restore_provenance_owners(snapshot)
         assert node._provenance_owner_snapshot() == before
-
-
-def test_wrapper_parent_refresh_marks_missing_output_unavailable() -> None:
-    states: list[str] = []
-    node = types.SimpleNamespace(
-        uid="output",
-        tool_window=None,
-        _output_id="missing-output",
-        _source_auto_update=True,
-        imagetool=object(),
-        source_state="fresh",
-        manager=types.SimpleNamespace(
-            _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-            _extensions=types.SimpleNamespace(
-                execution=types.SimpleNamespace(
-                    capture_replay_sources=lambda: contextlib.nullcontext()
-                )
-            ),
-        ),
-        _resolved_output_payload=lambda: None,
-        _set_source_state=states.append,
-    )
-
-    assert not _ManagedWindowNode.handle_parent_source_replaced(
-        typing.cast("_ManagedWindowNode", node), xr.DataArray([1.0])
-    )
-    assert states == ["unavailable"]
 
 
 def test_wrapper_preview_fallback_branches(monkeypatch) -> None:

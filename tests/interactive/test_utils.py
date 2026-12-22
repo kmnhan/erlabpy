@@ -8105,6 +8105,14 @@ def test_managed_imagetool_defers_output_without_a_window(manager_context) -> No
             assert node.source_state == "stale"
             assert node.window is None
 
+        visible = manager.add_imagetool_child(
+            ImageTool(data), parent_uid, output_id="out", source_auto_update=True
+        )
+        output = manager._child_node(visible)
+        tool.output_data = None
+        assert not output.handle_parent_source_replaced(data)
+        assert output.source_state == "unavailable"
+
         manager._child_node(parent_uid).window = None
         assert node._resolved_output_payload() is None
 

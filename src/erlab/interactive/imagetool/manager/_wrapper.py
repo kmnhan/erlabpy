@@ -3788,75 +3788,50 @@ class _ManagedWindowNode(QtCore.QObject):
                 allow_recorded=True,
             )
 
-        with self.manager._extensions.execution.capture_replay_sources() as publication:
-            try:
-                if self._output_id is not None:
-                    parent_tool = self.manager._parent_node(self).tool_window
-                    if parent_tool is not None and parent_tool.source_state != "fresh":
-                        self.manager._lineage_controller._propagate_source_state_from_uid(
-                            self.uid, parent_tool.source_state
-                        )
-                        return False
-                    payload = self._resolved_output_payload()
-                    if payload is None:
-                        self._set_source_state("unavailable")
-                        return False
-                    resolved, provenance_spec = payload
-                else:
-                    if not self.has_source_binding:
-                        return False
-                    parent_data = self.parent_source_data()
-                    source_spec = self._materialized_source_spec(parent_data)
-                    resolved = self.manager._apply_provenance(
-                        source_spec,
-                        parent_data,
-                        reason="refresh this ImageTool from its parent",
-                    )
-                    provenance_spec = self.manager._parent_node(self).derive_provenance(
-                        source_spec, parent_data
-                    )
-                publication.require_current_for_publication()
-                self._replace_imagetool_data(
-                    resolved,
-                    provenance_spec,
-                    propagate_descendants=True,
-                    preserve_filter=True,
-                    primary_checkpoint_required=False,
-                )
-            except Exception:
-                self.manager._lineage_controller._propagate_source_state_from_uid(
-                    self.uid, "unavailable"
-                )
-                return False
-            publication.publish()
-
-        return True
+        return self._refresh_bound_image(None, automatic=False)
 
     def handle_parent_source_replaced(self, parent_data: xr.DataArray | None) -> bool:
-        if self.manager._operations.graph.has_recipe(self.uid):
-            # The graph already followed the accepted tool preview.
+        graph = self.manager._operations.graph
+        if graph.has_recipe(self.uid) or self.tool_window is not None:
+            # The graph updates native results. A tool's tree parent only
+            # controls its placement.
             return False
-        if self.tool_window is not None:
-            # The dependency tracker owns every ToolWindow input edge. The tree
-            # parent controls placement only.
+        if not self.has_source_binding:
             return False
-
-        if self._output_id is not None and (
-            not self._source_auto_update or self.imagetool is None
-        ):
-            # Output-bound child ImageTools may be expensive or currently deferred.
-            # Defer recomputation until the user explicitly refreshes or opens them
-            # instead of resolving payloads through a missing/hidden slicer.
-            if self.source_state != "stale":
+        if self._output_id is not None:
+            if not self._source_auto_update:
                 self._set_source_state("stale")
-            return False
-
-        if self.imagetool is None and self.has_source_binding:
+                return False
+            if self.parent_uid is not None and graph.owns_inputs(self.parent_uid):
+                return self._update_from_parent_source()
+        if self.imagetool is None:
             self._set_source_state("stale")
             return False
+        return self._refresh_bound_image(parent_data, automatic=True)
 
-        with self.manager._extensions.execution.capture_replay_sources() as publication:
-            try:
+    def _refresh_bound_image(
+        self, parent_data: xr.DataArray | None, *, automatic: bool
+    ) -> bool:
+        """Replace a released output binding on its first successful refresh."""
+        manager = self.manager
+        try:
+            if self._output_id is not None:
+                parent = manager._parent_node(self)
+                if not parent.materialize_pending_workspace_payload():
+                    self._set_source_state("unavailable")
+                    return False
+                if parent.source_state != "fresh":
+                    manager._lineage_controller._propagate_source_state_from_uid(
+                        self.uid, parent.source_state
+                    )
+                    return False
+                if manager._operations.graph.owns_inputs(parent.uid):
+                    manager._operations.submit_tool_output(
+                        parent.uid, self._output_id, self.uid
+                    )
+                    return True
+
+            with manager._extensions.execution.capture_replay_sources() as publication:
                 if self._output_id is not None:
                     payload = self._resolved_output_payload()
                     if payload is None:
@@ -3866,39 +3841,41 @@ class _ManagedWindowNode(QtCore.QObject):
                 else:
                     if not self.has_source_binding:
                         return False
+                    if not automatic:
+                        parent_data = self.parent_source_data()
                     if parent_data is None:
                         self._set_source_state("unavailable")
                         return False
                     source_spec = self._materialized_source_spec(parent_data)
-                    resolved = self.manager._apply_provenance(
+                    resolved = manager._apply_provenance(
                         source_spec,
                         parent_data,
                         reason="refresh this ImageTool from its parent",
                     )
-                    provenance_spec = self.manager._parent_node(self).derive_provenance(
+                    provenance_spec = manager._parent_node(self).derive_provenance(
                         source_spec, parent_data
                     )
-            except Exception:
-                self._set_source_state("unavailable")
-                return False
-
-            if self._source_auto_update:
-                try:
-                    publication.require_current_for_publication()
-                    self._replace_imagetool_data(
-                        resolved,
-                        provenance_spec,
-                        propagate_descendants=False,
-                        preserve_filter=True,
-                        primary_checkpoint_required=False,
-                    )
-                except Exception:
-                    self._set_source_state("unavailable")
+                if automatic and not self._source_auto_update:
+                    self._set_source_state("stale")
                     return False
+                publication.require_current_for_publication()
+                self._replace_imagetool_data(
+                    resolved,
+                    provenance_spec,
+                    propagate_descendants=not automatic,
+                    preserve_filter=True,
+                    primary_checkpoint_required=False,
+                )
                 publication.publish()
-                return True
-            self._set_source_state("stale")
+        except Exception:
+            if automatic:
+                self._set_source_state("unavailable")
+            else:
+                manager._lineage_controller._propagate_source_state_from_uid(
+                    self.uid, "unavailable"
+                )
             return False
+        return True
 
     def _source_update_dialog_state(
         self,

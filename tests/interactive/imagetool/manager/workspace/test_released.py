@@ -658,6 +658,56 @@ def test_first_save_replaces_released_tool_inputs(manager_context, tmp_path, sav
         xr.testing.assert_identical(graph.read_operand(restored), expected)
 
 
+@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_first_refresh_binds_a_released_output(
+    manager_context, tmp_path, monkeypatch, qtbot, auto, deferred
+):
+    path = _released_workspace(tmp_path, "v3.30.1-derivative")
+    with manager_context() as manager:
+        workspace = manager._workspace_controller
+        graph = _open(manager, path)
+        if deferred:
+            # Carry the unopened tool through migration before using it.
+            workspace.saving._save_workspace_document(path)
+            graph = _open(manager, path)
+        (editor,) = manager._node_for_target(0)._childtool_indices
+        parent = manager._child_node(editor)
+        (output,) = parent._childtool_indices
+        view = manager._child_node(output)
+        source = manager.get_imagetool(0)
+        expected = view.data_for_role("displayed").compute() * 2
+        if deferred:
+            assert view.imagetool is None
+        else:
+            display = BoxcarFilterOperation(size={"alpha": 3})
+            area = manager.get_imagetool(output).slicer_area
+            area.apply_filter_operation(display, emit_edited=True)
+            expected = display.apply(expected)
+        parent._set_source_auto_update(auto)
+        view._set_source_auto_update(auto)
+        assert parent.tool_window is None
+        monkeypatch.setattr(
+            view,
+            "_resolved_output_payload",
+            lambda: pytest.fail("Native Refresh read the output through the editor"),
+        )
+        source.slicer_area.replace_source_data(source.slicer_area._data * 2)
+        workspace._drain_workspace_deferred_events()
+        if not auto:
+            assert manager._lineage_controller._refresh_source_chain_to_uid(output)
+        qtbot.wait_until(lambda: graph.has_recipe(output), timeout=5000)
+        assert view.legacy_output_id is None
+        assert graph.auto_enabled(output) == auto
+        xr.testing.assert_allclose(view.current_public_data(), expected)
+        workspace.saving._save_workspace_document(path)
+        graph = _open(manager, path)
+        assert manager._child_node(editor).tool_window is None
+        assert graph.primary_tool_input(output).entry_id == editor
+        assert graph.auto_enabled(output) == auto
+        xr.testing.assert_allclose(graph.data(graph.current_revision(output)), expected)
+
+
 def test_released_mesh_outputs_keep_accepted_values_until_refresh(
     accept_dialog, manager_context, monkeypatch, qtbot, tmp_path
 ) -> None:
@@ -754,6 +804,8 @@ def test_released_mesh_outputs_keep_accepted_values_until_refresh(
             node = manager._child_node(uid)
             accept_dialog(node.show_source_update_dialog, accept_call=update_now)
             assert node.source_state == "fresh"
+            assert manager._operations.graph.has_recipe(uid)
+            assert node.legacy_output_id is None
             xr.testing.assert_identical(node.current_public_data(), result)
 
 

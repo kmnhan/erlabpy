@@ -1750,14 +1750,10 @@ class _ActionsController:
         note: str | bytes | None = None,
     ) -> str:
         """Register a new tool or restore one from a workspace or a copy."""
-        # When restoring or copying a branch the graph supplies the bindings
-        # after the window IDs have been assigned.
-        if (
-            input_nodes is None
-            and not (
-                self._manager._workspace_state.loading_depth and tool._uses_graph()
-            )
-            and (not tool.script_inputs or tool.primary_input is None)
+        # Only a newly added tool receives live targets here. Loading and
+        # copying bind the recorded operands after remapping all window IDs.
+        if not tool._uses_graph() and (
+            not tool.script_inputs or tool.primary_input is None
         ):
             raise ValueError("Child ToolWindows must define script inputs")
         parent_node = self._manager._node_for_target(parent)
@@ -1766,7 +1762,7 @@ class _ActionsController:
             # Reject a conflicting selection before installing shortcuts or
             # giving the editor access to the workspace's approval decisions.
             operands = None
-            if not self._manager._workspace_state.loading_depth and tool._uses_graph():
+            if input_nodes is not None and tool._uses_graph():
                 operands = self._manager._operations.prepare_tool_inputs(
                     node_uid, tool, input_nodes, rollback
                 )

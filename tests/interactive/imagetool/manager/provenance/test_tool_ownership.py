@@ -1253,7 +1253,10 @@ def test_attach_before_first_run_retains_the_original_input(manager_context, tmp
         tool = DenoiseTool(scan)
         tool.set_script_inputs((captured,), primary_input="data")
         parent.slicer_area.replace_source_data(scan * 2)
+        # Released workspaces register all windows before adopting the
+        # recorded inputs, which may already differ from the live source.
         editor = manager._actions_controller._register_childtool(tool, 0, show=False)
+        manager._operations.attach_tool(manager._child_node(editor))
         controller = manager._workspace_controller
 
         def check():
@@ -2212,8 +2215,9 @@ def test_unapplied_model_keeps_the_fitted_rows(calculation, monkeypatch, tmp_pat
 
 
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+@pytest.mark.parametrize("action", ["duplicate", "import"])
 def test_duplicate_derived_fit_keeps_executable_rows(
-    manager_context, qtbot, tmp_path, monkeypatch
+    manager_context, qtbot, tmp_path, monkeypatch, action
 ):
     x = np.linspace(-1, 1, 21)
     scan = xr.DataArray(
@@ -2224,17 +2228,29 @@ def test_duplicate_derived_fit_keeps_executable_rows(
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         source = _renamed_child(manager, manager._node_for_target(0).uid)
-        _fit_rows(
+        first, _ = _fit_rows(
             manager,
             qtbot,
             manager._node_for_target(source).current_public_data(),
             source,
         )
-        duplicate = manager.duplicate_imagetool(0)
-        _, _, editor, output = manager._tool_graph.subtree_uids(
+        controller = manager._workspace_controller
+        if action == "duplicate":
+            duplicate = manager.duplicate_imagetool(0)
+        else:
+            manager._node_for_target(first).show()
+            branch = tmp_path / "original.itws"
+            controller.saving._save_workspace_document(branch)
+            assert controller.loading._load_workspace_file(
+                branch, replace=False, associate=False, mark_dirty=True, select=False
+            )
+            duplicate = 1
+        _, branch_source, editor, output = manager._tool_graph.subtree_uids(
             manager._node_for_target(duplicate).uid
         )
         graph = manager._operations.graph
+        assert branch_source != source
+        assert graph.tracked_inputs(editor)[0].node_uid == branch_source
         expected = graph.data(graph.current_revision(output)).isel(y=slice(1, None))
         tool = manager.get_childtool(editor)
         tool._flush_restore_work()
@@ -2258,7 +2274,6 @@ def test_duplicate_derived_fit_keeps_executable_rows(
             assert source_input.revision_id == operand.revision_id
 
         check()
-        controller = manager._workspace_controller
         path = tmp_path / "copied-fit.itws"
         controller.saving._save_workspace_document(path)
         assert controller.loading._load_workspace_file(

@@ -376,16 +376,21 @@ class _LineageController:
                 elif (
                     state == "fresh"
                     and status == "changed"
-                    and tool is not None
-                    and tool.source_auto_update
+                    and dependent.source_auto_update
                 ):
-                    if tool._source_refresh_deferred:
+                    if tool is not None and tool._source_refresh_deferred:
                         self._manager._dependency_tracker.queue_source_refresh(
                             dependent_uid,
                             dependent_uid,
                             automatic=True,
                         )
-                    else:
+                    elif not dependent.materialize_pending_workspace_payload():
+                        self._propagate_source_state_from_uid(
+                            dependent_uid, "unavailable"
+                        )
+                    elif not graph.owns_inputs(dependent_uid):
+                        # Adopting a released calculation already scheduled its
+                        # native Auto run. Only callbacks still need a request.
                         self._refresh_tool_inputs(
                             dependent_uid,
                             allow_recorded=False,

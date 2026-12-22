@@ -4158,6 +4158,7 @@ class ProvenanceGraph:
         operations: tuple[ToolProvenanceOperation, ...],
         *,
         replace_existing: bool = False,
+        auto: bool = False,
     ) -> None:
         """Bind the accepted result and any fixed operands in one publication."""
         self._write_generation()
@@ -4179,6 +4180,8 @@ class ProvenanceGraph:
                 entry_id: [(op, recipe._captured.execution) for op in operations[1:]]
             },
             replace_existing=replace_existing,
+            preserve_display=replace_existing,
+            auto={entry_id: auto},
         )
 
     def update_tool_output(
