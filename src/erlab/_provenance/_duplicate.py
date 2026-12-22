@@ -8,7 +8,12 @@ import uuid
 from dataclasses import replace
 from graphlib import TopologicalSorter
 
-from erlab._provenance._graph import _Publication, _StoredRevision, _VisibleRevision
+from erlab._provenance._graph import (
+    _CheckpointReader,
+    _Publication,
+    _StoredRevision,
+    _VisibleRevision,
+)
 from erlab._provenance._records import (
     Application,
     EarlierStep,
@@ -21,7 +26,7 @@ from erlab._provenance._records import (
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from erlab._provenance._graph import ProvenanceGraph
+    from erlab._provenance._graph import ProvenanceGraph, _Payload
     from erlab._provenance._records import Binding, FileLoad
 
 
@@ -121,6 +126,12 @@ class EntryBranch:
                 )
             return recipes[key]
 
+        def copy_payload(value: _Payload) -> _Payload:
+            # Only an explicitly copied checkpoint has a new storage key.
+            if isinstance(value, _CheckpointReader) and value.key in revision_ids:
+                return replace(value, key=revision_ids[value.key])
+            return value
+
         copies: dict[_StoredRevision, _StoredRevision] = {}
         revisions: dict[str, _StoredRevision] = {}
         for stored in self.records:
@@ -151,6 +162,9 @@ class EntryBranch:
                 record=replace(record, revision_id=key, producer=producer),
                 producer_id=ids.get(stored.producer_id, stored.producer_id),
                 recipe=None if stored.recipe is None else rebind(stored.recipe),
+                checkpoint=None
+                if stored.checkpoint is None
+                else copy_payload(stored.checkpoint),
                 parents=tuple(copies[p] for p in stored.parents),
             )
 
@@ -176,10 +190,16 @@ class EntryBranch:
                 ),
                 recipe=None if original.recipe is None else rebind(original.recipe),
             )
+            # A replaced scan can leave the tool as the only reader of a
+            # virtual result. Bind its accepted value before attaching the tool.
+            for item in original.tracked_inputs:
+                old = item.revision_id
+                if old in ids and (visible := graph._displayed.get(old)) is not None:
+                    update._visible(ids[old], copy_payload(visible.payload))
             update.bind(
                 entry,
-                graph._displayed[source].payload,
-                graph._displayed[shown].payload,
+                copy_payload(graph._displayed[source].payload),
+                copy_payload(graph._displayed[shown].payload),
                 {
                     self.entry_ids.get(parent, parent): roles
                     for parent, roles in graph._entry_sources(original).items()

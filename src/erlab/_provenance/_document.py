@@ -14,6 +14,7 @@ from erlab._provenance._checkpoint import FileVersion  # noqa: TC001 - Pydantic 
 from erlab._provenance._graph import (
     DisplayFilter,
     ProvenanceGraph,
+    _CheckpointReader,
     _Publication,
     _StoredRevision,
     recorded_ancestry,
@@ -1009,7 +1010,7 @@ class GraphDocument(_Record):
                 DataRevision(key, producer, checkpointed, backing),
                 revision(saved_revision.producer_id),
                 stored_recipe,
-                checkpoint if checkpointed else None,
+                _CheckpointReader(key, checkpoint) if checkpointed else None,
                 (),
                 saved_revision.display_layout,
             )
@@ -1036,7 +1037,7 @@ class GraphDocument(_Record):
 
         for owner, inputs in owners.items():
             pending = {
-                key: staged._hold_visible(key, checkpoint)
+                key: staged._hold_visible(key, _CheckpointReader(key, checkpoint))
                 for key in inputs
                 if key in records
             }
@@ -1114,8 +1115,14 @@ class GraphDocument(_Record):
             # A virtual input may no longer be displayed by any open window.
             # Keep the exact value used by the calculation across the next save.
             for item in entry.tracked_inputs:
-                update._visible(item.revision_id, checkpoint)
-            update.bind(entry, checkpoint, checkpoint)
+                update._visible(
+                    item.revision_id, _CheckpointReader(item.revision_id, checkpoint)
+                )
+            update.bind(
+                entry,
+                _CheckpointReader(source, checkpoint),
+                _CheckpointReader(shown, checkpoint),
+            )
             if saved_entry.stale:
                 update.stale.add(uid)
         update.commit()

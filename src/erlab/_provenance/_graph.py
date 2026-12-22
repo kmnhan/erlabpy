@@ -175,7 +175,18 @@ class DisplayFilter:
         return cls(applied.operation, dims, applied.execution)
 
 
-_Payload: typing.TypeAlias = xr.DataArray | Callable[[str], xr.DataArray]
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class _CheckpointReader:
+    """A stored array keeps its lookup key even when its calculation is copied."""
+
+    key: str
+    read: Callable[[str], xr.DataArray]
+
+    def __call__(self) -> xr.DataArray:
+        return self.read(self.key)
+
+
+_Payload: typing.TypeAlias = xr.DataArray | Callable[[], xr.DataArray]
 
 
 @dataclass(eq=False, slots=True, weakref_slot=True)
@@ -312,7 +323,7 @@ class _VisibleRevision:
     @property
     def data(self) -> xr.DataArray:
         if callable(self.payload):
-            return self.payload(self.stored.record.revision_id)
+            return self.payload()
         return self.payload
 
 
@@ -1713,9 +1724,7 @@ class ProvenanceGraph:
         payload = self._checkpoint_payload(revision_id)
         if payload is None:
             raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
-        return _copy_checkpoint_metadata(
-            payload(revision_id) if callable(payload) else payload
-        )
+        return _copy_checkpoint_metadata(payload() if callable(payload) else payload)
 
     def recorded_lineage(self, revision_id: str) -> tuple[DataRevision, ...]:
         """Return each recorded ancestor once, before the revision that used it."""
@@ -2560,11 +2569,16 @@ class ProvenanceGraph:
 
     def _register_visible(self, key: str, visible: _VisibleRevision) -> None:
         self._displayed[key] = visible
-        if (
-            self._release_checkpoint is not None
-            and not visible.stored.record.checkpointed
-        ):
-            weakref.finalize(visible, self._release_checkpoint, key).atexit = False
+        if self._release_checkpoint is None or visible.stored.record.checkpointed:
+            return
+        # A copy can still read the original checkpoint after the source
+        # closes. Release the array with its last reader.
+        owner: _VisibleRevision | _CheckpointReader = visible
+        if isinstance(visible.payload, _CheckpointReader):
+            if visible.payload.key != key:
+                return
+            owner = visible.payload
+        weakref.finalize(owner, self._release_checkpoint, key).atexit = False
 
     def _hold_visible(self, key: str, data: _Payload) -> _VisibleRevision:
         visible = self._displayed.get(key)
@@ -2831,11 +2845,10 @@ class ProvenanceGraph:
 
         def hold(selected: Binding, key: str) -> None:
             if isinstance(selected, EarlierStep):
-                # A lazy reader takes the original checkpoint ID, not the
-                # new ID for its step in this calculation.
+                # Retain the visible checkpoint for the lifetime of this step.
                 visible = self._displayed[key]
                 held.append(
-                    self._hold_visible(selected.revision_id, lambda _: visible.data)
+                    self._hold_visible(selected.revision_id, lambda: visible.data)
                 )
 
         hold(source, entry.source_revision_id)
@@ -5469,7 +5482,7 @@ class ProvenanceGraph:
         producer = record.producer
         if isinstance(producer, FileLoad) and record.backing is not None:
             # A standalone file contains its result, not copies of all scans.
-            def recorded_scan(_key: str) -> xr.DataArray:
+            def recorded_scan() -> xr.DataArray:
                 return self._read_scan(producer, record.backing)[0]
 
             return binding.revision_id, recorded_scan
@@ -5691,7 +5704,7 @@ class ProvenanceGraph:
                 key, payload = step
                 result.values[binding] = (
                     key,
-                    payload(key) if callable(payload) else payload,
+                    payload() if callable(payload) else payload,
                 )
             elif isinstance(step, Binding):
                 if (
