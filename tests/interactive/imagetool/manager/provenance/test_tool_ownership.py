@@ -29,7 +29,10 @@ from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
 from erlab.interactive.kspace import KspaceTool, KspaceToolGUI
-from tests.interactive.imagetool.manager.helpers import _exec_generated_code
+from tests.interactive.imagetool.manager.helpers import (
+    _exec_generated_code,
+    adopt_workspace_path,
+)
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_path,
     _request_workspace_save_and_wait,
@@ -189,6 +192,50 @@ def _copy_output(manager, monkeypatch, uid):
 def _check_export(manager, monkeypatch, uid, expected):
     replay = _exec_generated_code(*_copy_output(manager, monkeypatch, uid))
     xr.testing.assert_allclose(replay[manager._operations.output_name(uid)], expected)
+
+
+@pytest.mark.parametrize(
+    "calculation", [DerivativeTool, Fit2DTool, GoldTool], indirect=True
+)
+@pytest.mark.parametrize("dirty", [False, True])
+def test_failed_workspace_replacement_retains_calculation(
+    calculation, dirty, tmp_path, monkeypatch
+):
+    manager, editor, results = calculation
+    previous = manager._operations.graph
+    accepted = previous.entry(editor)
+    report = previous.tool_report(editor)
+    controller = manager._workspace_controller
+    manager._node_for_target(editor).show()
+    controller._drain_workspace_deferred_events()
+    current = tmp_path / "current.itws"
+    controller.saving._save_workspace_document(current)
+    adopt_workspace_path(manager, current)
+    controller._mark_workspace_clean()
+    if dirty:
+        controller._mark_node_state_dirty(editor)
+    assert manager.is_workspace_modified == dirty
+
+    broken = tmp_path / "broken.itws"
+    with h5py.File(broken, "w") as h5:
+        h5.attrs["imagetool_workspace_schema_version"] = 4
+        h5.create_group("0")
+    with pytest.raises(ValueError, match="No workspace windows"):
+        controller.loading._load_workspace_file(
+            broken, replace=True, associate=True, mark_dirty=False, select=False
+        )
+
+    assert manager._operations.graph is previous
+    assert previous.entry(editor) == accepted
+    restored = manager.get_childtool(editor)
+    assert restored._input_owner.graph is previous
+    assert not restored._script_inputs
+    if report is not None:
+        xr.testing.assert_identical(previous.tool_report(editor), report)
+    for uid, expected in results.items():
+        _check_export(manager, monkeypatch, uid, expected)
+    assert manager.is_workspace_modified == dirty
+    controller.saving._save_workspace_document(tmp_path / "restored.itws")
 
 
 @pytest.mark.parametrize("promote", [False, True])

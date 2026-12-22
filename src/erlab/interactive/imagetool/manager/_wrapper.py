@@ -735,14 +735,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._tool_provenance_revision_key = (tool, tool.provenance_revision)
         self._imagetool = None
         # Approval may restore and normalize an accepted report immediately.
-        if tool._uses_graph():
-            operations = self.manager._operations
-            tool._managed_calculation = erlab.interactive.utils._ManagedCalculation(
-                self.uid,
-                operations.graph,
-                operations.revisions,
-                self._handle_tool_data_changed,
-            )
+        self.bind_managed_calculation()
         self.manager._workspace_controller._configure_tool_code_trust(
             tool,
             location_getter=lambda: (
@@ -787,6 +780,18 @@ class _ManagedWindowNode(QtCore.QObject):
         if manager is None or manager._tool_graph.nodes.get(self.uid) is not self:
             return
         manager._tool_graph.update_node_window_reference(self)
+
+    def bind_managed_calculation(self) -> None:
+        """Attach the editor to the active graph, including after a failed Open."""
+        tool = self.tool_window
+        if tool is not None and tool._uses_graph():
+            operations = self.manager._operations
+            tool._managed_calculation = erlab.interactive.utils._ManagedCalculation(
+                self.uid,
+                operations.graph,
+                operations.revisions,
+                self._handle_tool_data_changed,
+            )
 
     def _notify_change(self, change: _ManagedNodeChange) -> None:
         manager = self._manager()

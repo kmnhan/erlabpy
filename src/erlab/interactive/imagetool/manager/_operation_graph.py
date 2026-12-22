@@ -234,6 +234,16 @@ class _ManagedOperations:
             yield
         except BaseException:
             self.manager._operations = self
+            # Rollback can rebuild visible editors while the rejected workspace
+            # is still active. Only the retained graph owns their calculations.
+            with self.manager._workspace_load_context():
+                for node in self.manager._tool_graph.nodes.values():
+                    if node.tool_window is not None and self.graph.owns_inputs(
+                        node.uid
+                    ):
+                        node.bind_managed_calculation()
+                        self._bind_graph_entry(node)
+                    node._sync_input_readers()
             incoming.discard_workspace()
             if self._deferred_auto is not None:
                 callback, self._deferred_auto = self._deferred_auto, None
