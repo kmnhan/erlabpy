@@ -5967,6 +5967,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         del data_items, ds
         return False
 
+    def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
+        """Return the arrays this editor received before applying its controls."""
+        arrays = self._persistence_data_items()
+        return {
+            name: arrays[key]
+            for name, key in self._persistence_input_item_keys().items()
+        }
+
     def _persistence_input_item_keys(self) -> dict[str, str]:
         """Map canonical input names to their saved data item keys."""
         attached = self._managed_calculation

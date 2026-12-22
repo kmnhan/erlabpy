@@ -586,7 +586,13 @@ def test_manager_workspace_restores_hidden_ktool_added_coordinates_and_angle_sca
             provenance_spec=full_data().to_replay_spec(),
         )
 
-        kspace_tool = KspaceTool(data, data_name="scan", options_model=options_model)
+        kspace_tool = KspaceTool(
+            source_data,
+            data_name="scan",
+            options_model=options_model,
+            _input_coordinates={"hv": 21.2, "beta": 0.0, "xi": 0.0},
+            _input_coordinate_edited_names=("xi",),
+        )
         kspace_tool._angle_scale_spins["alpha"].setValue(1.25)
         kspace_tool._angle_scale_spins["beta"].setValue(0.75)
         expected = kspace_tool._converted_output()
@@ -626,6 +632,8 @@ def test_manager_workspace_restores_hidden_ktool_added_coordinates_and_angle_sca
         code = restored.copy_code()
         assert "alpha_scale=1.25" in code
         assert "beta_scale=0.75" in code
+        replay = _exec_generated_code(code, {"data": source_data})
+        xr.testing.assert_allclose(replay["data_kconv"], expected)
 
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
         assert manager._workspace_controller.loading._load_workspace_file(

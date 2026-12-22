@@ -804,7 +804,7 @@ def test_manager_workspace_tool_data_reference_roundtrip(
         xr.testing.assert_identical(loaded_child.tool_data, data)
 
 
-def test_manager_workspace_tool_data_reference_falls_back_on_shape_mismatch(
+def test_callback_tool_data_reference_falls_back_on_shape_mismatch(
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -821,7 +821,7 @@ def test_manager_workspace_tool_data_reference_falls_back_on_shape_mismatch(
         assert isinstance(root, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool(root, show=False)
 
-        child = DerivativeTool(child_data)
+        child = _AddedTimeChildTool(child_data)
         child_uid = add_source_childtool(manager, child, 0, show=False)
 
         tree = manager._workspace_controller.saving._to_datatree()

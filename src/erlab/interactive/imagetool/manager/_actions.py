@@ -1708,6 +1708,8 @@ class _ActionsController:
                     }
                 )
             bound_inputs.append(bound_input)
+        if tool._uses_graph():
+            self._manager._operations.check_tool_inputs(tool, bound_inputs)
         source_state = _combine_source_states(
             (
                 tool.source_state,

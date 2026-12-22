@@ -830,34 +830,30 @@ def test_manager_explicit_fit_requests_are_preserved(
         assert tuple(manager._figure_uids()) == before
 
 
+def _add_linear_fit(manager, data):
+    from erlab.analysis.fit.models import PolynomialModel
+
+    source = manager.add_imagetool(
+        erlab.interactive.itool(data, manager=False, execute=False), show=False
+    )
+    tool = erlab.interactive.ftool(data, model=PolynomialModel(degree=1), execute=False)
+    tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+    uid = manager.add_childtool(tool, script_inputs={"data": source}, show=False)
+    fitted = data.xlm.modelfit("x", model=tool._model, params=tool._params)
+    tool._set_fit_ds(fitted, 0.0)
+    return uid, fitted
+
+
 @pytest.mark.parametrize("first_kind", ["array", "fit"])
 def test_explicit_fit_creation_preserves_existing_source_aliases(
-    qtbot, manager_context, first_kind
+    manager_context, first_kind
 ):
-    from erlab.analysis.fit.models import PolynomialModel
     from erlab.interactive._figurecomposer._rendering import _render_into_figure
 
     x = np.linspace(-1.0, 1.0, 21)
     data = xr.DataArray(2 * x + 3, dims="x", coords={"x": x}, name="data_fit")
     with manager_context() as manager:
-        erlab.interactive.itool(data, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1)
-        fit_uids = []
-        for offset in (0.0, 1.0):
-            fit_tool = erlab.interactive.ftool(
-                data + offset, model=PolynomialModel(degree=1), execute=False
-            )
-            fit_tool.set_script_inputs(
-                (ScriptInput(name="data"),), primary_input="data"
-            )
-            fit_uid = manager.add_childtool(
-                fit_tool, script_inputs={"data": 0}, show=False
-            )
-            result = (data + offset).xlm.modelfit(
-                "x", model=fit_tool._model, params=fit_tool._params
-            )
-            fit_tool._set_fit_ds(result, 0.0)
-            fit_uids.append(fit_uid)
+        fit_uids = [_add_linear_fit(manager, data + offset)[0] for offset in (0.0, 1.0)]
         fit_targets = tuple(FigureSourceTarget(uid, "fit") for uid in fit_uids)
         targets = (0, fit_targets[1]) if first_kind == "array" else fit_targets
         kwargs = (
@@ -895,33 +891,16 @@ def test_explicit_fit_creation_preserves_existing_source_aliases(
 )
 @pytest.mark.parametrize("provider_id", ["fit", "fit_parameters"])
 def test_fit_action_destination_preserves_snapshot_and_recipe(
-    qtbot, manager_context, accept_dialog, action, provider_id
+    manager_context, accept_dialog, action, provider_id
 ):
-    from erlab.analysis.fit.models import PolynomialModel
-
     x = np.linspace(-1.0, 1.0, 21)
     data = xr.DataArray(2 * x + 3 + 0.01 * np.cos(5 * x), dims="x", coords={"x": x})
     with manager_context() as manager:
-        erlab.interactive.itool(data, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1)
-        fit_tools = []
-        fit_uids = []
-        for offset in (0.0, 1.0):
-            tool = erlab.interactive.ftool(
-                data + offset, model=PolynomialModel(degree=1), execute=False
-            )
-            tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
-            fit_uids.append(
-                manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
-            )
-            fitted = (data + offset).xlm.modelfit(
-                "x", model=tool._model, params=tool._params
-            )
-            tool._set_fit_ds(fitted, 0.0)
-            fit_tools.append(tool)
+        first, _ = _add_linear_fit(manager, data)
+        second, fitted = _add_linear_fit(manager, data + 1.0)
         workflow = manager._figure_workflows
         figure_uid = manager.create_figure_from_targets(
-            (FigureSourceTarget(fit_uids[0], provider_id),), show=False
+            (FigureSourceTarget(first, provider_id),), show=False
         )
         composer = manager._child_node(figure_uid).tool_window
         initial = composer.tool_status
@@ -953,7 +932,7 @@ def test_fit_action_destination_preserves_snapshot_and_recipe(
             uid for uid, node in manager._tool_graph.nodes.items() if node.is_imagetool
         }
         accept_dialog(
-            lambda: returned.append(add_to_figure(fit_tools[1])),
+            lambda: returned.append(add_to_figure(manager.get_childtool(second))),
             pre_call=choose_destination,
             accept_call=(lambda dialog: dialog.reject())
             if action == "cancel"
@@ -968,9 +947,7 @@ def test_fit_action_destination_preserves_snapshot_and_recipe(
             assert target_uid is not None
             target = manager._child_node(target_uid).tool_window
             source = next(
-                source
-                for source in target.source_states()
-                if source.node_uid == fit_uids[1]
+                source for source in target.source_states() if source.node_uid == second
             )
             xr.testing.assert_allclose(
                 target.source_payloads()[

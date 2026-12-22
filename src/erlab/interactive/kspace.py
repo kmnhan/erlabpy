@@ -1883,6 +1883,9 @@ class KspaceTool(KspaceToolGUI):
             buttons=QtWidgets.QDialogButtonBox.StandardButton.Ok,
         )
 
+    def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
+        return {"data": self._source_input_data}
+
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
         from erlab._provenance._model import _SourceViewOperation
 

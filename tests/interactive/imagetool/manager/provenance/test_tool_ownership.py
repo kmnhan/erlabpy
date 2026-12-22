@@ -753,6 +753,43 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
         _check_export(manager, monkeypatch, uid, expected)
 
 
+@pytest.mark.parametrize("mismatch", [True, False])
+def test_admission_checks_actual_selection(
+    manager_context, qtbot, monkeypatch, mismatch
+):
+    scan = xr.DataArray(
+        np.arange(1.0, 91.0).reshape(3, 5, 6) ** 2,
+        coords={"alpha": [0.0, 1.0, 2.0], "beta": np.arange(5.0), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    selected = scan.isel(alpha=1)
+    spec = selection(IselOperation(kwargs={"alpha": 1}))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = DerivativeTool(selected * 5 if mismatch else selected)
+        item = ScriptInput(name="data", source_spec=spec.model_dump(mode="json"))
+        tool.set_script_inputs((item,), primary_input="data")
+        if mismatch:
+            qtbot.addWidget(tool)
+            with pytest.raises(ValueError, match="input"):
+                manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+            assert tool._managed_calculation is None
+            assert not manager._node_for_target(0)._childtool_indices
+            assert tool.script_inputs == (item,)
+            return
+
+        editor = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        graph = manager._operations.graph
+        (operand,) = graph.tracked_inputs(editor)
+        xr.testing.assert_equal(graph.read_operand(operand), selected)
+        output = tool.Output.RESULT
+        expected = tool.output_imagetool_data(output)
+        window = tool._launch_output_imagetool(output_id=output)
+        _check_export(
+            manager, monkeypatch, manager._node_uid_from_window(window), expected
+        )
+
+
 def test_attach_before_first_run_retains_the_original_input(manager_context, tmp_path):
     scan = xr.DataArray(
         np.arange(30.0).reshape(5, 6),

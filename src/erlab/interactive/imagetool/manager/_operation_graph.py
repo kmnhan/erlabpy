@@ -76,6 +76,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import GraphDocument, RecordedHistory
     from erlab._provenance._graph import DisplayFilter, ToolRequest
     from erlab._provenance._model import (
+        ScriptInput,
         ScriptInputDataRole,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
@@ -399,6 +400,64 @@ class _ManagedOperations:
             if self.graph.owns_inputs(node.uid) and self.graph.is_stale(node.uid):
                 node._set_source_state("stale")
 
+    @staticmethod
+    def _declared_operand(
+        item: ScriptInput,
+        source: Binding,
+        key: str,
+        *,
+        primary: bool,
+        views: tuple[tuple[str, str], ...] = (),
+    ) -> ToolInput:
+        transform = item.parsed_source_spec()
+        kind = None if transform is None else transform.kind
+        if kind == "script" or kind == "file":
+            raise ValueError("A tool input requires a live selection")
+        return ToolInput(
+            item.name,
+            source,
+            key,
+            () if transform is None else transform.operations,
+            primary=primary,
+            views=views,
+            fixed_role=item.data_role
+            if not isinstance(source, Follow)
+            else "displayed",
+            label=item.label,
+            source_kind=kind,
+        )
+
+    def check_tool_inputs(
+        self, tool: erlab.interactive.utils.ToolWindow, inputs: Sequence[ScriptInput]
+    ) -> None:
+        """Check the actual operands before registering an existing editor."""
+        resolved = {}
+        for item in inputs:
+            key = item.revision_id
+            if key is None:
+                raise ValueError("Missing managed input revision")
+            source = (
+                Follow(item.node_uid, item.data_role)
+                if item.node_uid is not None
+                else Pin(key)
+            )
+            operand = self._declared_operand(
+                item, source, key, primary=item.name == tool.primary_input
+            )
+            raw = (
+                self.revisions._captured_data(key)
+                if self.revisions.has_data(key)
+                else None
+            )
+            resolved[item.name] = self.graph.read_operand(operand, raw)
+        arrays = tool._calculation_inputs()
+        if any(resolved[name].dims != arrays[name].dims for name in resolved):
+            # A tool can normalize the order of the input dimensions.
+            resolved = dict(tool.validate_update_inputs(resolved))
+        for name, expected in resolved.items():
+            if not expected.equals(arrays[name]):
+                raise ValueError(f"Tool input {name!r} differs from the selected data")
+
     def _attach_tool_inputs(
         self,
         node: _ManagedWindowNode,
@@ -452,23 +511,13 @@ class _ManagedOperations:
                         and (load := self.legacy_file_origin(spec)) is not None
                     ):
                         source = EarlierStep(key, PendingRecipe(load))
-            transform = item.parsed_source_spec()
-            kind = None if transform is None else transform.kind
-            if kind == "script" or kind == "file":
-                raise ValueError("A tool input requires a live selection")
             tracked.append(
-                ToolInput(
-                    item.name,
+                self._declared_operand(
+                    item,
                     source,
                     key,
-                    () if transform is None else transform.operations,
                     primary=item.name == tool.primary_input,
                     views=tuple(views.pop(item.name, ())),
-                    fixed_role=item.data_role
-                    if not isinstance(source, Follow)
-                    else "displayed",
-                    label=item.label,
-                    source_kind=kind,
                 )
             )
         for name, view_slots in views.items():
