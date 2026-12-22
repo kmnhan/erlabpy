@@ -52,6 +52,7 @@ from erlab._provenance._settings import ExecutionSettings
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
 
+    from erlab._provenance._document import _ToolOperand
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInputDataRole,
@@ -85,6 +86,30 @@ class _ToolRun:
     prerequisites: _PreparedUpdate | None = None
     waiting: dict[str, _Update] = field(default_factory=dict)
     resources: ExitStack | None = None
+
+
+def select_tool_input(
+    item: ToolInput | _ToolOperand,
+    raw: xr.DataArray,
+    *,
+    authorization: object | None,
+    extension_executor: Callable[[ToolProvenanceOperation, xr.DataArray], xr.DataArray]
+    | None = None,
+) -> xr.DataArray:
+    """Apply the same native operand on admission, restore and refresh."""
+    from erlab._provenance._model import apply_live_operations
+
+    data = protected_data(raw)
+    if not item.selection and item.source_kind != "selection":
+        return data
+    selected = apply_live_operations(
+        data,
+        item.selection,
+        sort_coords=item.source_kind in (None, "selection"),
+        authorization=authorization,
+        extension_executor=extension_executor,
+    )
+    return protected_data(selected)
 
 
 def tool_operands(
@@ -2021,24 +2046,17 @@ class ProvenanceGraph:
         self, item: ToolInput, raw: xr.DataArray | None = None
     ) -> xr.DataArray:
         """Apply the recorded selection to the accepted or staged revision."""
-        from erlab._provenance._model import apply_live_operations
-
         if raw is None:
             root = Pin(item.revision_id)
             raw = self._evaluate(self._plan(root)).values[root][1]
-        data = protected_data(raw)
-        if not item.selection and item.source_kind != "selection":
-            return data
-        selected = apply_live_operations(
-            data,
-            item.selection,
-            sort_coords=item.source_kind in (None, "selection"),
+        return select_tool_input(
+            item,
+            raw,
             authorization=self._authorize_selection(item.selection)
-            if self._authorize_selection is not None
+            if item.selection and self._authorize_selection is not None
             else None,
             extension_executor=self._extension_executor,
         )
-        return protected_data(selected)
 
     @staticmethod
     def _resolved_operand(item: ToolInput, binding: Binding, key: str) -> ToolInput:

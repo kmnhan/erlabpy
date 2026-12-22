@@ -57,8 +57,8 @@ from erlab._provenance._operations import (
 from erlab._provenance._records import Binding, PendingRecipe, ToolInput
 from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import (
-    provenance_operation_code_trust_entries,
     provenance_operation_requires_code_trust,
+    selection_code_trust_entries,
 )
 from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
@@ -858,12 +858,8 @@ class _ManagedOperations:
         self, operations: tuple[ToolProvenanceOperation, ...]
     ) -> object | None:
         """Check only the executable content of the selected operations."""
-        entries = tuple(
-            entry
-            for i, operation in enumerate(operations)
-            for entry in provenance_operation_code_trust_entries(
-                operation, location_prefix=f"workspace/provenance/{i}"
-            )
+        entries = selection_code_trust_entries(
+            operations, location_prefix="workspace/provenance"
         )
         if not entries:
             return None

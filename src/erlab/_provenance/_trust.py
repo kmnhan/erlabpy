@@ -28,7 +28,7 @@ from erlab._provenance._model import (
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
-    from erlab._provenance._model import ScriptInput
+    from erlab._provenance._model import ScriptInput, ToolProvenanceOperation
     from erlab._provenance._replay import LiveInputResolver, ReplayStore
 
 
@@ -98,6 +98,19 @@ def provenance_operation_code_trust_entries(
         location=f"{location_prefix}/edge-fit",
     )
     return entries if entry is None else (*entries, entry)
+
+
+def selection_code_trust_entries(
+    operations: tuple[ToolProvenanceOperation, ...], *, location_prefix: str
+):
+    """Inspect the selected operations directly without compiling a script."""
+    return tuple(
+        entry
+        for index, operation in enumerate(operations)
+        for entry in provenance_operation_code_trust_entries(
+            operation, location_prefix=f"{location_prefix}/{index}"
+        )
+    )
 
 
 def provenance_operation_requires_code_trust(operation: typing.Any) -> bool:

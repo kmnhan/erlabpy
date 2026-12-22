@@ -933,6 +933,51 @@ def test_admission_checks_actual_selection(
         )
 
 
+@pytest.mark.parametrize("visible", [False, True])
+def test_restore_selection_without_script_inputs(
+    manager_context, tmp_path, monkeypatch, visible
+):
+    from erlab._provenance import _document
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan = xr.DataArray(
+        np.arange(90.0).reshape(3, 5, 6) ** 2,
+        coords={"alpha": np.arange(3.0), "beta": np.arange(5.0), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    path = tmp_path / "selected.itws"
+    spec = selection(IselOperation(kwargs={"alpha": 1}))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = DerivativeTool(scan.isel(alpha=1))
+        tool.set_script_inputs(
+            (ScriptInput(name="data", source_spec=spec.model_dump(mode="json")),),
+            primary_input="data",
+        )
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=visible)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        manager.remove_all_tools()
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Restoring a graph operand reconstructed a script input")
+
+        monkeypatch.setattr(_document, "tool_input_descriptions", unexpected)
+        monkeypatch.setattr(type(spec), "apply", unexpected)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert (manager._node_for_target(uid).tool_window is not None) == visible
+        before = current_workspace_code_trust_manifest(manager)
+        restored = manager.get_childtool(uid)
+        xr.testing.assert_equal(restored.tool_data, scan.isel(alpha=1))
+        assert not restored._script_inputs
+        assert current_workspace_code_trust_manifest(manager) == before
+        controller.saving._save_workspace_document(tmp_path / "again.itws")
+
+
 def test_attach_before_first_run_retains_the_original_input(manager_context, tmp_path):
     scan = xr.DataArray(
         np.arange(30.0).reshape(5, 6),

@@ -45,6 +45,7 @@ from erlab._provenance._records import (
     ToolInput,
     check_id,
     check_output_id,
+    validate_tool_selection,
 )
 from erlab._provenance._settings import ExecutionSettings
 
@@ -609,20 +610,14 @@ class _ToolOperand(_Record):
     name: str
     binding: _Bound
     revision_id: _Id
-    selection: tuple[_Operation, ...] = ()
+    selection: typing.Annotated[
+        tuple[_Operation, ...], pydantic.AfterValidator(validate_tool_selection)
+    ] = ()
     primary: bool = False
     views: tuple[tuple[_Id, str], ...] = ()
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
-
-    @property
-    def node_uid(self) -> str | None:
-        return self.binding[1] if self.binding[0] == "follow" else None
-
-    @property
-    def role(self) -> ScriptInputDataRole:
-        return self.binding[2] if self.binding[0] == "follow" else self.fixed_role
 
     @classmethod
     def capture(cls, item: ToolInput, binding: _Bound) -> typing.Self:
@@ -639,19 +634,8 @@ class _ToolOperand(_Record):
         )
 
 
-def tool_input_selection(
-    item: ToolInput | _ToolOperand,
-) -> ToolProvenanceSpec | None:
-    """Expose only the live selection at the ToolWindow interface."""
-    if item.source_kind is None and not item.selection:
-        return None
-    return ToolProvenanceSpec(
-        kind=item.source_kind or "selection", source_operations=item.selection
-    )
-
-
 def tool_input_descriptions(
-    operands: Iterable[ToolInput | _ToolOperand],
+    operands: Iterable[ToolInput],
 ) -> tuple[tuple[ScriptInput, ...], str | None]:
     """Describe the saved graph slots for the standalone ToolWindow interface."""
     inputs = []
@@ -661,7 +645,13 @@ def tool_input_descriptions(
             if primary is not None:
                 raise ValueError("Multiple primary tool inputs")
             primary = item.name
-        selection = tool_input_selection(item)
+        selection = (
+            ToolProvenanceSpec(
+                kind=item.source_kind or "selection", source_operations=item.selection
+            )
+            if item.selection or item.source_kind is not None
+            else None
+        )
         inputs.append(
             ScriptInput(
                 name=item.name,

@@ -286,6 +286,54 @@ def test_workspace_code_trust_manifest_uses_metadata_and_not_workspace_id() -> N
     assert first.canonical_bytes() != changed_code.canonical_bytes()
 
 
+def test_native_tool_selection_keeps_one_approval_when_hidden(
+    manager_context, tmp_path
+):
+    from concurrent.futures import CancelledError
+
+    from erlab.interactive._dntool import DenoiseTool
+
+    # Only the selection contains a fit. The tool has no computed result yet.
+    scan = xr.DataArray(
+        np.arange(80.0).reshape(4, 4, 5),
+        coords={"x": np.arange(4), "alpha": np.arange(4.0), "eV": np.arange(5.0)},
+        name="scan",
+    )
+    spec = _model_fit_source_spec()
+    entries = provenance_code_trust_entries(spec, location_prefix="fit")
+    _, capability = issue_complete_execution_capability(new_document_trust(), entries)
+    selected = spec.apply(scan, authorization=capability)
+    path = tmp_path / "fit-input.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(ImageTool(scan, _in_manager=True), show=False)
+        tool = DenoiseTool(selected)
+        tool.set_script_inputs(
+            (ScriptInput(name="data", source_spec=spec.model_dump(mode="json")),),
+            primary_input="data",
+        )
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        before = current_workspace_code_trust_manifest(manager)
+        (expression,) = before.entries
+        assert expression.execution_identity() == entries[0].execution_identity()
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        manager.remove_all_tools()
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._node_for_target(uid).tool_window is None
+        assert current_workspace_code_trust_manifest(manager) == before
+        assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
+        xr.testing.assert_allclose(manager.get_childtool(uid).tool_data, selected)
+        assert current_workspace_code_trust_manifest(manager) == before
+
+        controller._set_workspace_code_trust(untrusted_document_trust())
+        graph = manager._operations.graph
+        (operand,) = graph.tracked_inputs(uid)
+        with pytest.raises(CancelledError):
+            graph.read_operand(operand)
+
+
 def test_native_recipe_restores_without_granting_fit_expression_approval():
     from erlab._provenance import Follow, ProvenanceGraph, Recipe
     from erlab._provenance._document import GraphDocument

@@ -459,6 +459,15 @@ class DataRevision:
         return None
 
 
+def validate_tool_selection(
+    operations: tuple[ToolProvenanceOperation, ...],
+) -> tuple[ToolProvenanceOperation, ...]:
+    """Reject scripts and multi-input operations before a saved tool can open."""
+    if any(not op.live_applicable or op.input_slots() for op in operations):
+        raise ValueError("A tool input requires a live selection")
+    return operations
+
+
 @dataclass(frozen=True)
 class ToolInput:
     """One calculation operand before selection, including the next binding."""
@@ -485,8 +494,7 @@ class ToolInput:
             raise ValueError("A fixed tool input needs its recorded revision")
         if self.fixed_role not in ("source", "displayed"):
             raise ValueError("Unknown tool input role")
-        if any(not op.live_applicable or op.input_slots() for op in self.selection):
-            raise ValueError("A tool input requires a live selection")
+        validate_tool_selection(self.selection)
         for view, slot in self.views:
             check_output_id(view)
             if not slot.isidentifier() or slot == "data" or keyword.iskeyword(slot):

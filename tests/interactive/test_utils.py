@@ -6899,7 +6899,7 @@ def test_external_imagetool_fit_child_requires_provenance_approval(
         child.refit_on_source_update_check.setChecked(False)
         expected = child.tool_data.copy(deep=True)
         inherited = child.script_inputs
-        assert tuple(child._script_inputs_code_trust_entries(inherited))
+        assert tuple(child._input_code_trust_entries(inherited))
         assert not document_trust_is_trusted(child._current_document_trust())
         assert child.reload_source_data()
         assert child.script_inputs == inherited
@@ -7096,7 +7096,7 @@ def test_standalone_refresh_adopts_physical_data_without_authorizing_new_code(
     assert tool.script_inputs == (refreshed,)
     xr.testing.assert_identical(tool.tool_data, expected)
     assert not document_trust_is_trusted(tool._current_document_trust())
-    entries = tuple(tool._script_inputs_code_trust_entries((refreshed,)))
+    entries = tuple(tool._input_code_trust_entries((refreshed,)))
     assert entries
     assert tool._issue_code_execution_capability(entries) is None
     monkeypatch.setattr(

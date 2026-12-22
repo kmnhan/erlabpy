@@ -15,7 +15,7 @@ import erlab.interactive.imagetool.manager._workspace._format as workspace_forma
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
 from erlab._code_trust import CodeTrustReason
 from erlab._provenance import Application
-from erlab._provenance._document import GraphDocument, tool_input_descriptions
+from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
@@ -41,7 +41,9 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
     from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance._document import _ToolOperand
     from erlab._provenance._model import ScriptInput
+    from erlab._provenance._records import ToolInput
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
@@ -132,7 +134,7 @@ def _entry_attrs(entry: Mapping[str, typing.Any]) -> dict[str, typing.Any]:
 def _tool_code_trust_from_attrs(
     attrs: Mapping[str, typing.Any],
     *,
-    inputs: tuple[ScriptInput, ...] | None = None,
+    inputs: tuple[ToolInput | _ToolOperand, ...] = (),
 ):
     identifier = attrs.get("tool_cls_qualname")
     if identifier is None:
@@ -148,7 +150,7 @@ def _tool_code_trust_from_attrs(
         manifest_attrs = dict(attrs)
         manifest_attrs.pop(_persistence_constants.TOOL_SOURCE_SPEC_ATTR, None)
         return tool_cls._code_trust_manifest_from_saved_metadata(
-            status, manifest_attrs, script_inputs=inputs
+            status, manifest_attrs, graph_inputs=inputs
         )
     except Exception as exc:
         raise TypeError("Workspace tool trust metadata could not be inspected") from exc
@@ -371,7 +373,7 @@ def workspace_code_trust_manifest(
         if not is_imagetool:
             attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
         uid = node_entry.get("uid")
-        inputs = None
+        inputs: tuple[_ToolOperand, ...] = ()
         if (
             not is_imagetool
             and document is not None
@@ -379,7 +381,7 @@ def workspace_code_trust_manifest(
             and (entry := document.entries.get(uid)) is not None
             and entry.tracked_inputs
         ):
-            inputs, _ = tool_input_descriptions(entry.tracked_inputs)
+            inputs = entry.tracked_inputs
         tool_manifest = _tool_code_trust_from_attrs(attrs, inputs=inputs)
         entries += _node_code_trust_entries(
             inventory,
@@ -407,14 +409,17 @@ def current_workspace_code_trust_manifest(
     inventory = _CodeInventory(manager._workspace_controller._provenance_inspections)
     entries = []
     saving = manager._workspace_controller.saving
+    graph = manager._operations.graph
     for uid in saving._workspace_node_uids():
         node = manager._tool_graph.nodes[uid]
         path = saving._workspace_node_path(uid)
         tool = node.tool_window
         tool_manifest = None if tool is None else tool._current_code_trust_manifest()
         attrs = node.pending_workspace_payload_attrs or {}
-        if tool is None:
-            tool_manifest = _tool_code_trust_from_attrs(attrs)
+        if tool is None and not node.is_imagetool:
+            tool_manifest = _tool_code_trust_from_attrs(
+                attrs, inputs=graph.tracked_inputs(uid)
+            )
         source_spec = node.source_spec
         source_attr, source_segment = (
             (_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR, "source")
@@ -442,7 +447,6 @@ def current_workspace_code_trust_manifest(
                 else ()
             ),
         )
-    graph = manager._operations.graph
     document = GraphDocument.capture(graph)
     # A closed script can still feed a graph result without a displayed description.
     records = workspace_revisions.workspace_records(manager, document.revisions)

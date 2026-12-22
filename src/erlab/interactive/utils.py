@@ -6485,7 +6485,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @classmethod
     def _saved_provenance_capability(
         cls,
-        source_spec: ToolProvenanceSpec,
+        source_spec: ToolProvenanceSpec | ToolInput | _ToolOperand,
         *,
         location_prefix: str,
         document_trust: _DocumentTrust | None,
@@ -6552,49 +6552,56 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     f"Saved tool result {variable_name!r} has no workspace checkpoint"
                 )
             return result
-        if kind in {"graph_input", "parent_source"}:
-            if kind == "graph_input":
-                from erlab._provenance._document import tool_input_selection
+        if kind == "graph_input":
+            from erlab._provenance._graph import select_tool_input
 
-                source_parent_data = (
-                    None
-                    if reference_resolver is None
-                    else reference_resolver({"kind": kind, "slot": variable_name})
+            raw = (
+                None
+                if reference_resolver is None
+                else reference_resolver({"kind": kind, "slot": variable_name})
+            )
+            if raw is None:
+                raise _MissingSavedToolDataReferenceError(
+                    f"Saved tool input {variable_name!r} has no workspace checkpoint"
                 )
-                for source_index, operand in enumerate(graph_inputs):
-                    slot = (
-                        _persistence_constants.SAVED_TOOL_DATA_NAME
-                        if operand.primary
-                        else operand.name
+            for index, operand in enumerate(graph_inputs):
+                slot = (
+                    _persistence_constants.SAVED_TOOL_DATA_NAME
+                    if operand.primary
+                    else operand.name
+                )
+                if slot == variable_name:
+                    return select_tool_input(
+                        operand,
+                        raw,
+                        authorization=cls._saved_provenance_capability(
+                            operand,
+                            location_prefix=f"tool-inputs/{index}:{operand.name}/source",
+                            document_trust=document_trust,
+                            entry_locator=entry_locator,
+                        ),
                     )
-                    if slot == variable_name:
-                        location = f"tool-inputs/{source_index}:{operand.name}/source"
-                        source_spec = tool_input_selection(operand)
-                        break
-                else:
-                    raise ValueError("Missing graph input for saved tool")
+            raise ValueError("Missing graph input for saved tool")
+        if kind == "parent_source":
+            inputs, primary = cls._saved_script_input_metadata(
+                ds.attrs, source_parent_data=source_parent_data
+            )
+            for source_index, item in enumerate(inputs):
+                if item.name == primary:
+                    location = f"tool-inputs/{source_index}:{item.name}/source"
+                    source_spec = item.parsed_source_spec()
+                    break
             else:
-                inputs, primary = cls._saved_script_input_metadata(
-                    ds.attrs, source_parent_data=source_parent_data
+                source_spec = None
+            if source_spec is None:
+                raise ValueError(
+                    "Referenced tool data source provenance is not replayable"
                 )
-                for source_index, item in enumerate(inputs):
-                    if item.name == primary:
-                        location = f"tool-inputs/{source_index}:{item.name}/source"
-                        source_spec = item.parsed_source_spec()
-                        break
-                else:
-                    source_spec = None
-                if source_spec is None:
-                    raise ValueError(
-                        "Referenced tool data source provenance is not replayable"
-                    )
             if source_parent_data is None:
                 raise _MissingSavedToolDataReferenceError(
                     "Saved tool data references parent ImageTool data, but the "
                     "parent data is unavailable."
                 )
-            if source_spec is None:
-                return source_parent_data
             capability = cls._saved_provenance_capability(
                 source_spec,
                 location_prefix=location,
@@ -6831,7 +6838,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
         if document_trust is None:
             manifest = cls_obj._code_trust_manifest_from_saved_metadata(
-                saved_status, ds.attrs
+                saved_status, ds.attrs, graph_inputs=graph_inputs
             )
             document_trust = external_document_trust(manifest)
         data_items = cls_obj._tool_data_items_from_dataset(
@@ -6891,11 +6898,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 if application is not None:
                     tool._restore_graph_calculation(application, data_items)
             tool._tool_display_name = ds.attrs.get("tool_display_name", "")
-            if graph_inputs:
-                from erlab._provenance._document import tool_input_descriptions
-
-                script_inputs, primary_input = tool_input_descriptions(graph_inputs)
-            else:
+            script_inputs: tuple[ScriptInput, ...] = ()
+            if not graph_inputs:
                 script_inputs, primary_input = cls_obj._saved_script_input_metadata(
                     ds.attrs,
                     source_parent_data=source_parent_data,
@@ -6914,7 +6918,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                         ds.attrs.get(_persistence_constants.TOOL_SOURCE_STATE_ATTR)
                     ),
                 )
-            if script_inputs:
+            if graph_inputs:
+                tool._restore_persistence_data_items(data_items, ds)
+                tool._restore_persistence_payload(ds)
+            elif script_inputs:
                 tool._replace_persistence_data_items(data_items, ds)
                 tool._restore_persistence_payload(ds)
             else:
@@ -7045,13 +7052,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         status: M,
         attrs: Mapping[str, typing.Any],
         *,
-        script_inputs: tuple[ScriptInput, ...] | None = None,
+        graph_inputs: Sequence[ToolInput | _ToolOperand] = (),
     ) -> CodeTrustManifest | None:
         """Return executable content from saved state and opaque-payload metadata."""
-        if script_inputs is None:
-            script_inputs, _primary_input = cls._saved_script_input_metadata(attrs)
+        inputs: Sequence[ToolInput | _ToolOperand | ScriptInput] = graph_inputs
+        if not inputs:
+            inputs, _primary_input = cls._saved_script_input_metadata(attrs)
         references = cls._saved_tool_data_references_from_metadata(attrs)
-        input_entries = tuple(cls._script_inputs_code_trust_entries(script_inputs))
+        input_entries = tuple(cls._input_code_trust_entries(inputs))
         reference_entries = tuple(cls._saved_reference_code_trust_entries(references))
         if cls._CODE_TRUST_DOMAIN is None:
             entries = (*input_entries, *reference_entries)
@@ -7077,11 +7085,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self, *, script_inputs: Sequence[ScriptInput] | None = None
     ) -> CodeTrustManifest | None:
         """Return executable content for the current in-memory document."""
-        input_entries = tuple(
-            self._script_inputs_code_trust_entries(
-                self.script_inputs if script_inputs is None else script_inputs
-            )
-        )
+        operands: Sequence[ScriptInput | ToolInput]
+        if script_inputs is None and (owner := self._input_owner) is not None:
+            operands = owner.graph.tracked_inputs(owner.uid)
+        else:
+            operands = self._script_inputs if script_inputs is None else script_inputs
+        input_entries = tuple(self._input_code_trust_entries(operands))
         if self._CODE_TRUST_DOMAIN is None:
             if not input_entries:
                 return None
@@ -7186,7 +7195,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             yield
             return
         previous_entries = () if previous is None else previous.entries
-        incoming = tuple(self._script_inputs_code_trust_entries(script_inputs))
+        incoming = tuple(self._input_code_trust_entries(script_inputs))
         previous_trust = self._document_trust
         _trust, capability = issue_execution_capability(
             previous_trust, previous_entries
@@ -7238,32 +7247,47 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     @staticmethod
     def _source_spec_code_trust_entries(
-        source_spec: ToolProvenanceSpec | None,
+        source_spec: ToolProvenanceSpec | ToolInput | _ToolOperand | None,
         *,
         location_prefix: str = "tool-source/provenance",
     ) -> Iterable[CodeTrustEntry]:
         if source_spec is None:
             return ()
-        from erlab._provenance._trust import provenance_code_trust_entries
+        from erlab._provenance._model import ToolProvenanceSpec
+        from erlab._provenance._trust import (
+            provenance_code_trust_entries,
+            selection_code_trust_entries,
+        )
 
+        if not isinstance(source_spec, ToolProvenanceSpec):
+            return selection_code_trust_entries(
+                source_spec.selection, location_prefix=location_prefix
+            )
         return provenance_code_trust_entries(
             source_spec,
             location_prefix=location_prefix,
         )
 
     @classmethod
-    def _script_inputs_code_trust_entries(
+    def _input_code_trust_entries(
         cls,
-        script_inputs: Sequence[ScriptInput],
+        inputs: Sequence[ScriptInput | ToolInput | _ToolOperand],
     ) -> Iterable[CodeTrustEntry]:
-        for index, script_input in enumerate(script_inputs):
-            prefix = f"tool-inputs/{index}:{script_input.name}"
+        from erlab._provenance._model import ScriptInput
+
+        for index, item in enumerate(inputs):
+            prefix = f"tool-inputs/{index}:{item.name}"
+            if not isinstance(item, ScriptInput):
+                yield from cls._source_spec_code_trust_entries(
+                    item, location_prefix=f"{prefix}/source"
+                )
+                continue
             yield from cls._source_spec_code_trust_entries(
-                script_input.parsed_source_spec(),
+                item.parsed_source_spec(),
                 location_prefix=f"{prefix}/source",
             )
             yield from cls._source_spec_code_trust_entries(
-                script_input.parsed_provenance_spec(),
+                item.parsed_provenance_spec(),
                 location_prefix=f"{prefix}/provenance",
             )
 

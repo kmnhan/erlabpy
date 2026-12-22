@@ -1746,7 +1746,10 @@ class _ActionsController:
         note: str | bytes | None = None,
     ) -> str:
         """Register a ToolWindow whose canonical inputs are already bound."""
-        if not tool.script_inputs or tool.primary_input is None:
+        installing = uid is not None and self._manager._operations.installing(uid)
+        if not (installing and tool._uses_graph()) and (
+            not tool.script_inputs or tool.primary_input is None
+        ):
             raise ValueError("Child ToolWindows must define script inputs")
         parent_node = self._manager._node_for_target(parent)
         node = _ManagedWindowNode(
