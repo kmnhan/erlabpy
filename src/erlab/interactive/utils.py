@@ -4719,7 +4719,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             settings=self._accepted_result_settings(),
             operations=(),
             report=self._calculation_report(),
-            retain=True,
         )
 
     def _calculation_report(self) -> xr.Dataset | None:
@@ -5172,9 +5171,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         pending = self._pending_input_transaction
         if pending is not None:
             return pending.request
-        return attached.graph.tool_request(
-            attached.uid, refresh=False, execution=execution
-        )
+        return attached.graph.tool_request(attached.uid, execution=execution)
 
     def _request_current(self, request: ToolRequest | None) -> bool:
         if request is None:

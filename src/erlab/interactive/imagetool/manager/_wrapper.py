@@ -3363,8 +3363,6 @@ class _ManagedWindowNode(QtCore.QObject):
         preview: erlab.interactive.utils._ToolPreview | None,
         request: ToolRequest,
     ) -> None:
-        if self._suspend_snapshot_token_updates:
-            return
         manager = self.manager
         tool = self.tool_window
 
@@ -3378,8 +3376,8 @@ class _ManagedWindowNode(QtCore.QObject):
             if not self._suspend_descendant_signal_propagation:
                 self._queue_tool_data_refresh()
 
-        manager._operations.accept_tool_result(
-            self, preview, request, on_commit=committed
+        manager._operations.publish_tool_result(
+            self.uid, preview, request=request, on_commit=committed
         )
 
     def _handle_tool_data_changed(self) -> None:

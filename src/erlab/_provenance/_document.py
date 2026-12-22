@@ -1074,8 +1074,6 @@ class GraphDocument(_Record):
                 records[shown].report = (
                     payload if callable(payload) else graph._capture_report(payload)
                 )
-            if saved_entry.tracked_inputs and future_recipe is not None:
-                raise ValueError("A tool input cannot replace a recipe binding")
             entry = ImageToolEntry(
                 uid,
                 shown,
@@ -1125,10 +1123,6 @@ class GraphDocument(_Record):
                 accepted = records[row.revision_id].record.producer
                 if isinstance(accepted, Application):
                     staged._tool_setup(accepted, row.tracked_inputs)
-            if not row.recalculate and not row.tracked_inputs:
-                raise ValueError("Only a tool can require an explicit run")
-            if row.tool_invalidation and not row.tracked_inputs:
-                raise ValueError("Missing invalidated tool inputs")
             if (
                 row.tracked_inputs
                 and uid not in staged._stale

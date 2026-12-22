@@ -1741,7 +1741,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             settings=self._fit_settings,
             operations=() if self._accepted_fit is None else (self._accepted_fit,),
             report=self._calculation_report(),
-            retain=True,
         )
 
     def _graph_output_operations(

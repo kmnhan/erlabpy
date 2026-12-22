@@ -988,6 +988,27 @@ class _Publication:
         sources: dict[str, set[str]] | None = None,
     ) -> None:
         key = entry.entry_id
+        old = self.graph._entries.get(key)
+        if old is not None and bool(old.tracked_inputs) != bool(entry.tracked_inputs):
+            raise ValueError(
+                "A window and a tool calculation cannot replace each other"
+            )
+        if entry.tracked_inputs:
+            if (
+                entry.recipe is not None
+                or entry.source_revision_id != entry.revision_id
+            ):
+                raise ValueError(
+                    "A tool calculation cannot have a window recipe or display filter"
+                )
+            if (
+                (entry.report_variables or entry.outputs)
+                and not self._stored(entry.revision_id).record.checkpointed
+                and not entry.preview_unavailable
+            ):
+                raise ValueError("A tool calculation must retain its complete result")
+        elif entry.report_variables or entry.tool_invalidation or not entry.recalculate:
+            raise ValueError("Missing tool inputs for a calculation")
         source = self._visible(entry.source_revision_id, source_data)
         if (
             source.stored.record.producer is None
@@ -1022,7 +1043,6 @@ class _Publication:
         self.entries[key] = entry
         self.roots[key] = roots
         if sources is not None:
-            old = self.graph._entries.get(key)
             self.index_sources(key, old, sources)
 
     @staticmethod
@@ -2133,12 +2153,10 @@ class ProvenanceGraph:
 
     def _check_tool_target(self, entry_id: str, request: ToolRequest | None) -> None:
         """Only initial attachment can supply bindings without a graph request."""
-        check_id(entry_id)
-        if self.has_recipe(entry_id):
-            raise ValueError("A tool cannot replace an existing calculation")
         if request is None:
-            if self.owns_inputs(entry_id):
-                raise ValueError("A managed calculation needs a graph request")
+            check_id(entry_id)
+            if self.has_source(entry_id):
+                raise ValueError("Replacing a calculation requires a graph request")
         elif request.entry_id != entry_id or not self.request_current(request):
             raise _SupersededEvaluation("The inputs changed during the calculation")
 
@@ -2229,7 +2247,10 @@ class ProvenanceGraph:
                 staged,
             )
         else:
-            applied, parents, retain = None, (), True
+            applied, parents = None, ()
+        # Replaying one operation produces one array. A report or another
+        # output must advance with it, so only a worker can repeat that run.
+        retain = retain or applied is None or report is not None or bool(outputs)
         # A worker may reuse its buffers as soon as this call returns.
         data = checkpoint_data(data)
         result = _StoredRevision(
@@ -2308,7 +2329,7 @@ class ProvenanceGraph:
         self,
         entry_id: str,
         *,
-        tracked_inputs: tuple[ToolInput, ...] | None = None,
+        tracked_inputs: tuple[ToolInput, ...] = (),
         captured_inputs: Mapping[str, xr.DataArray] | None = None,
         request: ToolRequest | None = None,
         on_commit: Callable[[], None] | None = None,
@@ -2320,13 +2341,11 @@ class ProvenanceGraph:
         if request is not None:
             if request.require_result:
                 raise ValueError("This update needs a completed result")
-            if tracked_inputs is not None or captured_inputs:
+            if tracked_inputs or captured_inputs:
                 raise ValueError("Only the graph can supply a requested operand")
             tracked_inputs = request.inputs
-        elif tracked_inputs is not None:
-            tracked_inputs = copy.deepcopy(tracked_inputs)
         else:
-            tracked_inputs = () if current is None else current.tracked_inputs
+            tracked_inputs = copy.deepcopy(tracked_inputs)
         if (
             current is not None
             and current.preview_unavailable
@@ -4162,7 +4181,8 @@ class ProvenanceGraph:
     ) -> None:
         """Bind the accepted result and any fixed operands in one publication."""
         self._write_generation()
-        self._check_tool_target(entry_id, None)
+        if self.owns_inputs(entry_id):
+            raise ValueError("A tool cannot replace an existing calculation")
         key = self.current_revision(binding.entry_id)
         staged: dict[str, _StoredRevision] = {}
         recipe = self._tool_recipe(
@@ -4361,8 +4381,6 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad,
     ) -> None:
         current = self._entries[entry_id]
-        if current.tracked_inputs:
-            raise ValueError("A recipe cannot replace a tool's accepted inputs")
         recipe = copy.deepcopy(recipe)
         sources = self._check_recipe(entry_id, recipe, staged=update.revisions)
         # Files require a new read. An input being published in this same
@@ -4609,32 +4627,29 @@ class ProvenanceGraph:
         return None
 
     def tool_request(
-        self, uid: str, *, refresh: bool, execution: ExecutionSettings | None = None
+        self, uid: str, *, execution: ExecutionSettings | None = None
     ) -> ToolRequest:
-        """Resolve only this calculation's live slots. Keep fixed operands fixed."""
+        """Run an edit on accepted inputs. Only the planner can refresh them."""
         self._write_generation()
         entry = self._entries[uid]
-        inputs = []
-        observed = []
-        for item in entry.tracked_inputs:
-            source = item.dependency
-            if source is not None:
-                key = self._bound_revision(source)
-                stale = source.entry_id in self._stale
-                observed.append((source, key, stale))
-                if refresh:
-                    if stale:
-                        raise ValueError(
-                            "Refresh the input before running the calculation."
-                        )
-                    item = replace(item, revision_id=key)
-            inputs.append(item)
-        request = ToolRequest(
-            uid, tuple(inputs), execution or ExecutionSettings.capture(), refresh
+        if not entry.tracked_inputs:
+            raise ValueError("Expected a tool calculation")
+        running = self._running.get(uid)
+        if running is not None and running.prerequisites is not None:
+            raise ValueError("This calculation has a pending update")
+        observed = tuple(
+            (source, self._bound_revision(source), source.entry_id in self._stale)
+            for item in entry.tracked_inputs
+            if (source := item.dependency) is not None
         )
-        self._drop_job(uid)
+        request = ToolRequest(
+            uid,
+            entry.tracked_inputs,
+            execution or ExecutionSettings.capture(),
+            refresh=False,
+        )
         self._running[uid] = _ToolRun(
-            request, entry, tuple(observed), observe_options=execution is None
+            request, entry, observed, observe_options=execution is None
         )
         return request
 

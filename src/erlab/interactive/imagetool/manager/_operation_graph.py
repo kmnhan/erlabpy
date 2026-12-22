@@ -420,11 +420,8 @@ class _ManagedOperations:
                 stale = operands is None and tool.source_state != "fresh"
                 if operands is None:
                     operands = self.prepare_tool_inputs(node.uid, tool, None, rollback)
-                self._publish_tool_result(
-                    node.uid,
-                    tool._graph_preview(),
-                    operands,
-                    stale=stale,
+                self.publish_tool_result(
+                    node.uid, tool._graph_preview(), operands=operands, stale=stale
                 )
                 rollback.pop_all()
             if self.graph.owns_inputs(node.uid):
@@ -564,56 +561,41 @@ class _ManagedOperations:
         )
         return tuple(tracked)
 
-    def accept_tool_result(
-        self,
-        node: _ManagedWindowNode,
-        preview: erlab.interactive.utils._ToolPreview | None,
-        request: ToolRequest,
-        *,
-        on_commit: Callable[[], None] | None = None,
-    ) -> None:
-        """Publish the completed run supplied by an editor."""
-        if node.tool_window is None or node.uid in self._installing:
-            return
-        self._publish_tool_result(
-            node.uid, preview, request.inputs, request=request, on_commit=on_commit
-        )
-
-    def _publish_tool_result(
+    def publish_tool_result(
         self,
         uid: str,
         preview: erlab.interactive.utils._ToolPreview | None,
-        tracked: tuple[ToolInput, ...],
         *,
+        operands: tuple[ToolInput, ...] = (),
         request: ToolRequest | None = None,
         on_commit: Callable[[], None] | None = None,
         stale: bool = False,
     ) -> None:
-        outputs = {}
+        """Register display names and submit an initial or completed calculation."""
+        captured = {
+            item.revision_id: self.revisions._captured_data(item.revision_id)
+            for item in operands
+            if not self.graph.has_revision(item.revision_id)
+        }
+        if preview is None:
+            self.graph.clear_tool_preview(
+                uid,
+                tracked_inputs=operands,
+                captured_inputs=captured,
+                request=request,
+                on_commit=on_commit,
+            )
+            return
         labels: _InputLabels = ()
+        if preview.operations:
+            tracked = request.inputs if request is not None else operands
+            slots = preview.operations[-1].input_slots()
+            labels = tuple(
+                (slot, _InputLabel(item.name, item.label, None))
+                for slot, item in tool_operands(tracked, slots).items()
+            )
+
         with ExitStack() as rollback:
-            captured = {
-                item.revision_id: self.revisions._captured_data(item.revision_id)
-                for item in tracked
-                if request is None and not self.graph.has_revision(item.revision_id)
-            }
-            if preview is None:
-                self.graph.clear_tool_preview(
-                    uid,
-                    tracked_inputs=tracked if request is None else None,
-                    captured_inputs=captured,
-                    request=request,
-                    on_commit=on_commit,
-                )
-                rollback.pop_all()
-                return
-            operations = preview.operations
-            if operations:
-                slots = operations[-1].input_slots()
-                labels = tuple(
-                    (slot, _InputLabel(item.name, item.label, None))
-                    for slot, item in tool_operands(tracked, slots).items()
-                )
 
             def result_id(alias: str | None) -> str:
                 # The host keeps names for display. The graph owns the numbers.
@@ -627,11 +609,13 @@ class _ManagedOperations:
                 return key
 
             key = result_id(preview.output_alias)
-            for name, (array, step, alias) in preview.outputs.items():
-                outputs[name] = (result_id(alias), array, step)
+            outputs = {
+                name: (result_id(alias), array, step)
+                for name, (array, step, alias) in preview.outputs.items()
+            }
             self.graph.adopt_tool_preview(
                 uid,
-                operations=operations,
+                operations=preview.operations,
                 execution=preview.settings,
                 preview=(key, preview.data),
                 request=request,
@@ -639,7 +623,7 @@ class _ManagedOperations:
                 report=preview.report,
                 retain=preview.retain,
                 outputs=outputs,
-                tracked_inputs=tracked if request is None else (),
+                tracked_inputs=operands,
                 captured_inputs=captured,
                 stale=stale,
             )

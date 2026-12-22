@@ -2234,7 +2234,6 @@ class Fit2DTool(Fit1DTool):
             settings=settings,
             operations=operations,
             report=self._calculation_report(),
-            retain=True,
         )
 
     @staticmethod

@@ -451,7 +451,7 @@ def test_late_notification_does_not_replace_a_calculation(calculation):
     graph = manager._operations.graph
     tool = manager.get_childtool(editor)
     original = graph.current_revision(editor)
-    request = graph.tool_request(editor, refresh=False)
+    request = graph.tool_request(editor)
     # A duplicate completion from a previous Refresh has no work to commit.
     tool.finalize_source_refresh()
     assert graph.current_revision(editor) == original
@@ -473,14 +473,19 @@ def test_manager_cannot_replace_report_after_submission(calculation, monkeypatch
     graph = manager._operations.graph
     node = manager._node_for_target(editor)
     expected = graph.tool_report(editor)
-    request = graph.tool_request(editor, refresh=False)
+    request = graph.tool_request(editor)
     result = node.tool_window._graph_preview()
     monkeypatch.setattr(
         node.tool_window,
         "_calculation_report",
         lambda: pytest.fail("Publication read the editor again after submission"),
     )
-    manager._operations.accept_tool_result(node, result, request)
+    previous = graph.current_revision(editor)
+    # Suppressing window bookkeeping cannot silently drop the result.
+    with node._suspend_snapshot_updates():
+        node._publish_calculation(result, request)
+    assert graph.current_revision(editor) != previous
+    assert not graph.request_current(request)
     xr.testing.assert_identical(graph.tool_report(editor), expected)
 
 
@@ -490,13 +495,13 @@ def test_publication_rejects_a_result_that_needs_an_unrequested_operand(calculat
     graph = manager._operations.graph
     node = manager._node_for_target(editor)
     prior = graph.current_revision(editor)
-    request = graph.tool_request(editor, refresh=False)
+    request = graph.tool_request(editor)
     preview = dataclasses.replace(
         node.tool_window._graph_preview(),
         operations=(ConcatOperation(dim="run", input_count=2),),
     )
     with pytest.raises(ValueError, match="operand"):
-        manager._operations.accept_tool_result(node, preview, request)
+        node._publish_calculation(preview, request)
     assert graph.current_revision(editor) == prior
 
 
