@@ -1178,7 +1178,13 @@ class ProvenanceGraph:
         | None = None,
         schedule_auto: Callable[[Callable[[], None]], None] | None = None,
         run_tool: Callable[[ToolRequest, bool], bool] | None = None,
-        apply_selection: Callable[[ToolInput, xr.DataArray], xr.DataArray]
+        authorize_selection: Callable[
+            [tuple[ToolProvenanceOperation, ...]], object | None
+        ]
+        | None = None,
+        extension_executor: Callable[
+            [ToolProvenanceOperation, xr.DataArray], xr.DataArray
+        ]
         | None = None,
         plan_checkpoint: Callable[[str, bool, ExitStack | None], CheckpointStep | None]
         | None = None,
@@ -1220,7 +1226,8 @@ class ProvenanceGraph:
         self._generation = 0
         self._reviewing_history = False
         self._run_tool = run_tool
-        self._apply_selection = apply_selection
+        self._authorize_selection = authorize_selection
+        self._extension_executor = extension_executor
         self._running: dict[str, _ToolRun] = {}
         self._plan_checkpoint = plan_checkpoint
         self._checkpoint_sources = checkpoint_sources
@@ -1993,16 +2000,24 @@ class ProvenanceGraph:
         self, item: ToolInput, raw: xr.DataArray | None = None
     ) -> xr.DataArray:
         """Apply the recorded selection to the accepted or staged revision."""
+        from erlab._provenance._model import apply_live_operations
+
         if raw is None:
             root = Pin(item.revision_id)
             raw = self._evaluate(self._plan(root)).values[root][1]
         data = protected_data(raw)
-        if self._apply_selection is not None:
-            data = self._apply_selection(item, data)
-        else:
-            for operation in item.selection:
-                data = operation.apply(data)
-        return protected_data(data) if item.selection else data
+        if not item.selection and item.source_kind != "selection":
+            return data
+        selected = apply_live_operations(
+            data,
+            item.selection,
+            sort_coords=item.source_kind in (None, "selection"),
+            authorization=self._authorize_selection(item.selection)
+            if self._authorize_selection is not None
+            else None,
+            extension_executor=self._extension_executor,
+        )
+        return protected_data(selected)
 
     @staticmethod
     def _resolved_operand(item: ToolInput, binding: Binding, key: str) -> ToolInput:

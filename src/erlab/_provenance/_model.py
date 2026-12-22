@@ -4193,25 +4193,13 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         """Apply live operations with extension and stored-code authorization."""
         self._check_kind_fields()
         require_live_source_spec(self)
-        data = parent_data.copy(deep=False)
-        for operation in self.operations:
-            if (
-                extension_executor is not None
-                and getattr(operation, "op", None) == "extension_routine"
-            ):
-                data = extension_executor(operation, data)
-            else:
-                data = operation._apply_schema_v2(
-                    data,
-                    parent_data=parent_data,
-                    authorization=authorization,
-                )
-        if self.kind == "selection":
-            # Coordinate dictionary order is presentation state, not a replay step.
-            # Normalize it once at the live selection boundary so it cannot split or
-            # constrain the operation sequence shown in the reorder dialog.
-            data = erlab.utils.array.sort_coord_order(data, parent_data.coords.keys())
-        return data
+        return apply_live_operations(
+            parent_data,
+            self.operations,
+            sort_coords=self.kind == "selection",
+            extension_executor=extension_executor,
+            authorization=authorization,
+        )
 
     def _generated_replay_graph(
         self,
@@ -5054,6 +5042,37 @@ def compose_full_provenance(
     if parent_spec.recorded_inputs is not None:
         return parent_spec.recorded_inputs.bind_inputs(composed)
     return composed
+
+
+def apply_live_operations(
+    parent_data: xr.DataArray,
+    operations: tuple[ToolProvenanceOperation, ...],
+    *,
+    sort_coords: bool,
+    extension_executor: Callable[[ToolProvenanceOperation, xr.DataArray], xr.DataArray]
+    | None,
+    authorization: object | None,
+) -> xr.DataArray:
+    """Evaluate live unary operations on a resolved input."""
+    data = parent_data.copy(deep=False)
+    for operation in operations:
+        if (
+            extension_executor is not None
+            and getattr(operation, "op", None) == "extension_routine"
+        ):
+            data = extension_executor(operation, data)
+        else:
+            data = operation._apply_schema_v2(
+                data,
+                parent_data=parent_data,
+                authorization=authorization,
+            )
+    if sort_coords:
+        # Coordinate dictionary order is presentation state, not a replay step.
+        # Normalize it once at the live selection boundary so it cannot split or
+        # constrain the operation sequence shown in the reorder dialog.
+        data = erlab.utils.array.sort_coord_order(data, parent_data.coords.keys())
+    return data
 
 
 def require_live_source_spec(

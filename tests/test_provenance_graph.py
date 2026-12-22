@@ -1701,6 +1701,29 @@ def test_worker_cannot_redirect_the_accepted_input(graph, redirect):
     assert graph.entry("fit").preview_unavailable
 
 
+@pytest.mark.parametrize(
+    ("kind", "order"), [("public_data", ("row", "x")), ("selection", ("x", "row"))]
+)
+def test_tool_request_preserves_selection_kind_without_a_host(graph, kind, order):
+    from erlab._provenance._operations import IselOperation
+
+    raw = xr.DataArray([[1.0, 2.0], [3.0, 4.0]], coords={"row": [10, 20], "x": [5, 7]})
+    key = graph.add_source("scan", raw)
+    operand = ToolInput(
+        "data",
+        Follow("scan"),
+        key,
+        (IselOperation(kwargs={"row": 1}),),
+        primary=True,
+        source_kind=kind,
+    )
+    graph.clear_tool_preview("fit", tracked_inputs=(operand,))
+    request = graph.tool_request("fit", refresh=True)
+    selected = graph.read_operand(request.inputs[0])
+    xr.testing.assert_identical(selected, raw.isel(row=1))
+    assert tuple(selected.coords) == order
+
+
 def test_request_does_not_expose_mutable_selection_parameters(graph):
     from erlab._provenance._operations import IselOperation
 

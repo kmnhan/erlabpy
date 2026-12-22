@@ -56,7 +56,10 @@ from erlab._provenance._operations import (
 )
 from erlab._provenance._records import Binding, PendingRecipe, ToolInput
 from erlab._provenance._settings import ExecutionSettings
-from erlab._provenance._trust import provenance_operation_requires_code_trust
+from erlab._provenance._trust import (
+    provenance_operation_code_trust_entries,
+    provenance_operation_requires_code_trust,
+)
 from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
     _InputLabels,
@@ -189,7 +192,10 @@ class _ManagedOperations:
             checkpoint_inputs=self.revisions.checkpoint_inputs,
             schedule_auto=self._schedule_auto,
             run_tool=self._run_tool,
-            apply_selection=self._apply_selection,
+            authorize_selection=self._authorize_selection,
+            extension_executor=lambda op, data: (
+                self.manager._extensions.execution.run_operation(op, data)
+            ),
             plan_checkpoint=self._plan_checkpoint,
             checkpoint_sources=lambda uid: (
                 self.manager._lineage_controller._checkpoint_sources(uid)
@@ -837,21 +843,25 @@ class _ManagedOperations:
             stale |= self.manager.dependency_status_for_uid(uid) == "changed"
         self.graph.set_checkpoint_stale(uid, stale=stale)
 
-    def _apply_selection(self, operand: ToolInput, data: xr.DataArray) -> xr.DataArray:
-        """Run a graph selection under the workspace approval policy."""
-        from erlab._provenance._model import selection
-
-        if isinstance(operand.source, Follow):
-            owner = self.manager._tool_graph.nodes.get(operand.source.entry_id)
-            if owner is not None:
-                data = owner._finalize_script_input_data(data)
-        if operand.selection:
-            data = self.manager._lineage_controller._apply_provenance(
-                selection(*operand.selection),
-                data,
-                reason="refresh this tool from its parent",
+    def _authorize_selection(
+        self, operations: tuple[ToolProvenanceOperation, ...]
+    ) -> object | None:
+        """Check only the executable content of the selected operations."""
+        entries = tuple(
+            entry
+            for i, operation in enumerate(operations)
+            for entry in provenance_operation_code_trust_entries(
+                operation, location_prefix=f"workspace/provenance/{i}"
             )
-        return data
+        )
+        if not entries:
+            return None
+        capability = self.manager._workspace_controller.issue_code_execution_capability(
+            entries, focus_on_block=True
+        )
+        if capability is None:
+            raise CancelledError("The selection requires approval")
+        return capability
 
     def _run_tool(self, request: ToolRequest, require_result: bool) -> bool:
         """Start an editor job on the revisions selected by the graph."""

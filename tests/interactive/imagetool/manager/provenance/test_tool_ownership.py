@@ -813,6 +813,12 @@ def test_admission_checks_actual_selection(
             assert tool.script_inputs == (item,)
             return
 
+        def reject_manager_selection(*args, **kwargs):
+            pytest.fail("The Manager tried to apply a native input selection")
+
+        monkeypatch.setattr(
+            manager._lineage_controller, "_apply_provenance", reject_manager_selection
+        )
         editor = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
         graph = manager._operations.graph
         (operand,) = graph.tracked_inputs(editor)

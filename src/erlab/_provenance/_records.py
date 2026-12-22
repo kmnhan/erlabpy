@@ -485,6 +485,8 @@ class ToolInput:
             raise ValueError("A fixed tool input needs its recorded revision")
         if self.fixed_role not in ("source", "displayed"):
             raise ValueError("Unknown tool input role")
+        if any(not op.live_applicable or op.input_slots() for op in self.selection):
+            raise ValueError("A tool input requires a live selection")
         for view, slot in self.views:
             check_output_id(view)
             if not slot.isidentifier() or slot == "data" or keyword.iskeyword(slot):
