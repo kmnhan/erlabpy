@@ -642,11 +642,11 @@ def test_dntool_applied_undo_recomputes_in_worker_without_changing_history(
         assert calls[-1][1] != gui_thread
         assert not tool.run_btn.isEnabled()
         assert tool.redoable
-        assert tool._result_output_data() is None
-        assert not tool.open_btn.isEnabled()
-        assert not tool.copy_btn.isEnabled()
-        with pytest.raises(ValueError, match="Denoise the data first"):
-            _ = tool.result
+        # Undo has requested a result but the previous run is still in use.
+        xr.testing.assert_identical(tool.result, data + 12)
+        assert tool._result_provenance()[0].resize[0] == 12
+        assert tool.open_btn.isEnabled()
+        assert tool.copy_btn.isEnabled()
         processed = []
         QtCore.QTimer.singleShot(0, lambda: processed.append(threading.get_ident()))
         qtbot.waitUntil(lambda: bool(processed))
@@ -667,8 +667,8 @@ def test_dntool_applied_undo_recomputes_in_worker_without_changing_history(
         qtbot.waitUntil(lambda: bool(errors))
         assert errors[0][1] == gui_thread
         assert "unavailable" in errors[0][0][-1]
-        assert tool._result_output_data() is None
-        assert tool._result_provenance() == ()
+        xr.testing.assert_identical(tool.result, data + 12)
+        assert tool._result_provenance()[0].resize[0] == 12
 
     tool.redo()
     qtbot.waitUntil(lambda: not tool._busy)

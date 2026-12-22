@@ -464,7 +464,7 @@ class ToolInput:
     """One calculation operand before selection, including the next binding."""
 
     name: str
-    source: Follow | Pin
+    source: Binding
     revision_id: str
     selection: tuple[ToolProvenanceOperation, ...] = ()
     primary: bool = False

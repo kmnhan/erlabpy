@@ -600,23 +600,23 @@ class RecordedSpec(ToolProvenanceSpec):
 
 class _ToolOperand(_Record):
     name: str
-    source: _Id | None
-    role: ScriptInputDataRole
+    binding: _Bound
     revision: _Id
     selection: tuple[_Operation, ...] = ()
     primary: bool = False
     target: bool = False
+    fixed_role: ScriptInputDataRole = "displayed"
 
     @classmethod
-    def capture(cls, item: ToolInput) -> typing.Self:
+    def capture(cls, item: ToolInput, binding: _Bound) -> typing.Self:
         return cls(
             name=item.name,
-            source=item.source.entry_id if isinstance(item.source, Follow) else None,
-            role=item.role,
+            binding=binding,
             revision=item.revision_id,
             selection=copy.deepcopy(item.selection),
             primary=item.primary,
             target=item.target,
+            fixed_role=item.fixed_role,
         )
 
 
@@ -794,7 +794,8 @@ class GraphDocument(_Record):
                     tool_invalidated=row.tool_invalidated,
                     report_variables=row.report_variables,
                     tracked_inputs=tuple(
-                        _ToolOperand.capture(item) for item in row.tracked_inputs
+                        _ToolOperand.capture(item, binding(item.source))
+                        for item in row.tracked_inputs
                     ),
                 )
                 for uid, row in graph._entries.items()
@@ -1027,16 +1028,12 @@ class GraphDocument(_Record):
                 tracked_inputs=tuple(
                     ToolInput(
                         item.name,
-                        Follow(uid_map[item.source], item.role)
-                        if item.source is not None and item.source in uid_map
-                        else Pin(revision(item.revision)),
+                        binding(item.binding),
                         revision(item.revision),
                         copy.deepcopy(item.selection),
                         item.primary,
                         item.target,
-                        item.role
-                        if item.source is None or item.source not in uid_map
-                        else "displayed",
+                        item.fixed_role,
                     )
                     for item in saved_entry.tracked_inputs
                 ),

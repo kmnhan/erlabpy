@@ -3127,64 +3127,35 @@ def test_fit1d_apply_inputs_discards_finished_old_fit_before_auto_refit(
     assert old_thread.join_timeout == win.BACKGROUND_TASK_TIMEOUT_MS / 1000
 
 
-def test_fit1d_refit_start_failure_commits_published_input(qtbot, monkeypatch) -> None:
+@pytest.mark.parametrize("terminal", ["start", "error", "timeout"])
+def test_fit1d_failed_refit_keeps_previous_scan(qtbot, monkeypatch, terminal):
     data = _make_1d_data()
-    updated = data * 1.1
     win = erlab.interactive.ftool(data, execute=False)
     qtbot.addWidget(win)
-    assert isinstance(win, Fit1DTool)
-    win._last_result_ds = data.xlm.modelfit(
-        "x", model=win._model, params=win._params
-    ).load()
-    win.refit_on_source_update_check.setChecked(True)
-    monkeypatch.setattr(win, "_run_fit", lambda: False)
-    old_snapshot = "old"
-    old_binding = ScriptInput(name="data", node_snapshot_token=old_snapshot)
-    refreshed_binding = old_binding.model_copy(update={"node_snapshot_token": "new"})
-    win.set_script_inputs((old_binding,), primary_input="data")
-
-    assert win._apply_inputs({"data": updated}, (refreshed_binding,)) is True
-
-    assert win.source_state == "fresh"
-    assert win.script_inputs == (refreshed_binding,)
-    assert win._input_state().pending is None
-    xr.testing.assert_identical(win.tool_data, updated)
-
-
-@pytest.mark.parametrize("terminal", ["error", "timeout"])
-def test_fit1d_async_refit_terminal_commits_published_input(
-    qtbot, monkeypatch, terminal: str
-) -> None:
-    data = _make_1d_data()
-    updated = data * 1.1
-    win = erlab.interactive.ftool(data, execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit1DTool)
-    win._last_result_ds = (
+    result = (
         win._fit_data()
         .xlm.modelfit(win._coord_name, model=win._model, params=win._params)
         .load()
     )
+    win._last_result_ds = result
     win.refit_on_source_update_check.setChecked(True)
-    monkeypatch.setattr(win, "_run_fit", lambda: True)
+    monkeypatch.setattr(win, "_run_fit", lambda: terminal != "start")
     monkeypatch.setattr(win, "_show_error", lambda *_args, **_kwargs: None)
-    old_snapshot = "old"
-    old_binding = ScriptInput(name="data", node_snapshot_token=old_snapshot)
-    refreshed_binding = old_binding.model_copy(update={"node_snapshot_token": "new"})
+    old_binding = ScriptInput(name="data")
+    replacement = old_binding.model_copy(update={"node_snapshot_token": "new"})
     win.set_script_inputs((old_binding,), primary_input="data")
-
-    assert win._apply_inputs({"data": updated}, (refreshed_binding,)) is False
-    assert win._source_refresh_deferred is True
+    assert not win._apply_inputs({"data": data * 1.1}, (replacement,))
     if terminal == "error":
         win._fit_errored("fit failed")
-    else:
+    elif terminal == "timeout":
         win._fit_timed_out(fit1d.time.perf_counter())
 
-    assert win.source_state == "fresh"
-    assert win.script_inputs == (refreshed_binding,)
+    assert win.source_state == "stale"
+    assert win.script_inputs == (old_binding,)
     assert win._input_state().pending is None
-    assert win._source_refresh_deferred is False
-    xr.testing.assert_identical(win.tool_data, updated)
+    assert not win._source_refresh_deferred
+    xr.testing.assert_identical(win.tool_data, data)
+    xr.testing.assert_identical(win._last_result_ds, result)
 
 
 def test_fit1d_finalize_stale_thread_keeps_current(qtbot) -> None:
@@ -3799,8 +3770,7 @@ def test_fit1d_set_fit_ds_updates_without_param_changed_signal(
         win, "_refresh_slider_from_model", lambda: events.append("slider")
     )
 
-    def _set_fit_stats(result, *, elapsed=None) -> None:
-        del elapsed
+    def _set_fit_stats(result, **_kwargs) -> None:
         stats_nfev.append(result.nfev)
 
     monkeypatch.setattr(win, "_set_fit_stats", _set_fit_stats)
@@ -6253,7 +6223,7 @@ def test_fit1d_stale_multi_revision_finishes_sequence(qtbot, monkeypatch) -> Non
     finished: list[bool] = []
     generation = 1
     win._fit_multi_generation = generation
-    win._fit_multi_revision = win._fit_config_revision
+    win._fit_multi_job = win._fit_job()
     win._fit_config_revision += 1
     monkeypatch.setattr(win, "_finish_multi_fit", lambda: finished.append(True))
 

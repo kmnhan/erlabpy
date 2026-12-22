@@ -79,7 +79,13 @@ class _DenoiseTask(QtCore.QRunnable):
         self.data = data
         self.operation = operation
         self.parameters = parameters
-        self.inputs = tool.active_script_inputs
+        self.request = tool._calculation_request()
+        self.inputs = tool.active_script_inputs if self.request is None else None
+        self.settings = (
+            ExecutionSettings.capture()
+            if self.request is None
+            else self.request.execution
+        )
         self.update_input = update_input
         self.restore_history = restore_history
         self.signals = _DenoiseSignals()
@@ -89,10 +95,10 @@ class _DenoiseTask(QtCore.QRunnable):
         result: xr.DataArray | None = None
         error: Exception | None = None
         try:
-            self.settings = ExecutionSettings.capture()
-            result = self.operation.apply(self.data)
-            if result.chunks is not None:
-                result = result.compute()
+            with self.settings.scope():
+                result = self.operation.apply(self.data)
+                if result.chunks is not None:
+                    result = result.compute()
         except Exception as exc:
             error = exc
         self.signals.finished.emit(self, result, error)
@@ -495,17 +501,15 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             self._clear_result()
         elif reuse_result:
             self._update_status()
+        elif status.applied is not None:
+            try:
+                self._start_denoise(status.applied, self._data, restore_history=True)
+            except Exception as exc:
+                self._show_denoise_error(exc)
         else:
             self._applied = None
             self._result_settings = ExecutionSettings()
             self._clear_result()
-            if status.applied is not None:
-                try:
-                    self._start_denoise(
-                        status.applied, self._data, restore_history=True
-                    )
-                except Exception as exc:
-                    self._show_denoise_error(exc)
 
     def _operation(
         self, params: _Parameters, data: xr.DataArray | None = None
@@ -549,17 +553,20 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             self._result_settings = ExecutionSettings.capture()
             self._show_result(self._calculate(self._applied))
 
-    def _invalidate_denoise(self, *, abort_refresh: bool = True) -> None:
+    def _invalidate_denoise(self, *, completed: bool = False) -> None:
         if self._denoise_task is None:
             return
-        updating_input = self._denoise_task.update_input
+        task = self._denoise_task
         self._denoise_task = None
         self._busy = False
         self.run_btn.setEnabled(True)
         self._update_status()
-        if abort_refresh and updating_input and self._source_refresh_deferred:
-            # State replacement must finish before any newer refresh can start.
-            self.abort_source_refresh(resume_pending=False)
+        if not completed:
+            if task.update_input and self._source_refresh_deferred:
+                # State replacement must finish before a newer refresh starts.
+                self.abort_source_refresh(resume_pending=False)
+            else:
+                self._abort_calculation(task.request)
 
     def _start_denoise(
         self,
@@ -585,7 +592,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         try:
             _denoise_coordinator().start(task)
         except Exception:
-            self._invalidate_denoise(abort_refresh=False)
+            self._invalidate_denoise()
             raise
 
     def _show_denoise_error(self, error: Exception) -> None:
@@ -610,19 +617,21 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
     ) -> None:
         if task is not self._denoise_task:
             return
-        # A binding can change while the worker runs, including when the
-        # Manager discards a pending source refresh.
-        if task.inputs != self.active_script_inputs:
-            self._invalidate_denoise()
-            return
         deferred_refresh = task.update_input and self._source_refresh_deferred
-        self._invalidate_denoise(abort_refresh=False)
-        if deferred_refresh and not self._pending_inputs_current():
-            self.abort_source_refresh()
+        self._invalidate_denoise(completed=True)
+        if not self._request_current(task.request) or (
+            task.inputs is not None and task.inputs != self.active_script_inputs
+        ):
+            if deferred_refresh:
+                self.abort_source_refresh()
+            else:
+                self._abort_calculation(task.request)
             return
         if error is not None or result is None:
             if deferred_refresh:
                 self.abort_source_refresh()
+            else:
+                self._abort_calculation(task.request)
             if task.restore_history:
                 self._replace_last_state()
             self._show_denoise_error(
@@ -635,7 +644,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             self._set_input_data(task.data)
         self._applied = task.parameters
         self._result_settings = task.settings
-        self._show_result(result, notify=not deferred_refresh)
+        self._show_result(result, notify=False)
         if task.update_input:
             self._reset_history_stack()
         elif task.restore_history:
@@ -644,6 +653,8 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             self._write_state()
         if deferred_refresh:
             self.finalize_source_refresh()
+        else:
+            self._notify_data_changed(request=task.request)
 
     def _restore_persistence_data_items(
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
@@ -740,7 +751,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         validated["data"] = self._validate_data(validated["data"])
         return validated
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         self._invalidate_denoise()
         data = inputs["data"]
         if self._applied is not None:

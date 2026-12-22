@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import enum
 import importlib.resources
+import json
 import logging
 import os
 import threading
@@ -1416,6 +1417,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 self.abort_source_refresh()
             return
         self._fit_task = None
+        self._abort_calculation(task.request)
         task.abort_fit()
         self.progress.reset()
         self._emit_info_changed()
@@ -1433,6 +1435,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return
         self.progress.reset()
         self._fit_task = None
+        if task is not None:
+            self._abort_calculation(task.request)
         self._emit_info_changed()
         erlab.interactive.utils.MessageDialog.critical(
             self,
@@ -1652,7 +1656,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         ):
             operand = attached.graph.tool_target(attached.uid, "data_corr")
             if operand is not None:
-                target = attached.read_operand(operand)
+                target = attached.graph.read_operand(operand)
         return self._graph_output_operations(self.Output.CORRECTED)[0].evaluate(
             {"data": self._accepted_model(), "target": target}
         )
@@ -1935,7 +1939,6 @@ class ResolutionFitThread(QtCore.QThread):
         t0 = time.perf_counter()
         timed_out = False
         cancelled = False
-        self._cancel.clear()
 
         def _callback(*args, **kwargs) -> bool | None:
             nonlocal timed_out, cancelled
@@ -2241,6 +2244,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         self.graphics_layout.setFocus()
 
         self._result_ds: xr.Dataset | None = None
+        self._result_settings: str | None = None
         self._fit_thread: ResolutionFitThread | None = None
         self._fit_closing = False
         self._fit_cancel_requested: bool = False
@@ -2375,30 +2379,91 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
     def _prepare_close(self, *, timeout_ms: int) -> bool:
         return self._cancel_fit(wait=True, timeout_ms=timeout_ms)
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
-        had_fit = self._result_ds is not None
-        status = self.tool_status.model_copy(
-            update={"results": ("No fit results", "—", "—", "—", "—")}
+    def _can_recalculate(self) -> bool:
+        return self.refit_on_source_update_check.isChecked()
+
+    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
+        return self._fit_curve_preview(self._result_ds)
+
+    def _calculation_report(self) -> xr.Dataset | None:
+        if self._result_ds is None:
+            return None
+        # Only numerical results are needed to display the fit. Loading this
+        # report never needs to deserialize a model or execute a fit.
+        report = self._result_ds.drop_vars("modelfit_results", errors="ignore").copy(
+            deep=False
+        )
+        report.modelfit_best_fit.attrs["fit_settings"] = self._result_settings
+        return report.rename(
+            {name: f"__resolution_{name}" for name in (*report.data_vars, *report.dims)}
         )
 
-        def _apply_update(validated: xr.DataArray) -> bool:
+    def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
+        report = self._recorded_report()
+        if report is None:
+            report = self._calculation_report()
+        return ds if report is None else ds.assign(report.data_vars)
+
+    def _restore_persistence_payload(self, ds: xr.Dataset) -> None:
+        prefix = "__resolution_"
+        if prefix + "modelfit_best_fit" not in ds:
+            return
+        report = ds[[name for name in ds if str(name).startswith(prefix)]]
+        self._result_ds = report.rename(
+            {
+                name: str(name).removeprefix(prefix)
+                for name in (*report.data_vars, *report.dims)
+            }
+        )
+        self._result_settings = self._result_ds.modelfit_best_fit.attrs.pop(
+            "fit_settings"
+        )
+        self._restore_fit_curve()
+
+    def _restore_fit_curve(self) -> None:
+        if self._result_ds is None:
+            return
+        curve = self._result_ds.modelfit_best_fit
+        signature = self._current_fit_signature()
+        if self._result_settings == json.dumps(signature):
+            self._fit_signature_displayed = signature
+            self.edc_fit.setData(x=curve["eV"].values, y=curve.values)
+
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+        status = self.tool_status
+        refit = self._result_ds is not None and status.refit_on_source_update
+
+        def install(scan: xr.DataArray, state: ResolutionTool.StateModel) -> None:
             with self._history_suppressed():
-                self._configure_data(validated)
+                self._configure_data(scan)
                 self._clear_fit_outputs()
-                self.tool_status = status
+                self.tool_status = state
                 self._update_edc()
-                self._notify_data_changed()
             self._reset_history_stack()
 
-            if had_fit and self.refit_on_source_update_check.isChecked():
-                if not self.do_fit():
-                    return True
-                if self._source_refreshing:
-                    self._defer_source_refresh()
-                return False
-            return True
+        if self._source_refreshing and refit:
+            data, result = self.data, self._result_ds
 
-        return _apply_update(inputs["data"])
+            def restore() -> None:
+                install(data, status)
+                self._result_ds = result
+                self._restore_fit_curve()
+
+            self._retain_before_refit(status, restore)
+        install(
+            inputs["data"],
+            status.model_copy(
+                update={"results": ("No fit results", "—", "—", "—", "—")}
+            ),
+        )
+        self._notify_data_changed()
+        if refit:
+            if not self.do_fit():
+                return not self._source_refreshing
+            if self._source_refreshing:
+                self._defer_source_refresh()
+            return False
+        return True
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]
@@ -2533,7 +2598,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         finally:
             thread.deleteLater()
             if self._source_refresh_deferred and not restart_started:
-                self.finalize_source_refresh()
+                self.abort_source_refresh(resume_pending=not closing)
 
     def _start_fit_worker(self) -> bool:
         if (
@@ -2547,6 +2612,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         if fit_signature is None:
             fit_signature = self._current_fit_signature()
 
+        request = self._calculation_request()
         thread = ResolutionFitThread(
             self.averaged_edc,
             self.fit_params | {"max_nfev": self.nfev_spin.value()},
@@ -2559,7 +2625,9 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         thread.sigFinished.connect(
             lambda result_ds, fit_time, thread=thread: self._queue_fit_action(
                 thread,
-                lambda: self._handle_fit_success(result_ds, fit_time, fit_signature),
+                lambda: self._handle_fit_success(
+                    result_ds, fit_time, fit_signature, request
+                ),
             )
         )
         thread.sigTimedOut.connect(
@@ -2626,9 +2694,15 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         result_ds: xr.Dataset,
         fit_time: float,
         fit_signature: tuple[typing.Any, ...],
+        request: "ToolRequest | None" = None,
     ) -> None:
-        if fit_signature != self._fit_signature_current:
+        if (
+            fit_signature != self._fit_signature_current
+            or self._fit_queued
+            or not self._request_current(request)
+        ):
             return
+        self._result_settings = json.dumps(fit_signature)
         self._result_ds = result_ds
         self._fit_signature_displayed = fit_signature
 
@@ -2671,7 +2745,10 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         redchi: float | None = modelresult.redchi
         self.redchi_val.setText(f"{redchi:.4f}" if redchi is not None else "—")
         with self._history_suppressed():
-            self._emit_info_changed()
+            if self._source_refresh_deferred:
+                self.finalize_source_refresh()
+            else:
+                self._notify_data_changed(request=request)
         self._replace_last_state()
 
     @QtCore.Slot()

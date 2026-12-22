@@ -119,7 +119,6 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
-    from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
@@ -3524,7 +3523,6 @@ class _ManagedCalculation:
     uid: str
     graph: ProvenanceGraph
     publish: Callable[[_ToolPreview | None, ToolRequest | None], None]
-    read_operand: Callable[[ToolInput], xr.DataArray]
 
 
 @dataclass(frozen=True)
@@ -4622,11 +4620,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return self.current_provenance_spec()
 
     @classmethod
-    def _uses_graph_outputs(cls) -> bool:
+    def _uses_graph(cls) -> bool:
         """Distinguish an accepted run from a tool with only output callbacks."""
-        return bool(cls.IMAGE_TOOL_OUTPUTS) and (
-            cls._graph_preview is not ToolWindow._graph_preview
-            or bool(cls._result_definitions())
+        return cls._graph_preview is not ToolWindow._graph_preview or bool(
+            cls._result_definitions()
         )
 
     def _accepted_result_settings(self) -> ExecutionSettings:
@@ -4665,7 +4662,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return items
 
     def _install_graph_preview(
-        self, data: xr.DataArray, preview: EvaluatedPreview, undo: contextlib.ExitStack
+        self, preview: EvaluatedPreview, undo: contextlib.ExitStack
     ) -> None:
         """Install a result computed from the recorded operations during Refresh."""
         raise NotImplementedError
@@ -4680,6 +4677,19 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         }
         names = {"data": self.primary_input or "data", **extra}
         return {slot: items[name] for slot, name in names.items() if name in items}
+
+    def _fit_curve_preview(self, result: xr.Dataset | None) -> _ToolPreview | None:
+        """Retain the fitted curve and its report even without a named view."""
+        if result is None:
+            return None
+        return _ToolPreview(
+            input_data=self.tool_data,
+            inputs=self._preview_inputs(),
+            data=result.modelfit_best_fit,
+            settings=self._accepted_result_settings(),
+            operations=(),
+            retain=True,
+        )
 
     def _calculation_report(self) -> xr.Dataset | None:
         """Supply the report once, when accepting a completed calculation."""
@@ -4865,7 +4875,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         the array directly. A recorded calculation supplies its own data.
         """
         output_id, definition = self._image_output_definition(output_id)
-        native = self._uses_graph_outputs()
+        native = self._uses_graph()
         if native and data is not None:
             raise ValueError(
                 "Open an accepted result by output_id without passing data"
@@ -5047,6 +5057,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             and self._managed_calculation.graph.request_current(request)
         )
 
+    def _abort_calculation(self, request: ToolRequest | None) -> None:
+        if request is not None and self._managed_calculation is not None:
+            self._managed_calculation.graph.abort_tool(request)
+
     def _pending_inputs_current(self) -> bool:
         pending = self._pending_input_transaction
         return pending is None or self._request_current(pending.request)
@@ -5092,8 +5106,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if not accepted and previous is not None:
             if previous.prior_fit is not None:
                 previous.prior_fit.restore()
-            if previous.request is not None and self._managed_calculation is not None:
-                self._managed_calculation.graph.abort_tool(previous.request)
+            self._abort_calculation(previous.request)
 
     @property
     def primary_input(self) -> str | None:

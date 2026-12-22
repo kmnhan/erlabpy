@@ -1231,14 +1231,11 @@ def test_manager_open_weighted_ftool_binds_replays_and_refreshes_inputs(
         qtbot.wait(0)
         assert child.source_state == "fresh"
 
-        updates: list[dict[str, xr.DataArray]] = []
-        update_inputs = child.update_inputs
-
-        def _update_inputs(inputs: dict[str, xr.DataArray]) -> bool | None:
-            updates.append(dict(inputs))
-            return update_inputs(inputs)
-
-        monkeypatch.setattr(child, "update_inputs", _update_inputs)
+        graph = manager._operations.graph
+        updates = []
+        child.sigDataChanged.connect(
+            lambda: updates.append(graph.entry(child_uid).tracked_inputs)
+        )
         child._set_source_auto_update(True)
         updated_uncertainty = uncertainty * 2.0
         manager._data_watched_update(
@@ -1247,17 +1244,27 @@ def test_manager_open_weighted_ftool_binds_replays_and_refreshes_inputs(
         manager._flush_idle_work(force=True)
         qtbot.wait(0)
 
-        assert len(updates) == 1
-        assert set(updates[0]) == {"data", "uncertainty"}
-        xr.testing.assert_equal(updates[0]["data"], data)
-        xr.testing.assert_equal(updates[0]["uncertainty"], updated_uncertainty)
+        (accepted,) = updates
+        assert {item.name: item.revision_id for item in accepted} == {
+            "data": graph.current_revision(data_node.uid),
+            "uncertainty": graph.current_revision(uncertainty_node.uid),
+        }
+        xr.testing.assert_equal(child.tool_data, data)
         assert child.uncertainty is not None
         xr.testing.assert_equal(child.uncertainty, updated_uncertainty)
 
+        # Closing a graph source retains its accepted revision for later updates.
+        sigma_id = graph.current_revision(uncertainty_node.uid)
         manager.remove_imagetool(1)
-        qtbot.wait_until(lambda: child.source_state == "unavailable", timeout=5000)
+        manager._data_watched_update("data", "kernel-data", data * 3)
+        manager._flush_idle_work(force=True)
+        qtbot.wait_until(lambda: len(updates) == 2, timeout=5000)
+        assert graph.entry(child_uid).tracked_inputs[1].revision_id == sigma_id
+        assert not graph.is_stale(child_uid)
+        assert child.source_state == "fresh"
         assert data_node._childtool_indices == [child_uid]
-        assert child.uncertainty is not None
+        xr.testing.assert_equal(child.tool_data, data * 3)
+        xr.testing.assert_equal(child.uncertainty, updated_uncertainty)
 
 
 def test_manager_weighted_fit2d_reuses_parameter_outputs(

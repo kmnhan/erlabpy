@@ -2197,9 +2197,6 @@ class Fit2DTool(Fit1DTool):
             else "value",
         )
 
-    def _can_recalculate(self) -> bool:
-        return self.refit_on_source_update_check.isChecked()
-
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
         from erlab.analysis.fit._parameter import _parameter_table
 
@@ -3250,6 +3247,8 @@ class Fit2DTool(Fit1DTool):
                 erlab.interactive.utils._format_traceback(traceback.format_exc())
             )
         finally:
+            if batch is not None:
+                self._abort_calculation(batch.request)
             self._fit_running_multi = False
             self._fit_2d_indices = []
             self._fit_2d_total = 0

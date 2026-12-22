@@ -534,7 +534,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         if tool is not None:
             self._itool = tool
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._replace_preview(self._calculate_preview(inputs["data"]))
         self._notify_data_changed()
 
@@ -547,14 +547,13 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     def _install_graph_preview(
         self,
-        data: xr.DataArray,
         preview: "EvaluatedPreview",
         undo: contextlib.ExitStack,
     ) -> None:
         undo.callback(self._undo_preview_installation())
         self._replace_preview(
             _DerivativePreview(
-                data,
+                preview.input_data,
                 isinstance(preview.operations[0], FillNaOperation),
                 preview.processed,
                 preview.data,
@@ -562,8 +561,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
                 preview.operations,
             )
         )
-        self.sigDataChanged.emit()
-        self.sigInfoChanged.emit()
 
     def _undo_preview_installation(self) -> Callable[[], None]:
         # Reading the public properties would compute a deferred preview.

@@ -551,24 +551,29 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         self._flush_restore_work(self._restore_initial_preview)
         with erlab.interactive.utils.wait_dialog(self, "Removing mesh..."):
             operation = RemoveMeshOperation(**self.get_params_dict())
-            settings = ExecutionSettings.capture()
-            corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
-                operation.invocation(full_output=True).evaluate({"data": self._data})
+            request = self._calculation_request()
+            settings = (
+                ExecutionSettings.capture() if request is None else request.execution
             )
-            result = _MeshResult(
-                operation,
-                settings,
-                corrected,
-                mesh,
-                shift,
-                corrected_fft,
-                mask,
-            )
-            self._show_result(result)
-            self.main_fft_image.setImage(original_fft)
-            self._result = result
-            self._update_output_controls()
-        self._notify_data_changed()
+            try:
+                with settings.scope():
+                    corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
+                        operation.invocation(full_output=True).evaluate(
+                            {"data": self._data}
+                        )
+                    )
+                if not self._request_current(request):
+                    return
+                result = _MeshResult(
+                    operation, settings, corrected, mesh, shift, corrected_fft, mask
+                )
+                self._show_result(result)
+                self.main_fft_image.setImage(original_fft)
+                self._result = result
+                self._update_output_controls()
+                self._notify_data_changed(request=request)
+            finally:
+                self._abort_calculation(request)
 
     def _show_result(self, result: _MeshResult) -> None:
         corrected = self.reduce_to_cut(result.corrected).compute()
@@ -621,7 +626,11 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         self._update_output_controls()
         self._run_or_defer_restore_work(self._restore_initial_preview, run_on_show=True)
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+    def _can_recalculate(self) -> bool:
+        # Mesh removal starts only when the user runs it with confirmed settings.
+        return False
+
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         status = self.tool_status
         new_data = inputs["data"]
 

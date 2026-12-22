@@ -11,6 +11,8 @@ from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
+from qtpy import QtCore
+
 import erlab
 from erlab._provenance import (
     Application,
@@ -53,7 +55,7 @@ from erlab._provenance._operations import (
     RenameOperation,
     TransposeOperation,
 )
-from erlab._provenance._records import ToolInput
+from erlab._provenance._records import Binding, PendingRecipe, ToolInput
 from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import provenance_operation_requires_code_trust
 from erlab.interactive.imagetool.manager._revision_history import (
@@ -75,6 +77,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import GraphDocument, RecordedHistory
     from erlab._provenance._graph import DisplayFilter, ToolRequest
     from erlab._provenance._model import (
+        ScriptInput,
         ScriptInputDataRole,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
@@ -187,6 +190,7 @@ class _ManagedOperations:
             checkpoint_inputs=self.revisions.checkpoint_inputs,
             schedule_auto=self._schedule_auto,
             run_tool=self._run_tool,
+            apply_selection=self._apply_selection,
             plan_checkpoint=self._plan_checkpoint,
             checkpoint_sources=lambda uid: (
                 self.manager._lineage_controller._checkpoint_sources(uid)
@@ -373,7 +377,7 @@ class _ManagedOperations:
             node.uid not in self.graph
             and node.uid not in self._installing
             and (tool := node.tool_window) is not None
-            and tool._uses_graph_outputs()
+            and tool._uses_graph()
         ):
             self.accept_tool_result(node, tool._graph_preview())
             if self.graph.owns_inputs(node.uid) and tool.source_auto_update:
@@ -404,13 +408,22 @@ class _ManagedOperations:
                     self.graph.has_revision(key) or self.revisions.has_data(key)
                 ):
                     continue
-                source: Follow | Pin = Pin(key)
+                source: Binding = Pin(key)
                 if item.follow_source and item.node_uid is not None:
                     parent = self.manager._tool_graph.nodes.get(item.node_uid)
                     if parent is not None and item.node_uid not in self.graph:
                         self._observe_source(parent, rollback)
                     if self.graph.has_source(item.node_uid):
                         source = Follow(item.node_uid, item.data_role)
+                    elif (record := self.revisions.get(key)) is not None:
+                        spec = record.provenance_spec
+                        if (
+                            spec is not None
+                            and spec.kind == "file"
+                            and not spec.steps
+                            and (load := self.legacy_file_origin(spec)) is not None
+                        ):
+                            source = EarlierStep(key, PendingRecipe(load))
                 transform = item.parsed_source_spec()
                 tracked.append(
                     ToolInput(
@@ -421,7 +434,7 @@ class _ManagedOperations:
                         primary=item.name == tool.primary_input,
                         target=item.name in tool._output_targets,
                         fixed_role=item.data_role
-                        if isinstance(source, Pin)
+                        if not isinstance(source, Follow)
                         else "displayed",
                     )
                 )
@@ -690,7 +703,7 @@ class _ManagedOperations:
         uid = node.uid
         if uid in self._installing or self._tokens.get(uid) == node.snapshot_token:
             return
-        if (tool := node.tool_window) is not None and tool._uses_graph_outputs():
+        if (tool := node.tool_window) is not None and tool._uses_graph():
             # Only attachment and accepted runs can supply an editor revision.
             return
         source_key, source_data, display = self._checkpoint_values(node, displayed_data)
@@ -750,11 +763,10 @@ class _ManagedOperations:
             stale |= self.manager.dependency_status_for_uid(uid) == "changed"
         self.graph.set_checkpoint_stale(uid, stale=stale)
 
-    def read_operand(self, operand: ToolInput) -> xr.DataArray:
-        """Read a resolved operand and check approval for its selection."""
+    def _apply_selection(self, operand: ToolInput, data: xr.DataArray) -> xr.DataArray:
+        """Run a graph selection under the workspace approval policy."""
         from erlab._provenance._model import selection
 
-        data = self.graph.data(operand.revision_id)
         if isinstance(operand.source, Follow):
             owner = self.manager._tool_graph.nodes.get(operand.source.entry_id)
             if owner is not None:
@@ -767,6 +779,32 @@ class _ManagedOperations:
             )
         return data
 
+    def _input_descriptor(self, item: ScriptInput, operand: ToolInput) -> ScriptInput:
+        """Update the portable description for the newly accepted graph revision."""
+        binding = operand.dependency
+        if binding is None and not isinstance(operand.source, EarlierStep):
+            return item
+        owner = (
+            None
+            if binding is None
+            else self.manager._tool_graph.nodes.get(binding.entry_id)
+        )
+        return item.model_copy(
+            update={
+                "revision_id": operand.revision_id,
+                "node_uid": None if binding is None else binding.entry_id,
+                "follow_source": binding is not None,
+                "resolved_revision_id": None,
+                "node_snapshot_token": (
+                    owner.snapshot_token_for_role(operand.role)
+                    if owner is not None
+                    else None
+                ),
+                "provenance_spec": None,
+                "fallback_role": "raw",
+            }
+        )
+
     def _run_tool(self, request: ToolRequest, require_result: bool) -> bool:
         """Start an editor job on the revisions selected by the graph."""
         node = self.manager._node_for_target(request.entry_id)
@@ -777,27 +815,13 @@ class _ManagedOperations:
         if require_result and not tool._can_recalculate():
             raise ValueError("Enable refitting or run the calculation in the tool")
         metadata = {item.name: item for item in tool.script_inputs}
-        values = {}
-        inputs = []
-        for operand in request.inputs:
-            item = metadata[operand.name]
-            binding = operand.dependency
-            if binding is not None:
-                owner = self.manager._tool_graph.nodes.get(binding.entry_id)
-                if owner is not None:
-                    item = item.model_copy(
-                        update={
-                            "revision_id": operand.revision_id,
-                            "resolved_revision_id": None,
-                            "node_snapshot_token": owner.snapshot_token_for_role(
-                                binding.role
-                            ),
-                            "provenance_spec": None,
-                            "fallback_role": "raw",
-                        }
-                    )
-            values[operand.name] = self.read_operand(operand)
-            inputs.append(item)
+        inputs = tuple(
+            self._input_descriptor(metadata[operand.name], operand)
+            for operand in request.inputs
+        )
+        values = {
+            operand.name: self.graph.read_operand(operand) for operand in request.inputs
+        }
         if not self.graph.request_current(request):
             raise CancelledError("The calculation's inputs changed")
         with node._suspend_descendant_propagation():
@@ -812,17 +836,6 @@ class _ManagedOperations:
             raise CancelledError("The calculation was cancelled")
         return done
 
-    def can_refresh_preview(
-        self, uid: str, tool: erlab.interactive.utils.ToolWindow
-    ) -> bool:
-        return (
-            type(tool)._install_graph_preview
-            is not erlab.interactive.utils.ToolWindow._install_graph_preview
-            and len(tool.script_inputs) == 1
-            and not tool._source_refresh_deferred
-            and self.graph.has_recorded_derivation(uid)
-        )
-
     def _plan_checkpoint(
         self, uid: str, reload: bool, resources: ExitStack | None
     ) -> CheckpointStep | None:
@@ -832,20 +845,10 @@ class _ManagedOperations:
             raise ValueError("An input window closed. Try the update again.")
         from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
-        tool = node.tool_window
-        spec = node.provenance_spec if node.is_imagetool else None
-        if not node.is_imagetool:
-            if tool is None or not self.can_refresh_preview(uid, tool):
-                return None
-            bindings = tuple(
-                source
-                for item in self.graph.entry(uid).tracked_inputs
-                if (source := item.dependency) is not None
-                and source.entry_id in self.graph
-            )
-        elif node.output_id is not None:
+        if not node.is_imagetool or node.output_id is not None:
             return None
-        elif node.has_source_binding:
+        spec = node.provenance_spec
+        if node.has_source_binding:
             bindings = (Follow(self.manager._parent_node(node).uid),)
         elif spec is not None and spec.kind == "script" and spec.replay_inputs:
             bindings = tuple(
@@ -897,7 +900,7 @@ class _ManagedOperations:
             key: str,
             inputs: Mapping[Follow, tuple[str, xr.DataArray]],
             files: FileReads,
-        ) -> xr.DataArray | EvaluatedPreview:
+        ) -> xr.DataArray:
             nonlocal validate_sources
             if resources is None:
                 raise RuntimeError("A preview plan cannot install a checkpoint")
@@ -908,18 +911,6 @@ class _ManagedOperations:
             )
             validate_sources = capture.require_current_for_publication
             try:
-                if tool is not None:
-                    preview, install_preview = self._stage_preview(
-                        node, tool, inputs, files, reload=reload
-                    )
-
-                    def install_tool(undo: ExitStack, _owner: str) -> None:
-                        install_preview(undo)
-                        capture.publish()
-
-                    self._pending_checkpoints[key] = install_tool
-                    resources.callback(self._pending_checkpoints.pop, key)
-                    return preview
                 result = lineage._evaluate_checkpoint(node, inputs, files)
             except _TrustedProvenanceReplayCancelled as exc:
                 raise CancelledError(
@@ -973,93 +964,35 @@ class _ManagedOperations:
             pinned.append(item)
         return spec.with_replay_inputs(pinned)
 
-    def _stage_preview(
-        self,
-        node: _ManagedWindowNode,
-        tool: erlab.interactive.utils.ToolWindow,
-        inputs: Mapping[Follow, tuple[str, xr.DataArray]],
-        files: FileReads,
-        *,
-        reload: bool,
-    ) -> tuple[EvaluatedPreview, Callable[[ExitStack], None]]:
-        """Prepare a synchronous editor result without changing its accepted input."""
-        lineage = self.manager._lineage_controller
-        (previous,) = tool.script_inputs
-        staged = None
-        raw = None
-        if inputs:
-            resolved = lineage._checkpoint_resolver(node, inputs)(previous)
-            if resolved is None:
-                raise ValueError("The input of the preview is no longer available.")
-            item = resolved.script_input
-            data = resolved.data
-            selection = item.parsed_source_spec()
-            if selection is not None:
-                data = lineage._apply_provenance(
-                    selection, data, reason="refresh this tool from its parent"
-                )
-        else:
-            # A closed input may need its saved loader. Refresh uses only
-            # the captured measurement. Reload may read a new file version.
-            values, (item,), staged = lineage._rebuild_tool_inputs(
-                (previous,),
-                node.uid,
-                lineage._live_input_resolver(
-                    target_node_uid=node.uid, prefer_recorded_revisions=not reload
-                ),
-                allow_recorded=reload,
-                files=files,
-            )
-            data = values[item.name]
-            selection = item.parsed_source_spec()
-            if item.revision_id is not None and staged.has_data(item.revision_id):
-                raw = staged._captured_data(item.revision_id)
-        if item.revision_id is None:
-            raise ValueError("The input of the preview is no longer available.")
-        data = tool.validate_update_inputs({item.name: data})[item.name]
-        if data.chunks is not None:
-            data = data.compute()
-        source = PreviewInput(
-            item.revision_id,
-            raw,
-            () if selection is None else selection.operations,
-            item.data_role,
-        )
-        preview = self.graph.evaluate_tool_preview(
-            node.uid, previous.revision_id, source, data
-        )
+    def _install_preview(
+        self, node: _ManagedWindowNode, preview: EvaluatedPreview, undo: ExitStack
+    ) -> None:
+        """Install the graph's result while public editor notifications are blocked."""
+        tool = node.tool_window
+        if tool is None:
+            raise ValueError("Cannot install a preview without an editor")
+        prior = tool._input_state()
+        state = tool.source_state
+        snapshot = node.snapshot_token
+        raw = node.snapshot_token_for_role("source")
+        bindings = node.snapshot_revision_bindings()
 
-        def install(undo: ExitStack) -> None:
-            if staged is not None:
-                self.revisions.merge(staged)
-                for revision in staged.revision_ids:
-                    undo.callback(self.revisions.discard_unpublished, revision)
-            previous = tool._input_state()
-            state = tool.source_state
-            snapshot = node.snapshot_token
-            raw = node.snapshot_token_for_role("source")
-            bindings = node.snapshot_revision_bindings()
+        def restore() -> None:
+            tool._restore_input_state(prior)
+            node._set_source_state(state)
+            node._snapshot_token = snapshot
+            node._source_snapshot_token = raw
+            node.restore_revision_bindings(bindings)
 
-            def restore() -> None:
-                tool._restore_input_state(previous)
-                node._set_source_state(state)
-                node._snapshot_token = snapshot
-                node._source_snapshot_token = raw
-                node.restore_revision_bindings(bindings)
-
-            undo.callback(restore)
-            with node._suspend_descendant_propagation():
-                tool.set_script_inputs(
-                    [lineage._installed_input(item)],
-                    primary_input=tool.primary_input,
-                    auto_update=tool.source_auto_update,
-                )
-                tool._install_graph_preview(data, preview, undo)
-                node._advance_snapshot_token(defer_refresh=True)
-                self.manager._mark_node_data_dirty(node.uid)
-                node._set_source_state("fresh")
-
-        return preview, install
+        undo.callback(restore)
+        (previous,) = prior.script_inputs
+        item = self._input_descriptor(previous, preview.source)
+        with node._suspend_descendant_propagation():
+            tool._restore_input_state(replace(prior, script_inputs=(item,)))
+            tool._install_graph_preview(preview, undo)
+            node._advance_snapshot_token(defer_refresh=True)
+            self.manager._mark_node_data_dirty(node.uid)
+            node._set_source_state("fresh")
 
     def _retain_host_revision(self, revision: str, uid: str | None) -> None:
         """Keep the host projection until the graph and its current row release it."""
@@ -1318,7 +1251,7 @@ class _ManagedOperations:
     ) -> None:
         uid = node.uid
         if uid in self._installing or (
-            (tool := node.tool_window) is not None and tool._uses_graph_outputs()
+            (tool := node.tool_window) is not None and tool._uses_graph()
         ):
             return
         if uid not in self.graph:
@@ -1815,9 +1748,15 @@ class _ManagedOperations:
                         update.data
                     )
 
+        previews: list[erlab.interactive.utils.ToolWindow] = []
+
         def after_commit() -> None:
             for key in published:
                 self.graph.on_release(key, self.revisions.release_graph_result)
+            for tool in previews:
+                notify_after_commit(tool.sigDataChanged.emit)
+                notify_after_commit(tool.sigInfoChanged.emit)
+                notify_after_commit(tool.sigProvenanceChanged.emit)
             installed = {update.entry_id for update in updates}
             for update in updates:
                 uid = update.entry_id
@@ -1832,7 +1771,7 @@ class _ManagedOperations:
                 )
 
         published: set[str] = set()
-        with ExitStack() as rollback:
+        with ExitStack() as blockers, ExitStack() as rollback:
             # Restore the windows before discarding the revisions they may still use.
             revisions = rollback.enter_context(ExitStack())
 
@@ -1848,7 +1787,15 @@ class _ManagedOperations:
                 if update.display is not None:
                     track_revision(update.display.revision.revision_id)
                 if node is not None:
-                    if node.is_imagetool:
+                    if update.preview is not None:
+                        if (
+                            not node.materialize_pending_workspace_payload()
+                            or node.tool_window is None
+                        ):
+                            raise ValueError("The calculation is no longer available")
+                        previews.append(node.tool_window)
+                        blockers.enter_context(QtCore.QSignalBlocker(node.tool_window))
+                    elif node.is_imagetool:
                         if node.imagetool is None:
                             self.manager.get_imagetool(uid)
                         rollback.callback(node._undo_data_installation())
@@ -1863,7 +1810,7 @@ class _ManagedOperations:
                     # while both the windows and graph can abandon this update.
                     workspace = self.manager._workspace_controller
                     change: AbstractContextManager[None] = nullcontext()
-                    if any(
+                    if previews or any(
                         item.revision.revision_id in self._pending_checkpoints
                         for item in updates
                     ):
@@ -1973,19 +1920,20 @@ class _ManagedOperations:
             )
         alias, labels = self._presentation(update.revision, name, earlier, update)
         checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
+        if update.preview is not None and node is not None:
+            self._install_preview(node, update.preview, rollback)
+            self.revisions.adopt_result(
+                update.revision.revision_id,
+                update.data,
+                None,
+                uid,
+                output_alias=alias,
+                input_labels=labels,
+            )
+            self.manager.tree_view.refresh(uid)
+            return
         if checkpoint is not None and node is not None:
             spec = checkpoint(rollback, uid)
-            if not node.is_imagetool:
-                self.revisions.adopt_result(
-                    update.revision.revision_id,
-                    update.data,
-                    spec,
-                    uid,
-                    output_alias=alias,
-                    input_labels=labels,
-                )
-                self.manager.tree_view.refresh(uid)
-                return
             node._replace_imagetool_data(
                 protected_data(update.data),
                 spec,
@@ -2143,7 +2091,7 @@ class _ManagedOperations:
             if target in visited:
                 continue
             visited.add(target)
-            if not graph.has_recipe(target):
+            if not graph.owns_inputs(target):
                 node = self.manager._tool_graph.nodes.get(target)
                 spec = None if node is None else node.provenance_spec
                 if spec is not None and spec.file_load_source is not None:

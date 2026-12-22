@@ -4638,6 +4638,16 @@ def test_derivative_editor_reload_from_recorded_file(manager_context, tmp_path):
         assert refreshed.execution == accepted.execution
         assert refreshed.inputs != accepted.inputs
         xr.testing.assert_identical(editor.data, scan * 2)
+        workspace = tmp_path / "reloaded.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        (scan * 3).to_netcdf(path, engine="h5netcdf")
+        node = manager._child_node(uid)
+        assert node.reload_source_data()
+        xr.testing.assert_identical(node.tool_window.data, scan * 3)
 
 
 @pytest.mark.parametrize("failure", ["evaluate", "install"])

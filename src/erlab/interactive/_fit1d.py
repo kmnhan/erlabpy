@@ -1774,7 +1774,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._fit_multi_fit_data: xr.DataArray | None = None
         self._fit_multi_weights: xr.DataArray | None = None
         self._fit_multi_params: lmfit.Parameters | None = None
-        self._fit_multi_revision: int | None = None
+        self._fit_multi_job: _FitJob | None = None
         self._fit_multi_generation: int | None = None
         self._fit_multi_last_live_refresh: float = 0.0
         self._fit_multi_live_refresh_pending: bool = False
@@ -4384,7 +4384,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     def _sync_fit_result_state(self, *, notify: bool = True) -> None:
         pass
 
-    def _set_fit_ds(self, result_ds: xr.Dataset, t0: float) -> lmfit.Parameters:
+    def _set_fit_ds(
+        self, result_ds: xr.Dataset, t0: float, *, request: ToolRequest | None = None
+    ) -> lmfit.Parameters:
         self._invalidate_fit_result_payload()
         self._last_result_ds = result_ds.copy()
         selection = self.figure_fit_selection()
@@ -4400,13 +4402,15 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._update_fit_curve()
         self._refresh_slider_from_model()
         elapsed = time.perf_counter() - t0
-        self._set_fit_stats(result, elapsed=elapsed)
-        self._sync_fit_result_state()
+        self._set_fit_stats(result, elapsed=elapsed, emit_info=False)
+        self._sync_fit_result_state(notify=False)
         if self._serialized_fit_result_blob is None:
             self._cache_fit_result_payload()
-        self._mark_fit_fresh()
+        self._mark_fit_fresh(emit_info=False)
         if self._source_refresh_deferred:
             self.finalize_source_refresh()
+        else:
+            self._notify_data_changed(request=request)
         self.sigFitFinished.emit(self._params.copy())
 
         viewport = self.param_view.viewport()
@@ -4544,6 +4548,12 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if self._serialized_fit_result_blob is None:  # pragma: no cover
             return None
         return np.array(self._serialized_fit_result_blob, copy=True)
+
+    def _can_recalculate(self) -> bool:
+        return self.refit_on_source_update_check.isChecked()
+
+    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
+        return self._fit_curve_preview(self._last_result_ds)
 
     def _calculation_report(self) -> xr.Dataset | None:
         if self._serialized_fit_result_blob is None:
@@ -4741,6 +4751,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         on_success: Callable[[xr.Dataset], None],
         on_timeout: Callable[[], None],
         on_error: Callable[[str], None],
+        job: _FitJob | None = None,
     ) -> bool:
         if self._fit_thread is not None:
             self._show_warning("Fit running", "A fit is already running.")
@@ -4751,7 +4762,10 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         try:
             figure_metadata = xr.Dataset()
             self._capture_figure_fit_metadata(figure_metadata)
-            job = dataclasses.replace(self._fit_job(), figure_metadata=figure_metadata)
+            job = dataclasses.replace(
+                job or self._fit_multi_job or self._fit_job(),
+                figure_metadata=figure_metadata,
+            )
             scale_covar = self._fit_scale_covar
             if scale_covar is None:
                 scale_covar = self.scale_covar_check.isChecked()
@@ -4848,6 +4862,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._fit_cancel_requested = False
             try:
                 outcome = thread._outcome
+                if cancel_requested and self._managed_calculation is not None:
+                    self._fit_cancelled()
+                    return
                 action = self._fit_worker_completion_action(thread)
                 action()
                 if cancel_requested and (
@@ -4864,7 +4881,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                 finally:
                     self._fit_cancelled()
         finally:
-            self._fit_worker_callbacks.pop(thread, None)
+            callbacks = self._fit_worker_callbacks.pop(thread, None)
+            if callbacks is not None and not self._fit_running_multi:
+                self._abort_calculation(callbacks.job.request)
             thread.release_payload()
             _release_running_fit_worker(thread)
 
@@ -4880,7 +4899,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         def _on_success(result_ds: xr.Dataset) -> None:
             if self._fit_start_time is None:
                 return
-            self._set_fit_ds(result_ds, self._fit_start_time)
+            self._set_fit_ds(result_ds, self._fit_start_time, request=job.request)
             self._set_fit_running(False, multi=False)
 
         def _on_timeout() -> None:
@@ -4900,16 +4919,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._fit_start_errored(multi=False)
             return False
 
-        if weights is None:
-            return self._start_fit_worker(
-                fit_data,
-                self._params,
-                multi=False,
-                on_success=_on_success,
-                on_timeout=_on_timeout,
-                on_error=_on_error,
-            )
-        return self._start_fit_worker(
+        if self._fit_running():
+            self._show_warning("Fit running", "A fit is already running.")
+            return False
+        job = self._fit_job()
+        started = self._start_fit_worker(
             fit_data,
             self._params,
             weights=weights,
@@ -4917,7 +4931,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             on_success=_on_success,
             on_timeout=_on_timeout,
             on_error=_on_error,
+            job=job,
         )
+        if not started:
+            self._abort_calculation(job.request)
+        return started
 
     def _run_fit_multiple(self, count: int) -> None:
         if self._fit_running():
@@ -4937,7 +4955,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._fit_multi_fit_data = fit_data
         self._fit_multi_weights = weights
         self._fit_multi_params = self._params
-        self._fit_multi_revision = self._fit_config_revision
+        self._fit_multi_job = self._fit_job()
         self._fit_sequence_generation += 1
         generation = self._fit_sequence_generation
         self._fit_multi_generation = generation
@@ -4951,7 +4969,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     def _start_next_multi_fit(self, generation: int) -> None:
         if generation != self._fit_multi_generation:
             return
-        if self._fit_multi_revision != self._fit_config_revision:
+        job = self._fit_multi_job
+        if job is None or not self._fit_job_is_current(job):
             self._finish_multi_fit()
             return
         if self._fit_cancel_requested:
@@ -4973,10 +4992,18 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         def _on_success(result_ds: xr.Dataset) -> None:
             if self._fit_start_time is None:
                 return
-            self._fit_multi_params = self._store_multi_fit_result(
-                result_ds, self._fit_start_time
-            )
-            if self._fit_multi_step >= (self._fit_multi_total or 0):
+            last = self._fit_multi_step >= (self._fit_multi_total or 0)
+            if job.request is None:
+                self._fit_multi_params = self._store_multi_fit_result(
+                    result_ds, self._fit_start_time
+                )
+            elif last:
+                self._set_fit_ds(result_ds, self._fit_start_time, request=job.request)
+            else:
+                # A repeated fit uses each result as the next starting point.
+                # Only the final iteration can replace the accepted fit.
+                self._fit_multi_params = result_ds.modelfit_results.item().params.copy()
+            if last:
                 self._finish_multi_fit()
             else:
                 self._defer_next_fit_step(
@@ -5022,9 +5049,13 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     def _finish_multi_fit(self) -> None:
         try:
             try:
-                self._sync_multi_fit_view(full=True)
-                if self._serialized_fit_result_blob is None:
-                    self._cache_fit_result_payload()
+                job = self._fit_multi_job
+                if job is not None and job.request is not None:
+                    self._abort_calculation(job.request)
+                else:
+                    self._sync_multi_fit_view(full=True)
+                    if self._serialized_fit_result_blob is None:
+                        self._cache_fit_result_payload()
             finally:
                 self._fit_running_multi = False
                 self._fit_multi_total = None
@@ -5032,7 +5063,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                 self._fit_multi_fit_data = None
                 self._fit_multi_weights = None
                 self._fit_multi_params = None
-                self._fit_multi_revision = None
+                self._fit_multi_job = None
                 self._fit_multi_generation = None
                 self._fit_multi_live_refresh_pending = False
                 self._fit_multi_refresh_pending = False
@@ -6187,45 +6218,63 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         had_fit = self._last_result_ds is not None
         status = self._saved_tool_status()
         old_geom = self.saveGeometry()
-        old_cw = self.centralWidget()
-        if old_cw is not None:
-            old_cw.setParent(None)
-            old_cw.deleteLater()
+        params = self._params
+        prior = self._data, self._uncertainty, self._direct_weights
 
-        self._invalidate_fit_result_payload()
-        explicit_uncertainty = inputs.get("uncertainty")
-        direct_weights = (
-            None if explicit_uncertainty is not None else self._direct_weights
-        )
-        self._reset_fit_state(
+        def install(
+            data: xr.DataArray,
+            uncertainty: xr.DataArray | None,
+            weights: xr.DataArray | None,
+        ) -> None:
+            old_cw = self.centralWidget()
+            if old_cw is not None:
+                old_cw.setParent(None)
+                old_cw.deleteLater()
+            self._invalidate_fit_result_payload()
+            self._reset_fit_state(
+                data,
+                self._model,
+                params.copy(),
+                uncertainty=uncertainty if weights is None else None,
+                direct_weights=weights,
+                data_name=self._data_name,
+                model_name=self._model_name,
+            )
+            self._build_ui()
+            with self._history_suppressed():
+                self.tool_status = status
+            self._write_history = True
+            self._reset_history_stack()
+            self.restoreGeometry(old_geom)
+
+        refit = had_fit and self.refit_on_source_update_check.isChecked()
+        if self._source_refreshing and refit and self._last_result_ds is not None:
+            result, blob, fresh = (
+                self._last_result_ds,
+                self._serialized_fit_result_blob,
+                self._fit_is_current,
+            )
+
+            def restore() -> None:
+                install(*prior)
+                self._serialized_fit_result_blob = blob
+                self._apply_restored_fit_result(result, fit_is_current=fresh)
+
+            self._retain_before_refit(status, restore, current=fresh)
+
+        install(
             inputs["data"],
-            self._model,
-            self._params.copy(),
-            uncertainty=(
-                explicit_uncertainty
-                if explicit_uncertainty is not None
-                else self._uncertainty
-                if direct_weights is None
-                else None
-            ),
-            direct_weights=direct_weights,
-            data_name=self._data_name,
-            model_name=self._model_name,
+            inputs.get("uncertainty", self._uncertainty),
+            None if "uncertainty" in inputs else self._direct_weights,
         )
-        self._build_ui()
-        with self._history_suppressed():
-            self.tool_status = status
         self._set_fit_stats(None)
         self._update_fit_curve()
-        self._write_history = True
-        self._reset_history_stack()
         self._mark_fit_stale()
-        self.restoreGeometry(old_geom)
         self._notify_data_changed()
 
-        if had_fit and self.refit_on_source_update_check.isChecked():
+        if refit:
             if not self._run_fit():
-                return True
+                return not self._source_refreshing
             if self._source_refreshing:
                 self._defer_source_refresh()
             return False

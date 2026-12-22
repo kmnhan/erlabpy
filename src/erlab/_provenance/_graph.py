@@ -325,9 +325,10 @@ _ReloadDestination: typing.TypeAlias = Callable[
 class EvaluatedPreview:
     """A synchronous tool preview and its recorded operations on one input."""
 
+    input_data: xr.DataArray
     data: xr.DataArray
     processed: xr.DataArray
-    source: PreviewInput
+    source: ToolInput
     operations: tuple[ToolProvenanceOperation, ...]
     execution: ExecutionSettings
 
@@ -343,16 +344,17 @@ class CheckpointStep:
     inputs: tuple[Follow, ...]
     evaluate: Callable[
         [str, Mapping[Follow, tuple[str, xr.DataArray]], FileReads],
-        xr.DataArray | EvaluatedPreview,
+        xr.DataArray,
     ]
     check_current: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
 class _ToolStep:
-    """Pause this plan while a worker calculates a new accepted result."""
+    """Replay a recorded preview in this plan or wait for a worker result."""
 
-    inputs: tuple[Follow, ...]
+    inputs: tuple[Binding, ...]
+    preview: ToolInput | None = None
 
 
 _Action: typing.TypeAlias = (
@@ -757,6 +759,7 @@ class EvaluatedEntry:
     source_changed: bool = True
     previous: Mapping[str, str] = field(default_factory=dict)
     captured: _CapturedLabels = field(default_factory=dict)
+    preview: EvaluatedPreview | None = None
 
 
 @dataclass(frozen=True)
@@ -766,7 +769,7 @@ class _EntryResult:
     source: tuple[str, xr.DataArray]
     displayed: tuple[str, xr.DataArray]
     captured: _CapturedLabels = field(default_factory=dict)
-    preview_input: str | None = None
+    preview: EvaluatedPreview | None = None
 
     def for_host(
         self,
@@ -825,6 +828,7 @@ class _EntryResult:
             source_changed=source_changed,
             previous={key: previous[key] for key in seen if key in previous},
             captured=self.captured,
+            preview=self.preview,
         )
 
 
@@ -1110,6 +1114,8 @@ class ProvenanceGraph:
         | None = None,
         schedule_auto: Callable[[Callable[[], None]], None] | None = None,
         run_tool: Callable[[ToolRequest, bool], bool] | None = None,
+        apply_selection: Callable[[ToolInput, xr.DataArray], xr.DataArray]
+        | None = None,
         plan_checkpoint: Callable[[str, bool, ExitStack | None], CheckpointStep | None]
         | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
@@ -1150,6 +1156,7 @@ class ProvenanceGraph:
         self._generation = 0
         self._reviewing_history = False
         self._run_tool = run_tool
+        self._apply_selection = apply_selection
         self._running: dict[str, tuple[ToolRequest, set[str] | None]] = {}
         self._plan_checkpoint = plan_checkpoint
         self._checkpoint_sources = checkpoint_sources
@@ -1466,6 +1473,8 @@ class ProvenanceGraph:
                 binding,
                 None
                 if isinstance(binding, Follow) and binding.entry_id in self._stale
+                else binding.revision_id
+                if isinstance(binding, EarlierStep)
                 else self._bound_revision(binding),
             )
         for slot, binding in self._bindings(entry.recipe, expand=expand):
@@ -1902,20 +1911,33 @@ class ProvenanceGraph:
         )
         return application, parents
 
-    def evaluate_tool_preview(
+    def read_operand(
+        self, item: ToolInput, raw: xr.DataArray | None = None
+    ) -> xr.DataArray:
+        """Apply the recorded selection to the accepted or staged revision."""
+        data = self.data(item.revision_id) if raw is None else editable_data(raw)
+        if self._apply_selection is not None:
+            return self._apply_selection(item, data)
+        for operation in item.selection:
+            data = operation.apply(data)
+        return data
+
+    def _evaluate_tool_preview(
         self,
         entry_id: str,
-        previous: str | None,
-        source: PreviewInput,
-        data: xr.DataArray,
+        item: ToolInput,
+        binding: Binding,
+        raw: tuple[str, xr.DataArray],
     ) -> EvaluatedPreview:
-        """Run the accepted calculation on the new selected input.
-
-        The host resolves the input. The accepted operand identifies where
-        the selection starts, even when the input has its own history.
-        """
-        if previous is None:
-            raise ValueError("The recorded tool input is unavailable")
+        """Replay only the steps after this operand's recorded selection."""
+        # Reload can turn a closed input into this branch's own file step.
+        source = replace(item, revision_id=raw[0])
+        if isinstance(binding, EarlierStep) and binding.revision_id != raw[0]:
+            source = replace(source, source=EarlierStep(raw[0]), fixed_role=item.role)
+        data = self.read_operand(item, raw[1])
+        if data.chunks is not None:
+            data = data.compute()
+        previous = item.revision_id
         key = self.source_revision(entry_id)
         applications = []
         while key != previous:
@@ -1924,10 +1946,10 @@ class ProvenanceGraph:
                 raise ValueError("The recorded tool input is unavailable")
             applications.append(applied)
             key = applied.inputs[0][1]
-        start = len(source.operations)
+        start = len(source.selection)
         steps = tuple(item.operation for item in reversed(applications))
         if len(steps) <= start or _setting_key(steps[:start]) != _setting_key(
-            source.operations
+            source.selection
         ):
             raise ValueError(
                 "The selected input does not match the recorded tool input"
@@ -1944,7 +1966,7 @@ class ProvenanceGraph:
                 processed = step.apply(processed)
             result = operation.apply(processed)
         return EvaluatedPreview(
-            result, processed, source, (*setup, operation), execution
+            data, result, processed, source, (*setup, operation), execution
         )
 
     def _check_tool_target(self, entry_id: str) -> None:
@@ -4568,7 +4590,11 @@ class ProvenanceGraph:
             if self._generation != generation:
                 self._check_current(plan)
             for binding, step in plan.steps:
-                if isinstance(step, _ToolStep) and isinstance(binding, Follow):
+                if (
+                    isinstance(step, _ToolStep)
+                    and step.preview is None
+                    and isinstance(binding, Follow)
+                ):
                     _check_cancelled(is_cancelled)
                     return self._start_tool(
                         binding.entry_id,
@@ -4606,7 +4632,8 @@ class ProvenanceGraph:
             dict.fromkeys(
                 source.entry_id
                 for source in step.inputs
-                if source.entry_id in self._entries
+                if isinstance(source, Follow)
+                and source.entry_id in self._entries
                 and (
                     source.entry_id in self._stale
                     or (
@@ -4792,9 +4819,9 @@ class ProvenanceGraph:
                     )
                 else:
                     tracked = old.tracked_inputs
-                    if value.preview_input is not None and tracked:
-                        (primary,) = tracked
-                        tracked = (replace(primary, revision_id=value.preview_input),)
+                    if value.preview is not None and tracked:
+                        tracked = (value.preview.source,)
+                        sources[target] = self._tool_sources(tracked)
                     entry = replace(
                         old,
                         revision_id=revision_id,
@@ -5056,18 +5083,33 @@ class ProvenanceGraph:
             ):
                 uid = binding.entry_id
                 if uid not in checkpoints:
-                    checkpoints[uid] = (
-                        self._plan_checkpoint(uid, mode == "reload", resources)
-                        if self._plan_checkpoint is not None
-                        else None
-                    )
-                    if checkpoints[uid] is None and owner.tracked_inputs:
+                    if owner.tracked_inputs:
+                        # A replayable preview has a recorded operation. A retained
+                        # fit or other worker result needs another submitted run.
+                        operands = [
+                            item for item in owner.tracked_inputs if not item.target
+                        ]
+                        replay = (
+                            not owner.preview_unavailable
+                            and len(operands) == 1
+                            and not self._revisions[
+                                owner.source_revision_id
+                            ].record.checkpointed
+                        )
                         checkpoints[uid] = _ToolStep(
                             tuple(
-                                source
-                                for operand in owner.tracked_inputs
-                                if (source := operand.dependency) is not None
-                            )
+                                self._reload_binding(item.source, closed)
+                                if mode == "reload" and replay
+                                else item.source
+                                for item in operands
+                            ),
+                            operands[0] if replay else None,
+                        )
+                    else:
+                        checkpoints[uid] = (
+                            self._plan_checkpoint(uid, mode == "reload", resources)
+                            if self._plan_checkpoint is not None
+                            else None
                         )
                 checkpoint = checkpoints[uid]
                 if checkpoint is not None:
@@ -5199,17 +5241,26 @@ class ProvenanceGraph:
                     result.values[binding] = result.entries[step.entry_id].source
                 else:
                     result.values[binding] = result.values[step]
-            elif isinstance(step, _ToolStep):
-                raise TypeError("A worker calculation cannot run as a synchronous step")
-            elif isinstance(step, CheckpointStep):
+            elif isinstance(step, _ToolStep | CheckpointStep):
                 uid = typing.cast("Follow", binding).entry_id
                 key = uuid.uuid4().hex
-                inputs = {source: result.values[source] for source in step.inputs}
-                value = step.evaluate(key, inputs, result.files)
-                if isinstance(value, EvaluatedPreview):
+                if isinstance(step, _ToolStep):
+                    if step.preview is None:
+                        raise TypeError("A worker calculation requires a request")
+                    value = self._evaluate_tool_preview(
+                        uid, step.preview, step.inputs[0], result.values[step.inputs[0]]
+                    )
                     data = protected_data(value.data)
+                    operand = value.source
                     applied, parents = self._stage_preview_application(
-                        {"data": value.source},
+                        {
+                            "data": PreviewInput(
+                                operand.revision_id,
+                                None,
+                                operand.selection,
+                                operand.role,
+                            )
+                        },
                         value.operations,
                         value.execution,
                         result.revisions,
@@ -5218,7 +5269,8 @@ class ProvenanceGraph:
                         DataRevision(key, applied, False), key, None, None, parents
                     )
                 else:
-                    data = protected_data(value)
+                    inputs = {source: result.values[source] for source in step.inputs}
+                    data = protected_data(step.evaluate(key, inputs, result.files))
                     stored = _StoredRevision(
                         DataRevision(key, None, True), key, None, data, ()
                     )
@@ -5239,9 +5291,7 @@ class ProvenanceGraph:
                 result.entries[uid] = _EntryResult(
                     raw,
                     shown,
-                    preview_input=value.source.revision_id
-                    if isinstance(value, EvaluatedPreview)
-                    else None,
+                    preview=value if isinstance(step, _ToolStep) else None,
                 )
                 continue
             elif isinstance(step, Application):

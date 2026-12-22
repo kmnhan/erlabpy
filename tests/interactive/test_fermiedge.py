@@ -759,19 +759,22 @@ def test_goldtool_handles_missing_cpu_count(qtbot, gold, monkeypatch) -> None:
     assert cpu_widget.maximum() == 1
 
 
+class _CancellableEdgeFit:
+    request = None
+
+    def __init__(self) -> None:
+        self.aborted = False
+        self.signals = EdgeFitSignals()
+
+    def abort_fit(self) -> None:
+        self.aborted = True
+
+
 def test_goldtool_cancel_background_work_aborts_fit_task(qtbot, gold) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _DummyTask:
-        def __init__(self) -> None:
-            self.aborted = False
-            self.signals = EdgeFitSignals()
-
-        def abort_fit(self) -> None:
-            self.aborted = True
-
-    task = _DummyTask()
+    task = _CancellableEdgeFit()
     win._fit_task = task
 
     assert win._cancel_background_work(timeout_ms=0)
@@ -1170,15 +1173,7 @@ def test_goldtool_apply_inputs_ignores_late_results_from_aborted_task(
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _DummyTask:
-        def __init__(self) -> None:
-            self.aborted = False
-            self.signals = EdgeFitSignals()
-
-        def abort_fit(self) -> None:
-            self.aborted = True
-
-    stale_task = _DummyTask()
+    stale_task = _CancellableEdgeFit()
     win._fit_task = stale_task
 
     new_gold = gold.copy(deep=True)
@@ -1619,15 +1614,7 @@ def test_goldtool_apply_inputs_stops_fit_worker_before_update(
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _DummyTask:
-        def __init__(self) -> None:
-            self.aborted = False
-            self.signals = EdgeFitSignals()
-
-        def abort_fit(self) -> None:
-            self.aborted = True
-
-    stale_task = _DummyTask()
+    stale_task = _CancellableEdgeFit()
     win._fit_task = stale_task
 
     wait_timeouts: list[int] = []
@@ -2106,7 +2093,7 @@ def test_restool_apply_inputs_auto_refit_after_waiting_cancelled_thread(
 
     old_thread = _FinishedThread()
     win._fit_thread = old_thread  # type: ignore[assignment]
-    win._result_ds = xr.Dataset()
+    win._result_ds = erlab.analysis.gold.quick_fit(win.averaged_edc, plot=False)
     win.refit_on_source_update_check.setChecked(True)
 
     started: list[bool] = []
@@ -2695,7 +2682,7 @@ def test_restool_finalize_fit_thread_drops_actions_while_closing(
 
 
 @pytest.mark.parametrize("outcome", ["success", "timeout", "error"])
-def test_restool_stale_fit_terminal_finalizes_deferred_source_refresh(
+def test_restool_stale_fit_terminal_aborts_deferred_source_refresh(
     qtbot, monkeypatch, outcome: str
 ) -> None:
     gold = generate_gold_edge(
@@ -2715,13 +2702,13 @@ def test_restool_stale_fit_terminal_finalizes_deferred_source_refresh(
     win._fit_thread = thread  # type: ignore[assignment]
     win._fit_signature_current = ("current",)
     win._source_refresh_deferred = True
-    finalized: list[bool] = []
+    aborted: list[bool] = []
 
-    def _finalize_source_refresh() -> None:
-        finalized.append(True)
+    def _abort_source_refresh(**_kwargs) -> None:
+        aborted.append(True)
         win._source_refresh_deferred = False
 
-    monkeypatch.setattr(win, "finalize_source_refresh", _finalize_source_refresh)
+    monkeypatch.setattr(win, "abort_source_refresh", _abort_source_refresh)
     actions = {
         "success": lambda: win._handle_fit_success(xr.Dataset(), 0.1, ("stale",)),
         "timeout": lambda: win._handle_fit_timeout(0.1, ("stale",)),
@@ -2731,12 +2718,12 @@ def test_restool_stale_fit_terminal_finalizes_deferred_source_refresh(
 
     win._finalize_fit_thread(thread)  # type: ignore[arg-type]
 
-    assert finalized == [True]
+    assert aborted == [True]
     assert win._result_ds is None
     assert thread.deleted
 
 
-def test_restool_fit_action_exception_finalizes_deferred_source_refresh(
+def test_restool_fit_action_exception_aborts_deferred_source_refresh(
     qtbot, monkeypatch
 ) -> None:
     gold = generate_gold_edge(
@@ -2758,30 +2745,30 @@ def test_restool_fit_action_exception_finalizes_deferred_source_refresh(
     win._result_ds = xr.Dataset()
     win.live_check.setChecked(True)
     win._source_refresh_deferred = True
-    finalized: list[bool] = []
+    aborted: list[bool] = []
 
-    def _finalize_source_refresh() -> None:
-        finalized.append(True)
+    def _abort_source_refresh(**_kwargs) -> None:
+        aborted.append(True)
         win._source_refresh_deferred = False
 
     def _raise() -> None:
         raise RuntimeError("broken fit result")
 
-    monkeypatch.setattr(win, "finalize_source_refresh", _finalize_source_refresh)
+    monkeypatch.setattr(win, "abort_source_refresh", _abort_source_refresh)
     win._pending_fit_action = _raise
 
     win._finalize_fit_thread(thread)  # type: ignore[arg-type]
 
-    assert finalized == [True]
+    assert aborted == [True]
     assert win._result_ds is None
     assert win._fit_signature_displayed is None
     assert not win.live_check.isChecked()
     assert thread.deleted
 
 
-@pytest.mark.parametrize(("restart_started", "finalize_count"), [(False, 1), (True, 0)])
+@pytest.mark.parametrize(("restart_started", "abort_count"), [(False, 1), (True, 0)])
 def test_restool_deferred_source_refresh_follows_queued_restart(
-    qtbot, monkeypatch, restart_started: bool, finalize_count: int
+    qtbot, monkeypatch, restart_started: bool, abort_count: int
 ) -> None:
     gold = generate_gold_edge(
         edge_coeffs=(0.0, 0.0, 0.0), background_coeffs=(5.0, 0.0, -2e-3), seed=1
@@ -2800,24 +2787,24 @@ def test_restool_deferred_source_refresh_follows_queued_restart(
     win._fit_thread = thread  # type: ignore[assignment]
     win._fit_queued = True
     win._source_refresh_deferred = True
-    finalized: list[bool] = []
+    aborted: list[bool] = []
     starts: list[bool] = []
 
-    def _finalize_source_refresh() -> None:
-        finalized.append(True)
+    def _abort_source_refresh(**_kwargs) -> None:
+        aborted.append(True)
         win._source_refresh_deferred = False
 
     def _start_fit_worker() -> bool:
         starts.append(True)
         return restart_started
 
-    monkeypatch.setattr(win, "finalize_source_refresh", _finalize_source_refresh)
+    monkeypatch.setattr(win, "abort_source_refresh", _abort_source_refresh)
     monkeypatch.setattr(win, "_start_fit_worker", _start_fit_worker)
 
     win._finalize_fit_thread(thread)  # type: ignore[arg-type]
 
     assert starts == [True]
-    assert len(finalized) == finalize_count
+    assert len(aborted) == abort_count
     assert win._source_refresh_deferred is restart_started
     assert not win._fit_queued
     assert thread.deleted

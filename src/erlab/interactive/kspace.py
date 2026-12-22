@@ -23,6 +23,7 @@ import functools
 import hashlib
 import importlib.resources
 import typing
+from concurrent.futures import CancelledError
 
 import numpy as np
 import numpy.typing as npt
@@ -46,11 +47,13 @@ from erlab.interactive.imagetool._dialog_widgets import (
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
+    from contextlib import ExitStack
 
     import matplotlib
     import varname
     import xarray as xr
 
+    from erlab._provenance._graph import EvaluatedPreview
     from erlab._provenance._model import ToolProvenanceOperation
     from erlab._provenance._operations import KspaceConvertOperation
     from erlab.interactive._options.schema import AppOptions
@@ -1360,9 +1363,27 @@ class KspaceTool(KspaceToolGUI):
             self.calculate_bounds(commit=False)
             self.calculate_resolution(commit=False)
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+    def _install_graph_preview(
+        self,
+        preview: EvaluatedPreview,
+        undo: ExitStack,
+    ) -> None:
+        if not self._replace_scan(preview.input_data, undo=undo):
+            raise CancelledError("Momentum conversion was cancelled")
+
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+        if not self._replace_scan(inputs["data"]):
+            return False
+        self._notify_data_changed()
+        return True
+
+    def _replace_scan(
+        self,
+        parsed_new_data: xr.DataArray,
+        *,
+        undo: ExitStack | None = None,
+    ) -> bool:
         status = self.tool_status
-        parsed_new_data = inputs["data"]
         if not parsed_new_data.kspace._interactive_compatible:
             raise ValueError(
                 "Updated data is not compatible with the interactive tool."
@@ -1438,17 +1459,33 @@ class KspaceTool(KspaceToolGUI):
             )
         )
 
-        self.data = new_data.copy(deep=True)
-        self._source_input_data = parsed_new_data.copy(deep=False, data=self.data.data)
-        self._source_configuration = int(source_configuration)
-        self._source_configuration_missing = source_configuration_missing
+        if undo is not None:
+            previous = self.data, self._source_input_data, self.tool_status
+            history = self._prev_states.copy(), self._next_states.copy()
+
+            def restore() -> None:
+                self._install_scan(*previous)
+                self._prev_states, self._next_states = history
+                self._update_history_actions()
+
+            undo.callback(restore)
+        self._install_scan(new_data.copy(deep=True), parsed_new_data, status)
+        return True
+
+    def _install_scan(
+        self, data: xr.DataArray, source: xr.DataArray, status: StateModel
+    ) -> None:
+        self.data = data
+        self._source_input_data = source.copy(deep=False, data=self.data.data)
+        self._source_configuration = typing.cast("int", status.source_configuration)
+        self._source_configuration_missing = status.source_configuration_missing
         self._bz_cache_key = None
         self._bz_cache_value = None
         self._invalidate_preview_memory_estimate()
         self._set_configuration_combo(self.data.kspace.configuration)
         self._rebuild_input_coordinates(
-            values=input_coordinates,
-            edited_names=edited_names,
+            values=status.input_coordinates,
+            edited_names=frozenset(status.input_coordinate_edited_names),
         )
         with self._history_suppressed():
             self._rebuild_kspace_controls()
@@ -1471,9 +1508,7 @@ class KspaceTool(KspaceToolGUI):
 
         with self._history_suppressed():
             self.tool_status = status
-        self._notify_data_changed()
         self._reset_history_stack()
-        return True
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]

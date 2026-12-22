@@ -490,10 +490,13 @@ def _validate_window_histories(
                 if item is None:
                     raise ValueError("Missing tool input in workspace")
                 transform = item.parsed_source_spec()
+                source = operand.binding
                 if (
                     operand.revision != item.revision_id
-                    or operand.role != item.data_role
-                    or operand.source != (item.node_uid if item.follow_source else None)
+                    or (source[2] if source[0] == "follow" else operand.fixed_role)
+                    != item.data_role
+                    or (source[1] if source[0] == "follow" else None)
+                    != (item.node_uid if item.follow_source else None)
                     or operand.primary != (item.name == attrs.get(primary))
                     or operand.selection
                     != (() if transform is None else transform.operations)

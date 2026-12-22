@@ -1700,6 +1700,80 @@ def test_worker_cannot_redirect_the_accepted_input(graph, redirect):
     assert graph.entry("fit").preview_unavailable
 
 
+def test_graph_replays_a_selected_preview_without_an_editor():
+    from erlab._provenance._graph import PreviewInput
+    from erlab._provenance._operations import IselOperation, RenameOperation
+    from erlab._provenance._records import ToolInput
+    from erlab._provenance._settings import ExecutionSettings
+
+    def unexpected(*args):
+        pytest.fail("A recorded calculation must not ask a host to plan its inputs")
+
+    graph = ProvenanceGraph(plan_checkpoint=unexpected, run_tool=unexpected)
+    raw = xr.DataArray([1.0, 2.0, 3.0], dims="x", name="scan")
+    key = graph.add_source("scan", raw)
+    steps = (IselOperation(kwargs={"x": slice(1, None)}),)
+    slot = ToolInput("data", Follow("scan"), key, steps, primary=True)
+    graph.adopt_tool_preview(
+        "editor",
+        inputs={"data": PreviewInput(key, None, steps)},
+        operations=(RenameOperation(name="preview"),),
+        execution=ExecutionSettings(),
+        preview=("accepted", raw[1:].rename("preview")),
+        tracked_inputs=(slot,),
+        stale=False,
+    )
+    graph.derive("child", Recipe.bind(RenameOperation(name="child"), Follow("editor")))
+    graph.adopt_checkpoint("scan", "new", raw * 2)
+    assert graph.plan_update("child", command="refresh").entries == ("editor", "child")
+    graph.refresh("child")
+    assert not graph.is_stale("editor")
+    assert graph.entry("editor").tracked_inputs[0].revision_id == "new"
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("child")), (raw[1:] * 2).rename("child")
+    )
+
+
+def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph):
+    from erlab._provenance import Pin
+    from erlab._provenance._graph import PreviewInput
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._records import ToolInput
+    from erlab._provenance._settings import ExecutionSettings
+
+    graph, path, load, reads = file_graph
+    key = graph.derive("scan", load)
+    for uid, binding in (("live", Follow("scan")), ("fixed", Pin(key))):
+        graph.adopt_tool_preview(
+            uid,
+            inputs={"data": PreviewInput(key, None)},
+            operations=(RenameOperation(name="preview"),),
+            execution=ExecutionSettings(),
+            preview=(uid + "-accepted", graph.data(key).rename("preview")),
+            tracked_inputs=(ToolInput("data", binding, key, primary=True),),
+            stale=False,
+        )
+    graph.remove_entry("scan")
+    for k in (2, 3):
+        scan = xr.DataArray([k, 2 * k])
+        scan.to_netcdf(path, engine="h5netcdf")
+        assert graph.plan_update("live", command="reload").file_loads == (load,)
+        assert graph.plan_update("fixed", command="reload").file_loads == ()
+        graph.reload("live")
+        graph.reload("fixed")
+        graph.set_checkpoint_stale("live", stale=True)
+        graph.refresh("live")
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision("live")), scan.rename("preview")
+        )
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision("fixed")),
+            xr.DataArray([1, 2], name="preview"),
+        )
+        assert not graph.is_stale("live")
+    assert reads == [str(path)] * 3
+
+
 def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
     from erlab._provenance._operations import RenameOperation
     from erlab._provenance._records import ToolInput

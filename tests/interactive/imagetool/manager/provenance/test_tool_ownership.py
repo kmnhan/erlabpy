@@ -20,6 +20,7 @@ from erlab._provenance._operations import (
 )
 from erlab.interactive import _persistence_constants, _saved_tools
 from erlab.interactive._dntool import DenoiseTool
+from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive._mesh import MeshTool
 from erlab.interactive.derivative import DerivativeTool
@@ -27,7 +28,7 @@ from erlab.interactive.fermiedge import GoldTool, ResolutionTool
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
-from erlab.interactive.kspace import KspaceTool
+from erlab.interactive.kspace import KspaceTool, KspaceToolGUI
 from tests.interactive.imagetool.manager.helpers import _exec_generated_code
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_path,
@@ -51,11 +52,18 @@ _OUTPUTS = {
 }
 
 
-def test_all_builtin_outputs_have_a_workflow():
+def test_all_builtin_calculations_have_a_workflow():
     declared = set()
+    registered = set()
     for key in _saved_tools._BUILTIN_TOOL_MODULES:
         cls = _saved_tools.resolve_saved_tool_class(key)
         declared.update((cls, output) for output in cls._image_output_definitions())
+        if key != _saved_tools.FIGURE_COMPOSER_TOOL_ID and cls is not KspaceToolGUI:
+            registered.add(cls)
+    assert registered == {*_OUTPUTS, Fit1DTool, ResolutionTool}
+    for cls in registered:
+        assert cls.update_inputs is erlab.interactive.utils.ToolWindow.update_inputs
+        assert cls._uses_graph()
     assert declared == {
         (cls, output) for cls, outputs in _OUTPUTS.items() for output in outputs
     }
@@ -513,6 +521,30 @@ def test_reverted_refit_restores_the_accepted_scan(calculation, monkeypatch, tmp
             saved, replace=True, associate=True, mark_dirty=False, select=False
         )
         check(stale=saved == pending)
+
+
+@pytest.mark.parametrize("calculation", [DenoiseTool], indirect=True)
+def test_denoising_started_in_editor_rejects_changed_operand(calculation, monkeypatch):
+    from erlab.interactive._dntool import _denoise_coordinator
+
+    manager, editor, results = calculation
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    jobs = []
+    monkeypatch.setattr(_denoise_coordinator(), "start", jobs.append)
+    before = graph.entry(editor)
+    accepted = tool.result.copy(deep=True)
+    tool.angle_spin.setValue(10)
+    tool.denoise()
+    (job,) = jobs
+    source = manager._node_for_target(0)
+    source.slicer_area.replace_source_data(tool.tool_data * 3)
+    manager._workspace_controller._drain_workspace_deferred_events()
+    job.signals.finished.connect(tool._finish_denoise)
+    job.run()
+    assert graph.entry(editor) == before
+    assert all(graph.is_stale(uid) for uid in (editor, *results))
+    xr.testing.assert_identical(tool.result, accepted)
 
 
 @pytest.mark.parametrize("calculation", [DenoiseTool], indirect=True)
@@ -1095,6 +1127,20 @@ def test_update_existing_conversion_checks_the_recorded_grid(calculation, monkey
     assert graph.current_revision(uid) == revision
 
 
+def _reject_manager_input_resolution(monkeypatch, manager):
+    def unexpected(*args, **kwargs):
+        pytest.fail("The Manager tried to resolve the inputs of a graph calculation")
+
+    lineage = manager._lineage_controller
+    for name in (
+        "_checkpoint_resolver",
+        "_refresh_tool_inputs",
+        "_rebuild_tool_inputs",
+        "_input_resolution_plan",
+    ):
+        monkeypatch.setattr(lineage, name, unexpected)
+
+
 def _renamed_child(manager, parent):
     return manager._operations.submit(
         RenameOperation(name="dependent"),
@@ -1266,9 +1312,18 @@ def test_duplicate_derived_fit_keeps_executable_rows(
         check()
 
 
-@pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool], indirect=True)
-@pytest.mark.parametrize("action", ["refresh_without_refit", "cancel_refit"])
-def test_incomplete_update_preserves_fit(
+@pytest.mark.parametrize(
+    ("calculation", "action"),
+    [
+        (Fit2DTool, "refresh_without_refit"),
+        (GoldTool, "refresh_without_refit"),
+        (MeshTool, "refresh_without_refit"),
+        (Fit2DTool, "cancel_refit"),
+        (GoldTool, "cancel_refit"),
+    ],
+    indirect=["calculation"],
+)
+def test_incomplete_update_preserves_result(
     calculation,
     qtbot,
     monkeypatch,
@@ -1277,7 +1332,8 @@ def test_incomplete_update_preserves_fit(
 ):
     manager, editor, results = calculation
     tool = manager.get_childtool(editor)
-    tool.refit_on_source_update_check.setChecked(action == "cancel_refit")
+    if not isinstance(tool, MeshTool):
+        tool.refit_on_source_update_check.setChecked(action == "cancel_refit")
     graph = manager._operations.graph
     before = graph.entry(editor)
     scan = tool.tool_data.copy(deep=True)
@@ -1363,16 +1419,7 @@ def test_refresh_nested_fit_from_graph(calculation, qtbot, tmp_path, monkeypatch
     assert manager._node_for_target(editor).tool_window is None
     assert graph.tool_report(editor) is not None
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("The Manager tried to resolve the inputs of a graph calculation")
-
-    lineage = manager._lineage_controller
-    for name in (
-        "_refresh_tool_inputs",
-        "_rebuild_tool_inputs",
-        "_input_resolution_plan",
-    ):
-        monkeypatch.setattr(lineage, name, unexpected)
+    _reject_manager_input_resolution(monkeypatch, manager)
     errors = []
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog,
@@ -1502,9 +1549,7 @@ def test_gold_correction_owns_the_sample_binding(
         _check_export(manager, monkeypatch, corrected, refreshed)
 
 
-@pytest.mark.parametrize(
-    "calculation", [Fit2DTool, GoldTool, DerivativeTool, KspaceTool], indirect=True
-)
+@pytest.mark.parametrize("calculation", list(_OUTPUTS), indirect=True)
 def test_direct_update_cannot_replace_managed_data(calculation, monkeypatch):
     manager, editor, results = calculation
     tool = manager.get_childtool(editor)
@@ -1591,6 +1636,7 @@ def test_refresh_through_hidden_tool(calculation, qtbot, tmp_path, monkeypatch, 
     )
     graph = manager._operations.graph
     assert manager._node_for_target(editor).tool_window is None
+    _reject_manager_input_resolution(monkeypatch, manager)
     source = manager._node_for_target(0)
     original = graph.current_revision(output)
     source.slicer_area.replace_source_data(source.current_public_data() * 2)
@@ -1657,3 +1703,147 @@ def test_revert_input_without_image_output(manager_context, tmp_path, gold, prof
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
         check()
+
+
+@pytest.mark.parametrize("cls", [Fit1DTool, ResolutionTool])
+def test_accept_fit_without_image_output(manager_context, qtbot, tmp_path, gold, cls):
+    if cls is Fit1DTool:
+        x = np.linspace(-1, 1, 31)
+        scan = xr.DataArray(2 + x + 0.01 * x**2, coords={"x": x}, name="scan")
+        tool = erlab.interactive.ftool(
+            scan,
+            model=erlab.analysis.fit.models.PolynomialModel(degree=1),
+            execute=False,
+        )
+    else:
+        scan = gold
+        tool = ResolutionTool(scan.copy(deep=True), data_name="scan")
+        tool.res_spin.setValue(0.02)
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        editor = add_source_childtool(manager, tool, 0, show=False)
+        graph = manager._operations.graph
+        assert graph.owns_inputs(editor)
+        assert graph.entry(editor).preview_unavailable
+        with pytest.raises(RuntimeError, match="Refresh"):
+            tool.update_inputs({"data": scan * 2})
+        tool.refit_on_source_update_check.setChecked(True)
+        assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+
+        def curve(window):
+            ds = window._last_result_ds if cls is Fit1DTool else window._result_ds
+            return ds.modelfit_best_fit
+
+        original_scan = tool.tool_data
+        original = curve(tool)
+        before = graph.current_revision(editor)
+        xr.testing.assert_allclose(graph.data(before), original)
+        report = graph.tool_report(editor)
+        assert report is not None
+        controller = manager._workspace_controller
+        source = manager._node_for_target(0)
+        source_uid = source.uid
+        source.slicer_area.replace_source_data(source.current_public_data() * 2)
+        controller._drain_workspace_deferred_events()
+        assert graph.is_stale(editor)
+        assert not manager._operations.update(editor)
+        assert tool._fit_thread is not None
+        assert tool._cancel_fit(wait=True)
+        assert graph.is_stale(editor)
+        assert graph.current_revision(editor) == before
+        xr.testing.assert_identical(graph.tool_report(editor), report)
+        xr.testing.assert_allclose(curve(tool), original)
+        xr.testing.assert_allclose(tool.tool_data, original_scan)
+        tool.hide()
+        path = tmp_path / "fit.itws"
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert manager._node_for_target(editor).tool_window is None
+        xr.testing.assert_identical(graph.tool_report(editor), report)
+        xr.testing.assert_allclose(graph.data(before), original)
+        assert graph.plan_update(editor, command="refresh").entries == (editor,)
+        assert not manager._operations.update(editor)
+        qtbot.wait_until(lambda: not graph.is_stale(editor), timeout=10000)
+        restored = manager.get_childtool(editor)
+        assert graph.current_revision(editor) != before
+        assert graph.tool_report(editor) is not None
+        assert graph.entry(editor).tracked_inputs[
+            0
+        ].revision_id == graph.current_revision(source_uid)
+        xr.testing.assert_allclose(
+            graph.data(graph.current_revision(editor)), curve(restored)
+        )
+        xr.testing.assert_allclose(curve(restored), original * 2, rtol=1e-4)
+
+
+@pytest.mark.parametrize("finish", ["cancel", "complete", "supersede"])
+@pytest.mark.parametrize("rows", [False, True], ids=["fit1d", "fit2d"])
+def test_repeated_fit_publishes_one_result(
+    manager_context, qtbot, monkeypatch, tmp_path, rows, finish
+):
+    x = np.linspace(-1, 1, 61)
+    scan = xr.DataArray(2 + x + 0.1 * x**2, coords={"x": x}, name="scan")
+    if rows:
+        scan = xr.concat([scan, scan + 1], dim=xr.IndexVariable("y", [0, 1]))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = erlab.interactive.ftool(
+            scan,
+            model=erlab.analysis.fit.models.PolynomialModel(degree=1),
+            execute=False,
+        )
+        editor = add_source_childtool(manager, tool, 0, show=False)
+        assert tool._run_fit()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        graph = manager._operations.graph
+        old = graph.current_revision(editor)
+        report = graph.tool_report(editor)
+        assert report is not None
+        original = tool._last_result_ds
+        pending = []
+        publications = []
+        tool.sigFitFinished.connect(
+            lambda _: publications.append(graph.current_revision(editor))
+        )
+        tool.domain_min_line.setValue(-0.2)
+        monkeypatch.setattr(tool, "_defer_next_fit_step", pending.append)
+        tool._run_fit_multiple(2)
+        qtbot.wait_until(lambda: bool(pending), timeout=10000)
+        assert publications == []
+        assert graph.current_revision(editor) == old
+        xr.testing.assert_identical(graph.tool_report(editor), report)
+        path = tmp_path / "between.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        if finish == "cancel":
+            tool.cancel_fit_button.click()
+        elif finish == "supersede":
+            source = manager._node_for_target(0)
+            source.slicer_area.replace_source_data(source.current_public_data() * 2)
+            controller._drain_workspace_deferred_events()
+        pending.pop()()
+        qtbot.wait_until(lambda: not tool._fit_multi_sequence_active(), timeout=10000)
+        if finish == "complete":
+            assert publications == [graph.current_revision(editor)]
+            assert publications[0] != old
+            assert tool._last_result_ds.modelfit_coefficients.sel(
+                param="c1"
+            ).item() == pytest.approx(1.08)
+        else:
+            assert not publications
+            assert graph.current_revision(editor) == old
+            xr.testing.assert_identical(tool._last_result_ds, original)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager.get_childtool(editor)
+        restored._flush_restore_work()
+        xr.testing.assert_allclose(
+            restored._last_result_ds.modelfit_coefficients,
+            original.modelfit_coefficients,
+        )

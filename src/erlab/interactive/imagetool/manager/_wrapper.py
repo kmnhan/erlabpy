@@ -588,7 +588,7 @@ class _ManagedWindowNode(QtCore.QObject):
             old.sigInfoChanged.disconnect(self._handle_tool_info_changed)
         with contextlib.suppress(Exception):
             old.sigStateChanged.disconnect(self._handle_tool_state_changed)
-        if old._uses_graph_outputs():
+        if old._uses_graph():
             old._managed_calculation = None
         else:
             with contextlib.suppress(Exception):
@@ -745,13 +745,12 @@ class _ManagedWindowNode(QtCore.QObject):
         tool.installEventFilter(self)
         tool.sigInfoChanged.connect(self._handle_tool_info_changed)
         tool.sigStateChanged.connect(self._handle_tool_state_changed)
-        if tool._uses_graph_outputs():
+        if tool._uses_graph():
             operations = self.manager._operations
             tool._managed_calculation = erlab.interactive.utils._ManagedCalculation(
                 self.uid,
                 operations.graph,
                 self._handle_tool_data_changed,
-                operations.read_operand,
             )
         else:
             tool.sigDataChanged.connect(self._handle_tool_data_changed)
@@ -2607,7 +2606,7 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> str:
         """Install an extension result when the tool only supplies a callback."""
         tool = self.tool_window
-        if tool is None or tool._uses_graph_outputs():
+        if tool is None or tool._uses_graph():
             raise ValueError("This tool does not accept output data from a callback.")
         state = tool.source_state if tool.script_inputs else "fresh"
         if existing is not None:
@@ -3362,7 +3361,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._sync_tool_provenance_revision()
         manager._mark_node_data_dirty(self.uid)
         tool = self.tool_window
-        if tool is not None and tool._uses_graph_outputs():
+        if tool is not None and tool._uses_graph():
             if not self._suspend_snapshot_token_updates:
                 self._stage_snapshot_token()
                 manager._operations.accept_tool_result(self, preview, request)
