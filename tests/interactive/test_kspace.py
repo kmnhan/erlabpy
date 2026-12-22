@@ -1385,7 +1385,9 @@ def test_configuration_change_cannot_replace_a_scanned_angle_with_a_scalar(
         lambda *args: warnings.append(args),
     )
     changes = []
-    editor._managed_output_edit = lambda *args: changes.append(args)
+    monkeypatch.setattr(
+        editor, "_notify_output_settings_changed", lambda *args: changes.append(args)
+    )
     original = editor._copy_operations()
     for control in (editor, dialog):
         combo = control.configuration_combo
@@ -1403,6 +1405,7 @@ def test_configuration_change_cannot_replace_a_scanned_angle_with_a_scalar(
 
 def test_ktool_configuration_change_prompts_for_new_coordinate(
     qtbot,
+    monkeypatch,
     anglemap,
     accept_dialog,
 ) -> None:
@@ -1412,7 +1415,9 @@ def test_ktool_configuration_change_prompts_for_new_coordinate(
     _add_hidden_tool(qtbot, win)
     original_values = win.input_coordinates
     events = []
-    win._managed_output_edit = lambda *args: events.append("edit")
+    monkeypatch.setattr(
+        win, "_notify_output_settings_changed", lambda *args: events.append("edit")
+    )
     win.sigProvenanceChanged.connect(lambda: events.append("provenance"))
     target_index = win.configuration_combo.findData(int(AxesConfiguration.Type1DA))
     assert target_index >= 0
@@ -3152,8 +3157,10 @@ def test_ktool_conversion_changes_exclude_preview_settings(
     _add_hidden_tool(qtbot, win)
     steps = win._copy_operations()
     changes = []
-    win._managed_output_edit = lambda _, edit: changes.append(
-        edit.apply(steps)[-1].jacobian
+    monkeypatch.setattr(
+        win,
+        "_notify_output_settings_changed",
+        lambda _, edit: changes.append(edit.apply(steps)[-1].jacobian),
     )
     monkeypatch.setattr(
         KspaceConvertOperation, "evaluate", lambda *_: pytest.fail("Full conversion")

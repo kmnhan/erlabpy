@@ -3470,7 +3470,7 @@ def test_manager_load_workspace_tool_dataset_rejects_root_tool(
 
     with (
         manager_context() as manager,
-        pytest.raises(ValueError, match="Workspace tool node has no parent"),
+        pytest.raises(ValueError, match="figure"),
     ):
         manager._workspace_controller.loading._load_workspace_tool_dataset(
             ds, parent_target=None

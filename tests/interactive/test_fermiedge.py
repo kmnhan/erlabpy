@@ -618,7 +618,13 @@ def test_goldtool_deferred_restore_legacy_fit_snapshot(
     xr.testing.assert_equal(restored.edge_stderr, win.edge_stderr)
     preview = restored._graph_preview()
     assert preview is not None
-    assert preview.retain
+    assert preview.report is not None
+    np.testing.assert_array_equal(
+        preview.report[restored._PERSISTED_EDGE_CENTER_VAR], win.edge_center
+    )
+    np.testing.assert_array_equal(
+        preview.report[restored._PERSISTED_EDGE_STDERR_VAR], win.edge_stderr
+    )
     assert not preview.operations
 
 
@@ -830,7 +836,9 @@ def test_goldtool_copy_code_includes_separate_data_corr(qtbot, gold) -> None:
     assert "modelresult" not in code
 
 
-def test_goldtool_accepts_only_the_submitted_edge_settings(qtbot, gold) -> None:
+def test_goldtool_accepts_only_the_submitted_edge_settings(
+    qtbot, gold, monkeypatch
+) -> None:
     win = goldtool(gold, execute=False, data_name="gold_input")
     qtbot.addWidget(win)
     assert win._graph_preview() is None
@@ -846,7 +854,10 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(qtbot, gold) -> None:
     win.post_fit(center, xr.ones_like(center), task=task)
     preview = win._graph_preview()
     assert preview is not None
-    assert preview.retain
+    assert preview.report is not None
+    np.testing.assert_array_equal(
+        preview.report[win._PERSISTED_EDGE_CENTER_VAR], center
+    )
     assert preview.settings.as_dict()["keep_attrs"] is True
     assert preview.operations == (task.operation,)
     assert "temp=42" in win.current_provenance_spec().display_code()
@@ -854,7 +865,9 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(qtbot, gold) -> None:
     # Neither a display toggle nor a change of correction grid should fit again.
     updates = []
     win.sigDataChanged.connect(lambda: updates.append("fit"))
-    win._managed_output_edit = lambda name, _: updates.append(name)
+    monkeypatch.setattr(
+        win, "_notify_output_settings_changed", lambda name, _: updates.append(name)
+    )
     win.params_poly.widgets["Residuals"].click()
     win.params_poly.widgets["Corrected"].click()
     assert not updates

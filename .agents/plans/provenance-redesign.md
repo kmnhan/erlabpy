@@ -328,7 +328,8 @@ against the [performance criteria](#performance-and-large-workspaces).
 | Question | Owner | Removed path |
 | --- | --- | --- |
 | What produced these values? | [Graph revisions](../../src/erlab/_provenance/_graph.py) record the operation, settings and ordered inputs. [History rows](../../src/erlab/interactive/imagetool/manager/_revision_history.py) use the revision IDs. | Storing a generated script for each native result, comparing it with a reconstructed script and rebuilding it on open. |
-| What changes on Refresh? | The graph recipe specifies bindings and Auto. The Manager tree specifies placement. | A second parent link in the graph and separate copies of native update settings on tree nodes. |
+| What changes on Refresh? | The graph plans the work from the recipe, tool operands and Auto settings. The Manager tree specifies placement. | A second parent link and a prerequisite search through open editors. |
+| Which fit is current? | The [graph](#65-calculations-independent-of-editors) accepts the complete report and result for the active request. | Saving a fit from mutable editor state and the parameter plot from a different revision. |
 | Which arrays must survive? | The graph retains displayed values, independent inputs, required results and active readers. The [checkpoint index](../../src/erlab/interactive/imagetool/manager/_workspace/_revisions.py) locates the saved arrays. | Keeping a checkpoint for every replayable step or using the checkpoint index to infer a second history. |
 | What can leave the Manager? | [Recorded history](../../src/erlab/_provenance/_document.py) exports selected roots with their shared ancestors. The public tool interface can describe a result on request. | Recursively expanding each native input into a separate script tree. |
 | How does an edit take effect? | [Manager submissions](../../src/erlab/interactive/imagetool/manager/_operation_graph.py) stage values and bindings before publication. | Separate installation paths for pasted operations, data layout and replacement of known selections. |
@@ -388,12 +389,13 @@ from the Manager action that selects inputs and publishes the result.
 | Chunk and Auto Chunk | One call records explicit sizes, automatic sizes or a mix of both. | Refresh and copied Python reuse the recorded Dask settings for automatic sizes. |
 | Load Into Memory | Computes the source without modifying the previous revision. | The result stays in memory after Refresh. A stale result keeps its original inputs until Refresh. |
 | DerivativeTool | The preview records missing value replacement with `DataArray.fillna`, interpolation, each smoothing pass and the derivative as needed. | Open in ImageTool follows the accepted preview and restores the plot axis order. |
-| Fit2D parameter outputs | `era.fit.fit_parameter` can return all parameters. `era.fit.select_parameter` selects values, standard errors or values for a weighted fit. | Fit2D accepts each worker result. The graph records the accepted table and updates each named output independently. |
+| Fit2D parameter outputs | `era.fit.fit_parameter` can return all parameters. `era.fit.select_parameter` selects values, standard errors or values for a weighted fit. | The graph accepts the complete batch of rows with its report and table. Each plot can refresh independently. |
 | Fit2D parameter plots | `era.fit.parameter_dataset` reads fitted values and valid standard errors from the same table. | Figure Composer saves a numeric copy and the accepted fit recipe when available. Refresh replaces the copy. |
-| DenoiseTool | The worker records the input, applied settings and execution options. | The result window follows the last accepted array. Editing its history leaves the tool unchanged. |
+| Fit1D and ResolutionTool | The graph keeps the fitted curve and report. | Each fit has its own recorded inputs and freshness even without an output window. |
+| DenoiseTool | The graph records the input, applied settings and execution options. | The result window follows the last accepted array. Editing its history leaves the tool unchanged. |
 | MeshTool | One call returns the corrected scan and the two-dimensional mesh. | The two windows follow different results of the same run. Each keeps its own Refresh and Auto settings. |
 | KspaceTool | The editor and Convert to kspace use the same calibration and conversion steps. | The output follows the full input. Refresh applies any changes to the calibration or conversion grid. |
-| GoldTool | A polynomial or spline describes the fitted edge. Evaluation and correction use the same numerical model. | Both outputs follow the accepted fit. Each uses its own target grid and Refresh setting. |
+| GoldTool | A polynomial or spline describes the fitted edge. Evaluation and correction use the same numerical model. | The correction can follow a separate sample or keep its fixed revision. Changing that sample leaves the fit current. |
 | Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
 | Console calculations | Operators, NumPy functions and supported xarray and ERLab calls use shared operations. | Each read captures a displayed revision. A result can use two revisions of the same window. |
 | Console publication | A window can receive an existing result, a recorded item assignment or an independent array. | A calculation opens or replaces a window without running again. A plain array starts a checkpoint. |
@@ -432,8 +434,8 @@ because the value already exists when the user chooses a window.
 
 ### Intentional boundaries
 
-- The graph owns published results. A background tool decides whether a
-  completed fit still matches its submitted settings and inputs. The
+- The graph checks the active request, inputs and execution settings
+  before it publishes a result. A worker can cancel the run. The
   [Manager transaction](#31-publishing-mixed-calculations-together-verified-paths)
   cannot undo external effects of approved Python.
 - The [released workspace reader](#35-released-workspace-compatibility-verified-paths)
@@ -4231,9 +4233,30 @@ The groups overlap. All 264 graph tests passed.
 
 - A `ToolInput` records the selection, role, binding and revision.
   At registration the Manager compares the data from the tool with the
-  selection resolved by the graph. A fit can also have fixed weights or
-  uncertainties supplied without a window.
-  A running standalone worker must finish or be cancelled before attachment.
+  selection resolved by the graph. Check the name, data types, chunks,
+  coordinates and exact values. Equal values in single and double
+  precision gave different derivatives. A fit can also have fixed
+  weights or uncertainties supplied without a window.
+- A running standalone worker must finish or be cancelled before attachment.
+  A Dask task can read a buffer that changes between the run and
+  attachment. A standalone calculation captures the input values, including
+  weights, and keeps their chunk sizes. This can read the full scan once.
+  Input verification can skip the read when two collections use the same
+  task in the same Dask graph.
+- The graph records the xarray settings of a selection before the first
+  calculation. An edit can use other options for its own steps. Restore
+  verifies both the selection and its options against the accepted run.
+  Extension calls use the same effective options in the worker and in
+  the recorded history.
+- The editor holds a weak reference to its window node, as ImageTool
+  does. Removing the default Manager from a test used to make Fit2D,
+  GoldTool and DerivativeTool ask the editor for accepted data. Each
+  now opens results through the attached workspace. This removes the
+  separate calculation binding and the callbacks for window actions.
+  Opening the File menu asks the graph for the reload status once.
+- Registration rejects a second owner and rejects a calculation in the
+  figure collection before it can change the workspace. Deferred restore
+  uses the same checks as opening an editor.
 - An edit uses the accepted inputs. Only the graph planner can select newer
   revisions. It checks all prerequisites before starting a worker. An edit
   cannot displace a pending refresh. A checkpoint, filter or window recipe
@@ -4278,6 +4301,12 @@ generated from the recorded histories reproduced all ten output arrays.
 The maximum absolute and relative errors across 108,636 finite values
 were zero in each run. Names, dimensions, coordinates, data types and
 attributes also matched.
+
+On each binding, the same workspace underwent eight visibility changes
+and saves per scan after showing and hiding it once. All 64 saves used
+the display table. None opened a fit report, serialized a fit, captured
+the graph, checked freshness, updated code approval or requested garbage
+collection. The reopened graph and all reports matched.
 
 At `be8d57582` the implementation added 2,156 source lines net over
 `dfc99ba0d`. The graph accounts for 995, the Manager for 192, the tool

@@ -1674,12 +1674,7 @@ class _ActionsController:
         show
             Whether to show the tool window after adding it, by default `True`.
         """
-        if tool.manager_collection == "figures":
-            raise ValueError("Figure tools must be registered with add_figuretool()")
-
-        if tool._managed_calculation is not None:
-            raise ValueError("This tool is already managed")
-
+        tool._check_manager_attachment(figure=False)
         input_targets = dict(script_inputs)
         if not input_targets:
             raise ValueError("script_inputs must not be empty")
@@ -1753,6 +1748,8 @@ class _ActionsController:
         """Register a new tool or restore one from a workspace or a copy."""
         # Only a newly added tool receives live targets here. Loading and
         # copying bind the recorded operands after remapping all window IDs.
+        if input_nodes is None:
+            tool._check_manager_attachment(figure=False)
         if not tool._uses_graph() and (
             not tool.script_inputs or tool.primary_input is None
         ):

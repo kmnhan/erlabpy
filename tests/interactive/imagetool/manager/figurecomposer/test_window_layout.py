@@ -1649,44 +1649,43 @@ def test_figure_display_window_uses_qt_window_ownership(qtbot) -> None:
 
 
 def test_figure_composer_managed_display_window_configures_save_shortcut(
-    qtbot, monkeypatch
+    manager_context, monkeypatch
 ) -> None:
-    tool = FigureComposerTool(_figure_composer_image_source("data"))
-    qtbot.addWidget(tool)
     monkeypatch.setattr(
         figurecomposer_tool_module,
         "_render_preview",
         lambda *_args, **_kwargs: None,
     )
     save_calls: list[bool] = []
-    controller = object.__new__(workspace_controller._WorkspaceController)
-    controller._manager = types.SimpleNamespace(
-        save=lambda *, native=True: save_calls.append(native) or True
-    )
-    tool._set_managed_secondary_window_callback(
-        controller._install_workspace_save_shortcut
-    )
+    with manager_context() as manager:
+        monkeypatch.setattr(
+            manager, "save", lambda *, native=True: save_calls.append(native) or True
+        )
+        tool = FigureComposerTool(_figure_composer_image_source("data"))
+        uid = manager.add_figuretool(tool, show=False)
+        with pytest.raises(ValueError, match="already managed"):
+            manager.add_figuretool(tool, show=False)
+        assert manager._node_uid_from_window(tool) == uid
+        tool.show_figure_window(activate=False)
+        figure_window = tool.figure_window
 
-    tool.show_figure_window(activate=False)
-    figure_window = tool.figure_window
+        save_shortcuts = [
+            shortcut
+            for shortcut in figure_window.findChildren(QtWidgets.QShortcut)
+            if shortcut.objectName() == "managerWorkspaceSaveShortcut"
+        ]
+        assert len(save_shortcuts) == 1
+        save_event = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.ShortcutOverride,
+            QtCore.Qt.Key.Key_S,
+            QtCore.Qt.KeyboardModifier.ControlModifier,
+        )
+        assert figure_window.eventFilter(figure_window.canvas, save_event)
+        assert save_event.isAccepted()
+        assert save_calls == [True]
 
-    save_shortcuts = [
-        shortcut
-        for shortcut in figure_window.findChildren(QtWidgets.QShortcut)
-        if shortcut.objectName() == "managerWorkspaceSaveShortcut"
-    ]
-    assert len(save_shortcuts) == 1
-    save_event = QtGui.QKeyEvent(
-        QtCore.QEvent.Type.ShortcutOverride,
-        QtCore.Qt.Key.Key_S,
-        QtCore.Qt.KeyboardModifier.ControlModifier,
-    )
-    assert figure_window.eventFilter(figure_window.canvas, save_event)
-    assert save_event.isAccepted()
-    assert save_calls == [True]
-
-    save_shortcuts[0].activated.emit()
-    assert save_calls == [True, True]
+        save_shortcuts[0].activated.emit()
+        assert save_calls == [True, True]
 
 
 def test_figure_composer_manual_redraw_controls(qtbot, monkeypatch) -> None:

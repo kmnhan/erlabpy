@@ -678,6 +678,9 @@ def test_managed_tool_cleanup_error_does_not_keep_dead_node(
             show=False,
         )
 
+        with pytest.raises(ValueError, match="already managed"):
+            manager.add_childtool(tool, script_inputs={"data": root_index}, show=False)
+        assert manager._node_uid_from_window(tool) == uid
         manager._remove_childtool(uid)
 
         assert uid not in manager._tool_graph.nodes
@@ -9583,12 +9586,31 @@ def test_managed_child_tool_shows_reload_reason_without_reloadable_ancestor(
 
         reload_action = child.findChild(QtGui.QAction, "tool_reload_data_action")
         assert reload_action is not None
-        child._tool_file_menu.aboutToShow.emit()
+        requests = []
+        problem = manager._operations.reload_problem
+
+        def check(uid):
+            requests.append(uid)
+            return problem(uid)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager._operations, "reload_problem", check)
+            child._tool_file_menu.aboutToShow.emit()
+            assert requests == [child_uid]
+
         assert child._tool_file_menu.menuAction().isVisible()
         assert reload_action.isVisible()
         assert reload_action.isEnabled()
         assert not child.reload_source_data()
-        assert unavailable_reasons
+        assert unavailable_reasons.pop() == reload_action.toolTip()
+
+        def unavailable():
+            raise RuntimeError("source closed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(child_node, "reload_unavailable_reason", unavailable)
+            assert not child.reload_source_data()
+            assert unavailable_reasons.pop() == reload_action.toolTip()
         assert not manager._reload_source_chain_for_child(child_uid)
 
         updated = test_data.copy(deep=True)

@@ -69,7 +69,7 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
-    from erlab._provenance._graph import DisplayFilter, ToolRequest
+    from erlab._provenance._graph import DisplayFilter, ProvenanceGraph, ToolRequest
     from erlab._provenance._model import ToolOutputEdit, ToolProvenanceOperation
     from erlab._provenance._replay import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -590,12 +590,10 @@ class _ManagedWindowNode(QtCore.QObject):
             old.sigInfoChanged.disconnect(self._handle_tool_info_changed)
         with contextlib.suppress(Exception):
             old.sigStateChanged.disconnect(self._handle_tool_state_changed)
-        if old._uses_graph():
-            old._managed_calculation = None
-        else:
+        old._set_managed_node(None)
+        if not old._uses_graph():
             with contextlib.suppress(Exception):
                 old.sigDataChanged.disconnect(self._handle_tool_data_changed)
-        old._managed_output_edit = None
         with contextlib.suppress(Exception):
             old.sigProvenanceChanged.disconnect(self._handle_tool_provenance_changed)
         with contextlib.suppress(Exception):
@@ -609,14 +607,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 old.destroyed.disconnect(destroyed_callback)
         with contextlib.suppress(Exception):
             old.removeEventFilter(self)
-        with contextlib.suppress(Exception):
-            old._set_managed_source_update_dialog(None)
-        with contextlib.suppress(Exception):
-            old._set_managed_source_reload(None)
-        with contextlib.suppress(Exception):
-            old._set_managed_secondary_window_callback(None)
-        with contextlib.suppress(Exception):
-            old._set_managed_reveal_callback(None)
         with contextlib.suppress(Exception):
             old._set_input_resolver(None)
         return old
@@ -735,7 +725,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._tool_provenance_revision_key = (tool, tool.provenance_revision)
         self._imagetool = None
         # Approval may restore and normalize an accepted report immediately.
-        self.bind_managed_calculation()
+        tool._set_managed_node(self)
         self.manager._workspace_controller._configure_tool_code_trust(
             tool,
             location_getter=lambda: (
@@ -751,7 +741,6 @@ class _ManagedWindowNode(QtCore.QObject):
         tool.sigStateChanged.connect(self._handle_tool_state_changed)
         if not tool._uses_graph():
             tool.sigDataChanged.connect(self._handle_tool_data_changed)
-        tool._managed_output_edit = self._handle_output_settings_changed
         tool.sigProvenanceChanged.connect(self._handle_tool_provenance_changed)
         tool._sigSourceRefreshAborted.connect(self._handle_tool_source_refresh_aborted)
         tool._sigInputStateChanged.connect(self._set_source_state)
@@ -760,16 +749,6 @@ class _ManagedWindowNode(QtCore.QObject):
             tool,
         )
         tool.destroyed.connect(self._tool_window_destroyed_callback)
-        tool._set_managed_source_update_dialog(self.show_source_update_dialog)
-        tool._set_managed_source_reload(
-            self.reload_source_data,
-            self.can_reload_source_data,
-            self.reload_unavailable_reason,
-        )
-        tool._set_managed_secondary_window_callback(
-            self._configure_tool_secondary_window
-        )
-        tool._set_managed_reveal_callback(self.reveal_in_manager)
         for secondary_window, _title in tool._managed_secondary_windows():
             self._configure_tool_secondary_window(secondary_window)
         self._sync_manager_window_reference()
@@ -781,17 +760,10 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         manager._tool_graph.update_node_window_reference(self)
 
-    def bind_managed_calculation(self) -> None:
-        """Attach the editor to the active graph, including after a failed Open."""
-        tool = self.tool_window
-        if tool is not None and tool._uses_graph():
-            operations = self.manager._operations
-            tool._managed_calculation = erlab.interactive.utils._ManagedCalculation(
-                self.uid,
-                operations.graph,
-                operations.revisions,
-                self._publish_calculation,
-            )
+    @property
+    def graph(self) -> ProvenanceGraph:
+        """Return the active graph, including after a failed workspace replacement."""
+        return self.manager._operations.graph
 
     def _notify_change(self, change: _ManagedNodeChange) -> None:
         manager = self._manager()
@@ -1031,9 +1003,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def _tool_input_metadata(self) -> tuple[tuple[ScriptInput, ...], str | None]:
         """Return live or deferred canonical ToolWindow input metadata."""
-        if not self.is_imagetool and (
-            inputs := self.manager._operations.graph.tracked_inputs(self.uid)
-        ):
+        if not self.is_imagetool and (inputs := self.graph.tracked_inputs(self.uid)):
             from erlab._provenance._document import tool_input_descriptions
 
             return tool_input_descriptions(inputs)
@@ -1056,9 +1026,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def dependency_inputs(self) -> tuple[ScriptInput, ...]:
         """Return the input bindings that the native graph does not supply."""
-        if not self.is_imagetool and self.manager._operations.graph.owns_inputs(
-            self.uid
-        ):
+        if not self.is_imagetool and self.graph.owns_inputs(self.uid):
             return ()
         if self.is_imagetool:
             spec = self.persistence_provenance_spec
@@ -1142,7 +1110,7 @@ class _ManagedWindowNode(QtCore.QObject):
             None if payload_attrs is None else dict(payload_attrs)
         )
         if kind == "tool":
-            graph = self.manager._operations.graph
+            graph = self.graph
             if self.uid in graph and (
                 variables := graph.entry(self.uid).report_variables
             ):
@@ -1320,7 +1288,7 @@ class _ManagedWindowNode(QtCore.QObject):
             self.manager._mark_node_state_dirty(self.uid)
             return
         if self.imagetool is not None:
-            if name_changed and self.uid in self.manager._operations.graph:
+            if name_changed and self.uid in self.graph:
                 from erlab._provenance._operations import RenameOperation
 
                 operation = RenameOperation(name=_normalize_dataarray_name(name))
@@ -1703,7 +1671,7 @@ class _ManagedWindowNode(QtCore.QObject):
             node_source_spec=self._source_spec,
             node_provenance_spec=self._provenance_spec,
             tool_input_state=None
-            if tool is None or self.manager._operations.graph.owns_inputs(self.uid)
+            if tool is None or self.graph.owns_inputs(self.uid)
             else tool._input_state(),
             pending_payload_attrs=(
                 None
@@ -2158,7 +2126,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def persistence_provenance_spec(self) -> ToolProvenanceSpec | None:
         """Return only history that the workspace graph does not supply."""
         if self.is_imagetool:
-            graph = self.manager._operations.graph
+            graph = self.graph
             if self.uid in graph and graph.has_producer(
                 graph.source_revision(self.uid)
             ):
@@ -2233,7 +2201,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def bind_graph_source(self, revision_id: str) -> None:
         """Expose the graph's current source without starting a legacy history."""
-        graph = self.manager._operations.graph
+        graph = self.graph
         if graph.has_producer(revision_id):
             # The graph supplies the accepted history and any update bindings.
             self._provenance_spec = None
@@ -2561,7 +2529,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @property
     def source_state(self) -> _source_state_type:
-        graph = self.manager._operations.graph
+        graph = self.graph
         if graph.owns_inputs(self.uid):
             return graph.source_state(self.uid)
         if self.tool_window is not None:
@@ -2570,7 +2538,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @property
     def source_auto_update(self) -> bool:
-        graph = self.manager._operations.graph
+        graph = self.graph
         if graph.owns_inputs(self.uid):
             return graph.auto_enabled(self.uid)
         if self.tool_window is not None:
@@ -2580,9 +2548,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def has_source_binding(self) -> bool:
         if not self.is_imagetool:
-            return self.manager._operations.graph.owns_inputs(self.uid) or bool(
-                self.tool_script_inputs
-            )
+            return self.graph.owns_inputs(self.uid) or bool(self.tool_script_inputs)
         return (
             self._source_spec is not None
             or self._source_binding is not None
@@ -2592,7 +2558,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def output_binding(self) -> tuple[str, str] | None:
         """Return the editor and result, independent of the window's location."""
-        graph = self.manager._operations.graph
+        graph = self.graph
         if graph.has_recipe(self.uid):
             binding = graph.primary_tool_input(self.uid)
             if binding is not None and binding.tool_output_id is not None:
@@ -2648,7 +2614,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if (
             self.parent_uid != parent_uid
             or self._output_id != output_id
-            or self.manager._operations.graph.has_recipe(self.uid)
+            or self.graph.has_recipe(self.uid)
         ):
             raise ValueError("The selected window no longer follows this output.")
 
@@ -2657,11 +2623,7 @@ class _ManagedWindowNode(QtCore.QObject):
         ids = set(_spec_revision_ids(self._source_spec))
         if self.is_imagetool:
             ids.update(_spec_revision_ids(self._provenance_spec))
-        elif not self.manager._operations.graph.owns_inputs(self.uid) and (
-            self.tool_window is None or self.tool_window._input_owner is None
-        ):
-            # While replacing a workspace the retiring editor still belongs
-            # to the previous graph. Its inputs never enter the new store.
+        elif not self.graph.owns_inputs(self.uid):
             ids.update(_script_input_revision_ids(self.active_tool_script_inputs))
         if self._legacy_source_history_id is not None:
             ids.add(self._legacy_source_history_id)
@@ -3074,7 +3036,7 @@ class _ManagedWindowNode(QtCore.QObject):
         """Retain the references needed to undo a pending graph installation."""
         source, state = self.slicer_area.persistence_data_and_state()
         owners = self._provenance_owner_snapshot()
-        restore_inputs = self.manager._operations.graph.restore_inputs_on_failure(self)
+        restore_inputs = self.graph.restore_inputs_on_failure(self)
         file_input = self.slicer_area._file_input
         snapshot = self._snapshot_token
         source_token = self._source_snapshot_token
@@ -3249,9 +3211,7 @@ class _ManagedWindowNode(QtCore.QObject):
         # A tracked input already needs a checkpoint. Read delayed values
         # before plotting so the viewer cannot fetch a different frame.
         area = self.manager.get_imagetool(self.uid).slicer_area
-        capture = self.uid in self.manager._operations.graph and has_deferred_variables(
-            data
-        )
+        capture = self.uid in self.graph and has_deferred_variables(data)
         area.set_data(checkpoint_data(data) if capture else data)
         commit_input()
         if not self.has_source_binding and self._provenance_spec is not None:
@@ -3341,7 +3301,7 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> None:
         if self._suspend_descendant_signal_propagation:
             return
-        graph = self.manager._operations.graph
+        graph = self.graph
         if self.uid in graph and (tool := self.tool_window) is not None:
             graph.update_tool_output(
                 graph.tool_output(self.uid, output_id),
@@ -3472,7 +3432,7 @@ class _ManagedWindowNode(QtCore.QObject):
         )
 
     def _set_source_auto_update(self, value: bool) -> None:
-        graph = self.manager._operations.graph
+        graph = self.graph
         if self.tool_window is not None:
             self.tool_window._set_source_auto_update(value)
         elif graph.owns_inputs(self.uid):
@@ -3641,7 +3601,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def reload_source_data(self) -> bool:
         """Reload this node through its one applicable framework path."""
-        if self.manager._operations.graph.owns_inputs(self.uid):
+        if self.graph.owns_inputs(self.uid):
             return self.manager._operations.update(self.uid, reload=True)
         if self.tool_window is None:
             if not self.is_imagetool:
@@ -3663,7 +3623,7 @@ class _ManagedWindowNode(QtCore.QObject):
         return False
 
     def reload_unavailable_reason(self) -> str | None:
-        if self.manager._operations.graph.owns_inputs(self.uid):
+        if self.graph.owns_inputs(self.uid):
             return self.manager._operations.reload_problem(self.uid)
         tool = self.tool_window
         if tool is None:
@@ -3755,7 +3715,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if (
             not self._suspend_snapshot_token_updates
             and self._legacy_source_history_id is not None
-            and self.uid not in self.manager._operations.graph
+            and self.uid not in self.graph
         ):
             # A managed entry publishes the next input on the displayed-data
             # signal, even if another window retains the previous input.
@@ -3773,7 +3733,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._notify_change(_ManagedNodeChange.ROW | _ManagedNodeChange.INFO)
 
     def _update_from_parent_source(self) -> bool:
-        if self.manager._operations.graph.owns_inputs(self.uid):
+        if self.graph.owns_inputs(self.uid):
             return self.manager._operations.update(self.uid)
         if not self.materialize_pending_workspace_payload():
             return False
@@ -3786,7 +3746,7 @@ class _ManagedWindowNode(QtCore.QObject):
         return self._refresh_bound_image(None, automatic=False)
 
     def handle_parent_source_replaced(self, parent_data: xr.DataArray | None) -> bool:
-        graph = self.manager._operations.graph
+        graph = self.graph
         if graph.has_recipe(self.uid) or self.tool_window is not None:
             # The graph updates native results. A tool's tree parent only
             # controls its placement.
@@ -3881,7 +3841,7 @@ class _ManagedWindowNode(QtCore.QObject):
             state == "fresh"
             or self._output_id is None
             or self.parent_uid is None
-            or self.manager._operations.graph.has_recipe(self.uid)
+            or self.graph.has_recipe(self.uid)
             or self.pending_workspace_payload is not None
         ):
             return state

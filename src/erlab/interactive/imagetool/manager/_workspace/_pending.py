@@ -1188,18 +1188,17 @@ class _PendingWorkspacePayloads:
                         _code_trust_entry_locator=entry_locator,
                     )
                 )
+                tool._check_manager_attachment(figure=node.parent_uid is None)
                 tool._set_source_auto_update(node.source_auto_update)
                 tool._set_source_state(node.source_state)
+                node.window = tool
                 if node.parent_uid is None:
-                    self._loader._require_workspace_root_tool_is_figure(tool)
-                    node.window = tool
                     if not tool._tool_display_name:
                         tool._tool_display_name = node.name
                     self._manager._configure_figure_tool(node, tool)
                     self._manager._figure_collection.sync(select_uid=None)
                 else:
                     parent = self._manager._node_for_target(node.parent_uid)
-                    node.window = tool
                     if not tool._tool_display_name:
                         tool._tool_display_name = parent.name
                     self._manager._tool_graph.add_child_reference(

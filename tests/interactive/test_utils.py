@@ -3280,7 +3280,7 @@ def test_better_axis_item_preserves_negative_axis_scale_si_prefix(qtbot) -> None
 def test_tool_window_reload_refresh_ignores_deleted_file_menu(qtbot) -> None:
     tool = erlab.interactive.utils.ToolWindow()
     qtbot.addWidget(tool)
-    tool._set_managed_source_reload(lambda: True, lambda: True)
+    tool._set_input_resolver(lambda: ({}, ()))
 
     menu = tool._tool_file_menu
     menu.deleteLater()
@@ -3288,7 +3288,7 @@ def test_tool_window_reload_refresh_ignores_deleted_file_menu(qtbot) -> None:
     QtWidgets.QApplication.processEvents()
     qtbot.wait_until(lambda: not qt_is_valid(menu), timeout=1000)
 
-    tool._set_managed_source_reload(None)
+    tool._set_input_resolver(None)
     assert not tool.reload_source_data()
 
 
@@ -3314,49 +3314,6 @@ def test_reload_unavailable_dialog_executes_information_message(
     assert result == int(QtWidgets.QDialog.DialogCode.Accepted)
     assert exec_calls
     assert exec_calls[0].informativeText() == "specific reason"
-
-
-def test_tool_window_reload_unavailable_reason_falls_back_after_callback_error(
-    qtbot,
-    monkeypatch,
-) -> None:
-    tool = erlab.interactive.utils.ToolWindow()
-    qtbot.addWidget(tool)
-    unavailable_reasons: list[str] = []
-    monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_show_reload_unavailable_dialog",
-        lambda _parent, reason: unavailable_reasons.append(reason),
-    )
-
-    checked = []
-
-    def unavailable():
-        checked.append(True)
-        return False
-
-    tool._set_managed_source_reload(lambda: True, unavailable, lambda: "custom reason")
-    assert not checked
-    tool._tool_file_menu.aboutToShow.emit()
-    assert checked == [True]
-    assert tool.reload_data_action.toolTip() == "custom reason"
-    assert tool.reload_data_action.isVisible()
-    assert tool.reload_data_action.isEnabled()
-    tool._set_managed_source_reload(lambda: True, lambda: False)
-    assert tool._source_reload_unavailable_reason()
-
-    def _raise_reason() -> str:
-        raise RuntimeError("boom")
-
-    tool._set_managed_source_reload(
-        lambda: True,
-        lambda: False,
-        _raise_reason,
-    )
-    assert not tool.reload_source_data()
-    assert unavailable_reasons
-    assert unavailable_reasons[-1]
-    assert unavailable_reasons[-1] == tool.reload_data_action.toolTip()
 
 
 def test_close_shortcut_reaches_child_line_edit(qtbot) -> None:

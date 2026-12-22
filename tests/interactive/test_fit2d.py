@@ -5918,12 +5918,12 @@ def _seed_param_plot_for_figure(
 class _FakeFigureManager:
     def __init__(
         self,
-        managed: Fit2DTool,
         *,
         figure_return: str | None = "figure",
         weighted_ftool_return: str | None = "weighted_ftool",
     ) -> None:
-        self._managed = managed
+        self.uid = "ftool"
+        self.manager = self
         self._figure_workflows = self
         self._tool_graph = self
         self.outputs: dict[str, str] = {}
@@ -5932,9 +5932,6 @@ class _FakeFigureManager:
         self.parameter_figure_calls: list[tuple[Fit2DTool, str]] = []
         self.weighted_ftool_calls: list[tuple[str, str]] = []
         self.remove_calls: list[str] = []
-
-    def _node_uid_from_window(self, widget) -> str | None:
-        return "ftool" if widget is self._managed else None
 
     def output_target(self, parent_uid: str, output_id: str) -> str | None:
         assert parent_uid == "ftool"
@@ -5968,10 +5965,8 @@ def test_fit2d_parameter_child_launches_match_named_output_data(
     sparse = win._param_plot_dataarray(param_name)
     np.testing.assert_array_equal(sparse.y, [0.0, 2.0])
 
-    manager = _FakeFigureManager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager()
+    win._set_managed_node(manager)
     opened = []
 
     def open_output(*, output_id, prompt_on_reuse=True):
@@ -6021,10 +6016,8 @@ def test_fit2d_param_plot_open_parameter_values_uses_managed_outputs(
 
     param_name = "p0_center"
     _seed_param_plot_for_figure(win, param_name, stderrs=(0.01, None, 0.03))
-    manager = _FakeFigureManager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager()
+    win._set_managed_node(manager)
     output_calls = []
 
     def target(param, output):
@@ -6063,7 +6056,6 @@ def test_fit2d_param_plot_open_parameter_values_requires_managed_context(
     assert isinstance(win, Fit2DTool)
 
     _seed_param_plot_for_figure(win, "p0_center")
-    monkeypatch.setattr(erlab.interactive.imagetool.manager, "_manager_instance", None)
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
         win.param_plot,
@@ -6089,10 +6081,8 @@ def test_fit2d_param_plot_open_parameter_values_does_not_launch_without_valid_st
 
     param_name = "p0_center"
     _seed_param_plot_for_figure(win, param_name, stderrs=(None, None, None))
-    manager = _FakeFigureManager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager()
+    win._set_managed_node(manager)
     output_calls: list[object] = []
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -6187,10 +6177,8 @@ def test_fit2d_param_plot_open_parameter_values_does_not_launch_on_output_failur
     assert isinstance(win, Fit2DTool)
 
     _seed_param_plot_for_figure(win, "p0_center")
-    manager = _FakeFigureManager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager()
+    win._set_managed_node(manager)
     output_calls: list[Fit2DTool.Output] = []
 
     def _target_stub(_param: str, output: Fit2DTool.Output) -> str | None:
@@ -6256,10 +6244,8 @@ def test_fit2d_param_plot_open_parameter_values_cleans_up_failed_launch(
 
     param_name = "p0_center"
     _seed_param_plot_for_figure(win, param_name)
-    manager = _FakeFigureManager(win, weighted_ftool_return=None)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager(weighted_ftool_return=None)
+    win._set_managed_node(manager)
     monkeypatch.setattr(
         win,
         "_parameter_output_target",
@@ -6289,7 +6275,6 @@ def test_fit2d_param_plot_add_to_figure_requires_manager(qtbot, monkeypatch) -> 
     monkeypatch.setattr(
         win, "_show_warning", lambda title, text: warnings.append((title, text))
     )
-    monkeypatch.setattr(erlab.interactive.imagetool.manager, "_manager_instance", None)
 
     win.param_plot._add_parameter_plot_to_figure()
 
@@ -6307,10 +6292,8 @@ def test_fit2d_param_plot_add_to_figure_uses_direct_source(
 
     param_name = "p0_center"
     _seed_param_plot_for_figure(win, param_name)
-    manager = _FakeFigureManager(win, figure_return=figure_return)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager(figure_return=figure_return)
+    win._set_managed_node(manager)
     output_calls: list[object] = []
     monkeypatch.setattr(
         win, "_parameter_output_target", lambda *args: output_calls.append(args)
@@ -6645,44 +6628,6 @@ def test_fit2d_param_plot_save_dataarray_as_hdf5_handles_write_error(
 
     assert len(critical_calls) == 1
     assert pg.PlotItem.lastFileDir == str(tmp_path / "previous")
-
-
-def test_fit2d_is_in_manager_false_when_no_manager(qtbot, monkeypatch) -> None:
-    data = _make_2d_data()
-    win = erlab.interactive.ftool(data, execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-
-    monkeypatch.setattr(erlab.interactive.imagetool.manager, "_manager_instance", None)
-    assert win._is_in_manager() is False
-
-
-def test_fit2d_is_in_manager_node_lookup(qtbot, monkeypatch) -> None:
-    data = _make_2d_data()
-    win = erlab.interactive.ftool(data, execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-
-    class _Manager:
-        def __init__(self, managed: object | None) -> None:
-            self._managed = managed
-
-        def _node_uid_from_window(self, widget) -> str | None:
-            if widget is self._managed:
-                return "y"
-            return None
-
-    manager = _Manager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
-    assert win._is_in_manager() is True
-
-    manager = _Manager(None)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
-    assert win._is_in_manager() is False
 
 
 def test_fit2d_show_dataarray_in_itool_non_widget_return(qtbot, monkeypatch) -> None:

@@ -2327,8 +2327,7 @@ class Fit2DTool(Fit1DTool):
         return target if isinstance(target, str) else None
 
     def _open_parameter_values_in_ftool(self) -> None:
-        manager, parent_uid = self._managed_output_imagetool_parent()
-        if manager is None or parent_uid is None:
+        if (node := self._managed_node) is None:
             self._show_warning(
                 "ImageTool Manager required",
                 "Open ftool in ImageTool Manager to fit parameter values.",
@@ -2339,6 +2338,7 @@ class Fit2DTool(Fit1DTool):
         if current is None:
             return
 
+        manager = node.manager
         param_name, _, _ = current
         targets = []
         created = []
@@ -2371,8 +2371,7 @@ class Fit2DTool(Fit1DTool):
         if current is None:
             return
 
-        manager, parent_uid = self._managed_output_imagetool_parent()
-        if manager is None or parent_uid is None:
+        if (node := self._managed_node) is None:
             self._show_warning(
                 "ImageTool Manager required",
                 "Open ftool in ImageTool Manager to add parameter plots to Figure "
@@ -2381,7 +2380,7 @@ class Fit2DTool(Fit1DTool):
             return
 
         param_name, _values, _stderr = current
-        manager._figure_workflows.add_fit_parameters_to_figure(
+        node.manager._figure_workflows.add_fit_parameters_to_figure(
             self, parameter=param_name
         )
 
@@ -3033,7 +3032,7 @@ class Fit2DTool(Fit1DTool):
             if end_idx < start_idx
             else range(start_idx, end_idx + 1, 1)
         )
-        if self._managed_calculation is not None:
+        if self._calculation_node is not None:
             self._row_fit = _RowFit(
                 self._result_ds_full.copy(),
                 self._params_full.copy(),
@@ -4253,9 +4252,8 @@ class Fit2DTool(Fit1DTool):
         self._flush_restore_work()
         if not self.has_figure_parameter_source():
             raise ValueError("Completed fits are required to plot fit parameters")
-        manager, uid = self._managed_output_imagetool_parent()
-        if manager is not None and uid is not None:
-            table, spec = manager._operations.preview_snapshot(manager._child_node(uid))
+        if (node := self._managed_node) is not None:
+            table, spec = node.manager._operations.preview_snapshot(node)
             use_graph = True
         else:
             use_graph = self._uses_parameter_graph()

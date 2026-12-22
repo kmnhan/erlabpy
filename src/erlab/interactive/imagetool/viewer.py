@@ -4628,7 +4628,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             widget._set_input_resolver(
                 _resolve_inputs, provenance_context=_source_provenance_context
             )
-            widget._set_managed_source_reload(widget._update_from_input_source)
             self.sigSourceDataReplaced.connect(widget.handle_input_sources_replaced)
 
         uid: str = str(uuid.uuid4())

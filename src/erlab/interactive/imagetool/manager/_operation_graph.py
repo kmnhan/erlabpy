@@ -241,7 +241,6 @@ class _ManagedOperations:
                     if node.tool_window is not None and self.graph.owns_inputs(
                         node.uid
                     ):
-                        node.bind_managed_calculation()
                         self._bind_graph_entry(node)
                     node._sync_input_readers()
             incoming.discard_workspace()

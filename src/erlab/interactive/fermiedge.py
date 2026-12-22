@@ -2798,7 +2798,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
     def _report_failed_fit(self, text: str) -> None:
         with self._history_suppressed():
             self.live_check.setChecked(False)
-            if self._managed_calculation is None:
+            if self._calculation_node is None:
                 self._result_ds = None
                 self._fit_signature_displayed = None
                 self.edc_fit.setData(x=[], y=[])

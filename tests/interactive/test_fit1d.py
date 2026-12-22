@@ -950,7 +950,6 @@ def test_fit1d_effective_normalization_replays_fit_source(
 def test_fit1d_add_to_standalone_figure(qtbot, monkeypatch) -> None:
     tool = erlab.interactive.ftool(_make_1d_data(), execute=False)
     qtbot.addWidget(tool)
-    monkeypatch.setattr(tool, "_managed_output_imagetool_parent", lambda: (None, None))
     tool._add_fit_to_figure()
     application = QtWidgets.QApplication.instance()
     assert not any(

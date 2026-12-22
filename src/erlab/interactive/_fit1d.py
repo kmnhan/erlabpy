@@ -126,8 +126,8 @@ class _ImportFitSetupDialog(QtWidgets.QDialog):
         self.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         self._target = target
         self._pending_setup_cache: tuple[str, object, _FitSetup] | None = None
-        manager, uid = target._managed_output_imagetool_parent()
-        self._manager: ImageToolManager | None = manager if uid is not None else None
+        node = target._managed_node
+        self._manager: ImageToolManager | None = None if node is None else node.manager
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetFixedSize)
         self._form = QtWidgets.QFormLayout()
@@ -4595,7 +4595,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         blob = self._serialized_fit_result_blob
         if blob is None:
             return None
-        if self._managed_calculation is None:
+        if self._calculation_node is None:
             blob = blob.copy()
         return xr.Dataset(
             {self._PERSISTED_FIT_RESULT_VAR: (self._PERSISTED_FIT_RESULT_DIM, blob)}
@@ -4690,7 +4690,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         normalized_entry = self._fit_result_code_trust_entry(normalized_blob)
 
         def apply_restored_result() -> None:
-            attached = self._managed_calculation
+            attached = self._calculation_node
             if attached is not None and not np.array_equal(normalized_blob, blob):
                 attached.graph.reencode_tool_report(
                     attached.uid,
@@ -4914,7 +4914,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._fit_cancel_requested = False
             try:
                 outcome = thread._outcome
-                if cancel_requested and self._managed_calculation is not None:
+                if cancel_requested and self._calculation_node is not None:
                     self._fit_cancelled()
                     return
                 action = self._fit_worker_completion_action(thread)
@@ -5648,9 +5648,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._flush_restore_work()
         if not self.has_figure_fit_source():
             return
-        manager, parent_uid = self._managed_output_imagetool_parent()
-        if manager is not None and parent_uid is not None:
-            manager._figure_workflows.add_fit_to_figure(self)
+        if (node := self._managed_node) is not None:
+            node.manager._figure_workflows.add_fit_to_figure(self)
             return
         from erlab.interactive._figurecomposer import (
             FigureComposerTool,

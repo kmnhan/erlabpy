@@ -3098,6 +3098,7 @@ class ImageToolManager(_ImageToolManagerBase):
         note: str | bytes | None = None,
     ) -> str:
         self._ensure_accepting_windows()
+        tool._check_manager_attachment(figure=True)
         node = _ManagedWindowNode(
             self,
             self._next_node_uid(uid),

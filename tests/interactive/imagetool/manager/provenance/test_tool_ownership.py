@@ -185,6 +185,7 @@ def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
         source = manager.add_imagetool(
             itool(data, manager=False, execute=False), show=False
         )
+        assert not tool._is_in_manager()
         editor = add_source_childtool(manager, tool, source, show=False)
         _calculate(tool, qtbot, monkeypatch)
         outputs = _OUTPUTS[cls]
@@ -332,10 +333,12 @@ def test_recorded_output_owns_calculation(
     cls = type(manager.get_childtool(editor))
     manager._node_for_target(editor).hide()
     accepted = graph.tool_result_revisions(editor)
+    report = graph.tool_report(editor)
     for key in accepted.values():
         assert not manager._provenance_revisions.has_data(key)
+        if report is not None:
+            assert graph.revision(key).checkpointed
     refresh = graph.plan_update(editor, command="refresh")
-    report = graph.tool_report(editor)
     for method in (
         "_graph_preview",
         "current_provenance_spec",
@@ -378,6 +381,9 @@ def test_recorded_output_owns_calculation(
         assert manager._node_for_target(editor).tool_window is None
 
         tool = manager.get_childtool(editor)
+        # The editor belongs to this workspace even without a default Manager.
+        redraw.setattr(erlab.interactive.imagetool.manager, "_manager_instance", None)
+        assert tool._is_in_manager()
         monkeypatch.setattr(tool, "_prompt_existing_output_imagetool", lambda: "update")
         for uid in results:
             output_id = manager._node_for_target(uid).output_id
@@ -1220,7 +1226,7 @@ def test_register_after_the_standalone_worker_finishes(
 
         with pytest.raises(ValueError, match="running"):
             manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
-        assert tool._managed_calculation is None
+        assert tool._calculation_node is None
 
         if isinstance(tool, Fit1DTool):
             while tool._fit_running_multi:
@@ -1300,7 +1306,7 @@ def test_admission_checks_actual_selection(
             issuer = tool._code_trust_capability_issuer
             with pytest.raises(ValueError, match="input"):
                 manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
-            assert tool._managed_calculation is None
+            assert tool._calculation_node is None
             assert tool._code_trust_capability_issuer is issuer
             assert not manager._node_for_target(0)._childtool_indices
             assert tool.script_inputs == (item,)
@@ -1312,6 +1318,10 @@ def test_admission_checks_actual_selection(
         monkeypatch.setattr(
             manager._lineage_controller, "_apply_provenance", reject_manager_selection
         )
+        # Figure registration cannot bypass the scan and selection checks.
+        with pytest.raises(ValueError, match="figure"):
+            manager.add_figuretool(tool, show=False)
+        assert not tool._is_in_manager()
         editor = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
         graph = manager._operations.graph
         # One editor cannot publish results for two independent graph entries.
