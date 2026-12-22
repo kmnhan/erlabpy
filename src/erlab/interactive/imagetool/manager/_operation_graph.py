@@ -587,27 +587,25 @@ class _ManagedOperations:
                         for slot, item in tool_operands(tracked, slots).items()
                     )
 
-            def capture(
-                array: xr.DataArray, alias: str | None = None
-            ) -> tuple[str, xr.DataArray]:
+            def result_id(alias: str | None) -> str:
+                # The host keeps names for display. The graph owns the numbers.
                 key = self.revisions.add(
-                    array,
                     source_owner_uid=node.uid,
                     graph_owned=True,
                     input_labels=labels,
                     output_alias=alias,
                 )
                 rollback.callback(self.revisions.discard_unpublished, key)
-                return key, self.revisions._captured_data(key)
+                return key
 
-            key, data = capture(preview.data, preview.output_alias)
+            key = result_id(preview.output_alias)
             for name, (array, step, alias) in preview.outputs.items():
-                outputs[name] = (*capture(array, alias), step if operations else None)
+                outputs[name] = (result_id(alias), array, step if operations else None)
             self.graph.adopt_tool_preview(
                 node.uid,
                 operations=operations,
                 execution=preview.settings,
-                preview=(key, data),
+                preview=(key, preview.data),
                 request=request,
                 on_commit=on_commit,
                 report=tool._calculation_report(),

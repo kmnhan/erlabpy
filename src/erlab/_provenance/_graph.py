@@ -1921,7 +1921,11 @@ class ProvenanceGraph:
             if data is None:
                 raise ValueError("The recorded tool input is missing")
             stored = _StoredRevision(
-                DataRevision(source_id, None, True), source_id, None, data, ()
+                DataRevision(source_id, None, True),
+                source_id,
+                None,
+                protected_data(data),
+                (),
             )
             staged[source_id] = stored
         return stored
@@ -2184,7 +2188,8 @@ class ProvenanceGraph:
             )
         else:
             applied, parents, retain = None, (), True
-        # Refresh of a view reads the accepted result, never the editor.
+        # A worker may reuse its buffers as soon as this call returns.
+        data = checkpoint_data(data)
         result = _StoredRevision(
             DataRevision(key, applied, retain),
             key,
@@ -2216,7 +2221,7 @@ class ProvenanceGraph:
                 DataRevision(output_key, producer, True),
                 output_key,
                 None,
-                array,
+                checkpoint_data(array),
                 result.parents,
             )
             additional.append((name, output_key))
@@ -3994,7 +3999,7 @@ class ProvenanceGraph:
             stored.report = report
         if report is None or set(report.data_vars) != set(entry.report_variables):
             raise ValueError("The accepted calculation is missing its fit report")
-        return report.copy(deep=False)
+        return self._capture_report(report)
 
     def tool_result_revisions(self, editor_id: str) -> dict[str | None, str]:
         """Return accepted arrays by output ID. None denotes the primary result."""

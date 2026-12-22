@@ -170,7 +170,7 @@ def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
         yield manager, editor, results
 
 
-def _check_export(manager, monkeypatch, uid, expected):
+def _copy_output(manager, monkeypatch, uid):
     inputs = {}
 
     def checkpoint(key, _reserved):
@@ -183,7 +183,11 @@ def _check_export(manager, monkeypatch, uid, expected):
     monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
     manager._set_metadata_node(manager._node_for_target(uid))
     manager._metadata_copy_full_action.trigger()
-    replay = _exec_generated_code(copied.pop(), inputs)
+    return copied.pop(), inputs
+
+
+def _check_export(manager, monkeypatch, uid, expected):
+    replay = _exec_generated_code(*_copy_output(manager, monkeypatch, uid))
     xr.testing.assert_allclose(replay[manager._operations.output_name(uid)], expected)
 
 
@@ -232,6 +236,12 @@ def test_recorded_output_owns_calculation(
         )
 
     cls = type(manager.get_childtool(editor))
+    manager._node_for_target(editor).hide()
+    accepted = graph.tool_result_revisions(editor)
+    for key in accepted.values():
+        assert not manager._provenance_revisions.has_data(key)
+    refresh = graph.plan_update(editor, command="refresh")
+    report = graph.tool_report(editor)
     for method in (
         "_graph_preview",
         "current_provenance_spec",
@@ -261,6 +271,18 @@ def test_recorded_output_owns_calculation(
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
+        # Opening the document must suffice to inspect and export all results.
+        restored = manager._operations.graph
+        assert manager._node_for_target(editor).tool_window is None
+        assert state() == before
+        assert restored.tracked_inputs(editor)
+        assert restored.tool_result_revisions(editor) == accepted
+        if report is not None:
+            xr.testing.assert_identical(restored.tool_report(editor), report)
+        assert restored.plan_update(editor, command="refresh") == refresh
+        exported = {uid: _copy_output(manager, monkeypatch, uid) for uid in results}
+        assert manager._node_for_target(editor).tool_window is None
+
         tool = manager.get_childtool(editor)
         monkeypatch.setattr(tool, "_prompt_existing_output_imagetool", lambda: "update")
         for uid in results:
@@ -284,9 +306,12 @@ def test_recorded_output_owns_calculation(
         manager.get_childtool(editor).hide()
         controller.saving._save_workspace_document(path)
     assert state() == before
+    # Running the copied Python can intentionally repeat the reference fit.
     for uid, expected in results.items():
-        _check_export(manager, monkeypatch, uid, expected)
-    assert state() == before
+        replay = _exec_generated_code(*exported[uid])
+        xr.testing.assert_allclose(
+            replay[manager._operations.output_name(uid)], expected
+        )
     if promote:
         manager._remove_childtool(editor, preflight=False)
         controller.saving._save_workspace_document(path)
@@ -2350,6 +2375,11 @@ def test_accept_fit_without_image_output(manager_context, qtbot, tmp_path, gold,
         xr.testing.assert_identical(graph.tool_report(editor), report)
         xr.testing.assert_allclose(graph.data(before), original)
         assert graph.plan_update(editor, command="refresh").entries == (editor,)
+        assert graph.tool_result_revisions(editor) == {None: before}
+        assert graph.tracked_inputs(editor)[0].revision_id != graph.current_revision(
+            source_uid
+        )
+        assert manager._node_for_target(editor).tool_window is None
         assert not manager._operations.update(editor)
         qtbot.wait_until(lambda: not graph.is_stale(editor), timeout=10000)
         restored = manager.get_childtool(editor)

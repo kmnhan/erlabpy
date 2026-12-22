@@ -636,8 +636,9 @@ class _WorkspaceLoader:
                 )
                 return graph.data(inputs[slot]) if slot in inputs else None
             key = graph.tool_result_revisions(owner.uid).get(output_id)
+            return graph.data(key) if key is not None else None
         store = self._manager._provenance_revisions
-        if key is None or not store.has_data(key):
+        if not store.has_data(key):
             return None
         return store.resolve_data(key)
 

@@ -491,9 +491,11 @@ class _ManagedWindowNode(QtCore.QObject):
                     provenance_spec,
                     replay_source_data=replay_source_data,
                 )
-            elif isinstance(window, ImageTool) and window.provenance_spec is not None:
+            elif isinstance(window, ImageTool) and window._provenance_spec is not None:
+                # Once the window is attached, its public history can already
+                # refer to this graph entry, for example during promotion.
                 self.set_detached_provenance(
-                    window.provenance_spec,
+                    window._provenance_spec,
                     replay_source_data=replay_source_data,
                 )
         finally:

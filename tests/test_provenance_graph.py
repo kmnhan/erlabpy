@@ -1619,7 +1619,8 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs(graph):
     graph.clear_tool_preview(
         "fit", tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),)
     )
-    report = xr.Dataset({"coefficients": ("row", [3.0])})
+    report = xr.Dataset({"coefficients": ("row", [3.0], {"fit": {"order": 1}})})
+    result = data * 3
 
     def accept(request, revision):
         graph.adopt_tool_preview(
@@ -1627,7 +1628,7 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs(graph):
             request=request,
             operations=(),
             execution=request.execution,
-            preview=(revision, data * 3),
+            preview=(revision, result),
             report=report,
             stale=False,
         )
@@ -1638,7 +1639,15 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs(graph):
     assert not graph.request_current(first)
     assert graph.entry("fit").auto
     report.coefficients.values[:] = 4
-    assert graph.tool_report("fit").coefficients.item() == 3
+    result.values[:] = 4
+    observed = graph.tool_report("fit").coefficients
+    assert observed.item() == 3
+    assert not observed.values.flags.writeable
+    observed.attrs["fit"]["order"] = 2
+    reread = graph.tool_report("fit").coefficients
+    assert reread.attrs["fit"]["order"] == 1
+    assert np.shares_memory(observed.values, reread.values)
+    assert graph.data("result").item() == 3
     request = graph.tool_request("fit", refresh=True)
     graph.set_display_operation("scan", RenameOperation(name="changed"))
     with pytest.raises(RuntimeError, match="inputs changed"):
