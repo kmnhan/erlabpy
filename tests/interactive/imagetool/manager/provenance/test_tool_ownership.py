@@ -784,7 +784,7 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("cls", [*_OUTPUTS, Fit1DTool, ResolutionTool])
 def test_reusing_the_original_buffer_cannot_change_a_calculation(
-    manager_context, anglemap, gold, cls
+    manager_context, anglemap, gold, cls, tmp_path
 ):
     if cls is KspaceTool:
         data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
@@ -809,8 +809,26 @@ def test_reusing_the_original_buffer_cannot_change_a_calculation(
         expected = graph.read_operand(operand)
         scan.values[:] *= 5
         scan.attrs["changed"] = True
-        actual = tool._calculation_inputs()["data"].transpose(*expected.dims)
-        xr.testing.assert_identical(actual, expected)
+
+        def check(editor):
+            current = manager.get_childtool(editor)
+            actual = current._calculation_inputs()["data"].transpose(*expected.dims)
+            xr.testing.assert_identical(actual, expected)
+            assert not actual.values.flags.writeable
+
+        check(uid)
+        duplicate = manager.duplicate_childtool(uid)
+        check(duplicate)
+        manager._node_for_target(uid).hide()
+        manager._node_for_target(duplicate).show()
+        controller = manager._workspace_controller
+        path = tmp_path / "inputs.itws"
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        check(uid)
+        check(duplicate)
 
 
 @pytest.mark.parametrize("mismatch", [True, False])
@@ -2123,6 +2141,11 @@ def test_save_from_update_listener_reopens(calculation, qtbot, tmp_path, monkeyp
     assert requested
     qtbot.wait_until(lambda: bool(finished), timeout=10000)
     assert finished == [True]
+    assert (
+        not manager.get_childtool(editor)
+        ._calculation_inputs()["data"]
+        .values.flags.writeable
+    )
     _wait_for_workspace_cleanup(qtbot, controller)
     expected = graph.data(graph.current_revision(output))
     assert controller.loading._load_workspace_file(

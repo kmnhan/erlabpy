@@ -1473,7 +1473,9 @@ class KspaceTool(KspaceToolGUI):
                 self._update_history_actions()
 
             undo.callback(restore)
-        self._install_scan(new_data.copy(deep=True), parsed_new_data, status)
+        self._install_scan(
+            new_data.copy(deep=self._input_owner is None), parsed_new_data, status
+        )
         return True
 
     def _install_scan(

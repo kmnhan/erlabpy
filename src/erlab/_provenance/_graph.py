@@ -407,6 +407,9 @@ def _step_inputs(step: _Action) -> tuple[Binding, ...]:
     return ()
 
 
+_NO_TOOL_RESULT = "The tool has no result. Run the calculation in the tool first"
+
+
 class _SupersededEvaluation(RuntimeError):
     """An observed entry changed before the result could be published."""
 
@@ -4867,6 +4870,10 @@ class ProvenanceGraph:
                 if self._generation != generation:
                     self._check_current(plan)
                 if plan.blocked:
+                    if any(
+                        self._entries[key].preview_unavailable for key in plan.blocked
+                    ):
+                        raise ValueError(_NO_TOOL_RESULT)
                     raise ValueError(
                         "Enable refitting or run the calculation in the tool"
                     )
@@ -5531,9 +5538,7 @@ class ProvenanceGraph:
                     and (entry := self._entries.get(binding.entry_id)) is not None
                     and entry.preview_unavailable
                 ):
-                    raise ValueError(
-                        "The tool has no result. Run the calculation in the tool first"
-                    )
+                    raise ValueError(_NO_TOOL_RESULT)
                 if (
                     isinstance(binding, Follow)
                     and binding.role == "source"
