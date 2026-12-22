@@ -137,6 +137,7 @@ data = generate_data_angles(shape=(101, 3, 101)).qsel(beta=0.0)
 window = scaletool(data)
 ```
 
+(interactive-tool-state-notifications)=
 ## State notifications
 
 Use the narrowest notification that describes the change.
@@ -147,7 +148,7 @@ Use the narrowest notification that describes the change.
 | A saved setting changes without an undo step | Emit {attr}`sigStateChanged <erlab.interactive.utils.ToolWindow.sigStateChanged>`. |
 | Only {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>` or {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` changes | Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>`. |
 | A callback tool accepts new data | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
-| A tool accepts or discards a graph result | Use `_install_calculation(request)`. See [Calculation ownership](#calculation-ownership). |
+| A tool accepts or discards a graph result | Use `_install_calculation(request)`. See {ref}`interactive-tool-accepted-results`. |
 | A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, edit)` when the control changes. |
 
 {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
@@ -254,7 +255,7 @@ These properties are optional:
   summary for the Details view.
 
 Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>` when
-either value changes. For data changes, see [State notifications](#state-notifications).
+either value changes. For data changes, see {ref}`interactive-tool-state-notifications`.
 
 ## Figure Composer sources
 
