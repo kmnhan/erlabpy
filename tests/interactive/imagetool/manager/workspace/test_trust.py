@@ -1255,8 +1255,8 @@ def test_workspace_manifest_includes_serialized_fit_callables(qtbot) -> None:
     params["intercept"].expr = "2 * slope"
     tool = Fit1DTool(data, model=model, params=params)
     qtbot.addWidget(tool)
-    tool._serialized_fit_result_blob = np.arange(8, dtype=np.uint8)
-    tool._pending_persisted_fit_is_current = False
+    assert tool._run_fit()
+    qtbot.wait_until(lambda: tool._fit_thread is None)
     saved = tool.to_dataset()
     manifest = workspace_code_trust_manifest(
         _workspace_manifest_from_attrs(saved.attrs, kind="tool", path="tools/0")
@@ -2616,16 +2616,20 @@ def test_signed_workspace_materializes_unchanged_fit_payload(
 
     reset_saved_code_trust(domain="erlab.workspace")
     workspace_path = tmp_path / "signed-fit-payload.itws"
-    data = xr.DataArray(np.arange(5.0), dims="x", name="data")
+    x = np.arange(5.0)
+    data = xr.DataArray(1.0 + 2.0 * x, coords={"x": x}, name="data")
 
     with manager_context() as manager:
         manager.add_imagetool(ImageTool(data), show=False)
-        fit_tool = Fit1DTool(data)
-        qtbot.addWidget(fit_tool)
-        fit_tool._serialized_fit_result_blob = np.arange(8, dtype=np.uint8)
-        fit_tool._pending_persisted_fit_is_current = False
+        # A user-defined model makes the saved result subject to code review.
+        fit_tool = Fit1DTool(
+            data, model=lmfit.Model(lambda x, slope=1.0: 1.0 + slope * x)
+        )
         fit_uid = add_source_childtool(manager, fit_tool, 0, show=False)
-        fit_tool.hide()
+        assert fit_tool._run_fit()
+        qtbot.wait_until(lambda: fit_tool._fit_thread is None)
+        report = manager._operations.graph.tool_report(fit_uid)
+        assert report is not None
 
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
         assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
@@ -2634,6 +2638,9 @@ def test_signed_workspace_materializes_unchanged_fit_payload(
         assert _load_workspace(manager, workspace_path)
         signed = manager._workspace_state.code_trust
         assert _trust_uses_saved_signature(signed)
+        assert any(
+            e.feature == "erlab.fit.serialized-result" for e in signed.manifest.entries
+        )
         node = manager._child_node(fit_uid)
         assert node.pending_workspace_tool_payload is not None
 
@@ -2642,6 +2649,9 @@ def test_signed_workspace_materializes_unchanged_fit_payload(
         assert manager._workspace_state.code_trust == signed
         assert node.tool_window is not None
         assert node.tool_window._document_trust == signed
+        xr.testing.assert_identical(
+            manager._operations.graph.tool_report(fit_uid), report
+        )
 
 
 @pytest.mark.parametrize("hidden", [False, True], ids=["open", "pending"])
