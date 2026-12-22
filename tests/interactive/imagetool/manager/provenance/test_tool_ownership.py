@@ -2601,6 +2601,27 @@ def test_managed_result_is_a_view(calculation):
 
 
 @pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
+def test_gold_model_access_cannot_change_the_accepted_fit(calculation):
+    manager, editor, _ = calculation
+    tool = manager.get_childtool(editor)
+    polynomial = tool.result
+    expected = polynomial.modelfit_coefficients.copy(deep=True)
+    polynomial.modelfit_coefficients.values[:] += 1
+    xr.testing.assert_identical(tool.result.modelfit_coefficients, expected)
+
+    tool.params_tab.setCurrentIndex(1)
+    graph = manager._operations.graph
+    model = graph.data(graph.current_revision(editor))
+    expected_edge = tool.edge.copy(deep=True)
+    spline = tool.edge_func
+    spline.c[:] += 1
+    tool.result.c[:] += 2
+    xr.testing.assert_identical(tool._graph_preview().data, model)
+    xr.testing.assert_identical(tool.edge, expected_edge)
+    np.testing.assert_allclose(tool.result(tool.data.alpha.values), expected_edge)
+
+
+@pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
 def test_only_the_requested_worker_can_replace_the_edge_fit(calculation):
     manager, editor, _ = calculation
     tool = manager.get_childtool(editor)

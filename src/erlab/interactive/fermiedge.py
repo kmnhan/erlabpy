@@ -1,6 +1,7 @@
 __all__ = ["goldtool", "restool"]
 
 import contextlib
+import copy
 import dataclasses
 import enum
 import importlib.resources
@@ -1540,6 +1541,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             else:
                 with self._fit_settings.scope():
                     self._result = self._fit_model(self._accepted_fit)
+        if self._input_owner is not None:
+            return copy.deepcopy(self._result)
         return self._result
 
     @result.setter
@@ -1553,7 +1556,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         """Return the fitted edge as a function of angle."""
         model = self._accepted_model()
         if model.attrs["gold_edge_model"] == "spline":
-            return erlab.analysis.gold._spline_from_model(model)
+            # BSpline retains the buffers supplied for its coefficients and knots.
+            return erlab.analysis.gold._spline_from_model(model.copy(deep=True))
         return np.polynomial.Polynomial(model.values)
 
     @property
@@ -1753,10 +1757,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     @QtCore.Slot()
     def _save_poly_fit(self) -> None:
         """Save the polynomial fit to a file."""
-        if self.result is None:
+        result = self.result
+        if result is None:
             raise ValueError("No fit result available. Please perform a fit first.")
 
-        erlab.interactive.utils.save_fit_ui(self.result, parent=self)
+        erlab.interactive.utils.save_fit_ui(result, parent=self)
 
     @QtCore.Slot()
     def open_itool(self) -> None:
