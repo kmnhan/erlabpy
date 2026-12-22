@@ -816,6 +816,13 @@ def test_reusing_the_original_buffer_cannot_change_a_calculation(
             xr.testing.assert_identical(actual, expected)
             assert not actual.values.flags.writeable
 
+            # Replacing a DataArray's storage bypasses NumPy's write flag.
+            exposed = current.tool_data
+            previous = exposed.copy(deep=True)
+            exposed.data = exposed.values * 5
+            exposed.attrs["changed"] = True
+            xr.testing.assert_identical(current.tool_data, previous)
+
         check(uid)
         duplicate = manager.duplicate_childtool(uid)
         check(duplicate)
@@ -2010,6 +2017,9 @@ def test_gold_correction_owns_the_sample_binding(
         editor = manager.add_childtool(
             tool, script_inputs={"data": 0, "data_corr": 1}, show=False
         )
+        exposed = tool.data_corr
+        exposed.data = exposed.values * 2
+        xr.testing.assert_equal(tool.data_corr, sample)
         monkeypatch.setattr(
             GoldTool,
             "_graph_output_inputs",
@@ -2093,6 +2103,12 @@ def test_direct_update_cannot_replace_managed_data(calculation, monkeypatch):
         tool._apply_inputs(inputs, tool.script_inputs)
     xr.testing.assert_identical(data, tool.tool_data)
     assert graph.entry(editor) == initial
+    if isinstance(tool, DerivativeTool):
+        tool.data.data = data.values * 5
+        tool.update_preprocess()
+    if isinstance(tool, KspaceTool):
+        tool.data.data = data.values * 5
+        tool.update()
     for uid, expected in results.items():
         assert manager._operations.update(uid)
         xr.testing.assert_allclose(graph.data(graph.current_revision(uid)), expected)

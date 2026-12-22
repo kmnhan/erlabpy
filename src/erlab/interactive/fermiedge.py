@@ -417,7 +417,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 None, "data_corr", func=GoldTool.__init__, fallback="data_corr"
             )
 
-        self.data_corr = data_corr
+        self._data_corr = data_corr
         self.hists: pg.HistogramLUTItem
         self.axes: list[pg.PlotItem]
         self.images: list[erlab.interactive.utils.xImageItem]
@@ -427,15 +427,15 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.axes[2].setVisible(False)
         self.hists[2].setVisible(False)
 
-        temp = self.data.qinfo.get_value("sample_temp")
+        temp = self._data.qinfo.get_value("sample_temp")
         if temp is None:
             temp = 30.0
         temp = float(temp)
 
         x_decimals = erlab.utils.array.effective_decimals(
-            self.data[self._along_dim].values
+            self._data[self._along_dim].values
         )
-        y_decimals = erlab.utils.array.effective_decimals(self.data.eV.values)
+        y_decimals = erlab.utils.array.effective_decimals(self._data.eV.values)
 
         self.params_roi = erlab.interactive.utils.ROIControls(
             self.aw.add_roi(0),
@@ -653,13 +653,14 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.sigAbortFitting.connect(self._abort_fit_task)
 
         # Resize roi to data bounds
-        eV_span = self.data.eV.values[-1] - self.data.eV.values[0]
+        eV_span = self._data.eV.values[-1] - self._data.eV.values[0]
         ang_span = (
-            self.data[self._along_dim].values[-1] - self.data[self._along_dim].values[0]
+            self._data[self._along_dim].values[-1]
+            - self._data[self._along_dim].values[0]
         )
-        x1 = self.data[self._along_dim].values.mean() + ang_span * 0.45
-        x0 = self.data[self._along_dim].values.mean() - ang_span * 0.45
-        y1 = self.data.eV.values[-1] - eV_span * 0.015
+        x1 = self._data[self._along_dim].values.mean() + ang_span * 0.45
+        x0 = self._data[self._along_dim].values.mean() - ang_span * 0.45
+        y1 = self._data.eV.values[-1] - eV_span * 0.015
         y0 = y1 - eV_span * 0.3
         self.params_roi.modify_roi(x0, y0, x1, y1)
 
@@ -783,9 +784,14 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        if self.data.dims == self._input_dims:
-            return self.data
-        return self.data.transpose(*self._input_dims)
+        data = self.data
+        if data.dims == self._input_dims:
+            return data
+        return data.transpose(*self._input_dims)
+
+    @property
+    def data_corr(self) -> xr.DataArray | None:
+        return None if self._data_corr is None else self._input_view(self._data_corr)
 
     @property
     def preview_imageitem(self) -> pg.ImageItem:
@@ -1102,22 +1108,22 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
         items = super()._persistence_data_items()
-        if self.data_corr is None:
+        if self._data_corr is None:
             return items
-        return {**items, "data_corr": self.data_corr}
+        return {**items, "data_corr": self._data_corr}
 
     def _restore_persistence_data_items(
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
     ) -> None:
         del ds
         if "data_corr" in data_items:
-            self.data_corr = self.validate_update_inputs(
+            self._data_corr = self.validate_update_inputs(
                 {"data": self.tool_data, "data_corr": data_items["data_corr"]}
             )["data_corr"]
             self._argnames["data_corr"] = "data_corr"
 
     def _ensure_serializable_state(self) -> None:
-        if self.data_corr is not None and not any(
+        if self._data_corr is not None and not any(
             item.name == "data_corr" for item in self.script_inputs
         ):
             raise ValueError(
@@ -1169,20 +1175,18 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         with self._history_suppressed():
             self._clear_edge_fit_results()
             self._input_dims = request.data.dims
-            self.data = (
-                request.data if request.data.dims[0] == "eV" else request.data.copy().T
-            )
-            self._along_dim = str(self.data.dims[1])
-            self.aw.set_input(self.data)
+            self._data = request.data.transpose("eV", ...)
+            self._along_dim = str(self._data.dims[1])
+            self.aw.set_input(self._data)
             self.aw.axes[0].autoRange()
 
             roi_rect = self.aw.axes[0].getViewBox().itemBoundingRect(self.aw.images[0])
             self.params_roi.roi.maxBounds = roi_rect
             self.params_roi._x_decimals = erlab.utils.array.effective_decimals(
-                self.data[self._along_dim].values
+                self._data[self._along_dim].values
             )
             self.params_roi._y_decimals = erlab.utils.array.effective_decimals(
-                self.data.eV.values
+                self._data.eV.values
             )
             xm, ym, xM, yM = self.params_roi.max_bounds
             for name in ("x0", "x1"):
@@ -1232,24 +1236,24 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         return True
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-        self.data = inputs["data"].transpose("eV", self._along_dim)
+        self._data = inputs["data"].transpose("eV", self._along_dim)
         if "data_corr" in inputs:
-            self.data_corr = inputs["data_corr"]
+            self._data_corr = inputs["data_corr"]
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         request = self._make_update_request(inputs["data"])
         if self._source_refreshing:
             previous = dataclasses.replace(request, data=self.tool_data, refit=False)
-            target, status = self.data_corr, self.tool_status
+            target, status = self._data_corr, self.tool_status
 
             def restore() -> None:
-                self.data_corr = target
+                self._data_corr = target
                 self._apply_update_request(previous)
                 self.tool_status = status
 
             self._retain_before_input_change(status, restore)
         if "data_corr" in inputs:
-            self.data_corr = inputs["data_corr"]
+            self._data_corr = inputs["data_corr"]
             self._argnames["data_corr"] = "data_corr"
         return self._apply_update_request(request)
 
@@ -1293,9 +1297,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def roi_limits_ordered(self) -> tuple[float, float, float, float]:
         """Returns the ordered ROI limits respecting data coordinate directions."""
         x0, y0, x1, y1 = self.params_roi.roi_limits
-        if self.data[self._along_dim][-1] < self.data[self._along_dim][0]:
+        if self._data[self._along_dim][-1] < self._data[self._along_dim][0]:
             x0, x1 = x1, x0
-        if self.data.eV[-1] < self.data.eV[0]:
+        if self._data.eV[-1] < self._data.eV[0]:
             y0, y1 = y1, y0
         return x0, y0, x1, y1
 
@@ -1308,13 +1312,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         x0, y0, x1, y1 = self.roi_limits_ordered
         params = self.params_edge.values
         selected_along = (
-            self.data[self._along_dim]
+            self._data[self._along_dim]
             .coarsen({self._along_dim: int(params["Bin x"])}, boundary="trim")
             .mean()
             .sel({self._along_dim: slice(x0, x1)})
         )
         selected_eV = (
-            self.data.eV.coarsen(eV=int(params["Bin y"]), boundary="trim")
+            self._data.eV.coarsen(eV=int(params["Bin y"]), boundary="trim")
             .mean()
             .sel(eV=slice(y0, y1))
         )
@@ -1328,7 +1332,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._abort_fit_task()
         request = self._calculation_request()
         task = EdgeFitTask(
-            self.data,
+            self._data,
             self._along_dim,
             x0,
             y0,
@@ -1368,7 +1372,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         ):
             return False
         if (
-            task.source is not self.data
+            task.source is not self._data
             or (task.request is None and task.inputs != self.active_script_inputs)
             or not self._request_current(task.request)
         ):
@@ -1614,7 +1618,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._last_shift_coords = params["Shift coords"]
 
         for i in range(2):
-            xval = self.data[self._along_dim].values
+            xval = self._data[self._along_dim].values
             if i == 1 and params["Residuals"]:
                 yval = np.zeros_like(xval)
             else:
@@ -1637,9 +1641,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             corrected = self.corrected
             if corrected.ndim > 2:
                 corrected = corrected.mean(
-                    [dim for dim in corrected.dims if dim not in self.data.dims]
+                    [dim for dim in corrected.dims if dim not in self._data.dims]
                 )
-            self.aw.images[-1].setDataArray(corrected.transpose(*self.data.dims))
+            self.aw.images[-1].setDataArray(corrected.transpose(*self._data.dims))
         self.aw.axes[2].setVisible(params["Corrected"])
         self.aw.hists[2].setVisible(params["Corrected"])
         # Restoring saved centers only rebuilds the plot of the accepted fit.
@@ -1688,16 +1692,16 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     def _graph_output_inputs(self, output_id: str) -> Mapping[str, str]:
         self._image_output_definition(output_id)
-        if output_id == self.Output.CORRECTED and self.data_corr is not None:
+        if output_id == self.Output.CORRECTED and self._data_corr is not None:
             return {"target": "data_corr"}
         return {"target": self.primary_input or "data"}
 
     @property
     def corrected(self) -> xr.DataArray:
-        target = self.tool_data if self.data_corr is None else self.data_corr
+        target = self.tool_data if self._data_corr is None else self._data_corr
         attached = self._managed_calculation
         if (
-            self.data_corr is not None
+            self._data_corr is not None
             and attached is not None
             and attached.uid in attached.graph
         ):
@@ -1781,7 +1785,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 if any(item.name == "data_corr" for item in self.script_inputs)
                 else self._argnames["data_corr"]
             )
-            if self.data_corr is not None
+            if self._data_corr is not None
             else input_name or self._argnames["data"]
         )
         return erlab.interactive.utils.generate_code(
@@ -1815,7 +1819,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     ) -> str:
         del primary_input, data
         return self._copy_label(
-            self._current_fit_mode(), include_corrected=self.data_corr is not None
+            self._current_fit_mode(), include_corrected=self._data_corr is not None
         )
 
     def _current_mode_copy_assign(
@@ -1825,7 +1829,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         data: xr.DataArray | None = None,
     ) -> str:
         del primary_input, data
-        return "corrected" if self.data_corr is not None else "model_result"
+        return "corrected" if self._data_corr is not None else "model_result"
 
     def _current_mode_corrected_label(
         self,
@@ -1853,7 +1857,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         data: xr.DataArray | None = None,
     ) -> str:
         del data
-        if self.data_corr is not None:
+        if self._data_corr is not None:
             return self._corrected_expression(
                 self._current_fit_mode(),
                 input_name=primary_input,
@@ -1870,7 +1874,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         data: xr.DataArray | None = None,
     ) -> str:
         del data
-        if self.data_corr is None:
+        if self._data_corr is None:
             return ""
         return "model_result = " + self._fit_expression(
             self._current_fit_mode(),
@@ -2184,7 +2188,9 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self.data
+        return self._input_view(self._data)
+
+    data = tool_data
 
     _sigTriggerFit = QtCore.Signal()
 
@@ -2209,7 +2215,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
         if data.dims.index("eV") != 1:
             data = data.T
-        self.data = data
+        self._data = data
 
         self.y_dim: str = str(data.dims[0])
 
@@ -2251,7 +2257,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         self.plot1.setXLink(self.plot0)
 
         self.image = erlab.interactive.utils.xImageItem(axisOrder="row-major")
-        self.image.setDataArray(self.data)
+        self.image.setDataArray(self._data)
         self.plot0.addItem(self.image)
 
         edc_color = pg.mkColor(
@@ -2314,7 +2320,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         if data.dims.index("eV") != 1:
             data = data.T
 
-        self.data = data
+        self._data = data
         self.y_dim = str(data.dims[0])
 
         x_coords = data["eV"].values
@@ -2345,7 +2351,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         self.center_spin.setDecimals(self._x_decimals + 1)
         self.center_spin.setSingleStep(10 ** -(self._x_decimals - 1))
 
-        self.image.setDataArray(self.data, update_labels=True)
+        self.image.setDataArray(self._data, update_labels=True)
         self.plot0.autoRange()
         self.x_region.setBounds(self._x_range)
         self.y_region.setBounds(self._y_range)
@@ -2378,7 +2384,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
     def x_range(self) -> tuple[float, float]:
         """Currently selected x range (eV) for the fit."""
         x0, x1 = self._x_range_ui
-        if self.data.eV[-1] < self.data.eV[0]:
+        if self._data.eV[-1] < self._data.eV[0]:
             x0, x1 = x1, x0
         return x0, x1
 
@@ -2386,7 +2392,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
     def y_range(self) -> tuple[float, float]:
         """Currently selected y range to average EDCs."""
         y0, y1 = self._y_range_ui
-        if self.data[self.y_dim][-1] < self.data[self.y_dim][0]:
+        if self._data[self.y_dim][-1] < self._data[self.y_dim][0]:
             y0, y1 = y1, y0
         return y0, y1
 
@@ -2478,7 +2484,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             self.edc_fit.setData(x=curve["eV"].values, y=curve.values)
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-        self.data = inputs["data"]
+        self._data = inputs["data"]
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         status = self.tool_status
@@ -2493,7 +2499,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             self._reset_history_stack()
 
         if self._source_refreshing:
-            data, result, settings = self.data, self._result_ds, self._result_settings
+            data, result, settings = self._data, self._result_ds, self._result_settings
 
             def restore() -> None:
                 install(data, status)
@@ -2530,7 +2536,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
     def _update_edc(self) -> None:
         """Calculate averaged EDC and update the plot."""
         with xr.set_options(keep_attrs=True):
-            self.averaged_edc = self.data.sel({self.y_dim: slice(*self.y_range)}).mean(
+            self.averaged_edc = self._data.sel({self.y_dim: slice(*self.y_range)}).mean(
                 self.y_dim
             )
         self.edc_curve.setData(

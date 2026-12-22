@@ -1436,7 +1436,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._data
+        return self._input_view(self._data)
 
     @property
     def uncertainty(self) -> xr.DataArray | None:

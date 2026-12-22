@@ -488,7 +488,7 @@ class Fit2DTool(Fit1DTool):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._data_full
+        return self._input_view(self._data_full)
 
     @property
     def uncertainty(self) -> xr.DataArray | None:

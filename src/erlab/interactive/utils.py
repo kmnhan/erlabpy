@@ -5075,6 +5075,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             "Subclasses of ToolWindow must implement the tool_data property."
         )
 
+    def _input_view(self, data: xr.DataArray) -> xr.DataArray:
+        """Keep mutable xarray wrappers out of the public managed input view."""
+        if self._input_owner is None:
+            return data
+        from erlab._provenance._checkpoint import protected_data
+
+        return protected_data(data)
+
     @property
     def _input_owner(self) -> _ManagedCalculation | None:
         attached = self._managed_calculation
@@ -7577,6 +7585,16 @@ class AnalysisWindow(ToolWindow):
     The constructor creates a QApplication when one does not exist.
     """
 
+    @property
+    def data(self) -> xr.DataArray:
+        return self._input_view(self._data)
+
+    @data.setter
+    def data(self, data: xr.DataArray) -> None:
+        if self._input_owner is not None:
+            raise RuntimeError("Cannot replace a managed input")
+        self._data = data
+
     def __init__(
         self,
         data,
@@ -7596,9 +7614,9 @@ class AnalysisWindow(ToolWindow):
 
         super().__init__()
 
-        self.data = parse_data(data)
+        self._data = parse_data(data)
         if title is None:
-            title = self.data.name
+            title = self._data.name
         self.setWindowTitle("" if title is None else str(title))
 
         self._main = QtWidgets.QWidget(self)

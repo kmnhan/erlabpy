@@ -432,7 +432,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._data
+        return self._input_view(self._data)
 
     @property
     def preview_imageitem(self) -> pg.ImageItem:

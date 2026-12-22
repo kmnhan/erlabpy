@@ -226,7 +226,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self.data
+        return self._input_view(self._data)
+
+    data = tool_data
 
     def __init__(self, data: xr.DataArray, *, data_name: str | None = None) -> None:
         self.data_name = erlab.interactive.utils._tool_window_argname(
@@ -243,8 +245,8 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
         self._pause_update = False  # To temporarily pause updates during state changes
 
-        self.data = self.validate_update_inputs({"data": data})["data"]
-        self.data_has_nan = bool(self.data.isnull().any())
+        self._data = self.validate_update_inputs({"data": data})["data"]
+        self.data_has_nan = bool(self._data.isnull().any())
         if self.data_has_nan and not self._dataset_restore_in_progress:
             self.show()
             QtWidgets.QMessageBox.warning(
@@ -252,13 +254,13 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
                 "Warning",
                 "Input DataArray contains NaN values. These will be filled with zeros.",
             )
-        self._result: xr.DataArray = self.data
-        self._processed_data: xr.DataArray = self.data
+        self._result: xr.DataArray = self._data
+        self._processed_data: xr.DataArray = self._data
         self._result_settings = ExecutionSettings.capture()
         self._result_operations: tuple[ToolProvenanceOperation, ...] = ()
 
-        self.xdim: Hashable = self.data.dims[1]
-        self.ydim: Hashable = self.data.dims[0]
+        self.xdim: Hashable = self._data.dims[1]
+        self.ydim: Hashable = self._data.dims[0]
 
         self.reset_smooth()
         self.reset_interp()
@@ -334,8 +336,8 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     @QtCore.Slot()
     def reset_interp(self) -> None:
-        self.nx_spin.setValue(self.data.sizes[self.xdim])
-        self.ny_spin.setValue(self.data.sizes[self.ydim])
+        self.nx_spin.setValue(self._data.sizes[self.xdim])
+        self.ny_spin.setValue(self._data.sizes[self.ydim])
 
     @QtCore.Slot()
     def refresh_smooth_mode(self) -> None:
@@ -350,7 +352,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def smooth_args(self) -> dict[Hashable, float]:
-        return self._smooth_args(self.data)
+        return self._smooth_args(self._data)
 
     def _smooth_args(self, data: xr.DataArray) -> dict[Hashable, float]:
         ydim, xdim = data.dims
@@ -484,7 +486,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self._install_calculation(request) as undo,
         ):
             preview = self._calculate_preview(
-                self.data, self.data_has_nan, preprocess=self._preprocess_changed
+                self._data, self.data_has_nan, preprocess=self._preprocess_changed
             )
             if request is not None:
                 undo.callback(self._undo_preview_installation())
@@ -523,9 +525,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         self._result_settings = preview.settings
         self._result_operations = preview.operations
         if preprocess:
-            self.data = preview.data
+            self._data = preview.data
             self.data_has_nan = preview.has_nan
-            self.ydim, self.xdim = self.data.dims
+            self.ydim, self.xdim = self._data.dims
             derivative = typing.cast("ImageDerivativeOperation", preview.operations[-1])
             self._restore_derivative_axis(derivative.kwargs)
             self._processed_data = preview.processed
@@ -542,9 +544,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self._itool = tool
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-        self.data = inputs["data"]
+        self._data = inputs["data"]
         if len(self._result_operations) <= 1:
-            self._processed_data = self.data
+            self._processed_data = self._data
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._replace_preview(self._calculate_preview(inputs["data"]))
@@ -577,7 +579,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     def _undo_preview_installation(self) -> Callable[[], None]:
         # Reading the public properties would compute a deferred preview.
         previous = _DerivativePreview(
-            self.data,
+            self._data,
             self.data_has_nan,
             self._processed_data,
             self._result,
@@ -600,9 +602,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         pending = self._history_write_pending
 
         def restore() -> None:
-            self.data = previous.data
+            self._data = previous.data
             self.data_has_nan = previous.has_nan
-            self.ydim, self.xdim = self.data.dims
+            self.ydim, self.xdim = self._data.dims
             self._restore_derivative_axis(axis)
             self._processed_data = previous.processed
             self._result = previous.result
@@ -702,7 +704,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         del primary_input, data
         # The Manager can inspect metadata before the first preview is restored.
         return self._result_operations or (
-            *self._preprocess_operations(self.data, self.data_has_nan),
+            *self._preprocess_operations(self._data, self.data_has_nan),
             self._derivative_operation(),
         )
 
