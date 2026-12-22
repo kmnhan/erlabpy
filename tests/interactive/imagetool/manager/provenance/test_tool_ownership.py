@@ -2072,6 +2072,65 @@ def _curve_tool(cls, gold):
     return tool, scan
 
 
+def _reject_input_change(manager, editor, monkeypatch):
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    if not isinstance(tool, (MeshTool, DenoiseTool)):
+        tool.refit_on_source_update_check.setChecked(False)
+    source = manager._node_for_target(0)
+    data = tool.tool_data.copy(deep=True)
+    previous = tool._graph_preview()
+    entry = graph.entry(editor)
+    report = graph.tool_report(editor)
+    source.slicer_area.replace_source_data(source.current_public_data() * 2)
+    manager._workspace_controller._drain_workspace_deferred_events()
+
+    def reject(*args, **kwargs):
+        raise ValueError("Rejected input")
+
+    monkeypatch.setattr(graph, "clear_tool_preview", reject)
+    with pytest.raises(ValueError, match="Rejected input"):
+        graph.refresh(editor)
+    assert graph.entry(editor) == entry
+    assert graph.is_stale(editor)
+    xr.testing.assert_identical(tool.tool_data, data)
+    if previous is not None:
+        xr.testing.assert_identical(tool._graph_preview().data, previous.data)
+    if report is not None:
+        xr.testing.assert_identical(tool._calculation_report(), report)
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool, MeshTool], indirect=True)
+def test_rejected_input_keeps_result_without_refit(calculation, monkeypatch):
+    manager, editor, _ = calculation
+    _reject_input_change(manager, editor, monkeypatch)
+
+
+def test_rejected_input_keeps_scan_before_denoising(manager_context, monkeypatch):
+    scan = xr.DataArray(
+        np.arange(30.0).reshape(5, 6),
+        coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        editor = add_source_childtool(manager, DenoiseTool(scan), 0, show=False)
+        _reject_input_change(manager, editor, monkeypatch)
+
+
+@pytest.mark.parametrize("cls", [Fit1DTool, ResolutionTool])
+def test_rejected_input_keeps_curve_without_refit(
+    manager_context, qtbot, monkeypatch, gold, cls
+):
+    tool, scan = _curve_tool(cls, gold)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        editor = add_source_childtool(manager, tool, 0, show=False)
+        assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        _reject_input_change(manager, editor, monkeypatch)
+
+
 @pytest.mark.parametrize("cls", [Fit1DTool, ResolutionTool])
 def test_rejected_fit_keeps_accepted_curve(
     manager_context, qtbot, monkeypatch, gold, cls

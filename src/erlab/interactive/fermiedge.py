@@ -1222,7 +1222,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         request = self._make_update_request(inputs["data"])
-        if self._source_refreshing and request.had_fit and request.refit:
+        if self._source_refreshing:
             previous = dataclasses.replace(request, data=self.tool_data, refit=False)
             target, status = self.data_corr, self.tool_status
 
@@ -1231,7 +1231,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 self._apply_update_request(previous)
                 self.tool_status = status
 
-            self._retain_before_refit(status, restore)
+            self._retain_before_input_change(status, restore)
         if "data_corr" in inputs:
             self.data_corr = inputs["data_corr"]
             self._argnames["data_corr"] = "data_corr"
@@ -2483,7 +2483,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
                 self._update_edc()
             self._reset_history_stack()
 
-        if self._source_refreshing and refit:
+        if self._source_refreshing:
             data, result, settings = self.data, self._result_ds, self._result_settings
 
             def restore() -> None:
@@ -2492,7 +2492,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
                 self._result_settings = settings
                 self._restore_fit_curve()
 
-            self._retain_before_refit(status, restore)
+            self._retain_before_input_change(status, restore)
         install(
             inputs["data"],
             status.model_copy(

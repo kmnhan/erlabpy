@@ -4590,8 +4590,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
         blob = self._fit_result_blob_for_persistence()
         pending = self._pending_input_transaction
-        if pending is not None and pending.prior_fit is not None:
-            current = pending.prior_fit.current
+        if pending is not None and pending.previous is not None:
+            current = pending.previous.current
         elif self._pending_persisted_fit_is_current is not None:
             current = self._pending_persisted_fit_is_current
         else:
@@ -6284,7 +6284,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self.restoreGeometry(old_geom)
 
         refit = had_fit and self.refit_on_source_update_check.isChecked()
-        if self._source_refreshing and refit and self._last_result_ds is not None:
+        if self._source_refreshing:
             result, blob, fresh = (
                 self._last_result_ds,
                 self._serialized_fit_result_blob,
@@ -6294,9 +6294,10 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             def restore() -> None:
                 install(*prior)
                 self._serialized_fit_result_blob = blob
-                self._apply_restored_fit_result(result, fit_is_current=fresh)
+                if result is not None:
+                    self._apply_restored_fit_result(result, fit_is_current=fresh)
 
-            self._retain_before_refit(status, restore, current=fresh)
+            self._retain_before_input_change(status, restore, current=fresh)
 
         install(
             inputs["data"],

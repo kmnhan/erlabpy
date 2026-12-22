@@ -659,10 +659,22 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         status = self.tool_status
-        new_data = inputs["data"]
+        if self._source_refreshing:
+            previous, result = self._data, self._result
 
-        self._data = new_data
-        self._result = None
+            def restore() -> None:
+                self._install_scan(previous, status, result)
+
+            self._retain_before_input_change(status, restore)
+        self._install_scan(inputs["data"], status, None)
+        self._notify_data_changed()
+        self._reset_history_stack()
+
+    def _install_scan(
+        self, data: xr.DataArray, status: StateModel, result: _MeshResult | None
+    ) -> None:
+        self._data = data
+        self._result = result
         self._update_output_controls()
         self.__dict__.pop("_data_averaged", None)
 
@@ -678,10 +690,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
 
         with self._history_suppressed():
             self.tool_status = status
-            self.set_data_beforecalc(initial=True)
-            self._update_target_pos()
-            self._notify_data_changed()
-        self._reset_history_stack()
+            self._restore_initial_preview()
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]

@@ -3341,14 +3341,10 @@ class Fit2DTool(Fit1DTool):
             self._reset_history_stack()
             self.restoreGeometry(old_geom)
 
-        if (
-            self._source_refreshing
-            and had_fit
-            and self.refit_on_source_update_check.isChecked()
-        ):
+        if self._source_refreshing:
             prior = self._data_full, self._uncertainty_full, self._direct_weights_full
             rows = self._result_ds_full
-            if self._serialized_fit_result_blob is None:
+            if had_fit and self._serialized_fit_result_blob is None:
                 self._cache_fit_result_payload()
             blob, fresh = self._serialized_fit_result_blob, self._fit_is_current
 
@@ -3360,7 +3356,7 @@ class Fit2DTool(Fit1DTool):
                 self._update_param_plot_options()
                 self._update_param_plot()
 
-            self._retain_before_refit(status, restore, current=fresh)
+            self._retain_before_input_change(status, restore, current=fresh)
         install(data, inputs.get("uncertainty", self._uncertainty_full), direct_weights)
         self._refresh_contents_from_index()
         self._update_param_plot()

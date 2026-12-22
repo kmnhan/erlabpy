@@ -792,6 +792,11 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             if self._source_refreshing:
                 self._defer_source_refresh()
             return False
+        if self._source_refreshing:
+            previous = self._data
+            self._retain_before_input_change(
+                self.tool_status, lambda: self._set_input_data(previous)
+            )
         self._set_input_data(data)
         self._update_status()
         self._notify_data_changed()

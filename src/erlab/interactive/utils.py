@@ -3525,8 +3525,8 @@ class _ManagedCalculation:
 
 
 @dataclass(frozen=True)
-class _AcceptedFit:
-    """Inputs and reports still in use while the editor prepares a new fit."""
+class _AcceptedCalculation:
+    """Accepted scan, controls and report during an input change."""
 
     inputs: Mapping[str, xr.DataArray]
     status: pydantic.BaseModel
@@ -3543,7 +3543,7 @@ class _ToolInputTransaction:
         contextlib.nullcontext
     )
     request: ToolRequest | None = None
-    prior_fit: _AcceptedFit | None = None
+    previous: _AcceptedCalculation | None = None
 
 
 @dataclass(frozen=True)
@@ -4693,8 +4693,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _recorded_report(self) -> xr.Dataset | None:
         pending = self._pending_input_transaction
-        if pending is not None and pending.prior_fit is not None:
-            return pending.prior_fit.report
+        if pending is not None and pending.previous is not None:
+            return pending.previous.report
         attached = self._managed_calculation
         return None if attached is None else attached.graph.tool_report(attached.uid)
 
@@ -5102,14 +5102,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         pending = self._pending_input_transaction
         return pending is None or self._request_current(pending.request)
 
-    def _retain_before_refit(
+    def _retain_before_input_change(
         self,
         status: M,
         rollback: Callable[[], None],
         *,
         current: bool = True,
     ) -> None:
-        """Keep the last accepted scan while the editor shows a fit in progress."""
+        """Keep the accepted scan until the graph commits the replacement."""
         pending = self._pending_input_transaction
         if pending is None:
             return
@@ -5131,23 +5131,30 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             if pending.request is not None
             else self._calculation_report()
         )
-        fit = _AcceptedFit(
+        accepted = _AcceptedCalculation(
             self._persistence_data_items(), status, report, restore, current
         )
-        self._pending_input_transaction = replace(pending, prior_fit=fit)
+        self._pending_input_transaction = replace(pending, previous=accepted)
 
     def _discard_input_transaction(
         self, *, accepted: bool = False, resume_pending: bool = True
     ) -> None:
-        previous = self._pending_input_transaction
+        transaction = self._pending_input_transaction
         self._pending_input_transaction = None
         self._source_refresh_deferred = False
-        if not accepted and previous is not None:
-            if previous.prior_fit is not None:
-                previous.prior_fit.restore()
-            if previous.request is not None and self._managed_calculation is not None:
+        if accepted or transaction is None:
+            return
+        try:
+            if transaction.previous is not None:
+                with QtCore.QSignalBlocker(self):
+                    transaction.previous.restore()
+        finally:
+            if (
+                transaction.request is not None
+                and self._managed_calculation is not None
+            ):
                 self._managed_calculation.graph.abort_tool(
-                    previous.request, resume_pending=resume_pending
+                    transaction.request, resume_pending=resume_pending
                 )
 
     @property
@@ -6176,8 +6183,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _saved_tool_data_dataset(self) -> xr.Dataset:
         pending = self._pending_input_transaction
-        fit = None if pending is None else pending.prior_fit
-        data_items = self._all_persistence_data_items() if fit is None else fit.inputs
+        previous = None if pending is None else pending.previous
+        data_items = (
+            self._all_persistence_data_items() if previous is None else previous.inputs
+        )
         input_keys = set(self._persistence_input_item_keys().values())
         required_items = {_persistence_constants.SAVED_TOOL_DATA_NAME, *input_keys}
         missing_items = required_items.difference(data_items)
@@ -6218,7 +6227,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 variables[variable_name] = _tool_data_to_blob(data, variable_name)
 
         data_name = data_items[_persistence_constants.SAVED_TOOL_DATA_NAME].name
-        status = self._saved_tool_status() if fit is None else fit.status
+        status = self._saved_tool_status() if previous is None else previous.status
         ds = xr.Dataset(variables, attrs=self._saved_tool_attrs(data_name, status))
         if references:
             ds.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
