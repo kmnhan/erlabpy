@@ -46,6 +46,7 @@ from erlab._provenance._operations import (
     _ModelFitParameterSpec,
 )
 from erlab._provenance._settings import ExecutionSettings
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.analysis.fit._parameter import _broadcast_uncertainty
 from erlab.interactive._fit1d import (
     Fit1DTool,
@@ -1977,7 +1978,6 @@ class Fit2DTool(Fit1DTool):
         super()._finish_model_change(refresh_fit=refresh_fit)
         self._update_param_plot_options()
         self._update_param_plot()
-        self._notify_data_changed()
 
     @QtCore.Slot()
     def _update_param_plot(self) -> None:
@@ -2208,21 +2208,18 @@ class Fit2DTool(Fit1DTool):
         selected = self._y_range_slice()
         results = self._result_ds_full[selected]
         rows = self._fit_result_params_list(results)
-        # An empty part of a fitted scan still has a table with missing rows.
-        if all(row is None for row in rows) and not any(
-            self._fit_result_params(ds) is not None
-            for i, ds in enumerate(self._result_ds_full)
-            if not selected.start <= i < selected.stop
-        ):
-            return None
+        # Columns belong to the fits. Unapplied model changes affect only
+        # the controls, even when the selected slice has no fitted rows.
+        columns = rows
+        if all(row is None for row in rows):
+            columns = self._fit_result_params_list(self._result_ds_full)
         names = list(
             dict.fromkeys(
-                name
-                for params in (*rows, self._params, *self._params_full[selected])
-                if params is not None
-                for name in params
+                name for params in columns if params is not None for name in params
             )
         )
+        if not names:
+            return None
         y = self._y_values()[selected]
         values = np.full((len(y), len(names)), np.nan)
         errors = np.full_like(values, np.nan)
@@ -2299,6 +2296,7 @@ class Fit2DTool(Fit1DTool):
                 param_name,
                 stderr=stderr,
                 for_weighted_fit=for_weighted_fit,
+                model=self._extract_fit_result(results[0]).model,
                 initial=initial,
                 submitted=submitted,
             )
@@ -3096,7 +3094,8 @@ class Fit2DTool(Fit1DTool):
         self._fit_2d_last_completed_elapsed = time.perf_counter() - t0
         self._fit_2d_live_refresh_pending = True
         self._fit_2d_param_plot_refresh_pending = True
-        self.sigFitFinished.emit(self._params.copy())
+        if self._row_fit is None:
+            self.sigFitFinished.emit(self._params.copy())
         return result
 
     def _start_next_fit_2d(self, generation: int) -> None:
@@ -3239,6 +3238,8 @@ class Fit2DTool(Fit1DTool):
                 self._flush_fit_2d_sequence_param_plot(force=True, notify=False)
             self._fit_2d_total = 0
             self._notify_data_changed(request=None if batch is None else batch.request)
+            if batch is not None:
+                self.sigFitFinished.emit(self._params.copy())
         except Exception:
             if batch is not None:
                 restore(batch)
@@ -3483,7 +3484,11 @@ class Fit2DTool(Fit1DTool):
         erlab.interactive.utils.save_fit_ui(full_ds, parent=self)
 
     def _full_fit_parameter_specs(
-        self, *, warn: bool, initial: list[lmfit.Parameters] | None = None
+        self,
+        model: lmfit.Model,
+        *,
+        warn: bool,
+        initial: list[lmfit.Parameters] | None = None,
     ) -> dict[str, _ModelFitParameterSpec] | None:
         """Collect one consistent parameter mapping across the selected fit range."""
 
@@ -3492,7 +3497,7 @@ class Fit2DTool(Fit1DTool):
                 self._show_warning(title, text)
 
         if not self._models_match(
-            self._model,
+            model,
             (
                 self._extract_fit_result(result).model
                 for result in self._result_ds_full[self._y_range_slice()]
@@ -3512,7 +3517,7 @@ class Fit2DTool(Fit1DTool):
         template = self._params if initial is None else initial[0]
         for k, param in template.items():
             if param.expr is not None:
-                if self._param_expr_from_hint(param):
+                if self._param_expr_is_from_hint(str(param.name), model):
                     continue
                 params_expr[k] = param.expr
             else:
@@ -3860,7 +3865,7 @@ class Fit2DTool(Fit1DTool):
         data_name, model_name, lines = self._make_model_code(
             input_name or self._data_name_full
         )
-        parameters = self._full_fit_parameter_specs(warn=warn)
+        parameters = self._full_fit_parameter_specs(self._model, warn=warn)
         if parameters is None:
             return ""
 
@@ -4511,6 +4516,7 @@ class Fit2DTool(Fit1DTool):
         *,
         stderr: bool,
         for_weighted_fit: bool = False,
+        model: lmfit.Model,
         initial: list[lmfit.Parameters] | None = None,
         submitted: Mapping[str, typing.Any] | None = None,
     ) -> ModelFitOperation | None:
@@ -4521,19 +4527,16 @@ class Fit2DTool(Fit1DTool):
             if not self._uncertainty_is_script_input():
                 return None
             weighting = "uncertainty"
-        model_choice = self._infer_model_choice(self._model)
+        model_choice = self._infer_model_choice(model)
         if model_choice not in ModelFitOperation.supported_models:
             return None
-        parameters = self._full_fit_parameter_specs(warn=False, initial=initial)
+        parameters = self._full_fit_parameter_specs(model, warn=False, initial=initial)
         if parameters is None:
             return None
         fit_ranges = self._selected_fit_ranges()
         if fit_ranges is not None and self._common_fit_range(fit_ranges) is None:
             return None
-        registry = self._model_option_registry()
-        model_kwargs = (
-            registry[model_choice]["kwargs"]() if model_choice in registry else {}
-        )
+        model_kwargs = fit_serialization.builtin_model_kwargs(model_choice, model.func)
         fit_range = self._recorded_common_fit_range()
         uncertainty_dims = (
             self._uncertainty_full.dims
@@ -4564,7 +4567,7 @@ class Fit2DTool(Fit1DTool):
         return ModelFitOperation(
             fit_dim=self._coord_name,
             model=model_choice,
-            model_kwargs=model_kwargs,
+            model_kwargs=typing.cast("dict[Hashable, typing.Any]", model_kwargs),
             parameters=parameters,
             method=submitted["method"],
             max_nfev=submitted["max_nfev"] or None,
@@ -4664,6 +4667,7 @@ class Fit2DTool(Fit1DTool):
         seed_code = f"derived = {input_name}"
         model_fit = self._parameter_model_fit_operation(
             param_name,
+            model=self._model,
             stderr=stderr,
             for_weighted_fit=for_weighted_fit,
         )
@@ -4683,7 +4687,7 @@ class Fit2DTool(Fit1DTool):
             start_label="Start from current fit-tool input data",
             seed_code=seed_code,
             active_name=assign,
-            script_inputs=self._fit_script_inputs,
+            script_inputs=self.script_inputs,
         )
 
     def _model_fit_operations(
@@ -4724,7 +4728,7 @@ class Fit2DTool(Fit1DTool):
                 start_label="Start from current fit-tool input data",
                 seed_code=seed_code,
                 active_name=assign,
-                script_inputs=self._fit_script_inputs,
+                script_inputs=self.script_inputs,
             )
         return recipe(
             *(ReplayStep(operation=operation) for operation in operations[:-1]),
@@ -4734,7 +4738,7 @@ class Fit2DTool(Fit1DTool):
             ),
             start_label="Start from current fit-tool input data",
             active_name=assign,
-            script_inputs=self._fit_script_inputs,
+            script_inputs=self.script_inputs,
             primary_input=input_name,
         )
 

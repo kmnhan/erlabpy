@@ -2011,6 +2011,10 @@ def test_save_during_sequence_uses_one_completed_fit(
         tool = manager.get_childtool(editor)
         tool._set_current_index(0)
         tool.domain_min_line.setValue(-0.2)
+        finished = []
+        tool.sigFitFinished.connect(
+            lambda _: finished.append(graph.current_revision(editor))
+        )
         pending = []
         defer = tool._defer_next_fit_step
 
@@ -2023,6 +2027,7 @@ def test_save_during_sequence_uses_one_completed_fit(
         monkeypatch.setattr(tool, "_defer_next_fit_step", pause_after_seven)
         tool._run_fit_2d("up")
         qtbot.wait_until(lambda: bool(pending), timeout=10000)
+        assert not finished
         assert graph.current_revision(editor) == accepted
         controller = manager._workspace_controller
         path = tmp_path / "during-fit.itws"
@@ -2050,6 +2055,9 @@ def test_save_during_sequence_uses_one_completed_fit(
         qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
 
         assert bool(errors) == (finish in {"failure", "report_error"})
+        assert finished == (
+            [graph.current_revision(editor)] if finish == "complete" else []
+        )
         if finish == "superseded":
             assert graph.is_stale(editor)
             source_area.undo()
@@ -2087,6 +2095,36 @@ def test_save_during_sequence_uses_one_completed_fit(
         )
         assert manager._operations.graph.current_revision(editor) == accepted
         check(original)
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
+def test_unapplied_model_keeps_the_fitted_rows(calculation, monkeypatch, tmp_path):
+    manager, editor, outputs = calculation
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    output = next(iter(outputs))
+    accepted = graph.current_revision(editor)
+    previous = graph.data(graph.current_revision(output))
+    assert graph.tool_application(editor).operation.model_kwargs["degree"] == 1
+    tool.poly_degree_spin.setValue(2)
+    assert graph.current_revision(editor) == accepted
+    assert not graph.is_stale(output)
+    tool.y_min_spin.setValue(1)
+    assert manager._operations.update(output)
+    path = tmp_path / "draft-model.itws"
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    restored = manager.get_childtool(editor)
+    restored._flush_restore_work()
+    assert restored.poly_degree_spin.value() == 2
+    current = manager._operations.graph
+    assert current.tool_application(editor).operation.model_kwargs["degree"] == 1
+    expected = previous.isel(y=slice(1, None))
+    xr.testing.assert_allclose(current.data(current.current_revision(output)), expected)
+    _check_export(manager, monkeypatch, output, expected)
 
 
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
@@ -2198,6 +2236,10 @@ def test_incomplete_update_preserves_result(
         try:
             assert not manager._node_for_target(editor)._update_from_parent_source()
             assert tool._source_refresh_deferred
+            accepted = graph.tool_application(editor)
+            spec = tool._model_fit_provenance((accepted.operation,))
+            (operand,) = spec.replay_inputs
+            assert operand.revision_id == before.tracked_inputs[0].revision_id
             tool.cancel_fit_button.click()
         finally:
             gate.set()

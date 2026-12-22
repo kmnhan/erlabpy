@@ -1633,7 +1633,9 @@ def test_fit2d_weighted_fit_broadcasts_uncertainty(
 
     assert win.current_provenance_spec() is None
     assert win.detached_output_imagetool_provenance(data) is None
-    assert win._parameter_model_fit_operation("n0", stderr=False) is None
+    assert (
+        win._parameter_model_fit_operation("n0", model=win._model, stderr=False) is None
+    )
     values_output_id = Fit2DTool._parameter_output_id(
         Fit2DTool.Output.PARAMETER_VALUES,
         "n0",
@@ -4196,7 +4198,12 @@ def test_fit2d_refit_after_peak_shape_change(qtbot, monkeypatch, operation) -> N
     # not make historical results appear reproducible with that one model.
     assert all("p0_sigma" not in p for p in tool._params_full if p is not None)
     assert tool._build_full_copy_prelude(warn=False) == ""
-    assert tool._parameter_model_fit_operation("p0_center", stderr=False) is None
+    assert (
+        tool._parameter_model_fit_operation(
+            "p0_center", model=tool._model, stderr=False
+        )
+        is None
+    )
     assert "p0_sigma" in tool._param_plot_names()
     expected = [result.copy(deep=True) for result in tool._result_ds_full]
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
@@ -5570,7 +5577,7 @@ def test_fit2d_parameter_output_resolution_edges(qtbot, monkeypatch) -> None:
         win.output_imagetool_provenance("other.output", values)
 
     with monkeypatch.context() as patch:
-        patch.setattr(win, "_full_fit_parameter_specs", lambda **_kwargs: None)
+        patch.setattr(win, "_full_fit_parameter_specs", lambda _model, **_kwargs: None)
         assert win.output_imagetool_provenance(values_output_id, values) is None
 
     direct_input = script(
@@ -5609,7 +5616,10 @@ def test_fit2d_parameter_output_resolution_edges(qtbot, monkeypatch) -> None:
     assert "imagetool" not in fallback_code
 
     win._set_direct_weights(xr.ones_like(data))
-    assert win._parameter_model_fit_operation(center_name, stderr=False) is None
+    assert (
+        win._parameter_model_fit_operation(center_name, model=win._model, stderr=False)
+        is None
+    )
 
     win.param_plot_combo.clear()
     assert win.output_imagetool_data(Fit2DTool.Output.PARAMETER_VALUES) is None

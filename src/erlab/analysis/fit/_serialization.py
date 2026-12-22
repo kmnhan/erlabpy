@@ -112,7 +112,8 @@ def _decode_data(value: typing.Any) -> typing.Any:
     return lmfit.jsonutils.decode4js(copy.deepcopy(value))
 
 
-def _config(name: str, func: typing.Any) -> dict[str, typing.Any]:
+def builtin_model_kwargs(name: str, func: typing.Any) -> dict[str, typing.Any]:
+    """Read constructor arguments from the function that the model used."""
     if name == "MultiPeakModel":
         return {
             "npeaks": int(func.npeaks),
@@ -317,7 +318,7 @@ def _normalize_state(state: typing.Any, model: lmfit.Model) -> bool:
 def _normalize_builtin_function(
     item: dict[str, typing.Any], func: typing.Any, name: str
 ) -> bool:
-    descriptor = {_MARKER: name, "config": _config(name, func)}
+    descriptor = {_MARKER: name, "config": builtin_model_kwargs(name, func)}
     candidate_item = {**item, "funcdef": descriptor}
     try:
         candidate = inspect_descriptor(candidate_item)

@@ -8352,8 +8352,10 @@ def test_manager_childtool_source_updates(
         assert child.source_state == "fresh"
         xr.testing.assert_identical(child.tool_data, replaced2.transpose("eV", "alpha"))
 
-        child._set_source_state("unavailable")
-        qtbot.wait_until(lambda: child.source_state == "unavailable", timeout=5000)
+        manager._operations.graph.set_checkpoint_stale(
+            uid, stale=True, unavailable=True
+        )
+        assert child.source_state == "unavailable"
         unavailable_badge_rect, unavailable_badge_text, _ = child_status_badge(
             manager, uid
         )

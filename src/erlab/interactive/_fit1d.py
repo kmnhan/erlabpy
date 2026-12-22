@@ -5425,19 +5425,6 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             module=f"{data_name}.xlm",
         )
 
-    @property
-    def _fit_script_inputs(self) -> tuple[ScriptInput, ...]:
-        """Return the revisions that supplied the data being fitted."""
-        # Refit after update starts the worker before the refresh commits.
-        pending = self._pending_input_transaction
-        if pending is None:
-            return self.script_inputs
-        if pending.request is not None:
-            from erlab._provenance._document import tool_input_descriptions
-
-            return tool_input_descriptions(pending.request.inputs)[0]
-        return pending.script_inputs
-
     def _figure_fit_provenance(self) -> ToolProvenanceSpec | None:
         return self._build_script_provenance(
             Fit1DTool.COPY_PROVENANCE,
