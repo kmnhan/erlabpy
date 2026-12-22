@@ -4284,6 +4284,25 @@ input interface. A released editor without graph operands imports them on
 first use. A released output without a recorded calculation keeps its data
 until a successful refresh. Earlier development layouts have no adapter.
 
+#### Copying a calculation after a scan changes
+
+After the first pass at `d5d7e3284`, two more checks failed. The graph
+copied a calculation without a Manager and asked the checkpoint reader
+for a new revision ID that did not exist in storage. In Fit2D, updating
+a derived scan and copying the stale fit could leave the copy without
+the input values the fit used. Copying a current fit passed.
+
+1. Test both shared and copied checkpoints. Discard the original branch.
+   Read the accepted input, result, second output and displayed view.
+   Verify that copying reads no arrays and that closing the last reader
+   releases the old input.
+2. Keep the storage key with the lazy reader. A new calculation ID alone
+   must not change that key. Only an explicit storage remap can change it.
+   Hold the copied input even when no window displays it.
+3. Reopen a stale Fit2D branch, duplicate it and remove the source.
+   Save As, delete the original file and reopen the copy. Check the
+   accepted scan and execute the exported Python for the parameter plot.
+
 #### Checks without editors
 
 A temporary test put all eight built-in calculations in one workspace.
@@ -4316,10 +4335,22 @@ complete fit as stale. Both an immediate snapshot and a normal Save at
 that point reopened with that fit. These checks used separate temporary
 copies on both bindings.
 
+In the native graph test I changed one of the eight sources at a time
+and restored the graph after each change. Both sets of saved data passed
+all 256 combinations. The stale calculations and views matched the
+changed sources. Reverting all changes restored the original 30 revisions.
+
+I also copied a stale calculation 1,024 times and closed each previous
+branch. The graph held six revisions and six checkpoints throughout.
+Copying read no arrays. Closing the final branch released both temporary
+checkpoints and left no revisions. With both Qt bindings, I duplicated
+all eight tools in the Manager, removed the original branches and
+reopened the copy after deleting its source file.
+
 #### Scope and validation
 
-At `8a2c82105` the implementation added 2,114 source lines net over
-`dfc99ba0d`. The graph accounts for 1,075, the Manager for 120, the tool
+At `d759f1730` the implementation added 2,154 source lines net over
+`dfc99ba0d`. The graph accounts for 1,115, the Manager for 120, the tool
 interface for 310, the editors for 580 and other changes for 29.
 Integration code grew despite removal of the extra binding, callbacks
 and default Manager lookup. The added code handles pending workers,
@@ -4327,81 +4358,96 @@ rollback, fit reports, array ownership and restore checks. It uses the
 existing Manager controller.
 
 The macOS runs used Python 3.14.3 and test data at `5c9d8c643`.
-PyQt6 passed 13,577 and skipped 15 in one process.
-PySide6 passed 13,575 and skipped 17 in the CI groups.
-Both runs accounted for all 13,592 collected test IDs. Earlier PySide6
-runs stalled or crashed. Some traces showed Qt object cleanup. The
-affected fit tests now collect cycles before a refit. This change
-applies only to tests.
+PyQt6 passed 13,579 and skipped 15 in one process.
+PySide6 passed 13,577 and skipped 17 in the CI groups.
+Both runs accounted for all 13,594 collected tests, including the
+211 tests in `test_tool_ownership.py` on each binding.
 
-The built wheel passed 293 graph tests with GUI imports blocked. Ruff,
+Early PySide6 runs stalled or crashed. Some traces showed Qt object
+cleanup. The exact cause of the crash remains uncertain. The affected
+fit tests collect cycles before a refit. The checkpoint tests collect
+cycles only if a reference remains. These changes apply only to tests.
+
+A separate run at `d5d7e3284` passed all 13,575 applicable PySide6 tests
+in one process. Two tutorial tests and a checkpoint release test each
+took over 70 s. A separate check on main, section 64 and this branch
+found 812 hidden pyqtgraph menus after opening and removing 29 ImageTools
+on PySide6. PyQt6 retained none. The windows were released on both
+bindings. This check does not establish the cause of the long run times.
+
+The built wheel passed 294 graph tests with GUI imports blocked. Ruff,
 mypy, the CI partition check and the documentation build passed.
 The graph, array, live update, extension and persistence probes passed.
 
 #### Workspace and refresh performance
 
-I used Python 3.14.3 and PyQt6 offscreen on the same Mac for all three
-builds. Each round started with fresh copies of the same signed workspaces
-from main (`39ada7d36`). I rotated the order of the builds and input counts
-over three rounds. Other work on the Mac varied. Each file contained 64
-windows. Each window referred to one, six or 24 inputs. Times are medians
-from Save until its completion callback, excluding drawing and subsequent
-cleanup. The first save on the PR includes migration. Each round included
-a second visibility change before 16 timed repeats.
+I used Python 3.14.3 and PyQt6 offscreen on the same Mac. A PySide6
+test run was active during these measurements. Each of four rounds
+started with fresh copies of the same signed workspaces from main
+(`39ada7d36`). I rotated the order of the builds and input counts. Each
+file contained 64 windows with one, six or 24 inputs per window. Times
+are medians from Save until its completion callback. They exclude
+drawing and subsequent cleanup. The first save on the PR includes
+migration. Each round included a second visibility change before 16
+timed repeats.
 
-| Inputs | Original size | Main (ms) | Section 64 (ms) | Section 65 (ms) | Section 65 p95 (ms) |
+| Inputs | File size | Main (ms) | Section 64 (ms) | Section 65 (ms) | Section 65 p95 (ms) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 0.89 MiB | 89.65 | 4.26 | 3.85 | 4.83 |
-| 384 | 2.35 MiB | 155.04 | 4.04 | 4.17 | 4.70 |
-| 1,536 | 7.60 MiB | 407.68 | 4.02 | 4.13 | 5.11 |
+| 64 | 0.89 MiB | 89.27 | 3.81 | 3.90 | 5.31 |
+| 384 | 2.35 MiB | 152.82 | 3.82 | 3.88 | 5.33 |
+| 1,536 | 7.60 MiB | 398.78 | 4.55 | 4.50 | 5.95 |
 
-There were 48 repeat saves per cell. The 95th percentile at 1,536 inputs
-was 489.37 ms on main and 6.37 ms in section 64. Eight additional changes
+There were 64 repeat saves per cell. The 95th percentile at 1,536 inputs
+was 526.53 ms on main and 6.21 ms in section 64. Eight additional changes
 at each size produced eight calls to `publish_display`. They made no
 freshness checks, graph captures, trust updates or cleanup requests.
 Reopening verified visibility, notes, input IDs and code signatures.
 
 | Operation with 1,536 inputs | Main | Section 64 | Section 65 |
 | --- | ---: | ---: | ---: |
-| Open the original (s) | 9.53 | 10.35 | 9.10 |
-| First save (ms) | 398.50 | 66.81 | 68.50 |
-| Save a note (ms) | 432.99 | 71.32 | 73.90 |
-| Write a new file (s) | 2.69 | 2.89 | 2.90 |
-| Reopen the saved file (s) | 11.07 | 11.09 | 11.15 |
-| Read and verify a generation (ms) | 5.74 | 519.19 | 527.96 |
-| Cleanup and events after a repeat save (ms) | 22.81 | 0.27 | 0.27 |
+| Open the original (s) | 9.75 | 10.11 | 10.52 |
+| First save (ms) | 397.11 | 77.36 | 81.75 |
+| Save a note (ms) | 389.69 | 72.10 | 75.70 |
+| Write a new file (s) | 2.70 | 3.17 | 3.14 |
+| Reopen the saved file (s) | 11.06 | 11.59 | 11.44 |
+| Read and verify a generation (ms) | 4.68 | 529.24 | 540.53 |
+| Cleanup and events after a repeat save (ms) | 23.02 | 0.28 | 0.30 |
 
-First saves at 64 and 384 inputs took 23.30 and 34.82 ms in section 65.
-Opening, first saves, note edits, full writes and reopening each had three
-observations per build. Small differences can be run variation. The separate
-generation check used 18 reads per build. It still checks every array
-header. An explicit first cleanup on a separate store also has to check the
-retained generations. At 1,536 inputs the three builds took 20, 749 and
-649 ms respectively. The next two cleanup calls took about 14–15 ms.
+First saves at 64 and 384 inputs took 31.11 and 36.36 ms in section 65.
+Opening, first saves, note edits, full writes and reopening each had four
+observations per build. I also measured `8a2c82105` before the reader
+change. At 1,536 inputs, repeat saves took 4.16 ms, full writes took
+3.34 s and reopening took 11.76 s. Small differences can be run variation.
+
+The separate generation check used 24 reads per build. It checks every
+array header. An explicit first cleanup on a separate store also checks
+the retained generations. At 1,536 inputs the three builds took 14, 580
+and 638 ms respectively. The next two calls took about 14–15 ms.
 A visibility save does neither of these checks.
 
 In a longer test I alternated sections 64 and 65 at 1,536 inputs.
 Each build saved 128 visibility changes on each of four fresh copies.
-Section 65 took 3.88 ms at the median and 4.97 ms at the 95th percentile.
-Section 64 took 4.03 and 7.76 ms. After each set of 128 changes, the file
+Section 65 took 4.16 ms at the median and 5.35 ms at the 95th percentile.
+Section 64 took 4.12 and 5.23 ms. After each set of 128 changes, the file
 was 10,386 bytes smaller than after the two initial saves. Neither build
 showed file growth in this test.
 
 For a separate check I adapted the metadata of a temporary copy of
-`example copy resaved.itws` from an earlier development build. The
-original file was byte identical after the test. The 984.60 MiB copy
-opened with 12 ImageTools, 327 revisions and 17 unapproved code entries.
-Two rounds tested each window twice and then six more times. The first
-save per window took 58.82 ms at the median and up to 323.59 ms. The
-second took 6.69 ms at the median. For the 144 repeats the median was
-4.49 ms and the 95th percentile was 5.59 ms. Section 64 took 4.37 and
-5.15 ms respectively. All 72 saves in a separate trace used the display
-table. Reopening preserved the graph, the 12 arrays and the approval state.
+a workspace from an earlier development build. The original file was
+byte identical after the test. The 984.60 MiB copy opened with 12
+ImageTools, 327 revisions and 17 unapproved code entries. Two rounds
+tested each window twice and then six more times. The first save per
+window took 56.53 ms at the median and up to 117.01 ms in this run. The
+second took 6.09 ms at the median. For the 144 repeats the median was
+3.91 ms and the 95th percentile was 4.86 ms. Section 64 took 4.16 and
+5.70 ms respectively. One section 64 repeat took 647 ms. All 72 saves
+in a separate trace used the display table. Reopening preserved the
+graph, the 12 arrays and the approval state.
 
-Updating a source with three already stale views took 9.00, 9.21 and
-9.25 µs at history depths of one, 32 and 512. With 64 stale views at
-depth 32 it took 14.12 µs. The section 64 medians were 8.54, 8.31,
-8.50 and 13.46 µs. Each median covers 202 updates. The probe failed
+Updating a source with three already stale views took 9.56, 9.31 and
+9.21 µs at history depths of one, 32 and 512. With 64 stale views at
+depth 32 it took 14.71 µs. The section 64 medians were 8.54, 8.58,
+8.17 and 13.38 µs. Each median covers 202 updates. The probe failed
 if an update read an earlier recipe.
 
 ## Review priorities
