@@ -2240,19 +2240,12 @@ class Fit2DTool(Fit1DTool):
         settings = ExecutionSettings()
         if all(row is not None for row in rows):
             settings, operations = self._accepted_fit_operations(results)
-        extra = (
-            {"uncertainty": self._uncertainty_name}
-            if operations and operations[-1].input_slots()
-            else {}
-        )
         # An output can outlive the editor. Keep the small table so that a
         # later Refresh never needs to run a numerical fit to read a column.
         return erlab.interactive.utils._ToolPreview(
-            input_data=self.tool_data,
             data=table,
             settings=settings,
             operations=operations,
-            inputs=self._preview_inputs(self._fit_script_inputs, **extra),
             retain=True,
         )
 

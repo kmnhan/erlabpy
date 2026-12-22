@@ -2149,6 +2149,25 @@ def test_workspace_readers_distinguish_scalar_and_singleton_attrs(tmp_path, chun
             assert attrs["labels"] == ["sample"]
 
 
+def test_report_attributes_keep_their_shape_with_a_referenced_input(tmp_path):
+    path = tmp_path / "report.itws"
+    name = _persistence_constants.SAVED_TOOL_DATA_NAME
+    report = xr.DataArray([1.0, 2.0], coords={"x": [1, 2]}, attrs={"temperature": 100})
+    ds = xr.Dataset(
+        {
+            name: (
+                _persistence_constants.SAVED_TOOL_DATA_REFERENCE_DIM,
+                np.empty(0, dtype=np.uint8),
+            ),
+            "result": report,
+        }
+    )
+    workspace_arrays._write_workspace_dataset_group_to_file(path, "fit", ds)
+    with workspace_arrays.open_workspace_dataset(path, "fit", chunks=None) as saved:
+        assert np.isscalar(saved.result.attrs["temperature"])
+        xr.testing.assert_identical(saved.result, report.rename("result"))
+
+
 def test_released_h5py_attributes_survive_checkpoint_link(tmp_path):
     path = tmp_path / "linked.itws"
     name = _persistence_constants.ITOOL_DATA_NAME

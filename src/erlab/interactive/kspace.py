@@ -1889,11 +1889,9 @@ class KspaceTool(KspaceToolGUI):
         # The editor accepts an angle scan. Each output applies its own
         # calibration and momentum conversion to that original scan.
         return erlab.interactive.utils._ToolPreview(
-            input_data=self._source_input_data,
             data=self._source_input_data,
             settings=self._accepted_result_settings(),
             operations=(_SourceViewOperation(source_kind="full_data"),),
-            inputs=self._preview_inputs(),
         )
 
     def _graph_output_name(self, output_id: str) -> str:

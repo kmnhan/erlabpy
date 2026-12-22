@@ -1222,8 +1222,9 @@ def test_workspace_manifest_includes_serialized_fit_callables(qtbot) -> None:
 
 @pytest.mark.parametrize("dimensions", [1, 2])
 @pytest.mark.parametrize("saved_kind", ["current", "released", "released-expression"])
+@pytest.mark.parametrize("visible", [False, True])
 def test_saved_builtin_fit_state_normalizes_authorized_model(
-    qtbot, tmp_path, monkeypatch, manager_context, dimensions, saved_kind
+    qtbot, tmp_path, monkeypatch, manager_context, dimensions, saved_kind, visible
 ) -> None:
     import xarray_lmfit
 
@@ -1273,7 +1274,7 @@ def test_saved_builtin_fit_state_normalizes_authorized_model(
             tool._serialized_fit_result_blob = np.frombuffer(
                 buffer.getvalue(), dtype=np.uint8
             ).copy()
-        uid = add_source_childtool(manager, tool, 0, show=False)
+        uid = add_source_childtool(manager, tool, 0, show=visible)
         assert bool(current_workspace_code_trust_manifest(manager).entries) is released
         manager._workspace_controller.saving._save_workspace_document(workspace)
 

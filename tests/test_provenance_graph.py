@@ -1700,8 +1700,66 @@ def test_worker_cannot_redirect_the_accepted_input(graph, redirect):
     assert graph.entry("fit").preview_unavailable
 
 
+def test_request_does_not_expose_mutable_selection_parameters(graph):
+    from erlab._provenance._operations import IselOperation
+    from erlab._provenance._records import ToolInput
+
+    raw = xr.DataArray([1.0, 2.0, 3.0], dims="x")
+    key = graph.add_source("scan", raw)
+    step = IselOperation(kwargs={"x": slice(1, None)})
+    graph.clear_tool_preview(
+        "fit",
+        tracked_inputs=(ToolInput("data", Follow("scan"), key, (step,), primary=True),),
+    )
+    request = graph.tool_request("fit", refresh=True)
+    request.inputs[0].selection[0].kwargs["x"] = slice(0, 1)
+    xr.testing.assert_identical(graph.read_operand(request.inputs[0]), raw[1:])
+    graph.clear_tool_preview("fit", request=request)
+    xr.testing.assert_identical(
+        graph.read_operand(graph.entry("fit").tracked_inputs[0]), raw[1:]
+    )
+
+
+def test_restore_keeps_virtual_tool_input_without_a_window_or_reader(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._records import ToolInput
+    from erlab._provenance._settings import ExecutionSettings
+
+    raw = xr.DataArray([1.0], name="scan")
+    graph.add_source("source", raw)
+    key = graph.derive(
+        "scan", Recipe.bind(RenameOperation(name="selected"), Follow("source"))
+    )
+    graph.clear_tool_preview(
+        "fit", tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),)
+    )
+    graph.adopt_tool_preview(
+        "fit",
+        request=graph.tool_request("fit", refresh=True),
+        inputs={},
+        operations=(),
+        execution=ExecutionSettings.capture(),
+        preview=("accepted", raw * 3),
+        stale=False,
+    )
+    graph.adopt_checkpoint("scan", "new", raw * 2)
+    assert not graph.revision(key).checkpointed
+    restored = ProvenanceGraph()
+    GraphDocument.capture(graph).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.checkpoint_snapshot,
+    )
+    xr.testing.assert_identical(
+        restored.checkpoint_snapshot(key), raw.rename("selected")
+    )
+
+
 def test_graph_replays_a_selected_preview_without_an_editor():
-    from erlab._provenance._graph import PreviewInput
     from erlab._provenance._operations import IselOperation, RenameOperation
     from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
@@ -1716,7 +1774,7 @@ def test_graph_replays_a_selected_preview_without_an_editor():
     slot = ToolInput("data", Follow("scan"), key, steps, primary=True)
     graph.adopt_tool_preview(
         "editor",
-        inputs={"data": PreviewInput(key, None, steps)},
+        inputs={},
         operations=(RenameOperation(name="preview"),),
         execution=ExecutionSettings(),
         preview=("accepted", raw[1:].rename("preview")),
@@ -1736,7 +1794,6 @@ def test_graph_replays_a_selected_preview_without_an_editor():
 
 def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph):
     from erlab._provenance import Pin
-    from erlab._provenance._graph import PreviewInput
     from erlab._provenance._operations import RenameOperation
     from erlab._provenance._records import ToolInput
     from erlab._provenance._settings import ExecutionSettings
@@ -1746,7 +1803,7 @@ def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph)
     for uid, binding in (("live", Follow("scan")), ("fixed", Pin(key))):
         graph.adopt_tool_preview(
             uid,
-            inputs={"data": PreviewInput(key, None)},
+            inputs={},
             operations=(RenameOperation(name="preview"),),
             execution=ExecutionSettings(),
             preview=(uid + "-accepted", graph.data(key).rename("preview")),
@@ -1850,8 +1907,13 @@ def test_editor_tracks_an_input_before_its_first_run(graph):
     assert not graph.tool_result_revisions("editor")
 
     graph.adopt_checkpoint("source", "second", xr.DataArray(2))
+    with pytest.raises(ValueError, match="request"):
+        graph.clear_tool_preview(
+            "editor", tracked_inputs=(ToolInput("data", Follow("source"), "second"),)
+        )
+    assert graph.is_stale("editor")
     graph.clear_tool_preview(
-        "editor", tracked_inputs=(ToolInput("data", Follow("source"), "second"),)
+        "editor", request=graph.tool_request("editor", refresh=True)
     )
     assert not graph.is_stale("editor")
     assert not graph.tool_result_revisions("editor")

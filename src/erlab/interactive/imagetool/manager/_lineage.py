@@ -195,7 +195,7 @@ class _LineageController:
         if node is not None and problem is None:
             tooltip += " Click for Reload Data options."
         graph = self._manager._operations.graph
-        if graph.has_recipe(uid):
+        if graph.owns_inputs(uid):
             if status == "missing":
                 if graph.is_stale(uid):
                     tooltip += " The result also needs an update."
@@ -208,7 +208,7 @@ class _LineageController:
 
     def dependency_input_summary_for_uid(self, uid: str) -> str | None:
         operations = self._manager._operations
-        if operations.graph.has_recipe(uid):
+        if operations.graph.owns_inputs(uid):
             return "\n".join(operations.input_labels(uid, summary=True)) or None
         node = self._manager._tool_graph.nodes.get(uid)
         if node is None:
@@ -228,7 +228,7 @@ class _LineageController:
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> str | None:
         operations = self._manager._operations
-        if operations.graph.has_recipe(node.uid):
+        if operations.graph.owns_inputs(node.uid):
             return operations.reload_problem(node.uid)
         if not self._node_can_reload_script_inputs(node):
             return "The recorded provenance is not complete enough to replay."
@@ -709,7 +709,7 @@ class _LineageController:
                 return extension_reason
 
             operations = self._manager._operations
-            if operations.graph.has_recipe(node.uid):
+            if operations.graph.owns_inputs(node.uid):
                 if force or node is reload_node:
                     if problem := operations.reload_problem(node.uid):
                         return problem
@@ -967,7 +967,7 @@ class _LineageController:
                 reloaded_uids.add(uid)
                 continue
             if kind == "reload":
-                if self._manager._operations.graph.has_recipe(uid):
+                if self._manager._operations.graph.owns_inputs(uid):
                     self._manager._operations.update(
                         uid, reload=True, reloaded_uids=reloaded_uids
                     )
@@ -1368,7 +1368,7 @@ class _LineageController:
         sources: set[str] = set()
         graph = self._manager._operations.graph
         for node in nodes:
-            if graph.has_recipe(node.uid):
+            if graph.owns_inputs(node.uid):
                 sources.update(graph.followed_entries(node.uid))
             # A figure can still refresh an embedded snapshot even when its
             # source is absent from the graph and the tool data references.
@@ -1634,10 +1634,9 @@ class _LineageController:
 
         reload_boundary: _ImageToolWrapper | _ManagedWindowNode | None = None
         while True:
-            if current.tool_script_inputs:
-                return current
-            if current.is_imagetool and self._manager._operations.graph.has_recipe(
-                current.uid
+            if (
+                self._manager._operations.graph.owns_inputs(current.uid)
+                or current.tool_script_inputs
             ):
                 return current
             if (
@@ -1654,7 +1653,9 @@ class _LineageController:
         return reload_boundary
 
     def _reload_target_for_child(self, uid: str) -> int | str | None:
-        if self._manager._operations.graph.has_recipe(uid):
+        if self._manager._operations.graph.owns_inputs(uid):
+            if self._manager._operations.reload_problem(uid) is not None:
+                return None
             return uid
         boundary = self._reload_boundary_for_child(uid)
         if boundary is None:
@@ -1690,7 +1691,9 @@ class _LineageController:
         operations = self._manager._operations
         uid = self._manager._node_for_target(target).uid
         return (
-            operations.reload_problem(uid) if operations.graph.has_recipe(uid) else None
+            operations.reload_problem(uid)
+            if operations.graph.owns_inputs(uid)
+            else None
         )
 
     def _reload_unavailable_reason_for_target(self, target: int | str) -> str | None:
@@ -2171,7 +2174,7 @@ class _LineageController:
         output_id: str | None = None,
     ) -> None:
         graph = self._manager._operations.graph
-        if graph.has_recipe(uid) and graph.is_stale(uid):
+        if graph.owns_inputs(uid) and graph.is_stale(uid):
             self._propagate_source_state_from_uid(uid, "stale")
             return
         parent = self._manager._node_for_target(uid)

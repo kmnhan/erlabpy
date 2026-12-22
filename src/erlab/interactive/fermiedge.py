@@ -1617,11 +1617,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return None
         # A released snapshot may contain only the fitted centers.
         return erlab.interactive.utils._ToolPreview(
-            input_data=self.tool_data,
             data=self._accepted_model(),
             settings=self._fit_settings,
             operations=() if self._accepted_fit is None else (self._accepted_fit,),
-            inputs=self._preview_inputs(),
             retain=True,
         )
 

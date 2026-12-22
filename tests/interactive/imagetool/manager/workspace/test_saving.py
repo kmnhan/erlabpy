@@ -360,7 +360,7 @@ def test_tool_result_checkpoint_before_first_output(
         with monkeypatch.context() as patch:
             if embedded:
                 # The released editor did not publish the result to the graph.
-                patch.setattr(tool, "_notify_data_changed", lambda: None)
+                patch.setattr(tool, "_managed_calculation", None)
             tool.denoise()
             qtbot.wait_until(tool.open_btn.isEnabled)
         expected = tool.result.copy(deep=True)
@@ -597,7 +597,12 @@ def test_manager_workspace_restores_hidden_ktool_added_coordinates_and_angle_sca
         saved_attrs = _current_workspace_payload_attrs(
             workspace_path, f"0/childtools/{tool_uid}"
         )
-        assert _persistence_constants.TOOL_DATA_REFERENCES_ATTR not in saved_attrs
+        references = json.loads(
+            saved_attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR]
+        )
+        assert references[_persistence_constants.SAVED_TOOL_DATA_NAME] == {
+            "kind": "graph_input"
+        }
         assert manager._workspace_controller.loading._load_workspace_file(
             workspace_path,
             replace=True,
@@ -3759,7 +3764,7 @@ def test_pending_workspace_tool_attrs_update_script_inputs() -> None:
         name="new",
         tool_script_inputs=(script_input,),
         tool_primary_input="data",
-        source_state="valid",
+        source_state="stale",
         source_auto_update=True,
     )
 
@@ -3772,7 +3777,7 @@ def test_pending_workspace_tool_attrs_update_script_inputs() -> None:
     assert attrs[_persistence_constants.TOOL_PRIMARY_INPUT_ATTR] == "data"
     assert _persistence_constants.TOOL_SOURCE_SPEC_ATTR not in attrs
     assert _persistence_constants.TOOL_SOURCE_BINDING_ATTR not in attrs
-    assert attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] == "valid"
+    assert attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] == "stale"
     assert attrs[_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR] is True
     assert _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR not in attrs
 

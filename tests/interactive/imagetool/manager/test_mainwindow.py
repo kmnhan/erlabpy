@@ -9593,11 +9593,15 @@ def test_managed_child_tool_shows_reload_reason_without_reloadable_ancestor(
         updated.data = np.asarray(updated.data) + 100.0
         file_path = tmp_path / "scan.h5"
         updated.to_netcdf(file_path, engine="h5netcdf")
-        parent_tool.slicer_area._file_path = file_path
-        parent_tool.slicer_area._load_func = (
-            xr.load_dataarray,
-            {"engine": "h5netcdf"},
-            FileDataSelection(kind="dataarray"),
+        parent_tool.slicer_area.set_data(
+            test_data,
+            file_path=file_path,
+            load_func=(
+                xr.load_dataarray,
+                {"engine": "h5netcdf"},
+                FileDataSelection(kind="dataarray"),
+            ),
+            source_replaced=True,
         )
 
         unavailable_reasons.clear()

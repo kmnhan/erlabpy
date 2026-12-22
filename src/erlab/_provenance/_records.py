@@ -471,10 +471,16 @@ class ToolInput:
     # A target is consumed by an output operation, never by the reference fit.
     target: bool = False
     fixed_role: ScriptInputDataRole = "displayed"
+    label: str = ""
+    source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
 
     @property
     def role(self) -> ScriptInputDataRole:
         return self.source.role if isinstance(self.source, Follow) else self.fixed_role
+
+    @property
+    def node_uid(self) -> str | None:
+        return self.source.entry_id if isinstance(self.source, Follow) else None
 
     @property
     def dependency(self) -> Follow | None:
@@ -497,5 +503,5 @@ class ImageToolEntry:
     preview_unavailable: bool = False
     tracked_inputs: tuple[ToolInput, ...] = ()
     # A requested rerun can remain necessary even if every input reverts.
-    tool_invalidated: bool = False
+    tool_invalidation: typing.Literal["stale", "unavailable"] | None = None
     report_variables: tuple[str, ...] = ()

@@ -3504,11 +3504,9 @@ def _normalize_tool_output_id(output_id: str | enum.Enum) -> str:
 class _ToolPreview:
     """An accepted calculation shared by the named outputs of one tool."""
 
-    input_data: xr.DataArray
     data: xr.DataArray
     settings: ExecutionSettings
     operations: tuple[ToolProvenanceOperation, ...]
-    inputs: Mapping[str, ScriptInput]
     retain: bool = False
     outputs: Mapping[
         str, tuple[xr.DataArray, ToolProvenanceOperation | None, str | None]
@@ -4154,6 +4152,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """
         if self._flushing_restore_work:
             return False
+        attached = self._managed_calculation
+        if (
+            run_on_show_only
+            and attached is not None
+            and attached.uid not in attached.graph
+        ):
+            # A workspace may show the editor before its calculation is bound.
+            return False
         skip_keys = frozenset(skip)
         flushed = False
         task_key = self._restore_work_key(callback, key=key)
@@ -4568,8 +4574,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return self._build_script_provenance(
             definition,
             data=data,
-            script_inputs=self._script_inputs,
-            primary_input=self._primary_input,
+            script_inputs=self.script_inputs,
+            primary_input=self.primary_input,
         )
 
     def output_imagetool_data(self, output_id: str | enum.Enum) -> xr.DataArray | None:
@@ -4667,24 +4673,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Install a result computed from the recorded operations during Refresh."""
         raise NotImplementedError
 
-    def _preview_inputs(
-        self, inputs: tuple[ScriptInput, ...] | None = None, **extra: str
-    ) -> dict[str, ScriptInput]:
-        """Identify the operands accepted by this run in operation slot order."""
-        items = {
-            item.name: item
-            for item in (self.script_inputs if inputs is None else inputs)
-        }
-        names = {"data": self.primary_input or "data", **extra}
-        return {slot: items[name] for slot, name in names.items() if name in items}
-
     def _fit_curve_preview(self, result: xr.Dataset | None) -> _ToolPreview | None:
         """Retain the fitted curve and its report even without a named view."""
         if result is None:
             return None
         return _ToolPreview(
-            input_data=self.tool_data,
-            inputs=self._preview_inputs(),
             data=result.modelfit_best_fit,
             settings=self._accepted_result_settings(),
             operations=(),
@@ -4747,11 +4740,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             else:
                 outputs[output_id] = (data, steps[-1] if steps else None, name)
         return _ToolPreview(
-            input_data=self.tool_data,
             data=primary,
             settings=self._accepted_result_settings(),
             operations=operations,
-            inputs=self._preview_inputs(),
             retain=True,
             outputs=outputs,
             output_alias=alias,
@@ -4824,6 +4815,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @typing.final
     def _notify_data_changed(self, *, request: ToolRequest | None = None) -> None:
         """Report new input data or a completed or discarded calculation."""
+        if (
+            self._managed_calculation is not None
+            and self._pending_input_transaction is not None
+        ):
+            return
         if not (
             self._source_refreshing
             or self._source_refresh_deferred
@@ -5019,11 +5015,18 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @property
     def script_inputs(self) -> tuple[ScriptInput, ...]:
         """Return the fixed named inputs consumed by this tool."""
+        attached = self._managed_calculation
+        if attached is not None and (
+            inputs := attached.graph.tracked_inputs(attached.uid)
+        ):
+            from erlab._provenance._document import tool_input_descriptions
+
+            return tool_input_descriptions(inputs)[0]
         return tuple(item.model_copy(deep=True) for item in self._script_inputs)
 
     def _input_state(self) -> _ToolInputState:
         return _ToolInputState(
-            self._script_inputs, self._primary_input, self._pending_input_transaction
+            self.script_inputs, self.primary_input, self._pending_input_transaction
         ).map_inputs(lambda item: item.model_copy(deep=True))
 
     def _restore_input_state(self, state: _ToolInputState) -> None:
@@ -5099,14 +5102,19 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
         self._pending_input_transaction = replace(pending, prior_fit=fit)
 
-    def _discard_input_transaction(self, *, accepted: bool = False) -> None:
+    def _discard_input_transaction(
+        self, *, accepted: bool = False, resume_pending: bool = True
+    ) -> None:
         previous = self._pending_input_transaction
         self._pending_input_transaction = None
         self._source_refresh_deferred = False
         if not accepted and previous is not None:
             if previous.prior_fit is not None:
                 previous.prior_fit.restore()
-            self._abort_calculation(previous.request)
+            if previous.request is not None and self._managed_calculation is not None:
+                self._managed_calculation.graph.abort_tool(
+                    previous.request, resume_pending=resume_pending
+                )
 
     @property
     def primary_input(self) -> str | None:
@@ -5116,23 +5124,29 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @property
     def source_state(self) -> typing.Literal["fresh", "stale", "unavailable"]:
         """Return whether the bound ImageTool source is fresh, stale, or unavailable."""
+        attached = self._managed_calculation
+        if attached is not None and attached.graph.owns_inputs(attached.uid):
+            return attached.graph.source_state(attached.uid)
         return self._source_state
 
     @property
     def source_auto_update(self) -> bool:
         """Return whether compatible source changes should be applied automatically."""
+        attached = self._managed_calculation
+        if attached is not None and attached.graph.owns_inputs(attached.uid):
+            return attached.graph.auto_enabled(attached.uid)
         return self._source_auto_update
 
     @property
     def source_status_text(self) -> str:
         """Return the status label shown for source bindings that need attention."""
-        if not self._script_inputs:
+        if self.primary_input is None:
             return ""
-        if self._source_state == "stale":
+        if self.source_state == "stale":
             return "Update Available"
-        if self._source_state == "unavailable":
+        if self.source_state == "unavailable":
             return "Update Unavailable"
-        if self._source_auto_update:
+        if self.source_auto_update:
             return "Automatic Updates Enabled"
         return ""
 
@@ -5156,10 +5170,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             raise ValueError("script input names must be unique")
         if normalized and primary_input is None:
             raise ValueError("script inputs require an explicit primary_input")
-        if self._script_inputs:
+        current = self.script_inputs
+        if current:
             current_signature = tuple(
-                (item.name, item.data_role, item.source_spec)
-                for item in self._script_inputs
+                (item.name, item.data_role, item.source_spec) for item in current
             )
             new_signature = tuple(
                 (item.name, item.data_role, item.source_spec) for item in normalized
@@ -5178,24 +5192,18 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         elif primary_input is not None:
             raise ValueError("primary_input requires at least one script input")
 
-        if self._managed_calculation is not None:
-            manager, uid = self._managed_output_imagetool_parent()
-            if (
-                manager is not None
-                and uid is not None
-                and uid in manager._operations.graph
-                and not manager._operations.installing(uid)
-            ):
-                if normalized != self._script_inputs:
-                    raise ValueError(
-                        "A managed tool must accept new inputs with its result"
-                    )
-                graph = manager._operations.graph
-                if graph.owns_inputs(uid):
-                    if state != "fresh":
-                        graph.set_checkpoint_stale(uid, stale=True)
-                    elif graph.is_stale(uid):
-                        state = "stale"
+        attached = self._managed_calculation
+        if attached is not None and attached.graph.owns_inputs(attached.uid):
+            if normalized != current:
+                raise ValueError(
+                    "A managed tool must accept new inputs with its result"
+                )
+            if state != "fresh":
+                attached.graph.set_checkpoint_stale(
+                    attached.uid, stale=True, unavailable=state == "unavailable"
+                )
+            self._set_source_auto_update(auto_update)
+            return
 
         # Restoring the accepted inputs can still discard a pending result.
         changed = (
@@ -5349,6 +5357,17 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         rerun_requested = self._source_refresh_rerun_requested
         self._source_refresh_rerun_requested = False
         transaction = self._pending_input_transaction
+        if transaction is not None and transaction.request is not None:
+            with transaction.publication_context(), self._coalesce_provenance_changes():
+                try:
+                    self._publish_accepted_data(transaction.request)
+                except Exception:
+                    self.abort_source_refresh()
+                    raise
+                self._refresh_source_status_widget()
+                self._notify_provenance_changed()
+                self.sigInfoChanged.emit()
+            return
         with (
             transaction.publication_context()
             if transaction is not None
@@ -5369,19 +5388,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     changed=transaction.script_inputs != self._script_inputs
                 ):
                     self._script_inputs = transaction.script_inputs
-            request = transaction.request if transaction is not None else None
             self._discard_input_transaction(accepted=True)
             state: typing.Literal["stale", "fresh"] = (
                 "stale" if rerun_requested and not self._source_auto_update else "fresh"
             )
-            if request is None:
-                self._set_source_state(state)
-                self._publish_accepted_data()
-            else:
-                with QtCore.QSignalBlocker(self):
-                    self._set_source_state(state)
-                self._publish_accepted_data(request)
-                self.sigInfoChanged.emit()
+            self._set_source_state(state)
+            self._publish_accepted_data()
         if rerun_requested and self._source_auto_update:
             single_shot(self, 0, self._rerun_source_refresh)
 
@@ -5414,7 +5426,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             return
         rerun_requested = self._source_refresh_rerun_requested
         self._source_refresh_rerun_requested = False
-        self._discard_input_transaction()
+        self._discard_input_transaction(resume_pending=resume_pending)
         if active:
             self._set_source_state("stale")
         self._sigSourceRefreshAborted.emit(resume_pending)
@@ -5423,10 +5435,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _set_source_auto_update(self, value: bool) -> None:
         """Update the auto-refresh flag and notify manager-facing UI state."""
-        self._source_auto_update = bool(value)
         attached = self._managed_calculation
         if attached is not None and attached.graph.owns_inputs(attached.uid):
             attached.graph.set_auto(attached.uid, enabled=value)
+        else:
+            self._source_auto_update = bool(value)
         self._refresh_source_status_widget()
         self.sigInfoChanged.emit()
 
@@ -5434,6 +5447,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self, state: typing.Literal["fresh", "stale", "unavailable"]
     ) -> None:
         """Update the source state, refresh the banner, and emit info changes."""
+        attached = self._managed_calculation
+        if attached is not None and attached.graph.owns_inputs(attached.uid):
+            self._refresh_source_status_widget()
+            return
         if state != "stale":
             self._discard_input_transaction()
             self._source_refresh_rerun_requested = False
@@ -5444,17 +5461,17 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _refresh_source_status_widget(self) -> None:
         """Refresh the inline banner that reports update availability."""
         if not self._script_inputs or (
-            self._source_state == "fresh" and not self._source_auto_update
+            self.source_state == "fresh" and not self.source_auto_update
         ):
             self._source_status_bar.hide()
             self._source_status_button.setToolTip("")
             return
 
-        if self._source_state == "stale":
+        if self.source_state == "stale":
             bgcolor = "#f4c26b"
             fgcolor = "#2d2212"
             tooltip = "Click to review or apply the latest compatible data."
-        elif self._source_state == "unavailable":
+        elif self.source_state == "unavailable":
             bgcolor = "#ef8a8a"
             fgcolor = "#3b1111"
             tooltip = (
@@ -5464,7 +5481,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             bgcolor = "#d8dee4"
             fgcolor = "#24292f"
             tooltip = "Click to configure automatic updates."
-        if self._source_auto_update:
+        if self.source_auto_update:
             tooltip += " Automatic updates are enabled."
         self._source_status_button.setText(self.source_status_text)
         self._source_status_button.setToolTip(tooltip)
@@ -5559,33 +5576,63 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _apply_inputs(
         self,
-        inputs: Mapping[str, xr.DataArray],
-        refreshed_script_inputs: Sequence[ScriptInput],
+        inputs: Mapping[str, xr.DataArray] | ToolRequest,
+        refreshed_script_inputs: Sequence[ScriptInput] = (),
         *,
         on_commit: Callable[[], None] | None = None,
-        request: ToolRequest | None = None,
         publication_context: Callable[[], contextlib.AbstractContextManager[None]] = (
             contextlib.nullcontext
         ),
     ) -> bool:
         """Validate and apply one complete input transaction."""
-        if not self._script_inputs:
-            raise RuntimeError("ToolWindow does not define script inputs")
-        refreshed_inputs = tuple(
-            item.model_copy(deep=True) for item in refreshed_script_inputs
-        )
-        expected_signature = tuple(
-            (item.name, item.data_role, item.source_spec)
-            for item in self._script_inputs
-        )
-        refreshed_signature = tuple(
-            (item.name, item.data_role, item.source_spec) for item in refreshed_inputs
-        )
-        expected_names = {name for name, _role, _source in expected_signature}
-        if refreshed_signature != expected_signature:
-            raise ValueError("refreshed inputs do not match the fixed input binding")
+        from concurrent.futures import CancelledError
+
+        from erlab._provenance._graph import ToolRequest
+
+        attached = self._managed_calculation
+        request = None
+        if isinstance(inputs, ToolRequest):
+            request = inputs
+            if (
+                attached is None
+                or attached.uid != request.entry_id
+                or not request.refresh
+                or not attached.graph.request_current(request)
+                or refreshed_script_inputs
+                or on_commit is not None
+            ):
+                raise ValueError("Invalid managed calculation request")
+            refreshed_inputs: tuple[ScriptInput, ...] = ()
+            inputs = {
+                operand.name: attached.graph.read_operand(operand)
+                for operand in request.inputs
+            }
+            expected_names = set(inputs)
+        else:
+            if attached is not None:
+                raise RuntimeError("A managed calculation requires a graph request")
+            if not self._script_inputs:
+                raise RuntimeError("ToolWindow does not define script inputs")
+            refreshed_inputs = tuple(
+                item.model_copy(deep=True) for item in refreshed_script_inputs
+            )
+            expected_signature = tuple(
+                (item.name, item.data_role, item.source_spec)
+                for item in self._script_inputs
+            )
+            refreshed_signature = tuple(
+                (item.name, item.data_role, item.source_spec)
+                for item in refreshed_inputs
+            )
+            expected_names = {name for name, _role, _source in expected_signature}
+            if refreshed_signature != expected_signature:
+                raise ValueError(
+                    "refreshed inputs do not match the fixed input binding"
+                )
 
         def _update(validated: Mapping[str, xr.DataArray]) -> bool | None:
+            if not self._request_current(request):
+                raise CancelledError("The calculation's inputs changed")
             self._discard_input_transaction()
             self._source_refreshing = True
             self._pending_input_transaction = _ToolInputTransaction(
@@ -5734,13 +5781,15 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         view_state = self._plot_state_registry.state_json()
         if view_state is not None:
             attrs["tool_view_state"] = view_state
+        if self._saving_graph_inputs:
+            return attrs
         attrs.update(
-            self._saved_script_input_attrs(self._script_inputs, self._primary_input)
+            self._saved_script_input_attrs(self.script_inputs, self.primary_input)
         )
         if self._script_inputs:
-            attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] = self._source_state
+            attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] = self.source_state
             attrs[_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR] = bool(
-                self._source_auto_update
+                self.source_auto_update
             )
         return attrs
 
@@ -5874,6 +5923,16 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _persistence_input_item_keys(self) -> dict[str, str]:
         """Map canonical input names to their saved data item keys."""
+        attached = self._managed_calculation
+        if attached is not None and (
+            inputs := attached.graph.tracked_inputs(attached.uid)
+        ):
+            return {
+                item.name: _persistence_constants.SAVED_TOOL_DATA_NAME
+                if item.primary
+                else item.name
+                for item in inputs
+            }
         return {
             item.name: (
                 _persistence_constants.SAVED_TOOL_DATA_NAME
@@ -6067,12 +6126,21 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             del payload["input_name"]
         return payload
 
+    @property
+    def _saving_graph_inputs(self) -> bool:
+        attached = self._managed_calculation
+        return (
+            self._save_graph_results is not None
+            and attached is not None
+            and attached.graph.owns_inputs(attached.uid)
+        )
+
     def _saved_tool_data_dataset(self) -> xr.Dataset:
         pending = self._pending_input_transaction
         fit = None if pending is None else pending.prior_fit
         data_items = self._all_persistence_data_items() if fit is None else fit.inputs
-        required_items = {_persistence_constants.SAVED_TOOL_DATA_NAME}
-        required_items.update(self._persistence_input_item_keys().values())
+        input_keys = set(self._persistence_input_item_keys().values())
+        required_items = {_persistence_constants.SAVED_TOOL_DATA_NAME, *input_keys}
         missing_items = required_items.difference(data_items)
         if missing_items:
             missing = min(missing_items)
@@ -6091,12 +6159,17 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             for key in sorted(self._save_graph_results):
                 variables[key] = _tool_data_placeholder()
                 references[key] = {"kind": "graph_result"}
+        graph_inputs = input_keys if self._saving_graph_inputs else set()
         for variable_name, data in data_items.items():
             if not variable_name:
                 raise ValueError("tool data item names must be non-empty strings")
             if variable_name in variables:
                 raise ValueError(f"duplicate tool data item {variable_name!r}")
-            reference = self._reference_saved_tool_data(variable_name, data)
+            reference = (
+                {"kind": "graph_input"}
+                if variable_name in graph_inputs
+                else self._reference_saved_tool_data(variable_name, data)
+            )
             if reference is not None:
                 variables[variable_name] = _tool_data_placeholder()
                 references[variable_name] = reference
@@ -6356,7 +6429,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     f"Saved tool result {variable_name!r} has no workspace checkpoint"
                 )
             return result
-        if kind == "parent_source":
+        if kind in {"graph_input", "parent_source"}:
+            if kind == "graph_input":
+                source_parent_data = (
+                    None
+                    if reference_resolver is None
+                    else reference_resolver({"kind": kind, "slot": variable_name})
+                )
             if source_parent_data is None:
                 raise _MissingSavedToolDataReferenceError(
                     "Saved tool data references parent ImageTool data, but the "
@@ -6365,11 +6444,17 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             script_inputs, primary_input = cls._saved_script_input_metadata(
                 ds.attrs, source_parent_data=source_parent_data
             )
+            name = (
+                primary_input
+                if kind == "parent_source"
+                or variable_name == _persistence_constants.SAVED_TOOL_DATA_NAME
+                else variable_name
+            )
             source_index, source_input = next(
                 (
                     (index, item)
                     for index, item in enumerate(script_inputs)
-                    if item.name == primary_input
+                    if item.name == name
                 ),
                 (None, None),
             )
@@ -6377,6 +6462,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 None if source_input is None else source_input.parsed_source_spec()
             )
             if source_spec is None:
+                if kind == "graph_input" and source_input is not None:
+                    return source_parent_data
                 raise ValueError(
                     "Referenced tool data source provenance is not replayable"
                 )
@@ -6816,9 +6903,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         cls,
         status: M,
         attrs: Mapping[str, typing.Any],
+        *,
+        script_inputs: tuple[ScriptInput, ...] | None = None,
     ) -> CodeTrustManifest | None:
         """Return executable content from saved state and opaque-payload metadata."""
-        script_inputs, _primary_input = cls._saved_script_input_metadata(attrs)
+        if script_inputs is None:
+            script_inputs, _primary_input = cls._saved_script_input_metadata(attrs)
         references = cls._saved_tool_data_references_from_metadata(attrs)
         input_entries = tuple(cls._script_inputs_code_trust_entries(script_inputs))
         reference_entries = tuple(cls._saved_reference_code_trust_entries(references))
@@ -6848,7 +6938,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return executable content for the current in-memory document."""
         input_entries = tuple(
             self._script_inputs_code_trust_entries(
-                self._script_inputs if script_inputs is None else script_inputs
+                self.script_inputs if script_inputs is None else script_inputs
             )
         )
         if self._CODE_TRUST_DOMAIN is None:

@@ -472,6 +472,19 @@ def _set_imagetool_provenance_attrs(
         attrs[key] = history
 
 
+_TOOL_BINDING_ATTRS = frozenset(
+    (
+        _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR,
+        _persistence_constants.TOOL_PRIMARY_INPUT_ATTR,
+        _persistence_constants.TOOL_SOURCE_SPEC_ATTR,
+        _persistence_constants.TOOL_SOURCE_BINDING_ATTR,
+        _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR,
+        _persistence_constants.TOOL_SOURCE_STATE_ATTR,
+        _persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR,
+    )
+)
+
+
 _IMAGETOOL_UPDATE_ATTRS = (
     _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR,
     "manager_node_live_source_binding",

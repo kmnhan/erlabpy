@@ -601,23 +601,67 @@ class RecordedSpec(ToolProvenanceSpec):
 class _ToolOperand(_Record):
     name: str
     binding: _Bound
-    revision: _Id
+    revision_id: _Id
     selection: tuple[_Operation, ...] = ()
     primary: bool = False
     target: bool = False
     fixed_role: ScriptInputDataRole = "displayed"
+    label: str = ""
+    source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+
+    @property
+    def node_uid(self) -> str | None:
+        return self.binding[1] if self.binding[0] == "follow" else None
+
+    @property
+    def role(self) -> ScriptInputDataRole:
+        return self.binding[2] if self.binding[0] == "follow" else self.fixed_role
 
     @classmethod
     def capture(cls, item: ToolInput, binding: _Bound) -> typing.Self:
         return cls(
             name=item.name,
             binding=binding,
-            revision=item.revision_id,
+            revision_id=item.revision_id,
             selection=copy.deepcopy(item.selection),
             primary=item.primary,
             target=item.target,
             fixed_role=item.fixed_role,
+            label=item.label,
+            source_kind=item.source_kind,
         )
+
+
+def tool_input_descriptions(
+    operands: Iterable[ToolInput | _ToolOperand],
+) -> tuple[tuple[ScriptInput, ...], str | None]:
+    """Describe the saved graph slots for the standalone ToolWindow interface."""
+    inputs = []
+    primary = None
+    for item in operands:
+        if item.primary:
+            if primary is not None:
+                raise ValueError("Multiple primary tool inputs")
+            primary = item.name
+        selection = None
+        if item.source_kind is not None or item.selection:
+            selection = ToolProvenanceSpec(
+                kind=item.source_kind or "selection", source_operations=item.selection
+            )
+        inputs.append(
+            ScriptInput(
+                name=item.name,
+                label=item.label or item.name,
+                revision_id=item.revision_id,
+                data_role=item.role,
+                node_uid=item.node_uid,
+                follow_source=item.node_uid is not None,
+                source_spec=None
+                if selection is None
+                else selection.model_dump(mode="json"),
+            )
+        )
+    return tuple(inputs), primary
 
 
 class _Entry(_Record):
@@ -638,8 +682,8 @@ class _Entry(_Record):
     tracked_inputs: tuple[_ToolOperand, ...] = pydantic.Field(
         default=(), exclude_if=lambda value: not value
     )
-    tool_invalidated: bool = pydantic.Field(
-        default=False, exclude_if=lambda value: not value
+    tool_invalidation: typing.Literal["stale", "unavailable"] | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
 
@@ -791,7 +835,7 @@ class GraphDocument(_Record):
                     stale=graph.is_stale(uid),
                     outputs=dict(row.outputs),
                     preview_unavailable=row.preview_unavailable,
-                    tool_invalidated=row.tool_invalidated,
+                    tool_invalidation=row.tool_invalidation,
                     report_variables=row.report_variables,
                     tracked_inputs=tuple(
                         _ToolOperand.capture(item, binding(item.source))
@@ -1023,21 +1067,27 @@ class GraphDocument(_Record):
                 source,
                 outputs=outputs,
                 preview_unavailable=saved_entry.preview_unavailable,
-                tool_invalidated=saved_entry.tool_invalidated,
+                tool_invalidation=saved_entry.tool_invalidation,
                 report_variables=saved_entry.report_variables,
                 tracked_inputs=tuple(
                     ToolInput(
                         item.name,
                         binding(item.binding),
-                        revision(item.revision),
+                        revision(item.revision_id),
                         copy.deepcopy(item.selection),
                         item.primary,
                         item.target,
                         item.fixed_role,
+                        item.label,
+                        item.source_kind,
                     )
                     for item in saved_entry.tracked_inputs
                 ),
             )
+            # A virtual input may no longer be displayed by any open window.
+            # Keep the exact value used by the calculation across the next save.
+            for item in entry.tracked_inputs:
+                update._visible(item.revision_id, checkpoint)
             update.bind(entry, checkpoint, checkpoint)
             if saved_entry.stale:
                 update.stale.add(uid)
@@ -1053,13 +1103,13 @@ class GraphDocument(_Record):
         }
         staged._check_cycles(sources)
         for uid, row in staged._entries.items():
-            if row.tool_invalidated and not row.tracked_inputs:
+            if row.tool_invalidation and not row.tracked_inputs:
                 raise ValueError("Missing invalidated tool inputs")
             if (
                 row.tracked_inputs
                 and uid not in staged._stale
                 and (
-                    row.tool_invalidated
+                    row.tool_invalidation
                     or staged._tool_inputs_changed(row.tracked_inputs)
                 )
             ):

@@ -28,6 +28,7 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
+from erlab._provenance._document import tool_input_descriptions
 from erlab._provenance._files import _deserialize_loader_kwargs, _file_path_stem
 from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import (
@@ -40,6 +41,7 @@ from erlab._provenance._operations import ImageToolSelectionSourceBinding
 from erlab.extensions._models import _script_name_key
 from erlab.interactive import _persistence_constants, _qt_state
 from erlab.interactive._code_trust import untrusted_document_trust
+from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._dialogs import (
     _ChooseFromDataTreeDialog,
@@ -592,22 +594,35 @@ class _WorkspaceLoader:
             )
         return node.data_for_role(data_role)
 
-    def _workspace_tool_result(
+    def _workspace_tool_array(
         self,
         ds: xr.Dataset,
         owner: _ImageToolWrapper | _ManagedWindowNode | None,
-        output_id: str | None,
+        *,
+        output_id: str | None = None,
+        slot: str | None = None,
     ) -> xr.DataArray | None:
-        """Read the editor's accepted checkpoint without following a result window."""
+        """Read the editor's accepted operand or result without following a window."""
         if owner is None:
             # Visible tools open before the Manager attaches the graph.
             uid = self._workspace_saved_uid_from_dataset(ds)
             if self._incoming_graph is None or uid is None:
                 return None
             saved = self._incoming_graph.entries.get(uid)
-            if saved is None or saved.preview_unavailable:
+            if saved is None:
                 return None
-            key = saved.displayed if output_id is None else saved.outputs.get(output_id)
+            if slot is not None:
+                key = _serialization.tool_input_revisions(saved.tracked_inputs).get(
+                    slot
+                )
+            elif saved.preview_unavailable:
+                return None
+            else:
+                key = (
+                    saved.displayed
+                    if output_id is None
+                    else saved.outputs.get(output_id)
+                )
             if (
                 self._revision_load_roots is None
                 or key not in self._revision_load_roots
@@ -616,6 +631,11 @@ class _WorkspaceLoader:
         else:
             # Import can reassign both IDs before a hidden tool opens.
             graph = self._manager._operations.graph
+            if slot is not None:
+                inputs = _serialization.tool_input_revisions(
+                    graph.tracked_inputs(owner.uid)
+                )
+                return graph.data(inputs[slot]) if slot in inputs else None
             key = graph.tool_result_revisions(owner.uid).get(output_id)
         store = self._manager._provenance_revisions
         if key is None or not store.has_data(key):
@@ -690,7 +710,11 @@ class _WorkspaceLoader:
             payload: Mapping[str, typing.Any],
         ) -> xr.DataArray | None:
             if payload.get("kind") == "graph_result":
-                return self._workspace_tool_result(ds, owner_node, payload["output_id"])
+                return self._workspace_tool_array(
+                    ds, owner_node, output_id=payload["output_id"]
+                )
+            if payload.get("kind") == "graph_input":
+                return self._workspace_tool_array(ds, owner_node, slot=payload["slot"])
             node_uid = payload.get("node_uid")
             if not isinstance(node_uid, str) or not node_uid:
                 return None
@@ -784,6 +808,26 @@ class _WorkspaceLoader:
         """Normalize saved ToolWindow inputs with the loaded revision store."""
         inputs_attr = _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
         tool_cls = erlab.interactive.utils.ToolWindow
+        document = self._incoming_graph
+        uid = self._workspace_saved_uid_from_dataset(ds)
+        if (
+            document is not None
+            and uid is not None
+            and (entry := document.entries.get(uid)) is not None
+            and entry.tracked_inputs
+        ):
+            # Supply the ToolWindow interface once. Native workspaces persist only
+            # the graph, including for deferred editors.
+            inputs, primary = tool_input_descriptions(entry.tracked_inputs)
+            restored = ds.copy(deep=False)
+            restored.attrs.update(tool_cls._saved_script_input_attrs(inputs, primary))
+            restored.attrs[_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR] = (
+                entry.auto
+            )
+            restored.attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] = (
+                "stale" if entry.stale else "fresh"
+            )
+            return restored
         if inputs_attr in ds.attrs:
             script_inputs, primary_input = tool_cls._saved_script_input_metadata(
                 ds.attrs

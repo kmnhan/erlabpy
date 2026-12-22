@@ -20,6 +20,9 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._document import _ToolOperand
+    from erlab._provenance._records import ToolInput
+
 
 _STALE_BACKEND_ENCODING_KEYS = frozenset(
     (
@@ -41,6 +44,21 @@ def tool_data_blob_dim(variable_name: str) -> str:
         f"{_persistence_constants.SAVED_TOOL_DATA_BLOB_DIM_PREFIX}"
         f"{variable_name.encode().hex()}>"
     )
+
+
+def tool_input_revisions(
+    inputs: collections.abc.Iterable[ToolInput | _ToolOperand],
+) -> dict[str, str]:
+    """Map each saved input variable to the operand selected by the graph."""
+    result = {}
+    for item in inputs:
+        name = (
+            _persistence_constants.SAVED_TOOL_DATA_NAME if item.primary else item.name
+        )
+        if name in result:
+            raise ValueError("Duplicate tool input slot")
+        result[name] = item.revision_id
+    return result
 
 
 def decode_tool_data_references(
@@ -72,8 +90,13 @@ def decode_tool_data_references(
             token = reference.get("node_snapshot_token")
             if token is not None and (not isinstance(token, str) or not token):
                 raise ValueError("Invalid saved tool data reference token")
-        elif kind == "graph_result":
-            if variable_name == _persistence_constants.SAVED_TOOL_DATA_NAME:
+        elif kind in {"graph_input", "graph_result"}:
+            if reference.keys() != {"kind"}:
+                raise ValueError("Only the graph can supply a tool input or result")
+            if (
+                kind == "graph_result"
+                and variable_name == _persistence_constants.SAVED_TOOL_DATA_NAME
+            ):
                 raise ValueError("A tool input cannot be a graph result")
         elif kind != "parent_source":
             raise ValueError(f"Unsupported saved tool data reference kind: {kind!r}")

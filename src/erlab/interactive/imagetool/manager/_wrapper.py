@@ -732,6 +732,14 @@ class _ManagedWindowNode(QtCore.QObject):
         self.manager._workspace_state.binding_generation += 1
         self._tool_provenance_revision_key = (tool, tool.provenance_revision)
         self._imagetool = None
+        # Approval may restore and normalize an accepted report immediately.
+        if tool._uses_graph():
+            operations = self.manager._operations
+            tool._managed_calculation = erlab.interactive.utils._ManagedCalculation(
+                self.uid,
+                operations.graph,
+                self._handle_tool_data_changed,
+            )
         self.manager._workspace_controller._configure_tool_code_trust(
             tool,
             location_getter=lambda: (
@@ -745,14 +753,7 @@ class _ManagedWindowNode(QtCore.QObject):
         tool.installEventFilter(self)
         tool.sigInfoChanged.connect(self._handle_tool_info_changed)
         tool.sigStateChanged.connect(self._handle_tool_state_changed)
-        if tool._uses_graph():
-            operations = self.manager._operations
-            tool._managed_calculation = erlab.interactive.utils._ManagedCalculation(
-                self.uid,
-                operations.graph,
-                self._handle_tool_data_changed,
-            )
-        else:
+        if not tool._uses_graph():
             tool.sigDataChanged.connect(self._handle_tool_data_changed)
         tool._managed_output_edit = self._handle_output_settings_changed
         tool.sigProvenanceChanged.connect(self._handle_tool_provenance_changed)
@@ -1022,6 +1023,12 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def _tool_input_metadata(self) -> tuple[tuple[ScriptInput, ...], str | None]:
         """Return live or deferred canonical ToolWindow input metadata."""
+        if not self.is_imagetool and (
+            inputs := self.manager._operations.graph.tracked_inputs(self.uid)
+        ):
+            from erlab._provenance._document import tool_input_descriptions
+
+            return tool_input_descriptions(inputs)
         if self.tool_window is not None:
             return self.tool_window.script_inputs, self.tool_window.primary_input
         if (
@@ -1041,6 +1048,10 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def dependency_inputs(self) -> tuple[ScriptInput, ...]:
         """Return the input bindings that the native graph does not supply."""
+        if not self.is_imagetool and self.manager._operations.graph.owns_inputs(
+            self.uid
+        ):
+            return ()
         if self.is_imagetool:
             spec = self.persistence_provenance_spec
             return () if spec is None else spec.replay_inputs
@@ -2544,12 +2555,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def source_state(self) -> _source_state_type:
         graph = self.manager._operations.graph
         if graph.owns_inputs(self.uid):
-            if graph.auto_error(self.uid) is not None or (
-                self.tool_window is not None
-                and self.tool_window.source_state == "unavailable"
-            ):
-                return "unavailable"
-            return "stale" if graph.is_stale(self.uid) else "fresh"
+            return graph.source_state(self.uid)
         if self.tool_window is not None:
             return self.tool_window.source_state
         return self._source_state
@@ -2558,7 +2564,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def source_auto_update(self) -> bool:
         graph = self.manager._operations.graph
         if graph.owns_inputs(self.uid):
-            return graph.entry(self.uid).auto
+            return graph.auto_enabled(self.uid)
         if self.tool_window is not None:
             return self.tool_window.source_auto_update
         return self._source_auto_update
@@ -2643,7 +2649,7 @@ class _ManagedWindowNode(QtCore.QObject):
         ids = set(_spec_revision_ids(self._source_spec))
         if self.is_imagetool:
             ids.update(_spec_revision_ids(self._provenance_spec))
-        else:
+        elif not self.manager._operations.graph.owns_inputs(self.uid):
             ids.update(_script_input_revision_ids(self.active_tool_script_inputs))
         if self._legacy_source_history_id is not None:
             ids.add(self._legacy_source_history_id)
@@ -3358,18 +3364,30 @@ class _ManagedWindowNode(QtCore.QObject):
                 functools.partial(self._resume_tool_source_refresh, self.uid, preview),
             )
             return
-        self._sync_tool_provenance_revision()
-        manager._mark_node_data_dirty(self.uid)
         tool = self.tool_window
-        if tool is not None and tool._uses_graph():
+
+        def committed() -> None:
+            if request is not None and request.refresh and tool is not None:
+                tool._discard_input_transaction(accepted=True)
+            self._sync_tool_provenance_revision()
+            manager._mark_node_data_dirty(self.uid)
             if not self._suspend_snapshot_token_updates:
                 self._stage_snapshot_token()
-                manager._operations.accept_tool_result(self, preview, request)
                 self._schedule_snapshot_token_refresh(defer_refresh=True)
+            if not self._suspend_descendant_signal_propagation:
+                self._queue_tool_data_refresh()
+
+        if tool is not None and tool._uses_graph():
+            if not self._suspend_snapshot_token_updates:
+                manager._operations.accept_tool_result(
+                    self, preview, request, on_commit=committed
+                )
         else:
+            self._sync_tool_provenance_revision()
+            manager._mark_node_data_dirty(self.uid)
             self._advance_snapshot_token(defer_refresh=True)
-        if not self._suspend_descendant_signal_propagation:
-            self._queue_tool_data_refresh()
+            if not self._suspend_descendant_signal_propagation:
+                self._queue_tool_data_refresh()
 
     def _queue_tool_data_refresh(self) -> None:
         self.manager._queue_idle_work(
@@ -3430,6 +3448,8 @@ class _ManagedWindowNode(QtCore.QObject):
         if tool_window is None:
             return
         self._sync_input_readers()
+        if manager._operations.graph.owns_inputs(self.uid):
+            return
         if not resume_pending:
             manager._dependency_tracker.discard_source_refresh_chain(self.uid)
             return
@@ -3459,13 +3479,23 @@ class _ManagedWindowNode(QtCore.QObject):
         operations = self.manager._operations
         if not operations.graph.has_recipe(self.uid):
             tool = self.tool_window
-            if self._source_state == state and (
-                tool is None or tool.source_state == state
-            ):
-                return
-            self._source_state = state
-            if tool is not None and tool.source_state != state:
-                tool._set_source_state(state)
+            if operations.graph.owns_inputs(self.uid):
+                if tool is not None:
+                    if (
+                        not operations.graph.is_stale(self.uid)
+                        and not tool._pending_inputs_current()
+                    ):
+                        # Undo restored the accepted input while a refit was running.
+                        tool.abort_source_refresh()
+                    tool._refresh_source_status_widget()
+            else:
+                if self._source_state == state and (
+                    tool is None or tool.source_state == state
+                ):
+                    return
+                self._source_state = state
+                if tool is not None and tool.source_state != state:
+                    tool._set_source_state(state)
             # Reflecting a graph notification is not a new tool invalidation.
             if not operations.installing(self.uid) and not operations.graph.owns_inputs(
                 self.uid

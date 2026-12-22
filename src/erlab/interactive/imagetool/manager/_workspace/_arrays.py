@@ -965,6 +965,14 @@ def _native_variable_attrs(dataset: h5py.Dataset) -> bool:
     ):
         if name in group:
             data = group[name]
+            # A netCDF placeholder has no first dimension ID. Its report
+            # variables still use the netCDF scalar attribute convention.
+            if (
+                name == _persistence_constants.SAVED_TOOL_DATA_NAME
+                and data.shape == (0,)
+                and _persistence_constants.SAVED_TOOL_DATA_REFERENCE_DIM in group
+            ):
+                return False
             return (
                 "_Netcdf4Coordinates" in data.attrs
                 and "_Netcdf4Dimid" not in data.attrs

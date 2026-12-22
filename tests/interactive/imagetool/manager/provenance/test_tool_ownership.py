@@ -455,6 +455,9 @@ def test_completed_refit_publishes_inputs_once(calculation, qtbot, monkeypatch):
 
     def inspect():
         (used,) = graph.entry(editor).tracked_inputs
+        assert not tool._source_refresh_deferred
+        assert tool.script_inputs[0].revision_id == used.revision_id
+        xr.testing.assert_identical(tool._recorded_report(), graph.tool_report(editor))
         published.append((graph.current_revision(editor), used.revision_id))
 
     monkeypatch.setattr(
@@ -710,7 +713,7 @@ def test_tool_cannot_redirect_an_accepted_input(calculation):
 
 
 @pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
-@pytest.mark.parametrize("change", ["role", "selection"])
+@pytest.mark.parametrize("change", ["role", "selection", "reference", "extra_slot"])
 def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path, change):
     manager, editor, _ = calculation
     controller = manager._workspace_controller
@@ -721,15 +724,35 @@ def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path, chang
     saved = next(node for node in manifest["nodes"] if node["uid"] == editor)
     attrs = workspace_format._restore_workspace_manifest_attrs(saved["payload_attrs"])
     key = _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
-    (operand,) = json.loads(attrs[key])
-    assert operand.get("data_role", "displayed") == "displayed"
-    if change == "role":
-        operand["data_role"] = "source"
+    assert key not in attrs
+    assert _persistence_constants.TOOL_PRIMARY_INPUT_ATTR not in attrs
+    assert _persistence_constants.TOOL_SOURCE_STATE_ATTR not in attrs
+    assert _persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR not in attrs
+    references = _persistence_constants.TOOL_DATA_REFERENCES_ATTR
+    data_key = _persistence_constants.SAVED_TOOL_DATA_NAME
+    assert json.loads(attrs[references])[data_key] == {"kind": "graph_input"}
+    tool = manager.get_childtool(editor)
+    (item,) = tool.script_inputs
+    if change == "extra_slot":
+        attrs[references] = json.dumps(
+            {
+                **json.loads(attrs[references]),
+                "second": {"kind": "graph_input"},
+            }
+        )
+    elif change == "reference":
+        attrs[references] = json.dumps(
+            {data_key: {"kind": "manager_node", "node_uid": editor}}
+        )
     else:
-        operand["source_spec"] = selection(
-            IselOperation(kwargs={"beta": slice(1, 4)})
-        ).model_dump(mode="json")
-    attrs[key] = json.dumps([operand])
+        forged = item.model_dump(mode="json")
+        if change == "role":
+            forged["data_role"] = "source"
+        else:
+            forged["source_spec"] = selection(
+                IselOperation(kwargs={"beta": slice(1, 4)})
+            ).model_dump(mode="json")
+        attrs[key] = json.dumps([forged])
     saved["payload_attrs"] = workspace_format._workspace_manifest_attrs(attrs)
     before = manager._operations.graph.entry_ids
     with pytest.raises(ValueError, match="input"):
@@ -1559,6 +1582,8 @@ def test_direct_update_cannot_replace_managed_data(calculation, monkeypatch):
     inputs = tool.validate_update_inputs({"data": data * 5})
     with pytest.raises(RuntimeError, match="managed"):
         tool.update_inputs(inputs)
+    with pytest.raises(RuntimeError, match="managed"):
+        tool._apply_inputs(inputs, tool.script_inputs)
     xr.testing.assert_identical(data, tool.tool_data)
     assert graph.entry(editor) == initial
     for uid, expected in results.items():
@@ -1597,7 +1622,13 @@ def test_save_from_update_listener_reopens(calculation, qtbot, tmp_path, monkeyp
     )
     signal.connect(save)
     try:
-        assert manager._operations.update(output)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                tool,
+                "_restore_input_state",
+                lambda *_: pytest.fail("The graph must be the only input binding"),
+            )
+            assert manager._operations.update(output)
     finally:
         signal.disconnect(save)
     assert requested

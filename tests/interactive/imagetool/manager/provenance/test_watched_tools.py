@@ -2630,14 +2630,15 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
             qtbot.wait_until(entered.is_set)
             tool._set_source_auto_update(True)
             parent.slicer_area.replace_source_data(latest)
-            qtbot.wait_until(
-                lambda: manager._dependency_tracker.source_refresh_queued(uid, uid)
-            )
+            task = tool._denoise_task
+            assert task is not None
+            graph = manager._operations.graph
+            qtbot.wait_until(lambda: not graph.request_current(task.request))
+            wait_for_idle_work(qtbot, manager)
+            assert not manager._dependency_tracker.source_refresh_queued(uid, uid)
             assert tool._source_refresh_deferred
             xr.testing.assert_identical(tool.tool_data, data)
             xr.testing.assert_identical(output.slicer_area.data, data * 2)
-            task = tool._denoise_task
-            assert task is not None
             if completion == "restore_state":
                 tool.tool_status = pre_run_status
             elif completion == "close":

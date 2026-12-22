@@ -15,7 +15,7 @@ import erlab.interactive.imagetool.manager._workspace._format as workspace_forma
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
 from erlab._code_trust import CodeTrustReason
 from erlab._provenance import Application
-from erlab._provenance._document import GraphDocument
+from erlab._provenance._document import GraphDocument, tool_input_descriptions
 from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
@@ -131,6 +131,8 @@ def _entry_attrs(entry: Mapping[str, typing.Any]) -> dict[str, typing.Any]:
 
 def _tool_code_trust_from_attrs(
     attrs: Mapping[str, typing.Any],
+    *,
+    inputs: tuple[ScriptInput, ...] | None = None,
 ):
     identifier = attrs.get("tool_cls_qualname")
     if identifier is None:
@@ -145,7 +147,9 @@ def _tool_code_trust_from_attrs(
         status = tool_cls.StateModel.model_validate_json(tool_state)
         manifest_attrs = dict(attrs)
         manifest_attrs.pop(_persistence_constants.TOOL_SOURCE_SPEC_ATTR, None)
-        return tool_cls._code_trust_manifest_from_saved_metadata(status, manifest_attrs)
+        return tool_cls._code_trust_manifest_from_saved_metadata(
+            status, manifest_attrs, script_inputs=inputs
+        )
     except Exception as exc:
         raise TypeError("Workspace tool trust metadata could not be inspected") from exc
 
@@ -351,6 +355,7 @@ def workspace_code_trust_manifest(
     """Build the signed executable manifest from workspace metadata only."""
     inventory = _CodeInventory(inspections)
     entries = []
+    document = workspace_format._workspace_operation_graph(workspace_manifest)
     for node_entry in workspace_format._iter_workspace_manifest_node_entries(
         workspace_manifest
     ):
@@ -365,7 +370,17 @@ def workspace_code_trust_manifest(
         )
         if not is_imagetool:
             attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
-        tool_manifest = _tool_code_trust_from_attrs(attrs)
+        uid = node_entry.get("uid")
+        inputs = None
+        if (
+            not is_imagetool
+            and document is not None
+            and isinstance(uid, str)
+            and (entry := document.entries.get(uid)) is not None
+            and entry.tracked_inputs
+        ):
+            inputs, _ = tool_input_descriptions(entry.tracked_inputs)
+        tool_manifest = _tool_code_trust_from_attrs(attrs, inputs=inputs)
         entries += _node_code_trust_entries(
             inventory,
             path,
@@ -377,7 +392,6 @@ def workspace_code_trust_manifest(
                 else (_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,)
             ),
         )
-    document = workspace_format._workspace_operation_graph(workspace_manifest)
     entries.extend(
         _history_code_trust_entries(
             inventory, _saved_revision_specs(workspace_manifest), document

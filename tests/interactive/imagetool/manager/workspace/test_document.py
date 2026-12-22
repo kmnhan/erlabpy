@@ -2834,7 +2834,15 @@ def test_manager_workspace_roundtrip_fit1d_child(
 
         restored_spec = manager._child_node(child_uid).displayed_provenance_spec
         assert restored_spec is not None
-        assert restored_spec.script_inputs[0].parsed_provenance_spec() is not None
+        (source,) = restored_spec.script_inputs
+        graph = manager._operations.graph
+        assert (
+            source.revision_id == graph.entry(child_uid).tracked_inputs[0].revision_id
+        )
+        assert (
+            manager._provenance_revisions.input_producer(source)
+            == full_data().to_replay_spec()
+        )
 
 
 def test_manager_workspace_roundtrip_weighted_ftool_preserves_both_input_uids(
@@ -2936,7 +2944,15 @@ def test_manager_workspace_roundtrip_fit2d_child(
 
         restored_spec = manager._child_node(child_uid).displayed_provenance_spec
         assert restored_spec is not None
-        assert restored_spec.script_inputs[0].parsed_provenance_spec() is not None
+        (source,) = restored_spec.script_inputs
+        graph = manager._operations.graph
+        assert (
+            source.revision_id == graph.entry(child_uid).tracked_inputs[0].revision_id
+        )
+        assert (
+            manager._provenance_revisions.input_producer(source)
+            == full_data().to_replay_spec()
+        )
 
 
 def test_manager_workspace_roundtrip_fit2d_child_with_spaced_axis(

@@ -698,11 +698,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
         return erlab.interactive.utils._ToolPreview(
-            input_data=self.tool_data,
             data=self.result,
             settings=self._result_settings,
             operations=self._result_operations,
-            inputs=self._preview_inputs(),
         )
 
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:

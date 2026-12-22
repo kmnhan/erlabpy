@@ -1443,8 +1443,15 @@ class _WorkspaceSaver:
         else:
             attrs["tool_title"] = node.name
 
-        script_inputs = node.tool_script_inputs
         references = self._pending_workspace_tool_references(attrs) or {}
+        if any(
+            isinstance(reference, dict) and reference.get("kind") == "graph_input"
+            for reference in references.values()
+        ):
+            for key in workspace_format._TOOL_BINDING_ATTRS:
+                attrs.pop(key, None)
+            return attrs
+        script_inputs = node.tool_script_inputs
         has_legacy_parent_reference = any(
             isinstance(reference, dict) and reference.get("kind") == "parent_source"
             for reference in references.values()
@@ -1566,7 +1573,7 @@ class _WorkspaceSaver:
                     if isinstance(parent_uid, str):
                         unavailable_uids.add(parent_uid)
                 continue
-            if kind == "graph_result":
+            if kind in {"graph_input", "graph_result"}:
                 if node.uid not in self._manager._operations.graph:
                     available = False
                 continue

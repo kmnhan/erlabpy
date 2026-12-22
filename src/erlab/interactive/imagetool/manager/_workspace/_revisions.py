@@ -11,7 +11,7 @@ from graphlib import CycleError, TopologicalSorter
 from erlab._provenance._checkpoint import _immutable_values
 from erlab._provenance._code import _validate_active_name
 from erlab._provenance._migration import parse_legacy_history
-from erlab._provenance._model import parse_script_inputs, parse_tool_provenance_spec
+from erlab._provenance._model import parse_tool_provenance_spec
 from erlab._provenance._trust import provenance_requires_code_trust
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
@@ -473,37 +473,24 @@ def _validate_window_histories(
             continue
         saved = document.entries[uid]
         if node.get("kind") == "tool":
-            # The portable tool metadata also names the inputs for a rerun.
-            # It cannot redirect a graph edge when the editor materializes.
-            key = _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
-            primary = _persistence_constants.TOOL_PRIMARY_INPUT_ATTR
+            if not saved.tracked_inputs:
+                continue
+            key = _persistence_constants.TOOL_DATA_REFERENCES_ATTR
             attrs = workspace_format._restore_workspace_manifest_attrs(
-                node.get("payload_attrs"), keys=frozenset({key, primary})
+                node.get("payload_attrs"),
+                keys=workspace_format._TOOL_BINDING_ATTRS | {key},
             )
-            bindings = {
-                item.name: item
-                for item in parse_script_inputs(attrs.get(key))
-                if item.revision_id is not None
-            }
-            for operand in saved.tracked_inputs:
-                item = bindings.pop(operand.name, None)
-                if item is None:
-                    raise ValueError("Missing tool input in workspace")
-                transform = item.parsed_source_spec()
-                source = operand.binding
-                if (
-                    operand.revision != item.revision_id
-                    or (source[2] if source[0] == "follow" else operand.fixed_role)
-                    != item.data_role
-                    or (source[1] if source[0] == "follow" else None)
-                    != (item.node_uid if item.follow_source else None)
-                    or operand.primary != (item.name == attrs.get(primary))
-                    or operand.selection
-                    != (() if transform is None else transform.operations)
-                ):
-                    raise ValueError("Conflicting tool inputs in workspace")
-            if bindings:
-                raise ValueError("Unexpected tool input in workspace")
+            if workspace_format._TOOL_BINDING_ATTRS.intersection(attrs):
+                raise ValueError("Conflicting tool inputs in workspace")
+            references = _serialization.decode_tool_data_references(attrs.get(key))
+            inputs = _serialization.tool_input_revisions(saved.tracked_inputs)
+            if inputs.keys() != {
+                name for name, ref in references.items() if ref["kind"] == "graph_input"
+            }:
+                raise ValueError("Conflicting saved tool input reference")
+            for revision in inputs.values():
+                if revision not in records or records[revision].checkpoint is None:
+                    raise ValueError("Missing tool input checkpoint")
             continue
         if node.get("kind") != "imagetool":
             continue

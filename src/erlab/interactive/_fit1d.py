@@ -1924,7 +1924,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._cancel_fit_for_state_change()
             self._clear_model_curves()
             return
-        self._restore_pending_fit_result()
+        if self._PERSISTED_FIT_RESULT_VAR not in self._deferred_restore_work:
+            self._restore_pending_fit_result()
         self._update_fit_curve()
 
     def _fit_finished_connection_key(
@@ -4646,6 +4647,14 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         normalized_entry = self._fit_result_code_trust_entry(normalized_blob)
 
         def apply_restored_result() -> None:
+            attached = self._managed_calculation
+            if attached is not None and not np.array_equal(normalized_blob, blob):
+                attached.graph.reencode_tool_report(
+                    attached.uid,
+                    self._PERSISTED_FIT_RESULT_VAR,
+                    blob.tobytes(),
+                    xr.DataArray(normalized_blob, dims=self._PERSISTED_FIT_RESULT_DIM),
+                )
             self._serialized_fit_result_blob = normalized_blob
             self._pending_persisted_fit_is_current = None
             self._apply_restored_fit_result(result_ds, fit_is_current=fit_is_current)
@@ -5398,7 +5407,13 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         """Return the revisions that supplied the data being fitted."""
         # Refit after update starts the worker before the refresh commits.
         pending = self._pending_input_transaction
-        return self._script_inputs if pending is None else pending.script_inputs
+        if pending is None:
+            return self.script_inputs
+        if pending.request is not None:
+            from erlab._provenance._document import tool_input_descriptions
+
+            return tool_input_descriptions(pending.request.inputs)[0]
+        return pending.script_inputs
 
     def _figure_fit_provenance(self) -> ToolProvenanceSpec | None:
         return self._build_script_provenance(
