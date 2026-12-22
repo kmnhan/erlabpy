@@ -1694,7 +1694,9 @@ class _ManagedWindowNode(QtCore.QObject):
             pending_payload_kind=self._pending_workspace_payload_kind,
             node_source_spec=self._source_spec,
             node_provenance_spec=self._provenance_spec,
-            tool_input_state=None if tool is None else tool._input_state(),
+            tool_input_state=None
+            if tool is None or self.manager._operations.graph.owns_inputs(self.uid)
+            else tool._input_state(),
             pending_payload_attrs=(
                 None
                 if self._pending_workspace_payload_attrs is None
@@ -1786,9 +1788,7 @@ class _ManagedWindowNode(QtCore.QObject):
             self.update_pending_workspace_payload_attrs(snapshot.pending_payload_attrs)
 
         tool = snapshot.tool_window
-        if tool is not None:
-            if snapshot.tool_input_state is None:
-                raise RuntimeError("ToolWindow input state is missing")
+        if tool is not None and snapshot.tool_input_state is not None:
             tool._restore_input_state(snapshot.tool_input_state)
 
         if snapshot.imagetool is not None and node_provenance_changed:

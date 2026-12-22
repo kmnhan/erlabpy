@@ -632,6 +632,17 @@ class _ToolOperand(_Record):
         )
 
 
+def tool_input_selection(
+    item: ToolInput | _ToolOperand,
+) -> ToolProvenanceSpec | None:
+    """Expose only the live selection at the ToolWindow interface."""
+    if item.source_kind is None and not item.selection:
+        return None
+    return ToolProvenanceSpec(
+        kind=item.source_kind or "selection", source_operations=item.selection
+    )
+
+
 def tool_input_descriptions(
     operands: Iterable[ToolInput | _ToolOperand],
 ) -> tuple[tuple[ScriptInput, ...], str | None]:
@@ -643,11 +654,7 @@ def tool_input_descriptions(
             if primary is not None:
                 raise ValueError("Multiple primary tool inputs")
             primary = item.name
-        selection = None
-        if item.source_kind is not None or item.selection:
-            selection = ToolProvenanceSpec(
-                kind=item.source_kind or "selection", source_operations=item.selection
-            )
+        selection = tool_input_selection(item)
         inputs.append(
             ScriptInput(
                 name=item.name,

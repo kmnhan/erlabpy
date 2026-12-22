@@ -1727,6 +1727,9 @@ class _WorkspaceController:
                                     node,
                                 ),
                             ),
+                            graph_inputs=self._manager._operations.graph.tracked_inputs(
+                                node.uid
+                            ),
                             variable_names=rebind_names,
                         )
                         for name in rebind_names:

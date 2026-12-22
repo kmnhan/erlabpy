@@ -264,9 +264,14 @@ def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
 
 
 @pytest.mark.parametrize("pending", [False, True])
-def test_wrapper_remaps_saved_data_references(
-    tmp_path, manager_context, pending: bool
+@pytest.mark.parametrize("native", [True, False], ids=["graph", "callback"])
+def test_wrapper_remaps_only_tool_owned_references(
+    tmp_path, manager_context, pending: bool, native: bool
 ) -> None:
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _AddedTimeChildTool,
+    )
+
     data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     original = full_data().model_dump(mode="json")
     replacement = ToolProvenanceSpec(kind="public_data")
@@ -276,7 +281,11 @@ def test_wrapper_remaps_saved_data_references(
         manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
         )
-        tool = erlab.interactive.derivative.DerivativeTool(data)
+        tool = (
+            erlab.interactive.derivative.DerivativeTool(data)
+            if native
+            else _AddedTimeChildTool(data)
+        )
         tool.set_script_inputs(
             (ScriptInput(name="data", source_spec=original),), primary_input="data"
         )
@@ -290,6 +299,20 @@ def test_wrapper_remaps_saved_data_references(
             )
         node = manager._child_node(uid)
         before = node._provenance_owner_snapshot()
+        if native:
+            graph = manager._operations.graph
+            tracked = graph.tracked_inputs(uid)
+            assert before.tool_input_state is None
+            if pending:
+                assert (
+                    _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
+                    not in node.pending_workspace_payload_attrs
+                )
+            _, changed = node.remap_provenance_owners(lambda _spec: replacement)
+            assert not changed
+            assert graph.tracked_inputs(uid) == tracked
+            assert manager.get_childtool(uid).script_inputs[0].source_spec == original
+            return
         if not pending:
             assert (
                 before.workspace_tool_data_references[data_key]["source_spec"]

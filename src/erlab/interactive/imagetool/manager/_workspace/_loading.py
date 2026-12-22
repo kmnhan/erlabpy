@@ -28,7 +28,6 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
-from erlab._provenance._document import tool_input_descriptions
 from erlab._provenance._files import _deserialize_loader_kwargs, _file_path_stem
 from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import (
@@ -808,26 +807,6 @@ class _WorkspaceLoader:
         """Normalize saved ToolWindow inputs with the loaded revision store."""
         inputs_attr = _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
         tool_cls = erlab.interactive.utils.ToolWindow
-        document = self._incoming_graph
-        uid = self._workspace_saved_uid_from_dataset(ds)
-        if (
-            document is not None
-            and uid is not None
-            and (entry := document.entries.get(uid)) is not None
-            and entry.tracked_inputs
-        ):
-            # Supply the ToolWindow interface once. Native workspaces persist only
-            # the graph, including for deferred editors.
-            inputs, primary = tool_input_descriptions(entry.tracked_inputs)
-            restored = ds.copy(deep=False)
-            restored.attrs.update(tool_cls._saved_script_input_attrs(inputs, primary))
-            restored.attrs[_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR] = (
-                entry.auto
-            )
-            restored.attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] = (
-                "stale" if entry.stale else "fresh"
-            )
-            return restored
         if inputs_attr in ds.attrs:
             script_inputs, primary_input = tool_cls._saved_script_input_metadata(
                 ds.attrs
@@ -1452,12 +1431,12 @@ class _WorkspaceLoader:
         reserved_uids: Mapping[str, str] | None = None,
     ) -> int | str:
         saved_uid = self._workspace_saved_uid_from_dataset(ds)
-        if (
-            self._incoming_graph is not None
-            and saved_uid is not None
-            and (entry := self._incoming_graph.entries.get(saved_uid)) is not None
-            and entry.report_variables
-        ):
+        entry = (
+            self._incoming_graph.entries.get(saved_uid)
+            if self._incoming_graph is not None and saved_uid is not None
+            else None
+        )
+        if entry is not None and saved_uid is not None and entry.report_variables:
             variables = entry.report_variables
             self._incoming_reports[saved_uid] = (
                 ds[list(variables)].load()
@@ -1525,6 +1504,7 @@ class _WorkspaceLoader:
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
+                        _graph_inputs=() if entry is None else entry.tracked_inputs,
                         _graph_calculation=(
                             self._incoming_graph.tool_application(saved_uid)
                             if self._incoming_graph is not None
