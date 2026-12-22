@@ -690,6 +690,7 @@ class _Entry(_Record):
     preview_unavailable: bool = pydantic.Field(
         default=False, exclude_if=lambda value: not value
     )
+    recalculate: bool = pydantic.Field(default=True, exclude_if=bool)
     report_variables: tuple[_Id, ...] = pydantic.Field(
         default=(), exclude_if=lambda value: not value
     )
@@ -860,6 +861,7 @@ class GraphDocument(_Record):
                     stale=graph.is_stale(uid),
                     outputs=dict(row.outputs),
                     preview_unavailable=row.preview_unavailable,
+                    recalculate=row.recalculate,
                     tool_invalidation=row.tool_invalidation,
                     report_variables=row.report_variables,
                     tracked_inputs=tuple(
@@ -1092,6 +1094,7 @@ class GraphDocument(_Record):
                 source,
                 outputs=outputs,
                 preview_unavailable=saved_entry.preview_unavailable,
+                recalculate=saved_entry.recalculate,
                 tool_invalidation=saved_entry.tool_invalidation,
                 report_variables=saved_entry.report_variables,
                 tracked_inputs=tuple(
@@ -1132,6 +1135,8 @@ class GraphDocument(_Record):
                 accepted = records[row.revision_id].record.producer
                 if isinstance(accepted, Application):
                     staged._tool_setup(accepted, row.tracked_inputs)
+            if not row.recalculate and not row.tracked_inputs:
+                raise ValueError("Only a tool can require an explicit run")
             if row.tool_invalidation and not row.tracked_inputs:
                 raise ValueError("Missing invalidated tool inputs")
             if (

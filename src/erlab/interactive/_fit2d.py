@@ -3371,7 +3371,7 @@ class Fit2DTool(Fit1DTool):
         self._mark_fit_stale()
         self._notify_data_changed()
 
-        if had_fit and self.refit_on_source_update_check.isChecked():
+        if had_fit and self._can_recalculate():
             if not self._run_fit():
                 return not self._source_refreshing
             if self._source_refreshing:

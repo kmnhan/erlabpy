@@ -400,9 +400,12 @@ class _ManagedOperations:
             return
         if node.uid not in self.graph:
             auto = tool.source_auto_update
+            recalculate = tool._can_recalculate()
             self.accept_tool_result(node, tool._graph_preview())
-            if self.graph.owns_inputs(node.uid) and auto:
-                self.graph.set_auto(node.uid, enabled=True)
+            if self.graph.owns_inputs(node.uid):
+                self.graph.set_recalculate(node.uid, enabled=recalculate)
+                if auto:
+                    self.graph.set_auto(node.uid, enabled=True)
         tool._use_graph_inputs()
 
     @staticmethod
@@ -861,15 +864,13 @@ class _ManagedOperations:
             raise CancelledError("The selection requires approval")
         return capability
 
-    def _run_tool(self, request: ToolRequest, require_result: bool) -> bool:
+    def _run_tool(self, request: ToolRequest) -> bool:
         """Start an editor job on the revisions selected by the graph."""
         node = self.manager._node_for_target(request.entry_id)
         if not node.materialize_pending_workspace_payload() or node.tool_window is None:
             raise ValueError("The calculation is no longer available")
         tool = node.tool_window
         tool._flush_restore_work()
-        if require_result and not tool._can_recalculate():
-            raise ValueError("Enable refitting or run the calculation in the tool")
         with node._suspend_descendant_propagation():
             done = tool._apply_inputs(
                 request,

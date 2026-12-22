@@ -1334,6 +1334,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = "__ftool_fit_result__"
     _PERSISTED_FIT_RESULT_DIM: typing.ClassVar[str] = "__ftool_fit_result_bytes__"
     _PERSISTED_FIT_CURRENT_ATTR: typing.ClassVar[str] = "__ftool_fit_is_current__"
+    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ("refit_on_source_update",)
     _CODE_TRUST_DOMAIN = "erlab.fit1d-file"
     _CODE_TRUST_POLICY_VERSION = 3
     _MODEL_CODE_TRUST_FEATURE = "erlab.fit.serialized-model"
@@ -1669,7 +1670,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             ),
             (
                 "Refit after update",
-                self._bool_text(self.refit_on_source_update_check.isChecked()),
+                self._bool_text(self._can_recalculate()),
             ),
         ]
 
@@ -2311,7 +2312,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             ]
         )
         self.method_combo.setCurrentText("least_squares")
-        self.refit_on_source_update_check = QtWidgets.QCheckBox("Refit after update")
+        self.refit_on_source_update_check = self._make_refit_control()
         self.refit_on_source_update_check.setToolTip(
             "If checked, rerun the fit after this tool updates from ImageTool."
         )
@@ -3100,7 +3101,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             domain=self._fit_domain(),
             normalize_mean=self.normalize_check.isChecked(),
             show_components=self.components_check.isChecked(),
-            refit_on_source_update=self.refit_on_source_update_check.isChecked(),
+            refit_on_source_update=self._can_recalculate(),
             scale_covar=self.scale_covar_check.isChecked(),
             normalize_residuals=self.normalize_residuals_check.isChecked(),
             uncertainty_name=self._uncertainty_name,
@@ -3392,7 +3393,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                     status.figure_fit_restored_indices
                 )
             self.components_check.setChecked(status.show_components)
-            self.refit_on_source_update_check.setChecked(status.refit_on_source_update)
+            self._set_refit_on_update(status.refit_on_source_update)
             self.timeout_spin.setValue(status.timeout)
             self.nfev_spin.setValue(status.max_nfev)
             self.method_combo.setCurrentText(status.method)
@@ -3486,9 +3487,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
                 self._serialized_model_state = restored_model_state
                 self.components_check.setChecked(status.show_components)
-                self.refit_on_source_update_check.setChecked(
-                    status.refit_on_source_update
-                )
+                self._set_refit_on_update(status.refit_on_source_update)
                 self._scale_covar_default = status.scale_covar
                 self._normalize_residuals_default = status.normalize_residuals
                 self._uncertainty_name = status.uncertainty_name
@@ -4570,9 +4569,6 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if self._serialized_fit_result_blob is None:  # pragma: no cover
             return None
         return np.array(self._serialized_fit_result_blob, copy=True)
-
-    def _can_recalculate(self) -> bool:
-        return self.refit_on_source_update_check.isChecked()
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
         return self._fit_curve_preview(self._last_result_ds)
@@ -6294,7 +6290,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._reset_history_stack()
             self.restoreGeometry(old_geom)
 
-        refit = had_fit and self.refit_on_source_update_check.isChecked()
+        refit = had_fit and self._can_recalculate()
         if self._source_refreshing:
             result, blob, fresh = (
                 self._last_result_ds,

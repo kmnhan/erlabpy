@@ -68,6 +68,7 @@ class ToolRequest:
     _inputs: tuple[ToolInput, ...]
     execution: ExecutionSettings
     refresh: bool
+    require_result: bool = False
 
     @property
     def inputs(self) -> tuple[ToolInput, ...]:
@@ -380,6 +381,7 @@ class _ToolStep:
 
     inputs: tuple[Binding, ...]
     preview: ToolInput | None = None
+    require_result: bool = False
 
 
 _Action: typing.TypeAlias = (
@@ -488,6 +490,7 @@ class UpdatePlan:
     current_inputs: tuple[tuple[str, str], ...]
     pinned_inputs: tuple[str, ...]
     affected_followers: frozenset[str]
+    blocked: tuple[str, ...] = ()
 
 
 class MissingFileSource(FileNotFoundError):
@@ -518,6 +521,7 @@ class _Plan:
     producer_ids: dict[Binding, str]
     display_sources: dict[str, EarlierStep]
     recorded_files: dict[Binding, FileVersion]
+    blocked: tuple[str, ...]
 
     def prerequisites(self, worker: Follow, step: _ToolStep) -> _Plan:
         """Keep only the steps needed by this worker, in evaluation order."""
@@ -578,6 +582,7 @@ class _Plan:
                 pins[step.revision_id] = None
         return UpdatePlan(
             entries=tuple(entries),
+            blocked=self.blocked,
             earlier_steps=tuple(earlier),
             file_loads=tuple(files),
             current_inputs=tuple(current),
@@ -1177,7 +1182,7 @@ class ProvenanceGraph:
         ]
         | None = None,
         schedule_auto: Callable[[Callable[[], None]], None] | None = None,
-        run_tool: Callable[[ToolRequest, bool], bool] | None = None,
+        run_tool: Callable[[ToolRequest], bool] | None = None,
         authorize_selection: Callable[
             [tuple[ToolProvenanceOperation, ...]], object | None
         ]
@@ -2276,6 +2281,8 @@ class ProvenanceGraph:
         self._check_tool_target(entry_id, request)
         current = self._entries.get(entry_id)
         if request is not None:
+            if request.require_result:
+                raise ValueError("This update needs a completed result")
             if tracked_inputs is not None or captured_inputs:
                 raise ValueError("Only the graph can supply a requested operand")
             tracked_inputs = request.inputs
@@ -2303,7 +2310,12 @@ class ProvenanceGraph:
                 self._check_new_entry(entry_id)
             raw = tracked_inputs[0].revision_id
             current = ImageToolEntry(
-                entry_id, raw, None, current is not None and current.auto, raw
+                entry_id,
+                raw,
+                None,
+                current is not None and current.auto,
+                raw,
+                recalculate=current is None or current.recalculate,
             )
             payload = update._stored(raw).checkpoint
             if payload is None:
@@ -3919,6 +3931,19 @@ class ProvenanceGraph:
             update.fresh.add(entry_id)
         update.commit()
 
+    def recalculate_on_update(self, entry_id: str) -> bool:
+        return self._entries[entry_id].recalculate
+
+    def set_recalculate(self, entry_id: str, *, enabled: bool) -> None:
+        """Choose whether an input update can supply a new result."""
+        self._write_generation()
+        entry = self._entries[entry_id]
+        if not entry.tracked_inputs:
+            raise ValueError("Only a tool can require an explicit run")
+        if entry.recalculate != enabled:
+            self._entries[entry_id] = replace(entry, recalculate=enabled)
+            self._generation += 1
+
     def set_auto(self, entry_id: str, *, enabled: bool) -> None:
         self._write_generation()
         entry = self._entries[entry_id]
@@ -4841,6 +4866,10 @@ class ProvenanceGraph:
                 )
                 if self._generation != generation:
                     self._check_current(plan)
+                if plan.blocked:
+                    raise ValueError(
+                        "Enable refitting or run the calculation in the tool"
+                    )
                 worker = None
                 for binding, step in plan.steps:
                     if (
@@ -4854,17 +4883,7 @@ class ProvenanceGraph:
                             if command.mode == "reload" or uid not in job.waiting:
                                 job.waiting[uid] = command
                             return None
-                        # A selection can contain several independent editors.
-                        # Only a consumer of this result requires a refit.
-                        required = (
-                            binding != plan.root
-                            if not command.additional
-                            else any(
-                                binding in _step_inputs(action)
-                                for _, action in plan.steps
-                            )
-                        )
-                        worker = (binding.entry_id, step, required)
+                        worker = (binding.entry_id, step)
                         plan = plan.prerequisites(binding, step)
                         break
 
@@ -4973,7 +4992,6 @@ class ProvenanceGraph:
         self,
         uid: str,
         step: _ToolStep,
-        require_result: bool,
         prepared: _PreparedUpdate,
         resources: ExitStack,
     ) -> bool:
@@ -4991,11 +5009,17 @@ class ProvenanceGraph:
                     item, binding, prepared.result.values[binding][0]
                 )
             inputs.append(item)
-        request = ToolRequest(uid, tuple(inputs), ExecutionSettings.capture(), True)
+        request = ToolRequest(
+            uid,
+            tuple(inputs),
+            ExecutionSettings.capture(),
+            refresh=True,
+            require_result=step.require_result,
+        )
         self._drop_job(uid)
         job = self._running[uid] = _ToolRun(request, entry, (), prepared)
         try:
-            completed = self._run_tool(request, require_result)
+            completed = self._run_tool(request)
         except Exception:
             self.abort_tool(request)
             raise
@@ -5447,6 +5471,25 @@ class ProvenanceGraph:
 
         for bindings in producers.values():
             _share_producer(bindings, plan, dependencies)
+        # A direct input update may leave the tool without a result. A consumer
+        # needs a completed run. Check the entire selection before starting work.
+        blocked: dict[str, None] = {}
+        if mode in ("refresh", "reload"):
+            for inputs in dependencies.values():
+                for source in inputs:
+                    if not isinstance(source, Follow):
+                        continue
+                    owner = self._entries.get(source.entry_id)
+                    if owner is None or not owner.tracked_inputs:
+                        continue
+                    action = plan[source]
+                    if owner.preview_unavailable:
+                        blocked[source.entry_id] = None
+                    elif isinstance(action, _ToolStep) and action.preview is None:
+                        if not owner.recalculate:
+                            blocked[source.entry_id] = None
+                        elif not action.require_result:
+                            plan[source] = replace(action, require_result=True)
         order = TopologicalSorter(dependencies)
         return _Plan(
             root,
@@ -5457,6 +5500,7 @@ class ProvenanceGraph:
             producer_ids,
             display_sources,
             recorded_files,
+            tuple(blocked),
         )
 
     def _evaluate(

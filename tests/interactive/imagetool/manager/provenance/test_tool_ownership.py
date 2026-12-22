@@ -1017,6 +1017,7 @@ def test_new_input_without_a_result_survives_reopen(calculation, qtbot, tmp_path
         assert used.revision_id == graph.current_revision(source_uid)
         for uid, expected in results.items():
             assert graph.is_stale(uid)
+            assert graph.plan_update(uid, command="refresh").blocked == (editor,)
             xr.testing.assert_identical(
                 graph.data(graph.current_revision(uid)), expected
             )
@@ -1887,11 +1888,20 @@ def test_incomplete_update_preserves_result(
             xr.testing.assert_allclose(restored.output_imagetool_data(key), expected)
 
     check()
+    tool.hide()
     path = tmp_path / "refit.itws"
     controller.saving._save_workspace_document(path)
     assert controller.loading._load_workspace_file(
         path, replace=True, associate=True, mark_dirty=False, select=False
     )
+    if action == "refresh_without_refit":
+        graph = manager._operations.graph
+        uid = next(iter(results))
+        assert manager._node_for_target(editor).tool_window is None
+        with pytest.raises(ValueError, match="run the calculation"):
+            graph.refresh(uid)
+        assert manager._node_for_target(editor).tool_window is None
+        assert graph.plan_update(uid, command="refresh").blocked == (editor,)
     check()
 
 
@@ -1901,13 +1911,16 @@ def test_refresh_nested_fit_from_graph(calculation, qtbot, tmp_path, monkeypatch
     manager, editor, results = calculation
     first = next(iter(results))
     follower = _renamed_child(manager, first)
-    manager.get_childtool(editor).refit_on_source_update_check.setChecked(True)
     for uid in (editor, *results):
         manager._node_for_target(uid).hide()
     for uid in (editor, first, follower):
         manager._node_for_target(uid)._set_source_auto_update(auto)
     controller = manager._workspace_controller
     path = tmp_path / "hidden-fit.itws"
+    controller.saving._save_workspace_document(path)
+    # Only the next update policy changes in this delta.
+    manager.get_childtool(editor).refit_on_source_update_check.setChecked(True)
+    controller._drain_workspace_deferred_events()
     controller.saving._save_workspace_document(path)
     assert controller.loading._load_workspace_file(
         path, replace=True, associate=True, mark_dirty=False, select=False

@@ -528,3 +528,5 @@ class ImageToolEntry:
     # A requested rerun can remain necessary even if every input reverts.
     tool_invalidation: typing.Literal["stale", "unavailable"] | None = None
     report_variables: tuple[str, ...] = ()
+    # False permits refreshing the editor's inputs but requires an explicit run.
+    recalculate: bool = True

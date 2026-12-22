@@ -3678,6 +3678,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = False
     # Standalone files store these fields. Workspaces use the accepted operation.
     _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ()
+    _refit_control: QtWidgets.QCheckBox | None = None
     IMAGE_TOOL_OUTPUTS: typing.ClassVar[
         Mapping[str | enum.Enum, ToolImageOutputDefinition]
     ] = {}
@@ -4644,9 +4645,27 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
         return ExecutionSettings()
 
+    def _make_refit_control(
+        self, parent: QtWidgets.QWidget | None = None
+    ) -> QtWidgets.QCheckBox:
+        check = QtWidgets.QCheckBox("Refit after update", parent)
+        self._refit_control = check
+        check.toggled.connect(self._set_refit_on_update)
+        return check
+
+    @QtCore.Slot(bool)
+    def _set_refit_on_update(self, enabled: bool) -> None:
+        # Undo and Redo can restore the control with its signals blocked.
+        if (owner := self._input_owner) is not None:
+            owner.graph.set_recalculate(owner.uid, enabled=enabled)
+        if self._refit_control is not None:
+            self._refit_control.setChecked(enabled)
+
     def _can_recalculate(self) -> bool:
         """Check whether an input update can supply the requested result."""
-        return True
+        if (owner := self._input_owner) is not None:
+            return owner.graph.recalculate_on_update(owner.uid)
+        return self._refit_control is None or self._refit_control.isChecked()
 
     def _output_needs_calculation(self, output_id: str) -> bool:
         """Check for a missing accepted array without running deferred work."""
@@ -5069,6 +5088,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._script_inputs = ()
             self._primary_input = None
             self._set_input_resolver(None)
+            if self._refit_control is not None:
+                with QtCore.QSignalBlocker(self._refit_control):
+                    self._refit_control.setChecked(self._can_recalculate())
             self._refresh_source_status_widget()
 
     @property
@@ -6780,7 +6802,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             "type[typing.Self]", cls._saved_tool_class_from_dataset(ds)
         )
         saved_status = cls_obj.StateModel.model_validate_json(ds.attrs["tool_state"])
-        if application is not None and saved_status.model_fields_set.intersection(
+        if graph_inputs and saved_status.model_fields_set.intersection(
             cls_obj._GRAPH_STATE_FIELDS
         ):
             raise ValueError("Duplicate calculation settings in workspace")

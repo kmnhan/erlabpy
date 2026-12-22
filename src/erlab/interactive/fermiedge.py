@@ -581,7 +581,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
         self.controls.addWidget(self.params_roi)
         self.controls.addWidget(self.params_edge)
-        self.refit_on_source_update_check = QtWidgets.QCheckBox("Refit after update")
+        self.refit_on_source_update_check = self._make_refit_control()
         self.refit_on_source_update_check.setToolTip(
             "If checked, rerun the edge fit after this tool updates from ImageTool."
         )
@@ -725,7 +725,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             tab_index=typing.cast(
                 "typing.Literal[0, 1]", self.params_tab.currentIndex()
             ),
-            refit_on_source_update=self.refit_on_source_update_check.isChecked(),
+            refit_on_source_update=self._can_recalculate(),
             fit_snapshot=self._fit_snapshot(),
             fit_operation=self._accepted_fit,
             fit_options=self._fit_settings.as_dict(),
@@ -759,7 +759,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 self.params_spl, status.spline_values.model_dump(by_alias=True)
             )
             self.params_tab.setCurrentIndex(status.tab_index)
-            self.refit_on_source_update_check.setChecked(status.refit_on_source_update)
+            self._set_refit_on_update(status.refit_on_source_update)
 
         self.params_roi.modify_roi(*self._clamp_roi_limits_to_bounds(status.roi_limits))
         self.params_roi.update_pos()
@@ -1014,6 +1014,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = (
         "fit_operation",
         "fit_options",
+        "refit_on_source_update",
     )
 
     def _restore_graph_calculation(
@@ -1161,7 +1162,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             edge_values=self._edge_state_from_widgets(),
             poly_values=self._poly_state_from_widgets(),
             spline_values=self._spline_state_from_widgets(),
-            refit=self.refit_on_source_update_check.isChecked(),
+            refit=self._can_recalculate(),
         )
 
     def _apply_update_request(self, request: _GoldUpdateRequest) -> bool:
@@ -1661,9 +1662,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._model_data = erlab.analysis.gold.edge_model_data(self._result)
         return self._model_data
 
-    def _can_recalculate(self) -> bool:
-        return self.refit_on_source_update_check.isChecked()
-
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
         self._flush_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
         if self._model_data is None and self._result is None:
@@ -2037,6 +2035,7 @@ class ResolutionFitThread(QtCore.QThread):
 
 class ResolutionTool(erlab.interactive.utils.ToolWindow):
     tool_name = "restool"
+    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ("refit_on_source_update",)
     COPY_PROVENANCE: typing.ClassVar = (
         erlab.interactive.utils.ToolScriptProvenanceDefinition(
             start_label="Start from current restool input data",
@@ -2128,7 +2127,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             y0=self.y0_spin.value(),
             y1=self.y1_spin.value(),
             live_fit=self.live_check.isChecked(),
-            refit_on_source_update=self.refit_on_source_update_check.isChecked(),
+            refit_on_source_update=self._can_recalculate(),
             temp=self.temp_spin.value(),
             fix_temp=self.fix_temp_check.isChecked(),
             center=self.center_spin.value(),
@@ -2159,7 +2158,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         self.y0_spin.setValue(status.y0)
         self.y1_spin.setValue(status.y1)
         self.live_check.setChecked(status.live_fit)
-        self.refit_on_source_update_check.setChecked(status.refit_on_source_update)
+        self._set_refit_on_update(status.refit_on_source_update)
 
         self.temp_spin.setValue(status.temp)
         self.fix_temp_check.setChecked(status.fix_temp)
@@ -2199,9 +2198,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         )
         self.setWindowTitle("")
 
-        self.refit_on_source_update_check = QtWidgets.QCheckBox(
-            "Refit after update", self.groupBox_2
-        )
+        self.refit_on_source_update_check = self._make_refit_control(self.groupBox_2)
         self.refit_on_source_update_check.setToolTip(
             "If checked, rerun the resolution fit after this tool updates from "
             "ImageTool."
@@ -2432,9 +2429,6 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
     def _prepare_close(self, *, timeout_ms: int) -> bool:
         return self._cancel_fit(wait=True, timeout_ms=timeout_ms)
-
-    def _can_recalculate(self) -> bool:
-        return self.refit_on_source_update_check.isChecked()
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
         return self._fit_curve_preview(self._result_ds)

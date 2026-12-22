@@ -1909,8 +1909,8 @@ def _file_calculations(file_graph, *names):
     graph, _, load, _ = file_graph
     jobs = []
 
-    def start(request, require_result):
-        assert require_result
+    def start(request):
+        assert request.require_result
         jobs.append(request)
         return False
 
@@ -1931,13 +1931,32 @@ def _file_calculations(file_graph, *names):
     return jobs
 
 
+def test_plan_checks_later_calculations_before_reading_files(file_graph):
+    graph, _, _, reads = file_graph
+    jobs = _file_calculations(file_graph, "left", "right")
+    initial_reads = list(reads)
+    graph.set_recalculate("right", enabled=False)
+    assert graph.plan_update("view-right", command="reload").blocked == ("right",)
+    assert not graph.plan_update("right", command="reload").blocked
+    with pytest.raises(ValueError, match="run the calculation"):
+        graph.reload("view-left", additional=("view-right",))
+    assert not jobs
+    assert reads == initial_reads
+    graph.set_recalculate("right", enabled=True)
+    assert graph.reload("view-left", additional=("view-right",)) is None
+    (request,) = jobs
+    with pytest.raises(ValueError, match="result"):
+        graph.clear_tool_preview(request.entry_id, request=request)
+    graph.abort_tool(request)
+
+
 def test_worker_cannot_report_success_without_publishing(file_graph):
     graph, _, _, _ = file_graph
     jobs = _file_calculations(file_graph, "fit")
     previous = graph.entry("fit")
     graph.set_checkpoint_stale("fit", stale=True)
 
-    def incomplete(request, require_result):
+    def incomplete(request):
         jobs.append(request)
         return True
 
@@ -2082,8 +2101,8 @@ def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
     jobs = []
     callbacks = []
 
-    def run(request, require_result):
-        assert require_result
+    def run(request):
+        assert request.require_result
         jobs.append(request)
         return False
 
