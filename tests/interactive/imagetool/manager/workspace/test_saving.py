@@ -91,6 +91,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _legacy_tree_manifest,
     _open_external_file_backed_hdf5_imagetool_data,
     _open_external_lazy_hdf5_imagetool_data,
+    _released_workspace,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
     _rich_workspace_attr_value,
@@ -176,27 +177,35 @@ def test_workspace_figure_preserves_shift_nan_provenance(
         )
 
 
+def _released_editor(tmp_path, name, visible):
+    path = _released_workspace(tmp_path, f"v3.30.1-{name}")
+    manifest = _current_workspace_manifest(path)
+    (editor,) = (
+        entry
+        for entry in workspace_format._iter_workspace_manifest_node_entries(manifest)
+        if entry["path"].startswith("0/childtools/")
+    )
+    if visible:
+        with _edit_current_workspace_payload_attrs(path, editor["path"]) as attrs:
+            attrs["tool_window_state"] = json.dumps({"visible": True})
+    return path, editor["uid"]
+
+
 @pytest.mark.parametrize("visible", [False, True])
 def test_first_output_from_released_editor(
-    manager_context, monkeypatch, tmp_path, anglemap, visible
+    manager_context, monkeypatch, tmp_path, qtbot, visible
 ):
-    data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
-    path = tmp_path / "editor.itws"
+    path, uid = _released_editor(tmp_path, "kspace", visible)
     with manager_context() as manager:
-        source = manager.add_imagetool(
-            itool(data, manager=False, execute=False), show=False
-        )
-        editor = KspaceTool(data, data_name="scan")
-        expected = editor.output_imagetool_data(editor.Output.CONVERTED)
-        # The released workspace stored the editor without a native input.
-        with monkeypatch.context() as patch:
-            patch.setattr(manager._operations, "attach_tool", lambda _node: None)
-            uid = add_source_childtool(manager, editor, source, show=visible)
-            _save_legacy_generation(manager, path)
         controller = manager._workspace_controller
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
+        assert (manager._child_node(uid).tool_window is not None) == visible
+        scan = manager._node_for_target(0).current_public_data()
+        editor = KspaceTool(scan, data_name="scan")
+        qtbot.addWidget(editor)
+        expected = editor.output_imagetool_data(editor.Output.CONVERTED)
         restored = manager.get_childtool(uid)
         assert uid in manager._operations.graph
         monkeypatch.setattr(
@@ -338,60 +347,49 @@ def test_tool_result_checkpoint_before_first_output(
     from erlab.analysis.image.ml import _denoise
     from erlab.interactive._dntool import DenoiseTool
 
-    data = xr.DataArray(
-        np.arange(30.0).reshape(5, 6) ** 2,
-        coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
-        name="spectrum",
-    )
-    monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
-    monkeypatch.setattr(_denoise, "_predict", lambda _, image, *a, **kw: image)
-    path = tmp_path / "tool.itws"
+    def unexpected(*args, **kwargs):
+        pytest.fail("A saved result must not be encoded as a tool blob or recalculated")
+
+    monkeypatch.setattr(_denoise, "_predict", unexpected)
     copy = tmp_path / "copy.itws"
     with manager_context() as manager:
-        index = manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(data, _in_manager=True),
-            show=False,
-        )
-        tool = DenoiseTool(data, data_name="spectrum")
-        with monkeypatch.context() as patch:
-            if embedded:
-                patch.setattr(manager._operations, "attach_tool", lambda _node: None)
-            uid = add_source_childtool(manager, tool, index, show=visible)
-        tool.tta_check.setChecked(False)
-        tool.energy_spin.setValue(8)
-        tool.angle_spin.setValue(10)
-        with monkeypatch.context() as patch:
-            if embedded:
-                # The released editor did not publish the result to the graph.
-                patch.setattr(tool, "_managed_calculation", None)
-            tool.denoise()
-            qtbot.wait_until(tool.open_btn.isEnabled)
-        expected = tool.result.copy(deep=True)
-        assert not manager._child_node(uid)._childtool_indices
-
-        def unexpected(*args, **kwargs):
-            pytest.fail(
-                "A saved result must not be encoded as a tool blob or recalculated"
-            )
-
         controller = manager._workspace_controller
-        monkeypatch.setattr(_denoise, "_predict", unexpected)
         if embedded:
-            # v3.30.1 stored the completed result in the editor payload.
-            with monkeypatch.context() as patch:
-                patch.setattr(
-                    tool, "_managed_output_imagetool_parent", lambda: (None, None)
+            # Read the numerical result that v3.30.1 stored in the editor.
+            path, uid = _released_editor(tmp_path, "denoise", visible)
+            payload = _current_workspace_payload_path(path, f"0/childtools/{uid}")
+            with h5py.File(path) as saved:
+                expected = erlab.interactive.utils._tool_data_from_blob(
+                    xr.DataArray(saved[payload]["denoised"][...])
                 )
-                saved = tool.to_dataset()
-            assert saved["denoised"].size
-            with monkeypatch.context() as patch:
-                patch.setattr(tool, "to_dataset", lambda: saved)
-                _save_legacy_generation(manager, path)
             assert controller.loading._load_workspace_file(
                 path, replace=True, associate=True, mark_dirty=False, select=False
             )
-            assert manager._child_node(uid).materialize_pending_workspace_payload()
+            assert (manager._child_node(uid).tool_window is not None) == visible
             xr.testing.assert_identical(manager.get_childtool(uid).result, expected)
+        else:
+            path = tmp_path / "tool.itws"
+            data = xr.DataArray(
+                np.arange(30.0).reshape(5, 6) ** 2,
+                coords={"beta": np.arange(5.0), "eV": np.arange(6.0)},
+                name="spectrum",
+            )
+            manager.add_imagetool(
+                erlab.interactive.imagetool.ImageTool(data, _in_manager=True),
+                show=False,
+            )
+            tool = DenoiseTool(data, data_name="spectrum")
+            uid = add_source_childtool(manager, tool, 0, show=visible)
+            with monkeypatch.context() as patch:
+                patch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+                patch.setattr(_denoise, "_predict", lambda _, image, *a, **kw: image)
+                tool.tta_check.setChecked(False)
+                tool.energy_spin.setValue(8)
+                tool.angle_spin.setValue(10)
+                tool.denoise()
+                qtbot.wait_until(tool.open_btn.isEnabled)
+            expected = tool.result.copy(deep=True)
+        assert not manager._child_node(uid)._childtool_indices
         with monkeypatch.context() as patch:
             patch.setattr(erlab.interactive.utils, "_tool_data_to_blob", unexpected)
             controller.saving._save_workspace_document(path)
@@ -404,7 +402,7 @@ def test_tool_result_checkpoint_before_first_output(
         )
         node = manager._child_node(uid)
         assert (node.pending_workspace_tool_payload is None) == visible
-        manager._node_for_target(index).show()
+        manager._node_for_target(0).show()
         qtbot.wait_until(lambda: manager.is_workspace_modified)
 
         def no_rebuild(*args, **kwargs):

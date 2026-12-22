@@ -28,6 +28,10 @@ unless specified below. Hide the windows before saving, except for MeshTool.
 
 ## [v3.30.1](https://github.com/kmnhan/erlabpy/tree/dde71605a2ceea84b85d63781606a5f5dbc5c23f) (schema 7)
 
+- **denoise**. Run DenoiseTool on `np.arange(30.).reshape(5, 6) ** 2`
+  named `spectrum` on `(beta, eV)`. Use the bundled CPU model with one
+  thread, resize to 8 energy and 10 angle points, and turn off test time
+  augmentation. Save before opening the result in ImageTool.
 - **derivative**. With `x = np.arange(6.)`, open
   `(x[:, None] + 2 * x[None, :]) ** 3` on `(alpha, eV)` in DerivativeTool.
   Open the result in ImageTool and hide all three windows before saving.
@@ -36,6 +40,9 @@ unless specified below. Hide the windows before saving, except for MeshTool.
   with Auto off. Replace the scan with `scan + 1`, refresh the child, then
   duplicate the parent. Interpolate the second slice onto the first slice's
   grid in a separate window. Both input records use the same revision ID.
+- **kspace**. Open `generate_data_angles(shape=(6, 7, 5), noise=False,
+  assign_attributes=True)` in KspaceTool. Save before opening the
+  converted data in ImageTool.
 - **missing-input**. Interpolate `np.arange(12.).reshape(3, 4)` on `(x, y)`
   onto a window named `grid` with zeros at `x = [0.5, 1.5]` and
   `y = [0.5, 1.5, 2.5]`. Use linear interpolation on both axes. Open the
