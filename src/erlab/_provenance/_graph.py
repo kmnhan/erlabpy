@@ -84,6 +84,9 @@ class _ToolRun:
     observed: tuple[tuple[Follow, str, bool], ...]
     # Only runs started by the planner can defer downstream requests.
     prerequisites: _PreparedUpdate | None = None
+    # Selecting an already fitted row reuses its settings independent of the
+    # current process. A new batch must use one set of options throughout.
+    observe_options: bool = True
     waiting: dict[str, _Update] = field(default_factory=dict)
     resources: ExitStack | None = None
 
@@ -2201,6 +2204,8 @@ class ProvenanceGraph:
         if request is not None:
             if tracked_inputs or captured_inputs:
                 raise ValueError("Only the graph can supply a requested operand")
+            if operations and execution != request.execution:
+                raise ValueError("Execution settings changed during the calculation")
             tracked_inputs = request.inputs
             stale = (
                 not request.refresh
@@ -4600,7 +4605,9 @@ class ProvenanceGraph:
                 return copy.deepcopy(self._resolved_target(item))
         return None
 
-    def tool_request(self, uid: str, *, refresh: bool) -> ToolRequest:
+    def tool_request(
+        self, uid: str, *, refresh: bool, execution: ExecutionSettings | None = None
+    ) -> ToolRequest:
         """Resolve only this calculation's live slots. Keep fixed operands fixed."""
         self._write_generation()
         entry = self._entries[uid]
@@ -4619,9 +4626,13 @@ class ProvenanceGraph:
                         )
                     item = replace(item, revision_id=key)
             inputs.append(item)
-        request = ToolRequest(uid, tuple(inputs), ExecutionSettings.capture(), refresh)
+        request = ToolRequest(
+            uid, tuple(inputs), execution or ExecutionSettings.capture(), refresh
+        )
         self._drop_job(uid)
-        self._running[uid] = _ToolRun(request, entry, tuple(observed))
+        self._running[uid] = _ToolRun(
+            request, entry, tuple(observed), observe_options=execution is None
+        )
         return request
 
     def request_data(self, request: ToolRequest) -> dict[str, xr.DataArray]:
@@ -4643,6 +4654,10 @@ class ProvenanceGraph:
         return (
             job is not None
             and job.request is request
+            and (
+                not job.observe_options
+                or request.execution == ExecutionSettings.capture()
+            )
             and (job.prerequisites is None or job.prerequisites.current(self))
             and entry is not None
             and entry.revision_id == job.accepted.revision_id

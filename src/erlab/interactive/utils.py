@@ -4850,12 +4850,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         # A listener may save or edit the tool from either public signal.
         # Supply this run to the graph before notifying those listeners.
         if self._managed_calculation is not None:
-            # Synchronous edits (for example a fit range change) also need
-            # a request before constructing their result.
-            if request is None:
-                request = self._calculation_request()
             try:
-                self._managed_calculation.publish(self._graph_preview(), request)
+                preview = self._graph_preview()
+                if request is None:
+                    # An edit such as selecting fitted rows reuses an existing run.
+                    request = self._calculation_request(
+                        execution=preview.settings if preview is not None else None
+                    )
+                self._managed_calculation.publish(preview, request)
             except Exception:
                 self._abort_calculation(request)
                 raise
@@ -5154,7 +5156,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return accepted inputs and inputs held by an active refresh."""
         return self._input_state().active_script_inputs
 
-    def _calculation_request(self) -> ToolRequest | None:
+    def _calculation_request(
+        self, *, execution: ExecutionSettings | None = None
+    ) -> ToolRequest | None:
         """Capture a worker's operands before the worker starts."""
         attached = self._managed_calculation
         if attached is None or attached.uid not in attached.graph:
@@ -5162,7 +5166,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         pending = self._pending_input_transaction
         if pending is not None:
             return pending.request
-        return attached.graph.tool_request(attached.uid, refresh=False)
+        return attached.graph.tool_request(
+            attached.uid, refresh=False, execution=execution
+        )
 
     def _request_current(self, request: ToolRequest | None) -> bool:
         return request is None or (

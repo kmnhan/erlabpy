@@ -1645,10 +1645,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._draw_fit(refit=False, publish=publish)
             return
         if publish and request is None:
-            request = self._calculation_request()
+            request = self._calculation_request(execution=self._fit_settings)
         previous = self._accepted_fit, self._model_data, self._result
         try:
-            result = self._fit_model(operation)
+            with self._fit_settings.scope():
+                result = self._fit_model(operation)
             self._model_data = erlab.analysis.gold.edge_model_data(result)
             self._result = result
             if self._accepted_fit is not None:

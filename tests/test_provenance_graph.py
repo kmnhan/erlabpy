@@ -1677,6 +1677,33 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs(graph):
     assert graph.tool_report("copy").coefficients.item() == 3
 
 
+def test_worker_cannot_change_a_requested_execution_setting(graph):
+    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    data = xr.DataArray([1.0], name="scan")
+    key = graph.add_source("scan", data)
+    graph.clear_tool_preview(
+        "tool", tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),)
+    )
+    with xr.set_options(keep_attrs=True):
+        request = graph.tool_request("tool", refresh=True)
+    with xr.set_options(keep_attrs=False):
+        assert not graph.request_current(request)
+        changed = ExecutionSettings.capture()
+    with xr.set_options(keep_attrs=True), pytest.raises(ValueError, match="settings"):
+        graph.adopt_tool_preview(
+            "tool",
+            request=request,
+            operations=(RenameOperation(name="output"),),
+            execution=changed,
+            preview=("wrong", data.rename("output")),
+            stale=False,
+        )
+    assert graph.entry("tool").preview_unavailable
+    assert not graph.has_revision("wrong")
+
+
 @pytest.mark.parametrize("redirect", ["revision", "selection", "role"])
 def test_worker_cannot_redirect_the_accepted_input(graph, redirect):
     from erlab._provenance._operations import RenameOperation

@@ -69,7 +69,6 @@ class _DenoiseTask(QtCore.QRunnable):
         tool: DenoiseTool,
         data: xr.DataArray,
         operation: DenoiseOperation,
-        parameters: _Parameters,
         *,
         update_input: bool = False,
         restore_history: bool = False,
@@ -79,7 +78,6 @@ class _DenoiseTask(QtCore.QRunnable):
         self.tool_ref = weakref.ref(tool)
         self.data = data
         self.operation = operation
-        self.parameters = parameters
         self.request = tool._calculation_request()
         self.inputs = tool.active_script_inputs if self.request is None else None
         self.settings = (
@@ -455,7 +453,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         return self.StateModel(
             data_name=self.data_name,
             parameters=self.parameters,
-            applied=self._applied,
+            applied=None if self._applied is None else self._applied.model_copy(),
             execution_options=self._result_settings.as_dict(),
         )
 
@@ -581,7 +579,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             self,
             data,
             self._operation(params, data),
-            params,
             update_input=update_input,
             restore_history=restore_history,
         )
@@ -663,7 +660,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
                     undo.callback(restore)
                 if task.update_input:
                     self._set_input_data(task.data)
-                self._applied = task.parameters
+                self._applied = _Parameters.model_validate(task.operation.model_dump())
                 self._result_settings = task.settings
                 self._show_result(result, notify=False)
         except Exception as exc:

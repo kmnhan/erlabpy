@@ -853,7 +853,11 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
             )
 
     qtbot.wait_until(lambda: not tool._history_write_pending)
-    tool.y_min_spin.setValue(1)
+    execution = graph.tool_application(editor).execution
+    # Reusing fitted rows must keep the options used for the fit.
+    with xr.set_options(keep_attrs=execution.as_dict()["keep_attrs"] is not True):
+        tool.y_min_spin.setValue(1)
+    assert graph.tool_application(editor).execution == execution
     check(slice(1, None))
     tool.undo()
     assert tool.y_min_spin.value() == 0
@@ -2034,7 +2038,8 @@ def test_reload_defers_source_until_fit_acceptance(
 
 
 @pytest.mark.parametrize(
-    "finish", ["complete", "cancel", "failure", "superseded", "report_error"]
+    "finish",
+    ["complete", "cancel", "failure", "superseded", "report_error", "settings"],
 )
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 def test_save_during_sequence_uses_one_completed_fit(
@@ -2098,8 +2103,15 @@ def test_save_during_sequence_uses_one_completed_fit(
             monkeypatch.setattr(tool, "_fit_data", fail)
         elif finish == "report_error":
             monkeypatch.setattr(tool, "_cache_fit_result_payload", fail)
-        pending.pop()()
-        qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
+        # A change to xarray options between rows supersedes the whole batch.
+        options = (
+            {"keep_attrs": xr.get_options()["keep_attrs"] is not True}
+            if finish == "settings"
+            else {}
+        )
+        with xr.set_options(**options):
+            pending.pop()()
+            qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
 
         assert bool(errors) == (finish in {"failure", "report_error"})
         assert finished == (
@@ -2541,6 +2553,11 @@ def test_managed_result_is_a_view(calculation):
     if isinstance(tool, DerivativeTool):
         with pytest.raises(RuntimeError, match="managed"):
             tool.result = expected * 5
+    else:
+        applied = tool.tool_status.applied
+        applied.resize = (16, 20)
+        assert tool.tool_status.applied.resize == (8, 10)
+        assert tool._graph_preview().operations[-1].resize == (8, 10)
 
 
 @pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
@@ -2564,6 +2581,12 @@ def test_only_the_requested_worker_can_replace_the_edge_fit(calculation):
     xr.testing.assert_identical(tool.edge_center, centers)
     xr.testing.assert_identical(tool.edge_stderr, errors)
     assert graph.current_revision(editor) == accepted
+    # Only the model changes. The fitted centers retain their original settings.
+    execution = graph.tool_application(editor).execution
+    with xr.set_options(keep_attrs=execution.as_dict()["keep_attrs"] is not True):
+        tool.params_poly.widgets["Degree"].setValue(3)
+    assert graph.current_revision(editor) != accepted
+    assert graph.tool_application(editor).execution == execution
 
 
 @pytest.mark.parametrize("calculation", [DerivativeTool, KspaceTool], indirect=True)
