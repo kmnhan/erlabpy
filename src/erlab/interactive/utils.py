@@ -121,6 +121,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceSpec,
     )
     from erlab._provenance._records import Application, ToolInput
+    from erlab._provenance._replay import ReplayStore
     from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
@@ -3522,6 +3523,7 @@ class _ManagedCalculation:
 
     uid: str
     graph: ProvenanceGraph
+    replay_store: ReplayStore
     publish: Callable[[_ToolPreview | None, ToolRequest | None], None]
 
 
@@ -4775,11 +4777,18 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             raise ValueError("A view of a result needs an explicit operation")
         return _SourceViewOperation(source_kind="full_data")
 
+    @property
+    def _replay_store(self) -> ReplayStore | None:
+        attached = self._managed_calculation
+        return None if attached is None else attached.replay_store
+
     def _copy_provenance_code(
         self,
         spec: ToolProvenanceSpec | None,
     ) -> str:
-        code = None if spec is None else spec.display_code()
+        code = (
+            None if spec is None else spec.display_code(input_store=self._replay_store)
+        )
         if not code:
             return ""
         return copy_to_clipboard(code)
@@ -5967,6 +5976,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Restore named data artifacts saved by `_persistence_data_items()`."""
         del data_items, ds
         return False
+
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        """Replace caller buffers with the same graph-owned values on admission."""
+        raise NotImplementedError
 
     def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
         """Return the arrays this editor received before applying its controls."""

@@ -1371,6 +1371,10 @@ class KspaceTool(KspaceToolGUI):
         if not self._replace_scan(preview.input_data, undo=undo):
             raise CancelledError("Momentum conversion was cancelled")
 
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._source_input_data = inputs["data"]
+        self.data = self.data.copy(deep=False, data=self._source_input_data.data)
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         if not self._replace_scan(inputs["data"]):
             return False

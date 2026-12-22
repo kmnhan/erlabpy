@@ -1986,12 +1986,16 @@ class ProvenanceGraph:
         self, item: ToolInput, raw: xr.DataArray | None = None
     ) -> xr.DataArray:
         """Apply the recorded selection to the accepted or staged revision."""
-        data = self.data(item.revision_id) if raw is None else editable_data(raw)
+        if raw is None:
+            root = Pin(item.revision_id)
+            raw = self._evaluate(self._plan(root)).values[root][1]
+        data = protected_data(raw)
         if self._apply_selection is not None:
-            return self._apply_selection(item, data)
-        for operation in item.selection:
-            data = operation.apply(data)
-        return data
+            data = self._apply_selection(item, data)
+        else:
+            for operation in item.selection:
+                data = operation.apply(data)
+        return protected_data(data) if item.selection else data
 
     @staticmethod
     def _resolved_operand(item: ToolInput, binding: Binding, key: str) -> ToolInput:

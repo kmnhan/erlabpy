@@ -541,6 +541,11 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         if tool is not None:
             self._itool = tool
 
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self.data = inputs["data"]
+        if len(self._result_operations) <= 1:
+            self._processed_data = self.data
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._replace_preview(self._calculate_preview(inputs["data"]))
         self._notify_data_changed()
@@ -732,7 +737,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             or step.method != "minimum_gradient"
         ):
             return super()._copy_provenance_code(spec)
-        compiled = spec._generated_replay_graph()
+        compiled = spec._generated_replay_graph(input_store=self._replay_store)
         if compiled is None:
             return ""
         graph, output_name = compiled

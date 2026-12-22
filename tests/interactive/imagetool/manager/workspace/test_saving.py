@@ -227,6 +227,9 @@ def test_declared_result_saved_without_recipe_or_output_window(
         error: xr.DataArray | None = None
         plot_calls = 0
 
+        def _bind_calculation_inputs(self, inputs):
+            self._data = inputs["data"]
+
         def _calibrated_data(self):
             return self.result
 

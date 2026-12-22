@@ -784,6 +784,9 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         validated["data"] = self._validate_data(validated["data"])
         return validated
 
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._data = inputs["data"]
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         self._invalidate_denoise()
         data = inputs["data"]

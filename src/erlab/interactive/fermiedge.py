@@ -1230,6 +1230,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return False
         return True
 
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self.data = inputs["data"].transpose("eV", self._along_dim)
+        if "data_corr" in inputs:
+            self.data_corr = inputs["data_corr"]
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         request = self._make_update_request(inputs["data"])
         if self._source_refreshing:
@@ -2476,6 +2481,9 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         if self._result_settings == json.dumps(signature):
             self._fit_signature_displayed = signature
             self.edc_fit.setData(x=curve["eV"].values, y=curve.values)
+
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self.data = inputs["data"]
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         status = self.tool_status

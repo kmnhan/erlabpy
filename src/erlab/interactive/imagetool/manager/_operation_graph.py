@@ -427,10 +427,10 @@ class _ManagedOperations:
             source_kind=kind,
         )
 
-    def check_tool_inputs(
+    def bind_tool_inputs(
         self, tool: erlab.interactive.utils.ToolWindow, inputs: Sequence[ScriptInput]
     ) -> None:
-        """Check the actual operands before registering an existing editor."""
+        """Give an existing editor the exact scans retained for its calculations."""
         resolved = {}
         for item in inputs:
             key = item.revision_id
@@ -455,8 +455,12 @@ class _ManagedOperations:
             # A tool can normalize the order of the input dimensions.
             resolved = dict(tool.validate_update_inputs(resolved))
         for name, expected in resolved.items():
-            if not expected.equals(arrays[name]):
+            actual = arrays[name]
+            # ImageTool can display an integer scan as floats. Install the
+            # captured representation once the values and metadata agree.
+            if not expected.identical(actual.rename(expected.name)):
                 raise ValueError(f"Tool input {name!r} differs from the selected data")
+        tool._bind_calculation_inputs(resolved)
 
     def _attach_tool_inputs(
         self,

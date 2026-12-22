@@ -6248,6 +6248,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._fit_configuration_changed()
         return self._cancel_fit(wait=True, timeout_ms=timeout_ms)
 
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._data = inputs["data"]
+        if "uncertainty" in inputs:
+            self._uncertainty = inputs["uncertainty"]
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         if self._fit_running():
             self._cancel_fit_for_state_change()

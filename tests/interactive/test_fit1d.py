@@ -251,25 +251,28 @@ def test_fit1d_import_fit_setup_menu_dialog(
             assert target.tool_status == previous
 
 
+def _add_fit_for_setup(manager, tool) -> str:
+    parent = manager.add_imagetool(
+        erlab.interactive.imagetool.ImageTool(tool.tool_data, _in_manager=True),
+        show=False,
+    )
+    tool.set_script_inputs(
+        (ScriptInput(name="data", data_role="source"),), primary_input="data"
+    )
+    tool.hide()
+    return manager.add_childtool(tool, script_inputs={"data": parent}, show=False)
+
+
 def test_fit1d_import_fit_setup_dialog_rechecks_sources(
     qtbot, manager_context, monkeypatch
 ) -> None:
     data = _make_1d_data()
     with manager_context() as manager:
-        index = manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
-        )
         source = erlab.interactive.ftool(data.assign_coords(temp=300.0), execute=False)
         target = erlab.interactive.ftool(data, execute=False)
         source._params_from_coord["p0_center"] = "temp"
-        for tool in (source, target):
-            tool.set_script_inputs(
-                (ScriptInput(name="data", data_role="source"),), primary_input="data"
-            )
-        source_uid = manager.add_childtool(
-            source, script_inputs={"data": index}, show=False
-        )
-        manager.add_childtool(target, script_inputs={"data": index}, show=False)
+        source_uid = _add_fit_for_setup(manager, source)
+        _add_fit_for_setup(manager, target)
         previous = target.tool_status
         dialog = fit1d._ImportFitSetupDialog(target)
         qtbot.addWidget(dialog)
@@ -335,9 +338,6 @@ def test_fit1d_import_fit_setup_from_deferred_workspace_tool(
     params["c1"].set(min=-3.0, max=3.0)
     params["c2"].set(expr="2 * c1")
     with manager_context() as manager:
-        index = manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
-        )
         source = erlab.interactive.ftool(
             data.expand_dims(y=[0.0, 1.0]) if source_2d else data,
             model=model,
@@ -350,22 +350,14 @@ def test_fit1d_import_fit_setup_from_deferred_workspace_tool(
         source._params_from_coord["c0"] = "temp"
         source.param_model.set_params(source._params, source._params_from_coord)
         other = erlab.interactive.ftool(data, execute=False)
-        saved_uids = []
-        for tool in (source, other):
-            tool.set_script_inputs(
-                (ScriptInput(name="data", data_role="source"),), primary_input="data"
-            )
-            saved_uids.append(
-                manager.add_childtool(tool, script_inputs={"data": index}, show=False)
-            )
-            tool.hide()
+        saved_uids = [_add_fit_for_setup(manager, tool) for tool in (source, other)]
         path = tmp_path / "deferred-ftool-import.itws"
         manager._workspace_controller.saving._save_workspace_document(path)
         assert manager._workspace_controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
         source_node, other_node = [manager._child_node(uid) for uid in saved_uids]
-        root_node = manager._tool_graph.root_wrappers[index]
+        root_node = manager._node_for_target(source_node.parent_uid)
         assert root_node.pending_workspace_memory_payload is not None
         for node in (source_node, other_node):
             assert node.pending_workspace_tool_payload is not None
@@ -373,10 +365,7 @@ def test_fit1d_import_fit_setup_from_deferred_workspace_tool(
 
         target_data = data.assign_coords(temp=100.0)
         target = erlab.interactive.ftool(target_data, execute=False)
-        target.set_script_inputs(
-            (ScriptInput(name="data", data_role="source"),), primary_input="data"
-        )
-        manager.add_childtool(target, script_inputs={"data": index}, show=False)
+        _add_fit_for_setup(manager, target)
         previous = target.tool_status
 
         def unexpected_source_load(*_args, **_kwargs):
@@ -488,20 +477,12 @@ def test_fit1d_import_fit_setup_dialog_scope_tooltip(
     data = _make_1d_data()
     data_2d = data.expand_dims(y=[0.0, 1.0])
     with manager_context() as manager:
-        index = manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(data_2d, _in_manager=True),
-            show=False,
-        )
         source_1d = erlab.interactive.ftool(data, execute=False)
         source_2d = erlab.interactive.ftool(data_2d, execute=False)
         target = erlab.interactive.ftool(data_2d if target_2d else data, execute=False)
-        source_uids = []
-        for tool in (source_1d, source_2d, target):
-            tool.set_script_inputs(
-                (ScriptInput(name="data", data_role="source"),), primary_input="data"
-            )
-            uid = manager.add_childtool(tool, script_inputs={"data": index}, show=False)
-            source_uids.append(uid)
+        source_uids = [
+            _add_fit_for_setup(manager, tool) for tool in (source_1d, source_2d, target)
+        ]
         dialog = fit1d._ImportFitSetupDialog(target)
         qtbot.addWidget(dialog)
         assert bool(dialog.import_button.toolTip()) is target_2d

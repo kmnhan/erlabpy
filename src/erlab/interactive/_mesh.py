@@ -657,6 +657,10 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         # Mesh removal starts only when the user runs it with confirmed settings.
         return False
 
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._data = inputs["data"]
+        self.__dict__.pop("_data_averaged", None)
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         status = self.tool_status
         if self._source_refreshing:

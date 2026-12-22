@@ -21,7 +21,6 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import ScriptCodeOperation
 from erlab._provenance._trust import provenance_code_trust_entries
-from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._io import _MultiFileHandler
@@ -434,46 +433,12 @@ class _UnserializableChildTool(
 def make_fit2d_child(
     manager: ImageToolManager, parent: int | str, exp_decay_model
 ) -> tuple[str, Fit2DTool]:
-    t = np.linspace(0.0, 4.0, 25)
-    y = np.arange(3)
-    data = xr.DataArray(
-        np.stack([((1.0 + 0.5 * idx) * np.exp(-t / 2.0)) for idx in y], axis=0),
-        dims=("y", "t"),
-        coords={"y": y, "t": t},
-        name="decay2d",
-    )
+    data = manager._node_for_target(parent).current_public_data()
     params = exp_decay_model.make_params(n0=1.0, tau=1.0)
     tool = erlab.interactive.ftool(
         data, model=exp_decay_model, params=params, execute=False
     )
     assert isinstance(tool, Fit2DTool)
-    tool.set_script_inputs(
-        (ScriptInput(name="data", data_role="displayed"),),
-        primary_input="data",
-    )
-    child_uid = manager.add_childtool(
-        tool,
-        script_inputs={"data": parent},
-        show=False,
-    )
-    return child_uid, tool
-
-
-def make_fit1d_child(
-    manager: ImageToolManager, parent: int | str, exp_decay_model
-) -> tuple[str, Fit1DTool]:
-    t = np.linspace(0.0, 4.0, 25)
-    data = xr.DataArray(
-        3.0 * np.exp(-t / 2.0),
-        dims=("t",),
-        coords={"t": t},
-        name="decay",
-    )
-    params = exp_decay_model.make_params(n0=2.0, tau=1.0)
-    tool = erlab.interactive.ftool(
-        data, model=exp_decay_model, params=params, execute=False
-    )
-    assert isinstance(tool, Fit1DTool)
     tool.set_script_inputs(
         (ScriptInput(name="data", data_role="displayed"),),
         primary_input="data",

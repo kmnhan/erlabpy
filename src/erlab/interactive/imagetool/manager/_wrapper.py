@@ -738,6 +738,7 @@ class _ManagedWindowNode(QtCore.QObject):
             tool._managed_calculation = erlab.interactive.utils._ManagedCalculation(
                 self.uid,
                 operations.graph,
+                operations.revisions,
                 self._handle_tool_data_changed,
             )
         self.manager._workspace_controller._configure_tool_code_trust(

@@ -4467,7 +4467,12 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         )
         return rows
 
-    def display_code(self, *, parent_data: xr.DataArray | None = None) -> str | None:
+    def display_code(
+        self,
+        *,
+        parent_data: xr.DataArray | None = None,
+        input_store: ReplayStore | None = None,
+    ) -> str | None:
         """Return representative public code for UI and clipboard actions.
 
         The code describes the calculation. It can omit internal display
@@ -4475,7 +4480,9 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         """
         from erlab._provenance._replay import ReplayGraphError, emit_replay_code
 
-        compiled = self._generated_replay_graph(parent_data=parent_data)
+        compiled = self._generated_replay_graph(
+            parent_data=parent_data, input_store=input_store
+        )
         if compiled is None:
             return None
         graph, output_name = compiled

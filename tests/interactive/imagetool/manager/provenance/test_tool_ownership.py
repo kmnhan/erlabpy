@@ -757,6 +757,37 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
         _check_export(manager, monkeypatch, uid, expected)
 
 
+@pytest.mark.parametrize("cls", [*_OUTPUTS, Fit1DTool, ResolutionTool])
+def test_reusing_the_original_buffer_cannot_change_a_calculation(
+    manager_context, anglemap, gold, cls
+):
+    if cls is KspaceTool:
+        data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
+    elif cls is Fit1DTool:
+        data = gold.mean("alpha")
+    else:
+        data = gold
+    scan = data.rename("scan").copy(deep=True)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        if cls in (Fit1DTool, Fit2DTool):
+            tool = erlab.interactive.ftool(
+                scan,
+                model=erlab.analysis.fit.models.PolynomialModel(degree=1),
+                execute=False,
+            )
+        else:
+            tool = cls(scan, data_name="scan")
+        uid = add_source_childtool(manager, tool, 0, show=False)
+        graph = manager._operations.graph
+        (operand,) = graph.tracked_inputs(uid)
+        expected = graph.read_operand(operand)
+        scan.values[:] *= 5
+        scan.attrs["changed"] = True
+        actual = tool._calculation_inputs()["data"].transpose(*expected.dims)
+        xr.testing.assert_identical(actual, expected)
+
+
 @pytest.mark.parametrize("mismatch", [True, False])
 def test_admission_checks_actual_selection(
     manager_context, qtbot, monkeypatch, mismatch
@@ -785,7 +816,12 @@ def test_admission_checks_actual_selection(
         editor = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
         graph = manager._operations.graph
         (operand,) = graph.tracked_inputs(editor)
-        xr.testing.assert_equal(graph.read_operand(operand), selected)
+        accepted = graph.read_operand(operand)
+        xr.testing.assert_equal(accepted, selected)
+        # A producer may reuse the original buffer after handing off a scan.
+        selected.values[:] *= 5
+        tool.update_preprocess()
+        xr.testing.assert_equal(tool.tool_data, accepted)
         output = tool.Output.RESULT
         expected = tool.output_imagetool_data(output)
         window = tool._launch_output_imagetool(output_id=output)

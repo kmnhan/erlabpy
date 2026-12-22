@@ -53,6 +53,8 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._replay import ReplayStore
+
 
 class _Record(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
@@ -581,7 +583,12 @@ class RecordedSpec(ToolProvenanceSpec):
     def _serialize(self, info: pydantic.SerializationInfo) -> typing.Any:
         return self.recording.model_dump(mode=info.mode)
 
-    def display_code(self, *, parent_data: xr.DataArray | None = None) -> str | None:
+    def display_code(
+        self,
+        *,
+        parent_data: xr.DataArray | None = None,
+        input_store: ReplayStore | None = None,
+    ) -> str | None:
         from erlab._provenance._recorded_code import _emit_recorded_lineage
         from erlab._provenance._replay import ReplayGraphError
 

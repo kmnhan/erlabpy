@@ -2477,11 +2477,13 @@ class Fit2DTool(Fit1DTool):
             params[name].value = float(data.coords[coord_name].item())
         return params
 
-    def _load_contents_from_index(self) -> bool:
+    def _load_row_inputs(self) -> None:
         self._data = self._data_full.isel({self._y_dim_name: self._current_idx})
         self._direct_weights = self._current_direct_weights()
         self._uncertainty = self._current_uncertainty()
 
+    def _load_contents_from_index(self) -> bool:
+        self._load_row_inputs()
         params = self._params_full[self._current_idx]
         params_from_coord = self._params_from_coord_full[self._current_idx]
         last_ds = self._plot_rows[self._current_idx]
@@ -3313,6 +3315,12 @@ class Fit2DTool(Fit1DTool):
         else:
             _validate_uncertainty_input(data, self._uncertainty_full)
         return validated
+
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._data_full = inputs["data"]
+        if "uncertainty" in inputs:
+            self._uncertainty_full = inputs["uncertainty"]
+        self._load_row_inputs()
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         self._validate_initial_params_coordinates(inputs["data"])

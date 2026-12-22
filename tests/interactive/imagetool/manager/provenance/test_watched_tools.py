@@ -32,7 +32,6 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     configure_goldtool_child,
     copy_full_code_for_uid,
-    make_fit1d_child,
     make_fit2d_child,
     manager_preview_pixmap,
     metadata_detail_map,
@@ -1448,7 +1447,6 @@ def test_manager_selecting_unfit_ftool_child_does_not_warn(
 
 def test_manager_fit1d_child_side_panel(
     qtbot,
-    exp_decay_model,
     test_data,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -1461,7 +1459,9 @@ def test_manager_fit1d_child_side_panel(
         itool(test_data, link=False, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
-        child_uid, _ = make_fit1d_child(manager, 0, exp_decay_model)
+        parent = manager._node_for_target(0)
+        parent.slicer_area.profiles[0].open_in_ftool()
+        (child_uid,) = parent._childtool_indices
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)
