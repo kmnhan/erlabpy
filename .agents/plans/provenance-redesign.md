@@ -28,6 +28,9 @@ reuse is safe. [Tool calculations and workspace integrity](#62-tool-calculations
 covers the interactions found in the review at `29a89a744`.
 [Editing and recovering calculations](#63-editing-and-recovering-calculations)
 defines which actions can change a tool result and how to test that boundary.
+[Section 64](#64-enforcing-graph-ownership) covers publication, Undo and
+recovery. [Section 65](#65-calculations-independent-of-editors) supersedes
+its assumptions about editor inputs, background jobs and saved fit reports.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -4138,6 +4141,74 @@ showing each window was 52.84 ms here. It can write full metadata.
 A separate trace counted 72 display publications in 72 repeat saves.
 Reopening preserved all 12 signal arrays, the graph, 327 revision IDs
 and the unapproved state of all 17 code entries.
+
+### 65. Calculations independent of editors
+
+The review of `dfc99ba0d` found a saved Fit2D report that disagreed with
+its parameter plot. Both appeared current. GoldTool could refit the gold
+reference when only the sample changed. The unit of ownership is a
+calculation. One editor can run several calculations. A calculation can
+have several views or none.
+
+#### Ownership and execution
+
+The native graph resolves each input, including its selection, binding
+and accepted revision. It records the settings and operands of a run.
+An editor supplies unapplied controls and displays progress. The Manager
+schedules work, obtains approval and installs views. The workspace stores
+the committed state. Removing an editor must leave enough information to
+inspect the result, explain its status, save it and plan the next update.
+
+Use the existing graph planner and publication mechanism. Give the
+worker the resolved inputs and settings. Check that the request and its
+operands are still valid when it returns. Commit the results, reports
+and their dependencies together. Emit public notifications after that
+commit. Cancellation, failure and superseded work must leave the last
+accepted calculation intact. Refresh that needs an unavailable fit must
+stop before changing the editor or any result.
+
+#### Implementation order
+
+1. Add failing regression tests against `dfc99ba0d` first. Drive the
+   actions and workers that exposed the failures. Compare numerical
+   results and execute copied Python.
+2. **Fit2D.** Pause an 18-row refit after seven rows. Save and reopen.
+   The report, parameter plots and copied Python must describe the last
+   completed run. Incomplete rows are temporary. Test success, failure,
+   cancellation and supersession. Duplicate a derived input and change
+   the row selection. Preserve the calculation and its replay inputs.
+3. **GoldTool.** Separate the reference fit from the sample correction.
+   Change the sample alone. A followed sample must update the correction
+   without refitting the edge. A fixed sample must keep its value.
+   Verify the dependency display, cancellation, save and reopen.
+4. **Check both tools before migrating any others.** Test the two
+   workflows under PyQt6 and PySide6. Check the graph without a live
+   editor. Resolve discrepancies before continuing.
+5. Cover Fit1D and ResolutionTool without requiring a named ImageTool
+   output. Migrate KspaceTool, DerivativeTool, DenoiseTool and MeshTool.
+   Exercise manual and automatic updates through the same graph plan,
+   including deferred restore and operations downstream of a tool.
+6. Remove independent Manager input resolution, editor binding and
+   freshness decisions, direct replacement of managed inputs and
+   duplicate scheduling for native calculations. Keep adapters for
+   standalone tools, released extensions and released workspaces.
+   Change the development format directly.
+
+#### Verification
+
+- Save from synchronous observers during an update. Reopen and compare
+  the inputs, results and executed code. Attempt a conflicting direct
+  input replacement and verify that it cannot change the calculation.
+- Check every built-in tool, including those without image outputs.
+  Exercise filter reversal, Undo and Redo, cancellation, promotion,
+  duplication, closing editors, hidden restore, Auto and manual Refresh.
+  Check that native workflows cannot invoke the old callback path.
+- Run graph checks without Qt, the affected suites on both bindings,
+  released workspace and recovery tests, and the repository checks.
+- Compare display saves at 64, 384 and 1,536 signed inputs with main
+  and `dfc99ba0d`. Count work on unrelated entries and already stale
+  branches. Preserve indexed invalidation and section 60 display saves.
+  Check migration, full writes, reopen and cleanup separately.
 
 ## Review priorities
 
