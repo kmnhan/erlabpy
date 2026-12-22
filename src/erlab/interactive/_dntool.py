@@ -432,7 +432,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._input_view(self._data)
+        return self._data_view(self._data)
 
     @property
     def preview_imageitem(self) -> pg.ImageItem:
@@ -698,10 +698,10 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def result(self) -> xr.DataArray:
-        self._flush_restore_work(self._recompute_applied)
-        if self._result is None:
+        data = self.output_imagetool_data(self.Output.RESULT)
+        if data is None:
             raise ValueError("Denoise the data first")
-        return self._result
+        return data
 
     def _result_output_data(self) -> xr.DataArray | None:
         return None if self._applied is None else self._result

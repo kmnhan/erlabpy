@@ -123,21 +123,15 @@ def _configure_goldtool_state(
         win.post_fit(edge_center, edge_stderr)
 
 
-def _spy_goldtool_post_fit(monkeypatch: pytest.MonkeyPatch) -> list[GoldTool]:
+def _spy_goldtool_restore(monkeypatch: pytest.MonkeyPatch) -> list[GoldTool]:
     calls: list[GoldTool] = []
-    original_post_fit = GoldTool.post_fit
+    restore = GoldTool._restore_fit_snapshot
 
-    def tracked_post_fit(
-        self: GoldTool,
-        edge_center: xr.DataArray,
-        edge_stderr: xr.DataArray,
-        *,
-        task: EdgeFitTask | None = None,
-    ) -> None:
+    def tracked_restore(self, snapshot):
         calls.append(self)
-        original_post_fit(self, edge_center, edge_stderr, task=task)
+        restore(self, snapshot)
 
-    monkeypatch.setattr(GoldTool, "post_fit", tracked_post_fit)
+    monkeypatch.setattr(GoldTool, "_restore_fit_snapshot", tracked_restore)
     return calls
 
 
@@ -568,7 +562,7 @@ def test_goldtool_deferred_restore_fit_payload(qtbot, gold, monkeypatch) -> None
     expected_corrected = win.corrected
     saved = win.to_dataset()
 
-    post_fit_calls = _spy_goldtool_post_fit(monkeypatch)
+    restore_calls = _spy_goldtool_restore(monkeypatch)
     monkeypatch.setattr(
         erlab.interactive.utils.varname,
         "argname",
@@ -582,7 +576,7 @@ def test_goldtool_deferred_restore_fit_payload(qtbot, gold, monkeypatch) -> None
     qtbot.addWidget(restored)
     assert isinstance(restored, GoldTool)
 
-    assert post_fit_calls == []
+    assert restore_calls == []
     assert restored.data_name == "gold_input"
     assert not hasattr(restored, "edge_center")
     assert restored.result is None
@@ -590,7 +584,7 @@ def test_goldtool_deferred_restore_fit_payload(qtbot, gold, monkeypatch) -> None
 
     restored._flush_restore_work()
 
-    assert post_fit_calls == [restored]
+    assert restore_calls == [restored]
     assert restored._pending_persisted_fit_snapshot is None
     assert isinstance(restored.result, scipy.interpolate.BSpline)
     xr.testing.assert_identical(restored.corrected, expected_corrected)
@@ -605,20 +599,20 @@ def test_goldtool_deferred_restore_legacy_fit_snapshot(
     _configure_goldtool_state(win, fitted=True, spline=True)
     saved = _goldtool_324_dataset(win, version=version)
 
-    post_fit_calls = _spy_goldtool_post_fit(monkeypatch)
+    restore_calls = _spy_goldtool_restore(monkeypatch)
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
         saved, _defer_restore_work=True
     )
     qtbot.addWidget(restored)
     assert isinstance(restored, GoldTool)
 
-    assert post_fit_calls == []
+    assert restore_calls == []
     assert not hasattr(restored, "edge_center")
     assert restored._pending_persisted_fit_snapshot is not None
 
     restored._flush_restore_work()
 
-    assert post_fit_calls == [restored]
+    assert restore_calls == [restored]
     assert restored._pending_persisted_fit_snapshot is None
     xr.testing.assert_equal(restored.edge_center, win.edge_center)
     xr.testing.assert_equal(restored.edge_stderr, win.edge_stderr)
@@ -637,7 +631,7 @@ def test_goldtool_deferred_restore_resaves_fit_payload_before_show(
     expected_corrected = win.corrected
     saved = win.to_dataset()
 
-    post_fit_calls = _spy_goldtool_post_fit(monkeypatch)
+    restore_calls = _spy_goldtool_restore(monkeypatch)
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
         saved, _defer_restore_work=True
     )
@@ -646,7 +640,7 @@ def test_goldtool_deferred_restore_resaves_fit_payload_before_show(
 
     resaved = restored.to_dataset()
 
-    assert post_fit_calls == []
+    assert restore_calls == []
     assert restored.result is None
     assert restored._pending_persisted_fit_snapshot is not None
     assert GoldTool._PERSISTED_FIT_ALONG_VAR in resaved
@@ -657,7 +651,7 @@ def test_goldtool_deferred_restore_resaves_fit_payload_before_show(
     qtbot.addWidget(eager_restored)
     assert isinstance(eager_restored, GoldTool)
 
-    assert post_fit_calls == [eager_restored]
+    assert restore_calls == [eager_restored]
     assert isinstance(eager_restored.result, scipy.interpolate.BSpline)
     xr.testing.assert_identical(eager_restored.corrected, expected_corrected)
 
@@ -667,7 +661,7 @@ def test_goldtool_close_skips_deferred_fit_snapshot(qtbot, gold, monkeypatch) ->
     qtbot.addWidget(win)
     _configure_goldtool_state(win, fitted=True, spline=True)
 
-    post_fit_calls = _spy_goldtool_post_fit(monkeypatch)
+    restore_calls = _spy_goldtool_restore(monkeypatch)
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
         win.to_dataset(), _defer_restore_work=True
     )
@@ -677,7 +671,7 @@ def test_goldtool_close_skips_deferred_fit_snapshot(qtbot, gold, monkeypatch) ->
 
     restored.close()
 
-    assert post_fit_calls == []
+    assert restore_calls == []
     assert not restored._flush_restore_work(key=GoldTool._PERSISTED_FIT_SNAPSHOT_KEY)
 
 

@@ -486,7 +486,7 @@ def test_manager_duplicate_goldtool_child(
 
         child = GoldTool(gold.copy(deep=True), data_name="gold_input")
         child_uid = add_source_childtool(manager, child, 0, show=False)
-        configure_goldtool_child(child, fitted=True, spline=True)
+        configure_goldtool_child(child, qtbot, spline=True)
         child.open_itool()
 
         child_node = manager._child_node(child_uid)
@@ -2687,7 +2687,7 @@ def test_manager_workspace_roundtrip_goldtool_child(
 
         child = GoldTool(gold.copy(deep=True), data_name="gold_input")
         child_uid = add_source_childtool(manager, child, 0, show=False)
-        configure_goldtool_child(child, fitted=True, spline=True)
+        configure_goldtool_child(child, qtbot, spline=True)
 
         expected_status = child.tool_status.model_copy(deep=True)
         expected_corrected = child.corrected.copy(deep=True)

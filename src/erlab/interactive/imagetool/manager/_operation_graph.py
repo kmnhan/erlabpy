@@ -615,12 +615,12 @@ class _ManagedOperations:
                 preview=(key, preview.data),
                 request=request,
                 on_commit=on_commit,
-                report=tool._calculation_report(),
+                report=preview.report,
                 retain=preview.retain,
                 outputs=outputs,
                 tracked_inputs=tracked if request is None else (),
                 captured_inputs=captured,
-                stale=tool.source_state != "fresh",
+                stale=request is None and tool.source_state != "fresh",
             )
             rollback.pop_all()
         for revision in captured:

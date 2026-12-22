@@ -1543,7 +1543,7 @@ def test_manager_goldtool_child_side_panel(
             script_inputs={"data": 0},
             show=False,
         )
-        configure_goldtool_child(child, fitted=True, spline=True)
+        configure_goldtool_child(child, qtbot, spline=True)
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)
@@ -1582,7 +1582,7 @@ def test_manager_goldtool_child_side_panel_live_refresh(
             script_inputs={"data": 0},
             show=False,
         )
-        configure_goldtool_child(child, fitted=True, spline=False)
+        configure_goldtool_child(child, qtbot, spline=False)
 
         manager.tree_view.clearSelection()
         select_child_tool(manager, child_uid)

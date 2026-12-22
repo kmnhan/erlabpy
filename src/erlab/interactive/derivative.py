@@ -226,7 +226,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._input_view(self._data)
+        return self._data_view(self._data)
 
     data = tool_data
 
@@ -381,17 +381,18 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     @property
     def result(self) -> xr.DataArray:
         self._flush_restore_work(self._update_result_now)
-        return self._result
+        return self._data_view(self._result)
 
     @result.setter
     def result(self, value: xr.DataArray) -> None:
+        self._require_standalone()
         self._result = value
         self.update_image()
 
     @property
     def processed_data(self) -> xr.DataArray:
         self._flush_restore_work(self._update_result_now)
-        return self._processed_data
+        return self._data_view(self._processed_data)
 
     @QtCore.Slot()
     def update_color_limits(self) -> None:
@@ -535,7 +536,8 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self.images[0].setDataArray(preview.processed)
             if first_preview:
                 self.plots[0].autoRange()
-        self.result = preview.result
+        self._result = preview.result
+        self.update_image()
 
     @QtCore.Slot()
     def open_itool(self) -> None:
@@ -718,8 +720,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
+        self._flush_restore_work(self._update_result_now)
         return erlab.interactive.utils._ToolPreview(
-            data=self.result,
+            data=self._result,
             settings=self._result_settings,
             operations=self._result_operations,
         )

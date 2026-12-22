@@ -1456,13 +1456,14 @@ class _WorkspaceLoader:
                     self._load_report, pending_workspace_tool_payload, variables
                 )
             )
-        if pending_workspace_tool_payload is not None:
+        graph_inputs = () if entry is None else entry.tracked_inputs
+        if not graph_inputs:
             ds = self._workspace_tool_dataset_with_canonical_inputs(
-                ds,
-                parent_target=parent_target,
-            )
-            self.pending._validate_pending_workspace_tool_dataset(
                 ds, parent_target=parent_target
+            )
+        if pending_workspace_tool_payload is not None:
+            self.pending._validate_pending_workspace_tool_dataset(
+                ds, parent_target=parent_target, graph_inputs=bool(graph_inputs)
             )
             pending_ds = self._workspace_dataset_with_reserved_uid(ds, reserved_uids)
             target = self.pending._register_pending_workspace_tool(
@@ -1495,11 +1496,8 @@ class _WorkspaceLoader:
 
         reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] = {}
         try:
-            ds = self._workspace_tool_dataset_with_canonical_inputs(
-                ds,
-                parent_target=parent_target,
-            )
-            ds = self._tool_dataset_without_saved_input_provenance(ds)
+            if not graph_inputs:
+                ds = self._tool_dataset_without_saved_input_provenance(ds)
             with _workspace_load_stage(profiler, "tool reference restore"):
                 source_parent_data, tool_data_reference_resolver = (
                     self._workspace_tool_restore_references(
@@ -1515,7 +1513,7 @@ class _WorkspaceLoader:
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
-                        _graph_inputs=() if entry is None else entry.tracked_inputs,
+                        _graph_inputs=graph_inputs,
                         _graph_calculation=(
                             self._incoming_graph.tool_application(saved_uid)
                             if self._incoming_graph is not None
@@ -2463,6 +2461,9 @@ class _WorkspaceLoader:
         ) -> int | str | None:
             try:
                 return _load_path(path, parent_target)
+            except erlab.interactive.utils._ConflictingToolState:
+                # Skipping this editor would leave its graph results in the import.
+                raise
             except Exception as exc:
                 self._record_skipped_workspace_node(path, exc)
                 return None

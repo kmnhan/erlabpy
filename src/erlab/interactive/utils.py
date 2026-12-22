@@ -1297,6 +1297,10 @@ def _model_dump_json(
     return json.dumps(serializer.to_python(model, mode="json", exclude=exclude))
 
 
+class _ConflictingToolState(ValueError):
+    """The saved window duplicates state owned by a graph calculation."""
+
+
 class _MissingSavedToolDataReferenceError(ValueError):
     """Raised when a saved tool-data reference cannot be resolved."""
 
@@ -3510,6 +3514,7 @@ class _ToolPreview:
     data: xr.DataArray
     settings: ExecutionSettings
     operations: tuple[ToolProvenanceOperation, ...]
+    report: xr.Dataset | None = None
     retain: bool = False
     outputs: Mapping[
         str, tuple[xr.DataArray, ToolProvenanceOperation | None, str | None]
@@ -4589,12 +4594,15 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Return the current data for a manager-tracked output declared in the class.
 
         Subclasses should declare outputs in ``IMAGE_TOOL_OUTPUTS`` instead of
-        overriding this method directly. The base implementation resolves
-        ``output_id`` against that mapping, flushes any deferred restored work, and
-        calls the declared data method.
+        overriding this method directly. Read a managed result from its graph
+        revision. For other outputs, call the declared data method.
         """
+        key, definition = self._image_output_definition(output_id)
+        if definition.result_key is not None and self._input_owner is not None:
+            return self._recorded_preview_data(
+                key if definition.additional_result else None
+            )
         self._flush_restore_work()
-        _, definition = self._image_output_definition(output_id)
         return typing.cast(
             "Callable[[], xr.DataArray | None]",
             getattr(self, definition.data_method),
@@ -4706,6 +4714,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             data=result.modelfit_best_fit,
             settings=self._accepted_result_settings(),
             operations=(),
+            report=self._calculation_report(),
             retain=True,
         )
 
@@ -4720,12 +4729,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         attached = self._managed_calculation
         return None if attached is None else attached.graph.tool_report(attached.uid)
 
-    def _recorded_preview_data(self) -> xr.DataArray | None:
-        """Read the accepted model when restoring an editor in a workspace."""
+    def _recorded_preview_data(
+        self, output_id: str | None = None
+    ) -> xr.DataArray | None:
+        """Read an accepted array without asking the editor to recompute it."""
         attached = self._managed_calculation
         if attached is None:
             return None
-        key = attached.graph.tool_result_revisions(attached.uid).get(None)
+        key = attached.graph.tool_result_revisions(attached.uid).get(output_id)
         return None if key is None else attached.graph.data(key)
 
     def _graph_preview(self) -> _ToolPreview | None:
@@ -5075,8 +5086,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             "Subclasses of ToolWindow must implement the tool_data property."
         )
 
-    def _input_view(self, data: xr.DataArray) -> xr.DataArray:
-        """Keep mutable xarray wrappers out of the public managed input view."""
+    def _data_view(self, data: xr.DataArray) -> xr.DataArray:
+        """Expose arrays without sharing mutable xarray objects with callers."""
         if self._input_owner is None:
             return data
         from erlab._provenance._checkpoint import protected_data
@@ -5626,9 +5637,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
         Use Refresh to update a managed calculation from its recorded inputs.
         """
-        if self._managed_calculation is not None:
-            raise RuntimeError("Use Refresh to replace inputs of a managed calculation")
+        self._require_standalone()
         return self._update_inputs(inputs)
+
+    def _require_standalone(self) -> None:
+        if self._managed_calculation is not None:
+            raise RuntimeError(
+                "Use Refresh or run the managed calculation to replace its data"
+            )
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool | None:
         del inputs
@@ -6723,6 +6739,15 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             ]
         return data_items
 
+    @classmethod
+    def _parse_tool_state(cls, raw: str, *, graph_inputs: bool) -> M:
+        status = cls.StateModel.model_validate_json(raw)
+        if graph_inputs and status.model_fields_set.intersection(
+            cls._GRAPH_STATE_FIELDS
+        ):
+            raise _ConflictingToolState("Duplicate calculation settings in workspace")
+        return status
+
     @staticmethod
     def _saved_tool_class_from_dataset(ds: xr.Dataset) -> type[ToolWindow]:
         qualname = ds.attrs.get("tool_cls_qualname")
@@ -6796,11 +6821,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         cls_obj = typing.cast(
             "type[typing.Self]", cls._saved_tool_class_from_dataset(ds)
         )
-        saved_status = cls_obj.StateModel.model_validate_json(ds.attrs["tool_state"])
-        if graph_inputs and saved_status.model_fields_set.intersection(
-            cls_obj._GRAPH_STATE_FIELDS
-        ):
-            raise ValueError("Duplicate calculation settings in workspace")
+        saved_status = cls_obj._parse_tool_state(
+            ds.attrs["tool_state"], graph_inputs=bool(graph_inputs)
+        )
         saved_code_payload_entries = (
             ()
             if cls_obj._CODE_TRUST_DOMAIN is None
@@ -7573,7 +7596,7 @@ class AnalysisWindow(ToolWindow):
 
     @property
     def data(self) -> xr.DataArray:
-        return self._input_view(self._data)
+        return self._data_view(self._data)
 
     @data.setter
     def data(self, data: xr.DataArray) -> None:

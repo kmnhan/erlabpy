@@ -823,7 +823,7 @@ class KspaceTool(KspaceToolGUI):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._input_view(self._data)
+        return self._data_view(self._data)
 
     data = tool_data
 

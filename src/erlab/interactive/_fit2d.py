@@ -489,7 +489,7 @@ class Fit2DTool(Fit1DTool):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._input_view(self._data_full)
+        return self._data_view(self._data_full)
 
     @property
     def uncertainty(self) -> xr.DataArray | None:
@@ -497,7 +497,7 @@ class Fit2DTool(Fit1DTool):
         return (
             None
             if self._uncertainty_full is None
-            else self._input_view(self._uncertainty_full)
+            else self._data_view(self._uncertainty_full)
         )
 
     def _set_uncertainty(self, uncertainty: xr.DataArray | None) -> None:
@@ -2247,6 +2247,7 @@ class Fit2DTool(Fit1DTool):
             data=table,
             settings=settings,
             operations=operations,
+            report=self._calculation_report(),
             retain=True,
         )
 

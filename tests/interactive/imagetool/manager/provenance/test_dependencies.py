@@ -4597,7 +4597,7 @@ def test_manager_goldtool_output_itool_stales_when_fit_results_change(
             script_inputs={"data": 0},
             show=False,
         )
-        configure_goldtool_child(child, fitted=True, spline=False)
+        configure_goldtool_child(child, qtbot, spline=False)
         child.open_itool()
 
         child_node = manager._child_node(child_uid)
@@ -4607,7 +4607,7 @@ def test_manager_goldtool_output_itool_stales_when_fit_results_change(
         output_node = manager._child_node(output_uid)
         before = fetch(output_uid).copy(deep=True)
 
-        child.post_fit(child.edge_center + 1, child.edge_stderr)
+        child.params_poly.widgets["Degree"].setValue(2)
 
         qtbot.wait_until(lambda: output_node.source_state == "stale", timeout=5000)
         xr.testing.assert_identical(fetch(output_uid), before)
@@ -4632,7 +4632,7 @@ def test_manager_goldtool_spline_keeps_separate_target_after_reopen(
         editor = manager.add_childtool(
             tool, script_inputs={"data": 0, "data_corr": 1}, show=False
         )
-        configure_goldtool_child(tool, fitted=True, spline=True)
+        configure_goldtool_child(tool, qtbot, spline=True)
         tool.open_edge_itool()
         tool.open_itool()
         edge, corrected = manager._child_node(editor)._childtool_indices
@@ -4643,7 +4643,7 @@ def test_manager_goldtool_spline_keeps_separate_target_after_reopen(
         assert reference[0] == correction[0]
         assert reference[1] != correction[1]
         xr.testing.assert_identical(fetch(corrected), previous)
-        tool.post_fit(tool.edge_center + 0.01, tool.edge_stderr)
+        tool.params_spl.widgets["lambda"].setValue(0.5)
         new_edge, new_corrected = tool.edge, tool.corrected
         path = tmp_path / "gold.itws"
         controller = manager._workspace_controller

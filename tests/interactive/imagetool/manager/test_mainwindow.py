@@ -10142,7 +10142,7 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         )
         child = manager.get_childtool(child_uid)
         assert isinstance(child, GoldTool)
-        configure_goldtool_child(child, fitted=True, spline=False)
+        configure_goldtool_child(child, qtbot, spline=False)
 
         child.open_itool()
         child.open_edge_itool()
@@ -10176,7 +10176,7 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         monkeypatch.setattr(
             QtWidgets.QInputDialog, "getText", lambda *a, **kw: ("gold_data", True)
         )
-        # Reproduce the centers supplied to post_fit by configure_goldtool_child.
+        # Use the same centers for the replay as for the original fit.
         calls = []
 
         def fit_centers(data, **kwargs):
@@ -10218,7 +10218,9 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         assert len(calls) == 2
 
 
-def test_gold_setting_changes_only_the_requested_legacy_output(manager_context, gold):
+def test_gold_setting_changes_only_the_requested_legacy_output(
+    manager_context, gold, qtbot
+):
     with manager_context() as manager:
         index = manager.add_imagetool(
             itool(gold, manager=False, execute=False), show=False
@@ -10226,7 +10228,7 @@ def test_gold_setting_changes_only_the_requested_legacy_output(manager_context, 
         tool = GoldTool(gold.copy(deep=True), data_name="gold_input")
         tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
         editor = manager.add_childtool(tool, script_inputs={"data": index}, show=False)
-        configure_goldtool_child(tool, fitted=True, spline=False)
+        configure_goldtool_child(tool, qtbot, spline=False)
         manager._workspace_controller._drain_workspace_deferred_events()
         # A released workspace can contain two outputs bound to editor callbacks.
         outputs = {}

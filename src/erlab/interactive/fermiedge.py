@@ -695,14 +695,14 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._argnames["data"] = value
 
     def _fit_snapshot(self) -> _GoldFitSnapshot | None:
-        if not (hasattr(self, "edge_center") and hasattr(self, "edge_stderr")):
+        if not (hasattr(self, "_edge_center") and hasattr(self, "_edge_stderr")):
             return getattr(self, "_pending_persisted_fit_snapshot", None)
         return _GoldFitSnapshot(
             along_coords=np.asarray(
-                self.edge_center[self._along_dim].values, dtype=float
+                self._edge_center[self._along_dim].values, dtype=float
             ).tolist(),
-            edge_center=np.asarray(self.edge_center.values, dtype=float).tolist(),
-            edge_stderr=np.asarray(self.edge_stderr.values, dtype=float).tolist(),
+            edge_center=np.asarray(self._edge_center.values, dtype=float).tolist(),
+            edge_stderr=np.asarray(self._edge_stderr.values, dtype=float).tolist(),
         )
 
     def _edge_state_from_widgets(self) -> _GoldEdgeState:
@@ -734,6 +734,15 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     @tool_status.setter
     def tool_status(self, status: StateModel) -> None:
+        if self._input_owner is not None and (
+            status.fit_operation != self._accepted_fit
+            or status.fit_snapshot != self._fit_snapshot()
+            or status.fit_options != self._fit_settings.as_dict()
+        ):
+            raise RuntimeError("Cannot replace a managed fit through window settings")
+        self._apply_status(status)
+
+    def _apply_status(self, status: StateModel) -> None:
         self.data_name = status.data_name
         same_fit = (
             self._model_data is not None
@@ -778,7 +787,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     def _restore_history_state(self, state: StateModel) -> None:
         model = self._model_data
-        self.tool_status = state
+        self._apply_status(state)
         if self._model_data is not model:
             self._notify_data_changed()
 
@@ -791,7 +800,14 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     @property
     def data_corr(self) -> xr.DataArray | None:
-        return None if self._data_corr is None else self._input_view(self._data_corr)
+        if self._data_corr is None:
+            return None
+        if (owner := self._input_owner) is None:
+            return self._data_corr
+        operand = owner.graph.tool_target(owner.uid, "data_corr")
+        if operand is None:
+            raise ValueError("Missing correction target for the gold fit")
+        return owner.graph.read_operand(operand)
 
     @property
     def preview_imageitem(self) -> pg.ImageItem:
@@ -915,7 +931,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._discard_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
         if self._fit_task is not None:
             self._abort_fit_task()
-        self.result = None
+        self._result = self._model_data = None
         self._accepted_fit = None
         self._fit_settings = ExecutionSettings()
         self._last_shift_coords = None
@@ -936,9 +952,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             )
             curve.setData(x=np.array([]), y=np.array([]))
         with contextlib.suppress(AttributeError):
-            del self.edge_center
+            del self._edge_center
         with contextlib.suppress(AttributeError):
-            del self.edge_stderr
+            del self._edge_stderr
         self._emit_info_changed()
 
     def _sync_spline_lambda_enabled(self) -> None:
@@ -1004,7 +1020,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _restore_fit_snapshot(self, snapshot: _GoldFitSnapshot) -> None:
         self._validate_fit_snapshot(snapshot)
         coords = {self._along_dim: np.asarray(snapshot.along_coords, dtype=float)}
-        self.post_fit(
+        self._install_edge_fit(
             xr.DataArray(
                 np.asarray(snapshot.edge_center, dtype=float),
                 coords=coords,
@@ -1015,10 +1031,12 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 coords=coords,
                 dims=(self._along_dim,),
             ),
+            restoring=True,
         )
 
     _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = (
         "fit_operation",
+        "fit_snapshot",
         "fit_options",
         "refit_on_source_update",
     )
@@ -1255,7 +1273,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             def restore() -> None:
                 self._data_corr = target
                 self._apply_update_request(previous)
-                self.tool_status = status
+                self._apply_status(status)
 
             self._retain_before_input_change(status, restore)
         if "data_corr" in inputs:
@@ -1407,7 +1425,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._abort_calculation(task.request)
             if previous is not None:
                 with self._history_suppressed(), QtCore.QSignalBlocker(self):
-                    self.tool_status = previous
+                    self._apply_status(previous)
             self._handle_fit_failed(traceback.format_exc())
 
     @QtCore.Slot(str)
@@ -1431,33 +1449,43 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         if task is not None:
             self._accepted_fit = task.operation
             self._fit_settings = task.settings
-        elif self._pending_persisted_fit_snapshot is None:
+        else:
+            self._require_standalone()
             self._accepted_fit = self._edge_state_from_widgets().operation(
                 self._along_dim, self.roi_limits_ordered
             )
             self._fit_settings = ExecutionSettings.capture()
-        restoring = task is None and self._pending_persisted_fit_snapshot is not None
+        self._install_edge_fit(
+            edge_center, edge_stderr, request=None if task is None else task.request
+        )
+
+    def _install_edge_fit(
+        self,
+        edge_center: xr.DataArray,
+        edge_stderr: xr.DataArray,
+        *,
+        request: "ToolRequest | None" = None,
+        restoring: bool = False,
+    ) -> None:
         self._pending_persisted_fit_snapshot = None
         self._discard_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
         self.progress.reset()
-        self.result = None
+        self._result = self._model_data = None
         if restoring and (self._flushing_restore_work or self._restoring_from_dataset):
             self._model_data = self._recorded_preview_data()
-        self.edge_center, self.edge_stderr = edge_center, edge_stderr
+        self._edge_center, self._edge_stderr = edge_center, edge_stderr
         self._fit_task = None
 
-        xval = self.edge_center[self._along_dim].values
-        yval = self.edge_center.values
+        xval = self._edge_center[self._along_dim].values
+        yval = self._edge_center.values
         for i in range(2):
             self.scatterplots[i].setData(x=xval, y=yval)
-            self.errorbars[i].setData(x=xval, y=yval, height=self.edge_stderr.values)
+            self.errorbars[i].setData(x=xval, y=yval, height=self._edge_stderr.values)
 
         self.params_poly.setDisabled(False)
         self.params_spl.setDisabled(False)
         self.params_tab.setDisabled(False)
-        self.perform_fit(
-            publish=not restoring, request=None if task is None else task.request
-        )
+        self.perform_fit(publish=not restoring, request=request)
         self._replace_last_state()
 
     @QtCore.Slot()
@@ -1499,6 +1527,24 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self.abort_source_refresh()
 
     @property
+    def edge_center(self) -> xr.DataArray:
+        return self._data_view(self._edge_center)
+
+    @edge_center.setter
+    def edge_center(self, value: xr.DataArray) -> None:
+        self._require_standalone()
+        self._edge_center = value
+
+    @property
+    def edge_stderr(self) -> xr.DataArray:
+        return self._data_view(self._edge_stderr)
+
+    @edge_stderr.setter
+    def edge_stderr(self, value: xr.DataArray) -> None:
+        self._require_standalone()
+        self._edge_stderr = value
+
+    @property
     def result(self) -> "scipy.interpolate.BSpline | xr.Dataset | None":
         """Return the full fit report, rebuilding it on request after a restore."""
         if (
@@ -1515,6 +1561,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     @result.setter
     def result(self, value: "scipy.interpolate.BSpline | xr.Dataset | None") -> None:
+        self._require_standalone()
         self._result = value
         self._model_data = None
 
@@ -1564,16 +1611,16 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     ) -> "scipy.interpolate.BSpline | xr.Dataset":
         if operation.mode == "poly":
             return erlab.analysis.gold.poly_from_edge(
-                center=self.edge_center,
-                weights=1 / self.edge_stderr,
+                center=self._edge_center,
+                weights=1 / self._edge_stderr,
                 degree=operation.degree,
                 method=operation.method,
                 scale_covar=operation.scale_covar,
                 along=operation.along,
             )
         return erlab.analysis.gold.spline_from_edge(
-            center=self.edge_center,
-            weights=np.asarray(1 / self.edge_stderr),
+            center=self._edge_center,
+            weights=np.asarray(1 / self._edge_stderr),
             lam=operation.lam,
             along=operation.along,
         )
@@ -1588,7 +1635,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def perform_fit(
         self, *, publish: bool = True, request: "ToolRequest | None" = None
     ) -> None:
-        if not hasattr(self, "edge_center"):
+        if not hasattr(self, "_edge_center"):
             return
         operation = self._fit_operation(self._current_fit_mode())
         refit = self._model_data is None or (
@@ -1631,13 +1678,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 yval = edgefunc(xval)
             self.polycurves[i].setData(x=xval, y=yval)
 
-        xval = self.edge_center[self._along_dim].values
+        xval = self._edge_center[self._along_dim].values
         if params["Residuals"]:
-            yval = edgefunc(xval) - self.edge_center.values
+            yval = edgefunc(xval) - self._edge_center.values
         else:
-            yval = self.edge_center.values
+            yval = self._edge_center.values
         self.errorbars[1].setData(x=xval, y=yval)
-        self.scatterplots[1].setData(x=xval, y=yval, height=self.edge_stderr)
+        self.scatterplots[1].setData(x=xval, y=yval, height=self._edge_stderr)
 
         self.aw.axes[1].setVisible(True)
 
@@ -1681,6 +1728,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             data=self._accepted_model(),
             settings=self._fit_settings,
             operations=() if self._accepted_fit is None else (self._accepted_fit,),
+            report=self._calculation_report(),
             retain=True,
         )
 
@@ -1704,18 +1752,12 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     @property
     def corrected(self) -> xr.DataArray:
-        target = self.tool_data if self._data_corr is None else self._data_corr
-        attached = self._managed_calculation
-        if (
-            self._data_corr is not None
-            and attached is not None
-            and attached.uid in attached.graph
-        ):
-            operand = attached.graph.tool_target(attached.uid, "data_corr")
-            if operand is not None:
-                target = attached.graph.read_operand(operand)
+        target = self.data_corr
         return self._graph_output_operations(self.Output.CORRECTED)[0].evaluate(
-            {"data": self._accepted_model(), "target": target}
+            {
+                "data": self._accepted_model(),
+                "target": self.tool_data if target is None else target,
+            }
         )
 
     @property
@@ -2194,7 +2236,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._input_view(self._data)
+        return self._data_view(self._data)
 
     data = tool_data
 

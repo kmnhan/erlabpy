@@ -1436,14 +1436,12 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._input_view(self._data)
+        return self._data_view(self._data)
 
     @property
     def uncertainty(self) -> xr.DataArray | None:
         """Absolute standard uncertainty used for weighted fitting."""
-        return (
-            None if self._uncertainty is None else self._input_view(self._uncertainty)
-        )
+        return None if self._uncertainty is None else self._data_view(self._uncertainty)
 
     @property
     def _weighting_input_name(self) -> str:

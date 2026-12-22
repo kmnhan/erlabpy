@@ -326,9 +326,7 @@ def click_child_status_badge(
     )
 
 
-def configure_goldtool_child(
-    tool: GoldTool, *, fitted: bool = False, spline: bool = False
-) -> None:
+def configure_goldtool_child(tool: GoldTool, qtbot, *, spline: bool = False) -> None:
     with (
         QtCore.QSignalBlocker(tool.params_edge),
         QtCore.QSignalBlocker(tool.params_poly),
@@ -377,10 +375,14 @@ def configure_goldtool_child(
     tool._toggle_step_edge()
     tool._sync_spline_lambda_enabled()
 
-    if fitted:
-        edge_center = tool.data.mean("eV")
-        edge_stderr = xr.ones_like(edge_center)
-        tool.post_fit(edge_center, edge_stderr)
+    def fit_centers(gold, **kwargs):
+        center = gold.mean("eV")
+        return center, xr.ones_like(center)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(erlab.analysis.gold, "edge", fit_centers)
+        tool.perform_edge_fit()
+        qtbot.wait_until(lambda: tool.result is not None)
 
 
 class _UnserializableChildState(pydantic.BaseModel):

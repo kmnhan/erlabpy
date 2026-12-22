@@ -441,6 +441,23 @@ def test_managed_preview_cannot_be_submitted_without_a_request(calculation):
         manager._operations.accept_tool_result(node, preview)
 
 
+@pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool], indirect=True)
+def test_manager_cannot_replace_report_after_submission(calculation, monkeypatch):
+    manager, editor, _ = calculation
+    graph = manager._operations.graph
+    node = manager._node_for_target(editor)
+    expected = graph.tool_report(editor)
+    request = graph.tool_request(editor, refresh=False)
+    result = node.tool_window._graph_preview()
+    monkeypatch.setattr(
+        node.tool_window,
+        "_calculation_report",
+        lambda: pytest.fail("Publication read the editor again after submission"),
+    )
+    manager._operations.accept_tool_result(node, result, request)
+    xr.testing.assert_identical(graph.tool_report(editor), expected)
+
+
 @pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
 def test_publication_rejects_a_result_that_needs_an_unrequested_operand(calculation):
     manager, editor, _ = calculation
@@ -1277,6 +1294,34 @@ def test_only_graph_restores_accepted_settings(calculation, tmp_path, visible):
         assert preview.operations[-1].resize == (8, 10)
 
 
+@pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
+@pytest.mark.parametrize("visible", [False, True])
+def test_gold_editor_cannot_supply_another_report(calculation, tmp_path, visible):
+    manager, editor, _ = calculation
+    controller = manager._workspace_controller
+    tool = manager.get_childtool(editor)
+    tool.setVisible(visible)
+    path = tmp_path / "gold.itws"
+    controller.saving._save_workspace_document(path)
+    with WorkspaceStore(path) as store:
+        manifest = store.current_generation().manifest
+    saved = next(node for node in manifest["nodes"] if node["uid"] == editor)
+    attrs = workspace_format._restore_workspace_manifest_attrs(saved["payload_attrs"])
+    state = json.loads(attrs["tool_state"])
+    assert "fit_snapshot" not in state
+    snapshot = tool.tool_status.fit_snapshot
+    snapshot.edge_center[0] += 1
+    state["fit_snapshot"] = snapshot.model_dump(mode="json")
+    attrs["tool_state"] = json.dumps(state)
+    saved["payload_attrs"] = workspace_format._workspace_manifest_attrs(attrs)
+    before = manager._operations.graph.entry_ids
+    with pytest.raises(ValueError, match="Duplicate calculation"):
+        controller.loading._from_h5py_workspace_file(
+            path, manifest, replace=False, mark_dirty=True
+        )
+    assert manager._operations.graph.entry_ids == before
+
+
 @pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
 @pytest.mark.parametrize("change", ["role", "selection", "reference", "extra_slot"])
 def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path, change):
@@ -1789,9 +1834,11 @@ def _fit_rows(manager, qtbot, scan, source):
         scan, model=erlab.analysis.fit.models.PolynomialModel(degree=1), execute=False
     )
     editor = add_source_childtool(manager, tool, source, show=False)
+    # This exercises publication across many rows, independent of fit speed.
+    tool.timeout_spin.setValue(10)
     tool._set_current_index(0)
     tool._run_fit_2d("up")
-    qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
+    qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=30000)
     key = tool._parameter_output_id(tool.Output.PARAMETER_VALUES, "c1")
     output = manager._node_uid_from_window(tool._launch_output_imagetool(output_id=key))
     assert output is not None
@@ -2426,6 +2473,9 @@ def test_gold_correction_owns_the_sample_binding(
             restored = manager.get_childtool(editor)
             restored._flush_restore_work()
             xr.testing.assert_allclose(restored.corrected, result)
+            xr.testing.assert_allclose(
+                restored.data_corr, sample * 3 if follow else sample
+            )
 
         check()
         path = tmp_path / "correction.itws"
@@ -2465,13 +2515,55 @@ def test_direct_update_cannot_replace_managed_data(calculation, monkeypatch):
     if isinstance(tool, DerivativeTool):
         tool.data.data = data.values * 5
         tool.update_preprocess()
+        tool.processed_data.data = data.values * 5
+        tool.update_result()
     if isinstance(tool, KspaceTool):
         tool.data.data = data.values * 5
         tool.update()
+    xr.testing.assert_identical(data, tool.tool_data)
     for uid, expected in results.items():
+        key = manager._child_node(uid).output_id
+        exposed = tool.output_imagetool_data(key)
+        exposed.data = exposed.values * 5
+        xr.testing.assert_allclose(tool.output_imagetool_data(key), expected)
         assert manager._operations.update(uid)
         xr.testing.assert_allclose(graph.data(graph.current_revision(uid)), expected)
         _check_export(manager, monkeypatch, uid, expected)
+
+
+@pytest.mark.parametrize("calculation", [DenoiseTool, DerivativeTool], indirect=True)
+def test_managed_result_is_a_view(calculation):
+    manager, editor, _ = calculation
+    tool = manager.get_childtool(editor)
+    expected = tool.result.copy(deep=True)
+    tool.result.data = expected.values * 5
+    xr.testing.assert_identical(tool.result, expected)
+    if isinstance(tool, DerivativeTool):
+        with pytest.raises(RuntimeError, match="managed"):
+            tool.result = expected * 5
+
+
+@pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
+def test_only_the_requested_worker_can_replace_the_edge_fit(calculation):
+    manager, editor, _ = calculation
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    accepted = graph.current_revision(editor)
+    centers = tool.edge_center.copy(deep=True)
+    errors = tool.edge_stderr.copy(deep=True)
+    with pytest.raises(RuntimeError, match="managed"):
+        tool.post_fit(centers + 1, errors)
+    with pytest.raises(RuntimeError, match="managed"):
+        tool.result = None
+    status = tool.tool_status
+    status.fit_snapshot.edge_center[0] += 1
+    with pytest.raises(RuntimeError, match="managed"):
+        tool.tool_status = status
+    tool.edge_center.data = centers.values + 1
+    tool.edge_stderr.data = errors.values * 2
+    xr.testing.assert_identical(tool.edge_center, centers)
+    xr.testing.assert_identical(tool.edge_stderr, errors)
+    assert graph.current_revision(editor) == accepted
 
 
 @pytest.mark.parametrize("calculation", [DerivativeTool, KspaceTool], indirect=True)

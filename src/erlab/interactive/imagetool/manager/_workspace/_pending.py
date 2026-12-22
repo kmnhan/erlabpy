@@ -1792,7 +1792,7 @@ class _PendingWorkspacePayloads:
 
     @staticmethod
     def _validate_pending_workspace_tool_dataset(
-        ds: xr.Dataset, *, parent_target: int | str | None
+        ds: xr.Dataset, *, parent_target: int | str | None, graph_inputs: bool
     ) -> None:
         tool_cls = erlab.interactive.utils.ToolWindow._saved_tool_class_from_dataset(ds)
         if not tool_cls.can_save_and_load():
@@ -1800,7 +1800,7 @@ class _PendingWorkspacePayloads:
         tool_state = ds.attrs.get("tool_state")
         if not isinstance(tool_state, str):
             raise TypeError("Saved tool dataset is missing a valid tool state")
-        tool_cls.StateModel.model_validate_json(tool_state)
+        tool_cls._parse_tool_state(tool_state, graph_inputs=graph_inputs)
         tool_cls._saved_tool_data_references(ds)
         if parent_target is None and tool_cls.manager_collection != "figures":
             raise ValueError("Workspace tool node has no parent")
